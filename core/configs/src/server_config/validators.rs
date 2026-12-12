@@ -71,6 +71,9 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.quic.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate quic config")
         })?;
+        self.ipc.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
+        })?;
         self.validate_session_timeouts()
     }
 }
@@ -705,6 +708,26 @@ mod tests {
             config.validate().is_err(),
             "an artifact budget under segment maximum + one frame must refuse boot"
         );
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_section_when_validating_should_reject() {
+        for key in ["chunk_size = \"0\"", "chunk_size = \"4 GiB\""] {
+            let config = config_with_override(&format!("[ipc]\n{key}\n"));
+            assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
+        }
+    }
+
+    /// The link is on by default, and the boot keeps it off without the TCP
+    /// listener and on a system that is not Linux. So neither case may refuse
+    /// boot.
+    #[test]
+    fn given_the_link_on_without_the_tcp_listener_when_validating_should_accept() {
+        let config = config_with_override("[tcp]\nenabled = false\n[ipc]\nenabled = true\n");
+
+        config
+            .validate()
+            .expect("the boot keeps the link off without the TCP listener");
     }
 
     #[test]

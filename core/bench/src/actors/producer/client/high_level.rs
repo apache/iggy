@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::utils::ClientFactory;
+use crate::utils::ipc_link::IpcMonitor;
 use crate::{
     actors::{
         ApiLabel, BatchMetrics, BenchmarkInit,
@@ -26,6 +27,7 @@ use crate::{
     },
     utils::batch_generator::BenchmarkBatchGenerator,
 };
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::*;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -37,6 +39,8 @@ pub struct HighLevelProducerClient {
     /// outlive it: dropping the client aborts the SDK heartbeat task, and the
     /// producer stops being pinged for the rest of the run.
     client: Option<IggyClient>,
+    /// Set by the wait in a run with the shared memory link.
+    ipc: Option<IpcMonitor>,
     producer: Option<IggyProducer>,
 }
 
@@ -46,6 +50,7 @@ impl HighLevelProducerClient {
             client_factory,
             config,
             client: None,
+            ipc: None,
             producer: None,
         }
     }
@@ -129,6 +134,30 @@ impl BenchmarkInit for HighLevelProducerClient {
             .await?;
         self.client = Some(client);
         Ok(())
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client before the wait for the shared memory link"
+    )]
+    async fn wait_until_uses_ipc(
+        &mut self,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("Client not initialized");
+        self.ipc = self
+            .client_factory
+            .wait_until_uses_ipc(client, actor, actor_id)
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        match &self.ipc {
+            Some(ipc) => ipc.check(actor, actor_id).await,
+            None => Ok(()),
+        }
     }
 }
 impl ApiLabel for HighLevelProducerClient {

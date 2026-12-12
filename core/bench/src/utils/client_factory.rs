@@ -16,8 +16,10 @@
 // under the License.
 
 use crate::args::common::IggyBenchArgs;
-use crate::args::transport::BenchmarkTransportCommand;
+use crate::args::transport::{BenchmarkTransportCommand, TcpArgs};
+use crate::utils::ipc_link::{IPC_MOVE_TIMEOUT, IpcMonitor, wait_until_client_uses_link};
 use async_trait::async_trait;
+use bench_report::actor_kind::ActorKind;
 use iggy::http::http_client::HttpClient;
 use iggy::prelude::{
     Client, ClientWrapper, HttpClientConfig, IdentityInfo, IggyClient, IggyError, QuicClientConfig,
@@ -25,7 +27,8 @@ use iggy::prelude::{
 };
 use iggy::quic::quic_client::QuicClient;
 use iggy::websocket::websocket_client::WebSocketClient;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::time::Instant;
 use tracing::error;
 
 #[async_trait]
@@ -48,6 +51,18 @@ pub trait ClientFactory: Sync + Send {
         client.connect().await?;
         let _: IdentityInfo = client.login_user(self.username(), self.password()).await?;
         Ok(client)
+    }
+
+    /// Returns once every connection of `client` uses the shared memory link, when the run
+    /// asked for the link, with the monitor of the link. Only TCP has it. `actor` and
+    /// `actor_id` name the client in the log.
+    async fn wait_until_uses_ipc(
+        &self,
+        _client: &IggyClient,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> Result<Option<IpcMonitor>, IggyError> {
+        Ok(None)
     }
 }
 
@@ -87,6 +102,10 @@ impl ClientFactory for HttpClientFactory {
 }
 
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors one switch of the TCP arguments"
+)]
 pub struct TcpClientFactory {
     pub server_addr: String,
     pub nodelay: bool,
@@ -94,23 +113,48 @@ pub struct TcpClientFactory {
     pub tls_domain: String,
     pub tls_ca_file: Option<String>,
     pub tls_validate_certificate: bool,
+    pub ipc: bool,
     pub username: String,
     pub password: String,
+    /// The end of the wait for the shared memory link, one for every client of the run. The
+    /// first client that waits sets it, and the clients sign in at about the same time.
+    ipc_deadline: OnceLock<Instant>,
 }
 
-#[async_trait]
-impl ClientFactory for TcpClientFactory {
-    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
-        let config = TcpClientConfig {
+impl TcpClientFactory {
+    fn new(args: &IggyBenchArgs, tcp_args: &TcpArgs) -> Self {
+        Self {
+            server_addr: args.server_address().to_owned(),
+            nodelay: tcp_args.nodelay,
+            tls_enabled: tcp_args.tls,
+            tls_domain: tcp_args.tls_domain.clone(),
+            tls_ca_file: tcp_args.tls_ca_file.clone(),
+            tls_validate_certificate: tcp_args.tls_validate_certificate,
+            ipc: tcp_args.ipc,
+            username: args.username().to_owned(),
+            password: args.password().to_owned(),
+            ipc_deadline: OnceLock::new(),
+        }
+    }
+
+    fn config(&self) -> TcpClientConfig {
+        TcpClientConfig {
             server_address: self.server_addr.clone(),
             nodelay: self.nodelay,
             tls_enabled: self.tls_enabled,
             tls_domain: self.tls_domain.clone(),
             tls_ca_file: self.tls_ca_file.clone(),
             tls_validate_certificate: self.tls_validate_certificate,
+            ipc_enabled: self.ipc,
             ..TcpClientConfig::default()
-        };
-        let client = TcpClient::create(Arc::new(config)).inspect_err(|e| {
+        }
+    }
+}
+
+#[async_trait]
+impl ClientFactory for TcpClientFactory {
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
+        let client = TcpClient::create(Arc::new(self.config())).inspect_err(|e| {
             error!(
                 "Failed to create TcpClient, iggy-server has address {}, error: {:?}",
                 self.server_addr, e
@@ -133,6 +177,23 @@ impl ClientFactory for TcpClientFactory {
             }
         })?;
         Ok(ClientWrapper::Tcp(client))
+    }
+
+    async fn wait_until_uses_ipc(
+        &self,
+        client: &IggyClient,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<Option<IpcMonitor>, IggyError> {
+        if !self.ipc {
+            return Ok(None);
+        }
+        let deadline = *self
+            .ipc_deadline
+            .get_or_init(|| Instant::now() + IPC_MOVE_TIMEOUT);
+        wait_until_client_uses_link(client, deadline, actor, actor_id)
+            .await
+            .map(Some)
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -238,16 +299,7 @@ pub fn create_client_factory(args: &IggyBenchArgs) -> Arc<dyn ClientFactory> {
         TransportProtocol::Tcp => {
             let transport_command = args.transport_command();
             if let BenchmarkTransportCommand::Tcp(tcp_args) = transport_command {
-                Arc::new(TcpClientFactory {
-                    server_addr: args.server_address().to_owned(),
-                    nodelay: tcp_args.nodelay,
-                    tls_enabled: tcp_args.tls,
-                    tls_domain: tcp_args.tls_domain.clone(),
-                    tls_ca_file: tcp_args.tls_ca_file.clone(),
-                    tls_validate_certificate: tcp_args.tls_validate_certificate,
-                    username,
-                    password,
-                })
+                Arc::new(TcpClientFactory::new(args, tcp_args))
             } else {
                 unreachable!("Transport is TCP but transport command is not TcpArgs")
             }
@@ -262,5 +314,42 @@ pub fn create_client_factory(args: &IggyBenchArgs) -> Arc<dyn ClientFactory> {
             username,
             password,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TcpClientFactory;
+    use crate::args::common::IggyBenchArgs;
+    use crate::args::transport::BenchmarkTransportCommand;
+    use clap::Parser;
+
+    fn parse(tcp_flags: &[&str]) -> Result<IggyBenchArgs, clap::Error> {
+        let arguments = ["iggy-bench", "pinned-producer", "tcp"]
+            .into_iter()
+            .chain(tcp_flags.iter().copied());
+        IggyBenchArgs::try_parse_from(arguments)
+    }
+
+    fn tcp_factory(tcp_flags: &[&str]) -> TcpClientFactory {
+        let args = parse(tcp_flags).unwrap();
+        let BenchmarkTransportCommand::Tcp(tcp_args) = args.transport_command() else {
+            panic!("the arguments name the tcp transport");
+        };
+        TcpClientFactory::new(&args, tcp_args)
+    }
+
+    #[test]
+    fn given_the_ipc_flag_when_configuring_clients_should_ask_for_the_link() {
+        let config = tcp_factory(&["--ipc"]).config();
+
+        assert!(config.ipc_enabled);
+    }
+
+    #[test]
+    fn given_default_tcp_flags_when_configuring_clients_should_keep_every_client_on_tcp() {
+        let config = tcp_factory(&[]).config();
+
+        assert!(!config.ipc_enabled);
     }
 }

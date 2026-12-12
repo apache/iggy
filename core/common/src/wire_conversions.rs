@@ -293,6 +293,7 @@ impl From<ClientResponse> for ClientInfo {
             2 => "QUIC",
             3 => "HTTP",
             4 => "WebSocket",
+            ClientResponse::IPC_TRANSPORT => "IPC",
             _ => "Unknown",
         }
         .to_string();

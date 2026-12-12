@@ -103,6 +103,10 @@ impl BenchmarkTransportProps for HttpArgs {
 }
 
 #[derive(Parser, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one command line switch"
+)]
 pub struct TcpArgs {
     /// Address of the TCP iggy-server
     #[arg(long, default_value_t = DEFAULT_TCP_SERVER_ADDRESS.to_owned())]
@@ -127,6 +131,11 @@ pub struct TcpArgs {
     /// Path to CA certificate file for TLS validation
     #[arg(long, requires = "tls")]
     pub tls_ca_file: Option<String>,
+
+    /// Move the connection to the server on the same host to the shared memory link.
+    /// Linux only. The server has the link on by default (`ipc.enabled`)
+    #[arg(long, default_value_t = false)]
+    pub ipc: bool,
 
     /// Optional output command, used to output results (charts, raw json data) to a directory
     #[command(subcommand)]

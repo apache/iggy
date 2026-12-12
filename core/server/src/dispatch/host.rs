@@ -234,6 +234,13 @@ where
             ListClientsReply::Count(reply) => {
                 let _: Option<()> = reply.try_send(self.sessions.borrow().client_count()).ok();
             }
+            ListClientsReply::BoundTcpAddress { client_id, reply } => {
+                let found = upgrade_shard_handle(&self.shard_handle).and_then(|shard| {
+                    let address = self.sessions.borrow().bound_tcp_address(client_id)?;
+                    Some((address, shard.id))
+                });
+                let _: Option<()> = reply.try_send(found).ok();
+            }
         }
     }
 }

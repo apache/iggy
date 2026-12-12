@@ -814,7 +814,8 @@ skip_shard_zero_for_partitions = false
 # their IPv4 form only at prefix length 96 or longer; shorter ones match
 # native IPv6 clients only. Matching sees the transport-level peer
 # address, so clients behind a proxy or load balancer match the proxy's
-# network, not their own.
+# network, not their own. A client on the shared memory link matches with
+# the address of its TCP connection.
 #
 # Every 'address' must be routable from inside its own 'client_cidr':
 # leader-aware SDK clients redial whatever address metadata advertises,
@@ -1027,6 +1028,21 @@ self_signed = true
 # Loaded when the file exists or self_signed = false.
 cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
+
+# Shared memory link for local clients. It serves clients on the same host,
+# under the same OS user, that link the same iceoryx2 release. A client that
+# cannot use the link stays on TCP.
+[ipc]
+# `true`, the default, opens the link at boot. The link stays off, and the
+# server logs a warning, on a system that is not Linux and with
+# `[tcp] enabled = false` (a client joins the link through its TCP
+# connection). If iceoryx2 fails at boot, for example because the OS user of
+# the server cannot use /tmp/iceoryx2 or /dev/shm, the server does not
+# start. Set `false` then.
+enabled = true
+
+# Size of one shared memory chunk. Greater than zero and below "4 GiB".
+chunk_size = "64 KiB"
 
 # Metadata consensus plane tunables (shard 0's VSR replica: users,
 # streams, topics, sessions). Size these together: a deeper prepare queue
@@ -1500,9 +1516,10 @@ handshake_grace = "10 s"
 # Cap on open client sockets of the node: TCP, TCP-TLS, WebSocket, WSS, HTTP
 # and HTTPS together. Shard 0 closes a connection past the cap at accept, so
 # clients cannot take the file descriptors that storage writes need. QUIC does
-# not count, because its connections share one UDP socket. When unset, the cap
-# is half the soft RLIMIT_NOFILE that the server has after it raises the limit
-# at boot. 0 means no cap.
+# not count, because its connections share one UDP socket. One shared memory
+# link counts as 15 connections, because the server holds 15 file descriptors
+# for each link. When unset, the cap is half the soft RLIMIT_NOFILE that the
+# server has after it raises the limit at boot. 0 means no cap.
 #
 # The server always raises the soft RLIMIT_NOFILE to the hard limit at boot
 # (on macOS, to at most 10240), and no setting turns this off. To keep a lower
@@ -1531,7 +1548,10 @@ handshake_grace = "10 s"
 #     }
 #   }
 #
-# transport is one of: tcp, tcp_tls, ws, wss, quic, http.
+# transport is one of: tcp, tcp_tls, ws, wss, quic, ipc, http. ipc is the
+# shared memory link of a client on the host of the server. Its
+# client_address is the address that the server saw on the TCP connection
+# of that client, and its connection_id identifies the link.
 #
 # connection_id on TCP/QUIC/WS is the client's persistent connection id
 # (stable across reconnect retries). On HTTP it is a fresh UUIDv7 per

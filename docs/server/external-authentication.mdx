@@ -38,7 +38,7 @@ Iggy sends a JSON `POST`:
 }
 ```
 
-`transport` is `tcp`, `tcp_tls`, `ws`, `wss`, `quic` or `http`. Binary connections keep their connection identity across reconnect retries. HTTP creates a new UUID for each login request.
+`transport` is `tcp`, `tcp_tls`, `ws`, `wss`, `quic`, `ipc` or `http`. `ipc` is the [shared memory link](/docs/server/shared-memory-link) of a client on the host of the server. For `ipc`, `client_address` is the address that the server saw on the TCP connection of that client. `connection_id` identifies the link, not that TCP connection. Binary connections keep their connection identity across reconnect retries. HTTP creates a new UUID for each login request.
 
 The service must return a successful HTTP status and a JSON decision:
 

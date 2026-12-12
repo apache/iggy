@@ -42,12 +42,17 @@ const CLIENT_CLOSE_CODE: VarInt = VarInt::from_u32(0);
 #[derive(Debug)]
 pub struct QuicLink {
     connection: Connection,
+    evicted: AtomicBool,
     no_session_eviction: AtomicBool,
     /// A longer reply fails its request.
     response_buffer_size: usize,
 }
 
 impl QuicLink {
+    pub(crate) fn evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         self.no_session_eviction.load(Ordering::Acquire)
     }
@@ -59,6 +64,7 @@ impl QuicLink {
     pub(crate) const fn new(connection: Connection, response_buffer_size: usize) -> Self {
         Self {
             connection,
+            evicted: AtomicBool::new(false),
             no_session_eviction: AtomicBool::new(false),
             response_buffer_size,
         }
@@ -158,6 +164,7 @@ impl QuicLink {
         };
         // An eviction detaches the connection, including its other streams.
         if peek_command(&header) == Command::Eviction {
+            self.evicted.store(true, Ordering::Release);
             self.no_session_eviction.store(
                 eviction_reason(&header) == Some(EvictionReason::NoSession),
                 Ordering::Release,

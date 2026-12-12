@@ -256,6 +256,23 @@ impl TcpClientBuilder {
         self
     }
 
+    /// Sets whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. The client connects and signs in over TCP
+    /// first, and a connection that cannot use the link stays on TCP.
+    ///
+    /// Needs the cargo feature `ipc` of this crate, on Linux. Otherwise the client
+    /// logs one warning and uses TCP.
+    ///
+    /// Each attempt to move a connection to the link binds one socket on a short
+    /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
+    /// the process never changes. If the kernel refuses that call, for example
+    /// under the default seccomp profile of Docker, the connection stays on TCP.
+    #[must_use]
+    pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config = self.config.with_ipc_enabled(ipc_enabled);
+        self
+    }
+
     /// Builds the parent `IggyClient` with TCP configuration.
     ///
     /// # Errors
@@ -599,6 +616,18 @@ mod tests {
             "{default_connection_string_prefix}{username}:{password}@{server_address}:{port}"
         );
         let client_builder = IggyClientBuilder::from_connection_string(&value);
+        assert!(client_builder.is_ok());
+    }
+
+    #[test]
+    fn should_pass_ipc_to_tcp_client_config() {
+        let tcp_builder = || IggyClientBuilder::new().with_tcp().with_ipc_enabled(true);
+        let config = tcp_builder().config.build().unwrap();
+        assert!(config.ipc_enabled);
+        assert!(tcp_builder().build().is_ok());
+
+        let value = "iggy+tcp://user:secret@127.0.0.1:1234?ipc=true";
+        let client_builder = IggyClientBuilder::from_connection_string(value);
         assert!(client_builder.is_ok());
     }
 

@@ -22,6 +22,7 @@ GET_CLUSTER_IDENTITY = 19                 # non-replicated
 GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
+GET_IPC_KEY = 23                          # non-replicated
 
 # Users
 GET_USER = 31                             # non-replicated
@@ -533,6 +534,10 @@ All section headers precede the records. Records follow in table order. A failed
 ### Metadata changes
 
 GetMetadataChanges is code 17. It supports Earliest, Latest, After and Current starts, group selection, bounded result counts and optional time bounds. The [request codec](https://github.com/apache/iggy/blob/server-0.10.0/core/binary_protocol/src/requests/system/get_metadata_changes.rs) defines its flags and position encodings. See [Metadata changes](/docs/sdk/metadata-changes) for the follow and rebuild contract.
+
+### Shared memory link key
+
+GetIpcKey is code 23. The request body is empty. The reply is the key of the [shared memory link](/docs/server/shared-memory-link#link-key) of the server as UTF-8, and it is empty when the link is off. A server without the command refuses it with `InvalidCommand` and keeps the connection.
 
 ### Cluster membership
 

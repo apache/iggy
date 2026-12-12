@@ -23,6 +23,11 @@ use std::str::FromStr;
 
 /// Configuration for the TCP client.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one independent option of \
+              the TCP client"
+)]
 pub struct TcpClientConfig {
     /// The address of the Iggy server.
     pub server_address: String,
@@ -45,6 +50,10 @@ pub struct TcpClientConfig {
     pub heartbeat_interval: NonZeroIggyDuration,
     /// Disable Nagle algorithm for the TCP socket.
     pub nodelay: bool,
+    /// Whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. For the requirements, see
+    /// [`crate::TcpClientConfigBuilder::with_ipc_enabled`].
+    pub ipc_enabled: bool,
 }
 
 impl Default for TcpClientConfig {
@@ -61,6 +70,7 @@ impl Default for TcpClientConfig {
             pending_operations: PendingOperationsConfig::default(),
             reconnection: TcpClientReconnectionConfig::default(),
             nodelay: false,
+            ipc_enabled: false,
         }
     }
 }
@@ -78,6 +88,7 @@ impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
             reconnection: connection_string.options().reconnection().to_owned(),
             heartbeat_interval: connection_string.options().heartbeat_interval(),
             nodelay: connection_string.options().nodelay(),
+            ipc_enabled: connection_string.options().ipc_enabled(),
         }
     }
 }

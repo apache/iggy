@@ -626,6 +626,8 @@ public final class BytesDeserializer {
         var transportString = "Tcp";
         if (transport == 2) {
             transportString = "Quic";
+        } else if (transport == 5) {
+            transportString = "Ipc";
         }
         var addressLength = response.readUnsignedIntLE();
         var address = response.readCharSequence(toInt(addressLength), StandardCharsets.UTF_8)

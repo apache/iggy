@@ -1146,6 +1146,24 @@ class BytesDeserializerTest {
         }
 
         @Test
+        void shouldDeserializeIpcTransportOfClientInfo() {
+            // given
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE(100); // client ID
+            buffer.writeIntLE(5); // user ID
+            buffer.writeByte(5); // transport (IPC)
+            buffer.writeIntLE(9); // address length
+            buffer.writeBytes("127.0.0.1".getBytes());
+            buffer.writeIntLE(0); // consumer groups count
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.transport()).isEqualTo("Ipc");
+        }
+
+        @Test
         void shouldDeserializeClientInfoDetails() {
             var buffer = Unpooled.buffer();
             buffer.writeIntLE(100); // client ID

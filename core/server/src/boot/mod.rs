@@ -26,6 +26,7 @@
 mod credentials;
 mod fd_limit;
 mod handoff;
+pub(crate) mod ipc;
 mod learners;
 mod listeners;
 mod memory;
@@ -418,6 +419,11 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// Panics if [`shard_mesh_channels`] returns an inbox slot already
 /// consumed - a bootstrap programming error that would only fire if this
 /// function were called twice with the same inboxes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of boot steps, which must run in this order before the shard \
+              threads start"
+)]
 pub fn bootstrap(
     mut config: ServerConfig,
     current_replica_id: Option<u8>,
@@ -439,6 +445,7 @@ pub fn bootstrap(
     warm_dummy_password_hash();
     crate::external_auth::preflight(&config.external_auth)?;
     crate::tiered_storage::preflight(&config.tiered_storage)?;
+    let ipc_boot = ipc::prepare(&config)?;
     // The node's stores that take the same role share one refresher.
     let mut s3_roles = RoleCredentials::default();
     let tiered_store = SharedStore::new(&config.tiered_storage, &mut s3_roles)?;
@@ -523,6 +530,10 @@ pub fn bootstrap(
     // drains them all before binding listeners. Bounded to the peer
     // count so a sender never blocks (each peer sends exactly once).
     let (ready_tx, ready_rx) = crossfire::mpmc::bounded_async::<u16>(metadata_peers);
+    // The same shape for the shared memory link: every peer sends one signal
+    // once its endpoint exists, and shard 0 drains them all before it binds
+    // its own sockets and recovers (see `ipc::start_shard`).
+    let ipc_endpoints = ipc_boot.map(|boot| ipc::IpcEndpoints::new(boot, metadata_peers));
 
     // Shard 0 blocks on this at exit until every peer thread is done (see
     // `PeerExitCountdown`). Sized to the real peer count, not the clamped
@@ -562,6 +573,7 @@ pub fn bootstrap(
             retirement_requests,
             ready_tx,
             ready_rx,
+            ipc_endpoints,
             roster_cells: &roster_cells,
             metadata_applied_frontier: &metadata_applied_frontier,
             shard_metrics_all: &shard_metrics_all,
@@ -682,8 +694,8 @@ type ShardThreads = Vec<(u16, thread::JoinHandle<Result<(), ServerError>>)>;
 
 /// What [`bootstrap`] gives the shard threads it spawns: the shared state that
 /// each shard gets a clone of, and the receiving ends of the shard channels.
-/// The four handoff channel ends are owned, so that the spawn loop can drop
-/// them before it joins or returns.
+/// The handoff channel ends are owned, so that the spawn loop can drop them
+/// before it joins or returns.
 struct ShardSpawn<'a> {
     total_shards: u16,
     shards_count: usize,
@@ -702,6 +714,9 @@ struct ShardSpawn<'a> {
     retirement_requests: u32,
     ready_tx: crossfire::MAsyncTx<crossfire::mpmc::Array<u16>>,
     ready_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
+    /// The boot value of the shared memory link and the channel of its
+    /// endpoint signals, `None` when the link is off.
+    ipc_endpoints: Option<ipc::IpcEndpoints>,
     roster_cells: &'a RosterCells,
     metadata_applied_frontier: &'a Arc<AppliedFrontier>,
     shard_metrics_all: &'a Vec<ShardMetrics>,
@@ -737,6 +752,7 @@ fn spawn_shard_threads(
                 drop(spawn.metadata_bundle_rx);
                 drop(spawn.ready_tx);
                 drop(spawn.ready_rx);
+                drop(spawn.ipc_endpoints);
                 // Shard 0 spawns first, so the vec holds it plus every peer
                 // that made it; the rest are peers shard 0's exit wait would
                 // otherwise sit out its whole budget for.
@@ -762,6 +778,7 @@ fn spawn_shard_threads(
     drop(spawn.metadata_bundle_rx);
     drop(spawn.ready_tx);
     drop(spawn.ready_rx);
+    drop(spawn.ipc_endpoints);
     Ok(shard_threads)
 }
 
@@ -815,6 +832,11 @@ fn spawn_shard_thread(
         }
     };
 
+    let ipc_boot_for_shard = spawn
+        .ipc_endpoints
+        .as_ref()
+        .map(|endpoints| endpoints.for_shard(shard_id));
+
     let roster_cells_for_shard = spawn.roster_cells.clone();
     let applied_frontier_for_shard = Arc::clone(spawn.metadata_applied_frontier);
     let shard_metrics_for_shard = spawn.shard_metrics_all.clone();
@@ -855,6 +877,7 @@ fn spawn_shard_thread(
                     geo_peer_auth: geo_peer_auth_for_shard,
                     geo_links: geo_links_for_shard,
                     primary_handoff: primary_handoff_for_shard,
+                    ipc_boot: ipc_boot_for_shard,
                 },
                 &assignment,
                 config_for_shard,
@@ -887,12 +910,17 @@ pub(in crate::boot) struct ShardThread {
     pub geo_peer_auth: PeerAuth,
     pub geo_links: NodeLinks,
     pub primary_handoff: Arc<PrimaryHandoffGate>,
+    pub ipc_boot: Option<ipc::IpcBoot>,
 }
 
 /// Per-shard async lifecycle. Builds the bus, recovers metadata,
 /// constructs the `IggyShard` for this shard's slice of partitions,
 /// wires listeners on shard 0, and runs the message pump until
 /// shutdown.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of shard start steps, which must run in this order"
+)]
 async fn shard_main(
     ShardThread {
         shard_id,
@@ -917,6 +945,7 @@ async fn shard_main(
         geo_peer_auth,
         geo_links,
         primary_handoff,
+        ipc_boot,
     }: ShardThread,
     config: &ServerConfig,
 ) -> Result<(), ServerError> {
@@ -930,6 +959,17 @@ async fn shard_main(
         &senders,
         recorded.as_ref(),
     )?;
+    // Before this shard creates a file (see `ipc::start_shard`). A name
+    // that iceoryx2 refuses also stops the boot here, before the recovery.
+    let ipc_started = ipc::start_shard(
+        &bus,
+        config,
+        &topology,
+        ipc_boot,
+        total_shards,
+        &shutdown_flag,
+    )
+    .await?;
 
     let drain_timeout = config.sharding.shutdown_drain_timeout.get_duration();
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
@@ -1061,6 +1101,7 @@ async fn shard_main(
         &built,
         consumer_group_liveness,
         root_credentials.as_ref(),
+        ipc_started,
         primary_handoff,
         &mut stop_signals,
         &mut pump_handle,
@@ -2142,10 +2183,15 @@ async fn pass_bootstrap_barrier(
 /// Serve until the bus stops: shard 0 binds the listeners and starts the
 /// consumer group liveness loop and the sysinfo printer, then the shard arms its
 /// primary handoff, waits for the stop, and drains.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shard 0 needs the started shared memory link beside the other listener inputs"
+)]
 async fn serve_shard(
     built: &BuiltShard<'_>,
     consumer_group_liveness: Rc<RefCell<ConsumerGroupLiveness>>,
     root_credentials: Option<&RootCredentials>,
+    ipc_started: Option<ipc::IpcStarted>,
     primary_handoff: Arc<PrimaryHandoffGate>,
     stop_signals: &mut StopSignals,
     pump_handle: &mut Option<PumpHandle>,
@@ -2170,6 +2216,7 @@ async fn serve_shard(
             built,
             &consumer_group_liveness,
             root_credentials,
+            ipc_started,
             stop_signals,
             pump_handle,
             shutdown_watchdog,
@@ -2232,6 +2279,7 @@ async fn start_listeners(
     built: &BuiltShard<'_>,
     consumer_group_liveness: &Rc<RefCell<ConsumerGroupLiveness>>,
     root_credentials: Option<&RootCredentials>,
+    ipc_started: Option<ipc::IpcStarted>,
     stop_signals: &StopSignals,
     pump_handle: &mut Option<PumpHandle>,
     shutdown_watchdog: &mut Option<compio::runtime::JoinHandle<()>>,
@@ -2274,27 +2322,33 @@ async fn start_listeners(
         close_coord.close_replica_link(owner, link);
     }));
     let connections = Rc::new(client_connection_cap(config.message_bus.connections_max));
+    let ipc_listening = ipc::start_listener(shard, &coord, &connections, config, ipc_started);
     let accepted_client =
         make_shard_zero_client_accept_fns(coord, bus, shard.client_request_handler(), &connections);
     let roster = sessions.borrow().cluster_roster();
 
-    if let Err(error) = start_tcp_runtime(
-        shard,
-        Rc::clone(consumer_group_liveness),
-        config,
-        topology,
-        ListenerWiring {
-            roster,
-            accepted_replica,
-            dialed_replica,
-            accepted_clients: accepted_client,
-            connections: &connections,
-        },
-        shard_metrics_all,
-        root_credentials,
-    )
-    .await
-    {
+    let started = match ipc_listening {
+        Ok(()) => {
+            start_tcp_runtime(
+                shard,
+                Rc::clone(consumer_group_liveness),
+                config,
+                topology,
+                ListenerWiring {
+                    roster,
+                    accepted_replica,
+                    dialed_replica,
+                    accepted_clients: accepted_client,
+                    connections: &connections,
+                },
+                shard_metrics_all,
+                root_credentials,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = started {
         stop_signals.fire();
         // The bind failure is the primary fault; the drain verdict only
         // matters for the log it emits.

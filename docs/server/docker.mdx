@@ -99,6 +99,16 @@ The `iggy` CLI is on `PATH` in the official image. With the compose example abov
 docker exec -it iggy iggy -u iggy -p Secret123 stream list
 ```
 
+### Shared memory link
+
+A client in another container or on the host can use the [shared memory link](/docs/server/shared-memory-link) of a server in a container only when all of these hold:
+
+- Both sides share `/dev/shm`. Use `--ipc=host`, or mount one volume or one host directory at `/dev/shm` on both sides.
+- Both sides share `/tmp/iceoryx2`. Mount one volume or one host directory there on both sides.
+- `/dev/shm` has room for the [chunk pools](/docs/server/shared-memory-link#memory). Docker gives a container a `/dev/shm` of 64 MB by default. Raise it with `--shm-size`.
+- Both processes run under the same user id. The published image sets no user, so the server runs as root unless you pass `--user`.
+- The seccomp profile of a client container allows the `unshare` system call. The default profile of Docker blocks it, so such a client stays on TCP. See [Umask of the process](/docs/server/shared-memory-link#umask-of-the-process).
+
 ## Helm charts
 
 Helm charts for Kubernetes deployment are available in the [repository](https://github.com/apache/iggy/tree/server-0.10.0/helm/charts/iggy). Almost everything server-related nests under the `server:` key in `values.yaml`. The chart also bundles a Web UI deployment under `ui:`.

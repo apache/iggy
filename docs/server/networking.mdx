@@ -91,6 +91,10 @@ The `[websocket]` section exposes the frame-tuning knobs (`read_buffer_size`, `w
 - Producer avg latency: TCP 2.61ms vs WebSocket 3.43ms (+31%)
 - Consumer avg latency: TCP 0.70ms vs WebSocket 1.44ms (+106%)
 
+## Shared memory link
+
+The server can also serve clients on its own host over shared memory. The link is on by default on Linux. See [Shared memory link](/docs/server/shared-memory-link).
+
 ## TLS
 
 Each transport configures TLS in its own section, and the `self_signed` semantics differ per transport:

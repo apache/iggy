@@ -170,7 +170,7 @@ runs:
         echo "::notice::Checking published crates against MSRV ${MSRV}"
         rustup toolchain install "$MSRV" --profile minimal --no-self-update
         cargo "+$MSRV" check --locked --all-features \
-          -p iggy -p iggy_common -p iggy_binary_protocol -p iggy-cli
+          -p iggy -p iggy_common -p iggy_binary_protocol -p iggy_ipc -p iggy-cli
       shell: bash
 
     - name: Cargo fmt

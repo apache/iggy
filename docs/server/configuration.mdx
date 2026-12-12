@@ -281,6 +281,19 @@ The `self_signed` flag doesn't mean the same thing everywhere:
 
 Ephemeral certificates **change on every start** and are meant for loopback development, not production.
 
+### `[ipc]`
+
+Shared memory link for local clients. It serves clients on the same host, under the same OS user, that link the same iceoryx2 release. A client that cannot use the link stays on TCP.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Open the shared memory link at boot. The link stays off, and the server logs a warning, on a system that is not Linux and with `tcp.enabled = false` (a client joins the link through its TCP connection). If iceoryx2 fails at boot, the server does not start. See [Requirements](/docs/server/shared-memory-link#requirements). |
+| `chunk_size` | `"64 KiB"` | Size of one shared memory chunk. Greater than zero and below `"4 GiB"`. |
+
+`chunk_size` is validated also while `enabled = false`.
+
+See [Shared memory link](/docs/server/shared-memory-link) for the requirements, the memory use and the files of the link.
+
 ### Root data path and runtime
 
 | Key | Default | Description |
@@ -450,7 +463,7 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 | `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
 | `peer_queue_capacity` | `4096` | Per-peer message queue capacity. `cluster.repair_chunk_max` must stay below it. |
 | `replica_read_buffer_size` | `"32 KiB"` | Replica socket read buffer for batching small frames. |
-| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. |
+| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. One shared memory link counts as 15 connections, because the server holds 15 file descriptors for each link. |
 | `client_queue_capacity` | `256` | Queue capacity for client traffic. |
 | `client_write_stall_timeout` | `"30 s"` | Deadline for a stalled client write. |
 | `client_request_queue_bytes_max` | `"256 MiB"` | Byte budget for queued client requests. |

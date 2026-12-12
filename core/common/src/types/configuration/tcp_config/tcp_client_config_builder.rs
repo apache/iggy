@@ -28,6 +28,7 @@ use crate::{
 /// - `tls_enabled`: Default is false.
 /// - `tls_domain`: Default is "" (auto-detected from `server_address`).
 /// - `tls_ca_file`: Default is None.
+/// - `ipc`: Default is false.
 #[derive(Debug, Default)]
 pub struct TcpClientConfigBuilder {
     config: TcpClientConfig,
@@ -128,6 +129,23 @@ impl TcpClientConfigBuilder {
         self
     }
 
+    /// Sets whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. The client connects and signs in over TCP
+    /// first, and a connection that cannot use the link stays on TCP.
+    ///
+    /// Needs the cargo feature `ipc` of the `iggy` crate, on Linux. Otherwise the
+    /// client logs one warning and uses TCP.
+    ///
+    /// Each attempt to move a connection to the link binds one socket on a short
+    /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
+    /// the process never changes. If the kernel refuses that call, for example
+    /// under the default seccomp profile of Docker, the connection stays on TCP.
+    #[must_use]
+    pub const fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config.ipc_enabled = ipc_enabled;
+        self
+    }
+
     /// Builds the TCP client configuration, with the server address trimmed.
     ///
     /// # Errors
@@ -218,5 +236,26 @@ mod tests {
     fn docker_compose_service_name_should_succeed() {
         let builder = builder_with_address("iggy-server:8090");
         assert!(builder.build().is_ok());
+    }
+
+    #[test]
+    fn untouched_ipc_setting_should_stay_off() {
+        let config = TcpClientConfigBuilder::new().build().unwrap();
+        assert!(!config.ipc_enabled);
+    }
+
+    #[test]
+    fn ipc_setting_should_keep_the_last_value() {
+        let enabled = TcpClientConfigBuilder::new()
+            .with_ipc_enabled(true)
+            .build()
+            .unwrap();
+        assert!(enabled.ipc_enabled);
+        let disabled = TcpClientConfigBuilder::new()
+            .with_ipc_enabled(true)
+            .with_ipc_enabled(false)
+            .build()
+            .unwrap();
+        assert!(!disabled.ipc_enabled);
     }
 }

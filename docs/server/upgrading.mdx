@@ -72,6 +72,10 @@ Later revision 13 builds write each partition manifest in the bucket with the cl
 
 An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
 
+Builds with the [shared memory link](/docs/server/shared-memory-link) add the client transport `IPC`, which the binary protocol sends as the transport code `5`. The link is on by default, and a connection moves to it only when its client asks for the link. The client details show each connection on the link with that transport. An SDK that does not know the transport cannot show it, and such a .NET SDK fails with a `JsonException` on the HTTP client list. Before a client asks for the link, upgrade the SDKs that read client details. See [Client details](/docs/server/shared-memory-link#client-details). An [external authentication](/docs/server/external-authentication) service gets the transport `ipc` for a login on a connection that is on the link. If the service allows only a list of transports, add `ipc` to that list.
+
+With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its OS user cannot use them, the server does not start. For example, another user on the host created `/tmp/iceoryx2` first. To keep the link off, set `ipc.enabled = false` or `IGGY_IPC_ENABLED=false`. See [Requirements](/docs/server/shared-memory-link#requirements).
+
 ## Release compatibility
 
 Run the same server build on every node unless one stable release explicitly lists the other in its compiled compatibility table. The table currently lists no pairs. Edge builds can have the same version string and different replica wire revisions. An identity mismatch produces `incompatible_build`.

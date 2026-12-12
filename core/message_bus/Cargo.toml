@@ -54,10 +54,16 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+iggy_ipc = { workspace = true }
+
 [dev-dependencies]
 rcgen = { workspace = true }
 server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true }
 
 [lints]
 workspace = true

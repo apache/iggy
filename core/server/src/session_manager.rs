@@ -638,6 +638,23 @@ impl SessionManager {
         self.connections.len()
     }
 
+    /// The address of a TCP connection that the client with VSR id
+    /// `client_id` bound, without building client records.
+    #[must_use]
+    pub fn bound_tcp_address(&self, client_id: u128) -> Option<SocketAddr> {
+        self.connections.values().find_map(|conn| {
+            let bound = matches!(
+                conn.state,
+                ConnectionState::Bound { client_id: bound, .. } if bound == client_id
+            );
+            let tcp = matches!(
+                conn.transport,
+                ClientTransportKind::Tcp | ClientTransportKind::TcpTls
+            );
+            (bound && tcp).then_some(conn.address)
+        })
+    }
+
     pub fn iter_consumer_sessions(
         &self,
         timeout: std::time::Duration,
@@ -928,6 +945,68 @@ mod tests {
             },
         );
         assert_eq!(mgr.iter_clients().count(), 1);
+    }
+
+    /// Opens a connection on port `port`, bound to the client of `binding` if
+    /// one is given.
+    fn open(
+        sessions: &mut SessionManager,
+        port: u16,
+        transport: ClientTransportKind,
+        binding: Option<(&mut ClientTable, u128)>,
+    ) {
+        let connection = u128::from(port);
+        sessions.ensure_connection(connection, addr(port), transport, Instant::now());
+        if let Some((table, client)) = binding {
+            let attachment = table.attach_session(client, EPOCH, USER).unwrap();
+            sessions
+                .bind_authenticated_connection(
+                    connection,
+                    SessionBinding {
+                        client_id: client,
+                        session: EPOCH,
+                        user_id: USER,
+                    },
+                    attachment,
+                    EPOCH,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn given_mixed_connections_when_finding_tcp_address_should_match_only_bound_tcp() {
+        let other_client = CLIENT + 1;
+        let mut table = registry(CLIENT, USER, EPOCH);
+        let mut other_table = registry(other_client, USER, EPOCH);
+        let mut sessions = SessionManager::new();
+        open(
+            &mut sessions,
+            1,
+            ClientTransportKind::Ipc,
+            Some((&mut table, CLIENT)),
+        );
+        open(&mut sessions, 2, ClientTransportKind::Tcp, None);
+        let other = Some((&mut other_table, other_client));
+        open(&mut sessions, 3, ClientTransportKind::Tcp, other);
+        open(
+            &mut sessions,
+            4,
+            ClientTransportKind::Ws,
+            Some((&mut table, CLIENT)),
+        );
+
+        assert_eq!(sessions.bound_tcp_address(CLIENT), None);
+
+        open(
+            &mut sessions,
+            5,
+            ClientTransportKind::TcpTls,
+            Some((&mut table, CLIENT)),
+        );
+
+        assert_eq!(sessions.bound_tcp_address(CLIENT), Some(addr(5)));
     }
 
     #[test]

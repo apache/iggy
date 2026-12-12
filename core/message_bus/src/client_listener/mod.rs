@@ -95,6 +95,8 @@ use socket2::SockRef;
 use crate::socket_opts::bind_reusable_tcp_listener;
 use crate::{GenericHeader, Message};
 
+#[cfg(target_os = "linux")]
+pub mod ipc;
 pub mod quic;
 pub mod tcp;
 pub mod tcp_tls;

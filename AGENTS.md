@@ -105,6 +105,7 @@ iggy/
 │   ├── simulator/        Deterministic simulator
 │   ├── consensus/        Raft (Miri-checked unsafe iobuf)
 │   ├── journal/          WAL / journal
+│   ├── ipc/              Shared memory link (iceoryx2)
 │   ├── message_bus/      In-process bus
 │   ├── shard/            Shard runtime
 │   ├── harness_derive/   #[iggy_harness] proc macro

@@ -742,10 +742,13 @@ impl OperationDriver {
             .settlement()
             .filter(|_| committing)
             .map(|settlement| -> LateReply {
+                // That reply can come after the link left the table, so the callback holds it.
+                let link = Arc::clone(&hop.link);
                 Box::new(move |reply| {
                     if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
                         settlement.settle(uncertain);
                     }
+                    drop(link);
                 })
             });
         let result = hop

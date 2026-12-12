@@ -21,6 +21,7 @@ use super::COMPONENT;
 use super::cluster::ClusterConfig;
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
+use super::ipc::IpcConfig;
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
 use super::node::NodeConfig;
@@ -229,6 +230,9 @@ pub struct ServerConfig {
     /// The `[geo]` section.
     #[serde(default)]
     pub geo: GeoConfig,
+    /// The shared memory link for clients on the same host.
+    #[serde(default)]
+    pub ipc: IpcConfig,
 }
 
 /// One client-facing listener, as the client-facing address derivation and
@@ -1234,6 +1238,54 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    /// The shipped file sets `[ipc]`, so the table is taken out to stand for a
+    /// file written before the section.
+    #[test]
+    fn given_a_config_file_without_ipc_when_loading_should_turn_the_link_on() {
+        let cfg: ServerConfig = Figment::from(Serialized::defaults(shipped_without_ipc()))
+            .extract()
+            .expect("a file without [ipc] deserializes");
+
+        assert!(cfg.ipc.enabled);
+        assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 64 * 1024);
+        cfg.validate().expect("a config without ipc validates");
+    }
+
+    #[test]
+    fn given_a_partial_ipc_table_when_loading_should_default_the_other_keys() {
+        let cfg: ServerConfig = Figment::from(Serialized::defaults(shipped_without_ipc()))
+            .merge(Toml::string("[ipc]\nchunk_size = \"128 KiB\"\n"))
+            .extract()
+            .expect("a partial [ipc] table deserializes");
+
+        assert!(cfg.ipc.enabled);
+        assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 128 * 1024);
+    }
+
+    #[test]
+    fn given_an_unknown_ipc_key_when_loading_should_refuse() {
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(Toml::string("[ipc]\nchunk_count = 8\n"))
+            .extract();
+
+        assert!(cfg.is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_ipc_env_vars_when_loading_should_override_the_file() {
+        let cfg = load_with_env_vars(&[
+            ("IGGY_IPC_ENABLED", "false"),
+            ("IGGY_IPC_CHUNK_SIZE", "128 KiB"),
+        ])
+        .expect("config with the ipc env overrides deserializes");
+
+        assert!(!cfg.ipc.enabled);
+        assert_eq!(cfg.ipc.chunk_size.as_bytes_u64(), 128 * 1024);
+        cfg.validate().expect("the ipc env overrides validate");
+    }
+
     #[test]
     fn default_impl_validates() {
         let cfg = ServerConfig::default();
@@ -1351,5 +1403,18 @@ mod tests {
             .merge(Serialized::default(path, text))
             .extract::<ServerConfig>()
             .is_ok()
+    }
+
+    /// The shipped file as a table, with `[ipc]` taken out.
+    fn shipped_without_ipc() -> Dict {
+        let mut shipped: Dict = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .extract()
+            .expect("embedded TOML is a table");
+        assert!(
+            shipped.remove("ipc").is_some(),
+            "the shipped file sets [ipc]"
+        );
+        shipped
     }
 }
