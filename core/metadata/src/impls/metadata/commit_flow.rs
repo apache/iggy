@@ -22,9 +22,9 @@ use super::{
 use crate::stm::StateMachine;
 use consensus::{
     Canceled, CommitLogEvent, Consensus, EvictionContext, Pipeline, Plane, PlaneKind,
-    RESERVED_CLIENT_ID, ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus,
-    build_eviction_message, build_reply_message_with, build_result_rejection_reply, emit_sim_event,
-    is_caught_up_primary, peek_committable_head, request_preflight, send_eviction_to_client,
+    ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus, build_eviction_message,
+    build_reply_message_with, build_result_rejection_reply, emit_sim_event, is_caught_up_primary,
+    peek_committable_head, request_preflight, send_eviction_to_client,
 };
 use iggy_binary_protocol::{
     Command, GenericHeader, Operation, PrepareHeader, PrepareOkHeader, ReplyHeader,
@@ -33,7 +33,7 @@ use iggy_binary_protocol::{
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use tracing::{debug, warn};
 
@@ -526,10 +526,12 @@ where
             // A server-originated op has no socket either. Its entry loses the
             // in-process sender after a view change or a boot re-pipeline, and
             // a send to the reserved id only fails with a false error.
-            if !had_in_process_subscriber
-                && prepare_header.client != RESERVED_CLIENT_ID
-                && !message_bus::is_server_internal_client(prepare_header.client)
-            {
+            let has_connection = match ClientKind::of(prepare_header.client) {
+                ClientKind::External => true,
+                ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => false,
+            };
+
+            if !had_in_process_subscriber && has_connection {
                 wire_replies.push((event, reply));
             }
         }
