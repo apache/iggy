@@ -714,6 +714,8 @@ pub struct ClusterNodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     /// Stable DNS name resolved on each replica connection.
+    // Single-label names such as "true" and "1e3" must retain their spelling.
+    #[config_env(raw_string)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     /// Optional client-facing address: a literal IP or a DNS hostname,
@@ -802,21 +804,18 @@ impl ClusterNodeConfig {
         };
         match (&self.ip, &self.hostname) {
             (Some(value), None) => {
-                let ip = value
-                    .parse::<IpAddr>()
-                    .map_err(|error| {
-                        invalid(format_args!(
-                            "ip {value:?}: {error}. Use hostname for a DNS name"
-                        ))
-                    })?
-                    .to_canonical();
-                if ip.is_unspecified() {
-                    return Err(invalid(format_args!(
-                        "ip {value:?}: {}",
-                        AdvertisedAddressError::Unspecified
-                    )));
-                }
-                Ok(AdvertisedAddress::Ip(ip))
+                let ip = value.parse::<IpAddr>().map_err(|error| {
+                    if matches!(
+                        AdvertisedAddress::replica_host(value),
+                        Ok(AdvertisedAddress::Hostname(_))
+                    ) {
+                        invalid(format_args!("ip {value:?} is a DNS name. Use hostname"))
+                    } else {
+                        invalid(format_args!("ip {value:?}: {error}"))
+                    }
+                })?;
+                AdvertisedAddress::from_ip(ip)
+                    .map_err(|error| invalid(format_args!("ip {value:?}: {error}")))
             }
             (None, Some(value)) => {
                 let host = AdvertisedAddress::replica_host(value)

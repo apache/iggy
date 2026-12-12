@@ -54,10 +54,10 @@ pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
 pub use iggy_common::{
-    ActivateRelease, AdmitClusterNode, AdvertisedAddress, CancelClusterAdmission,
-    ClusterActivationBlocker, ClusterActivationBlockerReason, ClusterActivationStatus,
-    ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase, ClusterGroupMovement,
-    ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
+    ActivateRelease, AdmitClusterNode, AdvertisedAddress, AdvertisedAddressError,
+    CancelClusterAdmission, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
     ClusterMetadataTransition, ClusterMutation, ClusterNodeEndpoint, ClusterNodeId,
     ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
     ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
@@ -66,7 +66,7 @@ pub use iggy_common::{
     JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,
     MemberObservation, MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ReplicaEndpoint,
-    StorageIncarnation,
+    ReplicaEndpointError, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,

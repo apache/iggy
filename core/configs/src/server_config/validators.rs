@@ -25,7 +25,7 @@
 use super::COMPONENT;
 use super::cluster::STATE_CHUNK_HEADER_LEN;
 use super::partition::{CONCURRENT_SERVED_SEGMENTS, SEGMENT_SIZE_OVERSHOOT_BYTES};
-use super::server::ServerConfig;
+use super::server::{QUIC_ADDRESS, ServerConfig};
 use crate::common::http::HMAC_JWT_ALGORITHMS;
 use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
 use crate::{ConfigEnvMappings, ConfigurationError};
@@ -566,7 +566,7 @@ impl ServerConfig {
             // A DNS endpoint binds the wildcard. Detect collisions before a seed
             // can bind the admission to this disk.
             if let Some(replica) = &join_endpoint
-                && listener.key != "quic.address"
+                && listener.key != QUIC_ADDRESS
                 && bind.port() == replica.port()
                 && replica
                     .socket()

@@ -95,6 +95,10 @@ Set exactly one per node. Use `ip` for a literal IPv4 or IPv6 address and `hostn
 
 The server rejects unspecified addresses, names with ports or trailing dots, and numeric final labels. It validates the roster without DNS. Replica connections and HTTP relays resolve names on new connections using a bounded pool outside the shards. Temporary failures leave a replica disconnected until a retry. A DNS answer can change without rewriting the roster or restarting the dialer.
 
+Admission compares the canonical host spelling and port. It treats DNS names case-insensitively and normalizes IPv4-mapped IPv6 addresses. Two DNS aliases for the same listener still count as different names. Give each replica its own endpoint.
+
+On restart, a stored metadata formation takes precedence over the configured roster. The server logs a warning if the configured host differs. Editing the roster cannot rename a bound replica. You can change the DNS answer for its existing name.
+
 A pending lookup can span several reconnect periods while other peers keep retrying. Replica TCP dials share the remaining time across the returned addresses. When a name has multiple addresses, a new HTTP relay connection first checks TCP reachability within a two-second budget. The check sends no HTTP data. The relay uses the original hostname for TLS.
 
 A literal replica listener binds its IP. A DNS replica binds `0.0.0.0` or `::` according to the TCP listener's address family, on `ports.tcp_replica`. Restrict access to this port to cluster peers and enable `cluster.auth.enabled`. The server warns at startup if a wildcard replica listener has authentication disabled.

@@ -94,10 +94,11 @@ pub struct ClusterNodeEndpoint {
 }
 
 impl ClusterNodeEndpoint {
-    /// The logical replica endpoint, including DNS names.
+    /// The logical replica endpoint as recorded by the cluster. Replaying a
+    /// committed admission uses the same label rules on every node.
     #[must_use]
     pub fn replica_target(&self) -> Option<ReplicaEndpoint> {
-        ReplicaEndpoint::new(&self.ip, self.replica).ok()
+        ReplicaEndpoint::from_record(&self.ip, self.replica)
     }
 
     /// The replica plane address, `None` when `ip` is no literal IP or the

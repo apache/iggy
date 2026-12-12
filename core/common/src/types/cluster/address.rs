@@ -61,7 +61,10 @@ impl AdvertisedAddress {
     /// Canonicalize first, so the v4-mapped spellings of one address
     /// (`::ffff:10.0.0.1`, `::ffff:0.0.0.0`) are the same value as their v4
     /// form for both the comparison and the wildcard refusal.
-    const fn from_ip(ip: IpAddr) -> Result<Self, AdvertisedAddressError> {
+    ///
+    /// # Errors
+    /// Returns an error for an unspecified address.
+    pub const fn from_ip(ip: IpAddr) -> Result<Self, AdvertisedAddressError> {
         let ip = ip.to_canonical();
         if ip.is_unspecified() {
             return Err(AdvertisedAddressError::Unspecified);
@@ -149,90 +152,55 @@ impl fmt::Display for AdvertisedAddress {
 }
 
 /// Why a string is not a valid [`AdvertisedAddress`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdvertisedAddressError {
     /// The string is empty.
+    #[error("address cannot be empty")]
     Empty,
     /// The address is the unspecified address (`0.0.0.0` or `::`).
+    #[error("address is unspecified. Declare a routable address")]
     Unspecified,
     /// The string carries a port.
+    #[error("address must not include a port")]
     PortNotAllowed,
     /// Only digits and dots, but not a valid IPv4 address.
+    #[error("address consists only of digits and dots but is not a valid IPv4 address")]
     MalformedIpv4,
     /// Contains `:`, but is not a valid IPv6 address.
+    #[error(
+        "address contains ':' but is not a valid IPv6 address, and ':' cannot appear in a hostname"
+    )]
     MalformedIpv6,
     /// The hostname is longer than 253 characters.
+    #[error("hostname is {length} characters long. The limit is {MAX_HOSTNAME_LEN}")]
     HostnameTooLong {
         /// Length of the hostname in characters.
         length: usize,
     },
-    /// The hostname has an empty label: a leading, trailing or doubled dot.
+    /// The hostname has an empty label.
+    #[error("hostname contains an empty label (leading, trailing, or doubled dot)")]
     EmptyLabel,
     /// A label of the hostname is longer than 63 characters.
+    #[error("hostname label '{label}' exceeds {MAX_HOSTNAME_LABEL_LEN} characters")]
     LabelTooLong {
         /// The label that is too long.
         label: String,
     },
     /// A label of the hostname starts or ends with a hyphen.
+    #[error("hostname label '{label}' cannot start or end with a hyphen")]
     LabelHyphen {
         /// The label with the hyphen.
         label: String,
     },
-    /// The hostname has a character other than an ASCII letter, a digit, `-`
-    /// or `.`.
+    /// The hostname contains a character outside the DNS label alphabet.
+    #[error(
+        "character '{character}' is not allowed in a hostname (use ASCII letters, digits, '-' and '.')"
+    )]
     InvalidCharacter {
         /// The character that is not allowed.
         character: char,
     },
 }
-
-impl fmt::Display for AdvertisedAddressError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => write!(formatter, "address cannot be empty"),
-            Self::Unspecified => write!(
-                formatter,
-                "address is the unspecified address, which tells a client which interfaces this \
-                 node accepts on rather than where to reach it; declare a routable address"
-            ),
-            Self::PortNotAllowed => write!(
-                formatter,
-                "address must not include a port; each transport's port comes from its own \
-                 listener address in single-node mode and from cluster.nodes.ports in a cluster"
-            ),
-            Self::MalformedIpv4 => write!(
-                formatter,
-                "address consists only of digits and dots but is not a valid IPv4 address"
-            ),
-            Self::MalformedIpv6 => write!(
-                formatter,
-                "address contains ':' but is not a valid IPv6 address, and ':' cannot appear in a hostname"
-            ),
-            Self::HostnameTooLong { length } => write!(
-                formatter,
-                "hostname is {length} characters long; the limit is {MAX_HOSTNAME_LEN}"
-            ),
-            Self::EmptyLabel => write!(
-                formatter,
-                "hostname contains an empty label (leading, trailing, or doubled dot)"
-            ),
-            Self::LabelTooLong { label } => write!(
-                formatter,
-                "hostname label '{label}' exceeds {MAX_HOSTNAME_LABEL_LEN} characters"
-            ),
-            Self::LabelHyphen { label } => write!(
-                formatter,
-                "hostname label '{label}' cannot start or end with a hyphen"
-            ),
-            Self::InvalidCharacter { character } => write!(
-                formatter,
-                "character '{character}' is not allowed in a hostname (allowed: ASCII letters, digits, '-', '.')"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AdvertisedAddressError {}
 
 /// An unresolved replica or internal HTTP destination. Equality is independent of DNS.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -250,11 +218,16 @@ pub enum ReplicaEndpointError {
     /// The port is missing, invalid or zero.
     #[error("expected host:port or [IPv6]:port with a nonzero port")]
     InvalidPort,
+    /// Scope IDs identify a local interface and cannot identify one on another node.
+    #[error("replica endpoints cannot carry IPv6 scope ID {0}")]
+    ScopeId(u32),
     /// TLS or URL parsing could interpret this name differently.
     #[error("hostname '{0}' has a numeric final label that URL parsers can interpret as IPv4")]
     NumericSuffix(String),
     /// The URL parser would refuse or rewrite the hostname.
-    #[error("hostname '{0}' is not a valid URL domain")]
+    #[error(
+        "hostname '{0}' cannot be used in a URL. Check the IDNA encoding of labels starting with xn--"
+    )]
     InvalidDomain(String),
 }
 
@@ -264,6 +237,18 @@ impl AdvertisedAddress {
     /// # Errors
     /// Rejects invalid hosts and names with ambiguous numeric suffixes.
     pub fn replica_host(text: &str) -> Result<Self, ReplicaEndpointError> {
+        let host = Self::recorded_host(text)?;
+        if let Self::Hostname(name) = &host
+            && !matches!(url::Host::parse(name), Ok(url::Host::Domain(domain)) if domain == *name)
+        {
+            return Err(ReplicaEndpointError::InvalidDomain(text.to_owned()));
+        }
+        Ok(host)
+    }
+
+    // Apply and snapshot restore must agree across versions of the URL parser's
+    // IDNA tables. Configuration and the admission rewrite check URL suitability.
+    fn recorded_host(text: &str) -> Result<Self, ReplicaEndpointError> {
         let host = text.parse::<Self>()?;
         if let Self::Hostname(name) = &host {
             let last = name.rsplit('.').next().unwrap_or_default();
@@ -274,15 +259,22 @@ impl AdvertisedAddress {
             {
                 return Err(ReplicaEndpointError::NumericSuffix(text.to_owned()));
             }
-            if !matches!(url::Host::parse(name), Ok(url::Host::Domain(domain)) if domain == *name) {
-                return Err(ReplicaEndpointError::InvalidDomain(text.to_owned()));
-            }
         }
         Ok(host)
     }
 }
 
 impl ReplicaEndpoint {
+    pub(super) fn from_record(host: &str, port: u16) -> Option<Self> {
+        if port == 0 {
+            return None;
+        }
+        Some(Self {
+            host: AdvertisedAddress::recorded_host(host).ok()?,
+            port,
+        })
+    }
+
     /// Validate a bare host and a separately configured port.
     ///
     /// # Errors
@@ -323,6 +315,11 @@ impl TryFrom<SocketAddr> for ReplicaEndpoint {
     type Error = ReplicaEndpointError;
 
     fn try_from(address: SocketAddr) -> Result<Self, Self::Error> {
+        if let SocketAddr::V6(v6) = address
+            && v6.scope_id() != 0
+        {
+            return Err(ReplicaEndpointError::ScopeId(v6.scope_id()));
+        }
         if address.port() == 0 {
             return Err(ReplicaEndpointError::InvalidPort);
         }
@@ -359,6 +356,49 @@ impl fmt::Display for ReplicaEndpoint {
         match self.socket() {
             Some(socket) => socket.fmt(formatter),
             None => write!(formatter, "{}:{}", self.host, self.port),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_ipv6_cannot_lose_its_interface_in_a_replica_endpoint() {
+        let text = "[fe80::1%3]:9090";
+        let socket = text.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            ReplicaEndpoint::try_from(socket),
+            Err(ReplicaEndpointError::ScopeId(3))
+        );
+        assert_eq!(
+            text.parse::<ReplicaEndpoint>(),
+            Err(ReplicaEndpointError::ScopeId(3))
+        );
+        assert_eq!(
+            "[fe80::1]:9090"
+                .parse::<ReplicaEndpoint>()
+                .unwrap()
+                .to_string(),
+            "[fe80::1]:9090"
+        );
+    }
+
+    #[test]
+    fn replay_uses_stable_label_rules_after_the_admission_gate() {
+        assert!(matches!(
+            ReplicaEndpoint::new("xn--0.pt", 9090),
+            Err(ReplicaEndpointError::InvalidDomain(_))
+        ));
+        assert_eq!(
+            ReplicaEndpoint::from_record("XN--0.pt", 9090)
+                .unwrap()
+                .to_string(),
+            "xn--0.pt:9090"
+        );
+        for invalid in ["bad..name", "host.123", "host.0x12", "0.0.0.0"] {
+            assert!(ReplicaEndpoint::from_record(invalid, 9090).is_none());
         }
     }
 }

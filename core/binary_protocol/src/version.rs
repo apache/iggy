@@ -233,6 +233,7 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// Reconfigured voters also carry released slots. Revision 14 cannot read them.
 /// It rejects DNS hosts when applying an `AdmitNode` prepare or restoring
 /// an admission from a format 26 metadata snapshot.
+/// Applying an admission stores a canonical IP or lowercase hostname in `ip`.
 pub const REPLICA_WIRE_REVISION: u32 = 15;
 
 /// Oldest protocol version this build accepts at login.
