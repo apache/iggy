@@ -22,7 +22,7 @@ import Foundation
 // feature or `all`; `BDD_SCENARIOS_DIR` points at the feature files and
 // defaults to the repository's bdd/scenarios.
 let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
-    ("deferred_polling", DeferredPollingSteps.register),
+    ("deferred_polling", DeferredPollingSteps.register)
 ]
 
 let selected = ProcessInfo.processInfo.environment["BDD_FEATURE"].flatMap { $0.isEmpty || $0 == "all" ? nil : $0 }
