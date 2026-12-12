@@ -338,6 +338,14 @@ To inspect release activation, run `iggy cluster operation --operation-id 42` wi
 
 Manage consumer groups of a topic. Subcommands: `create`, `delete`, `get`, `list`.
 
+`consumer-group get` lists each partition, its assigned member, current and stored offsets, and lag.
+Lag is the current offset minus the last consumed offset, with a minimum of zero.
+If the group has no stored offset, the stored offset column shows `-` and lag is the partition's reported message count.
+An unassigned partition shows `-` in the member column.
+
+The CLI reads assignments, partition statistics and offsets separately. Statistics can trail recent writes.
+If an offset read fails or times out, the CLI prints `error` in that row's offset and lag columns, prints the other rows and exits with a nonzero status.
+
 ```bash
 # Server assigns the group ID
 iggy consumer-group create dev events reporting
