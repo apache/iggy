@@ -176,10 +176,7 @@ func (c *ChangePassword) Code() Code {
 }
 
 func (c *ChangePassword) MarshalBinary() ([]byte, error) {
-	if len(c.CurrentPassword) > maxPasswordLength {
-		return nil, ierror.ErrInvalidPassword
-	}
-	if len(c.NewPassword) > maxPasswordLength {
+	if len(c.CurrentPassword) > maxPasswordLength || len(c.NewPassword) > maxPasswordLength {
 		return nil, ierror.ErrInvalidPassword
 	}
 	userIdBytes, err := c.UserID.MarshalBinary()

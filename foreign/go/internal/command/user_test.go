@@ -288,16 +288,19 @@ func TestChangePasswordMarshalBinary(t *testing.T) {
 	}
 }
 
-func TestSerialize_CreateUser_RejectsOversizedFields(t *testing.T) {
+func TestSerialize_CreateUser_FieldLengths(t *testing.T) {
+	username := strings.Repeat("ü", 25)
+	password := strings.Repeat("é", 50)
 	cases := []struct {
 		name     string
 		username string
 		password string
 		wantErr  error
 	}{
-		{"username over 50", strings.Repeat("u", 51), "secret", ierror.ErrInvalidUsername},
+		{"50-byte username and 100-byte password", username, password, nil},
+		{"username over 50", username + "u", "secret", ierror.ErrInvalidUsername},
 		{"username over u8 prefix", strings.Repeat("u", 256), "secret", ierror.ErrInvalidUsername},
-		{"password over 100", "user", strings.Repeat("p", 101), ierror.ErrInvalidPassword},
+		{"password over 100", "user", password + "p", ierror.ErrInvalidPassword},
 		{"password over u8 prefix", "user", strings.Repeat("p", 256), ierror.ErrInvalidPassword},
 	}
 	for _, tc := range cases {
@@ -310,20 +313,23 @@ func TestSerialize_CreateUser_RejectsOversizedFields(t *testing.T) {
 	}
 }
 
-func TestSerialize_ChangePassword_RejectsOversizedFields(t *testing.T) {
+func TestSerialize_ChangePassword_FieldLengths(t *testing.T) {
 	userID, err := iggcon.NewIdentifier(uint32(1))
 	if err != nil {
 		t.Fatal(err)
 	}
+	current := strings.Repeat("é", 50)
+	newPass := strings.Repeat("ñ", 50)
 	cases := []struct {
 		name    string
 		current string
 		newPass string
 		wantErr error
 	}{
-		{"current over 100", strings.Repeat("c", 101), "newpass", ierror.ErrInvalidPassword},
+		{"100-byte current and new passwords", current, newPass, nil},
+		{"current over 100", current + "c", "newpass", ierror.ErrInvalidPassword},
 		{"current over u8 prefix", strings.Repeat("c", 256), "newpass", ierror.ErrInvalidPassword},
-		{"new over 100", "oldpass", strings.Repeat("n", 101), ierror.ErrInvalidPassword},
+		{"new over 100", "oldpass", newPass + "n", ierror.ErrInvalidPassword},
 		{"new over u8 prefix", "oldpass", strings.Repeat("n", 256), ierror.ErrInvalidPassword},
 	}
 	for _, tc := range cases {
