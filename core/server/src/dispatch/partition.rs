@@ -75,7 +75,7 @@ use metadata::impls::metadata::{
     build_truncate_partition_client_message_with_identifiers,
 };
 use metadata::permissioner::Permissioner;
-use metadata::stm::stream::{PollMetadata, TruncatePartitionRequest};
+use metadata::stm::stream::{PollMetadata, PollTarget, TruncatePartitionRequest};
 use partitions::{PollingArgs, PollingConsumer};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -753,15 +753,10 @@ where
     {
         return progress_key(shard, message).map(ProgressKeys::One);
     }
-    let fetch = FetchMessagesRequest::decode_from(request.body()).ok()?;
-    if !fetch.auto_commit
-        && fetch
-            .targets
-            .iter()
-            .all(|target| target.strategy.kind != WirePollingStrategy::next().kind)
-    {
+    if !FetchMessagesRequest::peek_progress(request.body())? {
         return None;
     }
+    let fetch = FetchMessagesRequest::decode_from(request.body()).ok()?;
     // The targets share the stream, the topic and the consumer, so one
     // resolution names them all.
     let (namespace, _, consumer_target) = resolve_consumer_offset_request(
@@ -775,6 +770,9 @@ where
     )
     .ok()?;
     let (kind, consumer_id) = progress_consumer(&consumer_target)?;
+    if fetch.targets.len() == 1 {
+        return Some(ProgressKeys::One((namespace.inner(), kind, consumer_id)));
+    }
     // A wire partition id can be out of range, where `IggyNamespace::new`
     // panics. Such a fetch fails in its handler before any read, so it needs
     // no lane.
@@ -966,17 +964,9 @@ pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
         send_non_replicated_deny(shard, request, origin, status).await;
         return;
     }
-    let (body, channel) = match resolve_poll_request(shard, &wire, consumer_client_id) {
-        Ok(resolved) => {
-            match read_polled_messages(
-                shard,
-                origin,
-                request,
-                resolved,
-                attachment,
-                consumer_client_id,
-            )
-            .await
+    let (body, channel) = match resolve_binary_poll(shard, &wire, consumer_client_id) {
+        Ok((resolved, metadata)) => {
+            match read_polled_messages(shard, origin, request, resolved, attachment, metadata).await
             {
                 Ok(reply) => {
                     send_host_frame(shard, origin, reply, FrameChannel::Reply, "poll_messages")
@@ -1000,6 +990,10 @@ pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
                 "poll_messages fenced; replying re-sync sentinel"
             );
             empty_poll_fallback(RESYNC_REQUIRED_PARTITION_SENTINEL)
+        }
+        Err(error @ IggyError::TransientNotAccepted) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+            return;
         }
         // Everything else the resolve rejects is a permanent client error: an
         // unresolved stream, topic, or partition, a polling strategy or
@@ -1044,9 +1038,8 @@ where
     ) {
         return Err(IggyError::from_code(status));
     }
-    let (namespace, partition_id, consumer, args) =
-        resolve_poll_request(shard, &wire.poll, consumer_client_id)?;
-    let metadata = consumer_poll_metadata(shard, namespace, consumer, consumer_client_id)?;
+    let ((namespace, partition_id, consumer, args), metadata) =
+        resolve_binary_poll(shard, &wire.poll, consumer_client_id)?;
     let local = metadata.context(current_metadata_commit(shard));
     fence_poll_context(
         PartitionContext {
@@ -1078,12 +1071,11 @@ where
     Ok((namespace, partition_id, request))
 }
 
-fn consumer_poll_metadata<B, MJ, S, SB>(
+fn resolve_binary_poll<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    namespace: IggyNamespace,
-    consumer: PollingConsumer,
-    consumer_client_id: u128,
-) -> Result<PollMetadata, IggyError>
+    wire: &PollMessagesRequest,
+    client_id: u128,
+) -> Result<(DecodedPollRequest, PollMetadata), IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1091,17 +1083,77 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let group_id = match consumer {
-        PollingConsumer::ConsumerGroup(group, _) => Some(group as u64),
-        PollingConsumer::Consumer(..) => None,
+    if wire.consumer.kind == KIND_EXTERNAL_GROUP {
+        return Err(IggyError::FeatureUnavailable);
+    }
+    let strategy = polling_strategy_from_wire(&wire.strategy)?;
+    let args = PollingArgs::new(strategy, wire.count, wire.auto_commit);
+    let group = (wire.consumer.kind == KIND_CONSUMER_GROUP).then_some(&wire.consumer.id);
+    let partition_id = if group.is_some() {
+        wire.partition_id.ok_or(IggyError::InvalidIdentifier)?
+    } else {
+        wire.partition_id.unwrap_or(0)
     };
-    shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .poll_metadata(namespace, group_id, consumer_client_id)
-        .ok_or(IggyError::TransientNotAccepted)
+    let (group_id, target) = shard.plane.metadata().mux_stm.streams().poll_target(
+        &wire.stream_id,
+        &wire.topic_id,
+        group,
+        client_id,
+        partition_id,
+    );
+    let (namespace, metadata) = resolve_poll_target(
+        shard,
+        &wire.stream_id,
+        &wire.topic_id,
+        client_id,
+        partition_id,
+        target,
+    )?;
+    let consumer = if let Some(id) = group_id {
+        PollingConsumer::ConsumerGroup(
+            usize::try_from(id).map_err(|_| IggyError::InvalidIdentifier)?,
+            partition_id as usize,
+        )
+    } else {
+        polling_consumer_from_wire(&wire.consumer, partition_id)?
+    };
+    Ok(((namespace, partition_id, consumer, args), metadata))
+}
+
+pub(super) fn resolve_poll_target<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    stream_id: &WireIdentifier,
+    topic_id: &WireIdentifier,
+    client_id: u128,
+    partition_id: u32,
+    target: PollTarget,
+) -> Result<(IggyNamespace, PollMetadata), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    match target {
+        PollTarget::Pollable {
+            namespace,
+            metadata,
+        } => Ok((namespace, metadata)),
+        PollTarget::NotOwned => Err(IggyError::ConsumerGroupPartitionNotOwned(
+            client_id,
+            partition_id,
+        )),
+        // The typed error names the level that is missing. The
+        // partition can appear between the two reads.
+        PollTarget::NotFound => {
+            Err(
+                resolve_partition_namespace(shard, stream_id, topic_id, Some(partition_id))
+                    .map_or_else(|error| error, |_| IggyError::TransientNotAccepted),
+            )
+        }
+        PollTarget::Unavailable => Err(IggyError::TransientNotAccepted),
+    }
 }
 
 pub(super) async fn read_deferred_poll<B, MJ, S, SB>(
@@ -1188,7 +1240,7 @@ async fn read_polled_messages<B, MJ, S, SB>(
     request: &Message<RoutedRequestHeader>,
     (namespace, partition_id, consumer, args): DecodedPollRequest,
     attachment: &SessionAttachment,
-    consumer_client_id: u128,
+    metadata: PollMetadata,
 ) -> Result<BusMessage, ReadPolledMessagesError>
 where
     B: ShellBus,
@@ -1198,8 +1250,7 @@ where
     SB: SuperblockStore + 'static,
 {
     let transport_client_id = origin.id;
-    let metadata = consumer_poll_metadata(shard, namespace, consumer, consumer_client_id)
-        .map_err(ReadPolledMessagesError::Rejected)?;
+    let consumer_client_id = metadata.client_id();
     let header = request.header();
     let local = metadata.context(current_metadata_commit(shard));
     // A group poll with owner 0 captured no owner. The primary then serves
