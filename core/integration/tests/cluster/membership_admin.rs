@@ -18,6 +18,7 @@
 use super::crash_recovery_corruption::stderr_is_captured;
 #[cfg(target_os = "linux")]
 use super::metadata_membership::refused_boot;
+use super::metadata_membership::{await_voters, create_stream, logged_in, promote};
 use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
@@ -305,12 +306,41 @@ async fn given_an_admitted_node_when_booting_and_restarting_should_follow_metada
         cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
     )
 )]
-async fn given_one_voter_when_a_learner_joins_should_replicate_root_before_login(
+async fn given_one_voter_when_promoting_a_learner_should_recover_the_last_acknowledged_create(
     harness: &mut TestHarness,
 ) {
     let learner = boot_bound_learner(harness).await;
     let page = await_learner_revision(harness, learner.node, learner.revision).await;
     assert_eq!(page.observation.observer, learner.committed.node_id);
+    harness
+        .node_mut(learner.node)
+        .remove_env("IGGY_CLUSTER_JOIN_SECRET");
+    drop(learner);
+    let primary = logged_in(harness, 0).await;
+    promote(&primary, &[1], 0).await;
+    let voters = [0, 1];
+    await_voters(&primary, &voters).await;
+    let name = "last-before-restart";
+    create_stream(&primary, name).await;
+    drop(primary);
+    harness
+        .restart_cluster()
+        .await
+        .expect("restart both voters");
+
+    let stream = Identifier::named(name).expect("stream name");
+    for voter in voters {
+        let client = logged_in(harness, usize::from(voter)).await;
+        await_voters(&client, &voters).await;
+        assert!(
+            client
+                .get_stream(&stream)
+                .await
+                .expect("read recovered metadata")
+                .is_some(),
+            "voter {voter} lost the last acknowledged create"
+        );
+    }
 }
 
 /// A full stop leaves the admission in metadata and the binding on the

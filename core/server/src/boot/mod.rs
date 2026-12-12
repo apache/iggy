@@ -1297,7 +1297,8 @@ async fn recover_owner_metadata(
     // metadata recovery reads anything it holds.
     let stored_identity =
         storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
-    let verify_storage = topology.replica_count > 1 && topology.admission.is_none();
+    let verify_storage = topology.admission.is_none()
+        && recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
     if verify_storage {
         record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
     }
@@ -1308,9 +1309,7 @@ async fn recover_owner_metadata(
     };
     let recovery_identity = metadata_recovery_identity(
         replica_identity,
-        stored_identity.map_or(StorageIncarnation::UNBOUND, |stored| {
-            stored.storage_incarnation
-        }),
+        stored_identity.map_or(StorageIncarnation::UNBOUND, |id| id.storage_incarnation),
         recorded.cloned(),
         topology.admission.as_ref(),
     )?;

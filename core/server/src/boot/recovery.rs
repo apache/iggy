@@ -998,7 +998,6 @@ pub(in crate::boot) fn restore_metadata_consensus(
     bus: Rc<IggyMessageBus>,
 ) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
     let journal = &owner.journal;
-    let replica_count = topology.replica_count;
     let recovered_state = &owner.recovered_state;
     let snapshot_floor = owner
         .snapshot
@@ -1013,15 +1012,6 @@ pub(in crate::boot) fn restore_metadata_consensus(
     let prepare_queue_depth = config.metadata.prepare_queue_depth;
 
     let last_header = journal_head(journal, owner.last_journaled_op);
-    // Every multi-voter group probes before voting. Only a singleton can
-    // initialize locally because it has no peer to ask.
-    let join = if replica_count > 1 {
-        JoinMode::ProbeAsBackup {
-            await_state_transfer: true,
-        }
-    } else {
-        JoinMode::Init
-    };
     let timers = consensus_timers(config);
     // Request queue keeps the stock 2x ratio over the prepare queue
     // (32 -> 64 at defaults): buffered requests are cheap relative to
@@ -1055,7 +1045,7 @@ pub(in crate::boot) fn restore_metadata_consensus(
         // guard treats as set. The deterministic simulator overrides this
         // with a seed-derived value bumped per restart.
         incarnation: Some(rand::random::<u128>() | 1),
-        join,
+        join: metadata_voter_join(topology.replica_count),
     };
     let retired_nodes = bus.retired_nodes();
     if !matches!(owner.metadata_role, MetadataRestore::Static) {
@@ -1089,18 +1079,9 @@ pub(in crate::boot) fn restore_metadata_consensus(
         last_header.map_or((snapshot_floor, 0), |header| (header.op, header.checksum)),
         recovered_state.as_ref(),
     );
-    // A SOLO replica's durable journal head IS its commit point: quorum is
-    // 1-of-1, so an entry commits the instant it is durable, and the acks
-    // the cluster ceremony below would wait on cannot topologically exist.
-    // The embedded watermark is structurally one op stale (the commit point
-    // is only ever written down inside the NEXT entry), so trusting it solo
-    // manufactures an "uncommitted" suffix that provably committed and
-    // wedges the recovery barrier forever.
-    let commit_watermark = if replica_count == 1 && !consensus.is_learner() {
-        restored_op
-    } else {
-        commit_watermark
-    };
+    // Replay already applies the entire journal for a singleton. After
+    // promotion the original roster can still have one entry, but the
+    // journal head may be ahead of what the state machine applied.
     // The commit point is restored from the WAL's embedded watermark (each
     // journaled prepare carries the primary's commit at send time), NOT from
     // the journal head: journaled does not imply committed, and claiming
@@ -1323,9 +1304,22 @@ fn restore_metadata_group(
             metadata_group,
             bus,
             pipeline,
-            restore,
+            VsrRestore {
+                join: metadata_voter_join(configuration.members().len()),
+                ..restore
+            },
         )
         .map_err(|source| ServerError::MetadataRole { node: slot, source })
+    }
+}
+
+const fn metadata_voter_join(voters: u8) -> JoinMode {
+    if voters == 1 {
+        JoinMode::Init
+    } else {
+        JoinMode::ProbeAsBackup {
+            await_state_transfer: true,
+        }
     }
 }
 

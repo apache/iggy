@@ -249,6 +249,7 @@ fn acceptance(
     endpoint: ReplicaEndpoint,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
+    let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
             slot: admission.slot.get(),
@@ -260,7 +261,7 @@ fn acceptance(
         .chain(
             static_members
                 .iter()
-                .filter(|member| state.released_slots() & (1 << member.slot) == 0)
+                .filter(|member| released_slots & (1 << member.slot) == 0)
                 .cloned(),
         )
         .filter(|member| member.slot != joiner_slot)
@@ -288,7 +289,7 @@ fn acceptance(
             })
             .collect::<Option<Vec<_>>>()?;
         Some(JoinVoters {
-            released_slots: state.released_slots(),
+            released_slots,
             formation: formation?.to_vec(),
             epoch: group.epoch,
             members: voters,

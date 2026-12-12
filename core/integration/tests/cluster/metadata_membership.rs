@@ -1029,7 +1029,7 @@ async fn read_operation(client: &TcpClient, operation_id: u64) -> ClusterOperati
         .expect("read the operation")
 }
 
-async fn create_stream(client: &TcpClient, name: &str) {
+pub(super) async fn create_stream(client: &TcpClient, name: &str) {
     let deadline = Instant::now() + BUDGET;
     loop {
         match client
