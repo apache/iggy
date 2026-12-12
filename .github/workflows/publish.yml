@@ -79,7 +79,7 @@ concurrency:
 jobs:
   validate:
     name: Validate inputs
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     outputs:
       commit: ${{ steps.resolve.outputs.commit }}
       has_targets: ${{ steps.check.outputs.has_targets }}
@@ -159,7 +159,7 @@ jobs:
   validate-licenses:
     name: Validate third-party licenses (release gate)
     needs: validate
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     # Re-runs the same per-artifact validation that pre-merge enforces,
     # against the resolved release commit. Tags can point at commits
     # older than the pre-merge gate, or be created via direct push that
@@ -176,7 +176,7 @@ jobs:
     name: Build publish plan
     needs: [validate, validate-licenses]
     if: needs.validate.outputs.has_targets == 'true'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     outputs:
       targets: ${{ steps.mk.outputs.targets }}
       crates: ${{ steps.mk.outputs.crates }}
@@ -193,8 +193,8 @@ jobs:
         run: |
           # Download the copy script from master branch
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - uses: actions/checkout@v7.0.1
@@ -205,12 +205,12 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           # Save latest files from master (including config)
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
           # Apply them to current checkout
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Load publish config
         id: cfg
@@ -218,9 +218,11 @@ jobs:
           if ! command -v yq &> /dev/null; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            wget -qO /tmp/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /tmp/yq" | sha256sum -c - || exit 1
-            chmod +x /tmp/yq && sudo mv /tmp/yq /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            wget -qO "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            export PATH="${RUNNER_TEMP}/bin:$PATH"
           fi
           echo "components_b64=$(yq -o=json -I=0 '.components' .github/config/publish.yml | base64 -w0)" >> "$GITHUB_OUTPUT"
 
@@ -377,14 +379,14 @@ jobs:
     name: Existing tags
     needs: [validate, plan]
     if: needs.validate.outputs.has_targets == 'true' && fromJson(needs.plan.outputs.targets).include[0].key != 'noop'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     steps:
       - name: Download latest copy script from master
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
@@ -398,19 +400,21 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Setup yq
         run: |
           YQ_VERSION="v4.47.1"
           YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-          echo "${YQ_CHECKSUM}  /usr/local/bin/yq" | sha256sum -c - || exit 1
-          sudo chmod +x /usr/local/bin/yq
+          mkdir -p "${RUNNER_TEMP}/bin"
+          wget -qO "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+          echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+          chmod +x "${RUNNER_TEMP}/bin/yq"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: Check for existing tags
         run: |
@@ -686,8 +690,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
@@ -699,11 +703,11 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       # A cold resolve is what a consumer gets, so this build reads no cache.
       - name: Setup Swift
@@ -744,7 +748,7 @@ jobs:
       fromJson(needs.plan.outputs.docker_matrix).include[0].key != 'noop' &&
       (needs.build-python-wheels.result == 'success' || needs.build-python-wheels.result == 'skipped') &&
       (needs.publish-rust-crates.result == 'success' || needs.publish-rust-crates.result == 'skipped')
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-26.04' && !(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && fromJSON('["self-hosted", "asf-infra-public-runner"]') || matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -757,8 +761,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
@@ -772,13 +776,13 @@ jobs:
         env:
           DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts \
             "$DOCKERFILE" \
             "$DOCKERFILE.dockerignore"
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Ensure version extractor is executable
         run: |
@@ -836,7 +840,7 @@ jobs:
       fromJson(needs.plan.outputs.docker_components).include[0].key != 'noop' &&
       (needs.publish-docker.result == 'success' || needs.publish-docker.result == 'failure') &&
       inputs.dry_run == false
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.docker_components) }}
@@ -848,8 +852,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - uses: actions/checkout@v7.0.1
@@ -865,11 +869,11 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Ensure version extractor is executable
         run: |
@@ -1042,7 +1046,7 @@ jobs:
       (needs.build-python-wheels.result == 'success' || needs.build-python-wheels.result == 'skipped') &&
       (needs.build-swift-package.result == 'success' || needs.build-swift-package.result == 'skipped') &&
       (needs.publish-rust-crates.result == 'success' || needs.publish-rust-crates.result == 'skipped')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     permissions:
       contents: write
       id-token: write
@@ -1060,8 +1064,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout at commit
@@ -1075,11 +1079,11 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Ensure version extractor is executable
         run: |
@@ -1359,14 +1363,14 @@ jobs:
         publish,
       ]
     if: ${{ !cancelled() && needs.validate.outputs.has_targets == 'true' }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     steps:
       - name: Download latest copy script from master
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - uses: actions/checkout@v7.0.1
@@ -1376,11 +1380,11 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Ensure version extractor is executable
         run: |
@@ -1563,7 +1567,7 @@ jobs:
         summary,
       ]
     if: failure() && inputs.dry_run == false
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     steps:
       - name: Notify failure
         run: |

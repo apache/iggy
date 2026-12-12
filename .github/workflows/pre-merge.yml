@@ -18,6 +18,15 @@
 # PR gate: detects changed components, builds test matrices, and runs
 # lint/test/build/BDD/examples jobs only for affected languages.
 # All jobs must pass before merge.
+#
+# Linux x86_64 jobs in every workflow run on the self-hosted runner that ASF
+# Infra manages, because jobs on the shared GitHub-hosted pool of the ASF
+# often wait half an hour for a runner (INFRA-28560). A pull request from a
+# fork keeps the GitHub-hosted label, so code from outside the repository
+# never runs on the shared Infra machine. macOS, Windows and ARM jobs stay on
+# GitHub-hosted runners, and so do the PHP and Swift jobs: the Infra runner
+# has Ubuntu 24.04, which ships neither PHP 8.5 nor the libraries of the Swift
+# toolchain built for Ubuntu 26.04.
 
 name: Pre-merge
 on:
@@ -226,7 +235,7 @@ jobs:
 
   # Final status check
   finalize_pr:
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-bdd, test-examples, test-docs, test-other]
     if: ${{ !cancelled() }}

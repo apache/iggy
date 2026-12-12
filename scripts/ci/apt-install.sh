@@ -62,6 +62,28 @@ case "${1:-}" in
     ;;
 esac
 
+# Skip the packages the host already has. A self-hosted runner without sudo
+# then passes when its image ships everything, and a hosted runner saves the
+# index update when nothing is missing.
+options=()
+missing=()
+for arg in "$@"; do
+  if [[ "$arg" == -* ]]; then
+    options+=("$arg")
+  elif [[ "$(dpkg-query -W -f='${Status}' "$arg" 2>/dev/null)" != 'install ok installed' ]]; then
+    missing+=("$arg")
+  fi
+done
+if [ "${#missing[@]}" -eq 0 ]; then
+  echo "All requested packages are already installed"
+  exit 0
+fi
+if ! sudo -n true 2>/dev/null; then
+  echo "::error::Missing packages ${missing[*]}, and this runner has no sudo to install them"
+  exit 1
+fi
+set -- "${options[@]}" "${missing[@]}"
+
 update_timeout="${APT_UPDATE_TIMEOUT:-60}"
 update_attempts="${APT_UPDATE_ATTEMPTS:-2}"
 download_first_timeout="${APT_DOWNLOAD_FIRST_TIMEOUT:-20}"

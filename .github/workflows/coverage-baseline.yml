@@ -57,7 +57,7 @@ jobs:
     # cache warms only make sense for master. Skipping detect skips every
     # downstream job.
     if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.affected.outputs.rust }}
@@ -88,7 +88,7 @@ jobs:
   replay:
     name: Replay pull request coverage
     needs: detect
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     continue-on-error: true
     permissions:
@@ -129,7 +129,7 @@ jobs:
     name: Replay ${{ matrix.flag }}
     needs: replay
     if: needs.replay.outputs.flags != '' && needs.replay.outputs.flags != '[]'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     continue-on-error: true
     outputs:
@@ -193,7 +193,7 @@ jobs:
     name: Select baseline tests
     needs: [detect, replay-upload]
     if: ${{ !cancelled() && needs.detect.result == 'success' }}
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     outputs:
       tests: ${{ steps.select.outputs.tests }}
@@ -275,7 +275,7 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'rust-bdd')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -293,7 +293,7 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'java')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -340,13 +340,16 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'csharp')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6.1.0
+        # Self-hosted runners have no sudo to write /usr/share/dotnet.
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.environment == 'self-hosted' && format('{0}/dotnet', runner.temp) || '' }}
         with:
           dotnet-version: |
             8.0.x
@@ -432,7 +435,7 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'python')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -471,6 +474,14 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.11"
+
+      # CPython from actions/python-versions records /opt/hostedtoolcache as
+      # its library directory, and PyO3 links tests against that path. A
+      # self-hosted runner keeps its tool cache elsewhere.
+      - name: Point the linker at the Python library
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2.90.12
@@ -586,7 +597,7 @@ jobs:
       !cancelled() && needs.runtime.result == 'success' &&
       (contains(fromJSON(needs.fallback.outputs.tests), 'node') ||
        contains(fromJSON(needs.fallback.outputs.tests), 'node-e2e'))
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -659,7 +670,7 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'go')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -747,7 +758,7 @@ jobs:
     if: >-
       !cancelled() && needs.runtime.result == 'success' &&
       contains(fromJSON(needs.fallback.outputs.tests), 'cpp')
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1

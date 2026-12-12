@@ -716,7 +716,9 @@ components:
       - "gateways/kafka/Dockerfile"
       - "gateways/kafka/Dockerfile.dockerignore"
       - "scripts/ci/setup-helm-smoke-cluster.sh"
+      - "scripts/ci/setup-helm-tools.sh"
       - "scripts/ci/test-helm.sh"
+      - ".github/actions/utils/setup-helm-tools/**"
     tasks: ["validate", "smoke"]
 
   rust-bench-dashboard:

@@ -31,7 +31,7 @@ permissions: {}
 jobs:
   miri:
     name: miri-nightly
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
     if: ${{ !cancelled() && needs.miri.result != 'success' }}
     # Two reports at once would both find no open issue and open one each.
     concurrency: miri-nightly-report
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     permissions:
       issues: write

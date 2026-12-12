@@ -63,6 +63,14 @@ runs:
       with:
         python-version: "3.11"
 
+    # CPython from actions/python-versions records /opt/hostedtoolcache as
+    # its library directory, and PyO3 links tests against that path. A
+    # self-hosted runner keeps its tool cache elsewhere.
+    - name: Point the linker at the Python library
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
+
     - name: Install cargo-llvm-cov
       if: inputs.task == 'test'
       uses: taiki-e/install-action@v2

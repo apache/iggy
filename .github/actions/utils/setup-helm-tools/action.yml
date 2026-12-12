@@ -16,7 +16,7 @@
 # under the License.
 
 name: setup-helm-tools
-description: Install pinned Helm and optionally kind, helm-docs, and yamllint for Helm chart CI jobs
+description: Install pinned Helm and optionally kind with kubectl, helm-docs, and yamllint for Helm chart CI jobs
 inputs:
   install-kind:
     description: "Whether to install kind in addition to Helm"
@@ -84,8 +84,10 @@ runs:
         KIND_CHECKSUM: ${{ inputs.kind-checksum }}
         HELM_DOCS_VERSION: ${{ inputs.helm-docs-version }}
         HELM_DOCS_CHECKSUM: ${{ inputs.helm-docs-checksum }}
+        HELM_TOOLS_BIN_DIR: ${{ runner.temp }}/bin
       run: |
         set -euo pipefail
+        echo "$HELM_TOOLS_BIN_DIR" >> "$GITHUB_PATH"
         args=()
         if [[ "${{ inputs.install-kind }}" == "true" ]]; then
           args+=(--install-kind)
@@ -108,7 +110,8 @@ runs:
       run: |
         set -euo pipefail
         HELMFMT_VERSION="v0.5.0"
-        wget -qO /tmp/helmfmt.tar.gz "https://github.com/digitalstudium/helmfmt/releases/download/${HELMFMT_VERSION}/helmfmt_Linux_x86_64.tar.gz"
-        echo "${HELMFMT_CHECKSUM}  /tmp/helmfmt.tar.gz" | sha256sum -c -
-        tar -xzf /tmp/helmfmt.tar.gz -C /tmp helmfmt
-        sudo install -m 0755 /tmp/helmfmt /usr/local/bin/helmfmt
+        wget -qO "${RUNNER_TEMP}/helmfmt.tar.gz" "https://github.com/digitalstudium/helmfmt/releases/download/${HELMFMT_VERSION}/helmfmt_Linux_x86_64.tar.gz"
+        echo "${HELMFMT_CHECKSUM}  ${RUNNER_TEMP}/helmfmt.tar.gz" | sha256sum -c -
+        tar -xzf "${RUNNER_TEMP}/helmfmt.tar.gz" -C "${RUNNER_TEMP}" helmfmt
+        install -D -m 0755 "${RUNNER_TEMP}/helmfmt" "${RUNNER_TEMP}/bin/helmfmt"
+        echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
