@@ -29,12 +29,17 @@ import (
 type readableStreams struct {
 	iggcon.Client
 	names map[string]bool
+	// missing names the streams that do not exist.
+	missing map[string]bool
 }
 
 func (c *readableStreams) GetStream(_ context.Context, id iggcon.Identifier) (*iggcon.StreamDetails, error) {
 	name, err := id.String()
 	if err != nil {
 		return nil, err
+	}
+	if c.missing[name] {
+		return nil, nil
 	}
 	if !c.names[name] {
 		return nil, ierror.ErrUnauthorized
@@ -59,5 +64,23 @@ func TestEnsureNoAccessFailsWhenANeighbourStreamIsReadable(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "should have refused") || !strings.Contains(err.Error(), "tenant_2_stream") {
 		t.Fatalf("the failure should name the readable stream, got %v", err)
+	}
+}
+
+func TestEnsureNoAccessFailsWhenANeighbourStreamIsMissing(t *testing.T) {
+	tenants := []Tenant{
+		{ID: 1, Stream: "tenant_1_stream", User: "tenant_1_producer"},
+		{ID: 2, Stream: "tenant_2_stream", User: "tenant_2_producer"},
+	}
+	missing := &readableStreams{
+		names:   map[string]bool{"tenant_1_stream": true},
+		missing: map[string]bool{"tenant_2_stream": true},
+	}
+	err := EnsureNoAccess(t.Context(), missing, tenants[0], tenants)
+	if err == nil {
+		t.Fatal("a missing neighbour stream proves no refusal, so the check must fail")
+	}
+	if !strings.Contains(err.Error(), "does not exist") || !strings.Contains(err.Error(), "tenant_2_stream") {
+		t.Fatalf("the failure should name the missing stream, got %v", err)
 	}
 }

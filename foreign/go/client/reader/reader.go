@@ -1732,6 +1732,12 @@ func (r *PartitionReader) refuseLocked(generations map[uint32]uint64, err error)
 		p.retryAt = now.Add(r.config.retryInterval)
 	}
 	r.config.logger.Warn("A read of the reader failed, the reader retries it", "error", err)
+	r.queueReaderErrorLocked(err)
+}
+
+// queueReaderErrorLocked queues err for Next as an error of the whole reader,
+// unless one waits at the end of the queue already.
+func (r *PartitionReader) queueReaderErrorLocked(err error) {
 	if len(r.queue) == 0 || r.queue[len(r.queue)-1].partition != wholeReader {
 		r.queue = append(r.queue, entry{partition: wholeReader, err: &ReadError{Err: err}})
 	}
@@ -2210,6 +2216,11 @@ func (r *PartitionReader) refreshAssignment() {
 	pause := r.config.retryInterval
 	if err != nil {
 		r.config.logger.Warn("Failed to read the group assignment of a reader, it tries again", "error", err)
+		if errors.Is(err, ierror.ErrConsumerGroupNameNotFound) {
+			// A reader without partitions reads nothing, so no read reports
+			// the missing group, and Next would wait for it forever.
+			r.queueReaderErrorLocked(err)
+		}
 	} else if assignment != nil {
 		if r.joined {
 			// The server can refuse the first read of a new session while it
@@ -2242,9 +2253,25 @@ func (r *PartitionReader) join(ctx context.Context) error {
 	if !errors.Is(err, ierror.ErrConsumerGroupIdNotFound) {
 		return err
 	}
-	missing := ierror.ConsumerGroupNameNotFound{Name: identifierText(r.consumer.Id), TopicId: identifierText(r.topic)}
-	return fmt.Errorf("%w The server answered: %w", missing, err)
+	return &missingGroupError{
+		missing: ierror.ConsumerGroupNameNotFound{Name: identifierText(r.consumer.Id), TopicId: identifierText(r.topic)},
+		refusal: err,
+	}
 }
+
+// missingGroupError is the refused join of a missing group. Its message names
+// the group and the topic of the request and the code of the refusal, because
+// the refusal decodes with zeros for both IDs.
+type missingGroupError struct {
+	missing ierror.ConsumerGroupNameNotFound
+	refusal error
+}
+
+func (e *missingGroupError) Error() string {
+	return fmt.Sprintf("%s The server answered with code %d.", e.missing.Error(), ierror.ConsumerGroupIdNotFoundCode)
+}
+
+func (e *missingGroupError) Unwrap() []error { return []error{e.missing, e.refusal} }
 
 // identifierText is the name of a named identifier, or the decimal value of a
 // numeric one, as the Rust SDK prints an identifier.

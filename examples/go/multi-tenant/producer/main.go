@@ -138,7 +138,10 @@ func ensureStream(ctx context.Context, cli iggcon.Client, name string) (*iggcon.
 		return nil, err
 	}
 	stream, err := cli.GetStream(ctx, identifier)
-	if err == nil && stream != nil {
+	if err != nil {
+		return nil, fmt.Errorf("read stream %q: %w", name, err)
+	}
+	if stream != nil {
 		log.Printf("Reusing stream %q (id %d) from an earlier run", name, stream.Id)
 		return stream, nil
 	}

@@ -121,7 +121,19 @@ func main() {
 
 `CreateTopic` accepts `*iggcon.TopicOptions`. A nil value selects server defaults. `CreateStream` accepts `*iggcon.StreamOptions`. `UpdateTopic`, `UpdateStream` and `UpdateUser` accept typed patches. `DescribeOptions` lists the keys and mutability flags.
 
-If the stream does not exist, `GetStream` returns a nil stream and no error, as the Rust SDK returns `None`.
+> Unreleased: if the stream does not exist, `GetStream` returns a nil stream and no error, as the Rust SDK returns `None`. `v0.10.0` returns `ierror.ErrStreamIdNotFound` (1009) instead.
+
+```go
+stream, err := cli.GetStream(ctx, streamID)
+if err != nil {
+	return err
+}
+if stream == nil {
+	log.Println("The stream does not exist")
+	return nil
+}
+log.Printf("Stream %q has %d topics", stream.Name, len(stream.Topics))
+```
 
 ### Consumer
 
@@ -234,7 +246,9 @@ Crash durability follows the topic's `durability` policy: `replicated` confirms 
 
 The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGroup`, `GetConsumerGroups` and `SyncConsumerGroup`. A one-shot `PollMessages` reads an explicit partition. Use `reader.NewPartitionReader` or `reader.NewIggyConsumer` with `iggcon.NewGroupConsumer` to read the full assignment.
 
-The reader joins, refreshes assignments and leaves on `Close`. If the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
+The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
+
+> Unreleased: if the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. If the group disappears later, `Next` returns that error in a `reader.ReadError`. `v0.10.0` returns the 5000 alone, so `errors.Is(err, ierror.ErrConsumerGroupIdNotFound)` matches in both versions.
 
 ## Connection strings and metadata
 
