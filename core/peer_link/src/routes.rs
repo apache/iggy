@@ -19,6 +19,7 @@ use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::responses::messages::partition_route::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
+use iggy_common::partition_route::{CachedRoute, RefusalKey, RouteKey, RouteRefusal};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
@@ -61,6 +62,19 @@ pub struct PartitionRoute {
     pub primary_replica: u8,
 }
 
+impl From<PartitionRoute> for PartitionEpochRouteResponse {
+    fn from(route: PartitionRoute) -> Self {
+        Self {
+            incarnation: route.incarnation,
+            configuration_epoch: route.configuration_epoch,
+            metadata_op: route.metadata_op,
+            view: route.view,
+            partitions_count: route.partitions_count,
+            primary_replica: route.primary_replica,
+        }
+    }
+}
+
 impl From<PartitionRouteResponse> for PartitionRoute {
     fn from(response: PartitionRouteResponse) -> Self {
         Self::from(PartitionEpochRouteResponse::from(response))
@@ -94,19 +108,24 @@ struct Entry {
     route: PartitionRoute,
     fence: u64,
     stale: bool,
-    refused_metadata: u64,
-    refusal: Option<u64>,
+    refusal: Option<RouteRefusal>,
     hint: LookupHint,
     lookup: u64,
 }
 
 impl Entry {
+    fn cached(&self) -> CachedRoute {
+        CachedRoute {
+            route: self.route.into(),
+            fence: self.fence,
+            refusal: self.refusal,
+        }
+    }
+
     const fn is_usable(&self, fence: u64, watermark: u64) -> bool {
         !self.stale && self.fence == fence && self.route.metadata_op >= watermark
     }
 }
-
-type RefusalKey = ((u64, u64, u32), u64);
 
 #[derive(Debug, Default)]
 pub struct RouteCache {
@@ -143,8 +162,7 @@ impl RouteCache {
     ) -> Option<u64> {
         let entry = self.entry(key)?;
         (entry.fence == fence && source == Some(entry.route.primary_replica))
-            .then_some(entry.refusal)
-            .flatten()
+            .then_some(entry.refusal?.token)
     }
 
     /// Takes the answer of a node. Returns the route to use, or `None` when
@@ -153,49 +171,29 @@ impl RouteCache {
         &mut self,
         key: &PartitionKey,
         fence: u64,
-        mut answer: PartitionRoute,
+        response: PartitionRoute,
         confirmation: Option<u64>,
     ) -> Option<PartitionRoute> {
-        if let Some(existing) = self.entry(key)
-            && existing.fence == fence
-        {
-            let cached = existing.route;
-            if answer.incarnation == cached.incarnation {
-                let answer_order = (answer.configuration_epoch, answer.view);
-                let cached_order = (cached.configuration_epoch, cached.view);
-                if answer_order < cached_order
-                    || (answer_order == cached_order
-                        && answer.primary_replica != cached.primary_replica)
-                {
-                    return None;
-                }
-                if answer_order == cached_order
-                    && existing.refusal.is_some()
-                    && (answer.configuration_epoch == 0
-                        || confirmation != existing.refusal
-                        || answer.metadata_op < cached.metadata_op.max(existing.refused_metadata))
-                {
-                    return None;
-                }
-                if answer.metadata_op < cached.metadata_op {
-                    answer.metadata_op = cached.metadata_op;
-                    answer.partitions_count = cached.partitions_count;
-                }
-            } else if answer.metadata_op < cached.metadata_op
-                || (answer.incarnation < cached.incarnation
-                    && (answer.metadata_op == cached.metadata_op
-                        || (key.stream_id.as_u32().is_some() && key.topic_id.as_u32().is_some())))
-            {
-                return None;
-            }
+        let kind = if key.stream_id.as_u32().is_some() && key.topic_id.as_u32().is_some() {
+            RouteKey::Numeric
+        } else {
+            RouteKey::Named
+        };
+        let merged = CachedRoute {
+            route: response.into(),
+            fence,
+            refusal: None,
         }
-
-        let refused = self.refused_alias(key, &answer, fence);
-        if let Some((prior, _, _)) = refused {
-            answer.configuration_epoch = prior.configuration_epoch;
-            answer.view = prior.view;
-            answer.primary_replica = prior.primary_replica;
-        }
+        .merge(
+            self.entry(key).map(Entry::cached),
+            kind,
+            confirmation,
+            key.partition_id,
+            &self.refused,
+            |lookup| self.entry(self.by_lookup.get(&lookup)?).map(Entry::cached),
+        )?;
+        let answer = PartitionRoute::from(merged.route);
+        let refused = merged.refusal;
         if self.by_lookup.len() >= MAX_CACHED_ROUTES && self.entry(key).is_none() {
             self.evict_oldest();
         }
@@ -208,8 +206,7 @@ impl RouteCache {
                 route: answer,
                 fence,
                 stale: refused.is_some(),
-                refused_metadata: refused.map_or(0, |(_, _, metadata)| metadata),
-                refusal: refused.map(|(_, refusal, _)| refusal),
+                refusal: refused,
                 hint: LookupHint {
                     ask_first: refused.map(|_| answer.primary_replica),
                     ask_last: None,
@@ -227,29 +224,6 @@ impl RouteCache {
                 .insert(((fence, answer.incarnation, key.partition_id), lookup));
         }
         refused.is_none().then_some(answer)
-    }
-
-    fn refused_alias(
-        &self,
-        key: &PartitionKey,
-        answer: &PartitionRoute,
-        fence: u64,
-    ) -> Option<(PartitionRoute, u64, u64)> {
-        if self.entry(key).is_some_and(|entry| {
-            entry.fence == fence && entry.route.incarnation == answer.incarnation
-        }) {
-            return None;
-        }
-        let history = (fence, answer.incarnation, key.partition_id);
-        self.refused
-            .range((history, 0)..=(history, u64::MAX))
-            .filter_map(|(_, lookup)| self.entry(self.by_lookup.get(lookup)?))
-            .filter(|entry| {
-                (answer.configuration_epoch, answer.view)
-                    <= (entry.route.configuration_epoch, entry.route.view)
-            })
-            .filter_map(|entry| Some((entry.route, entry.refusal?, entry.refused_metadata)))
-            .max_by_key(|(route, refusal, _)| (route.configuration_epoch, route.view, *refusal))
     }
 
     /// `replica` refused as not primary, so the primary moved in a later
@@ -338,8 +312,10 @@ impl RouteCache {
                 other.route.configuration_epoch = route.configuration_epoch;
                 other.route.view = route.view;
                 other.route.primary_replica = route.primary_replica;
-                other.refused_metadata = route.metadata_op;
-                other.refusal = Some(refusal);
+                other.refusal = Some(RouteRefusal {
+                    token: refusal,
+                    metadata_op: route.metadata_op,
+                });
                 let _: bool = self
                     .refused
                     .insert(((fence, incarnation, partition_id), other.lookup));
@@ -564,6 +540,16 @@ mod tests {
         let merged = cache.merge(&key(0), 1, answer, None).unwrap();
         assert_eq!(merged, route(5, 1, 3, 1));
         assert_eq!(cache.fresh(&key(0), 1, original.metadata_op), Some(merged));
+    }
+
+    #[test]
+    fn given_a_new_session_when_a_sealed_source_answers_should_keep_the_higher_epoch() {
+        let mut cache = RouteCache::default();
+        let moved = route(5, 2, 1, 1);
+        cache.merge(&key(0), 1, moved, None);
+        cache.not_primary(&key(0), 1, moved);
+        assert!(cache.merge(&key(0), 2, route(5, 1, 9, 0), None).is_none());
+        assert_eq!(cache.merge(&key(0), 2, moved, None), Some(moved));
     }
 
     #[test]

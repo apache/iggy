@@ -286,6 +286,11 @@ impl ClusterState {
             })
     }
 
+    /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
+    pub(crate) fn draining_nodes(&self) -> u32 {
+        self.leaving_nodes() | self.maintained_nodes() | self.departing_voters()
+    }
+
     pub(crate) fn departing_voters(&self) -> u32 {
         self.metadata_transition().map_or(0, |transition| {
             node_mask(&transition.source.members) & !node_mask(&transition.target.members)
@@ -369,13 +374,6 @@ impl ClusterState {
             return Err(ManageClusterResult::OperationActive);
         }
         let kind = self.placement_kind(action, static_roster, partitions)?;
-        if let Some(node) = kind.leaving_node()
-            && self
-                .metadata_transition()
-                .is_some_and(|transition| transition.promoted_nodes() & node_mask(&[node]) != 0)
-        {
-            return Err(ManageClusterResult::OperationActive);
-        }
         if self.placements.len() >= MAX_CLUSTER_OPERATIONS {
             let oldest = self
                 .oldest_prunable_placement()
@@ -774,14 +772,6 @@ impl StreamsInner {
     /// What a settle step would change on `record` now, `None` when nothing.
     #[must_use]
     pub fn placement_settlement(&self, record: &PlacementRecord) -> Option<PlacementSettlement> {
-        if let Some(node) = record.kind.leaving_node()
-            && self
-                .cluster
-                .metadata_transition()
-                .is_some_and(|transition| transition.target.members.contains(&node))
-        {
-            return None;
-        }
         let finished: Vec<(u64, bool)> = record
             .inflight
             .iter()
@@ -1053,6 +1043,7 @@ mod tests {
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
     use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+    use iggy_common::IggyError;
 
     #[test]
     fn given_an_evacuation_when_starting_should_record_it_and_replay_the_request() {
@@ -1112,6 +1103,7 @@ mod tests {
                 racks: Vec::new(),
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
                 metadata_primary: Some(0),
+                revisions: (inner.revision, inner.cluster.revision),
             };
             let record = inner.cluster.placement(20).expect("the evacuation");
             plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
@@ -1162,29 +1154,54 @@ mod tests {
     }
 
     #[test]
-    fn given_a_bound_learner_when_promoting_and_evacuating_should_keep_its_disk() {
+    fn given_a_promotion_and_departure_when_replaying_should_preserve_an_earlier_settlement() {
         let mut promoting = learner_fixture();
         reply(&promote(&mut promoting, 20, &[3], 0));
-        assert_refused(
-            &manage(&mut promoting, 21, 20, evacuate(3)),
-            ManageClusterResult::OperationActive,
+        let evacuation = resolved_request(21, 20, evacuate(3));
+        assert_eq!(
+            promoting.cluster.admit_placement(&evacuation, &promoting),
+            Err(IggyError::ClusterOperationActive)
         );
+        reply(&apply_at(&mut promoting, &evacuation, client(21)));
+        promoting
+            .cluster
+            .admit_placement(&evacuation, &promoting)
+            .unwrap();
         let mut leaving = learner_fixture();
         let revision = leaving.cluster.revision;
         reply(&manage(&mut leaving, 20, revision, evacuate(3)));
-        assert_refused(
-            &promote(&mut leaving, 21, &[3], 0),
-            ManageClusterResult::OperationActive,
+        let promotion = resolved_request(
+            21,
+            20,
+            WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                nodes: vec![3],
+                primary_node: 0,
+            }),
         );
-        let mut transition = promoting.cluster.metadata_transitions.remove(&20).unwrap();
-        transition.operation_id = 21;
-        leaving.cluster.metadata_transitions.insert(21, transition);
-        assert_refused(
-            &advance(&mut leaving, 22, 20, 20, WirePlacementStep::Settle),
-            ReportClusterTransitionResult::PlacementRefused,
+        assert_eq!(
+            leaving.cluster.admit_placement(&promotion, &leaving),
+            Err(IggyError::ClusterOperationActive)
         );
-        assert_eq!(leaving.cluster.released_slots(), 0);
+        reply(&apply_at(&mut leaving, &promotion, client(21)));
+        let context = PlacementContext {
+            available: 15,
+            racks: Vec::new(),
+            primaries: [0; CLUSTER_NODE_SLOTS as usize],
+            metadata_primary: Some(0),
+            revisions: (leaving.revision, leaving.cluster.revision),
+        };
+        let record = leaving.cluster.placement(20).unwrap();
+        assert!(matches!(
+            plan_slice(&leaving, record, &context, &mut PlacementWalk::default(), 8),
+            PlacementPlan::Blocked(_)
+        ));
         assert_eq!(leaving.cluster.bound_nodes().count(), 1);
+        assert_eq!(
+            advance(&mut leaving, 22, 20, 20, WirePlacementStep::Settle).code,
+            0
+        );
+        assert_eq!(leaving.cluster.released_slots(), 1 << 3);
+        assert_eq!(leaving.cluster.bound_nodes().count(), 0);
     }
 
     #[test]

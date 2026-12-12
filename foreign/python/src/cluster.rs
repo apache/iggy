@@ -50,6 +50,7 @@ use iggy::prelude::{
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
     TransportEndpoints as RustTransportEndpoints,
 };
+use iggy_common::{ClusterIdentity as RustClusterIdentity, parse_hex_u128};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyType};
@@ -58,10 +59,8 @@ use pyo3_stub_gen::derive::{
     gen_stub_pymethods,
 };
 
-use serde::Deserialize;
-use serde::de::value::{Error, StrDeserializer};
-
 use crate::client::to_runtime_error;
+use crate::event_loop::attach_unless_exiting;
 
 #[cfg(test)]
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -262,16 +261,16 @@ impl From<RustClusterNode> for ClusterNode {
 }
 
 /// Metadata of all nodes in the cluster, as `IggyClient.get_cluster_metadata` returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 #[gen_stub_pyclass]
-#[pyclass(eq, frozen, from_py_object)]
+#[pyclass(eq, frozen)]
 pub struct ClusterMetadata {
     /// Name of the cluster.
     #[pyo3(get)]
     pub name: String,
     /// Nodes in the cluster with their client transport endpoints.
     #[pyo3(get)]
-    pub nodes: Vec<ClusterNode>,
+    pub nodes: Vec<Py<ClusterNode>>,
 }
 
 #[gen_stub_pymethods]
@@ -286,12 +285,32 @@ impl ClusterMetadata {
     }
 }
 
-impl From<RustClusterMetadata> for ClusterMetadata {
-    fn from(metadata: RustClusterMetadata) -> Self {
-        Self {
+impl PartialEq for ClusterMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self
+                .nodes
+                .iter()
+                .map(Py::get)
+                .eq(other.nodes.iter().map(Py::get))
+    }
+}
+
+impl TryFrom<RustClusterMetadata> for ClusterMetadata {
+    type Error = PyErr;
+
+    fn try_from(metadata: RustClusterMetadata) -> PyResult<Self> {
+        let nodes = attach_unless_exiting(|py| {
+            metadata
+                .nodes
+                .into_iter()
+                .map(|item| Py::new(py, ClusterNode::from(item)))
+                .collect()
+        })?;
+        Ok(Self {
             name: metadata.name,
-            nodes: metadata.nodes.into_iter().map(ClusterNode::from).collect(),
-        }
+            nodes,
+        })
     }
 }
 
@@ -311,16 +330,12 @@ pub struct ClusterIdentity {
     pub cluster_uid: Option<String>,
 }
 
-impl ClusterIdentity {
-    pub(crate) const fn from_parts(
-        name: String,
-        geo_origin: Option<String>,
-        cluster_uid: Option<String>,
-    ) -> Self {
+impl From<RustClusterIdentity> for ClusterIdentity {
+    fn from(identity: RustClusterIdentity) -> Self {
         Self {
-            name,
-            geo_origin,
-            cluster_uid,
+            name: identity.name,
+            geo_origin: identity.geo_origin,
+            cluster_uid: identity.cluster_uid.map(|uid| uid.to_string()),
         }
     }
 }
@@ -734,9 +749,9 @@ impl From<RustClusterMember> for ClusterMember {
 }
 
 /// One page of cluster members returned by `IggyClient.get_cluster_members_page`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 #[gen_stub_pyclass]
-#[pyclass(eq, frozen, from_py_object)]
+#[pyclass(eq, frozen)]
 pub struct ClusterMembers {
     /// Cluster id as 32 lowercase hex characters, used as the domain for join grant verifiers.
     #[pyo3(get)]
@@ -752,7 +767,7 @@ pub struct ClusterMembers {
     pub active_operation: Option<u64>,
     /// Members on this page, in node id order.
     #[pyo3(get)]
-    pub members: Vec<ClusterMember>,
+    pub members: Vec<Py<ClusterMember>>,
     /// Cursor for the next page, or `None` on the last page.
     #[pyo3(get)]
     pub next: Option<String>,
@@ -773,21 +788,41 @@ impl ClusterMembers {
     }
 }
 
-impl From<RustClusterMembers> for ClusterMembers {
-    fn from(value: RustClusterMembers) -> Self {
-        Self {
+impl PartialEq for ClusterMembers {
+    fn eq(&self, other: &Self) -> bool {
+        self.cluster_id == other.cluster_id
+            && self.revision == other.revision
+            && self.observation == other.observation
+            && self.active_operation == other.active_operation
+            && self.next == other.next
+            && self
+                .members
+                .iter()
+                .map(Py::get)
+                .eq(other.members.iter().map(Py::get))
+    }
+}
+
+impl TryFrom<RustClusterMembers> for ClusterMembers {
+    type Error = PyErr;
+
+    fn try_from(value: RustClusterMembers) -> PyResult<Self> {
+        let members = attach_unless_exiting(|py| {
+            value
+                .members
+                .items
+                .into_iter()
+                .map(|item| Py::new(py, ClusterMember::from(item)))
+                .collect()
+        })?;
+        Ok(Self {
             cluster_id: format!("{:032x}", value.cluster_id),
             revision: value.revision,
             observation: value.observation.into(),
             active_operation: value.active_operation,
-            members: value
-                .members
-                .items
-                .into_iter()
-                .map(ClusterMember::from)
-                .collect(),
+            members,
             next: value.members.next.map(|cursor| cursor.to_string()),
-        }
+        })
     }
 }
 
@@ -1784,9 +1819,9 @@ impl From<RustClusterMetadataTransition> for ClusterMetadataTransition {
 }
 
 /// One cluster operation with its durable record, observation, and one page of group progress.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 #[gen_stub_pyclass]
-#[pyclass(eq, frozen, from_py_object)]
+#[pyclass(eq, frozen)]
 pub struct ClusterOperation {
     /// Numeric operation id.
     #[pyo3(get)]
@@ -1826,16 +1861,16 @@ pub struct ClusterOperation {
     pub observation: ClusterObservation,
     /// Placement status for evacuation, redistribution, replacement, or maintenance operations.
     #[pyo3(get)]
-    pub placement: Option<ClusterPlacementStatus>,
+    pub placement: Option<Py<ClusterPlacementStatus>>,
     /// Metadata voter transition status for metadata membership operations.
     #[pyo3(get)]
-    pub metadata: Option<ClusterMetadataTransition>,
+    pub metadata: Option<Py<ClusterMetadataTransition>>,
     /// Release activation progress for release activation operations.
     #[pyo3(get)]
-    pub activation: Option<ClusterActivationStatus>,
+    pub activation: Option<Py<ClusterActivationStatus>>,
     /// One page of partition group progress in ascending namespace order.
     #[pyo3(get)]
-    pub groups: Vec<ClusterGroupProgress>,
+    pub groups: Vec<Py<ClusterGroupProgress>>,
     /// Cursor for the next page of groups, or `None` on the last page.
     #[pyo3(get)]
     pub next: Option<String>,
@@ -1858,32 +1893,71 @@ impl ClusterOperation {
     }
 }
 
-impl From<RustClusterOperation> for ClusterOperation {
-    fn from(operation: RustClusterOperation) -> Self {
-        Self {
-            operation_id: operation.operation_id,
-            request_id: operation.request_id.to_string(),
-            kind: operation.kind.into(),
-            state: operation.state.into(),
-            revision: operation.revision,
-            node_id: u8::from(operation.node_id),
-            created_at: operation.created_at.as_micros(),
-            expires_at: operation.expires_at.as_micros(),
-            updated_op: operation.updated_op,
-            bound_incarnation: operation.bound_incarnation.to_string(),
-            blocker: operation.blocker.into(),
-            observation: operation.observation.into(),
-            placement: operation.placement.map(ClusterPlacementStatus::from),
-            metadata: operation.metadata.map(ClusterMetadataTransition::from),
-            activation: operation.activation.map(ClusterActivationStatus::from),
-            groups: operation
+impl PartialEq for ClusterOperation {
+    fn eq(&self, other: &Self) -> bool {
+        self.operation_id == other.operation_id
+            && self.request_id == other.request_id
+            && self.kind == other.kind
+            && self.state == other.state
+            && self.revision == other.revision
+            && self.node_id == other.node_id
+            && self.created_at == other.created_at
+            && self.expires_at == other.expires_at
+            && self.updated_op == other.updated_op
+            && self.bound_incarnation == other.bound_incarnation
+            && self.blocker == other.blocker
+            && self.observation == other.observation
+            && self.placement.as_ref().map(Py::get) == other.placement.as_ref().map(Py::get)
+            && self.metadata.as_ref().map(Py::get) == other.metadata.as_ref().map(Py::get)
+            && self.activation.as_ref().map(Py::get) == other.activation.as_ref().map(Py::get)
+            && self.next == other.next
+            && self
                 .groups
-                .items
-                .into_iter()
-                .map(ClusterGroupProgress::from)
-                .collect(),
-            next: operation.groups.next.map(|cursor| cursor.to_string()),
-        }
+                .iter()
+                .map(Py::get)
+                .eq(other.groups.iter().map(Py::get))
+    }
+}
+
+impl TryFrom<RustClusterOperation> for ClusterOperation {
+    type Error = PyErr;
+
+    fn try_from(operation: RustClusterOperation) -> PyResult<Self> {
+        attach_unless_exiting(|py| {
+            Ok(Self {
+                operation_id: operation.operation_id,
+                request_id: operation.request_id.to_string(),
+                kind: operation.kind.into(),
+                state: operation.state.into(),
+                revision: operation.revision,
+                node_id: u8::from(operation.node_id),
+                created_at: operation.created_at.as_micros(),
+                expires_at: operation.expires_at.as_micros(),
+                updated_op: operation.updated_op,
+                bound_incarnation: operation.bound_incarnation.to_string(),
+                blocker: operation.blocker.into(),
+                observation: operation.observation.into(),
+                placement: operation
+                    .placement
+                    .map(|status| Py::new(py, ClusterPlacementStatus::from(status)))
+                    .transpose()?,
+                metadata: operation
+                    .metadata
+                    .map(|status| Py::new(py, ClusterMetadataTransition::from(status)))
+                    .transpose()?,
+                activation: operation
+                    .activation
+                    .map(|status| Py::new(py, ClusterActivationStatus::from(status)))
+                    .transpose()?,
+                groups: operation
+                    .groups
+                    .items
+                    .into_iter()
+                    .map(|item| Py::new(py, ClusterGroupProgress::from(item)))
+                    .collect::<PyResult<_>>()?,
+                next: operation.groups.next.map(|cursor| cursor.to_string()),
+            })
+        })
     }
 }
 
@@ -2007,19 +2081,6 @@ impl JoinGrantSecret {
     }
 }
 
-/// Derive a 64-character lowercase hex join grant verifier for `cluster_id` and `secret_hex`.
-///
-/// Uses BLAKE3 key derivation with context `"apache.iggy join grant v1"` over
-/// `cluster_id_le_bytes || secret_bytes`. Error messages never include the secret.
-#[gen_stub_pyfunction]
-#[pyfunction]
-pub fn derive_join_grant_verifier(cluster_id: &str, secret_hex: &str) -> PyResult<String> {
-    let cluster_id = parse_cluster_id(cluster_id)?;
-    let secret = RustJoinGrantSecret::from_str(secret_hex)
-        .map_err(|_| PyValueError::new_err("a join grant secret is 64 hex characters"))?;
-    Ok(secret.verifier(cluster_id).expose_hex())
-}
-
 /// Generate a fresh nonzero 128-bit cluster request id as 32 lowercase hex characters.
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -2030,72 +2091,23 @@ pub fn generate_cluster_request_id() -> PyResult<String> {
 }
 
 pub fn resolve_operation_selector(
-    selector_kind: Option<&Bound<'_, PyAny>>,
+    selector: Option<&Bound<'_, PyAny>>,
     operation_id: Option<u64>,
     request_id: Option<&str>,
 ) -> PyResult<RustClusterOperationSelector> {
-    if let Some(selector) = selector_kind {
-        if let Ok(typed) = selector.extract::<ClusterOperationSelector>() {
-            if operation_id.is_some() || request_id.is_some() {
-                return Err(PyValueError::new_err(
-                    "do not pass operation_id or request_id together with ClusterOperationSelector",
-                ));
-            }
-            return RustClusterOperationSelector::try_from(&typed);
-        }
-        let kind: String = selector.extract().map_err(|_| {
-            PyValueError::new_err(
-                "selector_kind must be 'active', 'operation', 'request', or a ClusterOperationSelector",
-            )
-        })?;
-        return match kind.as_str() {
-            "active" => {
-                if operation_id.is_some() || request_id.is_some() {
-                    return Err(PyValueError::new_err(
-                        "selector_kind='active' does not accept operation_id or request_id",
-                    ));
-                }
-                Ok(RustClusterOperationSelector::Active)
-            }
-            "operation" => {
-                if request_id.is_some() {
-                    return Err(PyValueError::new_err(
-                        "selector_kind='operation' does not accept request_id",
-                    ));
-                }
-                let operation_id = operation_id.ok_or_else(|| {
-                    PyValueError::new_err("selector_kind='operation' requires operation_id")
-                })?;
-                Ok(RustClusterOperationSelector::Operation(operation_id))
-            }
-            "request" => {
-                if operation_id.is_some() {
-                    return Err(PyValueError::new_err(
-                        "selector_kind='request' does not accept operation_id",
-                    ));
-                }
-                let request_id = request_id.ok_or_else(|| {
-                    PyValueError::new_err("selector_kind='request' requires request_id")
-                })?;
-                Ok(RustClusterOperationSelector::Request(parse_request_id(
-                    request_id,
-                )?))
-            }
-            _ => Err(PyValueError::new_err(
-                "selector_kind must be 'active', 'operation', or 'request'",
-            )),
-        };
-    }
+    const INVALID_SELECTOR: &str = "pass one ClusterOperationSelector, operation_id or request_id, or omit all three for the active operation";
 
-    match (operation_id, request_id) {
-        (Some(_), Some(_)) => Err(PyValueError::new_err(
-            "pass either operation_id or request_id, not both",
-        )),
-        (Some(operation_id), None) => Ok(RustClusterOperationSelector::Operation(operation_id)),
-        (None, Some(request_id)) => Ok(RustClusterOperationSelector::Request(parse_request_id(
-            request_id,
-        )?)),
-        (None, None) => Ok(RustClusterOperationSelector::Active),
+    match (selector, operation_id, request_id) {
+        (Some(value), None, None) => {
+            let typed = value
+                .extract::<ClusterOperationSelector>()
+                .map_err(|_| PyValueError::new_err(INVALID_SELECTOR))?;
+            RustClusterOperationSelector::try_from(&typed)
+        }
+        (None, Some(id), None) => Ok(RustClusterOperationSelector::Operation(id)),
+        (None, None, Some(id)) => Ok(RustClusterOperationSelector::Request(parse_request_id(id)?)),
+        (None, None, None) => Ok(RustClusterOperationSelector::Active),
+        _ => Err(PyValueError::new_err(INVALID_SELECTOR)),
     }
 }
 
@@ -2104,7 +2116,7 @@ pub fn build_admit_cluster_node(
     expected_revision: u64,
     endpoint: &ClusterNodeEndpoint,
     grant_verifier: &str,
-    expires_at_us: u64,
+    expires_at: u64,
     requested_slot: Option<u8>,
     rack: Option<String>,
 ) -> PyResult<AdmitClusterNode> {
@@ -2115,7 +2127,7 @@ pub fn build_admit_cluster_node(
         endpoint: RustClusterNodeEndpoint::from(endpoint),
         rack,
         grant_verifier: parse_grant_verifier(grant_verifier)?,
-        expires_at: IggyTimestamp::checked_from_micros(expires_at_us)
+        expires_at: IggyTimestamp::checked_from_micros(expires_at)
             .ok_or_else(|| to_runtime_error(IggyError::InvalidCommand))?,
     })
 }
@@ -2255,7 +2267,7 @@ fn parse_request_id(text: &str) -> PyResult<ClusterRequestId> {
 }
 
 fn parse_grant_verifier(text: &str) -> PyResult<JoinGrantVerifier> {
-    JoinGrantVerifier::deserialize(StrDeserializer::<Error>::new(text))
+    text.parse()
         .map_err(|_| PyValueError::new_err("a join grant verifier is 64 hex characters"))
 }
 
@@ -2266,13 +2278,6 @@ fn parse_node_id(node_id: u8) -> PyResult<ClusterNodeId> {
 
 fn parse_node_ids(node_ids: Vec<u8>) -> PyResult<Vec<ClusterNodeId>> {
     node_ids.into_iter().map(parse_node_id).collect()
-}
-
-fn parse_hex_u128(text: &str) -> Option<u128> {
-    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    u128::from_str_radix(text, 16).ok()
 }
 
 #[cfg(test)]
@@ -2321,16 +2326,12 @@ mod tests {
         for case in grant["cases"].as_array().expect("cases") {
             let cluster_id = case["cluster_id_hex"].as_str().expect("cluster_id_hex");
             let expected = case["verifier_hex"].as_str().expect("verifier_hex");
-            assert_eq!(
-                derive_join_grant_verifier(cluster_id, secret_hex).expect("derived"),
-                expected
-            );
             assert_eq!(secret.verifier(cluster_id).expect("derived"), expected);
         }
 
         assert_ne!(
-            derive_join_grant_verifier("00000000000000000000000000000007", secret_hex).unwrap(),
-            derive_join_grant_verifier("00000000000000000000000000000008", secret_hex).unwrap()
+            secret.verifier("00000000000000000000000000000007").unwrap(),
+            secret.verifier("00000000000000000000000000000008").unwrap()
         );
     }
 
@@ -2354,8 +2355,9 @@ mod tests {
             let bytes = secret.expose_bytes(py);
             assert_eq!(bytes.as_bytes().len(), 32);
             let bad_secret = format!("zz{}", &secret_hex[2..]);
-            let err = derive_join_grant_verifier("00000000000000000000000000000007", &bad_secret)
-                .expect_err("invalid secret");
+            let err = JoinGrantSecret::from_hex(&py.get_type::<JoinGrantSecret>(), &bad_secret)
+                .err()
+                .expect("invalid secret");
             let message = err.to_string();
             assert!(!message.contains(&secret_hex[4..12]), "{message}");
         });
@@ -2384,9 +2386,10 @@ mod tests {
     fn given_scaling_fixtures_when_converting_types_should_preserve_u64_and_u128_boundaries() {
         let fixture = scaling_fixture();
 
+        Python::initialize();
         let rust_members: RustClusterMembers =
             serde_json::from_value(fixture["members"]["http_json"].clone()).expect("members");
-        let members = ClusterMembers::from(rust_members);
+        let members = ClusterMembers::try_from(rust_members).unwrap();
         assert_eq!(members.cluster_id, "fedcba98765432100123456789abcdef");
         assert_eq!(members.revision, 9_007_199_254_740_993);
         assert_eq!(members.active_operation, Some(9_007_199_254_740_994));
@@ -2397,15 +2400,15 @@ mod tests {
         assert_eq!(members.next.as_deref(), Some("pg1_AR8AAAAAAAAA"));
         assert_eq!(members.members.len(), 2);
         assert_eq!(
-            members.members[0].storage_incarnation,
+            members.members[0].get().storage_incarnation,
             "fedcba98765432100123456789abcdef"
         );
-        assert_eq!(members.members[0].observation.answer_age, Some(0));
+        assert_eq!(members.members[0].get().observation.answer_age, Some(0));
         assert_eq!(
-            members.members[1].storage_incarnation,
+            members.members[1].get().storage_incarnation,
             "fffffffffffffffffffffffffffffffe"
         );
-        assert_eq!(members.members[1].observation.answer_age, None);
+        assert_eq!(members.members[1].get().observation.answer_age, None);
 
         let rust_mutation: RustClusterMutation =
             serde_json::from_value(fixture["mutations"]["response_http_json"].clone())
@@ -2419,12 +2422,12 @@ mod tests {
         let rust_evac: RustClusterOperation =
             serde_json::from_value(fixture["operations"]["evacuation_removed_http_json"].clone())
                 .expect("evacuation");
-        let evac = ClusterOperation::from(rust_evac);
+        let evac = ClusterOperation::try_from(rust_evac).unwrap();
         assert_eq!(evac.operation_id, 9_223_372_036_854_775_808);
         assert_eq!(evac.kind, ClusterOperationKind::Evacuation);
         assert_eq!(evac.state, ClusterOperationState::Completed);
         assert_eq!(evac.blocker, ClusterOperationBlocker::None_);
-        let placement = evac.placement.expect("placement");
+        let placement = evac.placement.as_ref().expect("placement").get();
         assert_eq!(
             placement.stop,
             Some(ClusterNodeStop::Removed {
@@ -2434,15 +2437,28 @@ mod tests {
             })
         );
 
+        Python::attach(|py| {
+            let operation = Bound::new(py, evac).unwrap();
+            let first = operation.getattr("placement").unwrap();
+            assert!(first.is(operation.getattr("placement").unwrap()));
+        });
+
         let rust_maint: RustClusterOperation =
             serde_json::from_value(fixture["operations"]["maintenance_assessed_http_json"].clone())
                 .expect("maintenance");
-        let maint = ClusterOperation::from(rust_maint);
-        let maint_stop = maint.placement.expect("placement").stop.expect("stop");
+        let maint = ClusterOperation::try_from(rust_maint).unwrap();
+        let maint_stop = maint
+            .placement
+            .as_ref()
+            .expect("placement")
+            .get()
+            .stop
+            .as_ref()
+            .expect("stop");
         assert_eq!(maint_stop.kind(), "assessed");
         assert_eq!(
             maint_stop,
-            ClusterNodeStop::Assessed {
+            &ClusterNodeStop::Assessed {
                 node_id: 1,
                 safe: true,
                 primaries: 0,
@@ -2453,17 +2469,18 @@ mod tests {
         let rust_meta: RustClusterOperation =
             serde_json::from_value(fixture["operations"]["metadata_transition_http_json"].clone())
                 .expect("metadata transition");
-        let meta = ClusterOperation::from(rust_meta);
-        let transition = meta.metadata.expect("metadata");
+        let meta = ClusterOperation::try_from(rust_meta).unwrap();
+        let transition = meta.metadata.as_ref().expect("metadata").get();
         assert_eq!(transition.source_voters, vec![0, 1, 2]);
         assert_eq!(transition.target_voters, vec![0, 1, 2, 31]);
         assert_eq!(transition.staged_nodes, vec![31]);
         assert_eq!(transition.primary_node, 31);
 
-        Python::initialize();
         Python::attach(|py| {
-            let transition = Bound::new(py, transition).unwrap();
-            let targets = transition.getattr("target_voters").unwrap();
+            let operation = Bound::new(py, meta).unwrap();
+            let metadata = operation.getattr("metadata").unwrap();
+            assert!(metadata.is(operation.getattr("metadata").unwrap()));
+            let targets = metadata.getattr("target_voters").unwrap();
             assert!(targets.is_instance_of::<PyList>());
             assert_eq!(targets.extract::<Vec<u8>>().unwrap(), [0, 1, 2, 31]);
         });
@@ -2472,22 +2489,23 @@ mod tests {
     #[test]
     fn given_activation_fixtures_when_converting_operations_should_preserve_groups_and_blockers() {
         let fixture = scaling_fixture();
+        Python::initialize();
         let rust_act: RustClusterOperation =
             serde_json::from_value(fixture["operations"]["activation_nonempty_http_json"].clone())
                 .expect("activation op");
-        let act = ClusterOperation::from(rust_act);
+        let act = ClusterOperation::try_from(rust_act).unwrap();
         assert_eq!(act.kind, ClusterOperationKind::ReleaseActivation);
         assert_eq!(act.groups.len(), 2);
         assert_eq!(act.next.as_deref(), Some("pg1_ASoAAAAAAAAA"));
         assert_eq!(
-            act.groups[0].activation,
+            act.groups[0].get().activation,
             Some(ClusterGroupActivation {
                 barrier_op: 101,
                 crossed: true,
             })
         );
-        let act_status = act.activation.expect("activation");
-        let act_blocker = act_status.blocker.expect("blocker");
+        let act_status = act.activation.as_ref().expect("activation").get();
+        let act_blocker = act_status.blocker.as_ref().expect("blocker");
         assert_eq!(
             act_blocker.reason,
             ClusterActivationBlockerReason::DurableCrossing
@@ -2497,17 +2515,26 @@ mod tests {
             "fedcba98765432100123456789abcdef"
         );
 
+        Python::attach(|py| {
+            let page = Bound::new(py, act).unwrap();
+            let first = page.getattr("groups").unwrap().get_item(0).unwrap();
+            let again = page.getattr("groups").unwrap().get_item(0).unwrap();
+            assert!(first.is(&again));
+        });
+
         let act_fixture = activation_fixture();
         let rust_http_act: RustClusterOperation =
             serde_json::from_value(act_fixture["http"]["status"]["response"].clone())
                 .expect("http activation status");
-        let http_act = ClusterOperation::from(rust_http_act);
+        let http_act = ClusterOperation::try_from(rust_http_act).unwrap();
         assert_eq!(http_act.operation_id, 9_007_199_254_740_994);
         assert_eq!(
             http_act
                 .activation
                 .expect("activation")
+                .get()
                 .blocker
+                .as_ref()
                 .expect("blocker")
                 .storage_incarnation,
             "fffffffffffffffffffffffffffffffe"
@@ -2673,22 +2700,6 @@ mod tests {
                 RustClusterOperationSelector::Request(req_id)
             );
 
-            let active_str = PyString::new(py, "active").into_any();
-            assert_eq!(
-                resolve_operation_selector(Some(&active_str), None, None).unwrap(),
-                RustClusterOperationSelector::Active
-            );
-            let op_str = PyString::new(py, "operation").into_any();
-            assert_eq!(
-                resolve_operation_selector(Some(&op_str), Some(99), None).unwrap(),
-                RustClusterOperationSelector::Operation(99)
-            );
-            let req_str = PyString::new(py, "request").into_any();
-            assert_eq!(
-                resolve_operation_selector(Some(&req_str), None, Some(req_hex)).unwrap(),
-                RustClusterOperationSelector::Request(req_id)
-            );
-
             let typed_active = Bound::new(py, ClusterOperationSelector::Active())
                 .unwrap()
                 .into_any();
@@ -2722,8 +2733,11 @@ mod tests {
             );
 
             assert!(resolve_operation_selector(None, Some(1), Some(req_hex)).is_err());
-            assert!(resolve_operation_selector(Some(&op_str), None, None).is_err());
-            assert!(resolve_operation_selector(Some(&req_str), None, None).is_err());
+            for kind in ["active", "operation", "request"] {
+                let text = PyString::new(py, kind).into_any();
+                let error = resolve_operation_selector(Some(&text), None, None).unwrap_err();
+                assert!(error.to_string().contains("ClusterOperationSelector"));
+            }
             assert!(resolve_operation_selector(Some(&typed_active), Some(1), None).is_err());
         });
     }

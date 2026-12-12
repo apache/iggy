@@ -50,6 +50,7 @@ describe('cluster scaling', () => {
     const generated = generateJoinGrantSecret();
     const raw = generated.exposeBytes();
     assert.equal(raw.length, 32);
+    assert.equal(generated.exposeHex(), raw.toString('hex'));
     assert.equal(inspect(generated), 'JoinGrantSecret(<redacted>)');
     assert.equal(String(generated), 'JoinGrantSecret(<redacted>)');
     assert.equal(JSON.stringify(generated), '{}');
@@ -119,6 +120,21 @@ describe('cluster scaling', () => {
     for (let length = 0; length < encoded.length; length++)
       assert.throws(() => deserializeClusterOperation(encoded.subarray(0, length)), DeserializeError);
     assert.throws(() => deserializeClusterOperation(Buffer.concat([encoded, Buffer.alloc(1)])), DeserializeError);
+  });
+
+  it('returns a tagged reason for both kinds of partition store blocker', () => {
+    const encoded = bytes(operations.activation_nonempty_0_12_5_hex);
+    const movement = 266;
+    const blocker = movement + 1 + 8 + 8 + 4 + 1 + 8 + 8 + 1 + 4 + 4 + 4;
+    encoded[movement] = 2;
+    encoded[blocker] = 3;
+    const reason = () => deserializeClusterOperation(encoded, protocol.activation)
+      .groups.items[0].movement?.storeBlocker?.reason;
+    encoded[blocker + 1] = 1;
+    assert.deepEqual(reason(), { kind: 'unverified_root' });
+    encoded[blocker + 1] = 2;
+    encoded.writeBigUInt64LE(high, blocker + 2);
+    assert.deepEqual(reason(), { kind: 'unreadable_segment', startOffset: high });
   });
 
   it('writes all ten actions through the public SDK with ordered voters and lossless ids', async () => {

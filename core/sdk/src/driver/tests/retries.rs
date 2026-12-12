@@ -466,6 +466,42 @@ async fn given_two_new_primaries_during_one_send_when_the_epoch_changes_should_r
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_stalled_roster_read_when_the_link_recovers_should_resume_both_hop_paths() {
+    for explicit in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.cluster.hold(BIND_SESSION_CODE);
+        fixture.cluster.drop_connections(&endpoint(PRIMARY));
+        eventually("the replica is detached", || {
+            !fixture.driver.links.ready_replicas().contains(&PRIMARY)
+        })
+        .await;
+        let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+        fixture
+            .cluster
+            .script(&endpoint(0), GET_CLUSTER_METADATA_CODE, [Answer::Silence]);
+        let request = async {
+            if explicit {
+                fixture
+                    .driver
+                    .send_to_replica(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), PRIMARY)
+                    .await
+            } else {
+                fixture.send_messages().await
+            }
+        };
+        let (result, ()) = tokio::join!(request, async {
+            eventually("discovery is waiting on a reply", || {
+                fixture.cluster.count(GET_CLUSTER_METADATA_CODE) > reads
+            })
+            .await;
+            fixture.cluster.release(BIND_SESSION_CODE);
+        });
+        result.unwrap();
+        assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_replica_the_roster_does_not_name_when_reading_should_fail_after_one_roster_read() {
     let f = Fixture::new().await;
     let rosters = f.cluster.count(GET_CLUSTER_METADATA_CODE);

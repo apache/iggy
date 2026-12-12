@@ -314,7 +314,7 @@ func newPipeClient(t testing.TB) (*IggyTcpClient, net.Conn) {
 	client.session.BeginRegister()
 	require.NoError(t, client.session.Bind(100))
 	client.rememberedLogin = NewAutoLogin(NewUsernamePasswordCredentials("iggy", "secret"))
-	client.links.bootstrap.markBound(client.sessionFence)
+	client.links.bootstrap.bindProtocol(client.sessionFence, vsr.ProtocolVersionMin)
 	client.links.slots[0] = &replicaSlot{endpoint: "pipe", link: client.links.bootstrap, cancel: func() {}}
 	client.links.rosterOrder = []uint8{0}
 	client.links.hasRoster.Store(true)

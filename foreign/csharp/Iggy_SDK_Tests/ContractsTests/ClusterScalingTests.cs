@@ -62,7 +62,12 @@ public sealed class ClusterScalingTests
             Assert.Equal(vector.GetProperty("verifier_hex").GetString(), JoinGrant.DeriveJoinGrantVerifier(id, secret));
         }
         Assert.Throws<ArgumentException>(() => JoinGrant.DeriveJoinGrantVerifier(Id, secret[..31]));
-        Assert.Equal(32, JoinGrant.GenerateSecret().Length);
+        var generated = JoinGrant.GenerateSecret();
+        Assert.Equal("JoinGrantSecret(<redacted>)", generated.ToString());
+        Assert.Equal("{}", JsonSerializer.Serialize(generated));
+        Assert.Matches("^[0-9a-f]{64}$", generated.ExposeHex());
+        Assert.Equal(JoinGrant.DeriveJoinGrantVerifier(Id, Convert.FromHexString(generated.ExposeHex())),
+            JoinGrant.DeriveJoinGrantVerifier(Id, generated));
         Assert.NotEqual(UInt128.Zero, ClusterRequest.NewRequestId());
     }
 
@@ -266,6 +271,7 @@ public sealed class ClusterScalingTests
         Assert.Equal(ulong.MaxValue, receipt.OperationId);
         Assert.Equal(Id.ToString("x32"), handler.Body.GetProperty("request_id").GetString());
         Assert.Equal("[31,1,2]", handler.Body.GetProperty("target_nodes").GetRawText());
+        await Assert.ThrowsAsync<ArgumentNullException>(() => client.CancelClusterOperationAsync(null!, token));
         await client.CancelClusterOperationAsync(new CancelClusterOperation(Id, HighBit, ulong.MaxValue), token);
         Assert.Equal($"/cluster/operations/{ulong.MaxValue}/cancel", handler.Path);
         Assert.False(handler.Body.TryGetProperty("operation_id", out _));

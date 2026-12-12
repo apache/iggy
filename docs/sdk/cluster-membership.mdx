@@ -137,7 +137,7 @@ For admission, derive the verifier from a fresh secret and the `cluster_id` on t
 | PHP | `Client::generateClusterRequestId()` | `Client::generateJoinGrantSecret()`, then `Client::deriveJoinGrantVerifier($cluster_id, $secret)` | `['request' => $request_id]` |
 | Swift | `UInt128Value.random()` | `JoinGrant.generateSecret()`, then `try JoinGrant.deriveJoinGrantVerifier(clusterID: clusterID, secret: secret)` | `.request(requestID)` |
 
-Rust, Python, C++ and PHP expose the methods over TCP, QUIC, WebSocket and HTTP. Use the async client in Python, `iggy::IggyBlockingClient` in C++ and `Iggy\Client` in PHP. C# supports TCP and HTTP. In Java, call `client.system()` on the blocking TCP or HTTP client or on the asynchronous TCP client. Go, Node.js and Swift use TCP. Go takes a context first. In Node.js, call the methods on `client.cluster`.
+Rust, Python, C++ and PHP expose the methods over TCP, QUIC, WebSocket and HTTP. Use the async client in Python, `iggy::IggyBlockingClient` in C++ and `Iggy\Client` in PHP. C# supports TCP and HTTP. In Java, call `client.system()` on the blocking TCP or HTTP client or on the asynchronous TCP client. Go, Node.js and Swift use TCP. In Go, use `cluster, ok := client.(iggcon.ClusterClient)` on the result of `NewIggyClient`. When `ok` is true, call the methods on `cluster` with a context first. In Node.js, call the methods on `client.cluster`.
 
 Keep revisions and operation IDs at their full unsigned 64-bit width. Java uses `BigInteger`, Node.js uses `bigint` and PHP returns decimal strings. The HTTP API uses JSON integers for those fields and 32 hexadecimal digits for request, cluster and disk IDs.
 

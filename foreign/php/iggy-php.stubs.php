@@ -93,16 +93,18 @@ namespace Iggy {
         public function activateRelease(string $request_id, mixed $expected_revision, mixed $source_level, mixed $target_level): \Iggy\ClusterMutation {}
 
         /**
+         * Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param array $endpoint
          * @param string $grant_verifier
-         * @param mixed $expires_at_us
+         * @param mixed $expires_at
          * @param mixed $requested_slot
          * @param string|null $rack
          * @return \Iggy\ClusterMutation
          */
-        public function admitClusterNode(string $request_id, mixed $expected_revision, array $endpoint, string $grant_verifier, mixed $expires_at_us, mixed $requested_slot = null, ?string $rack = null): \Iggy\ClusterMutation {}
+        public function admitClusterNode(string $request_id, mixed $expected_revision, array $endpoint, string $grant_verifier, mixed $expires_at, mixed $requested_slot = null, ?string $rack = null): \Iggy\ClusterMutation {}
 
         /**
          * @param string $request_id
@@ -386,6 +388,8 @@ namespace Iggy {
         public function deleteUser(mixed $user_id): void {}
 
         /**
+         * Derives the verifier for a 32-digit hexadecimal cluster ID and a `JoinGrantSecret` or its 64-digit hexadecimal value.
+         *
          * @param string $cluster_id
          * @param mixed $secret
          * @return string
@@ -441,11 +445,15 @@ namespace Iggy {
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
 
         /**
+         * Generates a nonzero request ID of 32 hexadecimal digits.
+         *
          * @return string
          */
         public static function generateClusterRequestId(): string {}
 
         /**
+         * Generates a join secret. Call `exposeHex()` once to configure the joining node.
+         *
          * @return \Iggy\JoinGrantSecret
          */
         public static function generateJoinGrantSecret(): \Iggy\JoinGrantSecret {}
@@ -459,6 +467,8 @@ namespace Iggy {
         public function getClusterIdentity(): \Iggy\ClusterIdentity {}
 
         /**
+         * Reads a page of members. Pass the returned revision as `$expected_revision` when changing membership.
+         *
          * @param \Iggy\PageOrder|null $order
          * @param bool $descending
          * @param mixed $limit
@@ -475,6 +485,8 @@ namespace Iggy {
         public function getClusterMetadata(): \Iggy\ClusterMetadata {}
 
         /**
+         * Reads one page of group progress. Pass `'active'`, `['operation' => $operation_id]` or `['request' => $request_id]` as `$selector`. An operation ID is an unsigned integer or a decimal string. A request ID has 32 hexadecimal digits.
+         *
          * @param mixed $selector
          * @param \Iggy\PageOrder|null $order
          * @param bool $descending

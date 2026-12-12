@@ -28,6 +28,7 @@ import { createServer as createTlsServer } from 'node:tls';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { groupConsumerStream, singleConsumerStream, type ConsumerStreamRequest } from '../stream/consumer-stream.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT } from '../wire/index.js';
+import { GET_CLUSTER_OPERATION } from '../wire/cluster/cluster-scaling.command.js';
 import { GET_CLUSTER_IDENTITY, getClusterIdentity } from '../wire/cluster/get-cluster-identity.command.js';
 import { LEAVE_GROUP } from '../wire/consumer-group/leave-group.command.js';
 import { SYNC_GROUP } from '../wire/consumer-group/sync-group.command.js';
@@ -58,7 +59,7 @@ import { Partitioning } from '../wire/message/partitioning.utils.js';
 import { PollingStrategy, PollingStrategyKind, type PollMessagesResponse } from '../wire/message/poll.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { readWireName } from '../wire/vsr/index.js';
-import { BIND_SECRET_BYTES, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
+import { BIND_SECRET_BYTES, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, PLACEMENT_STATUS_PROTOCOL, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { ResponseError } from '../wire/error.utils.js';
 import {
   Command,
@@ -8134,9 +8135,52 @@ describe('epoch-aware partition routing', () => {
     });
   }
 
-  for (const fallback of [false, true]) {
-    it(fallback ? 'falls back to static routes after an incompatible bind' :
-      'binds before discovery and follows a lower view in a newer epoch', async () => {
+  it('decodes an in-flight status reply with the protocol from before a rebind', async () => {
+    let pending: Buffer | undefined;
+    const server = await startVsrServer((frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (code === COMMAND_CODE.GetClusterOperation) {
+        pending = replyFrame(frame, operation);
+      } else if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, operation, Buffer.alloc(0), 98));
+      } else if (code === COMMAND_CODE.BindSession) {
+        const response = registerReplyBody();
+        response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+        socket.write(replyFrame(frame, operation, response.subarray(4)));
+      } else if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+        assert.ok(pending);
+        socket.write(pending);
+        const route = Buffer.alloc(33);
+        route.writeBigUInt64LE(1n, 0);
+        route.writeBigUInt64LE(1n, 8);
+        route.writeBigUInt64LE(7n, 16);
+        route.writeUInt32LE(4, 28);
+        socket.write(replyFrame(frame, operation, route));
+      } else {
+        singleNodeHandler(server.port)(frame, socket);
+      }
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    try {
+      const options = { deadline: Date.now() + 2_000 };
+      const status = client.sendCommand(GET_CLUSTER_OPERATION.code, GET_CLUSTER_OPERATION.serialize(), options);
+      await waitUntil(() => pending !== undefined);
+      const [reply] = await Promise.all([status, client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, options)]);
+      assert.equal(reply.protocolVersion, IGGY_PROTOCOL_VERSION_MIN);
+      assert.equal(countCommand(server, COMMAND_CODE.GetPartitionEpochRoute), 1);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  for (const [fallback, description] of [
+    [undefined, 'binds before discovery and follows a lower view in a newer epoch'],
+    [IGGY_PROTOCOL_VERSION_MIN, 'falls back to static routes for a legacy replica'],
+    [PLACEMENT_STATUS_PROTOCOL, 'upgrades the fallback bind to the epoch version supported by the replica']
+  ] as const) {
+    it(description, async () => {
       const binds: number[] = [];
       let lookups = 0;
       let sends = 0;
@@ -8145,7 +8189,8 @@ describe('epoch-aware partition routing', () => {
         const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
         if (operation === Operation.Register || code === COMMAND_CODE.BindSession) {
           const response = registerReplyBody();
-          response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+          response.writeUInt32LE(operation === Operation.Register ? IGGY_PROTOCOL_VERSION :
+            fallback ?? IGGY_PROTOCOL_VERSION, 16);
           if (operation === Operation.Register) {
             socket.write(replyFrame(frame, operation, response));
           } else {
@@ -8179,9 +8224,13 @@ describe('epoch-aware partition routing', () => {
         assert.equal(server.frames[0].readUInt32LE(HEADER_SIZE), IGGY_PROTOCOL_VERSION_MIN);
         assert.equal(server.frames[1].readUInt32LE(REQUEST_OFFSET.reserved), COMMAND_CODE.BindSession);
         assertSharedBinding(server.frames[0], server.frames[1]);
-        assert.deepEqual(binds, fallback ? [negotiated, IGGY_PROTOCOL_VERSION_MIN] : [negotiated]);
-        assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), fallback ? 1 : 0);
-        assert.equal(lookups, fallback ? 0 : 3);
+        const expected = [negotiated];
+        if (fallback) expected.push(IGGY_PROTOCOL_VERSION_MIN);
+        if (fallback === PLACEMENT_STATUS_PROTOCOL) expected.push(fallback | ROUTES_BY_EPOCH);
+        assert.deepEqual(binds, expected);
+        const legacy = fallback === IGGY_PROTOCOL_VERSION_MIN;
+        assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), legacy ? 1 : 0);
+        assert.equal(lookups, legacy ? 0 : fallback ? 1 : 3);
         if (!fallback) {
           const writes = framesOf(server, Operation.SendMessages);
           assert.equal(writes.length, 2);

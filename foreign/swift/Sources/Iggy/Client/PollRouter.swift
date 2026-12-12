@@ -179,14 +179,16 @@ final class PollRouter: Sendable {
         func accepts(_ response: Responses.PartitionRoute, from source: UInt8?, started: UInt64) -> Bool {
             let candidate = (response.configurationEpoch, response.view)
             let minimum = (floor.configurationEpoch, floor.view)
-            guard started >= refusedAt, response.context.metadataOp >= floor.context.metadataOp, candidate >= minimum else {
+            guard response.context.metadataOp >= floor.context.metadataOp, candidate >= minimum else {
                 return false
             }
             if candidate != minimum { return true }
             return response.primaryReplica == floor.primaryReplica
-                && (refusedAt == 0 || (response.configurationEpoch != 0 && source == floor.primaryReplica))
+                && (refusedAt == 0 || (started >= refusedAt && response.configurationEpoch != 0 && source == floor.primaryReplica))
         }
     }
+
+    private typealias BoundConnection = (connection: any IggyConnection, version: ProtocolVersion)
 
     /// The one data connection to a primary.
     private final class Slot: Sendable {
@@ -195,12 +197,19 @@ final class PollRouter: Sendable {
             /// The session the connection is bound to. Nil before its first
             /// bind, and after a refusal that another bind can lift.
             var session: Responses.SessionIdentity?
+            var version: ProtocolVersion = .minimum
         }
 
         /// Held by the request that dials or binds the connection. The requests
         /// go over a bound connection together.
         let opening = AsyncSemaphore(permits: 1)
         private let data = NIOLockedValueBox<DataConnection?>(nil)
+
+        deinit {
+            if let connection {
+                Task { await connection.close() }
+            }
+        }
 
         /// The connection, nil once it closed.
         var connection: (any IggyConnection)? {
@@ -213,12 +222,12 @@ final class PollRouter: Sendable {
         }
 
         /// The connection, if it is bound to a session that covers `identity`.
-        func connection(boundTo identity: Responses.SessionIdentity) -> (any IggyConnection)? {
+        func connection(boundTo identity: Responses.SessionIdentity) -> BoundConnection? {
             data.withLockedValue { data in
                 guard let data, data.connection.isOpen, data.session.map({ PollRouter.covers($0, identity) }) ?? false else {
                     return nil
                 }
-                return data.connection
+                return (data.connection, data.version)
             }
         }
 
@@ -228,10 +237,11 @@ final class PollRouter: Sendable {
 
         /// Records what `connection` is bound to. Nil has the next request
         /// bind it again.
-        func mark(_ connection: any IggyConnection, boundTo identity: Responses.SessionIdentity?) {
+        func mark(_ connection: any IggyConnection, boundTo identity: Responses.SessionIdentity?, version: ProtocolVersion = .minimum) {
             data.withLockedValue { data in
                 if data?.connection === connection {
                     data?.session = identity
+                    data?.version = version
                 }
             }
         }
@@ -245,6 +255,10 @@ final class PollRouter: Sendable {
                 }
             }
         }
+    }
+
+    private struct RetiredSlot {
+        weak var slot: Slot?
     }
 
     private struct State {
@@ -264,6 +278,7 @@ final class PollRouter: Sendable {
         var aliases: [ProgressKey: Set<RouteKey>] = [:]
         var sequence: UInt64 = 0
         var slots: [String: Slot] = [:]
+        var retired: [RetiredSlot] = []
         // A session reset must not release progress still held by an older call.
         var progressLanes: [ProgressKey: ProgressLane] = [:]
         /// The committing polls and fetches in flight, and those whose
@@ -322,6 +337,12 @@ final class PollRouter: Sendable {
         state.withLockedValue { state in
             if nodes.count > 1 || (!state.nodes.isEmpty && state.nodes.keys.first != nodes.keys.first) {
                 state.clustered = true
+            }
+            let endpoints = Set(nodes.values.map(\.tcpAddress))
+            state.retired.removeAll { $0.slot == nil }
+            for endpoint in state.slots.keys where !endpoints.contains(endpoint) {
+                let slot = state.slots.removeValue(forKey: endpoint)
+                state.retired.append(RetiredSlot(slot: slot))
             }
             state.nodes = nodes
             state.metadataPrimary = metadataPrimary
@@ -484,7 +505,7 @@ final class PollRouter: Sendable {
     /// Ends the deferred requests in flight on the data connections, as
     /// ``IggyConnection/endDeferredRequests(committing:)`` tells.
     func endDeferredRequests(committing: Bool) {
-        let slots = state.withLockedValue { Array($0.slots.values) }
+        let slots = state.withLockedValue { Array($0.slots.values) + $0.retired.compactMap(\.slot) }
         for slot in slots {
             slot.connection?.endDeferredRequests(committing: committing)
         }
@@ -696,6 +717,27 @@ final class PollRouter: Sendable {
             try await backoff.pause(after: refusal, before: deadline)
         }
         throw refusal
+    }
+
+    func clusterOperationOnPrimary(
+        _ payload: [UInt8], lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+    ) async throws -> ClusterOperation {
+        try await readRoster(coordinator, lineage: lineage, deadline: deadline)
+        let (primary, fence) = state.withLockedValue { ($0.metadataPrimary, $0.fence) }
+        guard let primary else { throw IggyError(.transientNotAccepted, context: "the roster has no healthy metadata primary") }
+        let watermark = await coordinator.metadataWatermark
+        guard let identity = await coordinator.sessionIdentity(at: watermark) else { throw IggyError(.unauthenticated) }
+        let endpoint = try await endpoint(of: primary, lineage: lineage, coordinator: coordinator, deadline: deadline)
+        var replay = Replay()
+        do {
+            let reply = try await exchange(
+                at: endpoint, code: CommandCode.getClusterOperation.rawValue, body: .fixed(payload), context: ClientCore.readContext(watermark),
+                identity: identity, lineage: lineage, fence: fence, coordinator: coordinator, deadline: deadline,
+                dialDeadline: min(deadline, .now + ClientCore.failoverDialTimeout), replay: &replay)
+            return try Responses.clusterOperation(reply.body[...], version: reply.version)
+        } catch let unsent as UnsentRequest {
+            throw unsent.refusal
+        }
     }
 
     /// The pauses between the refused attempts of one request: from
@@ -933,20 +975,23 @@ final class PollRouter: Sendable {
         let endpoint = try await endpoint(of: replica, lineage: lineage, coordinator: coordinator, deadline: deadline)
         return try await exchange(
             at: endpoint, code: code, body: body, context: context, identity: identity, lineage: lineage, fence: fence, coordinator: coordinator,
-            deadline: deadline, dialDeadline: dialDeadline, replay: &replay)
+            deadline: deadline, dialDeadline: dialDeadline, replay: &replay
+        ).body
     }
 
     private func exchange(
         at endpoint: String, code: UInt32, body: Body, context: PartitionContext, identity: Responses.SessionIdentity, lineage: UInt64,
         fence: UInt128Value, coordinator: ClientCore, deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant, replay: inout Replay
-    ) async throws -> [UInt8] {
+    ) async throws -> (body: [UInt8], version: ProtocolVersion) {
         let slot = try slot(fence: fence, at: endpoint)
-        let connection = try await boundConnection(
+        defer { withExtendedLifetime(slot) {} }
+        let (connection, version) = try await boundConnection(
             in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline, dialDeadline: dialDeadline)
         do {
-            return try await exchange(
+            let response = try await exchange(
                 on: connection, code: code, body: body, context: context, identity: identity, lineage: lineage, coordinator: coordinator,
                 deadline: deadline, replay: &replay)
+            return (response, version)
         } catch let error as IggyError {
             switch error.code {
             case .staleClient, .unauthenticated:
@@ -983,7 +1028,7 @@ final class PollRouter: Sendable {
     private func boundConnection(
         in slot: Slot, at endpoint: String, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant
-    ) async throws -> any IggyConnection {
+    ) async throws -> BoundConnection {
         if let bound = slot.connection(boundTo: identity) {
             return bound
         }
@@ -1016,8 +1061,9 @@ final class PollRouter: Sendable {
             connection = dialed
             slot.install(connection)
         }
+        let version: ProtocolVersion
         do {
-            try await bind(connection, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline)
+            version = try await bind(connection, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline)
         } catch let error as IggyError {
             if open == nil {
                 await connection.close()
@@ -1027,8 +1073,8 @@ final class PollRouter: Sendable {
             }
             throw IggyError(.transientNotAccepted, context: "binding the session on \(endpoint) failed: \(error)")
         }
-        slot.mark(connection, boundTo: identity)
-        return connection
+        slot.mark(connection, boundTo: identity, version: version)
+        return (connection, version)
     }
 
     /// A request that lost its connection after it was written may have been
@@ -1057,40 +1103,17 @@ final class PollRouter: Sendable {
     private func bind(
         _ connection: any IggyConnection, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
-    ) async throws {
+    ) async throws -> ProtocolVersion {
         let secret = await coordinator.bindSecret
-        var version = await coordinator.negotiatedProtocol
-        var probe = true
-        let bound: Responses.LoginRegister
-        while true {
+        let initial = await coordinator.negotiatedProtocol
+        return try await ProtocolVersion.negotiateBinding(session: identity.session, initial: initial) { version in
             let payload = try Requests.bindSession(
                 clientID: identity.clientID, session: identity.session, metadataWatermark: identity.metadataWatermark,
                 bindSecret: secret, version: version)
             var replay = Replay()
-            let body: [UInt8]
-            do {
-                body = try await exchange(
-                    on: connection, code: CommandCode.bindSession.rawValue, body: .fixed(payload), context: .empty, identity: identity, lineage: lineage,
-                    coordinator: coordinator, deadline: deadline, replay: &replay)
-            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && version != .minimum {
-                version = .minimum
-                probe = false
-                continue
-            }
-            let response = try Responses.loginRegister(body[...])
-            if probe && version != response.serverProtocolVersion.negotiated {
-                version = response.serverProtocolVersion.negotiated
-                probe = false
-                continue
-            }
-            bound = response
-            break
-        }
-        if bound.session == 0 {
-            throw IggyError(.invalidSession, context: "the server bound session 0")
-        }
-        if identity.session != 0, bound.session != identity.session {
-            throw IggyError(.sessionMismatch, context: "asked to bind session \(identity.session), the server bound \(bound.session)")
+            return try await exchange(
+                on: connection, code: CommandCode.bindSession.rawValue, body: .fixed(payload), context: .empty, identity: identity, lineage: lineage,
+                coordinator: coordinator, deadline: deadline, replay: &replay)
         }
     }
 
@@ -1482,6 +1505,9 @@ final class PollRouter: Sendable {
             }
             if let slot = state.slots[endpoint] {
                 return slot
+            }
+            guard state.nodes.values.contains(where: { $0.tcpAddress == endpoint }) else {
+                throw UnsentRequest(refusal: IggyError(.transientNotAccepted, context: "the endpoint left the roster"))
             }
             guard state.slots.count < Self.maxDataConnections else {
                 throw IggyError(.invalidConfiguration, context: "the pool of \(Self.maxDataConnections) primary connections is full")

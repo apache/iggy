@@ -23,7 +23,6 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.async.tcp.vsr.VsrRequestEncoder;
-import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.serde.CommandCode;
 
@@ -58,6 +57,7 @@ final class SessionProtocol {
                 }
                 long session = owner.boundSession();
                 validate(response, session);
+                // Each channel probes at the minimum before declaring the maximum it just learned.
                 int declared = VsrRequestEncoder.negotiatedProtocol(
                         response.getIntLE(response.readerIndex() + Integer.BYTES + Long.BYTES));
                 CompletableFuture<Integer> negotiated = declared == VsrRequestEncoder.MIN_PROTOCOL_VERSION
@@ -102,28 +102,13 @@ final class SessionProtocol {
                 deadline,
                 state);
         return result.thenApply(response -> {
-                    try {
-                        validate(response, session);
-                        return version;
-                    } finally {
-                        response.release();
-                    }
-                })
-                .exceptionallyCompose(error -> {
-                    var server = AsyncTcpConnection.findServerError(error);
-                    if (version != VsrRequestEncoder.MIN_PROTOCOL_VERSION
-                            && server != null
-                            && server.getRawErrorCode() == IggyErrorCode.INCOMPATIBLE_PROTOCOL_VERSION.getCode()) {
-                        return bind(
-                                connection,
-                                encoder,
-                                channel,
-                                deadline,
-                                session,
-                                VsrRequestEncoder.MIN_PROTOCOL_VERSION);
-                    }
-                    return CompletableFuture.failedFuture(error);
-                });
+            try {
+                validate(response, session);
+                return version;
+            } finally {
+                response.release();
+            }
+        });
     }
 
     private static boolean current(AsyncTcpConnection connection, ConsensusSession owner, long generation) {

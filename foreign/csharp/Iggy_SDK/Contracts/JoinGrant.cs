@@ -22,6 +22,22 @@ using System.Security.Cryptography;
 
 namespace Apache.Iggy.Contracts;
 
+/// <summary>A join secret that stays redacted until explicitly exported for the joining node.</summary>
+public sealed class JoinGrantSecret
+{
+    private readonly byte[] _bytes = RandomNumberGenerator.GetBytes(32);
+
+    internal JoinGrantSecret() { }
+
+    internal ReadOnlySpan<byte> Bytes => _bytes;
+
+    /// <summary>Exports the secret as 64 lowercase hexadecimal digits.</summary>
+    public string ExposeHex() => Convert.ToHexString(_bytes).ToLowerInvariant();
+
+    /// <inheritdoc />
+    public override string ToString() => "JoinGrantSecret(<redacted>)";
+}
+
 /// <summary>Creates a join secret for the joining node and a verifier for the admission request.</summary>
 public static class JoinGrant
 {
@@ -34,7 +50,14 @@ public static class JoinGrant
         [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
     /// <summary>Generates the 32 random bytes to provide to the joining node.</summary>
-    public static byte[] GenerateSecret() => RandomNumberGenerator.GetBytes(32);
+    public static JoinGrantSecret GenerateSecret() => new();
+
+    /// <summary>Derives a lowercase hex verifier without exporting the secret.</summary>
+    public static string DeriveJoinGrantVerifier(UInt128 clusterId, JoinGrantSecret secret)
+    {
+        ArgumentNullException.ThrowIfNull(secret);
+        return DeriveJoinGrantVerifier(clusterId, secret.Bytes);
+    }
 
     /// <summary>Derives a lowercase hex verifier for one cluster from a 32-byte secret.</summary>
     public static string DeriveJoinGrantVerifier(UInt128 clusterId, ReadOnlySpan<byte> secret)

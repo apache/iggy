@@ -165,7 +165,7 @@ func DeserializeClusterOperation(data []byte, protocol uint32) (*iggcon.ClusterO
 		return nil, reader.err
 	}
 	if result.RequestID == (iggcon.ClusterRequestID{}) {
-		return nil, ierror.ErrInvalidCommand
+		return nil, ierror.ErrInvalidFormat
 	}
 	if !extended {
 		if result.Kind != iggcon.ClusterOperationKindAdmission {
@@ -196,7 +196,7 @@ func DeserializeClusterOperation(data []byte, protocol uint32) (*iggcon.ClusterO
 	}
 	activation := result.Kind == iggcon.ClusterOperationKindReleaseActivation
 	if activation {
-		if version < vsr.ProtocolVersion {
+		if version < vsr.ReleaseActivationProtocol {
 			return nil, ierror.ErrInvalidFormat
 		}
 		result.Activation = reader.readActivation()
@@ -335,11 +335,11 @@ func (reader *changeReader) readPlacement() *iggcon.ClusterPlacementStatus {
 			reader.fail("node stop has no node")
 			return placement
 		}
-		stop := &iggcon.ClusterNodeStop{Kind: clusterNodeStopKindTags[kind], NodeID: *node}
+		stop := &iggcon.ClusterNodeStop{Kind: clusterNodeStopKindTags[kind], NodeID: *node, Safe: safe}
 		if stop.Kind == iggcon.ClusterNodeStopKindRemoved {
 			stop.Incarnation, stop.DecidedOp = incarnation, decidedOp
 		} else {
-			stop.Safe, stop.Primaries, stop.Revision = safe, primaries, decidedOp
+			stop.Primaries, stop.Revision = primaries, decidedOp
 		}
 		placement.Stop = stop
 	}
@@ -365,9 +365,9 @@ func (reader *changeReader) readMovement() *iggcon.ClusterGroupMovement {
 	if (node == nil) != (kind == 0) || kind != 2 && offset != 0 {
 		reader.fail("invalid partition store blocker")
 	} else if node != nil {
-		reason := iggcon.PartitionStoreBlocker{Kind: "unverified_root"}
+		reason := iggcon.PartitionStoreBlocker{Kind: iggcon.PartitionStoreBlockerKindUnverifiedRoot}
 		if kind == 2 {
-			reason.Kind = "unreadable_segment"
+			reason.Kind = iggcon.PartitionStoreBlockerKindUnreadableSegment
 			reason.StartOffset = offset
 		}
 		movement.StoreBlocker = &iggcon.ClusterStoreBlocker{Node: *node, Reason: reason}

@@ -697,7 +697,7 @@ impl IggyClient {
                 .get_cluster_metadata()
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(PyClusterMetadata::from(metadata))
+            PyClusterMetadata::try_from(metadata)
         })
     }
 
@@ -718,11 +718,7 @@ impl IggyClient {
                 .get_cluster_identity()
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(PyClusterIdentity::from_parts(
-                identity.name,
-                identity.geo_origin,
-                identity.cluster_uid.map(|uid| uid.to_string()),
-            ))
+            Ok(PyClusterIdentity::from(identity))
         })
     }
 
@@ -759,7 +755,7 @@ impl IggyClient {
                 .get_cluster_members_page(&query)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(PyClusterMembers::from(members))
+            PyClusterMembers::try_from(members)
         })
     }
 
@@ -768,8 +764,7 @@ impl IggyClient {
     /// Requires root or the global `manage_servers` permission.
     ///
     /// Args:
-    ///     `selector_kind`: `"active"`, `"operation"`, `"request"`, a `ClusterOperationSelector`,
-    ///         or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
+    ///     `selector` accepts a `ClusterOperationSelector`. Omit it to select by `operation_id` or `request_id`. With no selector or ID, the active operation is returned.
     ///     `operation_id`: Numeric operation id when selecting by operation.
     ///     `request_id`: 32-hex-character request id when selecting by request.
     ///     order: Order by group namespace ID.
@@ -783,7 +778,7 @@ impl IggyClient {
     /// Raises:
     ///     `ValueError`: If the selector arguments or `request_id` are invalid.
     ///     `IggyError`: If the query is invalid or the request fails.
-    #[pyo3(signature = (selector_kind=None, operation_id=None, request_id=None, *, order=None, descending=false, limit=None, cursor=None))]
+    #[pyo3(signature = (selector=None, operation_id=None, request_id=None, *, order=None, descending=false, limit=None, cursor=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterOperation]", imports=("collections.abc")))]
     #[expect(
         clippy::too_many_arguments,
@@ -792,8 +787,9 @@ impl IggyClient {
     fn get_cluster_operation<'a>(
         &self,
         py: Python<'a>,
-        #[gen_stub(override_type(type_repr = "ClusterOperationSelector | builtins.str | None"))]
-        selector_kind: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "ClusterOperationSelector | None"))] selector: Option<
+            &Bound<'_, PyAny>,
+        >,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] operation_id: Option<u64>,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] request_id: Option<&str>,
         #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
@@ -801,7 +797,7 @@ impl IggyClient {
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let selector = resolve_operation_selector(selector_kind, operation_id, request_id)?;
+        let selector = resolve_operation_selector(selector, operation_id, request_id)?;
         let query = validated_page_query(order, descending, limit, cursor)?;
         let inner = self.inner.clone();
 
@@ -810,7 +806,7 @@ impl IggyClient {
                 .get_cluster_operation(selector, &query)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(PyClusterOperation::from(operation))
+            PyClusterOperation::try_from(operation)
         })
     }
 
@@ -824,7 +820,7 @@ impl IggyClient {
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
     ///     endpoint: Joining node addresses as `ClusterNodeEndpoint`.
     ///     `grant_verifier`: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
-    ///     `expires_at_us`: Grant expiry timestamp in Unix microseconds.
+    ///     `expires_at`: Grant expiry timestamp in Unix microseconds.
     ///     `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
     ///     rack: Optional rack label for the node.
     ///
@@ -833,8 +829,9 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the admission or the request fails.
-    #[pyo3(signature = (request_id, expected_revision, endpoint, grant_verifier, expires_at_us, requested_slot=None, rack=None))]
+    #[pyo3(signature = (request_id, expected_revision, endpoint, grant_verifier, expires_at, requested_slot=None, rack=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     #[expect(
         clippy::too_many_arguments,
@@ -847,7 +844,7 @@ impl IggyClient {
         expected_revision: u64,
         endpoint: &PyClusterNodeEndpoint,
         grant_verifier: &str,
-        expires_at_us: u64,
+        expires_at: u64,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] requested_slot: Option<u8>,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] rack: Option<String>,
     ) -> PyResult<Bound<'a, PyAny>> {
@@ -856,7 +853,7 @@ impl IggyClient {
             expected_revision,
             endpoint,
             grant_verifier,
-            expires_at_us,
+            expires_at,
             requested_slot,
             rack,
         )?;
@@ -919,6 +916,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the move or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     #[expect(
@@ -967,6 +965,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or `node_id` is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the evacuation or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn evacuate_cluster_node<'a>(
@@ -1000,6 +999,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the redistribution or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn redistribute_cluster_nodes<'a>(
@@ -1033,6 +1033,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or either node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the replacement or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn replace_cluster_node<'a>(
@@ -1068,6 +1069,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or `node_id` is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses maintenance or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn maintain_cluster_node<'a>(
@@ -1101,6 +1103,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the promotion or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn promote_metadata_voters<'a>(
@@ -1136,6 +1139,7 @@ impl IggyClient {
     ///
     /// Raises:
     ///     `ValueError`: If `request_id` or either node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the removal or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
     fn remove_metadata_voter<'a>(

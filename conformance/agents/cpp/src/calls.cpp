@@ -437,6 +437,192 @@ Json GetMetadataChanges(const ClientCall &call, Args &args) {
         Sdk([&](ffi::ErrorInfo &info) { return call.client.get_metadata_changes(std::move(query), info); }));
 }
 
+const char *ClusterName(ffi::ClusterObserverRole value) {
+    switch (value) {
+        case ffi::ClusterObserverRole::Unknown:
+            return "unknown";
+        case ffi::ClusterObserverRole::Primary:
+            return "primary";
+        case ffi::ClusterObserverRole::Backup:
+            return "backup";
+        case ffi::ClusterObserverRole::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterObserverRole");
+}
+
+const char *ClusterName(ffi::ClusterReachability value) {
+    switch (value) {
+        case ffi::ClusterReachability::Unknown:
+            return "unknown";
+        case ffi::ClusterReachability::Reachable:
+            return "reachable";
+        case ffi::ClusterReachability::Unreachable:
+            return "unreachable";
+    }
+    throw AgentFailure("result: unknown ClusterReachability");
+}
+
+const char *ClusterName(ffi::ClusterMemberIntent value) {
+    switch (value) {
+        case ffi::ClusterMemberIntent::Voter:
+            return "voter";
+        case ffi::ClusterMemberIntent::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterMemberIntent");
+}
+
+const char *ClusterName(ffi::ClusterCommittedRole value) {
+    switch (value) {
+        case ffi::ClusterCommittedRole::None:
+            return "none";
+        case ffi::ClusterCommittedRole::Voter:
+            return "voter";
+        case ffi::ClusterCommittedRole::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterCommittedRole");
+}
+
+const char *ClusterName(ffi::ClusterActivationBlockerReason value) {
+    switch (value) {
+        case ffi::ClusterActivationBlockerReason::Readiness:
+            return "readiness";
+        case ffi::ClusterActivationBlockerReason::DurableCrossing:
+            return "durable_crossing";
+    }
+    throw AgentFailure("result: unknown ClusterActivationBlockerReason");
+}
+
+const char *ClusterName(ffi::ClusterPlacementPhase value) {
+    switch (value) {
+        case ffi::ClusterPlacementPhase::AwaitingMetadataMembership:
+            return "awaiting_metadata_membership";
+        case ffi::ClusterPlacementPhase::Moving:
+            return "moving";
+        case ffi::ClusterPlacementPhase::Completed:
+            return "completed";
+        case ffi::ClusterPlacementPhase::Cancelled:
+            return "cancelled";
+        case ffi::ClusterPlacementPhase::Maintaining:
+            return "maintaining";
+    }
+    throw AgentFailure("result: unknown ClusterPlacementPhase");
+}
+
+const char *ClusterName(ffi::ClusterOperationChoice value) {
+    switch (value) {
+        case ffi::ClusterOperationChoice::Cancel:
+            return "cancel";
+        case ffi::ClusterOperationChoice::Wait:
+            return "wait";
+        case ffi::ClusterOperationChoice::AddNode:
+            return "add_node";
+        case ffi::ClusterOperationChoice::RestoreNode:
+            return "restore_node";
+    }
+    throw AgentFailure("result: unknown ClusterOperationChoice");
+}
+
+const char *ClusterName(ffi::ClusterGroupMovePhase value) {
+    switch (value) {
+        case ffi::ClusterGroupMovePhase::Planned:
+            return "planned";
+        case ffi::ClusterGroupMovePhase::Staging:
+            return "staging";
+        case ffi::ClusterGroupMovePhase::CutCommitted:
+            return "cut_committed";
+        case ffi::ClusterGroupMovePhase::Confirmed:
+            return "confirmed";
+        case ffi::ClusterGroupMovePhase::Completed:
+            return "completed";
+        case ffi::ClusterGroupMovePhase::Abandoned:
+            return "abandoned";
+    }
+    throw AgentFailure("result: unknown ClusterGroupMovePhase");
+}
+
+const char *ClusterName(ffi::ClusterOperationKind value) {
+    switch (value) {
+        case ffi::ClusterOperationKind::Admission:
+            return "admission";
+        case ffi::ClusterOperationKind::PartitionMove:
+            return "partition_move";
+        case ffi::ClusterOperationKind::Evacuation:
+            return "evacuation";
+        case ffi::ClusterOperationKind::Redistribution:
+            return "redistribution";
+        case ffi::ClusterOperationKind::Replacement:
+            return "replacement";
+        case ffi::ClusterOperationKind::Maintenance:
+            return "maintenance";
+        case ffi::ClusterOperationKind::MetadataMembership:
+            return "metadata_membership";
+        case ffi::ClusterOperationKind::ReleaseActivation:
+            return "release_activation";
+    }
+    throw AgentFailure("result: unknown ClusterOperationKind");
+}
+
+const char *ClusterName(ffi::ClusterOperationState value) {
+    switch (value) {
+        case ffi::ClusterOperationState::Pending:
+            return "pending";
+        case ffi::ClusterOperationState::Bound:
+            return "bound";
+        case ffi::ClusterOperationState::Cancelled:
+            return "cancelled";
+        case ffi::ClusterOperationState::Expired:
+            return "expired";
+        case ffi::ClusterOperationState::InProgress:
+            return "in_progress";
+        case ffi::ClusterOperationState::Completed:
+            return "completed";
+        case ffi::ClusterOperationState::Abandoned:
+            return "abandoned";
+    }
+    throw AgentFailure("result: unknown ClusterOperationState");
+}
+
+const char *ClusterName(ffi::ClusterOperationBlocker value) {
+    switch (value) {
+        case ffi::ClusterOperationBlocker::None:
+            return "none";
+        case ffi::ClusterOperationBlocker::AwaitingJoiner:
+            return "awaiting_joiner";
+        case ffi::ClusterOperationBlocker::Expired:
+            return "expired";
+        case ffi::ClusterOperationBlocker::NoEligibleDestination:
+            return "no_eligible_destination";
+        case ffi::ClusterOperationBlocker::FailureBudget:
+            return "failure_budget";
+        case ffi::ClusterOperationBlocker::GroupBusy:
+            return "group_busy";
+        case ffi::ClusterOperationBlocker::AwaitingMetadataMembership:
+            return "awaiting_metadata_membership";
+        case ffi::ClusterOperationBlocker::AwaitingMoves:
+            return "awaiting_moves";
+        case ffi::ClusterOperationBlocker::StorageUnknown:
+            return "storage_unknown";
+        case ffi::ClusterOperationBlocker::HistoryFull:
+            return "history_full";
+        case ffi::ClusterOperationBlocker::PrimaryDuties:
+            return "primary_duties";
+        case ffi::ClusterOperationBlocker::UnavailableVoter:
+            return "unavailable_voter";
+        case ffi::ClusterOperationBlocker::RackLoss:
+            return "rack_loss";
+        case ffi::ClusterOperationBlocker::UniqueRepairSource:
+            return "unique_repair_source";
+        case ffi::ClusterOperationBlocker::StoreDuty:
+            return "store_duty";
+        case ffi::ClusterOperationBlocker::ConfigurationEpochExhausted:
+            return "configuration_epoch_exhausted";
+    }
+    throw AgentFailure("result: unknown ClusterOperationBlocker");
+}
+
 Json ClusterJson(const ffi::ClusterNodeEndpoint &value) {
     auto result         = Json::object();
     result["name"]      = std::string(value.name);
@@ -452,7 +638,7 @@ Json ClusterJson(const ffi::ClusterNodeEndpoint &value) {
 Json ClusterJson(const ffi::ClusterObservation &value) {
     auto result                   = Json::object();
     result["observer"]            = value.observer;
-    result["observer_role"]       = std::string(value.observer_role);
+    result["observer_role"]       = ClusterName(value.observer_role);
     result["metadata_view"]       = value.metadata_view;
     result["configuration_epoch"] = std::to_string(value.configuration_epoch);
     result["served_at"]           = std::to_string(value.served_at);
@@ -461,7 +647,7 @@ Json ClusterJson(const ffi::ClusterObservation &value) {
 
 Json ClusterJson(const ffi::MemberObservation &value) {
     auto result            = Json::object();
-    result["reachability"] = std::string(value.reachability);
+    result["reachability"] = ClusterName(value.reachability);
     result["ready"]        = value.ready;
     if (!value.answer_age.empty()) {
         result["answer_age"] = std::to_string(value.answer_age[0]);
@@ -480,8 +666,8 @@ Json ClusterJson(const ffi::ClusterMember &value) {
     } else {
         result["rack"] = nullptr;
     }
-    result["intent"]              = std::string(value.intent);
-    result["committed_role"]      = std::string(value.committed_role);
+    result["intent"]              = ClusterName(value.intent);
+    result["committed_role"]      = ClusterName(value.committed_role);
     result["storage_incarnation"] = std::string(value.storage_incarnation);
     result["observation"]         = ClusterJson(value.observation);
     return result;
@@ -515,7 +701,7 @@ Json ClusterJson(const ffi::ClusterMembers &value) {
 
 Json ClusterJson(const ffi::ClusterActivationBlocker &value) {
     auto result                   = Json::object();
-    result["reason"]              = std::string(value.reason);
+    result["reason"]              = ClusterName(value.reason);
     result["namespace"]           = std::to_string(value.namespace_id);
     result["incarnation"]         = std::to_string(value.incarnation);
     result["configuration_epoch"] = std::to_string(value.configuration_epoch);
@@ -544,7 +730,7 @@ Json ClusterJson(const ffi::ClusterActivationStatus &value) {
 
 Json ClusterJson(const ffi::ClusterNodeStop &value) {
 
-    if (value.kind == "removed") {
+    if (value.kind == ffi::ClusterNodeStopKind::Removed) {
         return {{"kind", "removed"},
                 {"node_id", value.node_id},
                 {"incarnation", std::string(value.incarnation)},
@@ -559,7 +745,7 @@ Json ClusterJson(const ffi::ClusterNodeStop &value) {
 
 Json ClusterJson(const ffi::ClusterPlacementStatus &value) {
     auto result                  = Json::object();
-    result["phase"]              = std::string(value.phase);
+    result["phase"]              = ClusterName(value.phase);
     result["operation_revision"] = std::to_string(value.operation_revision);
     result["subject_nodes"]      = Json::array();
     for (const auto &item : value.subject_nodes) {
@@ -587,7 +773,7 @@ Json ClusterJson(const ffi::ClusterPlacementStatus &value) {
     }
     result["choices"] = Json::array();
     for (const auto &item : value.choices) {
-        result["choices"].push_back(std::string(item));
+        result["choices"].push_back(ClusterName(item));
     }
     result["cancellable"] = value.cancellable;
     if (!value.stop.empty()) {
@@ -600,7 +786,7 @@ Json ClusterJson(const ffi::ClusterPlacementStatus &value) {
 
 Json ClusterJson(const ffi::ClusterMetadataTransition &value) {
     auto result             = Json::object();
-    result["phase"]         = std::string(value.phase);
+    result["phase"]         = ClusterName(value.phase);
     result["target_epoch"]  = std::to_string(value.target_epoch);
     result["source_voters"] = Json::array();
     for (const auto &item : value.source_voters) {
@@ -622,8 +808,10 @@ Json ClusterJson(const ffi::ClusterMetadataTransition &value) {
 
 Json ClusterJson(const ffi::ClusterStoreBlocker &value) {
 
-    Json reason = std::string(value.reason);
-    if (!value.start_offset.empty()) {
+    Json reason = "unverified_root";
+    if (value.reason == ffi::ClusterStoreBlockerReason::UnreadableSegment) {
+        if (value.start_offset.empty())
+            throw AgentFailure("result: missing unreadable segment offset");
         reason = {{"unreadable_segment", {{"start_offset", std::to_string(value.start_offset[0])}}}};
     }
     return {{"node", value.node}, {"reason", std::move(reason)}};
@@ -631,7 +819,7 @@ Json ClusterJson(const ffi::ClusterStoreBlocker &value) {
 
 Json ClusterJson(const ffi::ClusterGroupMovement &value) {
     auto result            = Json::object();
-    result["phase"]        = std::string(value.phase);
+    result["phase"]        = ClusterName(value.phase);
     result["operation_id"] = std::to_string(value.operation_id);
     result["target_epoch"] = std::to_string(value.target_epoch);
     result["target_nodes"] = Json::array();
@@ -706,15 +894,15 @@ Json ClusterJson(const ffi::ClusterOperation &value) {
     auto result                 = Json::object();
     result["operation_id"]      = std::to_string(value.operation_id);
     result["request_id"]        = std::string(value.request_id);
-    result["kind"]              = std::string(value.kind);
-    result["state"]             = std::string(value.state);
+    result["kind"]              = ClusterName(value.kind);
+    result["state"]             = ClusterName(value.state);
     result["revision"]          = std::to_string(value.revision);
     result["node_id"]           = value.node_id;
     result["created_at"]        = std::to_string(value.created_at);
     result["expires_at"]        = std::to_string(value.expires_at);
     result["updated_op"]        = std::to_string(value.updated_op);
     result["bound_incarnation"] = std::string(value.bound_incarnation);
-    result["blocker"]           = std::string(value.blocker);
+    result["blocker"]           = ClusterName(value.blocker);
     result["observation"]       = ClusterJson(value.observation);
     if (!value.placement.empty()) {
         result["placement"] = ClusterJson(value.placement[0]);
@@ -791,14 +979,14 @@ Json GetClusterOperation(const ClientCall &call, Args &args) {
     ffi::ClusterOperationSelector selector{};
     const auto &key = args.Required("selector");
     if (key == "active")
-        selector.kind = "active";
+        selector.kind = ffi::ClusterSelectorKind::Active;
     else {
         Args fields(key);
         if (const auto *id = fields.Optional("operation")) {
-            selector.kind         = "operation";
+            selector.kind         = ffi::ClusterSelectorKind::Operation;
             selector.operation_id = WireUnsigned(*id, "operation");
         } else {
-            selector.kind       = "request";
+            selector.kind       = ffi::ClusterSelectorKind::Request;
             selector.request_id = Text(fields.Required("request"), "request");
         }
         fields.Finish();

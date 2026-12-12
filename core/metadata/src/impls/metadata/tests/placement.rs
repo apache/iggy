@@ -116,6 +116,33 @@ fn given_a_configured_default_factor_when_admitting_a_create_without_one_should_
     }
 }
 
+#[test]
+fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_rack() {
+    let mut inner = movable();
+    inner.cluster.admissions.get_mut(&10).unwrap().rack = Some("a".to_owned());
+    let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+    metadata.set_node_racks(&[
+        Some("a".to_owned()),
+        Some("b".to_owned()),
+        Some("a".to_owned()),
+    ]);
+    metadata.set_default_replication_factor(Some(2));
+    let prepare = metadata
+        .prepare_request(placement_request(1, "other", 4))
+        .unwrap();
+    let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+    for partition in request.partitions {
+        assert!(partition.members.contains(&1), "{:?}", partition.members);
+    }
+    let snapshot = metadata.placement_context(15).unwrap();
+    assert!(snapshot.is_current(&inner));
+    inner.cluster.revision += 1;
+    assert!(!snapshot.is_current(&inner));
+    inner.cluster.revision -= 1;
+    inner.revision += 1;
+    assert!(!snapshot.is_current(&inner));
+}
+
 /// Nodes 0 and 1 share a rack, so each partition with two copies keeps one
 /// in node 2, the only node of the other rack, to survive the loss of either.
 #[test]
@@ -222,7 +249,7 @@ fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_
 }
 
 #[test]
-fn given_maintenance_when_extending_should_only_defer_an_existing_legacy_topic() {
+fn given_maintenance_when_extending_should_only_refuse_an_existing_legacy_topic() {
     let mut inner = learner_fixture();
     let action = resolved_request(
         20,
@@ -245,7 +272,7 @@ fn given_maintenance_when_extending_should_only_defer_an_existing_legacy_topic()
             &extension.to_bytes(),
         ))
     };
-    assert!(matches!(extend(0), Err(IggyError::TransientNotAccepted)));
+    assert!(matches!(extend(0), Err(IggyError::ClusterOperationActive)));
     assert!(extend(9).is_ok());
 }
 

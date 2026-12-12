@@ -158,14 +158,10 @@ export const decodeVsrResponse = (
 export const readRegisteredResponse = (response: CommandResponse): LoginRegisterResponse =>
   deserializeLoginRegister(response.data);
 
-export const readRegisteredSession = (response: CommandResponse): bigint =>
-  deserializeLoginRegister(response.data).session;
-
 export const prepareVsrCommand = (
   command: number,
   payload: Buffer,
-  bindSecret: Buffer,
-  protocolVersion = IGGY_PROTOCOL_VERSION_MIN
+  bindSecret: Buffer
 ): { command: number, payload: Buffer } => {
   if (command === COMMAND_CODE.LoginUser) {
     const username = readWireName(payload, 0);
@@ -173,7 +169,7 @@ export const prepareVsrCommand = (
     return {
       command: COMMAND_CODE.LoginRegister,
       payload: serializeLoginRegister(
-        username.value, password.value, SDK_VERSION, bindSecret, protocolVersion
+        username.value, password.value, SDK_VERSION, bindSecret, IGGY_PROTOCOL_VERSION_MIN
       ),
     };
   }
@@ -181,7 +177,7 @@ export const prepareVsrCommand = (
     const token = readWireName(payload, 0);
     return {
       command: COMMAND_CODE.LoginRegisterWithAccessToken,
-      payload: serializeLoginRegisterWithPat(token.value, SDK_VERSION, bindSecret, protocolVersion),
+      payload: serializeLoginRegisterWithPat(token.value, SDK_VERSION, bindSecret, IGGY_PROTOCOL_VERSION_MIN),
     };
   }
   return { command, payload };

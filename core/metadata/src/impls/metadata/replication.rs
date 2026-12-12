@@ -232,13 +232,17 @@ where
             self.mux_stm
                 .streams()
                 .read(|inner| inner.cluster.admit_move(&resolved, movement, inner))?;
-        } else if let WireClusterAction::ReplaceNode { node, spare } = resolved.request.action
-            && node != spare
-        {
+        } else if matches!(
+            resolved.request.action,
+            WireClusterAction::ReplaceNode { .. }
+                | WireClusterAction::EvacuateNode { .. }
+                | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RedistributeNodes { .. }
+        ) {
             self.check_pending_placement_changes()?;
             self.mux_stm
                 .streams()
-                .read(|inner| inner.cluster.admit_replacement(&resolved, spare, inner))?;
+                .read(|inner| inner.cluster.admit_placement(&resolved, inner))?;
         }
         let body = resolved.to_bytes();
         Ok(build_prepare_message(

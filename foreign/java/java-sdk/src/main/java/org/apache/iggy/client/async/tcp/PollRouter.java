@@ -119,7 +119,6 @@ final class PollRouter {
     // Read without the monitor: a slot opens its link under the slot monitor, and the client reads this there to size
     // the dial timeout.
     private volatile ConnectionInfo metadataPrimary;
-    private final Map<TargetKey, Long> partitionCounts = new HashMap<>();
 
     PollRouter(Supplier<AsyncTcpConnection> coordinator, Function<ConnectionInfo, AsyncTcpConnection> connectData) {
         this(coordinator, connectData, POLL_TIMEOUT);
@@ -402,9 +401,9 @@ final class PollRouter {
         byte[] target = takeBytes(query);
         TargetKey topicKey = TargetKey.of(target).topic();
         synchronized (this) {
-            Long count = partitionCounts.get(topicKey);
-            if (count != null) {
-                return CompletableFuture.completedFuture(count);
+            Route latest = routes.countSource(topicKey);
+            if (latest != null && routeIsCurrent(latest)) {
+                return CompletableFuture.completedFuture(latest.partitionsCount);
             }
         }
         return lookup(target, deadline, state, Route::partitionsCount);
@@ -555,9 +554,7 @@ final class PollRouter {
         ByteBuf topicBytes = BytesSerializer.toBytes(topic);
         try {
             prefix.writeBytes(topicBytes);
-            TargetKey key = TargetKey.of(ByteBufUtil.getBytes(prefix));
-            partitionCounts.remove(key);
-            routes.invalidateTopic(key);
+            routes.invalidateTopic(TargetKey.of(ByteBufUtil.getBytes(prefix)));
         } finally {
             topicBytes.release();
             prefix.release();
@@ -640,7 +637,6 @@ final class PollRouter {
 
     synchronized void clear() {
         routes.clear();
-        partitionCounts.clear();
     }
 
     void observeTopology(ClusterMetadata metadata) {
@@ -1134,9 +1130,7 @@ final class PollRouter {
         IggyServerException server = AsyncTcpConnection.findServerError(error);
         boolean lostLink = connectionFailed(error);
         if (server != null && server.getRawErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE.getCode()) {
-            TargetKey topic = poll.key.topic();
-            routes.invalidateTopic(topic);
-            partitionCounts.remove(topic);
+            routes.invalidateTopic(poll.key.topic());
         } else if (isNotAccepted(error) || notPrimary || lostLink) {
             Route previous = routes.get(poll.key);
             if (previous != null) {
@@ -1207,9 +1201,8 @@ final class PollRouter {
         }
         long generation = parent.sessionOwner().generation();
         CompletableFuture<Void> roster = rosterSize == 0 || poll.refreshAfterLoss
-                ? refreshRoster(parent, poll.deadline).exceptionallyCompose(error -> {
-                    poll.terminalRoutingRefusal = true;
-                    return CompletableFuture.failedFuture(error);
+                ? refreshRoster(parent, poll.deadline).whenComplete((ignored, error) -> {
+                    poll.terminalRoutingRefusal = error != null && rosterSize == 0;
                 })
                 : CompletableFuture.completedFuture(null);
         return roster.thenCompose(ignored -> lookupConnection(poll, cached))
@@ -1348,9 +1341,15 @@ final class PollRouter {
         if (connectData == null || coordinatorEndpoint == null) {
             return CompletableFuture.completedFuture(current);
         }
+        // A refusal hints at the primary that can confirm it. A backup miss goes to the metadata
+        // leader. Otherwise reuse the coordinator's open channel before trying the other replicas.
         ConnectionInfo target = null;
         synchronized (this) {
-            if (stale != null && stale.hint != null && !poll.lookupVisited.contains(stale.hint)) {
+            if (stale != null
+                    && stale.hint != null
+                    && stale.generation == current.sessionOwner().generation()
+                    && replicas.containsValue(stale.hint)
+                    && !poll.lookupVisited.contains(stale.hint)) {
                 target = stale.hint;
             } else if (poll.backupMiss && metadataPrimary != null && !poll.lookupVisited.contains(metadataPrimary)) {
                 target = metadataPrimary;
@@ -1442,9 +1441,8 @@ final class PollRouter {
         Slot slot = connections.get(endpoint);
         boolean direct =
                 route.local ? poll.lookupSource == parent : slot != null && slot.connection == poll.lookupSource;
-        routes.put(poll.key, route, partitionCounts, poll.lookupFence, direct);
+        routes.put(poll.key, route, poll.lookupFence, direct);
         poll.lookupVisited.clear();
-        partitionCounts.put(poll.key.topic(), decoded.partitionsCount());
         return route;
     }
 

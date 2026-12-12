@@ -171,7 +171,7 @@ func TestScalingRejectsMismatchedOperationVersions(t *testing.T) {
 	}
 	clear(data[8:24])
 	_, err := DeserializeClusterOperation(data, vsr.ProtocolVersionMin)
-	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.ErrorIs(t, err, ierror.ErrInvalidFormat)
 }
 
 func TestScalingMovementBlockers(t *testing.T) {
@@ -179,7 +179,7 @@ func TestScalingMovementBlockers(t *testing.T) {
 		name       string
 		node, kind byte
 		offset     uint64
-		reason     string
+		reason     iggcon.PartitionStoreBlockerKind
 	}{
 		{"unverified root", 0, 1, 0, "unverified_root"},
 		{"first segment", 31, 2, 0, "unreadable_segment"},
@@ -240,6 +240,7 @@ func TestScalingPlacementPreservesBlockedGroupAndRequiresStopNode(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, op.Placement)
 	require.NotNil(t, op.Placement.BlockedGroup)
+	require.True(t, op.Placement.Stop.Safe)
 	require.Equal(t, uint64(math.MaxUint64), *op.Placement.BlockedGroup)
 	body[stopNode] = math.MaxUint8
 	op, err = DeserializeClusterOperation(body, vsr.ProtocolVersion)

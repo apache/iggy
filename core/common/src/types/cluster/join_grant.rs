@@ -127,6 +127,16 @@ impl JoinGrantVerifier {
     }
 }
 
+impl FromStr for JoinGrantVerifier {
+    type Err = IggyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0; JOIN_GRANT_VERIFIER_SIZE];
+        parse_hex(text, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
 impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantVerifier {
     fn from(bytes: [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Self {
         Self(bytes)
@@ -156,9 +166,7 @@ impl Serialize for JoinGrantVerifier {
 impl<'de> Deserialize<'de> for JoinGrantVerifier {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        let mut bytes = [0; JOIN_GRANT_VERIFIER_SIZE];
-        parse_hex(&text, &mut bytes)
-            .map(|()| Self(bytes))
+        text.parse()
             .map_err(|_| D::Error::custom("a join grant verifier is 64 hex characters"))
     }
 }
@@ -209,6 +217,22 @@ mod tests {
             !printed.contains(&hex(verifier.as_bytes())[..8]),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn given_a_verifier_when_parsing_should_require_exactly_64_hex_digits() {
+        let verifier: JoinGrantVerifier = SECRET.to_uppercase().parse().unwrap();
+        assert_eq!(verifier.expose_hex(), SECRET);
+        for invalid in [
+            &SECRET[..62],
+            &SECRET.replace('f', "z"),
+            &format!("{SECRET}00"),
+        ] {
+            assert!(matches!(
+                invalid.parse::<JoinGrantVerifier>(),
+                Err(IggyError::InvalidFormat)
+            ));
+        }
     }
 
     #[test]

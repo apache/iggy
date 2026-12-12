@@ -101,6 +101,61 @@ public sealed class PartitionContextTests
         Assert.Equal(legacy ? 0 : 1, node.Requests(CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE));
     }
 
+    [Theory]
+    [InlineData(12293u)]
+    [InlineData(12292u)]
+    public async Task given_a_replica_when_binding_should_try_the_session_version_then_negotiate_its_maximum(uint maximum)
+    {
+        using var coordinator = new MockNode();
+        using var primary = new MockNode();
+        var roster = new List<byte>();
+        WriteString(roster, "cluster");
+        roster.AddRange(BitConverter.GetBytes(2u));
+        WriteNode(roster, coordinator.Port, true);
+        WriteNode(roster, primary.Port, false, 1);
+        var versions = new ConcurrentQueue<uint>();
+        coordinator.Serve(request => Respond(request, false));
+        primary.Serve(request => Respond(request, true));
+        using var client = new TcpMessageStream(Configuration(coordinator), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        await SendAsync(client);
+        var expected = new List<uint> { LoginRegister.PROTOCOL_VERSION | LoginRegister.ROUTES_BY_EPOCH };
+        if (maximum < LoginRegister.PROTOCOL_VERSION)
+        {
+            expected.Add(LoginRegister.PROTOCOL_VERSION_MIN);
+            expected.Add(maximum | LoginRegister.ROUTES_BY_EPOCH);
+        }
+        Assert.Equal(expected, versions);
+
+        byte[] Respond(MockRequest request, bool replica)
+        {
+            if (request.Operation == OPERATION_REGISTER || request.Code == BIND_SESSION_CODE)
+            {
+                if (replica)
+                {
+                    var declared = BinaryPrimitives.ReadUInt32LittleEndian(request.Body);
+                    versions.Enqueue(declared);
+                    if ((declared & ~LoginRegister.ROUTES_BY_EPOCH) > maximum)
+                    {
+                        return Reply(request.Operation, [], VsrError.INCOMPATIBLE_PROTOCOL_VERSION);
+                    }
+                }
+                var answer = RegisterBody(128, replica ? maximum : LoginRegister.PROTOCOL_VERSION);
+                return Reply(request.Operation, request.Operation == OPERATION_REGISTER ? answer : answer[4..]);
+            }
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Reply(request.Operation, roster.ToArray());
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE)
+            {
+                return RouteReply(request, Polled, 1);
+            }
+            return request.Operation == (byte)VsrOperation.SendMessages
+                ? Reply(request.Operation, new byte[4]) : Answer(request);
+        }
+    }
+
     [Fact]
     public async Task given_a_refused_route_when_the_epoch_advances_should_allow_a_lower_view_above_the_watermark()
     {

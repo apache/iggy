@@ -90,13 +90,13 @@ where
     if code == GET_CLUSTER_MEMBERS_CODE {
         let request =
             GetClusterMembersRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
-        let evidence = evidence_from_owner(shard, user_id, rule).await?;
+        let evidence = evidence_from_owner(shard, user_id, rule, code).await?;
         return members_from_shard(shard, roster, &evidence, &request)
             .map(|response| response.to_bytes());
     }
     let request =
         GetClusterOperationRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
-    let evidence = evidence_from_owner(shard, user_id, rule).await?;
+    let evidence = evidence_from_owner(shard, user_id, rule, code).await?;
     operation_reply(
         &operation_from_shard(shard, &evidence, &request)?,
         protocol_version,
@@ -147,15 +147,12 @@ where
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
     let (now_us, now) = (shard.bus.realtime_micros(), shard.bus.monotonic_now());
-    // Only the metadata primary holds fresh evidence to plan and assess with.
-    let context = evidence.placement.as_deref();
     streams.read(|inner| {
         operation_response(
             inner,
             evidence,
             inner.stats_registry.directory(),
             request,
-            context,
             (now_us, now),
         )
     })
@@ -167,6 +164,7 @@ async fn evidence_from_owner<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
     rule: ClusterReadRule,
+    code: u32,
 ) -> Result<ClusterEvidence, IggyError>
 where
     B: ShellBus,
@@ -176,12 +174,13 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.id == 0 {
-        return evidence_on_shard_zero(shard, user_id, rule);
+        return evidence_on_shard_zero(shard, user_id, rule, code);
     }
     let (reply, receiver) = shard::channel(1);
     shard.forward_metadata_submit(MetadataSubmit::ClusterEvidence {
         user_id,
         rule,
+        code,
         reply,
     });
     let outcome = pin!(receiver.recv());
@@ -201,6 +200,7 @@ pub fn evidence_on_shard_zero<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
     rule: ClusterReadRule,
+    code: u32,
 ) -> Result<ClusterEvidence, IggyError>
 where
     B: ShellBus,
@@ -258,10 +258,11 @@ where
     if metadata_role == WireObserverRole::Primary {
         evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
         let metadata = shard.plane.metadata();
-        if metadata
-            .mux_stm
-            .streams()
-            .read(|inner| inner.cluster.active_placements().next().is_some())
+        if code != GET_CLUSTER_MEMBERS_CODE
+            && metadata
+                .mux_stm
+                .streams()
+                .read(|inner| inner.cluster.active_placements().next().is_some())
         {
             let available = evidence
                 .nodes
@@ -469,7 +470,6 @@ fn operation_response(
     evidence: &ClusterEvidence,
     directory: &PartitionDirectory,
     request: &GetClusterOperationRequest,
-    context: Option<&PlacementContext>,
     (now_us, now): (u64, Instant),
 ) -> Result<ClusterOperationResponse, IggyError> {
     let (after, limit) = id_page(&request.page)?;
@@ -532,6 +532,10 @@ fn operation_response(
             groups,
         },
         SelectedOperation::Placement(record) => {
+            let context = evidence.placement.as_deref();
+            if context.is_some_and(|snapshot| !snapshot.is_current(inner)) {
+                return Err(IggyError::TransientNotAccepted);
+            }
             placement_operation(record, inner, context, observation, groups)
         }
         SelectedOperation::Metadata(record) => {
@@ -877,6 +881,7 @@ fn select_operation(
     }
 }
 
+/// Reports are filtered after paging. Follow `next` even if the current page is empty.
 fn admission_groups(
     inner: &StreamsInner,
     directory: &PartitionDirectory,
@@ -1084,8 +1089,7 @@ mod tests {
         let evidence = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Primary, &[], now);
         let read = || {
             let response =
-                operation_response(&inner, &evidence, &directory, &request, None, (NOW_US, now))
-                    .unwrap();
+                operation_response(&inner, &evidence, &directory, &request, (NOW_US, now)).unwrap();
             let [WireOperationGroup::Partition(progress)] = response.groups.items.as_slice() else {
                 panic!("expected one partition");
             };
@@ -1172,8 +1176,7 @@ mod tests {
             evidence.activation_readiness_blocker =
                 Some((generation, 2, StorageIncarnation::from(3)));
             let response =
-                operation_response(&inner, &evidence, &directory, &request, None, (NOW_US, now))
-                    .unwrap();
+                operation_response(&inner, &evidence, &directory, &request, (NOW_US, now)).unwrap();
             let status = response.activation.unwrap();
             if generation == 20 {
                 let blocker = status.blocker.unwrap();
@@ -1483,7 +1486,7 @@ mod tests {
         let backup = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Backup, &[], now);
         let read_page = |selector, evidence: &ClusterEvidence, now_us, page| {
             let request = GetClusterOperationRequest { selector, page };
-            operation_response(&inner, evidence, &directory, &request, None, (now_us, now))
+            operation_response(&inner, evidence, &directory, &request, (now_us, now))
         };
         let read = |selector, evidence: &ClusterEvidence, now_us| {
             read_page(selector, evidence, now_us, WirePageQuery::default())
@@ -1542,9 +1545,8 @@ mod tests {
             selector: WireClusterOperationSelector::Operation(30),
             page: WirePageQuery::default(),
         };
-        let admission =
-            operation_response(&inner, &backup, &directory, &request, None, (NOW_US, now))
-                .expect("pending admission");
+        let admission = operation_response(&inner, &backup, &directory, &request, (NOW_US, now))
+            .expect("pending admission");
         let voter_change = ClusterOperationResponse {
             kind: WireClusterOperationKind::MetadataMembership,
             state: WireClusterOperationState::InProgress,
@@ -1605,7 +1607,7 @@ mod tests {
                 selector,
                 page: WirePageQuery::default(),
             };
-            operation_response(inner, &backup, &directory, &request, None, (NOW_US, now))
+            operation_response(inner, &backup, &directory, &request, (NOW_US, now))
         };
 
         let staged = read(&inner, WireClusterOperationSelector::Request(6)).unwrap();

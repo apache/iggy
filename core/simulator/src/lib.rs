@@ -2661,11 +2661,7 @@ fn release_moved_copies(replica: &SimReplica, node: u8, moves: &[MoveRecord], no
         if transition_report_due(replica, record.operation_id, now) {
             replica.shards[0].forward_metadata_submit(
                 shard::MetadataSubmit::ReportClusterTransition(
-                    ReportClusterTransitionRequest::Released {
-                        operation_id: record.operation_id,
-                        node,
-                        incarnation: disk_incarnation(node).into(),
-                    },
+                    record.release_report(node, disk_incarnation(node).into()),
                 ),
             );
         }

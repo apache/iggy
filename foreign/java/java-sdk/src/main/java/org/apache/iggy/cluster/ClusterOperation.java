@@ -175,8 +175,6 @@ public record ClusterOperation(
     }
 
     public enum GroupMovePhase {
-        @JsonProperty("none")
-        NONE,
         @JsonProperty("planned")
         PLANNED,
         @JsonProperty("staging")
@@ -283,8 +281,6 @@ public record ClusterOperation(
     }
 
     public enum StoreReason {
-        @JsonProperty("none")
-        NONE,
         @JsonProperty("unverified_root")
         UNVERIFIED_ROOT,
         @JsonProperty("unreadable_segment")

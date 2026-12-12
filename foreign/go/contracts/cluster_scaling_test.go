@@ -127,7 +127,7 @@ func TestScalingGrantAndRequests(t *testing.T) {
 	rack := "rack-z"
 	endpoint := iggcon.ClusterNodeEndpoint{Name: "joiner-31", IP: "10.0.0.31", TCP: 8090, QUIC: 8080, HTTP: 3000, WebSocket: 8092, Replica: 8091}
 	cases := map[string]encoding.BinaryMarshaler{
-		"admit_hex":            iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAtUS: 1700000060000000},
+		"admit_hex":            iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAt: 1700000060000000},
 		"cancel_hex":           iggcon.CancelClusterOperation{RequestID: id, ExpectedRevision: revision, OperationID: 1 << 63},
 		"move_partition_hex":   iggcon.MoveClusterPartition{RequestID: id, ExpectedRevision: revision, StreamID: 3, TopicID: 4, PartitionID: 5, TargetNodes: []uint8{31, 1, 2}, PrimaryNode: 31},
 		"evacuate_hex":         iggcon.EvacuateClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 2},

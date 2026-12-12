@@ -54,6 +54,7 @@
 
 namespace iggy {
 
+/** @brief Advertised node addresses. A zero client port disables that transport. */
 struct ClusterNodeEndpoint {
     std::string name{};
     std::string ip{};
@@ -66,88 +67,53 @@ struct ClusterNodeEndpoint {
     [[nodiscard]] ffi::ClusterNodeEndpoint ToFfi() const;
 };
 
-enum class ClusterObserverRole : std::uint8_t { Unknown, Primary, Backup, Learner };
+/** @brief Role of the metadata replica serving a read. */
+using ClusterObserverRole = ffi::ClusterObserverRole;
+/** @brief Whether the observer has a recent answer from the member. */
+using ClusterReachability = ffi::ClusterReachability;
+/** @brief The step waiting for a participant during release activation. */
+using ClusterActivationBlockerReason = ffi::ClusterActivationBlockerReason;
+/** @brief Current stage of a placement operation. */
+using ClusterPlacementPhase = ffi::ClusterPlacementPhase;
+/** @brief An action available to the operator. */
+using ClusterOperationChoice = ffi::ClusterOperationChoice;
+/** @brief Progress of a group configuration change. */
+using ClusterGroupMovePhase = ffi::ClusterGroupMovePhase;
+/** @brief Storage condition preventing a move. */
+using ClusterStoreBlockerReason = ffi::ClusterStoreBlockerReason;
+/** @brief First condition holding up the operation. */
+using ClusterOperationBlocker = ffi::ClusterOperationBlocker;
 
-enum class ClusterReachability : std::uint8_t { Unknown, Reachable, Unreachable };
-
-enum class ClusterActivationBlockerReason : std::uint8_t { Readiness, DurableCrossing };
-
-enum class ClusterPlacementPhase : std::uint8_t {
-    AwaitingMetadataMembership,
-    Moving,
-    Completed,
-    Cancelled,
-    Maintaining
-};
-
-enum class ClusterOperationChoice : std::uint8_t { Cancel, Wait, AddNode, RestoreNode };
-
-enum class ClusterGroupMovePhase : std::uint8_t { Planned, Staging, CutCommitted, Confirmed, Completed, Abandoned };
-
-enum class ClusterStoreBlockerReason : std::uint8_t { UnverifiedRoot, UnreadableSegment };
-
-enum class ClusterOperationBlocker : std::uint8_t {
-    None,
-    AwaitingJoiner,
-    Expired,
-    NoEligibleDestination,
-    FailureBudget,
-    GroupBusy,
-    AwaitingMetadataMembership,
-    AwaitingMoves,
-    StorageUnknown,
-    HistoryFull,
-    PrimaryDuties,
-    UnavailableVoter,
-    RackLoss,
-    UniqueRepairSource,
-    StoreDuty,
-    ConfigurationEpochExhausted
-};
-
+/** @brief Metadata view and epoch observed by the node serving the read. */
 struct ClusterObservation {
     std::uint8_t observer{};
     ClusterObserverRole observer_role{};
     std::uint32_t metadata_view{};
     std::uint64_t configuration_epoch{};
-    std::uint64_t served_at{};
+    std::uint64_t served_at{};  ///< Unix time in microseconds when the observer served the reply.
     static ClusterObservation FromFfi(ffi::ClusterObservation value);
 };
 
+/** @brief The observer's latest reachability and readiness evidence for a member. */
 struct MemberObservation {
     ClusterReachability reachability{};
     bool ready{};
-    std::optional<std::uint64_t> answer_age{};
+    std::optional<std::uint64_t> answer_age{};  ///< Microseconds since the latest answer, absent without an answer.
     static MemberObservation FromFfi(ffi::MemberObservation value);
 };
 
-enum class ClusterMemberIntent : std::uint8_t { Voter, Learner };
+/** @brief Requested role in the metadata group. */
+using ClusterMemberIntent = ffi::ClusterMemberIntent;
+/** @brief Current role in the committed metadata configuration. */
+using ClusterCommittedRole = ffi::ClusterCommittedRole;
+/** @brief Distinguishes durable removal from a live stop assessment. */
+using ClusterNodeStopKind = ffi::ClusterNodeStopKind;
+/** @brief The requested membership, placement or release change. */
+using ClusterOperationKind = ffi::ClusterOperationKind;
+/** @brief Lifecycle state of a cluster operation. */
+using ClusterOperationState = ffi::ClusterOperationState;
 
-enum class ClusterCommittedRole : std::uint8_t { None, Voter, Learner };
-
-enum class ClusterNodeStopKind : std::uint8_t { Removed, Assessed };
-
-enum class ClusterOperationKind : std::uint8_t {
-    Admission,
-    PartitionMove,
-    Evacuation,
-    Redistribution,
-    Replacement,
-    Maintenance,
-    MetadataMembership,
-    ReleaseActivation
-};
-
-enum class ClusterOperationState : std::uint8_t {
-    Pending,
-    Bound,
-    Cancelled,
-    Expired,
-    InProgress,
-    Completed,
-    Abandoned
-};
-
+/** @brief The intended and committed roles of a node and its bound disk. */
 struct ClusterMember {
     std::uint8_t node_id{};
     ClusterNodeEndpoint endpoint{};
@@ -159,12 +125,14 @@ struct ClusterMember {
     static ClusterMember FromFfi(ffi::ClusterMember value);
 };
 
+/** @brief One page of members. Supply next as the cursor until it is absent. */
 struct ClusterMemberPage {
     std::vector<ClusterMember> items{};
     std::optional<std::string> next{};
     static ClusterMemberPage FromFfi(ffi::ClusterMemberPage value);
 };
 
+/** @brief Membership revision, observer evidence and one page of nodes. */
 struct ClusterMembers {
     std::string cluster_id{};
     std::uint64_t revision{};
@@ -174,6 +142,7 @@ struct ClusterMembers {
     static ClusterMembers FromFfi(ffi::ClusterMembers value);
 };
 
+/** @brief The replica or storage group holding up release activation. */
 struct ClusterActivationBlocker {
     ClusterActivationBlockerReason reason{};
     std::uint64_t namespace_id{};
@@ -184,6 +153,7 @@ struct ClusterActivationBlocker {
     static ClusterActivationBlocker FromFfi(ffi::ClusterActivationBlocker value);
 };
 
+/** @brief Release levels, barrier progress and remaining activation capacity. */
 struct ClusterActivationStatus {
     std::uint32_t source_level{};
     std::uint32_t target_level{};
@@ -199,17 +169,19 @@ struct ClusterActivationStatus {
     static ClusterActivationStatus FromFfi(ffi::ClusterActivationStatus value);
 };
 
+/** @brief A removal receipt has incarnation and decided_op. A stop assessment has safe, primaries and revision. */
 struct ClusterNodeStop {
     ClusterNodeStopKind kind{};
     std::uint8_t node_id{};
-    std::string incarnation{};
-    std::uint64_t decided_op{};
-    bool safe{};
-    std::uint32_t primaries{};
-    std::uint64_t revision{};
+    std::optional<std::string> incarnation{};
+    std::optional<std::uint64_t> decided_op{};
+    std::optional<bool> safe{};
+    std::optional<std::uint32_t> primaries{};
+    std::optional<std::uint64_t> revision{};
     static ClusterNodeStop FromFfi(ffi::ClusterNodeStop value);
 };
 
+/** @brief Placement progress, available actions and any stop assessment or removal receipt. */
 struct ClusterPlacementStatus {
     ClusterPlacementPhase phase{};
     std::uint64_t operation_revision{};
@@ -229,6 +201,7 @@ struct ClusterPlacementStatus {
     static ClusterPlacementStatus FromFfi(ffi::ClusterPlacementStatus value);
 };
 
+/** @brief The old and new metadata voters and their transition progress. */
 struct ClusterMetadataTransition {
     ClusterGroupMovePhase phase{};
     std::uint64_t target_epoch{};
@@ -241,6 +214,7 @@ struct ClusterMetadataTransition {
     static ClusterMetadataTransition FromFfi(ffi::ClusterMetadataTransition value);
 };
 
+/** @brief A storage problem. Only an unreadable segment has a start offset. */
 struct ClusterStoreBlocker {
     std::uint8_t node{};
     ClusterStoreBlockerReason reason{};
@@ -248,6 +222,7 @@ struct ClusterStoreBlocker {
     static ClusterStoreBlocker FromFfi(ffi::ClusterStoreBlocker value);
 };
 
+/** @brief The target configuration and missing acknowledgements for a partition move. */
 struct ClusterGroupMovement {
     ClusterGroupMovePhase phase{};
     std::uint64_t operation_id{};
@@ -264,30 +239,34 @@ struct ClusterGroupMovement {
     static ClusterGroupMovement FromFfi(ffi::ClusterGroupMovement value);
 };
 
+/** @brief The activation barrier for one group and whether it crossed that barrier. */
 struct ClusterGroupActivation {
     std::uint64_t barrier_op{};
     bool crossed{};
     static ClusterGroupActivation FromFfi(ffi::ClusterGroupActivation value);
 };
 
+/** @brief Observed position of a group and its movement or release activation progress. */
 struct ClusterGroupProgress {
     std::uint64_t namespace_id{};
     std::uint64_t created_revision{};
     std::uint32_t view{};
     std::uint64_t commit{};
-    std::uint64_t age{};
+    std::uint64_t age{};  ///< Microseconds since the latest progress report.
     bool stale{};
     std::optional<ClusterGroupMovement> movement{};
     std::optional<ClusterGroupActivation> activation{};
     static ClusterGroupProgress FromFfi(ffi::ClusterGroupProgress value);
 };
 
+/** @brief Group progress in namespace order. Follow next even when items is empty. */
 struct ClusterGroupPage {
     std::vector<ClusterGroupProgress> items{};
     std::optional<std::string> next{};
     static ClusterGroupPage FromFfi(ffi::ClusterGroupPage value);
 };
 
+/** @brief The durable status of one cluster operation and one page of its groups. */
 struct ClusterOperation {
     std::uint64_t operation_id{};
     std::string request_id{};
@@ -295,8 +274,8 @@ struct ClusterOperation {
     ClusterOperationState state{};
     std::uint64_t revision{};
     std::uint8_t node_id{};
-    std::uint64_t created_at{};
-    std::uint64_t expires_at{};
+    std::uint64_t created_at{};  ///< Unix time in microseconds when the operation began.
+    std::uint64_t expires_at{};  ///< Grant expiry as Unix time in microseconds, zero for non-admissions.
     std::uint64_t updated_op{};
     std::string bound_incarnation{};
     ClusterOperationBlocker blocker{};
@@ -308,6 +287,7 @@ struct ClusterOperation {
     static ClusterOperation FromFfi(ffi::ClusterOperation value);
 };
 
+/** @brief A mutation receipt. An identical retry returns the original operation ID and sets existing. */
 struct ClusterMutation {
     std::uint64_t operation_id{};
     std::uint64_t revision{};
@@ -316,6 +296,7 @@ struct ClusterMutation {
     static ClusterMutation FromFfi(ffi::ClusterMutation value);
 };
 
+/** @brief Select the active operation or look up a specific operation ID or request ID. */
 class ClusterOperationSelector {
   public:
     static ClusterOperationSelector Active() { return ClusterOperationSelector(Kind::Active, 0, {}); }
@@ -328,7 +309,7 @@ class ClusterOperationSelector {
     [[nodiscard]] ffi::ClusterOperationSelector ToFfi() const;
 
   private:
-    enum class Kind : std::uint8_t { Active, Operation, Request };
+    using Kind = ffi::ClusterSelectorKind;
     ClusterOperationSelector(Kind kind, std::uint64_t operation_id, std::string request_id)
         : kind_(kind), operation_id_(operation_id), request_id_(std::move(request_id)) {}
     Kind kind_;
@@ -336,6 +317,7 @@ class ClusterOperationSelector {
     std::string request_id_;
 };
 
+/** @brief Admit a learner with a cluster-bound grant verifier. An absent requested_slot selects a free slot. */
 struct AdmitClusterNode {
     std::string request_id{};
     std::uint64_t expected_revision{};
@@ -343,10 +325,11 @@ struct AdmitClusterNode {
     ClusterNodeEndpoint endpoint{};
     std::optional<std::string> rack{};
     std::string grant_verifier{};
-    std::uint64_t expires_at{};
+    std::uint64_t expires_at{};  ///< Grant expiry as Unix time in microseconds.
     [[nodiscard]] ffi::AdmitClusterNode ToFfi() const;
 };
 
+/** @brief Cancel a pending operation or close a maintenance window by operation ID. */
 struct CancelClusterOperation {
     std::string request_id{};
     std::uint64_t expected_revision{};
@@ -354,6 +337,7 @@ struct CancelClusterOperation {
     [[nodiscard]] ffi::CancelClusterOperation ToFfi() const;
 };
 
+/** @brief Move a partition to target_nodes and designate its first primary. */
 struct MoveClusterPartition {
     std::string request_id{};
     std::uint64_t expected_revision{};
@@ -362,54 +346,114 @@ struct MoveClusterPartition {
     std::uint32_t partition_id{};
     std::vector<std::uint8_t> target_nodes{};
     std::uint8_t primary_node{};
+
+    MoveClusterPartition(std::string request_id,
+                         std::uint64_t expected_revision,
+                         std::uint32_t stream_id,
+                         std::uint32_t topic_id,
+                         std::uint32_t partition_id,
+                         std::vector<std::uint8_t> target_nodes,
+                         std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          stream_id(stream_id),
+          topic_id(topic_id),
+          partition_id(partition_id),
+          target_nodes(std::move(target_nodes)),
+          primary_node(primary_node) {}
     [[nodiscard]] ffi::MoveClusterPartition ToFfi() const;
 };
 
+/** @brief Move a node's copies away before releasing its disk. */
 struct EvacuateClusterNode {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint8_t node_id{};
+
+    EvacuateClusterNode(std::string request_id, std::uint64_t expected_revision, std::uint8_t node_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_id(node_id) {}
     [[nodiscard]] ffi::EvacuateClusterNode ToFfi() const;
 };
 
+/** @brief Spread copies over the specified nodes in ascending node ID order. */
 struct RedistributeClusterNodes {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::vector<std::uint8_t> node_ids{};
+
+    RedistributeClusterNodes(std::string request_id,
+                             std::uint64_t expected_revision,
+                             std::vector<std::uint8_t> node_ids)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_ids(std::move(node_ids)) {}
     [[nodiscard]] ffi::RedistributeClusterNodes ToFfi() const;
 };
 
+/** @brief Move the departing node's copies to the designated empty spare. */
 struct ReplaceClusterNode {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint8_t node_id{};
     std::uint8_t spare_node_id{};
+
+    ReplaceClusterNode(std::string request_id,
+                       std::uint64_t expected_revision,
+                       std::uint8_t node_id,
+                       std::uint8_t spare_node_id)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          node_id(node_id),
+          spare_node_id(spare_node_id) {}
     [[nodiscard]] ffi::ReplaceClusterNode ToFfi() const;
 };
 
+/** @brief Open a maintenance window. Check the operation's stop assessment before stopping the node. */
 struct MaintainClusterNode {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint8_t node_id{};
+
+    MaintainClusterNode(std::string request_id, std::uint64_t expected_revision, std::uint8_t node_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), node_id(node_id) {}
     [[nodiscard]] ffi::MaintainClusterNode ToFfi() const;
 };
 
+/** @brief Promote bound learners to metadata voters and name the first primary. */
 struct PromoteMetadataVoters {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::vector<std::uint8_t> nodes{};
     std::uint8_t primary_node{};
+
+    PromoteMetadataVoters(std::string request_id,
+                          std::uint64_t expected_revision,
+                          std::vector<std::uint8_t> nodes,
+                          std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          nodes(std::move(nodes)),
+          primary_node(primary_node) {}
     [[nodiscard]] ffi::PromoteMetadataVoters ToFfi() const;
 };
 
+/** @brief Remove a metadata voter and designate a remaining voter as primary. */
 struct RemoveMetadataVoter {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint8_t node{};
     std::uint8_t primary_node{};
+
+    RemoveMetadataVoter(std::string request_id,
+                        std::uint64_t expected_revision,
+                        std::uint8_t node,
+                        std::uint8_t primary_node)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          node(node),
+          primary_node(primary_node) {}
     [[nodiscard]] ffi::RemoveMetadataVoter ToFfi() const;
 };
 
+/** @brief Activate the target release level from the expected source level. */
 struct ActivateRelease {
     std::string request_id{};
     std::uint64_t expected_revision{};
@@ -418,6 +462,7 @@ struct ActivateRelease {
     [[nodiscard]] ffi::ActivateRelease ToFfi() const;
 };
 
+/** @brief The cluster name, optional geo origin and unique identifier. */
 struct ClusterIdentity {
     std::string name;
     std::optional<std::string> geo_origin;
@@ -425,25 +470,35 @@ struct ClusterIdentity {
     static ClusterIdentity FromFfi(ffi::ClusterIdentity value);
 };
 
+/** @brief An advertised replica and its transport ports, role and status. */
 struct ClusterNode {
-    std::uint8_t replica_id;
+    std::uint8_t replica_id{};
     std::string name;
     std::string ip;
-    std::uint16_t tcp, quic, http, websocket;
+    std::uint16_t tcp{}, quic{}, http{}, websocket{};
     std::string role;
     std::string status;
 };
 
+/** @brief The answering server's view of the cluster roster. */
 struct ClusterMetadata {
     std::string name;
     std::vector<ClusterNode> nodes;
     static ClusterMetadata FromFfi(ffi::ClusterMetadata value);
 };
 
+/** @brief Generates a nonzero request ID of 32 hexadecimal digits.
+ * @throws IggyException if the random source fails.
+ */
 std::string GenerateClusterRequestId();
+
+/** @brief A move-only join secret. Stream output redacts its value. */
 class JoinGrantSecret {
   public:
-    [[nodiscard]] std::string ExposeHex() const { return std::string(inner_->expose_hex()); }
+    /** @brief Returns 64 lowercase hex digits for the joining node.
+     * @throws IggyException if the secret was moved from.
+     */
+    [[nodiscard]] std::string ExposeHex() const;
     friend std::ostream &operator<<(std::ostream &out, const JoinGrantSecret &) {
         return out << "JoinGrantSecret(<redacted>)";
     }
@@ -452,11 +507,21 @@ class JoinGrantSecret {
     friend JoinGrantSecret GenerateJoinGrantSecret();
     friend std::string DeriveJoinGrantVerifier(std::string_view, const JoinGrantSecret &);
     explicit JoinGrantSecret(rust::Box<ffi::JoinGrantSecret> inner) : inner_(std::move(inner)) {}
+    [[nodiscard]] const ffi::JoinGrantSecret &Handle() const;
     rust::Box<ffi::JoinGrantSecret> inner_;
 };
 
+/** @brief Generates a one-time join secret.
+ * @throws IggyException if the random source fails.
+ */
 JoinGrantSecret GenerateJoinGrantSecret();
+/** @brief Derives a verifier for the 32-digit hexadecimal cluster ID.
+ * @throws IggyException if the ID is malformed or the secret was moved from.
+ */
 std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret);
+/** @brief Derives a verifier from the hexadecimal cluster ID and 64-digit hexadecimal secret.
+ * @throws IggyException if either argument is malformed.
+ */
 std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret);
 
 class Consumer;
@@ -550,8 +615,8 @@ inline std::chrono::microseconds GeoTopicDuration(std::chrono::microseconds dura
  *
  * Code() and Kind() are available only when a call forwards a typed Rust SDK
  * error, as IggyBlockingClient documents. C++ or bridge-local argument errors
- * leave Code() empty and Kind() empty, except the metadata change calls and
- * the page calls, which report invalid input with the kind each one documents.
+ * leave Code() empty and Kind() empty, except for metadata changes, page
+ * queries and cluster requests, which report the SDK error code and kind.
  * OperationId() is present only for operation_uncertain, lane_blocked,
  * operation_not_retained, partition_lane_blocked and fetch_progress_uncertain
  * errors and preserves the full unsigned 64-bit ID. BlockedPartitionId() is
@@ -8385,20 +8450,68 @@ class IggyBlockingClient final {
      */
     ConnectionInfo GetConnectionInfo();
 
+    /**
+     * @brief Returns the stable identity of the cluster.
+     * @throws IggyException if the read fails.
+     */
     ClusterIdentity GetClusterIdentity();
+
+    /**
+     * @brief Returns the advertised replica roster.
+     * @throws IggyException if the read fails.
+     */
     ClusterMetadata GetClusterMetadata();
+
+    /**
+     * @brief Returns one page of members. Use the revision for subsequent mutations.
+     * @throws IggyException if the read fails.
+     */
     ClusterMembers GetClusterMembersPage(const PageQuery &query = {});
+
+    /**
+     * @brief Returns the selected operation with one page of group progress.
+     * @throws IggyException if the read fails.
+     */
     ClusterOperation GetClusterOperation(const ClusterOperationSelector &selector, const PageQuery &query = {});
+
+    /**
+     * @name Cluster mutations
+     *
+     * Use the revision from GetClusterMembersPage(). When retrying a request after losing its reply,
+     * reuse the original request ID, revision and arguments to recover its receipt.
+     * @throws IggyException if input is invalid, the revision changed or the operation fails.
+     * @{
+     */
+    /** @brief Admit a learner with a cluster-bound grant verifier. */
     ClusterMutation AdmitClusterNode(const AdmitClusterNode &request);
+
+    /** @brief Cancel a pending operation or close a maintenance window by operation ID. */
     ClusterMutation CancelClusterOperation(const CancelClusterOperation &request);
+
+    /** @brief Move a partition to target_nodes and designate its first primary. */
     ClusterMutation MoveClusterPartition(const MoveClusterPartition &request);
+
+    /** @brief Move a node's copies away before releasing its disk. */
     ClusterMutation EvacuateClusterNode(const EvacuateClusterNode &request);
+
+    /** @brief Spread copies over the specified nodes in ascending node ID order. */
     ClusterMutation RedistributeClusterNodes(const RedistributeClusterNodes &request);
+
+    /** @brief Move the departing node's copies to the designated empty spare. */
     ClusterMutation ReplaceClusterNode(const ReplaceClusterNode &request);
+
+    /** @brief Open a maintenance window. */
     ClusterMutation MaintainClusterNode(const MaintainClusterNode &request);
+
+    /** @brief Promote bound learners to metadata voters and name the first primary. */
     ClusterMutation PromoteMetadataVoters(const PromoteMetadataVoters &request);
+
+    /** @brief Remove a metadata voter and designate a remaining voter as primary. */
     ClusterMutation RemoveMetadataVoter(const RemoveMetadataVoter &request);
+
+    /** @brief Activate the target release level from the expected source level. */
     ClusterMutation ActivateRelease(const ActivateRelease &request);
+    /** @} */
 
     /**
      * @brief Authenticates with a username and password.

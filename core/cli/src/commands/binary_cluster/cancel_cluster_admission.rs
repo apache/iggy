@@ -20,7 +20,7 @@ use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
-    CancelClusterAdmission, Client, ClusterOperationKind, ClusterOperationSelector,
+    CancelClusterOperation, Client, ClusterOperationKind, ClusterOperationSelector,
     ClusterRequestId, PageQuery,
 };
 use tracing::{Level, event};
@@ -93,7 +93,7 @@ impl CliCommand for CancelClusterAdmissionCmd {
             );
         }
         let committed = client
-            .cancel_cluster_operation(&CancelClusterAdmission {
+            .cancel_cluster_operation(&CancelClusterOperation {
                 request_id,
                 expected_revision,
                 operation_id: self.operation_id,

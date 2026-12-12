@@ -31,7 +31,7 @@ namespace {
 struct ClusterContext {
     std::optional<iggy::IggyBlockingClient> client;
     std::vector<iggy::ClusterMember> voters;
-    iggy::MaintainClusterNode request;
+    iggy::MaintainClusterNode request{iggy::GenerateClusterRequestId(), 0, 1};
     iggy::ClusterMutation receipt;
 };
 }  // namespace
@@ -84,9 +84,7 @@ THEN("^I should see voters 0 and 1 in order with bound storage$") {
 
 WHEN("^I request maintenance for node 1 at the observed revision$") {
     cucumber::ScenarioScope<ClusterContext> context;
-    context->request.node_id    = 1;
-    context->request.request_id = iggy::GenerateClusterRequestId();
-    context->receipt            = context->client->MaintainClusterNode(context->request);
+    context->receipt = context->client->MaintainClusterNode(context->request);
     ASSERT_FALSE(context->receipt.existing);
 }
 

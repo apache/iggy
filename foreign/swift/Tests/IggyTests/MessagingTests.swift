@@ -149,6 +149,93 @@ struct MessagingTests {
         await client.shutdown()
     }
 
+    @Test func aMaintenanceReadFollowsTheNewLeaderAndNegotiatesAfterFallback() async throws {
+        let former = try await FakeVSRServer.started()
+        let current = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await former.stop()
+                await current.stop()
+            }
+        }
+        let addresses = [former.address, current.address]
+        let moved = Locked(false)
+        let assessment = GoldenFixture.shared.bytes("cluster.operations.maintenance_assessed_0_12_4")
+        await former.respond { request in
+            if request.operation == .register || request.code == CommandCode.bindSession.rawValue {
+                return .ok(FakeVSRServer.registerBody(protocolVersion: .current))
+            }
+            if request.code == CommandCode.getClusterMetadata.rawValue {
+                return .ok(FakeVSRServer.rosterBody(addresses, leaderIndex: moved.withLock { $0 } ? 1 : 0))
+            }
+            if request.code == CommandCode.getClusterOperation.rawValue {
+                moved.withLock { $0 = true }
+                var backup = assessment
+                backup[89] = ClusterObserverRole.backup.rawValue
+                backup[172] = 0
+                return .ok(backup)
+            }
+            return FakeVSRServer.defaultReply(request, address: former.address)
+        }
+        await current.respond { request in
+            if request.code == CommandCode.bindSession.rawValue {
+                if UInt32(littleEndianBytes: request.payload[..<4]) == ProtocolVersion.current.declaration {
+                    return .status(IggyErrorCode.incompatibleProtocolVersion.rawValue)
+                }
+                return .ok(FakeVSRServer.registerBody(protocolVersion: .placement))
+            }
+            if request.code == CommandCode.getClusterOperation.rawValue {
+                var reply = assessment
+                reply[88] = 1
+                return .ok(reply)
+            }
+            return FakeVSRServer.defaultReply(request, address: current.address)
+        }
+        let client = try await connectedClient(former)
+        let operation = try await client.getClusterOperation(selector: .active)
+        #expect(operation.observation.observerRole == .primary)
+        #expect(operation.placement?.stop == .assessed(nodeID: 1, safe: true, primaries: 0, revision: operation.revision))
+        let declarations = await requests(current, .bindSession).map { UInt32(littleEndianBytes: $0.payload[..<4]) }
+        #expect(declarations == [ProtocolVersion.current.declaration, ProtocolVersion.minimum.declaration, ProtocolVersion.placement.declaration])
+        #expect(await requests(former, .getClusterOperation).count == 1)
+        #expect(await requests(current, .getClusterOperation).count == 1)
+        await client.shutdown()
+    }
+
+    @Test func aRetiredConnectionClosesOnlyAfterItsLastRequest() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await primary.stop()
+                await coordinator.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address])
+        await coordinator.respond { request in
+            if request.code == CommandCode.getClusterMetadata.rawValue { return .ok(roster) }
+            return FakeVSRServer.defaultReply(request, address: coordinator.address)
+        }
+        let release = Locked(false)
+        await primary.respond { request in
+            if request.code == CommandCode.getStats.rawValue {
+                _ = await eventually { release.withLock { $0 } }
+                return .ok([42])
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await connectedClient(coordinator)
+        let task = Task { try await client.sendRawRequest(code: CommandCode.getStats.rawValue, payload: [], replica: 1) }
+        #expect(await eventually { await requests(primary, .getStats).count == 1 })
+        let reduced = FakeVSRServer.rosterBody([coordinator.address])
+        client.core.pollRouter.learnRoster(try Responses.clusterMetadata(reduced[...]))
+        #expect(await primary.openConnectionCount == 1)
+        release.withLock { $0 = true }
+        #expect(try await task.value == [42])
+        #expect(await eventually { await primary.openConnectionCount == 0 })
+        await client.shutdown()
+    }
+
     @Test func sendsCaptureTheRouteContextOnce() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -1129,6 +1216,60 @@ struct MessagingTests {
         #expect(await requests(previous, .pollMessages).count == 1)
         #expect(await requests(current, .pollMessages).count == 1)
         #expect(await requests(coordinator, .getPartitionRoute).isEmpty)
+        await client.shutdown()
+    }
+
+    @Test func anEarlierAliasLookupCanAdvancePastARefusedEpoch() async throws {
+        let coordinator = try await FakeVSRServer.started()
+        let primary = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let lookups = Locked(0)
+        let confirming = Locked(false)
+        let aliasDone = Locked(false)
+        defer { aliasDone.withLock { $0 = true } }
+        for server in [coordinator, primary] {
+            await server.respond { request in
+                if request.operation == .register || request.code == CommandCode.bindSession.rawValue {
+                    return .ok(FakeVSRServer.registerBody(protocolVersion: .current))
+                }
+                switch request.code.flatMap(CommandCode.init(rawValue:)) {
+                case .getClusterMetadata:
+                    return .ok(FakeVSRServer.rosterBody([coordinator.address, primary.address]))
+                case .getPartitionEpochRoute where server === coordinator:
+                    let lookup = lookups.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    if lookup > 1 { _ = await eventually { confirming.withLock { $0 } } }
+                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1, epoch: lookup == 1 ? 1 : 2))
+                case .pollMessages where !confirming.withLock({ $0 }):
+                    _ = await eventually { lookups.withLock { $0 > 1 } }
+                    return .status(IggyErrorCode.notPrimary.rawValue)
+                case .getPartitionEpochRoute:
+                    confirming.withLock { $0 = true }
+                    _ = await eventually { aliasDone.withLock { $0 } }
+                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1, epoch: 2))
+                default:
+                    return FakeVSRServer.defaultReply(request, address: server.address)
+                }
+            }
+        }
+        let client = try await connectedClient(coordinator)
+        let first = Task {
+            try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 0, strategy: .first, count: 1, autoCommit: false)
+        }
+        #expect(await eventually { await requests(primary, .pollMessages).count == 1 })
+        let alias = PollRouter.RouteKey(stream: 1, topic: "events", partitionID: 0)
+        _ = try await client.core.pollRouter.historyContext(
+            alias, context: nil, lineage: await client.core.lineage, coordinator: client.core, deadline: .now + .seconds(2))
+        aliasDone.withLock { $0 = true }
+        _ = try await first.value
+        #expect(lookups.withLock { $0 } == 2)
         await client.shutdown()
     }
 

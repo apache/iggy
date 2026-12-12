@@ -66,6 +66,16 @@ class ClusterScalingTest {
     }
 
     @Test
+    void exposesAGeneratedSecretOnlyExplicitly() {
+        var secret = JoinGrant.generateSecret();
+        assertThat(secret).hasToString("JoinGrantSecret(<redacted>)");
+        assertThat(secret.exposeHex()).matches("[0-9a-f]{64}");
+        var id = ClusterId.parse("00000000000000000000000000000007");
+        assertThat(JoinGrant.deriveJoinGrantVerifier(id, secret))
+                .isEqualTo(JoinGrant.deriveJoinGrantVerifier(id, HexFormat.of().parseHex(secret.exposeHex())));
+    }
+
+    @Test
     void derivesGrantVerifiersFromBothClusterIds() {
         var grants = fixture.get("join_grant");
         byte[] secret = HexFormat.of().parseHex(grants.get("secret_hex").asString());

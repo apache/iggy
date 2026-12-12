@@ -86,7 +86,7 @@ const wireName = (value: string): Buffer => {
 
 const versionInfo = (
   sdkVersion: string,
-  protocolVersion = IGGY_PROTOCOL_VERSION
+  protocolVersion: number
 ): Buffer => {
   const version = Buffer.alloc(4);
   version.writeUInt32LE(protocolVersion >>> 0);
@@ -103,7 +103,7 @@ export const serializeLoginRegister = (
   password: string,
   sdkVersion: string,
   bindSecret: Buffer,
-  protocolVersion = IGGY_PROTOCOL_VERSION
+  protocolVersion: number
 ): Buffer => {
   validateBindSecret(bindSecret);
   const passwordBytes = Buffer.from(password, 'utf8');
@@ -124,7 +124,7 @@ export const serializeLoginRegisterWithPat = (
   token: string,
   sdkVersion: string,
   bindSecret: Buffer,
-  protocolVersion = IGGY_PROTOCOL_VERSION
+  protocolVersion: number
 ): Buffer => {
   validateBindSecret(bindSecret);
   const tokenBytes = Buffer.from(token, 'utf8');
@@ -143,7 +143,7 @@ export const serializeBindSession = (
   identity: Buffer,
   sdkVersion: string,
   bindSecret: Buffer,
-  protocolVersion = IGGY_PROTOCOL_VERSION
+  protocolVersion: number
 ): Buffer => {
   if (identity.length !== SESSION_IDENTITY_BYTES)
     throw new RangeError('session identity must be 32 bytes');

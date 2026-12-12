@@ -32,7 +32,10 @@ final class PartitionRoutes {
     private static final int MAX_ROUTES = 4096;
     private final Map<TargetKey, Group> routes = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Group, Map<TargetKey, Route>> aliases = new HashMap<>();
+    private final Map<TargetKey, TargetKey> countSources = new HashMap<>();
 
+    // A lookup snapshots the sequence before sending. Each alias checks its own refusal, so failures
+    // of unrelated partitions never invalidate a confirmation from the primary.
     private volatile long refusals;
 
     long lookupFence() {
@@ -44,15 +47,22 @@ final class PartitionRoutes {
         return group == null ? null : aliases.get(group).get(key);
     }
 
+    Route countSource(TargetKey topic) {
+        TargetKey key = countSources.get(topic);
+        return key == null ? null : get(key);
+    }
+
     void clear() {
+        countSources.clear();
         routes.clear();
         aliases.clear();
     }
 
     void invalidateTopic(TargetKey topic) {
+        countSources.remove(topic);
         aliases.values()
                 .forEach(group -> group.replaceAll((key, route) -> key.startsWith(topic)
-                        ? route.markedStale(route.minimumView(), route.refusedAt(), route.hint())
+                        ? route.markedStale(route.minimumView(), route.refusedAt(), null)
                         : route));
     }
 
@@ -73,7 +83,7 @@ final class PartitionRoutes {
         });
     }
 
-    void put(TargetKey key, Route route, Map<TargetKey, Long> counts, long lookupFence, boolean direct) {
+    void put(TargetKey key, Route route, long lookupFence, boolean direct) {
         Group group = Group.of(key, route);
         Group old = routes.get(key);
         validatePosition(key, route, group, lookupFence, direct);
@@ -83,7 +93,7 @@ final class PartitionRoutes {
             var oldest = routes.entrySet().iterator();
             var evicted = oldest.next();
             removeAlias(evicted.getKey(), evicted.getValue());
-            counts.remove(evicted.getKey().topic());
+            countSources.remove(evicted.getKey().topic(), evicted.getKey());
             oldest.remove();
         }
         var members = aliases.computeIfAbsent(group, ignored -> new HashMap<>());
@@ -92,6 +102,13 @@ final class PartitionRoutes {
                 : cached);
         members.put(key, route);
         routes.put(key, group);
+        TargetKey topic = key.topic();
+        Route current = countSource(topic);
+        if (current == null
+                || current.generation() != route.generation()
+                || current.context().metadataOp().compareTo(route.context().metadataOp()) <= 0) {
+            countSources.put(topic, key);
+        }
     }
 
     private void removeAlias(TargetKey key, Group group) {
@@ -120,6 +137,11 @@ final class PartitionRoutes {
     }
 
     private static boolean conflicts(Route route, Route alias, long lookupFence, boolean direct) {
+        // An attachment binds its partition count and metadata watermark together. A delayed answer
+        // cannot replace newer metadata even when the caller uses a different spelling of the key.
+        if (route.context().metadataOp().compareTo(alias.context().metadataOp()) < 0) {
+            return true;
+        }
         int position = route.comparePosition(alias);
         if (position != 0) {
             return position < 0;
@@ -130,10 +152,7 @@ final class PartitionRoutes {
         if (route.view() >= alias.minimumView()) {
             return false;
         }
-        return !direct
-                || route.epoch().signum() == 0
-                || lookupFence < alias.refusedAt()
-                || route.context().metadataOp().compareTo(alias.context().metadataOp()) < 0;
+        return !direct || route.epoch().signum() == 0 || lookupFence < alias.refusedAt();
     }
 
     private record Group(int partition, long generation, BigInteger incarnation) {

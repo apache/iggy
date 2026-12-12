@@ -91,22 +91,18 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 }
 
 func (c *IggyClient) GetClusterMembersPage(ctx context.Context, query iggcon.PageQuery) (*iggcon.ClusterMembers, error) {
-	cluster, ok := c.Client.(iggcon.ClusterClient)
-	if !ok {
-		return nil, errors.ErrUnsupported
-	}
-	return cluster.GetClusterMembersPage(ctx, query)
+	return clusterCall(ctx, c.Client, query, iggcon.ClusterClient.GetClusterMembersPage)
 }
 
 func (c *IggyClient) GetClusterOperation(ctx context.Context, selector iggcon.ClusterOperationSelector, query iggcon.PageQuery) (*iggcon.ClusterOperation, error) {
-	cluster, ok := c.Client.(iggcon.ClusterClient)
-	if !ok {
-		return nil, errors.ErrUnsupported
-	}
-	return cluster.GetClusterOperation(ctx, selector, query)
+	return clusterCall(ctx, c.Client, query, func(cluster iggcon.ClusterClient, ctx context.Context, page iggcon.PageQuery) (*iggcon.ClusterOperation, error) {
+		return cluster.GetClusterOperation(ctx, selector, page)
+	})
 }
 
-func clusterMutation[T any](ctx context.Context, transport iggcon.Client, request T, call func(iggcon.ClusterClient, context.Context, T) (*iggcon.ClusterMutation, error)) (*iggcon.ClusterMutation, error) {
+func clusterCall[Request, Response any](ctx context.Context, transport iggcon.Client, request Request,
+	call func(iggcon.ClusterClient, context.Context, Request) (*Response, error),
+) (*Response, error) {
 	cluster, ok := transport.(iggcon.ClusterClient)
 	if !ok {
 		return nil, errors.ErrUnsupported
@@ -115,41 +111,41 @@ func clusterMutation[T any](ctx context.Context, transport iggcon.Client, reques
 }
 
 func (c *IggyClient) AdmitClusterNode(ctx context.Context, request iggcon.AdmitClusterNode) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.AdmitClusterNode)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.AdmitClusterNode)
 }
 
 func (c *IggyClient) CancelClusterOperation(ctx context.Context, request iggcon.CancelClusterOperation) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.CancelClusterOperation)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.CancelClusterOperation)
 }
 
 func (c *IggyClient) MoveClusterPartition(ctx context.Context, request iggcon.MoveClusterPartition) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.MoveClusterPartition)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.MoveClusterPartition)
 }
 
 func (c *IggyClient) EvacuateClusterNode(ctx context.Context, request iggcon.EvacuateClusterNode) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.EvacuateClusterNode)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.EvacuateClusterNode)
 }
 
 func (c *IggyClient) RedistributeClusterNodes(ctx context.Context, request iggcon.RedistributeClusterNodes) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.RedistributeClusterNodes)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.RedistributeClusterNodes)
 }
 
 func (c *IggyClient) ReplaceClusterNode(ctx context.Context, request iggcon.ReplaceClusterNode) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.ReplaceClusterNode)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.ReplaceClusterNode)
 }
 
 func (c *IggyClient) MaintainClusterNode(ctx context.Context, request iggcon.MaintainClusterNode) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.MaintainClusterNode)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.MaintainClusterNode)
 }
 
 func (c *IggyClient) PromoteMetadataVoters(ctx context.Context, request iggcon.PromoteMetadataVoters) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.PromoteMetadataVoters)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.PromoteMetadataVoters)
 }
 
 func (c *IggyClient) RemoveMetadataVoter(ctx context.Context, request iggcon.RemoveMetadataVoter) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.RemoveMetadataVoter)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.RemoveMetadataVoter)
 }
 
 func (c *IggyClient) ActivateRelease(ctx context.Context, request iggcon.ActivateRelease) (*iggcon.ClusterMutation, error) {
-	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.ActivateRelease)
+	return clusterCall(ctx, c.Client, request, iggcon.ClusterClient.ActivateRelease)
 }

@@ -23,6 +23,17 @@ public struct JoinGrantSecret: Sendable, CustomStringConvertible, CustomDebugStr
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 
     public func exposeBytes() -> [UInt8] { bytes }
+
+    public func exposeHex() -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        var hex: [UInt8] = []
+        hex.reserveCapacity(bytes.count * 2)
+        for byte in bytes {
+            hex.append(digits[Int(byte >> 4)])
+            hex.append(digits[Int(byte & 15)])
+        }
+        return String(decoding: hex, as: UTF8.self)
+    }
 }
 
 public enum JoinGrant {

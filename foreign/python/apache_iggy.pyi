@@ -185,7 +185,6 @@ __all__ = [
     "WebSocketConfig",
     "WebSocketFramingConfig",
     "WebSocketReconnectionConfig",
-    "derive_join_grant_verifier",
     "encryption_key_fingerprint",
     "generate_cluster_request_id",
 ]
@@ -2730,7 +2729,7 @@ class IggyClient:
         """
     def get_cluster_operation(
         self,
-        selector_kind: ClusterOperationSelector | builtins.str | None = None,
+        selector: ClusterOperationSelector | None = None,
         operation_id: builtins.int | None = None,
         request_id: builtins.str | None = None,
         *,
@@ -2745,8 +2744,7 @@ class IggyClient:
         Requires root or the global `manage_servers` permission.
 
         Args:
-            `selector_kind`: `"active"`, `"operation"`, `"request"`, a `ClusterOperationSelector`,
-                or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
+            `selector` accepts a `ClusterOperationSelector`. Omit it to select by `operation_id` or `request_id`. With no selector or ID, the active operation is returned.
             `operation_id`: Numeric operation id when selecting by operation.
             `request_id`: 32-hex-character request id when selecting by request.
             order: Order by group namespace ID.
@@ -2767,7 +2765,7 @@ class IggyClient:
         expected_revision: builtins.int,
         endpoint: ClusterNodeEndpoint,
         grant_verifier: builtins.str,
-        expires_at_us: builtins.int,
+        expires_at: builtins.int,
         requested_slot: builtins.int | None = None,
         rack: builtins.str | None = None,
     ) -> collections.abc.Awaitable[ClusterMutation]:
@@ -2782,7 +2780,7 @@ class IggyClient:
             `expected_revision`: Membership revision from `get_cluster_members_page`.
             endpoint: Joining node addresses as `ClusterNodeEndpoint`.
             `grant_verifier`: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
-            `expires_at_us`: Grant expiry timestamp in Unix microseconds.
+            `expires_at`: Grant expiry timestamp in Unix microseconds.
             `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
             rack: Optional rack label for the node.
 
@@ -2791,6 +2789,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the admission or the request fails.
         """
     def cancel_cluster_operation(
@@ -2846,6 +2845,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the move or the request fails.
         """
     def evacuate_cluster_node(
@@ -2869,6 +2869,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the evacuation or the request fails.
         """
     def redistribute_cluster_nodes(
@@ -2893,6 +2894,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the redistribution or the request fails.
         """
     def replace_cluster_node(
@@ -2918,6 +2920,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the replacement or the request fails.
         """
     def maintain_cluster_node(
@@ -2942,6 +2945,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses maintenance or the request fails.
         """
     def promote_metadata_voters(
@@ -2968,6 +2972,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the promotion or the request fails.
         """
     def remove_metadata_voter(
@@ -2993,6 +2998,7 @@ class IggyClient:
 
         Raises:
             `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the removal or the request fails.
         """
     def activate_release(
@@ -8459,16 +8465,6 @@ class WebSocketReconnectionConfig:
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
-
-def derive_join_grant_verifier(
-    cluster_id: builtins.str, secret_hex: builtins.str
-) -> builtins.str:
-    r"""
-    Derive a 64-character lowercase hex join grant verifier for `cluster_id` and `secret_hex`.
-
-    Uses BLAKE3 key derivation with context `"apache.iggy join grant v1"` over
-    `cluster_id_le_bytes || secret_bytes`. Error messages never include the secret.
-    """
 
 def encryption_key_fingerprint(key: builtins.bytes | builtins.str) -> builtins.str:
     r"""

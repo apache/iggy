@@ -175,6 +175,7 @@ struct Table {
     /// The endpoints of the last roster. A sweep dials them after the
     /// configured endpoint.
     roster: Vec<String>,
+    /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
     clustered: bool,
 }
 

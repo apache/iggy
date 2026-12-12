@@ -41,7 +41,6 @@ pub struct Session {
     bind_secret: BindSecret,
     register_identifier: u128,
     fence: u64,
-    protocol: u32,
     bound: Option<Bound>,
     next_request: u64,
     metadata_watermark: u64,
@@ -83,7 +82,6 @@ impl Session {
             bind_secret: random_secret()?,
             register_identifier: random_u128()?,
             fence: 1,
-            protocol: IGGY_PROTOCOL_VERSION_MIN,
             bound: None,
             next_request: 1,
             metadata_watermark: 0,
@@ -112,14 +110,6 @@ impl Session {
         self.fence
     }
 
-    pub(crate) const fn protocol(&self) -> u32 {
-        self.protocol
-    }
-
-    pub(crate) const fn uses_static_routes(&self) -> bool {
-        self.protocol & ROUTES_BY_EPOCH == 0
-    }
-
     pub(crate) fn bind_secret(&self) -> BindSecret {
         self.bind_secret.clone()
     }
@@ -144,7 +134,6 @@ impl Session {
         if self.fence != expected_fence {
             return None;
         }
-        self.protocol = protocol;
         let bound = Bound {
             client_id: self.client_id,
             session,
@@ -155,16 +144,6 @@ impl Session {
         self.bound = Some(bound);
         self.binds_behind = 0;
         Some(bound)
-    }
-
-    pub(crate) const fn record_protocol_at(&mut self, expected_fence: u64, protocol: u32) {
-        if self.fence != expected_fence {
-            return;
-        }
-        self.protocol = protocol;
-        if let Some(bound) = &mut self.bound {
-            bound.protocol = protocol;
-        }
     }
 
     /// A node took a bind of the session.

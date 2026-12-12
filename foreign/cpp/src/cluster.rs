@@ -17,7 +17,7 @@
 
 use crate::{RUNTIME, client::Client, ffi};
 use iggy::prelude::*;
-use iggy_common::Page;
+use iggy_common::{Page, parse_hex_u128};
 use std::future::Future;
 use std::str::FromStr;
 
@@ -52,10 +52,7 @@ pub fn derive_join_grant_verifier_from_secret(
     cluster_id: &str,
     secret: &JoinGrantSecret,
 ) -> Result<String, String> {
-    if cluster_id.len() != 32 || !cluster_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(IggyError::InvalidFormat.to_string());
-    }
-    let id = u128::from_str_radix(cluster_id, 16).map_err(|error| error.to_string())?;
+    let id = parse_hex_u128(cluster_id).ok_or_else(|| IggyError::InvalidFormat.to_string())?;
     Ok(secret.0.verifier(id).expose_hex())
 }
 
@@ -67,6 +64,7 @@ fn optional<T>(mut values: Vec<T>) -> Result<Option<T>, IggyError> {
 }
 
 fn execute<T>(
+    operation: &str,
     info: &mut ffi::ErrorInfo,
     call: impl Future<Output = Result<T, IggyError>>,
 ) -> Result<T, String> {
@@ -74,7 +72,7 @@ fn execute<T>(
     RUNTIME
         .block_on(call)
         .inspect_err(|error| info.record(error))
-        .map_err(|error| error.to_string())
+        .map_err(|error| format!("Could not {operation}: {error}"))
 }
 
 impl Client {
@@ -83,7 +81,7 @@ impl Client {
         query: ffi::PageQuery,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMembers, String> {
-        execute(info, async {
+        execute("get cluster members page", info, async {
             let query = PageQuery::try_from(query)?;
             self.inner
                 .get_cluster_members_page(&query)
@@ -98,12 +96,16 @@ impl Client {
         query: ffi::PageQuery,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterOperation, String> {
-        execute(info, async {
+        execute("get cluster operation", info, async {
             let query = PageQuery::try_from(query)?;
-            let selector = match selector.kind.as_str() {
-                "active" => ClusterOperationSelector::Active,
-                "operation" => ClusterOperationSelector::Operation(selector.operation_id),
-                "request" => ClusterOperationSelector::Request(selector.request_id.parse()?),
+            let selector = match selector.kind {
+                ffi::ClusterSelectorKind::Active => ClusterOperationSelector::Active,
+                ffi::ClusterSelectorKind::Operation => {
+                    ClusterOperationSelector::Operation(selector.operation_id)
+                }
+                ffi::ClusterSelectorKind::Request => {
+                    ClusterOperationSelector::Request(selector.request_id.parse()?)
+                }
                 _ => return Err(IggyError::InvalidCommand),
             };
             self.inner
@@ -118,7 +120,7 @@ impl Client {
         request: ffi::AdmitClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("admit cluster node", info, async {
             let request = AdmitClusterNode {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -127,10 +129,7 @@ impl Client {
                     .transpose()?,
                 endpoint: request.endpoint.into(),
                 rack: optional(request.rack)?,
-                grant_verifier: serde_json::from_value(serde_json::Value::String(
-                    request.grant_verifier,
-                ))
-                .map_err(|_| IggyError::InvalidFormat)?,
+                grant_verifier: request.grant_verifier.parse()?,
                 expires_at: IggyTimestamp::checked_from_micros(request.expires_at)
                     .ok_or(IggyError::InvalidCommand)?,
             };
@@ -146,7 +145,7 @@ impl Client {
         request: &ffi::CancelClusterOperation,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("cancel cluster operation", info, async {
             let request = CancelClusterOperation {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -164,7 +163,7 @@ impl Client {
         request: ffi::MoveClusterPartition,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("move cluster partition", info, async {
             let request = MoveClusterPartition {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -190,7 +189,7 @@ impl Client {
         request: &ffi::EvacuateClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("evacuate cluster node", info, async {
             let request = EvacuateClusterNode {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -208,7 +207,7 @@ impl Client {
         request: ffi::RedistributeClusterNodes,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("redistribute cluster nodes", info, async {
             let request = RedistributeClusterNodes {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -230,7 +229,7 @@ impl Client {
         request: &ffi::ReplaceClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("replace cluster node", info, async {
             let request = ReplaceClusterNode {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -249,7 +248,7 @@ impl Client {
         request: &ffi::MaintainClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("maintain cluster node", info, async {
             let request = MaintainClusterNode {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -267,7 +266,7 @@ impl Client {
         request: ffi::PromoteMetadataVoters,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("promote metadata voters", info, async {
             let request = PromoteMetadataVoters {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -290,7 +289,7 @@ impl Client {
         request: &ffi::RemoveMetadataVoter,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("remove metadata voter", info, async {
             let request = RemoveMetadataVoter {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -309,7 +308,7 @@ impl Client {
         request: &ffi::ActivateRelease,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
-        execute(info, async {
+        execute("activate release", info, async {
             let request = ActivateRelease {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
@@ -320,6 +319,82 @@ impl Client {
         })
     }
 }
+
+macro_rules! cluster_enum {
+    ($name:ident, $($variant:ident),+ $(,)?) => {
+        impl From<$name> for ffi::$name {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$variant => Self::$variant,)+
+                }
+            }
+        }
+    };
+}
+
+cluster_enum!(ClusterObserverRole, Unknown, Primary, Backup, Learner);
+cluster_enum!(ClusterReachability, Unknown, Reachable, Unreachable);
+cluster_enum!(ClusterActivationBlockerReason, Readiness, DurableCrossing);
+cluster_enum!(
+    ClusterPlacementPhase,
+    AwaitingMetadataMembership,
+    Moving,
+    Completed,
+    Cancelled,
+    Maintaining
+);
+cluster_enum!(ClusterOperationChoice, Cancel, Wait, AddNode, RestoreNode);
+cluster_enum!(
+    ClusterGroupMovePhase,
+    Planned,
+    Staging,
+    CutCommitted,
+    Confirmed,
+    Completed,
+    Abandoned
+);
+cluster_enum!(
+    ClusterOperationBlocker,
+    None,
+    AwaitingJoiner,
+    Expired,
+    NoEligibleDestination,
+    FailureBudget,
+    GroupBusy,
+    AwaitingMetadataMembership,
+    AwaitingMoves,
+    StorageUnknown,
+    HistoryFull,
+    PrimaryDuties,
+    UnavailableVoter,
+    RackLoss,
+    UniqueRepairSource,
+    StoreDuty,
+    ConfigurationEpochExhausted
+);
+cluster_enum!(ClusterMemberIntent, Voter, Learner);
+cluster_enum!(ClusterCommittedRole, None, Voter, Learner);
+cluster_enum!(
+    ClusterOperationKind,
+    Admission,
+    PartitionMove,
+    Evacuation,
+    Redistribution,
+    Replacement,
+    Maintenance,
+    MetadataMembership,
+    ReleaseActivation
+);
+cluster_enum!(
+    ClusterOperationState,
+    Pending,
+    Bound,
+    Cancelled,
+    Expired,
+    InProgress,
+    Completed,
+    Abandoned
+);
 
 impl From<ffi::ClusterNodeEndpoint> for ClusterNodeEndpoint {
     fn from(value: ffi::ClusterNodeEndpoint) -> Self {
@@ -343,7 +418,7 @@ impl From<ClusterNodeStop> for ffi::ClusterNodeStop {
                 incarnation,
                 decided_op,
             } => Self {
-                kind: "removed".to_owned(),
+                kind: ffi::ClusterNodeStopKind::Removed,
                 node_id: node_id.get(),
                 incarnation: incarnation.to_string(),
                 decided_op,
@@ -357,7 +432,7 @@ impl From<ClusterNodeStop> for ffi::ClusterNodeStop {
                 primaries,
                 revision,
             } => Self {
-                kind: "assessed".to_owned(),
+                kind: ffi::ClusterNodeStopKind::Assessed,
                 node_id: node_id.get(),
                 incarnation: String::new(),
                 decided_op: 0,
@@ -372,14 +447,17 @@ impl From<ClusterNodeStop> for ffi::ClusterNodeStop {
 impl From<ClusterStoreBlocker> for ffi::ClusterStoreBlocker {
     fn from(value: ClusterStoreBlocker) -> Self {
         let (reason, start_offset) = match value.reason {
-            PartitionStoreBlocker::UnverifiedRoot => ("unverified_root", vec![]),
-            PartitionStoreBlocker::UnreadableSegment { start_offset } => {
-                ("unreadable_segment", vec![start_offset])
+            PartitionStoreBlocker::UnverifiedRoot => {
+                (ffi::ClusterStoreBlockerReason::UnverifiedRoot, vec![])
             }
+            PartitionStoreBlocker::UnreadableSegment { start_offset } => (
+                ffi::ClusterStoreBlockerReason::UnreadableSegment,
+                vec![start_offset],
+            ),
         };
         Self {
             node: value.node.get(),
-            reason: reason.to_owned(),
+            reason,
             start_offset,
         }
     }
@@ -403,7 +481,7 @@ impl From<ClusterObservation> for ffi::ClusterObservation {
     fn from(value: ClusterObservation) -> Self {
         Self {
             observer: value.observer.get(),
-            observer_role: value.observer_role.to_string(),
+            observer_role: value.observer_role.into(),
             metadata_view: value.metadata_view,
             configuration_epoch: value.configuration_epoch,
             served_at: value.served_at.as_micros(),
@@ -414,7 +492,7 @@ impl From<ClusterObservation> for ffi::ClusterObservation {
 impl From<MemberObservation> for ffi::MemberObservation {
     fn from(value: MemberObservation) -> Self {
         Self {
-            reachability: value.reachability.to_string(),
+            reachability: value.reachability.into(),
             ready: value.ready,
             answer_age: value
                 .answer_age
@@ -431,8 +509,8 @@ impl From<ClusterMember> for ffi::ClusterMember {
             node_id: value.node_id.get(),
             endpoint: value.endpoint.into(),
             rack: value.rack.into_iter().collect(),
-            intent: value.intent.to_string(),
-            committed_role: value.committed_role.to_string(),
+            intent: value.intent.into(),
+            committed_role: value.committed_role.into(),
             storage_incarnation: value.storage_incarnation.to_string(),
             observation: value.observation.into(),
         }
@@ -467,11 +545,7 @@ impl From<ClusterMembers> for ffi::ClusterMembers {
 impl From<ClusterActivationBlocker> for ffi::ClusterActivationBlocker {
     fn from(value: ClusterActivationBlocker) -> Self {
         Self {
-            reason: match value.reason {
-                ClusterActivationBlockerReason::Readiness => "readiness",
-                ClusterActivationBlockerReason::DurableCrossing => "durable_crossing",
-            }
-            .to_owned(),
+            reason: value.reason.into(),
             namespace_id: value.namespace,
             incarnation: value.incarnation,
             configuration_epoch: value.configuration_epoch,
@@ -502,7 +576,7 @@ impl From<ClusterActivationStatus> for ffi::ClusterActivationStatus {
 impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
     fn from(value: ClusterPlacementStatus) -> Self {
         Self {
-            phase: value.phase.to_string(),
+            phase: value.phase.into(),
             operation_revision: value.operation_revision,
             subject_nodes: value
                 .subject_nodes
@@ -526,11 +600,7 @@ impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
                 .into_iter()
                 .map(ClusterNodeId::get)
                 .collect(),
-            choices: value
-                .choices
-                .into_iter()
-                .map(|item| item.to_string())
-                .collect(),
+            choices: value.choices.into_iter().map(Into::into).collect(),
             cancellable: value.cancellable,
             stop: value.stop.into_iter().map(Into::into).collect(),
         }
@@ -540,7 +610,7 @@ impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
 impl From<ClusterMetadataTransition> for ffi::ClusterMetadataTransition {
     fn from(value: ClusterMetadataTransition) -> Self {
         Self {
-            phase: value.phase.to_string(),
+            phase: value.phase.into(),
             target_epoch: value.target_epoch,
             source_voters: value
                 .source_voters
@@ -567,7 +637,7 @@ impl From<ClusterMetadataTransition> for ffi::ClusterMetadataTransition {
 impl From<ClusterGroupMovement> for ffi::ClusterGroupMovement {
     fn from(value: ClusterGroupMovement) -> Self {
         Self {
-            phase: value.phase.to_string(),
+            phase: value.phase.into(),
             operation_id: value.operation_id,
             target_epoch: value.target_epoch,
             target_nodes: value
@@ -645,15 +715,15 @@ impl From<ClusterOperation> for ffi::ClusterOperation {
         Self {
             operation_id: value.operation_id,
             request_id: value.request_id.to_string(),
-            kind: value.kind.to_string(),
-            state: value.state.to_string(),
+            kind: value.kind.into(),
+            state: value.state.into(),
             revision: value.revision,
             node_id: value.node_id.get(),
             created_at: value.created_at.as_micros(),
             expires_at: value.expires_at.as_micros(),
             updated_op: value.updated_op,
             bound_incarnation: value.bound_incarnation.to_string(),
-            blocker: value.blocker.to_string(),
+            blocker: value.blocker.into(),
             observation: value.observation.into(),
             placement: value.placement.into_iter().map(Into::into).collect(),
             metadata: value.metadata.into_iter().map(Into::into).collect(),
@@ -677,6 +747,25 @@ impl From<ClusterMutation> for ffi::ClusterMutation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_local_validation_failure_when_executing_should_name_the_operation_and_preserve_the_code()
+     {
+        let mut info = ffi::ErrorInfo::default();
+        let error = execute("replace cluster node", &mut info, async {
+            Err::<(), _>(IggyError::InvalidCommand)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "Could not replace cluster node: {}",
+                IggyError::InvalidCommand
+            )
+        );
+        assert_eq!(info.code, IggyError::InvalidCommand.as_code());
+        assert_eq!(info.kind, "invalid_command");
+    }
 
     #[test]
     fn scaling_vectors_keep_grants_and_full_width_fields() {
@@ -724,12 +813,12 @@ mod tests {
         };
         let evacuation = operation("evacuation_removed_http_json");
         let removed = &evacuation.placement[0].stop[0];
-        assert_eq!(removed.kind, "removed");
+        assert_eq!(removed.kind, ffi::ClusterNodeStopKind::Removed);
         assert_eq!(removed.decided_op, (1 << 63) + 5);
         assert_eq!(removed.incarnation, "fedcba98765432100123456789abcdef");
         let maintenance = operation("maintenance_assessed_http_json");
         let assessed = &maintenance.placement[0].stop[0];
-        assert_eq!(assessed.kind, "assessed");
+        assert_eq!(assessed.kind, ffi::ClusterNodeStopKind::Assessed);
         assert!(assessed.safe);
         assert_eq!(assessed.revision, 9_007_199_254_741_005);
         let transition = operation("metadata_transition_http_json");
@@ -752,12 +841,12 @@ mod tests {
         for (reason, name, offsets) in [
             (
                 PartitionStoreBlocker::UnverifiedRoot,
-                "unverified_root",
+                ffi::ClusterStoreBlockerReason::UnverifiedRoot,
                 vec![],
             ),
             (
                 PartitionStoreBlocker::UnreadableSegment { start_offset: 0 },
-                "unreadable_segment",
+                ffi::ClusterStoreBlockerReason::UnreadableSegment,
                 vec![0],
             ),
         ] {
@@ -775,7 +864,7 @@ mod tests {
                 released_nodes: vec![],
                 store_blocker: Some(ClusterStoreBlocker { node, reason }),
             });
-            assert_eq!(movement.phase, "staging");
+            assert_eq!(movement.phase, ffi::ClusterGroupMovePhase::Staging);
             assert_eq!(movement.primary_node, [31]);
             assert_eq!(movement.missing_nodes, [31]);
             assert_eq!(movement.store_blocker[0].reason, name);

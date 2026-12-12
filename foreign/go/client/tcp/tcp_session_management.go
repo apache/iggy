@@ -301,7 +301,7 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 				return nil, err
 			}
 		} else {
-			link.markBound(fence)
+			link.bindProtocol(fence, vsr.ProtocolVersionMin)
 		}
 		return &iggcon.IdentityInfo{UserId: registered.UserID}, nil
 	}
@@ -409,21 +409,18 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 	if link.isBound(fence) {
 		return nil
 	}
-	fallback := false
+	var refused uint32
+	probe := true
 	for {
 		body, err := vsr.SerializeBindSessionAt(identity.bytes(), iggcon.Version, secret, protocol)
 		if err != nil {
 			return err
 		}
 		response, err := c.readOnLink(ctx, link, command.BindSessionCode, body, nil)
-		if errors.Is(err, ierror.ErrIncompatibleProtocolVersion) && protocol != vsr.ProtocolVersionMin {
+		if errors.Is(err, ierror.ErrIncompatibleProtocolVersion) && protocol != vsr.ProtocolVersionMin && refused == 0 {
+			refused = protocol
 			protocol = vsr.ProtocolVersionMin
-			fallback = true
-			c.mtx.Lock()
-			if c.sessionFence == fence {
-				c.sessionProtocol = protocol
-			}
-			c.mtx.Unlock()
+			probe = true
 			if !linkReady(link) {
 				return ierror.ErrTransientNotAccepted
 			}
@@ -458,7 +455,8 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 			return ierror.ErrSessionMismatch
 		}
 		negotiated := vsr.ServerProtocol(bound.ServerProtocolVersion)
-		if !fallback && negotiated != protocol {
+		if probe && negotiated != protocol && negotiated != refused {
+			probe = false
 			protocol = negotiated
 			continue
 		}

@@ -19,7 +19,7 @@ use super::{
     IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
     resolve_acting_user_id, validate_partitions_limit,
 };
-use crate::impls::placement::{PlacementCounts, draining_nodes};
+use crate::impls::placement::PlacementCounts;
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
@@ -375,27 +375,25 @@ where
     pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
         let streams = self.mux_stm.streams();
-        let counts = self
-            .placement
-            .borrow_mut()
-            .committed_counts(streams, consensus.replica_count());
-        let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
-        for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
-            *slot = u32::try_from(*count).unwrap_or(u32::MAX);
-        }
-        let racks = streams.read(|inner| {
-            self.placement.borrow().racks_with(
-                inner
-                    .cluster
-                    .bound_nodes()
-                    .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
-            )
-        });
-        Some(PlacementContext {
-            available,
-            racks,
-            primaries,
-            metadata_primary: Some(consensus.primary_node(consensus.view())),
+        let mut placement = self.placement.borrow_mut();
+        streams.read(|inner| {
+            let counts = placement.counts_for_placement(inner, consensus.replica_count());
+            let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
+            for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
+                *slot = u32::try_from(*count).unwrap_or(u32::MAX);
+            }
+            Some(PlacementContext {
+                available,
+                racks: placement.racks_with(
+                    inner
+                        .cluster
+                        .bound_nodes()
+                        .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
+                ),
+                primaries,
+                metadata_primary: Some(consensus.primary_node(consensus.view())),
+                revisions: (inner.revision, inner.cluster.revision),
+            })
         })
     }
 
@@ -415,6 +413,17 @@ where
         Ok(counts)
     }
 
+    fn placement_racks(&self) -> Vec<Option<u32>> {
+        self.mux_stm.streams().read(|inner| {
+            self.placement.borrow().racks_with(
+                inner
+                    .cluster
+                    .bound_nodes()
+                    .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
+            )
+        })
+    }
+
     /// The assignments of `partitions_count` new partitions: a consensus
     /// group of its own for each, and members for `replication_factor`, or
     /// every node without one. Partition ids count from 0, and apply places
@@ -426,15 +435,18 @@ where
         replication_factor: Option<u8>,
     ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
         let mut counts = self.placement_counts()?;
+        let racks = self.placement_racks();
         self.allocator
             .allocate_many(partitions_count as usize)
             .into_iter()
             .enumerate()
             .map(|(offset, consensus_group_id)| {
-                let (members, initial_view) =
-                    self.placement
-                        .borrow()
-                        .select(&mut counts, view, replication_factor)?;
+                let (members, initial_view) = self.placement.borrow().select_with_racks(
+                    &mut counts,
+                    view,
+                    replication_factor,
+                    &racks,
+                )?;
                 Ok(CreatedPartitionAssignment {
                     partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
                     consensus_group_id,
@@ -460,7 +472,7 @@ where
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
             let factor = topic.effective_replication_factor(inner.cluster.static_roster_size());
-            Some((factor, draining_nodes(inner)))
+            Some((factor, inner.cluster.draining_nodes()))
         });
         let Some((factor, draining)) = committed else {
             let creating_topic = self
@@ -480,7 +492,7 @@ where
                 .or_else(|| self.consensus.as_ref().map(VsrConsensus::replica_count))
                 .ok_or(IggyError::TransientNotAccepted)?;
             if draining.trailing_zeros() < u32::from(nodes) {
-                return Err(IggyError::TransientNotAccepted);
+                return Err(IggyError::ClusterOperationActive);
             }
         }
         factor

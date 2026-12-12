@@ -196,21 +196,26 @@ class SessionProtocolTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void bindsBeforeRoutingAndFallsBackOnlyAfterAnIncompatibleBind(boolean fallback) throws Exception {
+    void usesTheAdvertisedVersionAndPropagatesAnIncompatibleBind(boolean refused) throws Exception {
         List<Integer> versions = new CopyOnWriteArrayList<>();
         List<Integer> routes = new CopyOnWriteArrayList<>();
         try (var socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             var server = serve(socket, request -> {
-                return respond(request, socket, fallback, versions, routes);
+                return respond(request, socket, refused, versions, routes);
             });
             var client = client(socket);
             try {
                 client.connect().get(5, TimeUnit.SECONDS);
-                client.users().login("iggy", "iggy").get(5, TimeUnit.SECONDS);
-                poll(client, Optional.of(0L), false).get(5, TimeUnit.SECONDS);
-                assertThat(versions)
-                        .isEqualTo(fallback ? List.of(BASELINE, NEGOTIATED, BASELINE) : List.of(BASELINE, NEGOTIATED));
-                assertThat(routes).containsExactly(fallback ? 105 : 110);
+                var login = client.users().login("iggy", "iggy");
+                if (refused) {
+                    assertServerError(login, IggyErrorCode.INCOMPATIBLE_PROTOCOL_VERSION.getCode());
+                    assertThat(routes).isEmpty();
+                } else {
+                    login.get(5, TimeUnit.SECONDS);
+                    poll(client, Optional.of(0L), false).get(5, TimeUnit.SECONDS);
+                    assertThat(routes).containsExactly(110);
+                }
+                assertThat(versions).containsExactly(BASELINE, NEGOTIATED);
             } finally {
                 client.close().get(5, TimeUnit.SECONDS);
             }
@@ -219,14 +224,14 @@ class SessionProtocolTest {
     }
 
     private static Response respond(
-            Request request, ServerSocket socket, boolean fallback, List<Integer> versions, List<Integer> routes) {
+            Request request, ServerSocket socket, boolean refused, List<Integer> versions, List<Integer> routes) {
         if (request.operation() == OPERATION_REGISTER) {
             versions.add(protocol(request));
             return Response.success(OPERATION_REGISTER, registerBody(1).setIntLE(16, CURRENT));
         }
         if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
             versions.add(protocol(request));
-            if (fallback && protocol(request) == NEGOTIATED) {
+            if (refused && protocol(request) == NEGOTIATED) {
                 return Response.error(OPERATION_NON_REPLICATED, IggyErrorCode.INCOMPATIBLE_PROTOCOL_VERSION.getCode());
             }
             return Response.success(OPERATION_NON_REPLICATED, bindBody(request));

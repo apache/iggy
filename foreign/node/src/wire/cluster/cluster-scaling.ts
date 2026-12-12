@@ -201,7 +201,7 @@ class ClusterReader {
     if ((kind === 'none') !== (node === null) || (kind !== 'unreadable_segment' && startOffset !== 0n))
       throw new DeserializeError('invalid partition store blocker');
     if (node === null || kind === 'none') return null;
-    return { node, reason: kind === 'unverified_root' ? kind : { unreadableSegment: { startOffset } } };
+    return { node, reason: kind === 'unverified_root' ? { kind } : { kind, startOffset } };
   }
 
   private page<T>(read: (reader: ClusterReader) => T) {

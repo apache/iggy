@@ -26,6 +26,7 @@ import (
 	ierror "github.com/apache/iggy/foreign/go/errors"
 )
 
+// ClusterRequestID identifies one logical mutation across sessions. The zero value is invalid.
 type ClusterRequestID Unsigned128
 
 func NewClusterRequestID() ClusterRequestID {
@@ -56,6 +57,7 @@ func ParseClusterRequestID(text string) (ClusterRequestID, error) {
 
 func (id ClusterRequestID) String() string { return Unsigned128(id).String() }
 
+// ClusterOperationSelector selects an operation by ID or request ID. The zero value selects the active operation.
 type ClusterOperationSelector struct {
 	OperationID *uint64
 	RequestID   *ClusterRequestID
@@ -77,6 +79,7 @@ func (selector ClusterOperationSelector) MarshalBinary() ([]byte, error) {
 	}
 }
 
+// ClusterNodeEndpoint lists the node address and transport ports advertised to the cluster.
 type ClusterNodeEndpoint struct {
 	Name      string
 	IP        string
@@ -87,6 +90,7 @@ type ClusterNodeEndpoint struct {
 	Replica   uint16
 }
 
+// ClusterMutation reports the accepted operation and whether the request was a replay.
 type ClusterMutation struct {
 	OperationID uint64
 	Revision    uint64
@@ -94,6 +98,7 @@ type ClusterMutation struct {
 	Existing    bool
 }
 
+// AdmitClusterNode reserves a learner slot for a joining node.
 type AdmitClusterNode struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -101,7 +106,8 @@ type AdmitClusterNode struct {
 	Endpoint         ClusterNodeEndpoint
 	Rack             *string
 	GrantVerifier    JoinGrantVerifier
-	ExpiresAtUS      uint64
+	// ExpiresAt is the admission deadline in microseconds since the Unix epoch.
+	ExpiresAt uint64
 }
 
 func (request AdmitClusterNode) MarshalBinary() ([]byte, error) {
@@ -138,9 +144,10 @@ func (request AdmitClusterNode) MarshalBinary() ([]byte, error) {
 		body = append(body, *request.Rack...)
 	}
 	body = append(body, request.GrantVerifier[:]...)
-	return binary.LittleEndian.AppendUint64(body, request.ExpiresAtUS), nil
+	return binary.LittleEndian.AppendUint64(body, request.ExpiresAt), nil
 }
 
+// CancelClusterOperation requests cancellation of an operation that still allows it.
 type CancelClusterOperation struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -155,6 +162,7 @@ func (request CancelClusterOperation) MarshalBinary() ([]byte, error) {
 	return binary.LittleEndian.AppendUint64(body, request.OperationID), nil
 }
 
+// MoveClusterPartition moves a partition to the specified replicas and primary.
 type MoveClusterPartition struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -176,6 +184,7 @@ func (request MoveClusterPartition) MarshalBinary() ([]byte, error) {
 	return appendOrderedNodes(body, request.TargetNodes, request.PrimaryNode)
 }
 
+// EvacuateClusterNode moves copies off a node before removing it.
 type EvacuateClusterNode struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -190,6 +199,7 @@ func (request EvacuateClusterNode) MarshalBinary() ([]byte, error) {
 	return appendClusterNodes(body, request.NodeID)
 }
 
+// RedistributeClusterNodes balances partition copies across the selected nodes.
 type RedistributeClusterNodes struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -204,6 +214,7 @@ func (request RedistributeClusterNodes) MarshalBinary() ([]byte, error) {
 	return appendClusterNodes(append(body, byte(len(request.NodeIDs))), request.NodeIDs...)
 }
 
+// ReplaceClusterNode moves a node's copies to a spare before removal.
 type ReplaceClusterNode struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -219,6 +230,7 @@ func (request ReplaceClusterNode) MarshalBinary() ([]byte, error) {
 	return appendClusterNodes(body, request.NodeID, request.SpareNodeID)
 }
 
+// MaintainClusterNode opens a maintenance window so the caller can assess whether the node may stop.
 type MaintainClusterNode struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -233,6 +245,7 @@ func (request MaintainClusterNode) MarshalBinary() ([]byte, error) {
 	return appendClusterNodes(body, request.NodeID)
 }
 
+// PromoteMetadataVoters adds bound learners to the metadata voter set.
 type PromoteMetadataVoters struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -248,6 +261,7 @@ func (request PromoteMetadataVoters) MarshalBinary() ([]byte, error) {
 	return appendOrderedNodes(body, request.Nodes, request.PrimaryNode)
 }
 
+// RemoveMetadataVoter removes a node from the metadata voter set.
 type RemoveMetadataVoter struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
@@ -263,6 +277,7 @@ func (request RemoveMetadataVoter) MarshalBinary() ([]byte, error) {
 	return appendClusterNodes(body, request.Node, request.PrimaryNode)
 }
 
+// ActivateRelease requests activation of a new release level.
 type ActivateRelease struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64

@@ -33,7 +33,6 @@ from apache_iggy import (
     JoinGrantSecret,
     PageOrder,
     PartitionStoreBlocker,
-    derive_join_grant_verifier,
     generate_cluster_request_id,
 )
 
@@ -55,7 +54,6 @@ def test_given_join_secret_when_deriving_should_match_cluster_verifier(case):
     secret_hex = GRANT["secret_hex"]
     cluster_id = case["cluster_id_hex"]
     verifier = case["verifier_hex"]
-    assert derive_join_grant_verifier(cluster_id, secret_hex) == verifier
     secret = JoinGrantSecret.from_hex(secret_hex)
     assert secret.verifier(cluster_id) == verifier
     assert secret.expose_hex() == secret_hex
@@ -111,6 +109,13 @@ def test_given_cluster_reads_when_inspecting_page_arguments_should_require_keywo
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("kind", ["active", "operation", "request"])
+def test_given_a_string_selector_when_reading_should_require_a_typed_selector(kind):
+    with pytest.raises(ValueError, match="ClusterOperationSelector"):
+        IggyClient().get_cluster_operation(selector=kind)
+
+
+@pytest.mark.unit
 def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     client = IggyClient()
     request_id = "f" * 32
@@ -126,6 +131,9 @@ def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
         client.cancel_cluster_operation(request_id, U64_MAX + 1, 1)
     with pytest.raises(IggyError):
         client.get_cluster_members_page(cursor="invalid")
+    for slot in [-1, 256]:
+        with pytest.raises(OverflowError):
+            client.maintain_cluster_node(request_id, 0, slot)
     with pytest.raises(ValueError):
         client.get_cluster_operation(operation_id=1, request_id=request_id)
     with pytest.raises(ValueError):
@@ -141,10 +149,12 @@ async def test_given_stale_revision_when_mutating_should_preserve_membership(
     client = transport_client
     metadata = await client.get_cluster_metadata()
     identity = await client.get_cluster_identity()
+    assert metadata.nodes[0] is metadata.nodes[0]
     assert identity.name == metadata.name
     assert identity.cluster_uid is not None
     assert len(identity.cluster_uid) == 32
     before = await client.get_cluster_members_page(order=PageOrder.Id)
+    assert before.members[0] is before.members[0]
     assert len(before.cluster_id) == 32
     assert before.revision < U64_MAX
     with pytest.raises(IggyError) as missing:

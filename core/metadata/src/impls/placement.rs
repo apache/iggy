@@ -242,16 +242,22 @@ impl PlacementState {
     }
 
     pub(super) fn committed_counts(&mut self, streams: &Streams, nodes: u8) -> PlacementCounts {
-        streams.read(|inner| {
-            self.retire_removed(inner);
-            let mut counts = self.counts(inner, node_slots(inner, nodes));
-            counts.draining = draining_nodes(inner);
-            if let Some(configuration) = inner.cluster.metadata_configuration() {
-                counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
-                    & !node_mask(&configuration.members);
-            }
-            counts
-        })
+        streams.read(|inner| self.counts_for_placement(inner, nodes))
+    }
+
+    pub(super) fn counts_for_placement(
+        &mut self,
+        inner: &StreamsInner,
+        nodes: u8,
+    ) -> PlacementCounts {
+        self.retire_removed(inner);
+        let mut counts = self.counts(inner, node_slots(inner, nodes));
+        counts.draining = inner.cluster.draining_nodes();
+        if let Some(configuration) = inner.cluster.metadata_configuration() {
+            counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
+                & !node_mask(&configuration.members);
+        }
+        counts
     }
 
     pub(super) fn primary_rebalance_candidate(
@@ -284,7 +290,7 @@ impl PlacementState {
                 replicas,
                 eligible: eligible.to_vec(),
                 after,
-                draining: draining_nodes(inner),
+                draining: inner.cluster.draining_nodes(),
             };
             if let Some((scanned, plan)) = &self.last_scan
                 && *scanned == inputs
@@ -332,11 +338,22 @@ impl PlacementState {
     /// `InvalidReplicationFactor` for a factor of zero or above the node count,
     /// `TransientNotAccepted` when no node is ready to lead or, once a
     /// coordinator reports, while it has no readiness for this view.
+    #[cfg(test)]
     pub(super) fn select(
         &self,
         counts: &mut PlacementCounts,
         view: u32,
         replication_factor: Option<u8>,
+    ) -> Result<(Vec<u8>, u32), IggyError> {
+        self.select_with_racks(counts, view, replication_factor, &self.racks)
+    }
+
+    pub(super) fn select_with_racks(
+        &self,
+        counts: &mut PlacementCounts,
+        view: u32,
+        replication_factor: Option<u8>,
+        racks: &[Option<u32>],
     ) -> Result<(Vec<u8>, u32), IggyError> {
         let nodes = counts.nodes();
         if replication_factor.is_some_and(|factor| factor == 0 || factor > nodes) {
@@ -369,7 +386,7 @@ impl PlacementState {
         // A copy in a rack the partition already uses does not survive that
         // rack's loss, so each follower goes to an unused rack while one holds
         // a ready node.
-        let rack = |node: u8| self.racks.get(usize::from(node)).copied().flatten();
+        let rack = |node: u8| racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
         let mut candidates: Vec<u8> = (0..nodes)
@@ -563,7 +580,7 @@ impl PlacementState {
         let (_, classes) = self.classes.as_ref()?;
         let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
-        let draining = draining_nodes(inner);
+        let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
@@ -847,20 +864,12 @@ impl ObservedView {
     }
 }
 
-/// Bit `n` for each node that takes no new partition and hands off its
-/// primaries: an evacuated or replaced node, or one in maintenance.
 fn node_slots(inner: &StreamsInner, static_nodes: u8) -> u8 {
     inner
         .cluster
         .metadata_configuration()
         .and_then(|voters| voters.members.iter().max())
         .map_or(static_nodes, |node| node + 1)
-}
-
-pub(super) fn draining_nodes(inner: &StreamsInner) -> u32 {
-    inner.cluster.leaving_nodes()
-        | inner.cluster.maintained_nodes()
-        | inner.cluster.departing_voters()
 }
 
 /// The topics a pending lifecycle intent blocks, found from the intents

@@ -303,10 +303,6 @@ func (l *tcpLink) readLoop() {
 	}
 }
 
-func (l *tcpLink) markBound(fence uint64) {
-	l.bindProtocol(fence, vsr.ProtocolVersionMin)
-}
-
 // isBound reports whether the link carries the session of fence. A link binds
 // once per session: each request carries its own metadata floor, so a rising
 // watermark needs no new bind.

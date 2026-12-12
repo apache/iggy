@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::client::unsigned_argument;
 use crate::error::to_php_exception;
 use ext_php_rs::{
     exception::PhpResult,
@@ -235,22 +236,22 @@ impl TransportEndpoints {
     }
 }
 
-pub fn node(value: &Zval) -> PhpResult<sdk::ClusterNodeId> {
-    let slot = value
-        .long()
-        .and_then(|number| u8::try_from(number).ok())
-        .ok_or_else(|| to_php_exception(sdk::IggyError::InvalidCommand))?;
-    sdk::ClusterNodeId::try_from(slot).map_err(to_php_exception)
+pub fn node(value: &Zval, field: &str) -> PhpResult<sdk::ClusterNodeId> {
+    let slot: u8 = unsigned_argument(value, field)?;
+    sdk::ClusterNodeId::try_from(slot)
+        .map_err(|_| to_php_exception(format!("'{field}' must be a node slot in 0..32")))
 }
 
-pub fn nodes(values: &ZendHashTable) -> PhpResult<Vec<sdk::ClusterNodeId>> {
+pub fn nodes(values: &ZendHashTable, field: &str) -> PhpResult<Vec<sdk::ClusterNodeId>> {
     let mut list = Vec::with_capacity(values.len());
     let mut entries = values.iter();
     while let Some((key, value)) = entries.next_zval() {
         if key.long().and_then(|index| usize::try_from(index).ok()) != Some(list.len()) {
-            return Err(to_php_exception(sdk::IggyError::InvalidCommand));
+            return Err(to_php_exception(format!(
+                "'{field}' must be a list of node slots"
+            )));
         }
-        list.push(node(value)?);
+        list.push(node(value, field)?);
     }
     Ok(list)
 }
@@ -261,15 +262,12 @@ pub fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndpoint> {
             .get(field)
             .and_then(Zval::str)
             .map(str::to_owned)
-            .ok_or_else(|| to_php_exception(sdk::IggyError::InvalidCommand))
+            .ok_or_else(|| to_php_exception(format!("'endpoint.{field}' must be a string")))
     };
     let port = |field: &str| match fields.get(field) {
-        Some(value) => value
-            .long()
-            .and_then(|number| u16::try_from(number).ok())
-            .ok_or_else(|| to_php_exception(sdk::IggyError::InvalidCommand)),
+        Some(value) => unsigned_argument(value, &format!("endpoint.{field}")),
         None if field != "replica" => Ok(0),
-        None => Err(to_php_exception(sdk::IggyError::InvalidCommand)),
+        None => Err(to_php_exception("'endpoint.replica' is required")),
     };
     let mut entries = fields.iter();
     while let Some((key, _)) = entries.next_zval() {
@@ -277,7 +275,7 @@ pub fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndpoint> {
             key.str(),
             Some("name" | "ip" | "tcp" | "quic" | "http" | "websocket" | "replica")
         ) {
-            return Err(to_php_exception(sdk::IggyError::InvalidCommand));
+            return Err(to_php_exception("'endpoint' contains an unknown key"));
         }
     }
     Ok(sdk::ClusterNodeEndpoint {
@@ -292,24 +290,34 @@ pub fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndpoint> {
 }
 
 pub fn selector(value: &Zval) -> PhpResult<sdk::ClusterOperationSelector> {
+    let invalid = || {
+        to_php_exception(
+            "'selector' must be 'active' or an array with one 'operation' or 'request' key",
+        )
+    };
     if value.str() == Some("active") {
         return Ok(sdk::ClusterOperationSelector::Active);
     }
     let fields = value
         .array()
         .filter(|array| array.len() == 1)
-        .ok_or_else(|| to_php_exception(sdk::IggyError::InvalidCommand))?;
+        .ok_or_else(invalid)?;
     if let Some(operation) = fields.get("operation") {
-        return Ok(sdk::ClusterOperationSelector::Operation(
-            crate::client::unsigned_argument(operation, "operation")?,
-        ));
+        return Ok(sdk::ClusterOperationSelector::Operation(unsigned_argument(
+            operation,
+            "selector.operation",
+        )?));
     }
     if let Some(request) = fields.get("request").and_then(Zval::str) {
         return Ok(sdk::ClusterOperationSelector::Request(
-            request.parse().map_err(to_php_exception)?,
+            request.parse().map_err(|_| {
+                to_php_exception(
+                    "'selector.request' must contain 32 hexadecimal digits and cannot be all zero",
+                )
+            })?,
         ));
     }
-    Err(to_php_exception(sdk::IggyError::InvalidCommand))
+    Err(invalid())
 }
 
 #[php_class]

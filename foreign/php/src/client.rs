@@ -245,24 +245,24 @@ impl IggyClient {
         })
     }
 
+    /// Generates a nonzero request ID of 32 hexadecimal digits.
     pub fn generate_cluster_request_id() -> PhpResult<String> {
         ClusterRequestId::generate()
             .map(|id| id.to_string())
             .map_err(to_php_exception)
     }
 
+    /// Generates a join secret. Call `exposeHex()` once to configure the joining node.
     pub fn generate_join_grant_secret() -> PhpResult<cluster::JoinGrantSecret> {
         JoinGrantSecret::generate()
             .map(|inner| cluster::JoinGrantSecret { inner })
             .map_err(to_php_exception)
     }
 
+    /// Derives the verifier for a 32-digit hexadecimal cluster ID and a `JoinGrantSecret` or its 64-digit hexadecimal value.
     pub fn derive_join_grant_verifier(cluster_id: &str, secret: &Zval) -> PhpResult<String> {
-        if cluster_id.len() != 32 || !cluster_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(to_php_exception(IggyError::InvalidFormat));
-        }
-        let id = u128::from_str_radix(cluster_id, 16)
-            .map_err(|_| to_php_exception(IggyError::InvalidFormat))?;
+        let id = iggy_common::parse_hex_u128(cluster_id)
+            .ok_or_else(|| to_php_exception(IggyError::InvalidFormat))?;
         let verifier = if let Some(secret) = secret.extract::<&cluster::JoinGrantSecret>() {
             secret.inner.verifier(id)
         } else {
@@ -276,6 +276,7 @@ impl IggyClient {
         Ok(verifier.expose_hex())
     }
 
+    /// Reads a page of members. Pass the returned revision as `$expected_revision` when changing membership.
     #[php(defaults(descending = false))]
     pub fn get_cluster_members_page(
         &self,
@@ -291,6 +292,7 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
+    /// Reads one page of group progress. Pass `'active'`, `['operation' => $operation_id]` or `['request' => $request_id]` as `$selector`. An operation ID is an unsigned integer or a decimal string. A request ID has 32 hexadecimal digits.
     #[php(defaults(descending = false))]
     pub fn get_cluster_operation(
         &self,
@@ -308,6 +310,7 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
+    /// Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
     #[expect(
         clippy::too_many_arguments,
         reason = "one PHP argument per cluster request field"
@@ -317,8 +320,8 @@ impl IggyClient {
         request_id: &str,
         expected_revision: &Zval,
         endpoint: &ZendHashTable,
-        grant_verifier: String,
-        expires_at_us: &Zval,
+        grant_verifier: &str,
+        expires_at: &Zval,
         requested_slot: Option<&Zval>,
         rack: Option<String>,
     ) -> PhpResult<cluster::ClusterMutation> {
@@ -326,16 +329,17 @@ impl IggyClient {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             endpoint: cluster::endpoint(endpoint)?,
-            grant_verifier: serde_json::from_value(serde_json::Value::String(grant_verifier))
-                .map_err(|_| to_php_exception(IggyError::InvalidFormat))?,
+            grant_verifier: grant_verifier.parse().map_err(to_php_exception)?,
             expires_at: IggyTimestamp::checked_from_micros(unsigned_argument(
-                expires_at_us,
-                "expires_at_us",
+                expires_at,
+                "expires_at",
             )?)
-            .ok_or_else(|| to_php_exception(IggyError::InvalidCommand))?,
+            .ok_or_else(|| {
+                to_php_exception("'expires_at' must be a valid Unix timestamp in microseconds")
+            })?,
             requested_slot: requested_slot
                 .filter(|value| !value.is_null())
-                .map(cluster::node)
+                .map(|slot| cluster::node(slot, "requested_slot"))
                 .transpose()?,
             rack,
         };
@@ -382,8 +386,8 @@ impl IggyClient {
             stream_id: unsigned_argument(stream_id, "stream_id")?,
             topic_id: unsigned_argument(topic_id, "topic_id")?,
             partition_id: unsigned_argument(partition_id, "partition_id")?,
-            target_nodes: cluster::nodes(target_nodes)?,
-            primary_node: cluster::node(primary_node)?,
+            target_nodes: cluster::nodes(target_nodes, "target_nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
         };
         runtime()
             .block_on(self.inner.move_cluster_partition(&request))
@@ -400,7 +404,7 @@ impl IggyClient {
         let request = EvacuateClusterNode {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            node_id: cluster::node(node_id)?,
+            node_id: cluster::node(node_id, "node_id")?,
         };
         runtime()
             .block_on(self.inner.evacuate_cluster_node(&request))
@@ -417,7 +421,7 @@ impl IggyClient {
         let request = RedistributeClusterNodes {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            node_ids: cluster::nodes(node_ids)?,
+            node_ids: cluster::nodes(node_ids, "node_ids")?,
         };
         runtime()
             .block_on(self.inner.redistribute_cluster_nodes(&request))
@@ -435,8 +439,8 @@ impl IggyClient {
         let request = ReplaceClusterNode {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            node_id: cluster::node(node_id)?,
-            spare_node_id: cluster::node(spare_node_id)?,
+            node_id: cluster::node(node_id, "node_id")?,
+            spare_node_id: cluster::node(spare_node_id, "spare_node_id")?,
         };
         runtime()
             .block_on(self.inner.replace_cluster_node(&request))
@@ -453,7 +457,7 @@ impl IggyClient {
         let request = MaintainClusterNode {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            node_id: cluster::node(node_id)?,
+            node_id: cluster::node(node_id, "node_id")?,
         };
         runtime()
             .block_on(self.inner.maintain_cluster_node(&request))
@@ -471,8 +475,8 @@ impl IggyClient {
         let request = PromoteMetadataVoters {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            nodes: cluster::nodes(nodes)?,
-            primary_node: cluster::node(primary_node)?,
+            nodes: cluster::nodes(nodes, "nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
         };
         runtime()
             .block_on(self.inner.promote_metadata_voters(&request))
@@ -490,8 +494,8 @@ impl IggyClient {
         let request = RemoveMetadataVoter {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
-            node: cluster::node(node)?,
-            primary_node: cluster::node(primary_node)?,
+            node: cluster::node(node, "node")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
         };
         runtime()
             .block_on(self.inner.remove_metadata_voter(&request))

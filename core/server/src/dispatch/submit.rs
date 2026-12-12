@@ -274,9 +274,10 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ClusterEvidence {
                 user_id,
                 rule,
+                code,
                 reply,
             } => {
-                answer_submit(&reply, evidence_on_shard_zero(&shard, user_id, rule));
+                answer_submit(&reply, evidence_on_shard_zero(&shard, user_id, rule, code));
             }
         }
     });
@@ -934,6 +935,7 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
         ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
         | ReportClusterTransitionRequest::Released { node, .. }
+        | ReportClusterTransitionRequest::BoundSourceReleased { node, .. }
         | ReportClusterTransitionRequest::MetadataStaged { node, .. }
         | ReportClusterTransitionRequest::ActivationCrossed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {

@@ -194,10 +194,21 @@ JoinGrantSecret GenerateJoinGrantSecret() {
     return RethrowAsIggyException([] { return JoinGrantSecret(ffi::generate_join_grant_secret()); });
 }
 
+const ffi::JoinGrantSecret &JoinGrantSecret::Handle() const {
+    if (inner_.operator->() == nullptr) {
+        throw IggyException("Join grant secret has been moved");
+    }
+    return *inner_;
+}
+
+std::string JoinGrantSecret::ExposeHex() const {
+    return std::string(Handle().expose_hex());
+}
+
 std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret) {
     return RethrowAsIggyException([&] {
         return std::string(ffi::derive_join_grant_verifier_from_secret(rust::Str(cluster_id.data(), cluster_id.size()),
-                                                                       *secret.inner_));
+                                                                       secret.Handle()));
     });
 }
 

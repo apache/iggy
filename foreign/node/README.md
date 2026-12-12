@@ -86,7 +86,9 @@ The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch 
 
 Sends, polls and offset reads/writes use the partition primary. Other commands use the metadata primary. One logical client owns a shared session, a monotonic request counter and one multiplexed link per replica. Healthy links survive primary changes.
 
-Each link dials the address that its node advertises in the cluster roster. With a one-node roster, the link dials the configured endpoint instead. A single node behind a port mapping or a port-forward thus stays reachable. `client.getConnectionInfo()` returns the transport and the address of the metadata primary once the roster names it, and the configured endpoint before that.
+The client uses the configured endpoint while every roster names the same single replica. This keeps a node behind a port mapping reachable. After seeing multiple replicas or a different replica ID, the client uses advertised addresses even if the cluster shrinks to one node.
+
+`client.getConnectionInfo()` returns the transport and the address of the metadata primary once the roster names it, and the configured endpoint before that.
 
 The legacy `poolSize` option accepts only one logical client. It does not limit replica links or concurrency. The public `Client._pool` property has been removed. Applications should use the client methods directly. The client owns its replica connections.
 

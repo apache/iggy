@@ -23,10 +23,13 @@ extension IggyClient {
     }
 
     public func getClusterOperation(selector: ClusterOperationSelector, query: PageQuery = PageQuery()) async throws -> ClusterOperation {
-        let lineage = try await requireAuthenticated()
+        let deadline = ContinuousClock.now + core.configuration.requestTimeout
+        let lineage = try await requireAuthenticated(within: deadline)
         let payload = try Requests.clusterOperation(selector: selector, query: query)
-        let reply = try await core.exchangeWithCommit(code: CommandCode.getClusterOperation.rawValue, payload: payload, lineage: lineage)
-        return try Responses.clusterOperation(reply.body[...], version: reply.version)
+        let reply = try await core.exchangeWithCommit(code: CommandCode.getClusterOperation.rawValue, payload: payload, deadline: deadline, lineage: lineage)
+        let operation = try Responses.clusterOperation(reply.body[...], version: reply.version)
+        guard operation.kind == .maintenance, operation.observation.observerRole == .backup else { return operation }
+        return try await core.pollRouter.clusterOperationOnPrimary(payload, lineage: lineage, coordinator: core, deadline: deadline)
     }
 
     public func admitClusterNode(

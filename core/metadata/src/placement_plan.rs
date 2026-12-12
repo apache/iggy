@@ -51,6 +51,15 @@ pub struct PlacementContext {
     /// Partitions each node leads, by node id.
     pub primaries: [u32; SLOTS],
     pub(crate) metadata_primary: Option<u8>,
+    pub(crate) revisions: (u64, u64),
+}
+
+impl PlacementContext {
+    /// Whether these observations still describe the partitions and voters under the read lock.
+    #[must_use]
+    pub fn is_current(&self, inner: &StreamsInner) -> bool {
+        self.revisions == (inner.revision, inner.cluster.revision)
+    }
 }
 
 /// What the placement coordinator does next for one placement operation.
@@ -126,6 +135,18 @@ pub fn plan_slice(
     walk: &mut PlacementWalk,
     limit: usize,
 ) -> PlacementPlan {
+    if let Some(node) = record.kind.leaving_node()
+        && inner
+            .cluster
+            .metadata_transition()
+            .is_some_and(|transition| transition.promoted_nodes() & node_mask(&[node]) != 0)
+    {
+        return PlacementPlan::Blocked(blocked(
+            WireClusterBlocker::AwaitingMetadataMembership,
+            Some(METADATA_GROUP),
+            Some(node),
+        ));
+    }
     if inner.placement_settlement(record).is_some() {
         return PlacementPlan::Step(WirePlacementStep::Settle);
     }
@@ -273,11 +294,10 @@ fn assess_stop(
         }
         voter_blocker(members, namespace)
     };
-    let blocked_layout = inner.stores_node(node, static_roster)
-        && inner
-            .placement_index
-            .layouts(static_roster)
-            .any(|mask| group_blocker(0, mask).is_some());
+    let blocked_layout = inner
+        .placement_index
+        .layouts(static_roster)
+        .any(|mask| group_blocker(0, mask).is_some());
     let blocker = if blocked_layout {
         inner
             .placement_groups_after(static_roster, None)
@@ -340,7 +360,7 @@ pub fn placement_status(
             };
             assessment.blocker
         }
-        (_, _, Some(context)) => match plan(inner, record, context) {
+        (_, _, Some(context)) => match status_plan(inner, record, context) {
             PlacementPlan::Blocked(blocker) => Some(blocker),
             PlacementPlan::Step(_) | PlacementPlan::Idle | PlacementPlan::Walking => None,
         },
@@ -383,6 +403,45 @@ pub fn placement_status(
         status,
         blocker.map_or(WireClusterBlocker::None, |blocker| blocker.reason),
     )
+}
+
+fn status_plan(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    context: &PlacementContext,
+) -> PlacementPlan {
+    let cache = &inner.placement_index.feasibility.offline;
+    let subject = record.kind.subject_node();
+    let revisions = (
+        inner.revision,
+        inner.namespace_revision,
+        inner.cluster.revision,
+        inner.placement_index.layout_revision,
+    );
+    if let Ok(entries) = cache.lock()
+        && let Some(entry) = entries.get(&subject)
+        && entry.operation_id == record.operation_id
+        && entry.revisions == revisions
+        && entry.context == *context
+    {
+        return PlacementPlan::Blocked(entry.blocker);
+    }
+    let outcome = plan(inner, record, context);
+    if let PlacementPlan::Blocked(blocker) = outcome
+        && blocker.reason == WireClusterBlocker::UnavailableVoter
+        && let Ok(mut entries) = cache.lock()
+    {
+        let _: Option<OfflineBlocker> = entries.insert(
+            subject,
+            OfflineBlocker {
+                operation_id: record.operation_id,
+                revisions,
+                context: context.clone(),
+                blocker,
+            },
+        );
+    }
+    outcome
 }
 
 /// What an operator can do about `reason`, besides cancelling.
@@ -563,10 +622,7 @@ fn plan_move(
     let copies = inner.copies_per_node(record.static_roster);
     let reserved = reserved_copies(inner);
     let leaving_nodes = inner.cluster.leaving_nodes();
-    let excluded = leaving_nodes
-        | inner.cluster.maintained_nodes()
-        | inner.cluster.retired_static_slots()
-        | inner.cluster.departing_voters();
+    let excluded = inner.cluster.draining_nodes() | inner.cluster.retired_static_slots();
     let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
     let mut replacements = [NO_NODE; SLOTS];
     for placement in inner.cluster.active_placements() {
@@ -615,7 +671,15 @@ fn plan_move(
                 |key| key.can_finish(source, from, to),
             )
         });
-        match group_step(&group, from, candidates, excluded, context, &load) {
+        match group_step(
+            &group,
+            source.members,
+            from,
+            candidates,
+            excluded,
+            context,
+            &load,
+        ) {
             Ok(step) => return PlacementPlan::Step(step),
             Err(blocker) => {
                 let _: &mut PlacementBlocker = first_blocker.get_or_insert(blocker);
@@ -650,7 +714,18 @@ struct FeasibilityKey {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LayoutCache(Mutex<BTreeMap<u8, CachedLayout>>);
+pub(crate) struct LayoutCache {
+    layouts: Mutex<BTreeMap<u8, CachedLayout>>,
+    offline: Mutex<BTreeMap<u8, OfflineBlocker>>,
+}
+
+#[derive(Debug)]
+struct OfflineBlocker {
+    operation_id: u64,
+    revisions: (u64, u64, u64, u64),
+    context: PlacementContext,
+    blocker: PlacementBlocker,
+}
 
 #[derive(Debug)]
 struct CachedLayout {
@@ -673,9 +748,7 @@ fn check_layout(
 ) -> Option<PlacementPlan> {
     let revision = (inner.revision, inner.namespace_revision);
     for movement in inner.cluster.moves.values() {
-        if matches!(movement.phase, MovePhase::CutCommitted { .. })
-            && !key.has_destination(node_mask(&movement.target.members))
-        {
+        if movement.is_active() && !key.has_destination(node_mask(&movement.target.members)) {
             return Some(PlacementPlan::Blocked(blocked(
                 WireClusterBlocker::NoEligibleDestination,
                 Some(movement.namespace),
@@ -688,7 +761,7 @@ fn check_layout(
         walk.next_layout = 0;
         walk.feasibility_cursor = None;
     }
-    let cache = &inner.placement_index.feasibility.0;
+    let cache = &inner.placement_index.feasibility.layouts;
     if let Ok(cache) = cache.lock()
         && let Some(entry) = cache.get(&key.leaving)
         && entry.key == *key
@@ -723,18 +796,48 @@ impl FeasibilityKey {
         if members & node_mask(&[self.leaving]) == 0 {
             return true;
         }
-        let source = self.racks.spread(members);
-        nodes_of(members & self.leaving_nodes).any(|from| {
-            let spare = self.replacements[usize::from(from)];
+        self.has_move_order(self.racks.spread(members), &mut BTreeMap::new())
+    }
+
+    fn has_move_order(&self, source: RackSpread, checked: &mut BTreeMap<u32, bool>) -> bool {
+        let members = source.members;
+        if let Some(&result) = checked.get(&members) {
+            return result;
+        }
+        let departing = members & self.leaving_nodes;
+        let mut evacuating = 0;
+        let mut reserved = 0;
+        for node in nodes_of(departing) {
+            let spare = self.replacements[usize::from(node)];
             if spare == NO_NODE {
-                nodes_of(self.eligible & !members).any(|to| self.can_finish(source, from, to))
+                evacuating |= node_mask(&[node]);
             } else {
-                self.can_finish(source, from, spare)
+                reserved |= node_mask(&[spare]);
             }
-        })
+        }
+        let destinations = self
+            .racks
+            .representatives(self.eligible & !members & !reserved);
+        let possible = nodes_of(departing & !evacuating).any(|from| {
+            self.check_move(source, from, self.replacements[usize::from(from)], checked)
+        }) || nodes_of(self.racks.representatives(evacuating)).any(|from| {
+            nodes_of(destinations).any(|to| self.check_move(source, from, to, checked))
+        });
+        let _: Option<bool> = checked.insert(members, possible);
+        possible
     }
 
     fn can_finish(&self, source: RackSpread, from: u8, to: u8) -> bool {
+        self.check_move(source, from, to, &mut BTreeMap::new())
+    }
+
+    fn check_move(
+        &self,
+        source: RackSpread,
+        from: u8,
+        to: u8,
+        checked: &mut BTreeMap<u32, bool>,
+    ) -> bool {
         let members = source.members;
         let destination = node_mask(&[to]);
         if destination & self.eligible & !members == 0 {
@@ -764,9 +867,10 @@ impl FeasibilityKey {
             return false;
         };
         departing.is_power_of_two()
-            || self
+            || (self
                 .racks
                 .can_complete(next, fixed, free, remaining as usize)
+                && self.has_move_order(next, checked))
     }
 }
 
@@ -776,11 +880,7 @@ enum Feasibility {
     Blocked(PlacementBlocker),
 }
 
-/// Bounded final-layout feasibility scan before dispatching moves off a
-/// leaving node. Rejects permanently impossible placements (e.g. an RF3 group
-/// on a 3-node cluster) before any irreversible move starts, and revalidates
-/// whenever the cluster revision, eligible destinations, or leaving copy count
-/// changes.
+/// Feasibility depends on the layout revision, static roster, racks, replacements, eligible nodes, leaving nodes and the departure being planned. Stream and namespace revisions invalidate the first blocked group.
 fn check_final_layout_feasibility(
     inner: &StreamsInner,
     key: &FeasibilityKey,
@@ -836,6 +936,7 @@ fn check_final_layout_feasibility(
 /// what holds it.
 fn group_step(
     group: &PlacementGroup,
+    members: u32,
     from: u8,
     candidates: Vec<u8>,
     excluded: u32,
@@ -864,17 +965,10 @@ fn group_step(
             .copied()
             .unwrap_or_default()
     };
-    let remaining: Vec<u8> = group
-        .members
-        .iter()
-        .copied()
-        .filter(|member| *member != from)
-        .collect();
+    let remaining = members & !node_mask(&[from]);
     let best = candidates.into_iter().min_by_key(|to| {
         let shares_rack = rack_of(&context.racks, *to).is_some_and(|rack| {
-            remaining
-                .iter()
-                .any(|member| rack_of(&context.racks, *member) == Some(rack))
+            nodes_of(remaining).any(|member| rack_of(&context.racks, member) == Some(rack))
         });
         (
             context.available & node_mask(&[*to]) == 0,
@@ -898,12 +992,8 @@ fn group_step(
             Some(to),
         ));
     }
-    let mut target = group.members.clone();
-    if let Some(slot) = target.iter_mut().find(|member| **member == from) {
-        *slot = to;
-    }
-    let absent_target = node_mask(&target) & !context.available;
-    if let Some(missing) = election_shortfall(&group.members, context.available)
+    let absent_target = (remaining | node_mask(&[to])) & !context.available;
+    if let Some(missing) = election_shortfall_mask(members, context.available)
         .or_else(|| (absent_target != 0).then_some(absent_target))
     {
         return Err(blocked(
@@ -912,10 +1002,7 @@ fn group_step(
             first_node(missing),
         ));
     }
-    let primary = remaining
-        .iter()
-        .copied()
-        .filter(|member| (context.available & !excluded) & node_mask(&[*member]) != 0)
+    let primary = nodes_of(remaining & context.available & !excluded)
         .min_by_key(|member| (primaries_of(*member), *member))
         .unwrap_or(to);
     Ok(WirePlacementStep::Move {
@@ -1017,6 +1104,19 @@ impl RackLayout {
         Self { masks, assigned }
     }
 
+    fn representatives(&self, nodes: u32) -> u32 {
+        let mut selected = (nodes & !self.assigned).isolate_lowest_one();
+        let mut singletons = 0;
+        for &rack in &self.masks {
+            if rack.is_power_of_two() {
+                singletons |= rack;
+            } else {
+                selected |= (nodes & rack).isolate_lowest_one();
+            }
+        }
+        selected | (nodes & singletons).isolate_lowest_one()
+    }
+
     fn spread(&self, members: u32) -> RackSpread {
         let size = u8::try_from(members.count_ones()).unwrap_or(CLUSTER_NODE_SLOTS);
         let max_per_rack = usize::from(size) - quorum_view_change(size);
@@ -1087,10 +1187,6 @@ fn spans_racks_mask(members_mask: u32, up: u32, racks: &[Option<u32>]) -> bool {
 }
 
 /// The members outside `up` when fewer than a view-change quorum, the largest one, are up.
-fn election_shortfall(members: &[u8], up: u32) -> Option<u32> {
-    election_shortfall_mask(node_mask(members), up)
-}
-
 fn election_shortfall_mask(group: u32, up: u32) -> Option<u32> {
     let quorum = quorum_view_change(u8::try_from(group.count_ones()).unwrap_or(u8::MAX));
     (((group & up).count_ones() as usize) < quorum).then_some(group & !up)
@@ -1497,6 +1593,24 @@ mod tests {
     }
 
     #[test]
+    fn given_a_staged_learner_when_requesting_departure_should_preserve_promotion_and_replay() {
+        let mut inner = learner_fixture();
+        reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 0));
+        for action in [
+            WireClusterAction::EvacuateNode { node: 3 },
+            WireClusterAction::ReplaceNode { node: 3, spare: 2 },
+        ] {
+            let mut departure = resolved_request(21, inner.cluster.revision, action);
+            assert_eq!(
+                inner.cluster.admit_placement(&departure, &inner),
+                Err(IggyError::ClusterOperationActive)
+            );
+            departure.request.expected_revision -= 1;
+            inner.cluster.admit_placement(&departure, &inner).unwrap();
+        }
+    }
+
+    #[test]
     fn given_an_active_move_to_a_spare_when_replacing_should_refuse() {
         let mut inner = movable();
         reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 0));
@@ -1506,17 +1620,14 @@ mod tests {
             WireClusterAction::ReplaceNode { node: 1, spare: 3 },
         );
         assert_eq!(
-            inner.cluster.admit_replacement(&replace, 3, &inner),
+            inner.cluster.admit_placement(&replace, &inner),
             Err(IggyError::ClusterSpareInUse)
         );
         assert_eq!(
             reply(&apply_at(&mut inner, &replace, client(21))).operation_id,
             21
         );
-        inner
-            .cluster
-            .admit_replacement(&replace, 3, &inner)
-            .unwrap();
+        inner.cluster.admit_placement(&replace, &inner).unwrap();
         assert!(reply(&apply_at(&mut inner, &replace, client(22))).existing);
     }
 
@@ -1622,7 +1733,35 @@ mod tests {
             admit_move(&inner, &request),
             Err(IggyError::ClusterNodeStorageUnknown)
         );
+        let replacement = resolved_request(
+            22,
+            inner.cluster.revision,
+            WireClusterAction::ReplaceNode { node: 0, spare: 2 },
+        );
+        assert_eq!(
+            inner.cluster.admit_placement(&replacement, &inner),
+            Err(IggyError::ClusterNodeStorageUnknown)
+        );
+        let mut redistribution = resolved_request(
+            22,
+            inner.cluster.revision,
+            WireClusterAction::RedistributeNodes { nodes: vec![2] },
+        );
+        assert_eq!(
+            inner.cluster.admit_placement(&redistribution, &inner),
+            Err(IggyError::ClusterNodeStorageUnknown)
+        );
+        redistribution.request.expected_revision -= 1;
+        inner
+            .cluster
+            .admit_placement(&redistribution, &inner)
+            .unwrap();
+        redistribution.request.expected_revision += 1;
         inner.cluster.admissions.get_mut(&10).unwrap().slot = ClusterNodeId::try_from(2).unwrap();
+        inner
+            .cluster
+            .admit_placement(&redistribution, &inner)
+            .unwrap();
         admit_move(&inner, &request).unwrap();
         assert_eq!(
             inner.cluster.storage_incarnation(2, STATIC_ROSTER),
@@ -1838,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_committed_cut_when_evacuating_its_target_should_recheck_the_cached_layout() {
+    fn given_a_staged_or_committed_move_when_evacuating_should_check_the_incoming_copy() {
         let mut inner = movable();
         partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[3]).unwrap());
         inner.placement_index = PlacementIndex::build(&inner.items);
@@ -1846,10 +1985,14 @@ mod tests {
         start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 3 });
         start(&mut inner, 21, WireClusterAction::MaintainNode { node: 2 });
         let record = inner.cluster.placement(20).unwrap().clone();
-        assert!(matches!(
+        assert_eq!(
             plan(&inner, &record, &context(0b1111)),
-            PlacementPlan::Step(_)
-        ));
+            PlacementPlan::Blocked(blocked(
+                WireClusterBlocker::NoEligibleDestination,
+                Some(namespace(1)),
+                Some(3)
+            ))
+        );
         inner.cluster.moves.get_mut(&19).unwrap().phase = MovePhase::CutCommitted {
             cut_op: 22,
             cut_checksum: 1,
@@ -1890,6 +2033,59 @@ mod tests {
             plan(&inner, record, &context(0b1111)),
             PlacementPlan::Step(_)
         ));
+    }
+
+    #[test]
+    fn given_interchangeable_spares_when_a_swap_blocks_should_check_each_rack_layout_once() {
+        let mut replacements = [NO_NODE; SLOTS];
+        replacements[..2].copy_from_slice(&[16, 17]);
+        let mut racks = [Some(2); SLOTS];
+        racks[0] = Some(0);
+        racks[1] = Some(1);
+        racks[16] = Some(1);
+        racks[17] = Some(0);
+        let key = FeasibilityKey {
+            layout_revision: 0,
+            static_roster: 0xffff,
+            racks: RackLayout::new(&racks),
+            replacements,
+            eligible: 0xffff_0000,
+            leaving_nodes: 0xffff,
+            leaving: 0,
+        };
+        let mut checked = BTreeMap::new();
+        assert!(!key.has_move_order(key.racks.spread(key.static_roster), &mut checked));
+        assert_eq!(checked.len(), 15);
+        for (index, rack) in racks.iter_mut().enumerate() {
+            if !matches!(index, 0 | 1 | 16 | 17) {
+                *rack = Some(u32::try_from(index).unwrap());
+            }
+        }
+        checked.clear();
+        let distinct = FeasibilityKey {
+            racks: RackLayout::new(&racks),
+            ..key
+        };
+        assert!(
+            !distinct.has_move_order(distinct.racks.spread(distinct.static_roster), &mut checked)
+        );
+        assert_eq!(checked.len(), 15);
+    }
+
+    #[test]
+    fn given_a_fixed_rack_swap_when_a_third_move_is_possible_should_reject_the_layout() {
+        let mut replacements = [NO_NODE; SLOTS];
+        replacements[..3].copy_from_slice(&[3, 4, 5]);
+        let key = FeasibilityKey {
+            layout_revision: 0,
+            static_roster: 7,
+            racks: RackLayout::new(&[0, 1, 2, 1, 0, 2].map(Some)),
+            replacements,
+            eligible: 0b11_1000,
+            leaving_nodes: 7,
+            leaving: 2,
+        };
+        assert!(!key.has_destination(7));
     }
 
     #[test]
@@ -2018,6 +2214,33 @@ mod tests {
         inner.cluster.cancel_placement(21, 22).unwrap();
         assert_eq!(slice(&inner, &mut walk), PlacementPlan::Walking);
         assert!(matches!(slice(&inner, &mut walk), PlacementPlan::Step(_)));
+    }
+
+    #[test]
+    fn given_an_offline_spare_when_status_is_paged_should_recheck_availability() {
+        let mut inner = movable();
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        let record = inner.cluster.placement(20).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                placement_status(&inner, record, Some(&context(7))).1,
+                WireClusterBlocker::UnavailableVoter
+            );
+        }
+        assert_eq!(
+            inner
+                .placement_index
+                .feasibility
+                .offline
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            placement_status(&inner, record, Some(&context(15))).1,
+            WireClusterBlocker::None
+        );
     }
 
     #[test]
@@ -2217,6 +2440,7 @@ mod tests {
             racks: Vec::new(),
             primaries: [0; SLOTS],
             metadata_primary: None,
+            revisions: (0, 0),
         }
     }
 

@@ -1861,6 +1861,34 @@ fn given_a_voter_with_copies_or_store_duties_when_removing_it_should_refuse_unti
 }
 
 #[test]
+fn given_an_epoch_zero_source_on_an_admitted_voter_when_releasing_should_use_the_bound_disk() {
+    let mut inner = movable();
+    partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[3]).unwrap());
+    reply(&move_partition(&mut inner, 20, 0, &[1], 1));
+    assert_eq!(inner.cluster.moves[&20].source.epoch, 0);
+    assert_eq!(report(&mut inner, cut(90, 0), 21).code, 0);
+    assert_eq!(report(&mut inner, confirm(91, 0b10), 22).code, 0);
+    let legacy = ReportClusterTransitionRequest::Released {
+        operation_id: 20,
+        node: 3,
+        incarnation: 0x13,
+    };
+    assert_refused(
+        &report(&mut inner, legacy, 23),
+        ReportClusterTransitionResult::TransitionMismatch,
+    );
+    let source = inner.cluster.moves[&20].clone();
+    let release = |incarnation| source.release_report(3, incarnation);
+    assert_refused(
+        &report(&mut inner, release(0x55), 23),
+        ReportClusterTransitionResult::TransitionMismatch,
+    );
+    assert_eq!(report(&mut inner, release(0x13), 24).code, 0);
+    assert_eq!(inner.cluster.moves[&20].phase, MovePhase::Completed);
+    assert!(partition(&inner, 0).transition.is_none());
+}
+
+#[test]
 fn given_a_partition_move_to_a_learner_when_its_cut_reports_should_refuse_until_the_learner_votes()
 {
     let mut inner = learner_fixture();

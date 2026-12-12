@@ -1390,37 +1390,27 @@ actor ClientCore {
         clientID: UInt128Value, bound: UInt64, started: UInt64, initial: ProtocolVersion, deadline: ContinuousClock.Instant? = nil
     ) async throws {
         let epoch = connectionEpoch
-        var version = initial
-        var probe = version == .minimum
-        while true {
-            let code = CommandCode.bindSession.rawValue
-            let payload = try Requests.bindSession(
-                clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret, version: version)
-            let body: [UInt8]
-            do {
-                body = try await exchangeOnce(code: code, payload: payload, context: .empty, deadline: deadline, lineage: started)
-            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && version != .minimum {
-                version = .minimum
-                probe = false
-                continue
-            }
-            if let refusal = lineageRefusal(started, code: code) {
-                throw refusal
-            }
+        let code = CommandCode.bindSession.rawValue
+        func checkBinding() throws {
+            if let refusal = lineageRefusal(started, code: code) { throw refusal }
             guard connectionEpoch == epoch, session.clientID == clientID, !disconnectedByCaller else {
                 throw IggyError(.notConnected)
             }
-            let response = try Responses.loginRegister(body[...])
-            guard response.session == bound else {
-                throw IggyError(.sessionMismatch, context: "asked to bind session \(bound), the server bound \(response.session)")
+        }
+        do {
+            let version = try await ProtocolVersion.negotiateBinding(session: bound, initial: initial) { version in
+                try checkBinding()
+                let payload = try Requests.bindSession(
+                    clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret, version: version)
+                return try await exchangeOnce(code: code, payload: payload, context: .empty, deadline: deadline, lineage: started)
             }
-            if probe && version != response.serverProtocolVersion.negotiated {
-                version = response.serverProtocolVersion.negotiated
-                probe = false
-                continue
-            }
+            try checkBinding()
             negotiatedProtocol = version
-            return
+        } catch {
+            if connectionEpoch == epoch, started != lineage || session.clientID != clientID {
+                await disconnectTransport()
+            }
+            throw error
         }
     }
 

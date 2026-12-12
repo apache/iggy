@@ -658,6 +658,143 @@ mod ffi {
         websocket: u16,
     }
 
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterObserverRole {
+        Unknown,
+        Primary,
+        Backup,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterReachability {
+        Unknown,
+        Reachable,
+        Unreachable,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterActivationBlockerReason {
+        Readiness,
+        DurableCrossing,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterPlacementPhase {
+        AwaitingMetadataMembership,
+        Moving,
+        Completed,
+        Cancelled,
+        Maintaining,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationChoice {
+        Cancel,
+        Wait,
+        AddNode,
+        RestoreNode,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterGroupMovePhase {
+        Planned,
+        Staging,
+        CutCommitted,
+        Confirmed,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterStoreBlockerReason {
+        UnverifiedRoot,
+        UnreadableSegment,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationBlocker {
+        None,
+        AwaitingJoiner,
+        Expired,
+        NoEligibleDestination,
+        FailureBudget,
+        GroupBusy,
+        AwaitingMetadataMembership,
+        AwaitingMoves,
+        StorageUnknown,
+        HistoryFull,
+        PrimaryDuties,
+        UnavailableVoter,
+        RackLoss,
+        UniqueRepairSource,
+        StoreDuty,
+        ConfigurationEpochExhausted,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterMemberIntent {
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterCommittedRole {
+        None,
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterNodeStopKind {
+        Removed,
+        Assessed,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationKind {
+        Admission,
+        PartitionMove,
+        Evacuation,
+        Redistribution,
+        Replacement,
+        Maintenance,
+        MetadataMembership,
+        ReleaseActivation,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationState {
+        Pending,
+        Bound,
+        Cancelled,
+        Expired,
+        InProgress,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterSelectorKind {
+        Active,
+        Operation,
+        Request,
+    }
+
     struct ClusterNodeEndpoint {
         name: String,
         ip: String,
@@ -670,14 +807,14 @@ mod ffi {
 
     struct ClusterObservation {
         observer: u8,
-        observer_role: String,
+        observer_role: ClusterObserverRole,
         metadata_view: u32,
         configuration_epoch: u64,
         served_at: u64,
     }
 
     struct MemberObservation {
-        reachability: String,
+        reachability: ClusterReachability,
         ready: bool,
         answer_age: Vec<u64>,
     }
@@ -686,8 +823,8 @@ mod ffi {
         node_id: u8,
         endpoint: ClusterNodeEndpoint,
         rack: Vec<String>,
-        intent: String,
-        committed_role: String,
+        intent: ClusterMemberIntent,
+        committed_role: ClusterCommittedRole,
         storage_incarnation: String,
         observation: MemberObservation,
     }
@@ -706,7 +843,7 @@ mod ffi {
     }
 
     struct ClusterActivationBlocker {
-        reason: String,
+        reason: ClusterActivationBlockerReason,
         namespace_id: u64,
         incarnation: u64,
         configuration_epoch: u64,
@@ -729,7 +866,7 @@ mod ffi {
     }
 
     struct ClusterNodeStop {
-        kind: String,
+        kind: ClusterNodeStopKind,
         node_id: u8,
         incarnation: String,
         decided_op: u64,
@@ -739,7 +876,7 @@ mod ffi {
     }
 
     struct ClusterPlacementStatus {
-        phase: String,
+        phase: ClusterPlacementPhase,
         operation_revision: u64,
         subject_nodes: Vec<u8>,
         awaiting_voters: Vec<u8>,
@@ -751,13 +888,13 @@ mod ffi {
         last_progress_op: u64,
         blocked_group: Vec<u64>,
         blocked_node: Vec<u8>,
-        choices: Vec<String>,
+        choices: Vec<ClusterOperationChoice>,
         cancellable: bool,
         stop: Vec<ClusterNodeStop>,
     }
 
     struct ClusterMetadataTransition {
-        phase: String,
+        phase: ClusterGroupMovePhase,
         target_epoch: u64,
         source_voters: Vec<u8>,
         target_voters: Vec<u8>,
@@ -769,12 +906,12 @@ mod ffi {
 
     struct ClusterStoreBlocker {
         node: u8,
-        reason: String,
+        reason: ClusterStoreBlockerReason,
         start_offset: Vec<u64>,
     }
 
     struct ClusterGroupMovement {
-        phase: String,
+        phase: ClusterGroupMovePhase,
         operation_id: u64,
         target_epoch: u64,
         target_nodes: Vec<u8>,
@@ -812,15 +949,15 @@ mod ffi {
     struct ClusterOperation {
         operation_id: u64,
         request_id: String,
-        kind: String,
-        state: String,
+        kind: ClusterOperationKind,
+        state: ClusterOperationState,
         revision: u64,
         node_id: u8,
         created_at: u64,
         expires_at: u64,
         updated_op: u64,
         bound_incarnation: String,
-        blocker: String,
+        blocker: ClusterOperationBlocker,
         observation: ClusterObservation,
         placement: Vec<ClusterPlacementStatus>,
         metadata: Vec<ClusterMetadataTransition>,
@@ -836,7 +973,7 @@ mod ffi {
     }
 
     struct ClusterOperationSelector {
-        kind: String,
+        kind: ClusterSelectorKind,
         operation_id: u64,
         request_id: String,
     }

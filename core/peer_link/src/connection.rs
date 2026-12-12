@@ -506,23 +506,20 @@ async fn register(
     settings: &PeerLinkSettings,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (fence, declared, client_id, bind_secret, identifier, metadata_watermark) = {
+    let declared = IGGY_PROTOCOL_VERSION_MIN;
+    let (fence, client_id, bind_secret, identifier, metadata_watermark) = {
         let session = session.borrow();
         (
             session.fence(),
-            session.protocol(),
             session.client_id(),
             session.bind_secret(),
             session.register_identifier(),
             session.metadata_watermark(),
         )
     };
-    let (code, payload) = sign_in_request(
-        &settings.credentials,
-        version_info(declared)?,
-        bind_secret.clone(),
-    )
-    .map_err(SettingsError::Credentials)?;
+    let (code, payload) =
+        sign_in_request(&settings.credentials, version_info(declared)?, bind_secret)
+            .map_err(SettingsError::Credentials)?;
     let mut frame = payload_frame(&payload);
     let mut header = RequestHeader::for_request(code, client_id, REGISTER_REQUEST_ID, 0, &payload)
         .map_err(LinkError::InvalidRequest)?;
@@ -538,24 +535,20 @@ async fn register(
                 if registered.session == 0 {
                     return Err(LinkError::malformed("the peer registered session zero"));
                 }
-                let negotiated = Session::server_protocol(registered.server_protocol_version);
-                if negotiated != declared {
-                    let identity = SessionIdentity {
-                        client_id,
-                        session: registered.session,
-                        metadata_watermark,
-                    };
-                    let request_id = session.borrow_mut().next_request_id();
-                    let _: LoginRegisterResponse = send_bind(
-                        read,
-                        write,
-                        identity,
-                        bind_secret.clone(),
-                        negotiated,
-                        request_id,
-                    )
-                    .await?;
-                }
+                let identity = SessionIdentity {
+                    client_id,
+                    session: registered.session,
+                    metadata_watermark,
+                };
+                let negotiated = negotiate_binding(
+                    read,
+                    write,
+                    session,
+                    identity,
+                    declared,
+                    registered.server_protocol_version,
+                )
+                .await?;
                 return session
                     .borrow_mut()
                     .bind_at(fence, registered.session, registered.user_id, negotiated)
@@ -579,68 +572,72 @@ async fn bind(
     write: &mut WriteHalf,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (fence, declared, identity, bound, bind_secret, request_id) = {
-        let mut session = session.borrow_mut();
+    let (identity, bound) = {
+        let session = session.borrow();
         let (Some(identity), Some(bound)) = (session.identity(), session.bound()) else {
             return Err(LinkError::Permission(IggyError::Unauthenticated));
         };
-        (
-            session.fence(),
-            session.protocol(),
-            identity,
-            bound,
-            session.bind_secret(),
-            session.next_request_id(),
-        )
+        (identity, bound)
     };
-    let reply = match send_bind(
-        read,
-        write,
-        identity,
-        bind_secret.clone(),
-        declared,
-        request_id,
-    )
-    .await
-    {
+    let mut declared = bound.protocol;
+    let reply = match bind_version(read, write, session, identity, declared).await {
         Err(LinkError::Rejected(IggyError::IncompatibleProtocolVersion(..)))
             if declared != IGGY_PROTOCOL_VERSION_MIN =>
         {
-            session
-                .borrow_mut()
-                .record_protocol_at(fence, IGGY_PROTOCOL_VERSION_MIN);
-            return Err(LinkError::ConnectionLost);
+            declared = IGGY_PROTOCOL_VERSION_MIN;
+            bind_version(read, write, session, identity, declared).await?
         }
         result => result?,
     };
-    let negotiated = Session::server_protocol(reply.server_protocol_version);
-    if negotiated != declared {
-        let negotiated_request_id = session.borrow_mut().next_request_id();
-        let _: LoginRegisterResponse = send_bind(
-            read,
-            write,
-            identity,
-            bind_secret,
-            negotiated,
-            negotiated_request_id,
-        )
-        .await?;
-        session.borrow_mut().record_protocol_at(fence, negotiated);
+    let protocol = negotiate_binding(
+        read,
+        write,
+        session,
+        identity,
+        declared,
+        reply.server_protocol_version,
+    )
+    .await?;
+    if session
+        .borrow()
+        .bound()
+        .is_none_or(|current| !current.same_session(bound))
+    {
+        return Err(LinkError::SessionChanged);
     }
-    Ok(Bound {
-        protocol: negotiated,
-        ..bound
-    })
+    Ok(Bound { protocol, ..bound })
 }
 
-async fn send_bind(
+async fn negotiate_binding(
     read: &mut ReadHalf,
     write: &mut WriteHalf,
+    session: &RefCell<Session>,
     identity: SessionIdentity,
-    bind_secret: iggy_binary_protocol::requests::users::login_register::BindSecret,
+    declared: u32,
+    maximum: u32,
+) -> Result<u32, LinkError> {
+    let negotiated = Session::server_protocol(maximum);
+    if negotiated != declared {
+        let _: LoginRegisterResponse =
+            bind_version(read, write, session, identity, negotiated).await?;
+    }
+    Ok(negotiated)
+}
+
+async fn bind_version(
+    read: &mut ReadHalf,
+    write: &mut WriteHalf,
+    session: &RefCell<Session>,
+    identity: SessionIdentity,
     protocol_version: u32,
-    request_id: u64,
 ) -> Result<LoginRegisterResponse, LinkError> {
+    let (bind_secret, request_id) = {
+        let mut session = session.borrow_mut();
+        if session.client_id() != identity.client_id {
+            return Err(LinkError::SessionChanged);
+        }
+        (session.bind_secret(), session.next_request_id())
+    };
     let request = BindSessionRequest {
         version_info: version_info(protocol_version)?,
         identity,

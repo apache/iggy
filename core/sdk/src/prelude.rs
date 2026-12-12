@@ -53,14 +53,16 @@ pub use crate::stream_builder::{IggyProducerConfig, IggyStreamProducer};
 pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
+#[expect(deprecated, reason = "retain the original request name in the prelude")]
+pub use iggy_common::CancelClusterAdmission;
 pub use iggy_common::{
     ActivateRelease, AdmitClusterNode, AdvertisedAddress, AdvertisedAddressError,
-    CancelClusterAdmission, CancelClusterOperation, ClusterActivationBlocker,
-    ClusterActivationBlockerReason, ClusterActivationStatus, ClusterCommittedRole,
-    ClusterGroupActivation, ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress,
-    ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMetadataTransition, ClusterMutation,
-    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    CancelClusterOperation, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
+    ClusterMetadataTransition, ClusterMutation, ClusterNodeEndpoint, ClusterNodeId,
+    ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
     ClusterReachability, ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode,
     JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,

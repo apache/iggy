@@ -1686,6 +1686,53 @@ async fn given_a_legacy_peer_when_epoch_routes_become_required_should_register_a
 }
 
 #[compio::test]
+async fn given_mixed_protocol_limits_when_binding_a_backup_should_keep_the_epoch_leader() {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let listed = Rc::clone(&addresses);
+    let primary = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(epoch_route(1, 2, 0)),
+        _ => echo_streams(request),
+    })
+    .await;
+    let legacy = FakePeer::start(|request| match request.code {
+        BIND_SESSION_CODE => Some(Answer::Payload(
+            LoginRegisterResponse {
+                user_id: TEST_USER,
+                session: request.header.session,
+                server_protocol_version: IGGY_PROTOCOL_VERSION_MIN,
+                server_version: WireName::new("legacy").unwrap(),
+            }
+            .to_bytes()
+            .to_vec(),
+        )),
+        _ => echo_streams(request),
+    })
+    .await;
+    addresses
+        .borrow_mut()
+        .extend([primary.address, legacy.address]);
+    let link = link_to(&primary);
+    for _ in 0..2 {
+        let replies = link
+            .call_each_node::<_, Text>(GET_STREAMS_CODE, |_| text("ask"))
+            .await
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|(_, result)| result.is_ok()));
+    }
+    assert_eq!(
+        link.partition_route(&partition(0))
+            .await
+            .unwrap()
+            .configuration_epoch,
+        1
+    );
+    assert_eq!(primary.with_code(BIND_SESSION_CODE).len(), 1);
+    assert_eq!(legacy.with_code(BIND_SESSION_CODE).len(), 2);
+}
+
+#[compio::test]
 async fn given_a_peer_with_a_lower_protocol_when_reconnecting_should_bind_again_at_its_version() {
     let peer = FakePeer::start(|request| match request.code {
         GET_STREAMS_CODE if request.connection == 0 => Some(Answer::Close),

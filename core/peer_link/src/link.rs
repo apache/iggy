@@ -91,6 +91,13 @@ pub struct PeerLink {
     bound_to: Option<PeerSession>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterKind {
+    Unknown,
+    Single,
+    Clustered,
+}
+
 struct Inner {
     settings: PeerLinkSettings,
     tls: Option<TlsContext>,
@@ -102,10 +109,8 @@ struct Inner {
     /// The host names of the last roster that the settings give no address
     /// for.
     unresolved_hosts: RefCell<Vec<String>>,
-    /// A cluster of one node serves every partition, whatever replica id a
-    /// route names.
-    single_node: Cell<bool>,
-    clustered: Cell<bool>,
+    /// A singleton uses the seed address only while its advertised ID matches the route or the ID is unknown.
+    roster: Cell<RosterKind>,
     routes: RefCell<RouteCache>,
     metadata_lane: Lane,
     partition_lanes: RefCell<HashMap<PartitionKey, Lane>>,
@@ -178,8 +183,7 @@ impl PeerLink {
                 leader: Cell::new(None),
                 nodes_known: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
-                single_node: Cell::new(false),
-                clustered: Cell::new(false),
+                roster: Cell::new(RosterKind::Unknown),
                 routes: RefCell::new(RouteCache::default()),
                 metadata_lane: Lane::default(),
                 partition_lanes: RefCell::new(HashMap::new()),
@@ -383,11 +387,22 @@ impl PeerLink {
     ) -> Vec<Result<PartitionRoute, LinkError>> {
         let keys = keys.into_iter();
         let mut routes = Vec::with_capacity(keys.size_hint().0);
+        self.route_partitions(keys.map(|key| ((), key)), |(), result| routes.push(result))
+            .await;
+        routes
+    }
+
+    /// Deliver each result with its target as soon as the route is known, sharing one roster refresh across the batch.
+    pub async fn route_partitions<T>(
+        &self,
+        targets: impl IntoIterator<Item = (T, PartitionKey)>,
+        mut visit: impl FnMut(T, Result<PartitionRoute, LinkError>),
+    ) {
         let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
         let mut roster = None;
-        for key in keys {
+        for (target, key) in targets {
             if let Some(route) = self.cached_route(&key) {
-                routes.push(Ok(route));
+                visit(target, Ok(route));
                 continue;
             }
             let deadline = self.deadline();
@@ -395,12 +410,14 @@ impl PeerLink {
                 roster = Some(self.ensure_nodes(deadline).await);
             }
             if let Some(Err(error)) = &roster {
-                routes.push(Err(error.clone()));
+                visit(target, Err(error.clone()));
             } else {
-                routes.push(self.lookup_route(&key, deadline, &mut refreshed).await);
+                visit(
+                    target,
+                    self.lookup_route(&key, deadline, &mut refreshed).await,
+                );
             }
         }
-        routes
     }
 
     /// Reads the targets of `request`, each from the primary of its
@@ -427,12 +444,12 @@ impl PeerLink {
                 "fetch names no partition".into(),
             )));
         }
-        let deadline = self.deadline();
         let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
-        self.ensure_nodes(deadline).await?;
+        self.ensure_nodes(self.deadline()).await?;
         let mut partitions = Vec::with_capacity(request.targets.len());
         let mut groups: Vec<FetchGroup> = Vec::new();
         for (index, target) in request.targets.iter().enumerate() {
+            let deadline = self.deadline();
             let key = PartitionKey {
                 stream_id: request.stream_id.clone(),
                 topic_id: request.topic_id.clone(),
@@ -666,7 +683,6 @@ impl PeerLink {
         let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
         let write = replicated.then(WriteId::default);
-        self.ensure_nodes(deadline).await?;
         loop {
             let error = match self
                 .partition_attempt(code, target, (request, write.as_ref()), deadline)
@@ -688,18 +704,18 @@ impl PeerLink {
         request: (&R, Option<&WriteId>),
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
-        let route = self.resolve_route(&target.key, deadline).await?;
+        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        self.ensure_nodes(deadline).await?;
+        let route = self
+            .lookup_route(&target.key, deadline, &mut refreshed)
+            .await?;
         let replica = route.primary_replica;
-        let node = if let Some(node) = self.replica_node(replica) {
-            node
-        } else {
+        if refreshed == RosterRefresh::Available && self.replica_node(replica).is_none() {
             self.try_refresh_nodes(deadline).await;
-            if let Some(node) = self.replica_node(replica) {
-                node
-            } else {
-                self.forget_node(&target.key, replica);
-                return Err(LinkError::NotPrimary);
-            }
+        }
+        let Some(node) = self.replica_node(replica) else {
+            self.forget_node(&target.key, replica);
+            return Err(LinkError::NotPrimary);
         };
         let (fence, metadata_op) = {
             let session = self.inner.session.borrow();
@@ -776,7 +792,7 @@ impl PeerLink {
                 }
             };
             let fence = connection.bound().fence;
-            let legacy = self.inner.session.borrow().uses_static_routes();
+            let legacy = connection.bound().protocol & ROUTES_BY_EPOCH == 0;
             let route_code = if legacy {
                 GET_PARTITION_ROUTE_CODE
             } else {
@@ -870,7 +886,7 @@ impl PeerLink {
     fn route_candidates(&self, key: &PartitionKey, fence: u64) -> Vec<Rc<Node>> {
         let hint = self.inner.routes.borrow().hint(key, fence);
         let mut candidates = self.nodes_leader_first();
-        if !self.inner.single_node.get() {
+        if self.inner.roster.get() != RosterKind::Single {
             candidates.retain(|node| node.replica_id.get().is_some());
         }
         // Stable, so the leader stays in front of the nodes without a hint.
@@ -1126,10 +1142,9 @@ impl PeerLink {
     fn live_connection(&self, node: &Node) -> Option<Rc<Connection>> {
         let session = self.inner.session.borrow().bound();
         let mut connection = node.connection.borrow_mut();
-        if connection
-            .as_ref()
-            .is_some_and(|open| open.is_closed() || Some(open.bound()) != session)
-        {
+        if connection.as_ref().is_some_and(|open| {
+            open.is_closed() || session.is_none_or(|current| !open.bound().same_session(current))
+        }) {
             *connection = None;
         }
         connection.clone()
@@ -1249,19 +1264,18 @@ impl PeerLink {
                     })
             })
         {
-            inner.clustered.set(true);
+            inner.roster.set(RosterKind::Clustered);
         }
-        if !inner.clustered.get() {
+        if inner.roster.get() != RosterKind::Clustered {
             via.replica_id
                 .set(roster.nodes.first().map(|node| node.replica_id));
             inner.leader.set(Some(via.address));
-            inner.single_node.set(true);
+            inner.roster.set(RosterKind::Single);
             inner.nodes_known.set(true);
             inner.unresolved_hosts.borrow_mut().clear();
             self.keep_nodes(&[via.address]);
             return;
         }
-        inner.single_node.set(false);
         let mut nodes = inner.nodes.borrow_mut();
         let previous: Vec<Option<u8>> = nodes
             .iter()
@@ -1315,12 +1329,13 @@ impl PeerLink {
     fn keep_nodes(&self, listed: &[SocketAddr]) {
         let seeds = &self.inner.settings.addresses;
         let mut nodes = self.inner.nodes.borrow_mut();
-        for node in nodes.iter() {
-            if !listed.contains(&node.address) {
-                node.close_connection();
+        nodes.retain(|node| {
+            if listed.contains(&node.address) {
+                return true;
             }
-        }
-        nodes.retain(|node| seeds.contains(&node.address) || listed.contains(&node.address));
+            node.close_connection();
+            seeds.contains(&node.address)
+        });
     }
 
     /// The node for a call to the cluster: the leader, unless it is the node
@@ -1355,7 +1370,7 @@ impl PeerLink {
     /// it was reached, and else each listed node the link has an address for.
     fn roster_nodes(&self) -> Vec<Rc<Node>> {
         let leader = self.inner.leader.get();
-        let single_node = self.inner.single_node.get();
+        let single_node = self.inner.roster.get() == RosterKind::Single;
         self.inner
             .nodes
             .borrow()
@@ -1373,7 +1388,7 @@ impl PeerLink {
 
     fn replica_node(&self, replica: u8) -> Option<Rc<Node>> {
         let leader = self.inner.leader.get();
-        let single_node = self.inner.single_node.get();
+        let single_node = self.inner.roster.get() == RosterKind::Single;
         self.inner
             .nodes
             .borrow()

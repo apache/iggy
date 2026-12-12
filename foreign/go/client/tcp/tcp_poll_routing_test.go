@@ -715,7 +715,7 @@ func requireLastBindNamesTheSession(t *testing.T, client *IggyTcpClient, reads [
 	watermark := bindWatermark(t, lastBind)
 	assert.LessOrEqual(t, watermark, client.metadataWatermark.Load())
 	identity := consumerSession{client: client.session.ClientID(), session: client.session.SessionID(), watermark: watermark}
-	payload, err := vsr.SerializeBindSession(identity.bytes(), iggcon.Version, client.session.BindSecret())
+	payload, err := vsr.SerializeBindSessionAt(identity.bytes(), iggcon.Version, client.session.BindSecret(), vsr.ProtocolVersionMin)
 	require.NoError(t, err)
 	assert.Equal(t, payload, lastBind)
 }
@@ -1656,6 +1656,45 @@ func TestPartitionRouteMissingFromRefreshedRosterLooksUpNewPrimary(t *testing.T)
 	assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
 }
 
+func TestPartitionRouteRepeatedMissingPrimaryRefreshesEachNewDestination(t *testing.T) {
+	var lookups, rosters atomic.Uint32
+	var coordinator, primary *testListener
+	primary = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		if read.code() == uint32(command.BindSessionCode) {
+			return bindReplyFrame(7, read.sessionID())
+		}
+		return replyFrame(vsr.OperationNonReplicated, emptyBatchBody(0))
+	})
+	coordinator = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 128)
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			if rosters.Add(1) < 3 {
+				return clusterMetadataFrame(t, 0, coordinator.address())
+			}
+			return clusterMetadataFrame(t, 0, coordinator.address(), primary.address())
+		case read.code() == uint32(command.GetPartitionRouteCode):
+			if lookups.Add(1) < 3 {
+				return routeReply(t, read, 2)
+			}
+			reply := routeReply(t, read, 1)
+			binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+			return reply
+		default:
+			return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
+		}
+	})
+	client := newDialingClient(t, coordinator.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	_, err := pollPrimaryPartition(ctx, client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(3), rosters.Load())
+	assert.Equal(t, 1, requestCount(primary.recorded(), command.PollMessagesCode))
+}
+
 func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) {
 	var routes atomic.Uint32
 	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
@@ -1665,11 +1704,18 @@ func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) 
 		routes.Add(1)
 		return pollRoutingReply(t, read, 42, 1), true
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
+	fixture.client.testHookPause = func(time.Duration) time.Duration {
+		if routes.Load() >= 3 {
+			cancel()
+		}
+		return 0
+	}
 	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
-	assert.Equal(t, uint32(2), routes.Load())
+	assert.Equal(t, uint32(3), routes.Load())
 	assert.Equal(t, 2, requestCount(fixture.coordinator.recorded(), command.GetClusterMetadataCode), "initial roster plus one refresh")
 	for _, primary := range fixture.primaries {
 		assert.LessOrEqual(t, primary.connections(), 1)

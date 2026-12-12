@@ -49,6 +49,34 @@ public struct ProtocolVersion: Sendable, Hashable, Comparable, CustomStringConve
         self < .placement ? .getPartitionRoute : .getPartitionEpochRoute
     }
 
+    static func negotiateBinding(
+        session: UInt64, initial: ProtocolVersion, isolation: isolated (any Actor)? = #isolation,
+        exchange: (ProtocolVersion) async throws -> [UInt8]
+    ) async throws -> ProtocolVersion {
+        var version = initial
+        var negotiated = false
+        while true {
+            let body: [UInt8]
+            do {
+                body = try await exchange(version)
+            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && !negotiated && version != .minimum {
+                version = .minimum
+                continue
+            }
+            let response = try Responses.loginRegister(body[...])
+            guard response.session != 0 else {
+                throw IggyError(.invalidSession, context: "the server bound session 0")
+            }
+            guard session == 0 || response.session == session else {
+                throw IggyError(.sessionMismatch, context: "asked to bind session \(session), the server bound \(response.session)")
+            }
+            let preferred = response.serverProtocolVersion.negotiated
+            if negotiated || preferred == version { return version }
+            version = preferred
+            negotiated = true
+        }
+    }
+
     public var major: UInt32 { packed >> 20 }
     public var minor: UInt32 { (packed >> 10) & 0x3FF }
     public var patch: UInt32 { packed & 0x3FF }

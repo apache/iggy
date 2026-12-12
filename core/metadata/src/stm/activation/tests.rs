@@ -218,7 +218,7 @@ fn given_activation_intent_when_retrying_should_preserve_the_original_revision_a
         inner.cluster.revision,
         WireClusterAction::ReplaceNode { node: 0, spare: 1 },
     );
-    inner.cluster.admit_replacement(&reused, 1, &inner).unwrap();
+    inner.cluster.admit_placement(&reused, &inner).unwrap();
     assert_eq!(
         apply_at(&mut inner, &reused, client(22)).code,
         u32::from(ManageClusterResult::RequestMismatch),

@@ -42,10 +42,14 @@ public final class JoinGrant {
 
     private JoinGrant() {}
 
-    public static byte[] generateSecret() {
+    public static Secret generateSecret() {
         byte[] secret = new byte[32];
         RANDOM.nextBytes(secret);
-        return secret;
+        return new Secret(secret);
+    }
+
+    public static String deriveJoinGrantVerifier(ClusterId clusterId, Secret secret) {
+        return deriveJoinGrantVerifier(clusterId, secret.bytes);
     }
 
     public static String deriveJoinGrantVerifier(ClusterId clusterId, byte[] secret) {
@@ -109,5 +113,22 @@ public final class JoinGrant {
         state[d] = Integer.rotateRight(state[d] ^ state[a], 8);
         state[c] += state[d];
         state[b] = Integer.rotateRight(state[b] ^ state[c], 7);
+    }
+
+    public static final class Secret {
+        private final byte[] bytes;
+
+        private Secret(byte[] bytes) {
+            this.bytes = bytes;
+        }
+
+        public String exposeHex() {
+            return HexFormat.of().formatHex(bytes);
+        }
+
+        @Override
+        public String toString() {
+            return "JoinGrantSecret(<redacted>)";
+        }
     }
 }

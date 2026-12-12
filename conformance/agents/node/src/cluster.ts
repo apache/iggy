@@ -27,6 +27,11 @@ const HEX_IDS = new Set(['clusterId', 'clusterUid', 'requestId', 'boundIncarnati
 function clusterView(value: unknown, key = '', parent = ''): unknown {
   if (value === null && (key === 'activation' || key === 'storeBlocker' || (key === 'blocker' && parent === 'activation')))
     return undefined;
+  if (parent === 'storeBlocker' && key === 'reason' && value && typeof value === 'object' && 'kind' in value) {
+    if (value.kind === 'unverified_root') return value.kind;
+    if (value.kind === 'unreadable_segment' && 'startOffset' in value)
+      return { unreadable_segment: { start_offset: value.startOffset } };
+  }
   if (value instanceof PageCursor) return value.toString();
   if (Array.isArray(value)) return value.map(item => clusterView(item));
   if (value && typeof value === 'object')

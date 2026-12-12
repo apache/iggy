@@ -154,7 +154,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		}
 		return clusterMutationView(managed.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
-			RequestedSlot: args.RequestedSlot, Endpoint: args.Endpoint, Rack: args.Rack, GrantVerifier: verifier, ExpiresAtUS: uint64(args.ExpiresAtUS),
+			RequestedSlot: args.RequestedSlot, Endpoint: args.Endpoint, Rack: args.Rack, GrantVerifier: verifier, ExpiresAt: uint64(args.ExpiresAtUS),
 		}))
 	case "cancel_cluster_operation":
 		var args struct {
@@ -365,7 +365,7 @@ func clusterNodeStopView(stop *iggcon.ClusterNodeStop) any {
 
 func clusterStoreBlockerView(blocker *iggcon.ClusterStoreBlocker) any {
 	var reason any = blocker.Reason.Kind
-	if blocker.Reason.Kind == "unreadable_segment" {
+	if blocker.Reason.Kind == iggcon.PartitionStoreBlockerKindUnreadableSegment {
 		reason = map[string]any{"unreadable_segment": map[string]any{"start_offset": wireU64(blocker.Reason.StartOffset)}}
 	}
 	return map[string]any{"node": blocker.Node, "reason": reason}

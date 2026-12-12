@@ -46,9 +46,11 @@ pub use members::{
 pub use metadata::ClusterMetadata;
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
-pub use operation::CancelClusterAdmission as CancelClusterOperation;
+/// Earlier name for the cancellation request, retained for existing callers.
+#[deprecated(note = "use CancelClusterOperation")]
+pub type CancelClusterAdmission = CancelClusterOperation;
 pub use operation::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterActivationBlocker,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterActivationBlocker,
     ClusterActivationBlockerReason, ClusterActivationStatus, ClusterGroupActivation,
     ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataTransition,
     ClusterMutation, ClusterNodeStop, ClusterOperation, ClusterOperationBlocker,
@@ -59,5 +61,5 @@ pub use operation::{
 };
 pub use role::ClusterNodeRole;
 pub use status::ClusterNodeStatus;
-pub use storage_incarnation::StorageIncarnation;
+pub use storage_incarnation::{StorageIncarnation, parse_hex_u128};
 pub use transport_endpoints::TransportEndpoints;

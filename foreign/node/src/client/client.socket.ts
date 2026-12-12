@@ -898,6 +898,8 @@ export class CommandResponseStream extends EventEmitter {
   private async exchange(link: IggyConnection, command: number, frame: () => Buffer,
     deadline: number, signal: AbortSignal, operation?: ClientOperation, afterSend?: AbortSignal): Promise<Attempt> {
     const generation = this.routingGeneration;
+    const protocol = command === COMMAND_CODE.GetClusterOperation
+      ? this.linkProtocols.get(link) ?? IGGY_PROTOCOL_VERSION_MIN : undefined;
     let request: Buffer | undefined;
     const attempt = await link.exchange(() => request = frame(), deadline, signal, operation?.frame, afterSend);
     if (attempt.error || !attempt.response) {
@@ -909,8 +911,7 @@ export class CommandResponseStream extends EventEmitter {
     try {
       validateReplyForRequest(attempt.response, request!, command);
       const response = decodeVsrResponse(attempt.response, command);
-      if (command === COMMAND_CODE.GetClusterOperation)
-        response.protocolVersion = this.linkProtocols.get(link) ?? IGGY_PROTOCOL_VERSION_MIN;
+      if (protocol !== undefined) response.protocolVersion = protocol;
       if (generation === this.routingGeneration) this.observeMetadata(attempt.response,
         command === COMMAND_CODE.SyncGroup && this.rememberAssignment(request!, response.data));
       return { response, raw: attempt.response, committed: hasCommittedResult(attempt.response), started: attempt.started };
@@ -1417,12 +1418,17 @@ export class CommandResponseStream extends EventEmitter {
     } catch (error) {
       if (!(error instanceof ResponseError) || error.errorCode !== INCOMPATIBLE_PROTOCOL_VERSION ||
           declared === IGGY_PROTOCOL_VERSION_MIN) throw error;
+      const refused = declared;
       declared = IGGY_PROTOCOL_VERSION_MIN;
-      await bind(declared);
+      const negotiated = await bind(declared);
+      if (negotiated !== declared && negotiated !== refused) {
+        declared = negotiated;
+        await bind(declared);
+      }
     }
     this.ensureGeneration(generation, COMMAND_CODE.BindSession);
     this.linkProtocols.set(link, declared);
-    this.vsrSession.setProtocolVersion(declared);
+    if (registeredVersion !== undefined) this.vsrSession.setProtocolVersion(declared);
   }
 
   private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse> {

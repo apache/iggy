@@ -56,7 +56,7 @@ use iggy_binary_protocol::version::{
 };
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName};
 use iggy_common::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMutation,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterMembers, ClusterMutation,
     ClusterNodeEndpoint, ClusterNodeId, ClusterOperation, ClusterRequestId, EvacuateClusterNode,
     IggyError, IggyTimestamp, JoinGrantSecret, MaintainClusterNode, MoveClusterPartition,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
@@ -408,7 +408,7 @@ fn build_fixture() -> Value {
         grant_verifier: verifier_high,
         expires_at: IggyTimestamp::from(1_700_000_060_000_000u64),
     };
-    let cancel = CancelClusterAdmission {
+    let cancel = CancelClusterOperation {
         request_id: req_id(),
         expected_revision: JS_UNSAFE_U64,
         operation_id: I64_HIGH_BIT_U64,

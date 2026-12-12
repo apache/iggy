@@ -72,6 +72,10 @@ const contextKey = blake3SingleBlock(Buffer.from('apache.iggy join grant v1'), I
 export class JoinGrantSecret {
   readonly #bytes = randomBytes(32);
 
+  exposeHex(): string {
+    return this.#bytes.toString('hex');
+  }
+
   exposeBytes(): Buffer {
     return Buffer.from(this.#bytes);
   }

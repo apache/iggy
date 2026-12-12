@@ -260,8 +260,15 @@ type ClusterStoreBlocker struct {
 	Reason PartitionStoreBlocker
 }
 
+type PartitionStoreBlockerKind string
+
+const (
+	PartitionStoreBlockerKindUnverifiedRoot    PartitionStoreBlockerKind = "unverified_root"
+	PartitionStoreBlockerKindUnreadableSegment PartitionStoreBlockerKind = "unreadable_segment"
+)
+
 type PartitionStoreBlocker struct {
-	Kind        string
+	Kind        PartitionStoreBlockerKind
 	StartOffset uint64
 }
 

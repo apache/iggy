@@ -64,7 +64,7 @@ public sealed partial class TcpMessageStream
     {
         internal bool Accepts(PartitionRoute candidate, bool direct, long lookup)
         {
-            if (lookup < RefusedAt || candidate.MetadataOp < Floor.MetadataOp || candidate.Version.CompareTo(Floor.Version) < 0)
+            if (candidate.MetadataOp < Floor.MetadataOp || candidate.Version.CompareTo(Floor.Version) < 0)
             {
                 return false;
             }
@@ -72,7 +72,7 @@ public sealed partial class TcpMessageStream
             {
                 return true;
             }
-            return candidate.PrimaryReplica == Floor.PrimaryReplica
+            return lookup >= RefusedAt && candidate.PrimaryReplica == Floor.PrimaryReplica
                 && (RefusedAt == 0 || direct && candidate.ConfigurationEpoch > 0);
         }
     }
@@ -1336,13 +1336,11 @@ public sealed partial class TcpMessageStream
             {
                 return;
             }
-            foreach (var (key, route) in _partitionRoutes)
+            var generation = _consensusSession.Generation;
+            foreach (var (key, route) in _partitionRoutes.Where(entry => entry.Value.Generation == generation
+                && histories.Contains((entry.Key.PartitionId, entry.Value.Route.Incarnation))).ToArray())
             {
-                if (route.Generation == _consensusSession.Generation
-                    && histories.Contains((key.PartitionId, route.Route.Incarnation)))
-                {
-                    _partitionRoutes[key] = route with { Stale = true };
-                }
+                _partitionRoutes[key] = route with { Stale = true };
             }
         }
     }

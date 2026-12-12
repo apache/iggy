@@ -71,17 +71,10 @@ fn main() -> Result<()> {
     content = content.replacen("__all__ = [", "__all__ = [\n    \"Durability\",", 1);
     // Durability is the only `enum.Enum` left once the pyo3 enums are plain classes.
     content = content.replacen("import typing\n", "import enum\nimport typing\n", 1);
-    // pyo3-stub-gen splits the hyphenated project name around a base class from this module.
-    content = content.replace("(apacheIggyError)", "(IggyError)");
-    // The same split hits a pyclass-typed field of a complex enum variant.
-    content = content.replace("apacheMetadataChangeCursor", "MetadataChangeCursor");
-    content = content.replace("apacheAutoCommit", "AutoCommit");
+    // pyo3-stub-gen splits the hyphenated project name in references to local classes.
     for module in stub.modules.values() {
         for class in module.class.values() {
-            let prefixed = format!("-> apache{}:", class.name);
-            if content.contains(&prefixed) {
-                content = content.replace(&prefixed, &format!("-> {}:", class.name));
-            }
+            content = content.replace(&format!("apache{}", class.name), class.name);
         }
     }
     // The runtime creates a str-backed Enum, whose str() differs from StrEnum.

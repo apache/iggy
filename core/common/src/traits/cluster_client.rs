@@ -93,7 +93,7 @@ pub trait ClusterClient {
     {
         self.cancel_cluster_admission(cancellation)
     }
-    /// Alias for [`Self::cancel_cluster_operation`].
+    /// Required cancellation method. The default [`Self::cancel_cluster_operation`] delegates here.
     #[deprecated(note = "use cancel_cluster_operation")]
     async fn cancel_cluster_admission(
         &self,

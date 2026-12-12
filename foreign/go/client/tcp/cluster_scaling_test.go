@@ -49,6 +49,7 @@ func TestScalingRegisterAndRoute(t *testing.T) {
 		{"activation", vsr.ProtocolVersion, false, false, []uint32{vsr.ProtocolVersion | vsr.RoutesByEpoch}, 0, 1},
 		{"future", vsr.ProtocolVersion + 1, false, false, []uint32{vsr.ProtocolVersion | vsr.RoutesByEpoch}, 0, 1},
 		{"incompatible bind", vsr.ProtocolVersion, true, false, []uint32{vsr.ProtocolVersion | vsr.RoutesByEpoch, vsr.ProtocolVersionMin}, 1, 0},
+		{"intermediate bind", vsr.ProtocolVersion, true, true, []uint32{vsr.ProtocolVersion | vsr.RoutesByEpoch, vsr.ProtocolVersionMin, vsr.PlacementStatusProtocol | vsr.RoutesByEpoch}, 0, 1},
 		{"epoch required", vsr.ProtocolVersionMin, false, true, []uint32{vsr.ProtocolVersionMin, vsr.ProtocolVersion | vsr.RoutesByEpoch}, 1, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -60,12 +61,14 @@ func TestScalingRegisterAndRoute(t *testing.T) {
 					binary.LittleEndian.PutUint32(frame[vsr.HeaderSize+len(resultSection())+12:], test.version)
 					return frame
 				case read.code() == uint32(command.BindSessionCode):
-					if test.fallback && binary.LittleEndian.Uint32(read.payload) != vsr.ProtocolVersionMin {
+					if test.fallback && binary.LittleEndian.Uint32(read.payload) == vsr.ProtocolVersion|vsr.RoutesByEpoch {
 						return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.IncompatibleProtocolVersionCode), nil)
 					}
 					frame := bindReplyFrame(7, read.sessionID())
 					version := test.version
-					if test.upgrade {
+					if test.fallback && test.upgrade {
+						version = vsr.PlacementStatusProtocol
+					} else if test.upgrade {
 						version = vsr.ProtocolVersion
 					}
 					binary.LittleEndian.PutUint32(frame[vsr.HeaderSize+12:], version)
@@ -312,7 +315,10 @@ func TestScalingClusterReads(t *testing.T) {
 			client.links.bootstrap.bindProtocol(client.sessionFence, test.protocol)
 			payload, err := hex.DecodeString(test.response)
 			require.NoError(t, err)
-			server := serve(conn, func(_ int, _ request) []byte { return replyFrame(vsr.OperationNonReplicated, payload) })
+			server := serve(conn, func(_ int, _ request) []byte {
+				client.links.bootstrap.bindProtocol(0, vsr.ProtocolVersionMin)
+				return replyFrame(vsr.OperationNonReplicated, payload)
+			})
 			op, err := client.GetClusterOperation(t.Context(), test.selector, query)
 			require.NoError(t, err)
 			require.Equal(t, test.kind, op.Kind)
@@ -365,7 +371,7 @@ func TestScalingClusterMutations(t *testing.T) {
 			require.Equal(t, want, hex.EncodeToString(last.payload), name)
 		}
 	}
-	check("admit_hex")(client.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAtUS: 1700000060000000}))
+	check("admit_hex")(client.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAt: 1700000060000000}))
 	check("cancel_hex")(client.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{RequestID: id, ExpectedRevision: revision, OperationID: 1 << 63}))
 	check("move_partition_hex")(client.MoveClusterPartition(ctx, iggcon.MoveClusterPartition{RequestID: id, ExpectedRevision: revision, StreamID: 3, TopicID: 4, PartitionID: 5, TargetNodes: []uint8{31, 1, 2}, PrimaryNode: 31}))
 	check("evacuate_hex")(client.EvacuateClusterNode(ctx, iggcon.EvacuateClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 2}))

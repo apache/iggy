@@ -29,8 +29,11 @@ public partial class HttpMessageStream
         ManageClusterAsync("/cluster/members", request, token);
 
     /// <inheritdoc />
-    public Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default) =>
-        ManageClusterAsync($"/cluster/operations/{request.OperationId}/cancel", request, token);
+    public Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return ManageClusterAsync($"/cluster/operations/{request.OperationId}/cancel", request, token);
+    }
 
     /// <inheritdoc />
     public Task<ClusterMutation> MoveClusterPartitionAsync(MoveClusterPartition request, CancellationToken token = default) =>

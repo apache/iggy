@@ -23,9 +23,11 @@ revision_8=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.3^{commit}')
 revision_10=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^')
 revision_12=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^{commit}')
 revision_13=$(git -C "$repo" rev-parse --verify ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest')
+revision_14=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]!: activate release levels after a coordinated restart')
+revision_15=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: support DNS names for replica traffic')
 cache_key="$(
   {
-    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13"
+    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13" "$revision_14" "$revision_15"
     rustc -vV
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1
@@ -227,6 +229,8 @@ candidate_case() {
 build_historical 10 "$revision_10"
 build_historical 12 "$revision_12"
 build_historical 13 "$revision_13"
+build_historical 14 "$revision_14"
+build_historical 15 "$revision_15"
 use_baseline 10 seed-10
 serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
 test -s "$COMPAT_BASELINE_DATA.json"
@@ -314,6 +318,14 @@ export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
 export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
 AUDIT_OLD_REVISION=12 AUDIT_NEW_REVISION="$candidate_wire" \
   candidate_case 'Authenticated revision 12 and candidate replica links' "$links"
+export AUDIT_OLD_SERVER="$history/15/iggy-server"
+export AUDIT_OLD_CONFIG="$scratch/15/core/server/config.toml"
+AUDIT_OLD_REVISION=15 AUDIT_NEW_REVISION="$candidate_wire" \
+  candidate_case 'Authenticated revision 15 and candidate replica links' "$links"
+export AUDIT_OLD_SERVER="$history/14/iggy-server"
+export AUDIT_OLD_CONFIG="$scratch/14/core/server/config.toml"
+AUDIT_OLD_REVISION=14 AUDIT_NEW_REVISION="$candidate_wire" \
+  candidate_case 'Authenticated revision 14 and candidate replica links' "$links"
 export AUDIT_OLD_SERVER="$history/13/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/13/core/server/config.toml"
 candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
@@ -339,8 +351,8 @@ done
 
 wait_for_cases
 
-if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
+if [[ $passed_cases != 39 || $refused_cases != 1 ]]; then
   echo "Incomplete scaling compatibility matrix: $passed_cases passed, $refused_cases expected refusals" >&2
   exit 1
 fi
-report 'Scaling compatibility matrix passed (38 exact test executions, including one expected refusal and twelve replica-link assignments).'
+report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'

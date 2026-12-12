@@ -43,7 +43,7 @@ For a move, pass numeric stream, topic and partition IDs, the target voters in t
 
 For example, to open a maintenance window on node 1, use the observed membership revision and retain the returned operation ID. The following calls assume an authenticated client, a fresh request ID and the revision you just read.
 
-In Go, use `cluster, ok := client.(iggcon.ClusterClient)` on the result of `NewIggyClient`. If `ok` is false, the client does not support cluster management.
+In Go, use `cluster, ok := client.(iggcon.ClusterClient)` on the result of `NewIggyClient`. `*IggyClient` always implements this interface. If the underlying transport lacks cluster support, individual calls return `errors.ErrUnsupported`.
 
 | SDK | Open maintenance |
 | --- | --- |

@@ -24,18 +24,22 @@ import (
 	"fmt"
 )
 
-// ProtocolVersion is the packed semver of the wire contract this codec
-// implements, 0.12.4 per core/binary_protocol/src/version.rs. Update it with
-// the Rust constant during stable release preparation. Edge builds sharing
-// this number are not guaranteed to have compatible layouts.
 var (
-	ProtocolVersion         = packProtocolVersion(0, 12, 5)
-	ProtocolVersionMin      = packProtocolVersion(0, 12, 3)
+	// ProtocolVersion is the highest packed protocol version this SDK implements.
+	ProtocolVersion = packProtocolVersion(0, 12, 5)
+	// ProtocolVersionMin is the oldest supported version and the initial login declaration.
+	ProtocolVersionMin = packProtocolVersion(0, 12, 3)
+	// PlacementStatusProtocol first carries placement status and epoch-aware routes.
 	PlacementStatusProtocol = packProtocolVersion(0, 12, 4)
 )
 
+// ReleaseActivationProtocol first carries release activation status.
+const ReleaseActivationProtocol uint32 = 12<<10 | 5
+
+// RoutesByEpoch declares support for partition routes with a configuration epoch.
 const RoutesByEpoch uint32 = 1 << 30
 
+// ServerProtocol chooses the highest shared version with the routing capabilities of that version.
 func ServerProtocol(server uint32) uint32 {
 	if server < PlacementStatusProtocol {
 		return ProtocolVersionMin
@@ -121,11 +125,7 @@ func NewBindSecret() [BindSecretBytes]byte {
 	return secret
 }
 
-// SerializeBindSession encodes a logical session identity and its proof.
-func SerializeBindSession(identity []byte, sdkVersion string, secret [BindSecretBytes]byte) ([]byte, error) {
-	return SerializeBindSessionAt(identity, sdkVersion, secret, ProtocolVersionMin)
-}
-
+// SerializeBindSessionAt encodes the session identity and proof for the declared protocol.
 func SerializeBindSessionAt(identity []byte, sdkVersion string, secret [BindSecretBytes]byte, protocol uint32) ([]byte, error) {
 	if len(identity) != SessionIdentityBytes {
 		return nil, fmt.Errorf("session identity must be %d bytes", SessionIdentityBytes)

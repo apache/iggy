@@ -50,6 +50,8 @@ struct ClusterScalingTests {
         #expect(String(reflecting: secret) == "JoinGrantSecret(<redacted>)")
         #expect(Mirror(reflecting: secret).children.isEmpty)
         #expect(secret.exposeBytes().count == 32)
+        #expect(secret.exposeHex().count == 64)
+        #expect(secret.exposeHex() == secret.exposeBytes().map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined())
         let verifier = try JoinGrant.deriveJoinGrantVerifier(clusterID: id, secret: secret)
         #expect(try JoinGrant.deriveJoinGrantVerifier(clusterID: id, secret: secret.exposeBytes()) == verifier)
     }

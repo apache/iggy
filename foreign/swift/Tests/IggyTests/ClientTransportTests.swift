@@ -314,6 +314,44 @@ struct ClientTransportTests {
         #expect(await server.requests.filter { $0.operation == .register }.count == 2)
     }
 
+    @Test(arguments: [false, true])
+    func aSupersededBindClosesItsTransportBeforeTheNextRegister(resuming: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        defer { Task { await client.shutdown() } }
+        if resuming {
+            try await client.connect()
+            await client.core.disconnectTransport()
+        }
+        let release = Locked(false)
+        defer { release.withLock { $0 = true } }
+        await server.respond { request in
+            if request.operation == .register {
+                let automatic = Self.username(in: request.payload) == "iggy"
+                return .ok(FakeVSRServer.registerBody(userID: automatic ? 0 : 7, protocolVersion: automatic ? .current : .minimum))
+            }
+            if request.code == CommandCode.bindSession.rawValue {
+                _ = await eventually { release.withLock { $0 } }
+                return .ok(FakeVSRServer.registerBody())
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let automatic = Task { try await client.connect() }
+        #expect(await eventually { await codes(server).contains(CommandCode.bindSession.rawValue) })
+        let started = await client.core.lineage
+        let explicit = Task { try await client.login(username: "other", password: "secret") }
+        #expect(await eventually { await client.core.lineage != started })
+        release.withLock { $0 = true }
+        await expectCode(.unauthenticated) { try await automatic.value }
+        #expect(try await explicit.value.userID == 7)
+        let requests = await server.requests
+        let binding = try #require(requests.first { $0.code == CommandCode.bindSession.rawValue })
+        let registration = try #require(requests.last { $0.operation == .register })
+        #expect(binding.connection != registration.connection)
+        #expect(await eventually { await server.openConnectionCount == 1 })
+    }
+
     @Test func anExplicitSignInSupersedesAnAutomaticIdentity() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }

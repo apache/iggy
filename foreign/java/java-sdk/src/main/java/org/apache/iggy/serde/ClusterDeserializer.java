@@ -39,6 +39,7 @@ import java.util.function.Supplier;
 
 public final class ClusterDeserializer {
     private static final BigInteger NO_ANSWER = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+    private static final int ROUTES_BY_EPOCH = 1 << 30;
     private static final int PLACEMENT_PROTOCOL = 12 << 10 | 4;
     private static final int ACTIVATION_PROTOCOL = 12 << 10 | 5;
     private static final ClusterOperation.Choice[] CHOICES = {
@@ -48,7 +49,7 @@ public final class ClusterDeserializer {
         ClusterOperation.Choice.RESTORE_NODE
     };
     private static final ClusterOperation.GroupMovePhase[] PHASES = {
-        ClusterOperation.GroupMovePhase.NONE,
+        null,
         ClusterOperation.GroupMovePhase.PLANNED,
         ClusterOperation.GroupMovePhase.STAGING,
         ClusterOperation.GroupMovePhase.CUT_COMMITTED,
@@ -143,9 +144,7 @@ public final class ClusterDeserializer {
         null, ClusterOperation.ActivationReason.READINESS, ClusterOperation.ActivationReason.DURABLE_CROSSING
     };
     private static final ClusterOperation.StoreReason[] STORE_REASONS = {
-        ClusterOperation.StoreReason.NONE,
-        ClusterOperation.StoreReason.UNVERIFIED_ROOT,
-        ClusterOperation.StoreReason.UNREADABLE_SEGMENT
+        null, ClusterOperation.StoreReason.UNVERIFIED_ROOT, ClusterOperation.StoreReason.UNREADABLE_SEGMENT
     };
     private final ByteBuf data;
 
@@ -158,7 +157,7 @@ public final class ClusterDeserializer {
     }
 
     public static ClusterOperation operation(ByteBuf data, int version) {
-        return new ClusterDeserializer(data).readOperation(version & ~(1 << 30));
+        return new ClusterDeserializer(data).readOperation(version & ~ROUTES_BY_EPOCH);
     }
 
     public static ClusterMutation mutation(ByteBuf data) {
@@ -309,7 +308,6 @@ public final class ClusterDeserializer {
 
     private ClusterOperation.Metadata metadata() {
         var phase = tag(PHASES);
-        check(phase != ClusterOperation.GroupMovePhase.NONE);
         return new ClusterOperation.Metadata(phase, u64(), nodes(), nodes(), node(), nodes(), u64(), u64());
     }
 
@@ -360,32 +358,42 @@ public final class ClusterDeserializer {
     }
 
     private Optional<ClusterOperation.Movement> movement() {
-        var phase = tag(PHASES);
-        var movement = new ClusterOperation.Movement(
-                phase,
-                u64(),
-                u64(),
-                nodes(),
-                optionalNode(),
-                u64(),
-                u64(),
-                data.readUnsignedByte(),
-                nodes(),
-                nodes(),
-                nodes(),
-                storeBlocker());
-        return phase == ClusterOperation.GroupMovePhase.NONE ? Optional.empty() : Optional.of(movement);
+        var phase = optionalTag(PHASES);
+        var operation = u64();
+        var targetEpoch = u64();
+        var target = nodes();
+        var primary = optionalNode();
+        var cutOp = u64();
+        var confirmOp = u64();
+        int witnessesNeeded = data.readUnsignedByte();
+        var witnessesPresent = nodes();
+        var missingNodes = nodes();
+        var releasedNodes = nodes();
+        var blocker = storeBlocker();
+        return phase.map(value -> new ClusterOperation.Movement(
+                value,
+                operation,
+                targetEpoch,
+                target,
+                primary,
+                cutOp,
+                confirmOp,
+                witnessesNeeded,
+                witnessesPresent,
+                missingNodes,
+                releasedNodes,
+                blocker));
     }
 
     private Optional<ClusterOperation.StoreBlocker> storeBlocker() {
         var node = optionalNode();
-        var reason = tag(STORE_REASONS);
+        var reason = optionalTag(STORE_REASONS);
         var offset = u64();
-        boolean segment = reason == ClusterOperation.StoreReason.UNREADABLE_SEGMENT;
+        boolean segment = reason.orElse(null) == ClusterOperation.StoreReason.UNREADABLE_SEGMENT;
         check(segment || offset.signum() == 0);
-        check(node.isEmpty() == (reason == ClusterOperation.StoreReason.NONE));
-        return node.map(slot ->
-                new ClusterOperation.StoreBlocker(slot, reason, segment ? Optional.of(offset) : Optional.empty()));
+        check(node.isPresent() == reason.isPresent());
+        return reason.map(kind -> new ClusterOperation.StoreBlocker(
+                node.orElseThrow(), kind, segment ? Optional.of(offset) : Optional.empty()));
     }
 
     private static <T> Optional<T> optional(boolean present, Supplier<T> read) {
@@ -446,8 +454,16 @@ public final class ClusterDeserializer {
         return value != 0;
     }
 
-    private <T> T tag(T[] values) {
+    private <T> Optional<T> optionalTag(T[] values) {
         int value = data.readUnsignedByte();
+        return value == 0 ? Optional.empty() : Optional.of(tag(values, value));
+    }
+
+    private <T> T tag(T[] values) {
+        return tag(values, data.readUnsignedByte());
+    }
+
+    private static <T> T tag(T[] values, int value) {
         check(value < values.length && values[value] != null);
         return values[value];
     }

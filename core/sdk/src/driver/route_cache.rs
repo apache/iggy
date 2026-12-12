@@ -24,6 +24,7 @@
 
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
+use iggy_common::partition_route::{CachedRoute, RefusalKey, RouteKey, RouteRefusal};
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{IdKind, Identifier, IggyError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -75,25 +76,28 @@ struct Entry {
     /// The session fence at the lookup. A route serves only that session.
     fence: u64,
     stale: bool,
-    refusal: Option<u64>,
-    refused_metadata: u64,
-    /// The lowest epoch and view that the next lookup accepts.
-    floor: (u64, u32),
+    /// The token and metadata watermark of the refused attempt, shared by older aliases.
+    refusal: Option<RouteRefusal>,
     /// The replica that the next lookup asks first. The ids after it follow.
     ask_first: Option<u8>,
     /// Orders the entries for eviction.
     lookup: u64,
 }
 
-type RefusalKey = ((u64, u64, u32), u64);
-
 impl Entry {
+    const fn cached(&self) -> CachedRoute {
+        CachedRoute {
+            route: self.route,
+            fence: self.fence,
+            refusal: self.refusal,
+        }
+    }
+
     fn refusal_key(&self, partition_id: u32) -> Option<RefusalKey> {
-        (self.refusal.is_some() || self.floor > (self.route.configuration_epoch, self.route.view))
-            .then_some((
-                (self.fence, self.route.incarnation, partition_id),
-                self.lookup,
-            ))
+        self.refusal.is_some().then_some((
+            (self.fence, self.route.incarnation, partition_id),
+            self.lookup,
+        ))
     }
 
     /// Whether the route serves the session of `fence` and is not stale or
@@ -114,6 +118,7 @@ pub struct RouteCache {
     /// The key of every entry by its lookup, so an eviction at capacity
     /// finds the oldest entry without a scan.
     by_lookup: BTreeMap<u64, PartitionKey>,
+    /// Only aliases with an outstanding refusal are indexed, until replacement or eviction.
     refused: BTreeSet<RefusalKey>,
     lookups: u64,
     refusals: u64,
@@ -157,19 +162,22 @@ impl RouteCache {
             .map(|entry| entry.route)
     }
 
-    /// The replica that the next lookup of `key` asks first, if a refusal
-    /// or a failure named one.
+    /// The first replica to ask and the current session’s refusal token. A new refusal supersedes the token, so a lookup already in flight cannot clear it.
     pub(crate) fn lookup_hint(&self, key: &PartitionKey, fence: u64) -> (Option<u8>, Option<u64>) {
         self.entry(key)
             .filter(|entry| entry.fence == fence)
-            .map_or((None, None), |entry| (entry.ask_first, entry.refusal))
+            .map_or((None, None), |entry| {
+                (
+                    entry.ask_first,
+                    entry
+                        .refusal
+                        .filter(|_| entry.route.configuration_epoch != 0)
+                        .map(|item| item.token),
+                )
+            })
     }
 
-    /// Takes a lookup answer for `key`, unless it is older than the cached
-    /// route. Another history wins only with metadata at least as new.
-    /// Within one history, an epoch and view below the floor lose, and so
-    /// does the same epoch and view with another primary. The metadata facts
-    /// of the answer never replace newer ones.
+    /// Only the moved primary can confirm its refused position using a token captured before this lookup. A newer position needs no token, even when the previous view was `u32::MAX`.
     pub(crate) fn merge_lookup(
         &mut self,
         key: &PartitionKey,
@@ -177,52 +185,29 @@ impl RouteCache {
         fence: u64,
         confirmation: Option<u64>,
     ) -> Option<PartitionEpochRouteResponse> {
-        let mut route = answer;
-        if let Some(cached) = self.entry(key) {
-            if fence < cached.fence || (fence != cached.fence && confirmation.is_some()) {
-                return None;
-            }
-            let cached_route = cached.route;
-            if route.incarnation == cached_route.incarnation {
-                let answered = (route.configuration_epoch, route.view);
-                let position = (cached_route.configuration_epoch, cached_route.view);
-                let newer = (fence != cached.fence
-                    || (answered >= cached.floor
-                        && (answered != position || cached.refusal.is_none())))
-                    && (answered > position
-                        || (answered == position
-                            && route.primary_replica == cached_route.primary_replica));
-                let confirmed = confirmation.is_some()
-                    && confirmation == cached.refusal
-                    && cached.fence == fence
-                    && route.metadata_op >= cached_route.metadata_op.max(cached.refused_metadata)
-                    && answered == position
-                    && route.primary_replica == cached_route.primary_replica
-                    && cached.floor == (route.configuration_epoch, route.view.saturating_add(1));
-                if !newer && !confirmed {
-                    return None;
-                }
-                if route.metadata_op < cached_route.metadata_op {
-                    route.metadata_op = cached_route.metadata_op;
-                    route.partitions_count = cached_route.partitions_count;
-                }
-            } else if route.metadata_op < cached_route.metadata_op
-                || (route.incarnation < cached_route.incarnation
-                    && (route.metadata_op == cached_route.metadata_op
-                        || (key.stream_id.kind == IdKind::Numeric
-                            && key.topic_id.kind == IdKind::Numeric)))
-            {
-                return None;
-            }
+        let kind = if key.stream_id.kind == IdKind::Numeric && key.topic_id.kind == IdKind::Numeric
+        {
+            RouteKey::Numeric
+        } else {
+            RouteKey::Named
+        };
+        let merged = CachedRoute {
+            route: answer,
+            fence,
+            refusal: None,
         }
-        let refused = self.refused_alias(key, &route, fence);
+        .merge(
+            self.entry(key).map(Entry::cached),
+            kind,
+            confirmation,
+            key.partition_id,
+            &self.refused,
+            |lookup| self.entry(self.by_lookup.get(&lookup)?).map(Entry::cached),
+        )?;
+        let route = merged.route;
+        let refused = merged.refusal;
         if self.entry(key).is_none() && self.by_lookup.len() >= MAX_CACHED_ROUTES {
             self.evict_oldest();
-        }
-        if let Some((prior, _, _)) = refused {
-            route.configuration_epoch = prior.configuration_epoch;
-            route.view = prior.view;
-            route.primary_replica = prior.primary_replica;
         }
         self.lookups += 1;
         let replaced = self
@@ -237,16 +222,7 @@ impl RouteCache {
                     route,
                     fence,
                     stale: refused.is_some(),
-                    refusal: refused.and_then(|(_, refusal, _)| refusal),
-                    refused_metadata: refused.map_or(0, |(_, _, metadata)| metadata),
-                    floor: (
-                        route.configuration_epoch,
-                        if refused.is_some() {
-                            route.view.saturating_add(1)
-                        } else {
-                            route.view
-                        },
-                    ),
+                    refusal: refused,
                     ask_first: refused.map(|_| route.primary_replica),
                     lookup: self.lookups,
                 },
@@ -264,37 +240,6 @@ impl RouteCache {
         }
         let _: Option<PartitionKey> = self.by_lookup.insert(self.lookups, key.clone());
         refused.is_none().then_some(route)
-    }
-
-    fn refused_alias(
-        &self,
-        key: &PartitionKey,
-        answer: &PartitionEpochRouteResponse,
-        fence: u64,
-    ) -> Option<(PartitionEpochRouteResponse, Option<u64>, u64)> {
-        if self.refused.is_empty()
-            || self.entry(key).is_some_and(|entry| {
-                entry.fence == fence && entry.route.incarnation == answer.incarnation
-            })
-        {
-            return None;
-        }
-        let history = (fence, answer.incarnation, key.partition_id);
-        self.refused
-            .range((history, 0)..=(history, u64::MAX))
-            .filter_map(|(_, lookup)| self.entry(self.by_lookup.get(lookup)?))
-            .filter(|entry| {
-                (answer.configuration_epoch, answer.view)
-                    <= (entry.route.configuration_epoch, entry.route.view)
-            })
-            .max_by_key(|entry| {
-                (
-                    entry.route.configuration_epoch,
-                    entry.route.view,
-                    entry.refusal,
-                )
-            })
-            .map(|entry| (entry.route, entry.refusal, entry.refused_metadata))
     }
 
     /// Marks the history of `route` stale after the history changed or the
@@ -331,7 +276,6 @@ impl RouteCache {
         replica: u8,
         fence: u64,
     ) {
-        let floor = (route.configuration_epoch, route.view.saturating_add(1));
         self.refusals += 1;
         let refusal = self.refusals;
         self.update_aliases(route, partition_id, |entry| {
@@ -344,11 +288,12 @@ impl RouteCache {
             entry.route.configuration_epoch = route.configuration_epoch;
             entry.route.view = route.view;
             entry.route.primary_replica = route.primary_replica;
-            entry.refused_metadata = route.metadata_op;
             entry.stale = true;
             entry.fence = fence;
-            entry.refusal = (route.configuration_epoch != 0).then_some(refusal);
-            entry.floor = floor;
+            entry.refusal = Some(RouteRefusal {
+                token: refusal,
+                metadata_op: route.metadata_op,
+            });
             entry.ask_first = Some(replica);
         });
     }
@@ -584,6 +529,16 @@ mod tests {
     }
 
     #[test]
+    fn given_a_refused_max_view_when_a_backup_repeats_it_should_require_a_new_epoch() {
+        let partition = key(PARTITION_ID);
+        let (mut cache, route) = cached(u32::MAX, 1);
+        cache.not_primary(&route, PARTITION_ID, 1, FENCE);
+        assert!(cache.merge(&partition, route, FENCE).is_none());
+        let next = epoch_answer(1, 0, 1);
+        assert_eq!(cache.merge(&partition, next, FENCE), Some(next));
+    }
+
+    #[test]
     fn given_a_not_primary_refusal_when_looking_up_again_should_ask_that_replica_first_above_the_view()
      {
         let (mut cache, route) = cached(5, 2);
@@ -674,10 +629,7 @@ mod tests {
             cache.merge_lookup(&partition, target, FENCE, Some(first)),
             None
         );
-        assert_eq!(
-            cache.merge_lookup(&partition, target, FENCE + 1, current),
-            None
-        );
+        assert_eq!(cache.lookup_hint(&partition, FENCE + 1), (None, None));
         for stale in [
             epoch_answer(0, 99, 2),
             epoch_answer(1, 1, 2),

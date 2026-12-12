@@ -256,7 +256,7 @@ func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) (
 func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOperation, ticket *laneTicket, uncertain, mutation bool) (response []byte, err error) {
 	retain := false
 	rosterRefreshed := false
-	routeInvalidated := false
+	var refreshedEpoch map[uint8]uint64
 	notPrimarySeen := false
 	lookupDelay := replayInterval
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
@@ -336,13 +336,17 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			route, err = c.consumerRoute(ctx, operation.query)
 			if err == nil {
 				link = c.links.replica(route.primary)
-				if link == nil && !rosterRefreshed {
-					rosterRefreshed = c.refreshRoster(ctx, c.links.any()) == nil
-					link = c.links.replica(route.primary)
-				}
-				if link == nil && rosterRefreshed && !routeInvalidated && c.links.routeUnavailable(route.primary) {
-					c.polls.invalidate(route, false)
-					routeInvalidated = true
+				if link == nil {
+					epoch, refreshed := refreshedEpoch[route.primary]
+					if !refreshed || epoch != route.configurationEpoch {
+						if c.refreshRoster(ctx, c.links.any()) == nil {
+							if refreshedEpoch == nil {
+								refreshedEpoch = make(map[uint8]uint64)
+							}
+							refreshedEpoch[route.primary] = route.configurationEpoch
+						}
+						link = c.links.replica(route.primary)
+					}
 				}
 			}
 		} else if operation.replica != nil {
@@ -381,6 +385,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					return nil, ierror.ErrTransientNotCommitted
 				}
 				return nil, ierror.ErrTransientNotAccepted
+			}
+			if err == nil && operation.query != nil && c.links.routeUnavailable(route.primary) {
+				c.polls.invalidate(route, false)
 			}
 			err = nil
 			continue
@@ -423,6 +430,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				return nil, err
 			}
+		}
+		var protocol uint32
+		if operation.replyProtocol != nil {
+			protocol = link.protocolAt(operation.fence)
 		}
 		reply, sent := link.exchange(ctx, attempt)
 		possiblySent = possiblySent || sent
@@ -533,7 +544,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			c.refreshMembership(operation.code, operation.frame.data[vsr.HeaderSize:])
 			c.refreshAssignment(operation, &reply.header, outcome.Body)
 			if operation.replyProtocol != nil {
-				*operation.replyProtocol = link.protocolAt(operation.fence)
+				*operation.replyProtocol = protocol
 			}
 			return outcome.Body, nil
 		}

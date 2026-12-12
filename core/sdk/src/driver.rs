@@ -1103,20 +1103,22 @@ impl OperationDriver {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
                 let destination = (route.primary_replica, route.configuration_epoch);
-                if call.refreshed_route != Some(destination) {
-                    if let Ok(link) = self.links.link(Target::MetadataPrimary) {
-                        if self.read_roster(&link, call.deadline).await {
-                            call.refreshed_route = Some(destination);
-                        }
-                    } else {
-                        self.find_metadata_primary(call.deadline).await;
-                    }
+                if call.refreshed_route != Some(destination)
+                    && self
+                        .discover_or_reconnect(target, &ready_links, call.deadline)
+                        .await?
+                {
+                    call.refreshed_route = Some(destination);
                 }
                 if !self.links.has_replica(route.primary_replica) {
                     return Err(Next::Pause);
                 }
             }
-            _ => self.find_metadata_primary(call.deadline).await,
+            _ => {
+                let _: bool = self
+                    .discover_or_reconnect(target, &ready_links, call.deadline)
+                    .await?;
+            }
         }
         Err(Next::AwaitLink(ready_links))
     }
@@ -1137,10 +1139,9 @@ impl OperationDriver {
                 Next::Fail(IggyError::InvalidIdentifier)
             });
         }
-        call.roster_read = match self.links.link(Target::MetadataPrimary) {
-            Ok(link) => self.read_roster(&link, call.deadline).await,
-            Err(_) => false,
-        };
+        call.roster_read = self
+            .discover_or_reconnect(Target::Replica(replica), &ready_links, call.deadline)
+            .await?;
         Err(if call.roster_read {
             Next::Again
         } else {
@@ -1305,7 +1306,7 @@ impl OperationDriver {
                 }
             }
         } else if matches!(failure, Failure::LostLink) {
-            self.find_metadata_primary(call.deadline).await;
+            let _: bool = self.find_metadata_primary(call.deadline).await;
         } else {
             let _: bool = self.read_roster(&hop.link, call.deadline).await;
         }
@@ -1549,9 +1550,37 @@ impl OperationDriver {
         result
     }
 
+    async fn discover_or_reconnect(
+        &self,
+        target: Target,
+        ready_links: &watch::Receiver<()>,
+        deadline: Instant,
+    ) -> Result<bool, Next> {
+        let discovery = async {
+            match self.links.link(Target::MetadataPrimary) {
+                Ok(link) => self.read_roster(&link, deadline).await,
+                Err(_) => self.find_metadata_primary(deadline).await,
+            }
+        };
+        let reconnected = async {
+            let mut ready = ready_links.clone();
+            loop {
+                link_ready(ready).await;
+                match self.links.link_or_wait(target) {
+                    Ok(_) => return,
+                    Err(receiver) => ready = receiver,
+                }
+            }
+        };
+        tokio::select! {
+            () = reconnected => Err(Next::Again),
+            refreshed = discovery => Ok(refreshed),
+        }
+    }
+
     /// Reads the roster on a ready link other than the metadata primary,
     /// after the link to the metadata primary went away.
-    async fn find_metadata_primary(&self, deadline: Instant) {
+    async fn find_metadata_primary(&self, deadline: Instant) -> bool {
         let primary = self.links.metadata_primary();
         let other = self
             .links
@@ -1560,8 +1589,9 @@ impl OperationDriver {
             .find(|replica| Some(*replica) != primary);
         if let Some(link) = other.and_then(|replica| self.links.link(Target::Replica(replica)).ok())
         {
-            let _: bool = self.read_roster(&link, deadline).await;
+            return self.read_roster(&link, deadline).await;
         }
+        false
     }
 
     /// Reads the roster on `link`, so the next attempt finds the metadata
@@ -1595,6 +1625,7 @@ struct Call {
     replica: Option<u8>,
     /// A call to a replica the roster did not name read the roster once.
     roster_read: bool,
+    /// The primary and epoch last refreshed successfully for this call. A new destination permits another discovery.
     refreshed_route: Option<(u8, u64)>,
     started: Instant,
     deadline: Instant,

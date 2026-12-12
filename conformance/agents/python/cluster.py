@@ -40,7 +40,7 @@ async def mutate(
     client: SdkObject, method: str, *, request_id, expected_revision, **kw
 ):
     if method == "admit_cluster_node":
-        kw["expires_at_us"] = args.u64(kw["expires_at_us"])
+        kw["expires_at"] = args.u64(kw.pop("expires_at_us"))
         with sdk_call():
             kw["endpoint"] = iggy.ClusterNodeEndpoint(**kw["endpoint"])
     elif method == "cancel_cluster_operation":
