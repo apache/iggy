@@ -34,12 +34,13 @@
 mod common;
 
 use async_channel::Receiver;
+use aws_lc_rs::digest::{SHA256, digest};
 use common::{
     header_only, install_dialed_replicas_locally, install_replicas_locally, loopback,
     set_replica_ctx, set_replica_ctx_with_tls,
 };
 use iggy_binary_protocol::Command;
-use iggy_common::StorageIncarnation;
+use iggy_common::{ReplicaEndpoint, StorageIncarnation};
 use message_bus::connector::start as start_connector;
 use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
@@ -53,7 +54,7 @@ use rustls::server::WebPkiClientVerifier;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 const CLUSTER: u128 = 0xD1EC;
@@ -93,7 +94,14 @@ async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_s
             Some(mutual_tls(&roots, &learner_key, pins.clone())),
         )
         .await;
-        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        if accepted {
+            // The learner's DNS-only certificate cannot authenticate its IP,
+            // even though the static slot name would match that certificate.
+            set_peer(&voter, LEARNER, &learner, INCARNATION);
+            compio::time::sleep(REFUSED_WINDOW).await;
+            assert!(!linked(&voter, LEARNER));
+        }
+        set_dns_learner(&voter, &learner, None);
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
             send(&voter, LEARNER, Command::Commit).await;
@@ -135,12 +143,7 @@ async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_sho
             Some(mutual_tls(&roots, acceptor_key, Vec::new())),
         )
         .await;
-        voter.bus.set_directory_peers(vec![DirectoryPeer {
-            slot: LEARNER,
-            endpoint: learner.addr,
-            storage_incarnation: StorageIncarnation::from(INCARNATION),
-            certificate: Some(fingerprint(&learner_key)),
-        }]);
+        set_dns_learner(&voter, &learner, Some(fingerprint(&learner_key)));
         if accepted {
             wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
         } else {
@@ -384,7 +387,7 @@ fn trusted_roots<const N: usize>(keys: [&TlsServerCredentials; N]) -> Arc<RootCe
 }
 
 fn fingerprint(key: &TlsServerCredentials) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, key.cert_chain[0].as_ref())
+    digest(&SHA256, key.cert_chain[0].as_ref())
         .as_ref()
         .try_into()
         .expect("a SHA-256 digest")
@@ -418,12 +421,24 @@ fn mutual_tls(
     })
 }
 
+fn set_dns_learner(voter: &Node, learner: &Node, certificate: Option<[u8; 32]>) {
+    static DNS: LazyLock<message_bus::resolver::ResolverGuard> =
+        LazyLock::new(|| message_bus::resolver::start().unwrap());
+    LazyLock::force(&DNS);
+    voter.bus.set_directory_peers(vec![DirectoryPeer {
+        slot: LEARNER,
+        endpoint: ReplicaEndpoint::new("localhost", learner.addr.port()).unwrap(),
+        storage_incarnation: StorageIncarnation::from(INCARNATION),
+        certificate,
+    }]);
+}
+
 /// Make `peer`, at its own address, the only directory peer of `node`.
 fn set_peer(node: &Node, slot: u8, peer: &Node, incarnation: u128) {
     node.bus.set_directory_peers(vec![DirectoryPeer {
         certificate: None,
         slot,
-        endpoint: peer.addr,
+        endpoint: peer.addr.try_into().unwrap(),
         storage_incarnation: StorageIncarnation::from(incarnation),
     }]);
 }

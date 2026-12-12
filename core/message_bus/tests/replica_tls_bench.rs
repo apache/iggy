@@ -121,7 +121,7 @@ async fn run_one(tls: bool) -> Duration {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )

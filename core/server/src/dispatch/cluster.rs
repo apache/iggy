@@ -1057,7 +1057,8 @@ mod tests {
         let node = |replica_id: u8| {
             ResolvedClusterNode::try_from(ClusterNodeConfig {
                 name: format!("node-{replica_id}"),
-                ip: format!("10.0.0.{}", replica_id + 1),
+                ip: Some(format!("10.0.0.{}", replica_id + 1)),
+                hostname: None,
                 advertised_address: None,
                 advertised_addresses: Vec::new(),
                 replica_id,

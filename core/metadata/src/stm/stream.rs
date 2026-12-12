@@ -3153,6 +3153,13 @@ impl StreamsInner {
             apply_context: ApplyContext::default(),
             stats_registry,
         };
+        // Older snapshots stored the original wire spelling. Replay
+        // canonicalizes it when applying the admission.
+        for admission in inner.cluster.admissions.values_mut() {
+            if let Some(target) = admission.endpoint.replica_target() {
+                admission.endpoint.ip = target.host().to_string();
+            }
+        }
         inner.recompute_consumer_group_metadata();
         inner
     }

@@ -222,6 +222,12 @@ cli, err := client.NewIggyClient(
 
 `tcp.WithTLSValidateCertificate` controls certificate validation. The client also accepts `client.WithLogger` for a custom `*slog.Logger` and runs a built-in heartbeat loop (every 5 seconds by default) once connected.
 
+## Username and password limits
+
+When built from source, the Go SDK checks field lengths in bytes before it sends a request. `CreateUser` returns `ErrInvalidUsername` for usernames over 50 bytes and `ErrInvalidPassword` for passwords over 100 bytes. `ChangePassword` applies the 100-byte limit to both the current and new passwords.
+
+If an older client set a password longer than 100 bytes, change it to 100 bytes or fewer before you upgrade. Otherwise, `ChangePassword` rejects the current password with `ErrInvalidPassword`.
+
 ## Delivery semantics
 
 `SendMessages` returns the placements reported by the server. An uncertain mutation retains its frozen request and original identity. Reconnection binds the existing session before attempting a new registration. `ResolveOperation` retries the retained identity, and `AbandonOperation` releases local state without undoing the server result. Keep the same client for recovery. A fresh send after losing receipt access can duplicate work.

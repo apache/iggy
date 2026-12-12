@@ -105,27 +105,32 @@ the pod is already scheduled.
 */}}
 {{- define "iggy.validateCluster" -}}
   {{- $cluster := .Values.server.cluster }}
-  {{- if not $cluster.nodes }}
-    {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Every node runs the identical roster; see the Cluster Mode section of the chart README." }}
+  {{- $join := $cluster.join | default dict }}
+  {{- if and (not $cluster.nodes) (not $join.enabled) }}
+    {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Only a joiner may use empty discovery." }}
   {{- end }}
-  {{- if and $cluster.requireHostNetwork (not .Values.server.hostNetwork) }}
-    {{- fail "server.cluster.enabled is true but server.hostNetwork is false. The replica listener binds the roster ip verbatim, which is not an address a pod owns on the cluster network, so the pod dies at boot with CannotBindToSocket. Set server.hostNetwork to true, or server.cluster.requireHostNetwork to false if the roster ip really is one this pod owns." }}
+  {{- $self := int $cluster.selfReplicaId }}
+  {{- if or (lt $self 0) (gt $self 31) }}
+    {{- fail "server.cluster.selfReplicaId must be in 0..31" }}
   {{- end }}
   {{- $count := len $cluster.nodes }}
+  {{- if gt $count 32 }}
+    {{- fail "the server supports at most 32 replica slots" }}
+  {{- end }}
+  {{- $requiresReplicaDNS := $join.enabled | default false }}
   {{- $seen := dict }}
   {{- range $cluster.nodes }}
     {{- if not .name }}
       {{- fail "every server.cluster.nodes entry needs a name" }}
     {{- end }}
-    {{- if not .ip }}
-      {{- fail (printf "server.cluster.nodes entry %q has no ip. The replica listener binds this address verbatim, so it must be a literal IP the pod owns." .name) }}
+    {{- if eq (hasKey . "ip") (hasKey . "hostname") }}
+      {{- fail (printf "cluster node %q needs exactly one of ip or hostname" .name) }}
     {{- end }}
-    {{- $ip := toString .ip }}
-    {{- if not (regexMatch "^[0-9a-fA-F.:]+$" $ip) }}
-      {{- fail (printf "server.cluster.nodes entry %q has ip %q, which the server parses as an IP address and rejects. Use server.cluster.nodes[*].advertisedAddress for the hostname clients dial." .name $ip) }}
-    {{- end }}
-    {{- if or (eq $ip "0.0.0.0") (eq $ip "::") }}
-      {{- fail (printf "server.cluster.nodes entry %q has the wildcard ip %q. Every peer dials this address verbatim, so it has to name one interface." .name $ip) }}
+    {{- if hasKey . "hostname" }}
+      {{- $requiresReplicaDNS = true }}
+      {{- include "iggy.validateHostname" .hostname }}
+    {{- else if or (not (kindIs "string" .ip)) (not (regexMatch "^([0-9]+[.]){3}[0-9]+$|^[0-9a-fA-F:]*:[0-9a-fA-F:.]+$" .ip)) (has .ip (list "0.0.0.0" "::")) }}
+      {{- fail (printf "cluster node %q needs a literal IP in ip. Use hostname for DNS" .name) }}
     {{- end }}
     {{- if kindIs "invalid" .replicaId }}
       {{- fail (printf "server.cluster.nodes entry %q has no replicaId" .name) }}
@@ -138,23 +143,88 @@ the pod is already scheduled.
       {{- fail (printf "server.cluster.nodes has two entries with replicaId %d; ids must be unique" $id) }}
     {{- end }}
     {{- $_ := set $seen (printf "%d" $id) .name }}
-    {{- if not (and .ports .ports.tcpReplica) }}
+    {{- if not (and .ports .ports.tcpReplica (gt (int .ports.tcpReplica) 0) (le (int .ports.tcpReplica) 65535)) }}
       {{- fail (printf "server.cluster.nodes entry %q has no ports.tcpReplica. In cluster mode the server takes every listener port from the roster and refuses to start without it." .name) }}
     {{- end }}
   {{- end }}
-  {{- if not (hasKey $seen (printf "%d" (int $cluster.selfReplicaId))) }}
-    {{- fail (printf "server.cluster.selfReplicaId is %d but no server.cluster.nodes entry declares that replicaId. Each release picks its own identity out of the shared roster." (int $cluster.selfReplicaId)) }}
+  {{- $image := .Values.server.image }}
+  {{- $tag := $image.tag | default .Chart.AppVersion | toString }}
+  {{- if and $requiresReplicaDNS (has $image.repository (list "apache/iggy" "docker.io/apache/iggy" "index.docker.io/apache/iggy")) }}
+    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.2" $tag) }}
+      {{- fail (printf "server image %s:%s predates replica DNS support. Use a compatible build for hostnames or join mode" $image.repository $tag) }}
+    {{- end }}
+  {{- end }}
+  {{- $member := hasKey $seen (toString $self) }}
+  {{- if $join.enabled }}
+    {{- if or $member (not $cluster.auth.enabled) }}
+      {{- fail "a joiner needs replica auth and a reserved selfReplicaId outside the discovery roster" }}
+    {{- end }}
+    {{- if or (not (kindIs "string" $join.operationId)) (not (regexMatch "^[1-9][0-9]{0,19}$" $join.operationId)) (and (eq (len $join.operationId) 20) (gt $join.operationId "18446744073709551615")) }}
+      {{- fail "server.cluster.join.operationId must be a quoted nonzero u64" }}
+    {{- end }}
+    {{- if or (not (kindIs "slice" $join.seeds)) (empty $join.seeds) (gt (len $join.seeds) 32) }}
+      {{- fail "server.cluster.join.seeds must contain 1 to 32 endpoints" }}
+    {{- end }}
+    {{- $endpoints := dict }}
+    {{- range append $join.seeds $join.endpoint }}
+      {{- if or (not (kindIs "string" .)) (not (regexMatch "^([^:]+|\\[[0-9a-fA-F:.]+\\]):[1-9][0-9]{0,4}$" .)) }}
+        {{- fail (printf "%v: join endpoint and seeds require host:port or [IPv6]:port with a nonzero port and no leading zeros" .) }}
+      {{- end }}
+      {{- if regexMatch "(?i)^(0[.]0[.]0[.]0|\\[([0:]+(0[.]0[.]0[.]0)?|[0:]*ffff:(0[.]0[.]0[.]0|0+:0+))\\]):" . }}
+        {{- fail (printf "%v: join endpoint and seeds must not use unspecified IP addresses" .) }}
+      {{- end }}
+      {{- $port := int (last (splitList ":" .)) }}
+      {{- if or (lt $port 1) (gt $port 65535) (hasKey $endpoints (lower .)) }}
+        {{- fail (printf "%v: join endpoints must be distinct and have a valid port" .) }}
+      {{- end }}
+      {{- $_ := set $endpoints (lower .) true }}
+      {{- if not (hasPrefix "[" .) }}
+        {{- $host := first (splitList ":" .) }}
+        {{- if not (regexMatch "^[0-9.]+$" $host) }}
+          {{- include "iggy.validateHostname" $host }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- range $cluster.nodes }}
+      {{- $host := default .ip .hostname }}
+      {{- if contains ":" $host }}
+        {{- $host = printf "[%s]" $host }}
+      {{- end }}
+      {{- if eq (lower $join.endpoint) (printf "%s:%d" (lower $host) (int .ports.tcpReplica)) }}
+        {{- fail (printf "server.cluster.join.endpoint conflicts with discovery node %s" .name) }}
+      {{- end }}
+    {{- end }}
+    {{- $grant := $join.existingSecret | default dict }}
+    {{- if or (hasKey $join "secret") (and $grant.name (not $grant.key)) }}
+      {{- fail "use server.cluster.join.existingSecret.name and key for the join secret" }}
+    {{- end }}
+  {{- else if not $member }}
+    {{- fail "server.cluster.selfReplicaId must match a roster member unless joining" }}
+  {{- end }}
+  {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- if $ports.dns }}
+    {{- if ne .Values.server.service.type "ClusterIP" }}
+      {{- fail "DNS replicas require an internal ClusterIP Service" }}
+    {{- end }}
+  {{- else if and $cluster.requireHostNetwork (not .Values.server.hostNetwork) }}
+    {{- fail "a literal replica IP requires server.hostNetwork unless the Pod owns that IP and server.cluster.requireHostNetwork is false" }}
+  {{- end }}
+{{- end }}
+
+{{- define "iggy.validateHostname" -}}
+  {{- if or (not (kindIs "string" .)) (gt (len .) 253) (regexMatch "^([0-9]+|0[xX][[:xdigit:]]*)$" (last (splitList "." .))) }}
+    {{- fail (printf "%v: replica hostname must be a DNS name" .) }}
+  {{- end }}
+  {{- range splitList "." . }}
+    {{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" .) }}
+      {{- fail (printf "invalid DNS label %q in replica hostname %q" . $) }}
+    {{- end }}
   {{- end }}
 {{- end }}
 
 {{/*
-The ports this release's server binds, as a JSON object. In cluster mode the
-server takes every listener port from its own roster entry and never falls back
-to the top-level ones, so a node whose entry names other ports has to reach the
-container ports, the probes and the Service targets as well. `server.ports`
-supplies the per-field default there and the whole answer outside cluster mode.
-`tcpReplica` has no top-level default because the roster owns it: it is
-mandatory on every entry and there is no replica listener outside cluster mode.
+Initial voters take their ports from the roster. A joiner gets its replica
+port from the admitted endpoint and its client ports from `server.ports`.
 */}}
 {{- define "iggy.serverPorts" -}}
   {{- $ports := .Values.server.ports }}
@@ -168,16 +238,29 @@ mandatory on every entry and there is no replica listener outside cluster mode.
             {{- $_ := set $resolved $name $port }}
           {{- end }}
         {{- end }}
+        {{- $_ := set $resolved "dns" (hasKey . "hostname") }}
       {{- end }}
+    {{- end }}
+    {{- $join := .Values.server.cluster.join | default dict }}
+    {{- if $join.enabled }}
+      {{- $endpoint := $join.endpoint }}
+      {{- $_ := set $resolved "tcpReplica" (int (last (splitList ":" $endpoint))) }}
+      {{- $_ := set $resolved "dns" (not (regexMatch "^(\\[|[0-9.]+:)" $endpoint)) }}
     {{- end }}
   {{- end }}
   {{- $resolved | toJson }}
 {{- end }}
 
-{{/*
-Render the roster as IGGY_CLUSTER_* environment variables. The server accepts
-the whole cluster config this way, so the chart needs no config file mount.
-*/}}
+{{/* Literal-IP deployments keep their public ports across upgrades. DNS
+peers dial the Service on the ports advertised in the roster. */}}
+{{- define "iggy.servicePorts" -}}
+  {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- if $ports.dns }}
+    {{- $ports | toJson }}
+  {{- else }}
+    {{- .Values.server.ports | toJson }}
+  {{- end }}
+{{- end }}
 {{- define "iggy.clusterEnv" -}}
   {{- $ports := .Values.server.ports }}
 - name: IGGY_CLUSTER_ENABLED
@@ -188,8 +271,13 @@ the whole cluster config this way, so the chart needs no config file mount.
     {{- $id := int .replicaId }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_NAME
   value: {{ .name | quote }}
+    {{- if .hostname }}
+- name: IGGY_CLUSTER_NODES_{{ $id }}_HOSTNAME
+  value: {{ .hostname | quote }}
+    {{- else }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_IP
   value: {{ .ip | quote }}
+    {{- end }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_REPLICA_ID
   value: {{ $id | quote }}
     {{- if .advertisedAddress }}
@@ -206,6 +294,25 @@ the whole cluster config this way, so the chart needs no config file mount.
   value: {{ (default $ports.websocket (and .ports .ports.websocket)) | quote }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_PORTS_TCP_REPLICA
   value: {{ .ports.tcpReplica | quote }}
+  {{- end }}
+  {{- $join := .Values.server.cluster.join | default dict }}
+  {{- if $join.enabled }}
+- name: IGGY_CLUSTER_JOIN_ENABLED
+  value: "true"
+- name: IGGY_CLUSTER_JOIN_SEEDS
+  value: {{ $join.seeds | toJson | quote }}
+- name: IGGY_CLUSTER_JOIN_OPERATION_ID
+  value: {{ $join.operationId | quote }}
+- name: IGGY_CLUSTER_JOIN_ENDPOINT
+  value: {{ $join.endpoint | quote }}
+    {{- $grant := $join.existingSecret | default dict }}
+    {{- if $grant.name }}
+- name: IGGY_CLUSTER_JOIN_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ $grant.name | quote }}
+      key: {{ $grant.key | quote }}
+    {{- end }}
   {{- end }}
 {{- end }}
 
@@ -255,13 +362,27 @@ volume that names no source is an emptyDir. A source that sets readOnly cannot
 be written through any of its mounts.
 */}}
 {{- define "iggy.mountsWritableDataVolume" -}}
-  {{- $server := .Values.server }}
+  {{- $server := .server }}
   {{- $notData := list "configMap" "secret" "downwardAPI" "projected" "image" "emptyDir" "ephemeral" "gitRepo" }}
   {{- $mounts := $server.extraVolumeMounts | default list }}
-  {{- range $server.initContainers }}
-    {{- $mounts = concat $mounts (.volumeMounts | default list) }}
-  {{- end }}
   {{- $writable := false }}
+  {{- if .dataPath }}
+    {{- /* Only the innermost mount covering IGGY_PATH survives path lookup. */}}
+    {{- $selected := dict }}
+    {{- $path := printf "%s/" (.dataPath | clean) }}
+    {{- range append $mounts (dict "name" "iggy-server-data" "mountPath" "/app/local_data") }}
+      {{- $mount := printf "%s/" (.mountPath | clean) }}
+      {{- if and (hasPrefix $mount $path) (gt (len $mount) (len (default "" $selected.path))) }}
+        {{- $selected = dict "path" $mount "name" .name "readOnly" .readOnly }}
+      {{- end }}
+    {{- end }}
+    {{- $mounts = list $selected }}
+    {{- $writable = and $server.persistence.enabled (eq $selected.name "iggy-server-data") }}
+  {{- else }}
+    {{- range $server.initContainers }}
+      {{- $mounts = concat $mounts (.volumeMounts | default list) }}
+    {{- end }}
+  {{- end }}
   {{- range $volume := $server.extraVolumes }}
     {{- range $kind, $source := omit $volume "name" }}
       {{- if not (or (has $kind $notData) (and (kindIs "map" $source) (get $source "readOnly"))) }}

@@ -7,7 +7,7 @@ Replicas use dedicated TCP listeners and 256-byte headers. Client listeners reje
 
 ## Transport
 
-The roster supplies each node's `tcp_replica` port and literal IP address. Lower replica IDs dial higher IDs. Each pair can use several links, which distribute traffic across shards. The default frame limit is 64 MiB through `message_bus.max_message_size`.
+The roster supplies each node's `tcp_replica` port and literal IP address or DNS hostname. Lower replica IDs dial higher IDs. Each pair can use several links, which distribute traffic across shards. The default frame limit is 64 MiB through `message_bus.max_message_size`.
 
 Each connection starts with an eight-byte placement preamble before TLS and the replica handshake:
 
@@ -35,7 +35,7 @@ A node can admit a later release that explicitly lists it. The table is compiled
 
 ### Join link
 
-A node admitted outside the static roster binds its disk to its admission over a join link to a seed. Shard 0 of the seed serves the link itself, answers one bind request and closes it, so it never becomes a replica link. A seed serves at most four join links at a time and drops the others. With `[cluster.tls]` the link runs inside TLS after the preamble, and the joiner checks that the seed's certificate names the seed's IP address. Integers are little-endian.
+A node admitted outside the static roster binds its disk to its admission over a join link to a seed. Shard 0 of the seed serves the link itself, answers one bind request and closes it, so it never becomes a replica link. A seed serves at most four join links at a time and drops the others. With `[cluster.tls]` the link runs inside TLS after the preamble, and the joiner checks that the seed's certificate names the configured seed host. Integers are little-endian.
 
 The joiner's ReplicaHello carries replica byte 255 and, as on a replica link, its nonce, build identity and heartbeat timings. Its body starts with a 32-byte JoinHello block, followed by the build identities the joiner lists:
 
@@ -53,21 +53,21 @@ The joiner sends its admission secret only after the seed's MAC verified, and th
 [length: u32][body: length bytes][mac: 32 bytes]
 ```
 
-The frame MAC is a keyed BLAKE3 hash under the replica authentication key of the tag `apache-iggy replica-join frame v1`, the handshake transcript, a direction byte (1 from the joiner, 2 from the seed), the body length as a u64 and the body. The bind request body has 52 bytes:
+The frame MAC is a keyed BLAKE3 hash under the replica authentication key of the tag `apache-iggy replica-join frame v1`, the handshake transcript, a direction byte (1 from the joiner, 2 from the seed), the body length as a u64 and the body. The bind request body occupies at most 290 bytes.
 
 ```text
-[secret: 32 bytes][slot: u8][endpoint: 19 bytes]
+[secret: 32 bytes][slot: u8][endpoint: variable]
 ```
 
-An endpoint is `[family: u8][address: 16 bytes][port: u16]` with family 4 or 6, and an IPv4 address fills the first four address bytes and leaves the rest zero. `slot` is the joiner's `--replica-id`. The operation and the storage incarnation come from the JoinHello block.
+An IP endpoint is `[family: u8][address: 16 bytes][port: u16]` with family 4 or 6. An IPv4 address fills the first four bytes and leaves the rest zero. A DNS endpoint is `[0: u8][length: u8][name: ASCII bytes][port: u16]`. Names occupy 1 to 253 bytes. The port must be nonzero. `slot` is the joiner's `--replica-id`. The operation and the storage incarnation come from the JoinHello block.
 
 The answer body starts with a kind byte. Kind 0 means the binding is not committed yet, has no further bytes, and the joiner asks again later. Kind 2 is a refusal followed by a reason byte: 1 unknown operation, 2 secret mismatch, 3 operation bound to another disk, 4 expired, 5 cancelled, 6 the seed cannot decide admissions now, 7 endpoint mismatch, and 8 slot mismatch followed by the slot the operation reserved. Kind 1 accepts the binding:
 
 ```text
-[slot: u8][endpoint: 19 bytes][directory_revision: u64][member_count: u8][members]
+[slot: u8][endpoint: variable][directory_revision: u64][member_count: u8][members]
 ```
 
-Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 1182 bytes. Once the metadata voters change, kind 3 appends the configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
+Each member is `[slot: u8][storage_incarnation: u128][endpoint: variable]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 9036 bytes. Once the metadata voters change, kind 3 appends the released roster slot mask (u32, bit per slot), configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
 
 ## Command discriminants
 
@@ -424,7 +424,7 @@ A metadata voter behind a configuration cut can request its next source operatio
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12, 13 and 14. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 14 uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12, 13, 14 and 15. No build uses revision 11: it was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 15 uses the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -434,6 +434,8 @@ Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, 
 | 3 | Consumer offsets and partition state | `ICO1` version 9 before activation and 10 with a release floor, readers accept 8 through 10 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 15 requires a coordinated restart from revision 14. It adds DNS replica endpoints and the released slot mask. Back up each disk before upgrading. The server reads version 1 of `join.record`, `metadata.bootstrap` and `metadata.formation`. It writes version 2 for new join and bootstrap records and DNS formations. Older servers require the pre-upgrade backup to roll back.
 
 Revision 14 requires a coordinated restart from revision 13. The client protocol adds release activation status at 0.12.5. The manage-cluster action kind is 18. Transition kinds 25 through 28 record dispatch authorization, a durable crossing, publication and the metadata barrier, respectively.
 

@@ -31,9 +31,10 @@ use crate::replica::handshake::{
     with_timings,
 };
 use crate::replica::join::{
-    BIND_REQUEST_LEN, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAuthority, JoinDecision, JoinFrameError,
-    JoinHello, JoinRefusal, JoinRequest, JoinWireError, MAX_JOIN_ANSWER_LEN, decode_bind_request,
-    decode_decision, encode_bind_request, encode_decision, read_join_frame, write_join_frame,
+    JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAuthority, JoinDecision, JoinFrameError, JoinHello,
+    JoinRefusal, JoinRequest, JoinWireError, MAX_BIND_REQUEST_LEN, MAX_JOIN_ANSWER_LEN,
+    decode_bind_request, decode_decision, encode_bind_request, encode_decision, read_join_frame,
+    write_join_frame,
 };
 use crate::replica::preamble::JOIN_PREAMBLE;
 use crate::{
@@ -45,8 +46,10 @@ use compio::net::TcpStream;
 use compio::tls::TlsStream;
 use iggy_binary_protocol::{Command, HEADER_SIZE};
 use iggy_common::IggyError;
+use iggy_common::ReplicaEndpoint;
 use rustls::pki_types::ServerName;
 use std::io;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,7 +73,7 @@ pub struct JoinerCtx {
     pub heartbeat: HeartbeatTimings,
     /// MAC keys of the cluster PSK.
     pub auth: Rc<ReplicaAuth>,
-    /// Client side of `cluster.tls`, verifying the seed's IP address.
+    /// Client side of `cluster.tls`, verifying the seed's configured host.
     pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
@@ -228,7 +231,7 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
         auth,
         &transcript,
         JoinFrameSender::Joiner,
-        BIND_REQUEST_LEN,
+        MAX_BIND_REQUEST_LEN,
     )
     .await?;
     let request = decode_bind_request(join, &body)?;
@@ -370,19 +373,19 @@ async fn request_join<S: AsyncRead + AsyncWrite>(
 }
 
 /// Dial `seed`, open a join link and ask it to bind `request`, all within
-/// `timeout`. With `cluster.tls` the seed's certificate must name its IP address.
+/// `timeout`. With `cluster.tls` the seed's certificate must name its configured host.
 ///
 /// # Errors
 ///
 /// Returns why no answer arrived.
 pub async fn join_seed(
-    seed: SocketAddr,
+    seed: &ReplicaEndpoint,
     ctx: &JoinerCtx,
     request: &JoinRequest,
     timeout: Duration,
 ) -> Result<JoinDecision, JoinRequestError> {
     compio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(seed)
+        let mut stream = crate::resolver::connect(seed, timeout, timeout, || true)
             .await
             .map_err(JoinRequestError::Io)?;
         stream
@@ -395,7 +398,9 @@ pub async fn join_seed(
         };
         let tls_stream = futures_rustls::TlsConnector::from(client)
             .connect(
-                ServerName::IpAddress(seed.ip().into()),
+                ServerName::try_from(seed.host().to_string()).map_err(|error| {
+                    JoinRequestError::Tls(io::Error::new(io::ErrorKind::InvalidInput, error))
+                })?,
                 Box::pin(AsyncStream::new(stream)),
             )
             .await
@@ -518,7 +523,7 @@ mod tests {
         let accepted = JoinDecision::Accepted(JoinAcceptance {
             configuration: None,
             slot: 4,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 9004)),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9004)).try_into().unwrap(),
             directory_revision: 1,
             members: Vec::new(),
         });

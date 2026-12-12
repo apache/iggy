@@ -140,6 +140,14 @@ Finish scaling before activation. If a participant is unavailable before dispatc
 
 Rust implementations of `ClusterClient` must implement `activate_release(&self, request: &ActivateRelease) -> Result<ClusterMutation, IggyError>` as an async method. Add `activation: None` to `ClusterOperation` and `ClusterGroupProgress` literals for other operation kinds. Update exhaustive matches on `ClusterOperationKind` to handle `ReleaseActivation`.
 
+## Upgrade from replica wire revision 14 to 15
+
+Revision 15 adds DNS names to replica endpoints. Revisions 14 and 15 refuse each other's replica links, even in a cluster that uses only literal IPs. Schedule a coordinated restart. Finish membership changes, pause clients and stop all voters and learners. Back up their data directories together, including the join and bootstrap records. Back up any tiered or placed object-store roots at the same recovery point.
+
+Start every replica with the same revision 15 build and its original disk. Check membership and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm upgrade procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-15).
+
+The new server reads version 1 records. Older servers cannot read version 2 join, bootstrap or DNS formation records. To roll back, stop the entire cluster and restore the coordinated backup. Writes made after the backup will be lost.
+
 ## Check the cutover
 
 Run producers and consumers against the new deployment before moving application traffic. Test resource creation, permissions, message payloads and headers, checkpoints, and reconnects. For a cluster, also test requests to different partition primaries and node failure. An accepted write and a processed message are different events. Select the required [durability policies](/docs/server/durability) and commit behavior explicitly.

@@ -92,6 +92,24 @@ public final class DeferredPollingSteps {
         }
     }
 
+    @Given("I have a running Iggy server")
+    public void runningServer() {
+        String[] address = TestEnvironment.serverAddress().split(":", 2);
+        client = AsyncIggyTcpClient.builder()
+                .host(address[0])
+                .port(Integer.parseInt(address[1]))
+                .build();
+        client.connect().join();
+        client.system().ping().join();
+    }
+
+    @Given("I am authenticated as the root user")
+    public void authenticatedRootUser() {
+        client().users()
+                .login(TestEnvironment.rootUsername(), TestEnvironment.rootPassword())
+                .join();
+    }
+
     @Given("a stream named {string} with a topic named {string} with {int} partitions exists")
     public void streamWithTopic(String streamName, String topic, int partitions) {
         client().streams()
@@ -326,15 +344,7 @@ public final class DeferredPollingSteps {
 
     private AsyncIggyTcpClient client() {
         if (client == null) {
-            String[] address = TestEnvironment.serverAddress().split(":", 2);
-            client = AsyncIggyTcpClient.builder()
-                    .host(address[0])
-                    .port(Integer.parseInt(address[1]))
-                    .build();
-            client.connect().join();
-            client.users()
-                    .login(TestEnvironment.rootUsername(), TestEnvironment.rootPassword())
-                    .join();
+            throw new IllegalStateException("The background did not connect a client");
         }
         return client;
     }

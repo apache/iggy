@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::cluster::metadata_membership::use_dns_roster;
 
 /// The `<view>,<replica>` a hop target's `NotPrimary` names as its primary.
 const PARTITION_PRIMARY_HEADER: &str = "iggy-partition-primary";
@@ -225,7 +226,7 @@ async fn given_split_primaries_when_http_calls_each_node_should_relay_only_from_
 /// floor makes the answer cover the commit. The partition primary serves the
 /// poll itself and another backup relays it once. Only a cluster node reads
 /// the floor.
-#[iggy_harness(cluster_nodes = 3, server(
+#[iggy_harness(cluster_nodes = 3, manual_start, server(
     metadata.journal_slots = "256",
     http.jwt.encoding_secret = "0123456789abcdef0123456789abcdef",
     http.jwt.decoding_secret = "0123456789abcdef0123456789abcdef"
@@ -233,6 +234,8 @@ async fn given_split_primaries_when_http_calls_each_node_should_relay_only_from_
 async fn given_split_primaries_when_polling_linearizable_off_the_metadata_primary_should_serve_at_the_commit_floor(
     harness: &mut TestHarness,
 ) {
+    use_dns_roster(harness);
+    harness.start().await.expect("start DNS voters");
     let (partition_primary, metadata_primary, _) = seed_split_primaries(harness).await;
     let other_backup = (0..harness.cluster_size())
         .find(|node| ![partition_primary, metadata_primary].contains(node))

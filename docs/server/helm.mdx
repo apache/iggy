@@ -1,0 +1,238 @@
+---
+title: Helm Charts
+description: "Install Iggy on Kubernetes, add and remove replicas from a running cluster, and scale the Kafka gateway."
+---
+
+The [Iggy repository](https://github.com/apache/iggy/tree/master/helm/charts) contains two Helm charts. Run the examples from the repository root.
+
+| Chart | What one release runs | How to scale |
+| --- | --- | --- |
+| `helm/charts/iggy` | One Iggy server and an optional Web UI | [Add a replica](#scale-out) or [evacuate a replica](#scale-in). Each replica has its own release. |
+| `helm/charts/iggy-kafka-gateway` | A set of Kafka brokers in front of Iggy | Change the gateway's [`replicaCount`](#kafka-gateway). |
+
+Use Helm 3.2 or newer and `kubectl`. Server Pods need Kubernetes 1.19 or newer and [Linux nodes that support Iggy's use of io_uring](/docs/server/introduction#system-requirements). The chart requests `IPC_LOCK` and an unconfined seccomp profile by default. Check that the namespace permits these settings. The cluster example also needs a default storage class that can provision persistent volumes.
+
+## Run a single server
+
+For a disposable development instance, install the chart with its defaults.
+
+```bash
+helm install iggy ./helm/charts/iggy --wait
+kubectl port-forward service/iggy 3000:3000
+```
+
+In another terminal, run `curl http://localhost:3000/ping`. The default credentials are `iggy` and `changeit`. The default data volume lasts only as long as the Pod. For a persistent installation, configure storage and supply your own credentials **before the first start**.
+
+| Value | Purpose |
+| --- | --- |
+| `server.users.root.existingSecret.name` | The named Secret takes precedence. Its keys default to `username` and `password`. Override them with `usernameKey` and `passwordKey` under `existingSecret`. |
+| `server.persistence.enabled` | Create a persistent volume claim (PVC) for `/app/local_data`. The default request is `8Gi`. |
+| `server.advertisedAddress` | Address clients use to reconnect to a standalone server. Defaults to the in-cluster Service name. For a LoadBalancer, set this to a host your external clients can reach. |
+| `server.ports` | HTTP 3000, TCP 8090, QUIC 8080/UDP and WebSocket 8092. |
+| `ui.enabled` | Run the Web UI as a separate Deployment and Service on port 3050. Enabled by default. |
+| `server.serviceMonitor.enabled` | Enable [Prometheus scraping](/docs/server/monitoring). Set `server.serviceMonitor.authorization.credentials.name` to the bearer token Secret and `server.serviceMonitor.authorization.credentials.key` to its token key. |
+
+Use `helm show values ./helm/charts/iggy` for the full list of settings, including Ingress and ServiceAccount options. Pass your overrides with `helm install iggy ./helm/charts/iggy -f my-values.yaml`.
+
+## Start a three-replica cluster
+
+**Keep `server.replicaCount` at 1.** Each replica needs its own ID, Service and disk. The chart rejects higher counts because copies of one Deployment would share an identity and data directory. Setting the count to zero stops the Pod without removing the replica from Iggy. The chart has no server autoscaler.
+
+Give every member a separate persistent volume. The chart checks that a writable volume covers `IGGY_PATH`, which defaults to `/app/local_data` for clustered releases. If you use `hostPath`, pin the release to the node holding that directory with `server.nodeSelector`. A Pod rescheduled to another node can see an empty directory at the same path.
+
+This example starts a fresh cluster in the `antithesis` namespace. It uses the DNS names in `helm/charts/iggy/examples/cluster-dns.yaml`. Each `hostname` resolves to one replica's ClusterIP Service. The `ports.tcpReplica` setting selects port 9090 for replication. Reserve `ip` for literal addresses. If your cluster domain differs from `cluster.local`, adjust the names in both example files and the admission command.
+
+### Choose the server image
+
+The chart's default server image, `0.10.0`, predates replica DNS and live admission. Use the chart, server and CLI from the same checkout for the remaining cluster examples. For a local kind cluster, build and load the image once.
+
+```bash
+docker build -f core/server/Dockerfile -t iggy-local:replica-dns .
+kind load docker-image iggy-local:replica-dns
+```
+
+For another Kubernetes cluster, use a pinned image accessible to every node. Save its settings in `image.yaml`. The chart rejects known incompatible official tags for DNS rosters and joiners. Check custom builds yourself. For kind, use one shard per Pod so all four servers can share a node. Helm replaces the entire `server.env` list, so keep the connection setting from the example.
+
+```yaml
+server:
+  image:
+    repository: iggy-local
+    tag: replica-dns
+    pullPolicy: IfNotPresent
+  env:
+    - name: IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER
+      value: "1"
+    - name: IGGY_SHARDING_CPU_ALLOCATION
+      value: "1"
+```
+
+### Create the shared Secret
+
+Every replica uses the same initial root credentials and replica authentication key. Run these commands once in Bash. Keep the Secret for future joins and restarts. The example authenticates replica connections. Enable [replica TLS](/docs/clustering/security#replica-tls) to encrypt traffic, including the join secret.
+
+```bash
+kubectl create namespace antithesis
+read -rs -p 'Initial root password: ' root_password
+printf '\n'
+printf 'username=iggy\npassword=%s\nclusterSharedSecret=%s\n' \
+  "$root_password" "$(openssl rand -base64 32)" |
+  kubectl -n antithesis create secret generic iggy-cluster-secrets --from-env-file=/dev/stdin
+unset root_password
+```
+
+### Install the initial voters
+
+Start all three releases before waiting for readiness so the voters can form a quorum. Keep the release names aligned with the Service names in the roster.
+
+```bash
+chart=./helm/charts/iggy
+for id in 0 1 2; do
+  helm install "iggy-n$id" "$chart" -n antithesis \
+    -f "$chart/examples/cluster-dns.yaml" -f image.yaml \
+    --set "server.cluster.selfReplicaId=$id"
+done
+for id in 0 1 2; do
+  kubectl -n antithesis rollout status "deployment/iggy-n$id" --timeout=10m
+done
+```
+
+The Service carries both client and replica traffic. Kubernetes routes new connections to the Pod only after its readiness probe succeeds. The HTTP `/ping` check works before quorum, but the startup and readiness probes can delay the first replica connection. A failing probe also blocks new connections to a running replica. If peers keep retrying, check the Pod's readiness and the Service's EndpointSlices.
+
+Use the CLI inside the first Pod so it can resolve the other replicas. The following Bash function runs [`iggy cluster`](/docs/cli/commands#cluster) and prompts for the root password. Keep this shell open for the scaling steps. A user with the global `manage_servers` permission can also manage membership.
+
+```bash
+iggy_cluster() {
+  kubectl -n antithesis exec -it "deployment/${iggy_release:-iggy-n0}" -- iggy -u iggy cluster "$@"
+}
+iggy_cluster members
+```
+
+Check that nodes 0, 1 and 2 are voters. Read the observer role above the table. A backup can report `unknown` reachability for healthy peers. For a live view, run `iggy_release=iggy-n1 iggy_cluster members`, trying each voter until the observer is the metadata primary.
+
+Before moving partitions, check [client support for partition routing](/docs/sdk/cluster-placement). Clients must also be able to reach the hostname of any promoted replica.
+
+## Scale out
+
+To grow the [three-replica cluster](#start-a-three-replica-cluster) to four, admit node 3 as a learner. Leave the initial `server.cluster.nodes` list unchanged. Only one admission can be pending at a time. The grant expires after one hour by default. Pass `--ttl` to `admit` to change it, up to seven days.
+
+```bash
+iggy_cluster admit iggy-n3 iggy-n3.antithesis.svc.cluster.local 9090 \
+  --slot 3 --tcp-port 8090 --quic-port 8080 --websocket-port 8092 --http-port 3000
+```
+
+Wait for confirmation that Iggy admitted node 3. Copy the decimal **operation ID** and the **join secret** from the output. The request ID is for retries. Store the join secret separately from the shared cluster key and keep it out of Helm values.
+
+```bash
+read -r -p 'Admission operation ID: ' admission_id
+read -rs -p 'Join secret: ' join_secret
+printf '\n'
+printf '%s' "$join_secret" |
+  kubectl -n antithesis create secret generic iggy-n3-join --from-file=secret=/dev/stdin
+unset join_secret
+
+helm install iggy-n3 "$chart" -n antithesis \
+  -f "$chart/examples/cluster-dns.yaml" -f "$chart/examples/cluster-join.yaml" -f image.yaml \
+  --set-string "server.cluster.join.operationId=$admission_id" --wait --timeout 10m
+```
+
+The join overlay sets the reserved ID, endpoint, seed addresses and Secret reference for node 3. For another node, update all four and list the current voters as seeds.
+
+A learner can appear in `members` before it saves `join.record` on its PVC. Wait for the installation to succeed and the Pod to become Ready before removing the Secret reference. The following upgrade restarts the Pod on the same disk.
+
+```bash
+helm upgrade iggy-n3 "$chart" -n antithesis --reuse-values \
+  --set-string 'server.cluster.join.existingSecret.name=' --wait --timeout 10m
+iggy_cluster members
+```
+
+Keep the PVC, join settings and operation ID on subsequent upgrades. Once node 3 is a bound learner, start redistribution. Iggy promotes the learner to a metadata voter before moving partition copies onto it.
+
+```bash
+iggy_cluster redistribute 3
+read -r -p 'Redistribution operation ID: ' redistribution_id
+iggy_cluster operation --operation-id "$redistribution_id"
+```
+
+Repeat the last command until redistribution completes. Check `iggy_cluster members` for the new voter. For a lost reply, [look up the request ID](/docs/cli/commands#cluster) before retrying.
+
+## Scale in
+
+To return to three replicas, evacuate node 3 while its release is still running. Iggy moves the partition copies off the node and then removes its metadata vote.
+
+```bash
+iggy_cluster evacuate 3
+read -r -p 'Evacuation operation ID: ' evacuation_id
+iggy_cluster operation --operation-id "$evacuation_id"
+```
+
+**Wait for the operation to report that node 3 was removed and its disk may go.** If the operation is blocked, leave the release running and inspect the [placement status](/docs/sdk/cluster-placement#read-the-status). For example, a partition with three copies needs three eligible nodes after the removal.
+
+Only after Iggy confirms removal, uninstall the release and verify the remaining voters.
+
+```bash
+helm uninstall iggy-n3 -n antithesis
+iggy_cluster members
+kubectl -n antithesis delete secret iggy-n3-join
+kubectl -n antithesis get pvc iggy-n3
+```
+
+Helm leaves the externally created join Secret behind. Delete only the grant for node 3 and keep the shared cluster Secret.
+
+The chart marks its PVCs with `helm.sh/resource-policy: keep`. A new admission needs a fresh disk and grant. Reinstalling the same release name can mount the old disk with its previous `join.record`. After verifying the removal receipt and backing up any data you need, delete the example's dedicated claim if you want to reuse the release name. **Deleting the claim can permanently destroy its data.**
+
+```bash
+kubectl -n antithesis delete pvc iggy-n3
+```
+
+See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) before reusing a released slot.
+
+## Upgrade a cluster to replica wire revision 15
+
+[Revision 14 and revision 15](/docs/server/upgrading#upgrade-from-replica-wire-revision-14-to-15) cannot exchange replica traffic, even with literal IPs. Plan downtime. Each Helm release controls one replica. Its `Recreate` strategy cannot coordinate the other releases.
+
+Before stopping anything, confirm that **every** member has persistent storage. Replacing a Pod with an `emptyDir` destroys its data. Finish membership operations, stop client writes, and save the values for each release. Keep the existing IDs, roster, paths, PVCs and Secret references. Set the same pinned revision 15 image in each updated values file.
+
+For the three voters above, set `old_chart` to the chart directory used by the running releases. Include every additional voter and learner in `releases`. Stop them all with their existing chart.
+
+```bash
+releases=(iggy-n0 iggy-n1 iggy-n2)
+for release in "${releases[@]}"; do
+  helm upgrade "$release" "$old_chart" -n antithesis --reuse-values \
+    --set server.replicaCount=0 || break
+done
+kubectl -n antithesis get pods
+```
+
+Confirm that all server Pods have terminated. Back up every PVC and any object-store roots at this same recovery point. Save those backups before starting any new binary.
+
+Use the new chart and the updated values for each release. Start all members before waiting for individual rollouts.
+
+```bash
+for release in "${releases[@]}"; do
+  helm upgrade "$release" ./helm/charts/iggy -n antithesis \
+    -f "$release.yaml" --set server.replicaCount=1 || break
+done
+for release in "${releases[@]}"; do
+  kubectl -n antithesis rollout status "deployment/$release" --timeout=10m
+done
+iggy_cluster members
+```
+
+Check reachability on the metadata primary and verify that a test write and read succeed. A successful `/ping` proves only that HTTP is up. To roll back, stop every replica and restore the whole backup before starting the old binaries. A Helm rollback alone leaves the newer records on disk.
+
+## Kafka gateway
+
+The [Kafka gateway](/docs/gateways/kafka) chart requires Kubernetes 1.27 or newer. Create an Iggy bridge user and a Secret named `kafka-credentials` with its `username` and `password` in the same namespace. Multiple brokers require `manage_servers`. Use one gateway release per Iggy stream. Set `cluster_domain` to your Kubernetes cluster domain so the Iggy address and the broker addresses advertised to Kafka clients use the same suffix.
+
+```bash
+cluster_domain=cluster.local
+helm upgrade --install kafka ./helm/charts/iggy-kafka-gateway -n antithesis \
+  --set-string "iggy.address=iggy-n0.antithesis.svc.$cluster_domain:8090" \
+  --set-string "kafka.clusterDomain=$cluster_domain" \
+  --set iggy.existingSecret.name=kafka-credentials \
+  --set replicaCount=3 --wait
+```
+
+Repeat the command with a different positive `replicaCount` to resize the gateway StatefulSet. The number of Iggy servers and the placement of partition copies stay the same.
+
+Kafka clients bootstrap from `kafka-iggy-kafka-gateway.antithesis.svc.<cluster_domain>:9093`. Replace `<cluster_domain>` with the same value as `kafka.clusterDomain`. Clients must also resolve each broker Pod's DNS name. The default Kafka listener accepts unauthenticated connections, so restrict access to trusted clients.
