@@ -115,9 +115,7 @@ impl JoinRecord {
             path: path.clone(),
             source,
         })?;
-        Self::decode(&bytes)
-            .map(Some)
-            .ok_or(JoinError::RecordCorrupt { path })
+        Self::decode(&bytes, &path).map(Some)
     }
 
     /// Write the record to `directory`, durably and whole.
@@ -163,26 +161,38 @@ impl JoinRecord {
         bytes
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(CHECKSUM_LEN)?)?;
-        if body.len() < PREFIX_LEN
-            || bytes.len() > MAX_LEN
-            || checksum != calculate_checksum(body).to_le_bytes()
-            || body[0..4] != MAGIC.to_le_bytes()
-        {
-            return None;
+    fn decode(bytes: &[u8], path: &Path) -> Result<Self, JoinError> {
+        let corrupt = || JoinError::RecordCorrupt {
+            path: path.to_owned(),
+        };
+        if !(PREFIX_LEN + CHECKSUM_LEN..=MAX_LEN).contains(&bytes.len()) {
+            return Err(corrupt());
         }
-        let version = u16::from_le_bytes(body[4..6].try_into().ok()?);
+        let (body, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+        if checksum != calculate_checksum(body).to_le_bytes() || body[0..4] != MAGIC.to_le_bytes() {
+            return Err(corrupt());
+        }
+        let version = u16::from_le_bytes([body[4], body[5]]);
+        if !matches!(version, IP_VERSION | VERSION) {
+            return Err(JoinError::RecordVersion {
+                path: path.to_owned(),
+                version,
+            });
+        }
+        Self::decode_body(body, version).ok_or_else(corrupt)
+    }
+
+    fn decode_body(body: &[u8], version: u16) -> Option<Self> {
         let operation_id = u64::from_le_bytes(body[22..30].try_into().ok()?);
         let storage_incarnation = StorageIncarnation::from(read_u128(&body[31..47]));
         if !storage_incarnation.is_bound() {
             return None;
         }
         let mut rest = &body[PREFIX_LEN..];
-        let directory_revision = match version {
-            IP_VERSION => operation_id,
-            VERSION => u64::from_le_bytes(rest.split_off(..8)?.try_into().ok()?),
-            _ => return None,
+        let directory_revision = if version == IP_VERSION {
+            operation_id
+        } else {
+            u64::from_le_bytes(rest.split_off(..8)?.try_into().ok()?)
         };
         let endpoint = decode_endpoint(&mut rest).ok()?;
         let count = usize::from(*rest.split_off_first()?);
@@ -276,11 +286,60 @@ mod tests {
         bytes.extend_from_slice(&18070u16.to_le_bytes());
         bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
 
-        let restored = JoinRecord::decode(&bytes).unwrap();
+        let path = Path::new(JOIN_RECORD_FILE);
+        let restored = JoinRecord::decode(&bytes, path).unwrap();
         assert_eq!(restored.directory_revision, 41);
         assert_eq!(restored.endpoint.to_string(), "10.0.0.3:18073");
         assert_eq!(restored.voters, [(0, "10.0.0.1:18070".parse().unwrap())]);
-        assert_eq!(JoinRecord::decode(&restored.encode()), Some(restored));
+        assert_eq!(
+            JoinRecord::decode(&restored.encode(), path).unwrap(),
+            restored
+        );
+
+        bytes.truncate(bytes.len() - CHECKSUM_LEN);
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(&10u128.to_le_bytes());
+        bytes.extend_from_slice(&[4, 10, 0, 0, 1]);
+        bytes.extend_from_slice(&[0; 12]);
+        bytes.extend_from_slice(&18070u16.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&[7; 32]);
+        let formation =
+            br#"[{"name":"voter","ip":"10.0.0.1","replica_id":0,"ports":{"tcp_replica":18070}}]"#;
+        bytes.extend_from_slice(formation);
+        bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
+        let configured = JoinRecord::decode(&bytes, path).expect("v1 voter trailer");
+        let group = configured.configuration.as_ref().unwrap();
+        assert_eq!(group.epoch, 4);
+        assert_eq!(group.formation, formation);
+        assert_eq!(group.released_slots, 0);
+        assert_eq!(
+            group.members,
+            [DirectoryPeer {
+                slot: 0,
+                storage_incarnation: StorageIncarnation::from(10),
+                endpoint: restored.voters[0].1.clone(),
+                certificate: Some([7; 32]),
+            }]
+        );
+        assert_eq!(
+            JoinRecord::decode(&configured.encode(), path).unwrap(),
+            configured
+        );
+    }
+
+    #[test]
+    fn a_checksummed_future_join_record_reports_its_version() {
+        let mut bytes = record(1).encode();
+        let version = VERSION + 1;
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        bytes.truncate(bytes.len() - CHECKSUM_LEN);
+        bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
+        assert!(matches!(
+            JoinRecord::decode(&bytes, Path::new(JOIN_RECORD_FILE)),
+            Err(JoinError::RecordVersion { version: found, .. }) if found == version
+        ));
     }
 
     #[compio::test]
@@ -322,7 +381,8 @@ mod tests {
                 .collect(),
         };
         written.configuration = Some(voters);
-        let reopened = JoinRecord::decode(&written.encode()).expect("valid join record");
+        let reopened = JoinRecord::decode(&written.encode(), Path::new(JOIN_RECORD_FILE))
+            .expect("valid join record");
         let group = reopened
             .learner_configuration()
             .expect("valid voters")

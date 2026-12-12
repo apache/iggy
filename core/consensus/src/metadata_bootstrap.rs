@@ -39,9 +39,8 @@ const FIXED_LEN: usize = 4 + 2 + 16 + 1 + 8 + 1 + 1 + 8 + 4 + 4 + 8 + 8;
 const CONFIGURATION_HEADER_LEN: usize = 8 + 1;
 /// Node and storage incarnation.
 const MEMBER_LEN: usize = 1 + 16;
-/// Slot, address family, address, port, storage incarnation, certificate
-/// flag and certificate digest.
-const ENDPOINT_LEN: usize = 1 + MAX_ENDPOINT_LEN + 16 + 1 + 32;
+/// Slot, largest encoded endpoint, storage incarnation, certificate flag and digest.
+const MAX_VOTER_LEN: usize = 1 + MAX_ENDPOINT_LEN + 16 + 1 + 32;
 const CHECKSUM_LEN: usize = 8;
 const PHASE_AUTHORIZED: u8 = 0;
 const PHASE_CUT: u8 = 1;
@@ -214,7 +213,7 @@ impl MetadataBootstrap {
     pub const MAX_ENCODED_LEN: usize = FIXED_LEN
         + 2 * (CONFIGURATION_HEADER_LEN + REPLICAS_MAX * MEMBER_LEN)
         + 1
-        + REPLICAS_MAX * ENDPOINT_LEN
+        + REPLICAS_MAX * MAX_VOTER_LEN
         + CHECKSUM_LEN;
 
     /// The configuration whose voters vote now: the source until the cut,
@@ -432,7 +431,7 @@ impl MetadataBootstrap {
             FIXED_LEN
                 + 2 * (CONFIGURATION_HEADER_LEN + REPLICAS_MAX * MEMBER_LEN)
                 + 1
-                + self.endpoints.len() * ENDPOINT_LEN
+                + self.endpoints.len() * MAX_VOTER_LEN
                 + CHECKSUM_LEN,
         );
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
@@ -702,7 +701,7 @@ impl fmt::Display for MetadataBootstrapError {
             Self::Corrupt => formatter.write_str("the metadata bootstrap record does not verify"),
             Self::UnsupportedVersion { version } => write!(
                 formatter,
-                "the metadata bootstrap record has version {version}, this release reads {VERSION}"
+                "the metadata bootstrap record has version {version}, this release reads versions {IP_VERSION} and {VERSION}"
             ),
             Self::Cluster { expected, found } => write!(
                 formatter,

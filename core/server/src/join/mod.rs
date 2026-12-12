@@ -125,6 +125,14 @@ pub enum JoinError {
         /// The join record file, kept as it is.
         path: PathBuf,
     },
+    /// A valid record from a release with a different layout.
+    #[error("the join record at {path} has unsupported version {version}. The record is kept")]
+    RecordVersion {
+        /// The join record file.
+        path: PathBuf,
+        /// The version stored in the record.
+        version: u16,
+    },
     /// The join record names another cluster, slot or storage incarnation
     /// than this node and its disk.
     #[error("the join record at {path} names {field} {found}, this node has {expected}")]
