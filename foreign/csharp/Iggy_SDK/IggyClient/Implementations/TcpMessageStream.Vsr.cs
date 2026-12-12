@@ -320,8 +320,8 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     }
 
     /// <summary>
-    ///     Sends one BindSession for the session on <paramref name="connection" />, stamped with the metadata
-    ///     watermark. The caller decides what a refusal or another session in the reply means.
+    ///     A recovering replica can accept TCP before it can bind the session. Retry transient refusals
+    ///     on the same connection because closing it would lose the replica when reconnection is disabled.
     /// </summary>
     private ValueTask<VsrAttempt> BindSessionAsync(VsrConnection connection, UInt128 clientId, ulong session,
         CancellationToken token)
@@ -336,7 +336,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
         return connection.SendAttemptAsync(CommandCodes.BIND_SESSION_CODE,
             LoginRegister.SerializeBindSession(identity, _consensusSession.BindSecret), deadline, deadline,
-            true, token, retryTransient: false);
+            true, token);
     }
 
     /// <summary>
