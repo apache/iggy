@@ -491,6 +491,17 @@ class RuntimeSelection(unittest.TestCase):
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
 
+    def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
+        for extra in ([], ["core/server/src/main.rs"]):
+            with self.subTest(extra=extra):
+                outputs = self.select(["helm/charts/iggy/values.yaml", *extra])
+                self.assertEqual(outputs["runtime"], "true" if extra else "false")
+                (smoke,) = json.loads(outputs["helm_smoke_matrix"])["include"]
+                self.assertEqual(smoke, {"component": "helm", "task": "smoke", "prebuilt": bool(extra)})
+                other = self.tasks(outputs["other_matrix"])
+                self.assertIn(("helm", "validate"), other)
+                self.assertNotIn(("helm", "smoke"), other)
+
     def test_stack_middle_layer_runs_rust_lint_only(self):
         files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
         result, outputs = self.detect(files, pull_request=self.stack_layer(2, 3, "layer-1"))

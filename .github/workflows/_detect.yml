@@ -71,6 +71,9 @@ on:
       docs:
         description: "Whether the docs pages get a test build"
         value: ${{ jobs.detect.outputs.docs }}
+      helm_smoke_matrix:
+        description: "Helm smoke tests and availability of shared runtime binaries"
+        value: ${{ jobs.detect.outputs.helm_smoke_matrix }}
       other_matrix:
         description: "Matrix for other components"
         value: ${{ jobs.detect.outputs.other_matrix }}
@@ -100,6 +103,7 @@ jobs:
       conformance_matrix: ${{ steps.mk.outputs.conformance_matrix }}
       examples_matrix: ${{ steps.mk.outputs.examples_matrix }}
       docs: ${{ steps.mk.outputs.docs }}
+      helm_smoke_matrix: ${{ steps.mk.outputs.helm_smoke_matrix }}
       other_matrix: ${{ steps.mk.outputs.other_matrix }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -416,6 +420,9 @@ jobs:
               console.log(`::notice title=Stack ${stack.number}::The top pull request tests the changes of every unmerged layer.`);
             }
 
+            // Only Helm smoke needs to wait for an optional runtime build.
+            const helmSmoke = groups.other.filter(({component, task}) => component === 'helm' && task === 'smoke');
+            groups.other = groups.other.filter(entry => !helmSmoke.includes(entry));
             const matrix = a => a.length ? { include: a } : { include: [{ component: 'noop', task: 'noop' }] };
 
             // Final summary of what will run
@@ -435,6 +442,7 @@ jobs:
               { name: 'Conformance', tasks: groups.conformance },
               { name: 'Examples', tasks: groups.examples },
               { name: 'Docs', tasks: groups.docs },
+              { name: 'Helm', tasks: helmSmoke },
               { name: 'Other', tasks: groups.other }
             ];
 
@@ -486,4 +494,5 @@ jobs:
             setOutput('conformance_matrix', JSON.stringify(matrix(groups.conformance)));
             setOutput('examples_matrix', JSON.stringify(matrix(groups.examples)));
             setOutput('docs', String(groups.docs.length > 0));
+            setOutput('helm_smoke_matrix', JSON.stringify(matrix(helmSmoke.map(entry => ({...entry, prebuilt: needsRuntime})))));
             setOutput('other_matrix', JSON.stringify(matrix(groups.other)));
