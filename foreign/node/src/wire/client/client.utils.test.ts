@@ -17,7 +17,10 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { DeserializeError } from '../error.utils.js';
 import { deserializeClient } from './client.utils.js';
+import { GET_CLIENT } from './get-client.command.js';
+import { GET_CLIENTS } from './get-clients.command.js';
 
 const clientRecord = (transport: number): Buffer => {
   const address = Buffer.from('127.0.0.1:50000');
@@ -63,16 +66,30 @@ describe('deserializeClient', () => {
     assert.equal(data.transport, 'quic');
   });
 
-  it('rejects a short client record', () => {
-    assert.throws(() => deserializeClient(Buffer.alloc(16)), { message: 'Client does not exist' });
+  it('preserves empty replies for a missing client and an empty list', () => {
+    const empty = { status: 0, length: 0, data: Buffer.alloc(0) };
+    assert.equal(GET_CLIENT.deserialize(empty), null);
+    assert.deepEqual(GET_CLIENTS.deserialize(empty), []);
+    assert.throws(() => deserializeClient(empty.data), { message: 'Client does not exist' });
   });
 
-  it('rejects a short record at a nonzero offset', () => {
-    assert.throws(() => deserializeClient(Buffer.alloc(20), 10), { message: 'Client does not exist' });
+  it('rejects a client truncated at any byte boundary', () => {
+    const record = clientRecord(1);
+    for (let length = 1; length < record.length; length++) {
+      assert.throws(() => deserializeClient(record.subarray(0, length)), DeserializeError, `length ${length}`);
+    }
   });
 
-  it('rejects a truncated address', () => {
-    const truncated = clientRecord(1).subarray(0, -5);
-    assert.throws(() => deserializeClient(truncated), { message: 'Client does not exist' });
+  it('rejects a short header or partial consumer group count on the second client', () => {
+    const first = clientRecord(1);
+    const second = clientRecord(2);
+    for (const tail of [second.subarray(0, 1), second.subarray(0, -1)]) {
+      const data = Buffer.concat([first, tail]);
+      assert.throws(
+        () => GET_CLIENTS.deserialize({ status: 0, length: data.length, data }),
+        DeserializeError,
+        `second client length ${tail.length}`
+      );
+    }
   });
 });
