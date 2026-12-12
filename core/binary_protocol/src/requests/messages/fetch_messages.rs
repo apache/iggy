@@ -31,7 +31,8 @@ use std::collections::HashSet;
 /// request timeout, `min_count`, `count`, `max_bytes`, `auto_commit` and the
 /// count of targets.
 const MAX_BYTES_OFFSET: usize = 2 * size_of::<u64>() + 2 * size_of::<u32>();
-const TARGETS_COUNT_OFFSET: usize = MAX_BYTES_OFFSET + size_of::<u32>() + size_of::<u8>();
+const AUTO_COMMIT_OFFSET: usize = MAX_BYTES_OFFSET + size_of::<u32>();
+const TARGETS_COUNT_OFFSET: usize = AUTO_COMMIT_OFFSET + size_of::<u8>();
 const LIMITS_SIZE: usize = TARGETS_COUNT_OFFSET + size_of::<u32>();
 const TARGET_SIZE: usize = 2 * size_of::<u32>() + STRATEGY_SIZE + 2 * size_of::<u64>();
 /// A split `count` would loop or misread the other start points, so the client
@@ -245,6 +246,28 @@ impl FetchMessagesRequest {
     #[must_use]
     pub const fn reply_limit(&self) -> usize {
         reply_limit_of(self.targets.len(), self.max_bytes)
+    }
+
+    /// Checks for auto-commit or a `Next` target without allocating. The handler
+    /// still decodes and validates the full request before serving it.
+    #[must_use]
+    pub fn peek_progress(body: &[u8]) -> Option<bool> {
+        let pos = limits_position(body)?;
+        let count = read_u32_le(body, pos + TARGETS_COUNT_OFFSET).ok()?;
+        let (targets, remainder) = body.get(pos + LIMITS_SIZE..)?.as_chunks::<TARGET_SIZE>();
+        if !(1..=MAX_PARTITIONS_PER_REQUEST).contains(&count)
+            || targets.len() != count as usize
+            || !remainder.is_empty()
+        {
+            return None;
+        }
+        let auto_commit = body[pos + AUTO_COMMIT_OFFSET] != 0;
+        Some(
+            auto_commit
+                || targets
+                    .iter()
+                    .any(|target| target[size_of::<u32>()] == WirePollingStrategy::next().kind),
+        )
     }
 
     /// `request_timeout_us` read from the fields before the targets, without
@@ -538,6 +561,32 @@ mod tests {
             4 + 2 * 56 + MAX_BYTES as usize,
             "the reply layout is part of the protocol"
         );
+    }
+
+    #[test]
+    fn peek_progress_checks_every_target_and_the_commit_flag() {
+        let mut fetch = request(vec![target(1), target(2), target(3)]);
+        fetch.auto_commit = false;
+        for (strategy, progress) in [
+            (WirePollingStrategy::offset(5), false),
+            (WirePollingStrategy::chain_from(7), false),
+            (WirePollingStrategy::chain_after(9), false),
+            (WirePollingStrategy::next(), true),
+        ] {
+            fetch.targets[2].strategy = strategy;
+            let bytes = fetch.to_bytes();
+            assert_eq!(FetchMessagesRequest::peek_progress(&bytes), Some(progress));
+            for end in 0..bytes.len() {
+                assert_eq!(FetchMessagesRequest::peek_progress(&bytes[..end]), None);
+            }
+        }
+        fetch.targets[2] = target(3);
+        let mut bytes = fetch.to_bytes().to_vec();
+        let pos = limits_position(&bytes).unwrap();
+        bytes[pos + AUTO_COMMIT_OFFSET] = 2;
+        assert_eq!(FetchMessagesRequest::peek_progress(&bytes), Some(true));
+        bytes.push(0);
+        assert_eq!(FetchMessagesRequest::peek_progress(&bytes), None);
     }
 
     #[test]

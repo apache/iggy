@@ -21,6 +21,7 @@ use super::{
     keyed_by_group,
 };
 use crate::consumer_offset_capacity::DurableOffsetState;
+use crate::offset_storage::OffsetOpenHint;
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets};
 use iggy_binary_protocol::Operation;
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
@@ -219,7 +220,13 @@ where
         offset: u64,
         persisted: bool,
     ) -> Result<(), IggyError> {
-        let job = self.prepare_consumer_offset_write(path, offset, persisted, false);
+        let job = self.prepare_consumer_offset_write(
+            path,
+            offset,
+            persisted,
+            false,
+            OffsetOpenHint::OpenFirst,
+        );
         let result = job.execute().await;
         self.accept_consumer_offset_write(result).map(|_| ())
     }
@@ -231,7 +238,13 @@ where
         offset: u64,
         persisted: bool,
     ) -> Result<(u64, bool), IggyError> {
-        let job = self.prepare_consumer_offset_write(path, offset, persisted, true);
+        let job = self.prepare_consumer_offset_write(
+            path,
+            offset,
+            persisted,
+            true,
+            OffsetOpenHint::OpenFirst,
+        );
         let result = job.execute().await;
         self.accept_consumer_offset_write(result)
             .map(|value| (value.offset, value.written))
@@ -243,6 +256,7 @@ where
         offset: u64,
         persisted: bool,
         fold_max: bool,
+        open_hint: OffsetOpenHint,
     ) -> crate::io::OffsetIoJob {
         let (owner, checked_out) = match (&self.persistence, persisted) {
             (Some(persistence), _) => (
@@ -266,6 +280,7 @@ where
             offset,
             fold_max,
             persisted,
+            open_hint,
             owner,
             file,
             permit,
@@ -431,8 +446,18 @@ where
             .and_then(|emptied_at| Some((self.emptied_marker_path()?, emptied_at)));
         match plan.action {
             ConsumerOffsetAction::Write { offset, fold_max } => {
-                let mut job =
-                    self.prepare_consumer_offset_write(&path, offset, plan.persisted, fold_max);
+                let open_hint = if plan.tracked.is_none() {
+                    OffsetOpenHint::CreateFirst
+                } else {
+                    OffsetOpenHint::OpenFirst
+                };
+                let mut job = self.prepare_consumer_offset_write(
+                    &path,
+                    offset,
+                    plan.persisted,
+                    fold_max,
+                    open_hint,
+                );
                 job.retired_marker = marker.map(|(marker, _)| marker);
                 Ok(crate::io::PartitionIoJob::OffsetWrite(job))
             }
