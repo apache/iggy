@@ -88,19 +88,20 @@ where
         reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
                   register is a client operation, so its prepare projection cannot fail"
     )]
+    #[expect(
+        clippy::panic,
+        reason = "wire validation rejects client 0, so a caller that passes it has a bug"
+    )]
     pub async fn submit_register_in_process(
         &self,
         client_id: u128,
         user_id: u32,
         registration: RegisterRequest,
     ) -> Result<BoundSession, MetadataSubmitError> {
-        assert!(
-            client_id != RESERVED_CLIENT_ID,
-            "client_id 0 is reserved for internal use"
-        );
         match ClientKind::of(client_id) {
             ClientKind::External => {}
-            ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => {
+            ClientKind::Reserved => panic!("client_id 0 is reserved for internal use"),
+            ClientKind::Completion | ClientKind::Shared => {
                 return Err(MetadataSubmitError::Unauthenticated);
             }
         }
