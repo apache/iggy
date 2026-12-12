@@ -924,6 +924,46 @@ fn given_a_receipt_without_a_table_entry_when_committing_should_stop_the_process
     );
 }
 
+/// Apply and replay both ask this question, so a client id and an operation
+/// must get one answer on both paths. The two completions never cache a
+/// receipt, whatever the client id.
+#[test]
+fn given_each_client_kind_when_choosing_to_cache_a_reply_should_skip_server_ids_and_two_completions()
+ {
+    let cases = [
+        (message_bus::RESERVED_CLIENT_ID, ClientKind::Reserved, false),
+        (1, ClientKind::External, true),
+        (
+            message_bus::server_internal_client_id(0),
+            ClientKind::Completion,
+            true,
+        ),
+        (
+            message_bus::AUTO_COMMIT_CLIENT_ID,
+            ClientKind::Shared,
+            false,
+        ),
+    ];
+
+    for (client_id, kind, caches_ordinary_operation) in cases {
+        assert_eq!(ClientKind::of(client_id), kind, "client id {client_id:#x}");
+        assert_eq!(
+            caches_commit_reply(client_id, Operation::CreateStream),
+            caches_ordinary_operation,
+            "{kind:?} with an ordinary operation"
+        );
+        for operation in [
+            Operation::CompleteConsumerGroupRevocation,
+            Operation::CompleteLifecycle,
+        ] {
+            assert!(
+                !caches_commit_reply(client_id, operation),
+                "{kind:?} with {operation:?}"
+            );
+        }
+    }
+}
+
 /// A replay that still carries the hash stored for its token comes from a
 /// sender that holds the committed secret, so it gets the cached success.
 /// Any other hash would splice a secret that authenticates nothing.

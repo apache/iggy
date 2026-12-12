@@ -19,7 +19,7 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
+use crate::impls::metadata::{IggySnapshot, Revocation, caches_commit_reply, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
 use crate::stm::segment::{
     SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
@@ -1358,14 +1358,8 @@ where
             .changes
             .extend(mux_stm.end_memberships(&client_ids, header, actor));
     }
-    // Every client commit must restore its original receipt before admission.
-    if header.client != consensus::client_table::RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    // Every client commit must restore its original receipt.
+    if caches_commit_reply(header.client, header.operation) {
         let cached = build_reply_message_with(header, reply.reply_body_len(), |dst| {
             reply.write_reply_body(dst);
         });
