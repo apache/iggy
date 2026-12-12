@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use bytes::Bytes;
 use cucumber::World;
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{IggyConsumer, IggyError, PartitionReader, PolledMessages};
@@ -32,7 +31,6 @@ pub struct GlobalContext {
     pub last_stream_name: Option<String>,
     pub last_topic_id: Option<u32>,
     pub last_topic_name: Option<String>,
-    pub last_raw_result: Option<Result<Bytes, IggyError>>,
     pub background_client: Option<Arc<IggyClient>>,
     /// The client of the scenario while a deferred poll runs on it.
     pub polling_client: Option<Arc<IggyClient>>,
