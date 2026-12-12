@@ -366,7 +366,7 @@ func TestScalingClusterMutations(t *testing.T) {
 		}
 	}
 	check("admit_hex")(client.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAtUS: 1700000060000000}))
-	check("cancel_hex")(client.CancelClusterAdmission(ctx, iggcon.CancelClusterAdmission{RequestID: id, ExpectedRevision: revision, OperationID: 1 << 63}))
+	check("cancel_hex")(client.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{RequestID: id, ExpectedRevision: revision, OperationID: 1 << 63}))
 	check("move_partition_hex")(client.MoveClusterPartition(ctx, iggcon.MoveClusterPartition{RequestID: id, ExpectedRevision: revision, StreamID: 3, TopicID: 4, PartitionID: 5, TargetNodes: []uint8{31, 1, 2}, PrimaryNode: 31}))
 	check("evacuate_hex")(client.EvacuateClusterNode(ctx, iggcon.EvacuateClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 2}))
 	check("redistribute_hex")(client.RedistributeClusterNodes(ctx, iggcon.RedistributeClusterNodes{RequestID: id, ExpectedRevision: revision, NodeIDs: []uint8{3, 31}}))

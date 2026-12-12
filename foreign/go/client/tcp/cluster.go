@@ -112,7 +112,7 @@ func (c *IggyTcpClient) AdmitClusterNode(ctx context.Context, request iggcon.Adm
 	return c.manageCluster(ctx, request)
 }
 
-func (c *IggyTcpClient) CancelClusterAdmission(ctx context.Context, request iggcon.CancelClusterAdmission) (*iggcon.ClusterMutation, error) {
+func (c *IggyTcpClient) CancelClusterOperation(ctx context.Context, request iggcon.CancelClusterOperation) (*iggcon.ClusterMutation, error) {
 	return c.manageCluster(ctx, request)
 }
 

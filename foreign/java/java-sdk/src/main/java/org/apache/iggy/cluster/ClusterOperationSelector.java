@@ -27,7 +27,7 @@ public sealed interface ClusterOperationSelector {
 
     record Operation(BigInteger operationId) implements ClusterOperationSelector {
         public Operation {
-            ClusterRequest.unsigned(operationId);
+            ClusterRequestValidation.unsigned(operationId);
         }
     }
 

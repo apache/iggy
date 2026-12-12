@@ -18,6 +18,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import { inspect } from 'node:util';
 import { SimpleClient } from '../../client/client.js';
 import type { RawClient } from '../../client/client.type.js';
 import { COMMAND_CODE } from '../command.code.js';
@@ -46,7 +47,15 @@ describe('cluster scaling', () => {
     }
     assert.throws(() => deriveJoinGrantVerifier(7n, Buffer.alloc(31)), RangeError);
     assert.throws(() => deriveJoinGrantVerifier(1n << 128n, Buffer.alloc(32)), RangeError);
-    assert.equal(generateJoinGrantSecret().length, 32);
+    const generated = generateJoinGrantSecret();
+    const raw = generated.exposeBytes();
+    assert.equal(raw.length, 32);
+    assert.equal(inspect(generated), 'JoinGrantSecret(<redacted>)');
+    assert.equal(String(generated), 'JoinGrantSecret(<redacted>)');
+    assert.equal(JSON.stringify(generated), '{}');
+    assert.deepEqual(deriveJoinGrantVerifier(7n, generated), deriveJoinGrantVerifier(7n, raw));
+    raw.fill(0);
+    assert.notDeepEqual(generated.exposeBytes(), raw);
     assert.ok(generateClusterRequestId() > 0n);
   });
 
@@ -129,7 +138,7 @@ describe('cluster scaling', () => {
       }, rack: 'rack-z', grantVerifier: bytes(grant.cases[1].verifier_hex), expiresAt: 1_700_000_060_000_000n
     });
     assert.deepEqual(result, { operationId: (1n << 64n) - 1n, revision: high, nodeId: 31, existing: true });
-    await api.cancelClusterAdmission({ ...common, operationId: high });
+    await api.cancelClusterOperation({ ...common, operationId: high });
     await api.moveClusterPartition({
       ...common, streamId: 3, topicId: 4, partitionId: 5, targetNodes: [31, 1, 2], primaryNode: 31
     });

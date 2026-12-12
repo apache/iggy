@@ -623,7 +623,7 @@ impl Runner {
             | Method::GetClusterMembersPage
             | Method::GetClusterOperation
             | Method::AdmitClusterNode
-            | Method::CancelClusterAdmission
+            | Method::CancelClusterOperation
             | Method::MoveClusterPartition
             | Method::EvacuateClusterNode
             | Method::RedistributeClusterNodes
@@ -710,7 +710,7 @@ impl Runner {
             | Method::GetClusterMembersPage
             | Method::GetClusterOperation
             | Method::AdmitClusterNode
-            | Method::CancelClusterAdmission
+            | Method::CancelClusterOperation
             | Method::MoveClusterPartition
             | Method::EvacuateClusterNode
             | Method::RedistributeClusterNodes

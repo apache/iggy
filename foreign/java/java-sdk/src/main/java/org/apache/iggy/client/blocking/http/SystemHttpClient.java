@@ -150,7 +150,7 @@ class SystemHttpClient implements SystemClient {
     }
 
     @Override
-    public ClusterMutation cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request) {
+    public ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
         return httpClient.execute(
                 httpClient.preparePostRequest("/cluster/operations/" + request.operationId() + "/cancel", request),
                 ClusterMutation.class);

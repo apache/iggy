@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -65,9 +66,48 @@ struct ClusterNodeEndpoint {
     [[nodiscard]] ffi::ClusterNodeEndpoint ToFfi() const;
 };
 
+enum class ClusterObserverRole : std::uint8_t { Unknown, Primary, Backup, Learner };
+
+enum class ClusterReachability : std::uint8_t { Unknown, Reachable, Unreachable };
+
+enum class ClusterActivationBlockerReason : std::uint8_t { Readiness, DurableCrossing };
+
+enum class ClusterPlacementPhase : std::uint8_t {
+    AwaitingMetadataMembership,
+    Moving,
+    Completed,
+    Cancelled,
+    Maintaining
+};
+
+enum class ClusterOperationChoice : std::uint8_t { Cancel, Wait, AddNode, RestoreNode };
+
+enum class ClusterGroupMovePhase : std::uint8_t { Planned, Staging, CutCommitted, Confirmed, Completed, Abandoned };
+
+enum class ClusterStoreBlockerReason : std::uint8_t { UnverifiedRoot, UnreadableSegment };
+
+enum class ClusterOperationBlocker : std::uint8_t {
+    None,
+    AwaitingJoiner,
+    Expired,
+    NoEligibleDestination,
+    FailureBudget,
+    GroupBusy,
+    AwaitingMetadataMembership,
+    AwaitingMoves,
+    StorageUnknown,
+    HistoryFull,
+    PrimaryDuties,
+    UnavailableVoter,
+    RackLoss,
+    UniqueRepairSource,
+    StoreDuty,
+    ConfigurationEpochExhausted
+};
+
 struct ClusterObservation {
     std::uint8_t observer{};
-    std::string observer_role{};
+    ClusterObserverRole observer_role{};
     std::uint32_t metadata_view{};
     std::uint64_t configuration_epoch{};
     std::uint64_t served_at{};
@@ -75,7 +115,7 @@ struct ClusterObservation {
 };
 
 struct MemberObservation {
-    std::string reachability{};
+    ClusterReachability reachability{};
     bool ready{};
     std::optional<std::uint64_t> answer_age{};
     static MemberObservation FromFfi(ffi::MemberObservation value);
@@ -135,7 +175,7 @@ struct ClusterMembers {
 };
 
 struct ClusterActivationBlocker {
-    std::string reason{};
+    ClusterActivationBlockerReason reason{};
     std::uint64_t namespace_id{};
     std::uint64_t incarnation{};
     std::uint64_t configuration_epoch{};
@@ -171,7 +211,7 @@ struct ClusterNodeStop {
 };
 
 struct ClusterPlacementStatus {
-    std::string phase{};
+    ClusterPlacementPhase phase{};
     std::uint64_t operation_revision{};
     std::vector<std::uint8_t> subject_nodes{};
     std::vector<std::uint8_t> awaiting_voters{};
@@ -183,14 +223,14 @@ struct ClusterPlacementStatus {
     std::uint64_t last_progress_op{};
     std::optional<std::uint64_t> blocked_group{};
     std::optional<std::uint8_t> blocked_node{};
-    std::vector<std::string> choices{};
+    std::vector<ClusterOperationChoice> choices{};
     bool cancellable{};
     std::optional<ClusterNodeStop> stop{};
     static ClusterPlacementStatus FromFfi(ffi::ClusterPlacementStatus value);
 };
 
 struct ClusterMetadataTransition {
-    std::string phase{};
+    ClusterGroupMovePhase phase{};
     std::uint64_t target_epoch{};
     std::vector<std::uint8_t> source_voters{};
     std::vector<std::uint8_t> target_voters{};
@@ -203,13 +243,13 @@ struct ClusterMetadataTransition {
 
 struct ClusterStoreBlocker {
     std::uint8_t node{};
-    std::string reason{};
+    ClusterStoreBlockerReason reason{};
     std::optional<std::uint64_t> start_offset{};
     static ClusterStoreBlocker FromFfi(ffi::ClusterStoreBlocker value);
 };
 
 struct ClusterGroupMovement {
-    std::string phase{};
+    ClusterGroupMovePhase phase{};
     std::uint64_t operation_id{};
     std::uint64_t target_epoch{};
     std::vector<std::uint8_t> target_nodes{};
@@ -259,7 +299,7 @@ struct ClusterOperation {
     std::uint64_t expires_at{};
     std::uint64_t updated_op{};
     std::string bound_incarnation{};
-    std::string blocker{};
+    ClusterOperationBlocker blocker{};
     ClusterObservation observation{};
     std::optional<ClusterPlacementStatus> placement{};
     std::optional<ClusterMetadataTransition> metadata{};
@@ -307,11 +347,11 @@ struct AdmitClusterNode {
     [[nodiscard]] ffi::AdmitClusterNode ToFfi() const;
 };
 
-struct CancelClusterAdmission {
+struct CancelClusterOperation {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint64_t operation_id{};
-    [[nodiscard]] ffi::CancelClusterAdmission ToFfi() const;
+    [[nodiscard]] ffi::CancelClusterOperation ToFfi() const;
 };
 
 struct MoveClusterPartition {
@@ -401,7 +441,22 @@ struct ClusterMetadata {
 };
 
 std::string GenerateClusterRequestId();
-std::string GenerateJoinGrantSecret();
+class JoinGrantSecret {
+  public:
+    [[nodiscard]] std::string ExposeHex() const { return std::string(inner_->expose_hex()); }
+    friend std::ostream &operator<<(std::ostream &out, const JoinGrantSecret &) {
+        return out << "JoinGrantSecret(<redacted>)";
+    }
+
+  private:
+    friend JoinGrantSecret GenerateJoinGrantSecret();
+    friend std::string DeriveJoinGrantVerifier(std::string_view, const JoinGrantSecret &);
+    explicit JoinGrantSecret(rust::Box<ffi::JoinGrantSecret> inner) : inner_(std::move(inner)) {}
+    rust::Box<ffi::JoinGrantSecret> inner_;
+};
+
+JoinGrantSecret GenerateJoinGrantSecret();
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret);
 std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret);
 
 class Consumer;
@@ -8335,7 +8390,7 @@ class IggyBlockingClient final {
     ClusterMembers GetClusterMembersPage(const PageQuery &query = {});
     ClusterOperation GetClusterOperation(const ClusterOperationSelector &selector, const PageQuery &query = {});
     ClusterMutation AdmitClusterNode(const AdmitClusterNode &request);
-    ClusterMutation CancelClusterAdmission(const CancelClusterAdmission &request);
+    ClusterMutation CancelClusterOperation(const CancelClusterOperation &request);
     ClusterMutation MoveClusterPartition(const MoveClusterPartition &request);
     ClusterMutation EvacuateClusterNode(const EvacuateClusterNode &request);
     ClusterMutation RedistributeClusterNodes(const RedistributeClusterNodes &request);

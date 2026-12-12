@@ -28,7 +28,8 @@
 mod client;
 mod cluster;
 use cluster::{
-    derive_join_grant_verifier, generate_cluster_request_id, generate_join_grant_secret,
+    JoinGrantSecret, derive_join_grant_verifier, derive_join_grant_verifier_from_secret,
+    generate_cluster_request_id, generate_join_grant_secret,
 };
 mod consumer;
 mod identifier;
@@ -850,7 +851,7 @@ mod ffi {
         expires_at: u64,
     }
 
-    struct CancelClusterAdmission {
+    struct CancelClusterOperation {
         request_id: String,
         expected_revision: u64,
         operation_id: u64,
@@ -1403,6 +1404,7 @@ mod ffi {
         /// a change of the partition history fails with HistoryUnavailable
         /// (87).
         type Continuation;
+        type JoinGrantSecret;
         type PartitionReader;
         /// A poll that runs in the background, from `start_poll_messages`.
         /// Destroying it cancels the poll.
@@ -1946,7 +1948,12 @@ mod ffi {
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         fn generate_cluster_request_id() -> Result<String>;
-        fn generate_join_grant_secret() -> Result<String>;
+        fn generate_join_grant_secret() -> Result<Box<JoinGrantSecret>>;
+        fn expose_hex(self: &JoinGrantSecret) -> String;
+        fn derive_join_grant_verifier_from_secret(
+            cluster_id: &str,
+            secret: &JoinGrantSecret,
+        ) -> Result<String>;
         fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String>;
         fn get_cluster_members_page(
             self: &Client,
@@ -1964,9 +1971,9 @@ mod ffi {
             request: AdmitClusterNode,
             info: &mut ErrorInfo,
         ) -> Result<ClusterMutation>;
-        fn cancel_cluster_admission(
+        fn cancel_cluster_operation(
             self: &Client,
-            request: &CancelClusterAdmission,
+            request: &CancelClusterOperation,
             info: &mut ErrorInfo,
         ) -> Result<ClusterMutation>;
         fn move_cluster_partition(

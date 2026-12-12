@@ -18,22 +18,40 @@
 
 set -euo pipefail
 
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+revision_8=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.3^{commit}')
+revision_10=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^')
+revision_12=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^{commit}')
+revision_13=$(git -C "$repo" rev-parse --verify ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest')
+cache_key="$(
+  {
+    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13"
+    rustc -vV
+    cat "${BASH_SOURCE[0]}"
+  } | sha256sum | cut -d' ' -f1
+)"
+if [[ "$#" == 1 && "$1" == "--cache-key" ]]; then
+  echo "$cache_key"
+  exit 0
+fi
+
 cargo_options=(--locked)
 if [[ "${1:-}" == "--offline" ]]; then
   cargo_options+=(--offline)
   shift
 fi
 if [[ $# != 0 ]]; then
-  echo "Usage: $0 [--offline]" >&2
+  echo "Usage: $0 [--offline | --cache-key]" >&2
   exit 2
 fi
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_TERM_COLOR=never
+export IGGY_TEST_LOGS_DIR="$scratch/test_logs"
+history="${SCALING_COMPAT_CACHE:-$scratch/history}/$cache_key"
 export IGGY_LOGGING_LEVEL=info
 unset RUST_LOG
 
@@ -61,14 +79,34 @@ build_server() (
   test -x "$2/debug/iggy-server"
 )
 
+build_tests() (
+  cd "$1"
+  local executable
+  executable="$(CARGO_TARGET_DIR="$2" cargo test "${cargo_options[@]}" -p integration --test mod \
+    --no-run --message-format=json-render-diagnostics |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "mod" and .executable) | .executable')"
+  cp "$executable" "$3"
+)
+
 build_historical() {
   local revision="$1" ref="$2" tree="$scratch/$1"
-  local version
-  mkdir "$tree"
-  git -C "$repo" archive "$ref" | tar -xf - -C "$tree"
+  local output="$history/$1" target="$scratch/history-target" version
+  mkdir -p "$tree" "$output"
+  if [[ ! -x "$output/iggy-server" ]] ||
+    { [[ "$revision" == 10 || "$revision" == 12 ]] && [[ ! -x "$output/integration" ]]; }; then
+    git -C "$repo" archive "$ref" | tar -xm -C "$tree"
+    build_server "$tree" "$target"
+    if [[ "$revision" == 10 || "$revision" == 12 ]]; then
+      settle_source_segments "$revision"
+      build_tests "$tree" "$target" "$output/integration"
+    fi
+    cp "$target/debug/iggy-server" "$output/iggy-server"
+  else
+    git -C "$repo" archive "$ref" core/server/config.toml core/binary_protocol/src/version.rs | tar -x -C "$tree"
+    mkdir -p "$tree/core/integration"
+  fi
   grep -Fxq "pub const REPLICA_WIRE_REVISION: u32 = $revision;" "$tree/core/binary_protocol/src/version.rs"
-  build_server "$tree" "$tree/target"
-  version="$("$tree/target/debug/iggy-server" --version)"
+  version="$("$output/iggy-server" --version)"
   report "Replica wire revision $revision: $version"
 }
 
@@ -81,7 +119,7 @@ report() {
 
 use_baseline() {
   local tree="$scratch/$1"
-  export COMPAT_BASELINE_SERVER="$tree/target/debug/iggy-server"
+  export COMPAT_BASELINE_SERVER="$history/$1/iggy-server"
   export COMPAT_BASELINE_CONFIG="$tree/core/server/config.toml"
   export COMPAT_BASELINE_DATA="$scratch/$2"
 }
@@ -102,9 +140,9 @@ refused_cases=0
 
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
-  local log="$scratch/case.log" status=0
+  local log="$scratch/case-$BASHPID.log" status=0 start=$SECONDS
   local expected_refusal="${5:-}" test_mode="${6:-ignored}"
-  local executable="$target/debug/iggy-server"
+  local executable="$target/iggy-server"
   local test_env=()
   local test_options=(--exact --nocapture)
   if [[ "$test_mode" == ignored ]]; then
@@ -117,9 +155,9 @@ run_case() {
     test_env+=("IGGY_SHARDING_CPU_ALLOCATION=1")
   fi
   (
-    cd "$tree" || exit 1
-    env "CARGO_TARGET_DIR=$target" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
-      cargo test "${cargo_options[@]}" -p integration "$selector" -- "${test_options[@]}"
+    cd "$tree/core/integration" || exit 1
+    env "CARGO_MANIFEST_DIR=$PWD" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
+      "$target/integration" "$selector" "${test_options[@]}"
   ) >"$log" 2>&1 || status=$?
 
   local expected_status=0 expected_result='test result: ok. 1 passed; 0 failed; 0 ignored;'
@@ -131,15 +169,13 @@ run_case() {
     ! grep -Fq "$expected_result" "$log" ||
     { [[ -n "$expected_refusal" ]] && ! grep -Fq "$expected_refusal" "$log"; }; then
     cat "$log" >&2
-    echo "$description failed (cargo status $status)" >&2
+    echo "$description failed (test status $status)" >&2
     exit 1
   fi
   if [[ -n "$expected_refusal" ]]; then
-    refused_cases=$((refused_cases + 1))
     report "$description: the old server reported $expected_refusal"
   else
-    passed_cases=$((passed_cases + 1))
-    report "$description: 1 passed"
+    report "$description: 1 passed in $((SECONDS - start))s"
     local link_endpoints=0
     while IFS= read -r observation; do
       report "$observation"
@@ -154,42 +190,79 @@ run_case() {
   fi
 }
 
-build_historical 10 'v0.2.1-edge.4^'
-build_historical 12 v0.2.1-edge.4
-build_historical 13 ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest'
-settle_source_segments 10
-settle_source_segments 12
+serial_case() {
+  run_case "$@"
+  if [[ -n "${5:-}" ]]; then
+    refused_cases=$((refused_cases + 1))
+  else
+    passed_cases=$((passed_cases + 1))
+  fi
+}
+
+pending=()
+
+wait_for_case() {
+  if ! wait "${pending[0]}"; then
+    wait
+    exit 1
+  fi
+  pending=("${pending[@]:1}")
+  passed_cases=$((passed_cases + 1))
+}
+
+wait_for_cases() {
+  while (( ${#pending[@]} )); do
+    wait_for_case
+  done
+}
+
+candidate_case() {
+  if (( ${#pending[@]} >= 3 )); then
+    wait_for_case
+  fi
+  run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" &
+  pending+=("$!")
+}
+
+build_historical 10 "$revision_10"
+build_historical 12 "$revision_12"
+build_historical 13 "$revision_13"
 use_baseline 10 seed-10
-run_case 'Revision 10 seed' "$scratch/10" "$scratch/10/target" "$seed"
+serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
 test -s "$COMPAT_BASELINE_DATA.json"
-run_case 'Revision 10 backup readback' "$scratch/10" "$scratch/10/target" "$readback"
-run_case 'Revision 10 to 12 forward readback' "$scratch/12" "$scratch/12/target" "$readback"
+serial_case 'Revision 10 backup readback' "$scratch/10" "$history/10" "$readback"
+serial_case 'Revision 10 to 12 forward readback' "$scratch/12" "$history/12" "$readback"
 
 use_baseline 12 seed-12
-run_case 'Revision 12 seed' "$scratch/12" "$scratch/12/target" "$seed"
+serial_case 'Revision 12 seed' "$scratch/12" "$history/12" "$seed"
 test -s "$COMPAT_BASELINE_DATA.json"
-run_case 'Revision 12 same-build readback' "$scratch/12" "$scratch/12/target" "$readback"
+serial_case 'Revision 12 same-build readback' "$scratch/12" "$history/12" "$readback"
 cmp "$scratch/seed-10/storage-format" "$scratch/seed-12/storage-format"
-run_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$scratch/10/target" "$readback" \
+serial_case 'Revision 12 to 10 shared-marker downgrade' "$scratch/10" "$history/10" "$readback" \
   'recovery snapshot error: snapshot format version 24 is incompatible with this build, which reads version 23'
 
-build_historical 8 v0.2.1-edge.3
+build_historical 8 "$revision_8"
 use_baseline 8 seed-12
-run_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$scratch/12/target" "$marker"
+serial_case 'Revision 12 to 8 tiered marker refusal and regular-file comparison' "$scratch/12" "$history/12" "$marker"
 
-candidate_target="$scratch/candidate-target"
-build_server "$repo" "$candidate_target"
-candidate_version="$("$candidate_target/debug/iggy-server" --version)"
+rm -rf -- "$scratch/history-target"
+candidate_build="$(realpath -m "${CARGO_TARGET_DIR:-$scratch/candidate-target}")"
+candidate_target="$scratch/candidate"
+mkdir "$candidate_target"
+build_server "$repo" "$candidate_build"
+cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
+build_tests "$repo" "$candidate_build" "$candidate_target/integration"
+candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
 test -n "$candidate_wire"
 report "Candidate: $candidate_version, replica wire revision $candidate_wire"
 
-export AUDIT_OLD_SERVER="$scratch/10/target/debug/iggy-server"
+export AUDIT_OLD_SERVER="$history/10/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/10/core/server/config.toml"
-export AUDIT_NEW_SERVER="$scratch/12/target/debug/iggy-server"
+export AUDIT_NEW_SERVER="$history/12/iggy-server"
 export AUDIT_NEW_CONFIG="$scratch/12/core/server/config.toml"
-run_case 'Authenticated historical replica links' "$repo" "$candidate_target" "$links"
-run_case 'Revision 10 to 12 three-voter restart' "$repo" "$candidate_target" "$voters"
+candidate_case 'Authenticated historical replica links' "$links"
+candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
 
 launcher="$scratch/old-server"
 cat >"$launcher" <<'LAUNCHER'
@@ -199,58 +272,59 @@ exec "$AUDIT_OLD_SERVER" "$@"
 LAUNCHER
 chmod +x "$launcher"
 
-export AUDIT_OLD_SERVER="$scratch/8/target/debug/iggy-server"
+export AUDIT_OLD_SERVER="$history/8/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/8/core/server/config.toml"
-run_case 'Revision 8 to 12 bound-learner restart' "$repo" "$candidate_target" "$learner"
+candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
 
 use_baseline 10 seed-10
-run_case 'Revision 10 to candidate forward readback' "$repo" "$candidate_target" "$readback"
-run_case 'Read-only storage preflight' "$repo" "$candidate_target" "$preflight"
-export AUDIT_NEW_SERVER="$candidate_target/debug/iggy-server"
+candidate_case 'Revision 10 to candidate forward readback' "$readback"
+candidate_case 'Read-only storage preflight' "$preflight"
+export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
 export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
-run_case 'Revision 8 to candidate bound-learner restart' "$repo" "$candidate_target" "$learner"
-run_case 'Revision 8 to candidate checkpointed learner restart' "$repo" "$candidate_target" "$checkpointed_learner"
-run_case 'Revision 8 to candidate cancelled and expired grants' "$repo" "$candidate_target" "$refused_grants"
-export AUDIT_NEW_SERVER="$scratch/12/target/debug/iggy-server"
+candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
+candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
+candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
+export AUDIT_NEW_SERVER="$history/12/iggy-server"
 export AUDIT_NEW_CONFIG="$scratch/12/core/server/config.toml"
-run_case 'Revision 12 origin move with revision 8 shadow' "$repo" "$candidate_target" "$fixed_geo"
-run_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$repo" "$candidate_target" "$first_geo"
-run_case 'Revision 8 existing shadow staying at its original partition count' "$repo" "$candidate_target" "$existing_geo"
-export AUDIT_NEW_SERVER="$candidate_target/debug/iggy-server"
+candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
+candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
+candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
+export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
 export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
-export AUDIT_OLD_SERVER="$scratch/10/target/debug/iggy-server"
+export AUDIT_OLD_SERVER="$history/10/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/10/core/server/config.toml"
-run_case 'Revision 10 to candidate three-voter restart' "$repo" "$candidate_target" "$voters"
+candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
 
-export AUDIT_OLD_SERVER="$scratch/12/target/debug/iggy-server"
+export AUDIT_OLD_SERVER="$history/12/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
-run_case 'Candidate preflight and restart of stopped revision 12 voters' "$repo" "$candidate_target" \
+candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
   'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
-run_case 'Revision 12 to candidate interrupted partition move' "$repo" "$candidate_target" "$cut"
-run_case 'Revision 12 to candidate returning retired disk' "$repo" "$candidate_target" "$retired"
+candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
+candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
 export AUDIT_NEW_SERVER="$AUDIT_OLD_SERVER"
 export AUDIT_NEW_CONFIG="$AUDIT_OLD_CONFIG"
-run_case 'Revision 12 same-build interrupted partition move' "$repo" "$candidate_target" "$cut"
-export AUDIT_OLD_SERVER="$candidate_target/debug/iggy-server"
+candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
+export AUDIT_OLD_SERVER="$candidate_target/iggy-server"
 export AUDIT_OLD_CONFIG="$repo/core/server/config.toml"
-run_case 'Candidate shadow follows revision 12 origin growth' "$repo" "$candidate_target" "$growth_geo"
+candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
 
-export AUDIT_OLD_SERVER="$scratch/12/target/debug/iggy-server"
+export AUDIT_OLD_SERVER="$history/12/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
-export AUDIT_NEW_SERVER="$candidate_target/debug/iggy-server"
+export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
 export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
 AUDIT_OLD_REVISION=12 AUDIT_NEW_REVISION="$candidate_wire" \
-  run_case 'Authenticated revision 12 and candidate replica links' "$repo" "$candidate_target" "$links"
-export AUDIT_OLD_SERVER="$scratch/13/target/debug/iggy-server"
+  candidate_case 'Authenticated revision 12 and candidate replica links' "$links"
+export AUDIT_OLD_SERVER="$history/13/iggy-server"
 export AUDIT_OLD_CONFIG="$scratch/13/core/server/config.toml"
-run_case 'Revision 13 shadow follows candidate origin growth' "$repo" "$candidate_target" "$growth_geo"
-run_case 'Candidate origin move with revision 13 shadow' "$repo" "$candidate_target" "$fixed_geo"
-run_case 'Revision 13 shadow first adopting a grown candidate topic' "$repo" "$candidate_target" "$first_geo"
+candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
+candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
+candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
 AUDIT_OLD_REVISION=13 AUDIT_NEW_REVISION="$candidate_wire" \
-  run_case 'Authenticated previous-release and candidate replica links' "$repo" "$candidate_target" "$links"
-run_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
+  candidate_case 'Authenticated previous-release and candidate replica links' "$links"
+wait_for_cases
+serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
   "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
-run_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
+serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
   "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
 for case in \
   given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
@@ -260,8 +334,10 @@ for case in \
   given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_should_keep_partial_crossing \
   given_a_published_activation_when_every_voter_restarts_should_report_completion_to_an_original_retry \
   given_a_published_activation_when_unpublished_wal_tails_are_lost_should_recover_completion; do
-  run_case "$case" "$repo" "$candidate_target" "$activation::$case" "" active
+  candidate_case "$case" "$activation::$case" active
 done
+
+wait_for_cases
 
 if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
   echo "Incomplete scaling compatibility matrix: $passed_cases passed, $refused_cases expected refusals" >&2

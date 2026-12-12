@@ -139,7 +139,7 @@ public interface SystemClient {
 
     CompletableFuture<ClusterMutation> admitClusterNode(ClusterRequest.AdmitClusterNode request);
 
-    CompletableFuture<ClusterMutation> cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request);
+    CompletableFuture<ClusterMutation> cancelClusterOperation(ClusterRequest.CancelClusterOperation request);
 
     CompletableFuture<ClusterMutation> moveClusterPartition(ClusterRequest.MoveClusterPartition request);
 

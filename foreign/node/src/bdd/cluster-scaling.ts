@@ -92,7 +92,7 @@ Then('the active operation should show maintenance on node 1', async function (t
 });
 
 When('I cancel the maintenance operation', async function (this: ClusterWorld) {
-  const result = await this.client.cluster.cancelClusterAdmission({
+  const result = await this.client.cluster.cancelClusterOperation({
     requestId: generateClusterRequestId(), expectedRevision: this.mutation.revision, operationId: this.mutation.operationId
   });
   assert.equal(result.operationId, this.mutation.operationId);

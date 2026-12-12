@@ -2793,7 +2793,7 @@ class IggyClient:
             `ValueError`: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
             `IggyError`: If the server refuses the admission or the request fails.
         """
-    def cancel_cluster_admission(
+    def cancel_cluster_operation(
         self,
         request_id: builtins.str,
         expected_revision: builtins.int,

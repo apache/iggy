@@ -58,7 +58,7 @@ type Client interface {
 	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
 	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
 	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
-	CancelClusterAdmission(ctx context.Context, request CancelClusterAdmission) (*ClusterMutation, error)
+	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
 	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
 	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
 	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)

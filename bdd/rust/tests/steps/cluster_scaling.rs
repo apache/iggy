@@ -155,7 +155,7 @@ async fn cancel(world: &mut ScalingContext) -> Result<(), IggyError> {
     let receipt = world.mutation();
     let cancelled = world
         .client()
-        .cancel_cluster_admission(&CancelClusterAdmission {
+        .cancel_cluster_operation(&CancelClusterOperation {
             request_id: ClusterRequestId::generate()?,
             expected_revision: receipt.revision,
             operation_id: receipt.operation_id,

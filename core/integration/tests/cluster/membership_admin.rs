@@ -465,7 +465,7 @@ async fn admitted_learner_follows_metadata(harness: &mut TestHarness, checkpoint
         .node_mut(node)
         .remove_env("IGGY_CLUSTER_JOIN_SECRET");
     let cancelled = root
-        .cancel_cluster_admission(&CancelClusterAdmission {
+        .cancel_cluster_operation(&CancelClusterOperation {
             expected_revision: second.revision,
             operation_id: second.operation_id,
             request_id: ClusterRequestId::generate().expect("request id"),
@@ -901,7 +901,7 @@ async fn given_cancelled_and_expired_grants_when_restarting_on_another_build_sho
             .expect("admit the joiner");
         assert_eq!(committed.node_id.get(), slot);
         if expected == ClusterOperationState::Cancelled {
-            root.cancel_cluster_admission(&CancelClusterAdmission {
+            root.cancel_cluster_operation(&CancelClusterOperation {
                 expected_revision: committed.revision,
                 operation_id: committed.operation_id,
                 request_id: ClusterRequestId::generate().expect("cancellation id"),

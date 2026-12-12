@@ -141,13 +141,13 @@ func (request AdmitClusterNode) MarshalBinary() ([]byte, error) {
 	return binary.LittleEndian.AppendUint64(body, request.ExpiresAtUS), nil
 }
 
-type CancelClusterAdmission struct {
+type CancelClusterOperation struct {
 	RequestID        ClusterRequestID
 	ExpectedRevision uint64
 	OperationID      uint64
 }
 
-func (request CancelClusterAdmission) MarshalBinary() ([]byte, error) {
+func (request CancelClusterOperation) MarshalBinary() ([]byte, error) {
 	body, err := clusterHeader(request.RequestID, request.ExpectedRevision, 2)
 	if err != nil {
 		return nil, err

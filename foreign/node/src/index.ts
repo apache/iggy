@@ -129,10 +129,12 @@ export {
 export { ProtocolFrameError } from './client/client.frame.js';
 export { VsrEvictionError } from './wire/vsr/reply.js';
 export type { PartitionContext } from './wire/vsr/header.js';
-export { deriveJoinGrantVerifier, generateJoinGrantSecret, generateClusterRequestId } from './wire/cluster/join-grant.js';
+export {
+  JoinGrantSecret, deriveJoinGrantVerifier, generateJoinGrantSecret, generateClusterRequestId
+} from './wire/cluster/join-grant.js';
 export type {
   ClusterMembers, ClusterMember, ClusterNodeEndpoint, ClusterOperation, ClusterMutation,
   ClusterOperationSelector, GetClusterOperation, ClusterRequest, AdmitClusterNode,
-  CancelClusterAdmission, MoveClusterPartition, EvacuateClusterNode, RedistributeClusterNodes,
+  CancelClusterOperation, MoveClusterPartition, EvacuateClusterNode, RedistributeClusterNodes,
   ReplaceClusterNode, MaintainClusterNode, PromoteMetadataVoters, RemoveMetadataVoter, ActivateRelease
 } from './wire/cluster/index.js';

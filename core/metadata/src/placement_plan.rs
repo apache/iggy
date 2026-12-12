@@ -72,7 +72,7 @@ pub enum PlacementPlan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlacementWalk {
     cursor: Option<GroupPosition>,
-    feasibility_key: Option<(u64, u32, u8)>,
+    feasibility_key: Option<FeasibilityKey>,
     feasible: bool,
     next_layout: u32,
     /// Where an in-progress bounded final-layout feasibility scan resumes.
@@ -571,12 +571,17 @@ fn plan_move(
     }
     let copies = inner.copies_per_node(record.static_roster);
     let reserved = reserved_copies(inner);
-    let excluded = inner.cluster.leaving_nodes()
-        | inner.cluster.maintained_nodes()
-        | inner.cluster.retired_static_slots();
+    let leaving_nodes = inner.cluster.leaving_nodes();
+    let excluded =
+        leaving_nodes | inner.cluster.maintained_nodes() | inner.cluster.retired_static_slots();
     let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
     if let Some(leaving) = record.kind.leaving_node() {
-        let feasibility_key = (inner.placement_index.layout_revision, eligible, leaving);
+        let feasibility_key = FeasibilityKey {
+            layout_revision: inner.placement_index.layout_revision,
+            eligible,
+            leaving_nodes,
+            leaving,
+        };
         if walk.feasibility_key != Some(feasibility_key) {
             walk.feasibility_key = Some(feasibility_key);
             walk.next_layout = 0;
@@ -587,8 +592,7 @@ fn plan_move(
             match check_final_layout_feasibility(
                 inner,
                 record,
-                leaving,
-                eligible,
+                feasibility_key,
                 &context.racks,
                 walk,
                 limit,
@@ -641,6 +645,14 @@ fn plan_move(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FeasibilityKey {
+    layout_revision: u64,
+    eligible: u32,
+    leaving_nodes: u32,
+    leaving: u8,
+}
+
 enum Feasibility {
     Feasible,
     Walking,
@@ -655,12 +667,17 @@ enum Feasibility {
 fn check_final_layout_feasibility(
     inner: &StreamsInner,
     record: &PlacementRecord,
-    leaving: u8,
-    eligible: u32,
+    key: FeasibilityKey,
     racks: &[Option<u32>],
     walk: &mut PlacementWalk,
     limit: usize,
 ) -> Feasibility {
+    let FeasibilityKey {
+        eligible,
+        leaving_nodes,
+        leaving,
+        ..
+    } = key;
     let target_pool = match &record.kind {
         PlacementKind::Evacuate { .. } => eligible,
         PlacementKind::Replace { spare, .. } => eligible & node_mask(&[*spare]),
@@ -672,6 +689,9 @@ fn check_final_layout_feasibility(
     let has_destination = |members: u32| {
         if members & leaving_bit == 0 {
             return true;
+        }
+        if (eligible & !members).count_ones() < (members & leaving_nodes).count_ones() {
+            return false;
         }
         let candidates = target_pool & !members;
         if candidates == 0 || racks.iter().all(Option::is_none) {
@@ -1525,6 +1545,32 @@ mod tests {
             0
         );
         assert_eq!(inner.cluster.placement(20).unwrap().moves_started, 1);
+    }
+
+    #[test]
+    fn given_concurrent_evacuations_when_sharing_one_spare_should_block_before_any_move() {
+        let mut inner = movable();
+        partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[0]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 0 });
+        start(&mut inner, 21, WireClusterAction::EvacuateNode { node: 1 });
+        for (operation, node) in [(20, 0), (21, 1)] {
+            let record = inner.cluster.placement(operation).unwrap();
+            assert_eq!(
+                plan(&inner, record, &context(0b1111)),
+                PlacementPlan::Blocked(blocked(
+                    WireClusterBlocker::NoEligibleDestination,
+                    Some(namespace(1)),
+                    Some(node),
+                )),
+            );
+        }
+        inner.cluster.cancel_placement(21, 22).unwrap();
+        let record = inner.cluster.placement(20).unwrap();
+        assert!(matches!(
+            plan(&inner, record, &context(0b1111)),
+            PlacementPlan::Step(_)
+        ));
     }
 
     #[test]

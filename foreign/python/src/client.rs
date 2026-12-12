@@ -46,7 +46,7 @@ use crate::cluster::{
     ClusterIdentity as PyClusterIdentity, ClusterMembers as PyClusterMembers,
     ClusterMetadata as PyClusterMetadata, ClusterMutation as PyClusterMutation,
     ClusterNodeEndpoint as PyClusterNodeEndpoint, ClusterOperation as PyClusterOperation,
-    build_activate_release, build_admit_cluster_node, build_cancel_cluster_admission,
+    build_activate_release, build_admit_cluster_node, build_cancel_cluster_operation,
     build_evacuate_cluster_node, build_maintain_cluster_node, build_move_cluster_partition,
     build_promote_metadata_voters, build_redistribute_cluster_nodes, build_remove_metadata_voter,
     build_replace_cluster_node, resolve_operation_selector,
@@ -884,7 +884,7 @@ impl IggyClient {
     ///     `ValueError`: If `request_id` is invalid.
     ///     `IggyError`: If the server refuses the cancellation or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
-    fn cancel_cluster_admission<'a>(
+    fn cancel_cluster_operation<'a>(
         &self,
         py: Python<'a>,
         request_id: &str,
@@ -892,11 +892,11 @@ impl IggyClient {
         operation_id: u64,
     ) -> PyResult<Bound<'a, PyAny>> {
         let cancellation =
-            build_cancel_cluster_admission(request_id, expected_revision, operation_id)?;
+            build_cancel_cluster_operation(request_id, expected_revision, operation_id)?;
         let inner = self.inner.clone();
 
         cluster_mutation(py, async move {
-            inner.cancel_cluster_admission(&cancellation).await
+            inner.cancel_cluster_operation(&cancellation).await
         })
     }
 

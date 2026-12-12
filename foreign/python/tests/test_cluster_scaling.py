@@ -123,7 +123,7 @@ def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     with pytest.raises(ValueError):
         client.move_cluster_partition(request_id, 0, 3, 4, 5, [1, 32], 1)
     with pytest.raises(OverflowError):
-        client.cancel_cluster_admission(request_id, U64_MAX + 1, 1)
+        client.cancel_cluster_operation(request_id, U64_MAX + 1, 1)
     with pytest.raises(IggyError):
         client.get_cluster_members_page(cursor="invalid")
     with pytest.raises(ValueError):
@@ -168,7 +168,7 @@ async def test_given_stale_revision_when_mutating_should_preserve_membership(
         client.admit_cluster_node(*request(), endpoint, verifier, 1 << 63, 31),
         requires_cluster,
     )
-    await assert_refused(client.cancel_cluster_admission(*request(), U64_MAX))
+    await assert_refused(client.cancel_cluster_operation(*request(), U64_MAX))
     await assert_refused(
         client.move_cluster_partition(*request(), 3, 4, 5, [31, 1, 2], 31)
     )

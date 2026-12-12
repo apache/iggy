@@ -841,14 +841,14 @@ Json AdmitClusterNode(const ClientCall &call, Args &args) {
         Sdk([&](ffi::ErrorInfo &info) { return call.client.admit_cluster_node(std::move(request), info); }));
 }
 
-Json CancelClusterAdmission(const ClientCall &call, Args &args) {
-    ffi::CancelClusterAdmission request{};
+Json CancelClusterOperation(const ClientCall &call, Args &args) {
+    ffi::CancelClusterOperation request{};
     request.request_id        = Text(args.Required("request_id"), "request_id");
     request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
     request.operation_id      = WireUnsigned(args.Required("operation_id"), "operation_id");
     args.Finish();
     return ClusterJson(
-        Sdk([&](ffi::ErrorInfo &info) { return call.client.cancel_cluster_admission(std::move(request), info); }));
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.cancel_cluster_operation(std::move(request), info); }));
 }
 
 Json MoveClusterPartition(const ClientCall &call, Args &args) {
@@ -992,7 +992,7 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"get_cluster_members_page", GetClusterMembersPage},
         {"get_cluster_operation", GetClusterOperation},
         {"admit_cluster_node", AdmitClusterNode},
-        {"cancel_cluster_admission", CancelClusterAdmission},
+        {"cancel_cluster_operation", CancelClusterOperation},
         {"move_cluster_partition", MoveClusterPartition},
         {"evacuate_cluster_node", EvacuateClusterNode},
         {"redistribute_cluster_nodes", RedistributeClusterNodes},

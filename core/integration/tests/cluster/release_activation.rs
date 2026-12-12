@@ -1221,12 +1221,12 @@ async fn cancel_activation(
             .get_cluster_members_page(&PageQuery::default())
             .await?
             .revision;
-        let request = CancelClusterAdmission {
+        let request = CancelClusterOperation {
             request_id: ClusterRequestId::generate()?,
             expected_revision,
             operation_id,
         };
-        match client.cancel_cluster_admission(&request).await {
+        match client.cancel_cluster_operation(&request).await {
             Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
                 sleep(POLL_INTERVAL).await;
             }

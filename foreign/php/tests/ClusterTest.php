@@ -47,7 +47,15 @@ final class ClusterTest extends TestCase
                 \Iggy\Client::deriveJoinGrantVerifier($case['cluster_id_hex'], $fixture['secret_hex']),
             );
         }
-        self::assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', \Iggy\Client::generateJoinGrantSecret());
+        $secret = \Iggy\Client::generateJoinGrantSecret();
+        self::assertSame('JoinGrantSecret(<redacted>)', (string) $secret);
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $secret->exposeHex());
+        self::assertStringNotContainsString($secret->exposeHex(), print_r($secret, true));
+        $id = \Iggy\Client::generateClusterRequestId();
+        self::assertSame(
+            \Iggy\Client::deriveJoinGrantVerifier($id, $secret->exposeHex()),
+            \Iggy\Client::deriveJoinGrantVerifier($id, $secret),
+        );
         self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', \Iggy\Client::generateClusterRequestId());
     }
 

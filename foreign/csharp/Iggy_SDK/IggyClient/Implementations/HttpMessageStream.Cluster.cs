@@ -29,7 +29,7 @@ public partial class HttpMessageStream
         ManageClusterAsync("/cluster/members", request, token);
 
     /// <inheritdoc />
-    public Task<ClusterMutation> CancelClusterAdmissionAsync(CancelClusterAdmission request, CancellationToken token = default) =>
+    public Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default) =>
         ManageClusterAsync($"/cluster/operations/{request.OperationId}/cancel", request, token);
 
     /// <inheritdoc />

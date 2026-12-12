@@ -648,7 +648,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		return result(connectionInfoResult{ServerAddress: info.ServerAddress})
 	case "get_cluster_identity", "get_cluster_members_page", "get_cluster_operation",
 		"admit_cluster_node",
-		"cancel_cluster_admission",
+		"cancel_cluster_operation",
 		"move_cluster_partition",
 		"evacuate_cluster_node",
 		"redistribute_cluster_nodes",

@@ -132,7 +132,7 @@ async fn given_cluster_changes_when_called_should_forward_the_payload_and_return
             }),
         ),
         (
-            "cancel_cluster_admission",
+            "cancel_cluster_operation",
             "operations/9223372036854775808/cancel",
             json!({"operation_id":"9223372036854775808"}),
         ),
@@ -185,7 +185,7 @@ async fn given_cluster_changes_when_called_should_forward_the_payload_and_return
             let removed = args.as_object_mut().unwrap().remove("expires_at_us");
             assert!(removed.is_some());
             args["expires_at"] = json!(1_700_000_060_000_000_u64);
-        } else if method == "cancel_cluster_admission" {
+        } else if method == "cancel_cluster_operation" {
             assert!(
                 args.as_object_mut()
                     .unwrap()

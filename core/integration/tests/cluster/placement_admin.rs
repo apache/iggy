@@ -254,13 +254,13 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         &IggyError::ClusterRevisionChanged,
     );
 
-    let cancellation = CancelClusterAdmission {
+    let cancellation = CancelClusterOperation {
         request_id: ClusterRequestId::generate().expect("request id"),
         expected_revision: opened.revision,
         operation_id: opened.operation_id,
     };
     relogged
-        .cancel_cluster_admission(&cancellation)
+        .cancel_cluster_operation(&cancellation)
         .await
         .expect("root closes the window");
     let closed = relogged
@@ -274,7 +274,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
     assert!(!closed.placement.expect("a placement status").cancellable);
     assert_code(
         relogged
-            .cancel_cluster_admission(&CancelClusterAdmission {
+            .cancel_cluster_operation(&CancelClusterOperation {
                 request_id: ClusterRequestId::generate().expect("request id"),
                 expected_revision: closed.revision,
                 ..cancellation
@@ -752,13 +752,13 @@ async fn given_competing_maintenance_windows_when_retrying_should_reassess_each_
             matches!(placement.stop, Some(ClusterNodeStop::Assessed { safe: false, revision, .. }) if revision == other.revision)
         );
     }
-    let cancellation = CancelClusterAdmission {
+    let cancellation = CancelClusterOperation {
         request_id: ClusterRequestId::generate().unwrap(),
         expected_revision: other.revision,
         operation_id: other.operation_id,
     };
     let closed = second
-        .cancel_cluster_admission(&cancellation)
+        .cancel_cluster_operation(&cancellation)
         .await
         .unwrap();
     await_assessment(harness, opened.operation_id, None, true).await;
@@ -766,7 +766,7 @@ async fn given_competing_maintenance_windows_when_retrying_should_reassess_each_
     harness.restart_cluster().await.unwrap();
     let recovered = harness.tcp_root_client().await.unwrap();
     let receipt = recovered
-        .cancel_cluster_admission(&cancellation)
+        .cancel_cluster_operation(&cancellation)
         .await
         .unwrap();
     assert!(receipt.existing);

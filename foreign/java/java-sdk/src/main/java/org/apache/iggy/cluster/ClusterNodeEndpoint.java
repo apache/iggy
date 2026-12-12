@@ -21,10 +21,10 @@ package org.apache.iggy.cluster;
 
 public record ClusterNodeEndpoint(String name, String ip, int tcp, int quic, int http, int websocket, int replica) {
     public ClusterNodeEndpoint {
-        ClusterRequest.name(name);
-        ClusterRequest.name(ip);
+        ClusterRequestValidation.name(name);
+        ClusterRequestValidation.name(ip);
         for (int port : new int[] {tcp, quic, http, websocket, replica}) {
-            ClusterRequest.check(port >= 0 && port <= 65535);
+            ClusterRequestValidation.check(port >= 0 && port <= 65535);
         }
     }
 }

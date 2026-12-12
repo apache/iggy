@@ -303,7 +303,7 @@ async fn given_a_valid_evacuation_when_capacity_disappears_should_retain_progres
         let client = &client;
         async move {
             client
-                .cancel_cluster_admission(&CancelClusterAdmission {
+                .cancel_cluster_operation(&CancelClusterOperation {
                     request_id,
                     expected_revision,
                     operation_id: window.operation_id,

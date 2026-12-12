@@ -764,6 +764,18 @@ jobs:
           files: reports/cpp-coverage.lcov
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  warm-scaling-cache:
+    name: Warm scaling compatibility cache
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    permissions:
+      contents: read
+      issues: read
+    uses: ./.github/workflows/_rust.yml
+    with:
+      plan: '{"checks":[{"component":"rust-scaling-compat","task":"test-scaling-compat"}]}'
+      warm-scaling-cache: true
+
   warm-cache-macos:
     name: Warm macOS cache
     needs: detect

@@ -31,7 +31,7 @@ public sealed partial class TcpMessageStream
         ManageClusterAsync(request, token);
 
     /// <inheritdoc />
-    public Task<ClusterMutation> CancelClusterAdmissionAsync(CancelClusterAdmission request, CancellationToken token = default) =>
+    public Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default) =>
         ManageClusterAsync(request, token);
 
     /// <inheritdoc />

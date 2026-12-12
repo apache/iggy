@@ -134,7 +134,7 @@ public class ClusterScalingSteps {
     @When("I cancel the maintenance operation")
     public void cancel() {
         var result = client.system()
-                .cancelClusterAdmission(new ClusterRequest.CancelClusterAdmission(
+                .cancelClusterOperation(new ClusterRequest.CancelClusterOperation(
                         ClusterRequestId.generate(), mutation.revision(), mutation.operationId()));
         assertEquals(mutation.operationId(), result.operationId());
     }

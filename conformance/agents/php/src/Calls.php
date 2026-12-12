@@ -338,12 +338,12 @@ final readonly class ClientMethods
         ));
     }
 
-    public function cancelClusterAdmission(
+    public function cancelClusterOperation(
         string $request_id,
         string $expected_revision,
         string $operation_id,
     ): array {
-        return cluster_view($this->client->cancelClusterAdmission(
+        return cluster_view($this->client->cancelClusterOperation(
             $request_id,
             $expected_revision,
             $operation_id,

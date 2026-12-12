@@ -111,8 +111,8 @@ public class ClusterScalingSteps(TestContext context)
     [When("I cancel the maintenance operation")]
     public async Task Cancel()
     {
-        var result = await context.IggyClient.CancelClusterAdmissionAsync(
-            new CancelClusterAdmission(ClusterRequest.NewRequestId(), _receipt.Revision, _receipt.OperationId));
+        var result = await context.IggyClient.CancelClusterOperationAsync(
+            new CancelClusterOperation(ClusterRequest.NewRequestId(), _receipt.Revision, _receipt.OperationId));
         result.OperationId.ShouldBe(_receipt.OperationId);
     }
 

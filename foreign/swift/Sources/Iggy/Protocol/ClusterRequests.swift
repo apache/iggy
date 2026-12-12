@@ -17,7 +17,7 @@
 
 enum ClusterAction: Sendable {
     case admitClusterNode(requestedSlot: UInt8?, endpoint: ClusterNodeEndpoint, rack: String?, grantVerifier: [UInt8], expiresAt: UInt64)
-    case cancelClusterAdmission(operationID: UInt64)
+    case cancelClusterOperation(operationID: UInt64)
     case moveClusterPartition(streamID: UInt32, topicID: UInt32, partitionID: UInt32, targetNodes: [UInt8], primaryNode: UInt8)
     case evacuateClusterNode(nodeID: UInt8)
     case redistributeClusterNodes(nodeIDs: [UInt8])
@@ -74,7 +74,7 @@ extension Requests {
             guard grantVerifier.count == 32 else { throw IggyError(.invalidFormat) }
             writer.write(grantVerifier)
             writer.write(expiresAt)
-        case .cancelClusterAdmission(let operationID):
+        case .cancelClusterOperation(let operationID):
             writer.write(UInt8(2))
             writer.write(operationID)
         case .moveClusterPartition(let streamID, let topicID, let partitionID, let targetNodes, let primaryNode):

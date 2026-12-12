@@ -143,7 +143,7 @@ def cancel(cluster_client, maintenance):
     _, receipt = maintenance
 
     async def cancel_operation():
-        return await cluster_client.cancel_cluster_admission(
+        return await cluster_client.cancel_cluster_operation(
             generate_cluster_request_id(), receipt.revision, receipt.operation_id
         )
 

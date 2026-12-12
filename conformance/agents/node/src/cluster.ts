@@ -98,9 +98,9 @@ export const clusterMethods: Record<string, Method> = {
       rack: optional(args.rack, text), grantVerifier: hex(args.grant_verifier), expiresAt: u64(args.expires_at_us)
     }))
   },
-  cancel_cluster_admission: {
+  cancel_cluster_operation: {
     args: [...REQUEST, 'operation_id'],
-    run: async ({ client, args }) => clusterView(await client.cluster.cancelClusterAdmission({
+    run: async ({ client, args }) => clusterView(await client.cluster.cancelClusterOperation({
       ...request(args), operationId: u64(args.operation_id)
     }))
   },

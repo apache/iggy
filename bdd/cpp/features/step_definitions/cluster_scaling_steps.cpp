@@ -109,7 +109,7 @@ THEN("^the active operation should show maintenance on node 1$") {
 
 WHEN("^I cancel the maintenance operation$") {
     cucumber::ScenarioScope<ClusterContext> context;
-    const auto receipt = context->client->CancelClusterAdmission(
+    const auto receipt = context->client->CancelClusterOperation(
         {iggy::GenerateClusterRequestId(), context->receipt.revision, context->receipt.operation_id});
     EXPECT_EQ(receipt.operation_id, context->receipt.operation_id);
 }

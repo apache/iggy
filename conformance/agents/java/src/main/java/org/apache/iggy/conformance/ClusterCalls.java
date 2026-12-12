@@ -92,7 +92,7 @@ final class ClusterCalls {
         String[] fields = switch (method) {
             case "admit_cluster_node" ->
                 new String[] {"requested_slot", "endpoint", "rack", "grant_verifier", "expires_at_us"};
-            case "cancel_cluster_admission" -> new String[] {"operation_id"};
+            case "cancel_cluster_operation" -> new String[] {"operation_id"};
             case "move_cluster_partition" ->
                 new String[] {"stream_id", "topic_id", "partition_id", "target_nodes", "primary_node"};
             case "evacuate_cluster_node", "maintain_cluster_node" -> new String[] {"node_id"};
@@ -119,8 +119,8 @@ final class ClusterCalls {
                         args.optionalText("rack"),
                         args.text("grant_verifier"),
                         Args.u64(args.required("expires_at_us"), "expires_at_us"))));
-            case "cancel_cluster_admission" ->
-                call.await(() -> client.cancelClusterAdmission(new ClusterRequest.CancelClusterAdmission(
+            case "cancel_cluster_operation" ->
+                call.await(() -> client.cancelClusterOperation(new ClusterRequest.CancelClusterOperation(
                         request, revision, Args.u64(args.required("operation_id"), "operation_id"))));
             case "move_cluster_partition" ->
                 call.await(() -> client.moveClusterPartition(new ClusterRequest.MoveClusterPartition(

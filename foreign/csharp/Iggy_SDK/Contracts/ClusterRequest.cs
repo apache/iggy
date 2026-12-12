@@ -49,7 +49,7 @@ public sealed record AdmitClusterNode(UInt128 RequestId, ulong ExpectedRevision,
 }
 
 /// <summary>Cancel a cluster operation while its current phase permits cancellation.</summary>
-public sealed record CancelClusterAdmission(UInt128 RequestId, ulong ExpectedRevision,
+public sealed record CancelClusterOperation(UInt128 RequestId, ulong ExpectedRevision,
     [property: JsonIgnore] ulong OperationId) : ClusterRequest(RequestId, ExpectedRevision);
 
 /// <summary>Move a partition to an ordered voter set.</summary>

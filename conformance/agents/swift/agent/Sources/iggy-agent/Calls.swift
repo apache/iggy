@@ -300,12 +300,12 @@ extension Agent {
                 requestID: requestID, expectedRevision: expectedRevision,
                 requestedSlot: requestedSlot, endpoint: endpoint, rack: rack, grantVerifier: grantVerifier.bytes, expiresAt: expiresAt
             ).canonical()
-        case "cancel_cluster_admission":
+        case "cancel_cluster_operation":
             let requestID = try args.clusterRequestID()
             let expectedRevision: UInt64 = try args.required("expected_revision")
             let operationID: UInt64 = try args.required("operation_id")
             try args.finish()
-            return try await client.cancelClusterAdmission(
+            return try await client.cancelClusterOperation(
                 requestID: requestID, expectedRevision: expectedRevision,
                 operationID: operationID
             ).canonical()

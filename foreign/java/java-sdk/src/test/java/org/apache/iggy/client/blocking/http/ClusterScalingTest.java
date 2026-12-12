@@ -152,7 +152,7 @@ class ClusterScalingTest {
                         Optional.of("rack-z"),
                         verifier,
                         BigInteger.valueOf(1_700_000_060_000_000L)));
-        mutation("cancel", new ClusterRequest.CancelClusterAdmission(REQUEST, REVISION, HIGH));
+        mutation("cancel", new ClusterRequest.CancelClusterOperation(REQUEST, REVISION, HIGH));
         mutation(
                 "move_partition",
                 new ClusterRequest.MoveClusterPartition(REQUEST, REVISION, 3, 4, 5, List.of(31, 1, 2), 31));

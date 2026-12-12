@@ -79,6 +79,7 @@ fn given_a_grown_metadata_group_when_admitting_a_membership_change_should_name_t
         .borrow_mut()
         .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
         .expect("register");
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
     metadata.set_static_roster(3);
     let request = ManageClusterRequest {
         request_id: 4,
@@ -104,6 +105,57 @@ fn given_a_grown_metadata_group_when_admitting_a_membership_change_should_name_t
 }
 
 #[test]
+fn given_no_manage_servers_when_preparing_cluster_actions_should_deny_before_checking_state() {
+    let metadata = placement_metadata();
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(4, 42, [0x5a; 32], register_reply(4, 1))
+        .unwrap();
+    metadata.set_pinned_slots(Some(0b111));
+    let pending = metadata
+        .prepare_request(placement_request(1, "pending", 1))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &pending);
+    for action in [
+        WireClusterAction::MovePartition(WireMovePartition {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            target_nodes: vec![0, 1, 3],
+            primary_node: 3,
+        }),
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+        WireClusterAction::CancelAdmission { operation_id: 12 },
+    ] {
+        let request = ManageClusterRequest {
+            request_id: 4,
+            expected_revision: 10,
+            action,
+        };
+        let result = metadata.prepare_request(pat_request(
+            4,
+            1,
+            Operation::ManageCluster,
+            &request.to_bytes(),
+        ));
+        assert!(
+            matches!(result, Err(IggyError::Unauthorized)),
+            "{:?} returned {:?}",
+            request.action,
+            result.err()
+        );
+    }
+}
+
+#[test]
 fn given_pinned_voter_certificates_when_promoting_an_unpinned_slot_should_refuse() {
     let consensus = VsrConsensus::new(
         1,
@@ -121,6 +173,7 @@ fn given_pinned_voter_certificates_when_promoting_an_unpinned_slot_should_refuse
         .borrow_mut()
         .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
         .expect("register");
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
     metadata.set_pinned_slots(Some(0b1_0111));
     let promote = |request_id: u64, nodes: Vec<u8>| {
         let request = ManageClusterRequest {
@@ -735,6 +788,7 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
         action: WireClusterAction::CancelAdmission { operation_id: 12 },
     };
     let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
 
     let prepare = metadata
         .prepare_request(pat_request(

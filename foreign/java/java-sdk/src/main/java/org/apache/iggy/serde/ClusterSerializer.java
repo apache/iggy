@@ -77,7 +77,7 @@ public final class ClusterSerializer {
     private static void action(ByteBuf body, ClusterRequest request) {
         if (request instanceof ClusterRequest.AdmitClusterNode admission) {
             admit(body.writeByte(1), admission);
-        } else if (request instanceof ClusterRequest.CancelClusterAdmission cancel) {
+        } else if (request instanceof ClusterRequest.CancelClusterOperation cancel) {
             body.writeByte(2).writeLongLE(cancel.operationId().longValue());
         } else if (request instanceof ClusterRequest.MoveClusterPartition move) {
             body.writeByte(3)

@@ -152,7 +152,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			RequestedSlot: args.RequestedSlot, Endpoint: args.Endpoint, Rack: args.Rack, GrantVerifier: verifier, ExpiresAtUS: uint64(args.ExpiresAtUS),
 		}))
-	case "cancel_cluster_admission":
+	case "cancel_cluster_operation":
 		var args struct {
 			clusterMutationArgs
 			OperationID wireU64 `json:"operation_id"`
@@ -164,7 +164,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.CancelClusterAdmission(ctx, iggcon.CancelClusterAdmission{
+		return clusterMutationView(cli.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			OperationID: uint64(args.OperationID),
 		}))

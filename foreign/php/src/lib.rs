@@ -123,6 +123,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<IggyClient>()
         .class::<ConnectionInfo>()
         .class::<ClusterIdentity>()
+        .class::<cluster::JoinGrantSecret>()
         .class::<cluster::ClusterNodeEndpoint>()
         .class::<cluster::ClusterObservation>()
         .class::<cluster::MemberObservation>()

@@ -24,7 +24,7 @@ from replies import Failure, SdkObject, sdk_call
 
 MUTATIONS = {
     "admit_cluster_node",
-    "cancel_cluster_admission",
+    "cancel_cluster_operation",
     "move_cluster_partition",
     "evacuate_cluster_node",
     "redistribute_cluster_nodes",
@@ -43,7 +43,7 @@ async def mutate(
         kw["expires_at_us"] = args.u64(kw["expires_at_us"])
         with sdk_call():
             kw["endpoint"] = iggy.ClusterNodeEndpoint(**kw["endpoint"])
-    elif method == "cancel_cluster_admission":
+    elif method == "cancel_cluster_operation":
         kw["operation_id"] = args.u64(kw["operation_id"])
     mutation = await getattr(client, method)(
         request_id=request_id, expected_revision=args.u64(expected_revision), **kw

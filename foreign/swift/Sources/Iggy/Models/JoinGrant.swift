@@ -15,15 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
+public struct JoinGrantSecret: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    fileprivate let bytes: [UInt8]
+
+    public var description: String { "JoinGrantSecret(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+
+    public func exposeBytes() -> [UInt8] { bytes }
+}
+
 public enum JoinGrant {
     private static let iv: [UInt32] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ]
     private static let permutation = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
 
-    public static func generateSecret() -> [UInt8] {
+    public static func generateSecret() -> JoinGrantSecret {
         var generator = SystemRandomNumberGenerator()
-        return (0..<32).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
+        return JoinGrantSecret(bytes: (0..<32).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    }
+
+    public static func deriveJoinGrantVerifier(clusterID: UInt128Value, secret: JoinGrantSecret) throws -> [UInt8] {
+        try deriveJoinGrantVerifier(clusterID: clusterID, secret: secret.bytes)
     }
 
     public static func deriveJoinGrantVerifier(clusterID: UInt128Value, secret: [UInt8]) throws -> [UInt8] {

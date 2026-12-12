@@ -93,7 +93,7 @@ impl CliCommand for CancelClusterAdmissionCmd {
             );
         }
         let committed = client
-            .cancel_cluster_admission(&CancelClusterAdmission {
+            .cancel_cluster_operation(&CancelClusterAdmission {
                 request_id,
                 expected_revision,
                 operation_id: self.operation_id,

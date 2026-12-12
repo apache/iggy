@@ -308,7 +308,7 @@ internal sealed record ClusterEndpointArgs(string Name, string Ip, ushort Replic
 internal sealed record AdmitClusterNodeArgs(string RequestId, ulong ExpectedRevision, ClusterEndpointArgs Endpoint,
     string GrantVerifier, ulong ExpiresAtUs, byte? RequestedSlot = null, string? Rack = null);
 
-internal sealed record CancelClusterAdmissionArgs(string RequestId, ulong ExpectedRevision, ulong OperationId);
+internal sealed record CancelClusterOperationArgs(string RequestId, ulong ExpectedRevision, ulong OperationId);
 
 internal sealed record NoArgs;
 

@@ -100,7 +100,7 @@ public interface SystemClient {
 
     ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request);
 
-    ClusterMutation cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request);
+    ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request);
 
     ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request);
 

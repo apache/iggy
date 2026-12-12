@@ -44,6 +44,16 @@ struct ClusterScalingTests {
         #expect(throws: IggyError.self) { try Responses.partitionRoute(golden.bytes("response.partition_route")[...], byEpoch: true) }
     }
 
+    @Test func generatedGrantRedactsItsBytes() throws {
+        let secret = JoinGrant.generateSecret()
+        #expect(String(describing: secret) == "JoinGrantSecret(<redacted>)")
+        #expect(String(reflecting: secret) == "JoinGrantSecret(<redacted>)")
+        #expect(Mirror(reflecting: secret).children.isEmpty)
+        #expect(secret.exposeBytes().count == 32)
+        let verifier = try JoinGrant.deriveJoinGrantVerifier(clusterID: id, secret: secret)
+        #expect(try JoinGrant.deriveJoinGrantVerifier(clusterID: id, secret: secret.exposeBytes()) == verifier)
+    }
+
     @Test func grantsAndActions() throws {
         let secret = Array(UInt8(0)..<32)
         for cluster in [UInt128Value(7), id] {
@@ -53,7 +63,7 @@ struct ClusterScalingTests {
         let endpoint = ClusterNodeEndpoint(name: "joiner-31", ip: "10.0.0.31", tcp: 8090, quic: 8080, http: 3000, websocket: 8092, replica: 8091)
         let actions: [(String, ClusterAction)] = [
             ("admit", .admitClusterNode(requestedSlot: 31, endpoint: endpoint, rack: "rack-z", grantVerifier: verifier, expiresAt: 1_700_000_060_000_000)),
-            ("cancel", .cancelClusterAdmission(operationID: 1 << 63)),
+            ("cancel", .cancelClusterOperation(operationID: 1 << 63)),
             ("move_partition", .moveClusterPartition(streamID: 3, topicID: 4, partitionID: 5, targetNodes: [31, 1, 2], primaryNode: 31)),
             ("evacuate", .evacuateClusterNode(nodeID: 2)),
             ("redistribute", .redistributeClusterNodes(nodeIDs: [3, 31])),

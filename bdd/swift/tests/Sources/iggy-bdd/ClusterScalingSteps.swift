@@ -65,7 +65,7 @@ enum ClusterScalingSteps {
         }
         registry.step("I cancel the maintenance operation") { world, _ in
             let original = try receipt(world)
-            let result = try await world.requireClient().cancelClusterAdmission(
+            let result = try await world.requireClient().cancelClusterOperation(
                 requestID: .random(), expectedRevision: original.revision, operationID: original.operationID)
             try check(result.operationID == original.operationID, "cancelled a different operation")
         }

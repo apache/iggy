@@ -32,7 +32,7 @@ export type ClusterRequest = { requestId: bigint, expectedRevision: bigint };
 export type AdmitClusterNode = ClusterRequest & {
   requestedSlot?: number, endpoint: ClusterNodeEndpoint, rack?: string, grantVerifier: Uint8Array, expiresAt: bigint
 };
-export type CancelClusterAdmission = ClusterRequest & { operationId: bigint };
+export type CancelClusterOperation = ClusterRequest & { operationId: bigint };
 export type MoveClusterPartition = ClusterRequest & {
   streamId: number, topicId: number, partitionId: number, targetNodes: readonly number[], primaryNode: number
 };
@@ -127,7 +127,7 @@ export const clusterScaling = (client: ClientProvider) => ({
   getClusterMembersPage: (query: PageQuery = {}) => wrapCommand(GET_CLUSTER_MEMBERS)(client)(query),
   getClusterOperation: (query: GetClusterOperation = {}) => wrapCommand(GET_CLUSTER_OPERATION)(client)(query),
   admitClusterNode: mutation(1, admission)(client),
-  cancelClusterAdmission: mutation<CancelClusterAdmission>(2, request => [uint64ToBuf(request.operationId)])(client),
+  cancelClusterOperation: mutation<CancelClusterOperation>(2, request => [uint64ToBuf(request.operationId)])(client),
   moveClusterPartition: mutation<MoveClusterPartition>(3, request => [
     u32(request.streamId), u32(request.topicId), u32(request.partitionId), nodes(request.targetNodes),
     slot(request.primaryNode)

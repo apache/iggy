@@ -28,19 +28,36 @@ pub fn generate_cluster_request_id() -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn generate_join_grant_secret() -> Result<String, String> {
-    JoinGrantSecret::generate()
-        .map(|secret| secret.expose_hex())
+pub struct JoinGrantSecret(iggy_common::JoinGrantSecret);
+
+impl JoinGrantSecret {
+    pub fn expose_hex(&self) -> String {
+        self.0.expose_hex()
+    }
+}
+
+pub fn generate_join_grant_secret() -> Result<Box<JoinGrantSecret>, String> {
+    iggy_common::JoinGrantSecret::generate()
+        .map(|secret| Box::new(JoinGrantSecret(secret)))
         .map_err(|error| error.to_string())
 }
 
 pub fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String, String> {
+    let secret = JoinGrantSecret(
+        iggy_common::JoinGrantSecret::from_str(secret).map_err(|error| error.to_string())?,
+    );
+    derive_join_grant_verifier_from_secret(cluster_id, &secret)
+}
+
+pub fn derive_join_grant_verifier_from_secret(
+    cluster_id: &str,
+    secret: &JoinGrantSecret,
+) -> Result<String, String> {
     if cluster_id.len() != 32 || !cluster_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(IggyError::InvalidFormat.to_string());
     }
     let id = u128::from_str_radix(cluster_id, 16).map_err(|error| error.to_string())?;
-    let secret = JoinGrantSecret::from_str(secret).map_err(|error| error.to_string())?;
-    let verifier = secret.verifier(id);
+    let verifier = secret.0.verifier(id);
     let mut encoded = String::with_capacity(verifier.as_bytes().len() * 2);
     for byte in verifier.as_bytes() {
         write!(encoded, "{byte:02x}").map_err(|error| error.to_string())?;
@@ -130,19 +147,19 @@ impl Client {
         })
     }
 
-    pub fn cancel_cluster_admission(
+    pub fn cancel_cluster_operation(
         &self,
-        request: &ffi::CancelClusterAdmission,
+        request: &ffi::CancelClusterOperation,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
-            let request = CancelClusterAdmission {
+            let request = CancelClusterOperation {
                 request_id: request.request_id.parse()?,
                 expected_revision: request.expected_revision,
                 operation_id: request.operation_id,
             };
             self.inner
-                .cancel_cluster_admission(&request)
+                .cancel_cluster_operation(&request)
                 .await
                 .map(Into::into)
         })

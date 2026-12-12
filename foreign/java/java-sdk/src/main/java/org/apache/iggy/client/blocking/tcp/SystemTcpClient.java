@@ -112,8 +112,8 @@ final class SystemTcpClient implements SystemClient {
     }
 
     @Override
-    public ClusterMutation cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request) {
-        return FutureUtil.resolve(delegate.cancelClusterAdmission(request));
+    public ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
+        return FutureUtil.resolve(delegate.cancelClusterOperation(request));
     }
 
     @Override

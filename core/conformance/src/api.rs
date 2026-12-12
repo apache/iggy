@@ -110,7 +110,7 @@ pub enum Method {
     GetClusterMembersPage,
     GetClusterOperation,
     AdmitClusterNode,
-    CancelClusterAdmission,
+    CancelClusterOperation,
     MoveClusterPartition,
     EvacuateClusterNode,
     RedistributeClusterNodes,
@@ -172,7 +172,7 @@ impl Method {
             | Self::GetClusterMembersPage
             | Self::GetClusterOperation
             | Self::AdmitClusterNode
-            | Self::CancelClusterAdmission
+            | Self::CancelClusterOperation
             | Self::MoveClusterPartition
             | Self::EvacuateClusterNode
             | Self::RedistributeClusterNodes
@@ -226,7 +226,7 @@ impl Method {
             | Self::GetClusterMembersPage
             | Self::GetClusterOperation
             | Self::AdmitClusterNode
-            | Self::CancelClusterAdmission
+            | Self::CancelClusterOperation
             | Self::MoveClusterPartition
             | Self::EvacuateClusterNode
             | Self::RedistributeClusterNodes
@@ -258,7 +258,7 @@ impl Method {
             | Self::GetClusterMembersPage
             | Self::GetClusterOperation
             | Self::AdmitClusterNode
-            | Self::CancelClusterAdmission
+            | Self::CancelClusterOperation
             | Self::MoveClusterPartition
             | Self::EvacuateClusterNode
             | Self::RedistributeClusterNodes
@@ -312,7 +312,7 @@ impl Method {
             Self::GetClusterMembersPage => decode_args::<PageQueryArgs>(args),
             Self::GetClusterOperation => decode_args::<GetClusterOperationArgs>(args),
             Self::AdmitClusterNode => decode_args::<AdmitClusterNodeArgs>(args),
-            Self::CancelClusterAdmission => decode_args::<CancelClusterAdmissionArgs>(args),
+            Self::CancelClusterOperation => decode_args::<CancelClusterOperationArgs>(args),
             Self::MoveClusterPartition => decode_args::<MoveClusterPartitionArgs>(args),
             Self::EvacuateClusterNode => decode_args::<EvacuateClusterNodeArgs>(args),
             Self::RedistributeClusterNodes => decode_args::<RedistributeClusterNodesArgs>(args),
@@ -385,7 +385,7 @@ impl Method {
             | Self::GetClusterMembersPage
             | Self::GetClusterOperation
             | Self::AdmitClusterNode
-            | Self::CancelClusterAdmission
+            | Self::CancelClusterOperation
             | Self::MoveClusterPartition
             | Self::EvacuateClusterNode
             | Self::RedistributeClusterNodes
@@ -454,7 +454,7 @@ impl Method {
             Self::GetClusterMembersPage => round_trip::<ClusterMembers>(result),
             Self::GetClusterOperation => round_trip::<ClusterOperation>(result),
             Self::AdmitClusterNode
-            | Self::CancelClusterAdmission
+            | Self::CancelClusterOperation
             | Self::MoveClusterPartition
             | Self::EvacuateClusterNode
             | Self::RedistributeClusterNodes
@@ -1038,7 +1038,7 @@ pub struct AdmitClusterNodeArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CancelClusterAdmissionArgs {
+pub struct CancelClusterOperationArgs {
     pub request_id: String,
     pub expected_revision: WireU64,
     pub operation_id: WireU64,
@@ -1350,7 +1350,7 @@ mod tests {
             "get_cluster_members_page",
             "get_cluster_operation",
             "admit_cluster_node",
-            "cancel_cluster_admission",
+            "cancel_cluster_operation",
             "move_cluster_partition",
             "evacuate_cluster_node",
             "redistribute_cluster_nodes",

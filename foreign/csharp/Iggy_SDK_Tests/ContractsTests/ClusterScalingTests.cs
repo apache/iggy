@@ -158,7 +158,7 @@ public sealed class ClusterScalingTests
         var admission = new AdmitClusterNode(Id, Revision, 31, endpoint, "rack-z", verifier, 1_700_000_060_000_000);
         Assert.DoesNotContain(verifier, admission.ToString());
         Check("admit", admission);
-        Check("cancel", new CancelClusterAdmission(Id, Revision, HighBit));
+        Check("cancel", new CancelClusterOperation(Id, Revision, HighBit));
         Check("move_partition", new MoveClusterPartition(Id, Revision, 3, 4, 5, [31, 1, 2], 31));
         Check("evacuate", new EvacuateClusterNode(Id, Revision, 2));
         Check("redistribute", new RedistributeClusterNodes(Id, Revision, [3, 31]));
@@ -224,7 +224,7 @@ public sealed class ClusterScalingTests
         var endpoint = new ClusterNodeEndpoint("joiner-31", "10.0.0.31", 8090, 8080, 3000, 8092, 8091);
         var admission = new AdmitClusterNode(Id, Revision, 31, endpoint, "rack-z", verifier, 1_700_000_060_000_000);
         Check("admit", await client.AdmitClusterNodeAsync(admission, token));
-        Check("cancel", await client.CancelClusterAdmissionAsync(new CancelClusterAdmission(Id, Revision, HighBit), token));
+        Check("cancel", await client.CancelClusterOperationAsync(new CancelClusterOperation(Id, Revision, HighBit), token));
         Check("move_partition", await client.MoveClusterPartitionAsync(new MoveClusterPartition(Id, Revision, 3, 4, 5, [31, 1, 2], 31), token));
         Check("evacuate", await client.EvacuateClusterNodeAsync(new EvacuateClusterNode(Id, Revision, 2), token));
         Check("redistribute", await client.RedistributeClusterNodesAsync(new RedistributeClusterNodes(Id, Revision, [3, 31]), token));
@@ -266,7 +266,7 @@ public sealed class ClusterScalingTests
         Assert.Equal(ulong.MaxValue, receipt.OperationId);
         Assert.Equal(Id.ToString("x32"), handler.Body.GetProperty("request_id").GetString());
         Assert.Equal("[31,1,2]", handler.Body.GetProperty("target_nodes").GetRawText());
-        await client.CancelClusterAdmissionAsync(new CancelClusterAdmission(Id, HighBit, ulong.MaxValue), token);
+        await client.CancelClusterOperationAsync(new CancelClusterOperation(Id, HighBit, ulong.MaxValue), token);
         Assert.Equal($"/cluster/operations/{ulong.MaxValue}/cancel", handler.Path);
         Assert.False(handler.Body.TryGetProperty("operation_id", out _));
         Assert.Equal(HighBit, handler.Body.GetProperty("expected_revision").GetUInt64());

@@ -21,10 +21,8 @@ package org.apache.iggy.cluster;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyValidationException;
 
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -37,45 +35,22 @@ public sealed interface ClusterRequest {
 
     private static void validate(ClusterRequestId id, BigInteger revision) {
         Objects.requireNonNull(id);
-        unsigned(revision);
-    }
-
-    static void unsigned(BigInteger value) {
-        check(value != null && value.signum() >= 0 && value.bitLength() <= 64);
-    }
-
-    static void name(String value) {
-        if (value == null
-                || value.isEmpty()
-                || value.getBytes(StandardCharsets.UTF_8).length > 255
-                || !StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
-            throw invalid(IggyErrorCode.INVALID_FORMAT, "Cluster names must contain 1 to 255 UTF-8 bytes");
-        }
+        ClusterRequestValidation.unsigned(revision);
     }
 
     private static void u32(long value) {
-        check(value >= 0 && value <= 0xffff_ffffL);
+        ClusterRequestValidation.check(value >= 0 && value <= 0xffff_ffffL);
     }
 
     private static void nodeIdInRange(int value) {
-        check(value >= 0 && value < 32);
+        ClusterRequestValidation.check(value >= 0 && value < 32);
     }
 
     private static List<Integer> voters(List<Integer> nodes) {
-        check(!nodes.isEmpty() && nodes.size() <= 32);
+        ClusterRequestValidation.check(!nodes.isEmpty() && nodes.size() <= 32);
         var copy = List.copyOf(nodes);
         copy.forEach(ClusterRequest::nodeIdInRange);
         return copy;
-    }
-
-    private static IggyValidationException invalid(IggyErrorCode code, String reason) {
-        return new IggyValidationException(code, code.getCode(), reason, Optional.empty(), Optional.empty());
-    }
-
-    static void check(boolean valid) {
-        if (!valid) {
-            throw invalid(IggyErrorCode.INVALID_COMMAND, "Cluster request argument out of range");
-        }
     }
 
     record AdmitClusterNode(
@@ -91,12 +66,13 @@ public sealed interface ClusterRequest {
             validate(requestId, expectedRevision);
             requestedSlot.ifPresent(ClusterRequest::nodeIdInRange);
             Objects.requireNonNull(endpoint);
-            rack.ifPresent(ClusterRequest::name);
-            unsigned(expiresAt);
+            rack.ifPresent(ClusterRequestValidation::name);
+            ClusterRequestValidation.unsigned(expiresAt);
             if (grantVerifier == null
                     || grantVerifier.length() != 64
                     || !grantVerifier.chars().allMatch(HexFormat::isHexDigit)) {
-                throw invalid(IggyErrorCode.INVALID_FORMAT, "A grant verifier must contain 64 hex characters");
+                throw ClusterRequestValidation.invalid(
+                        IggyErrorCode.INVALID_FORMAT, "A grant verifier must contain 64 hex characters");
             }
         }
 
@@ -106,13 +82,13 @@ public sealed interface ClusterRequest {
         }
     }
 
-    record CancelClusterAdmission(
+    record CancelClusterOperation(
             ClusterRequestId requestId,
             BigInteger expectedRevision,
             @JsonIgnore BigInteger operationId) implements ClusterRequest {
-        public CancelClusterAdmission {
+        public CancelClusterOperation {
             validate(requestId, expectedRevision);
-            unsigned(operationId);
+            ClusterRequestValidation.unsigned(operationId);
         }
     }
 

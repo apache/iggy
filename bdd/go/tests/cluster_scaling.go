@@ -152,7 +152,7 @@ func (steps *clusterScalingSteps) active(ctx context.Context) error {
 }
 
 func (steps *clusterScalingSteps) cancel(ctx context.Context) error {
-	receipt, err := steps.client.CancelClusterAdmission(ctx, iggcon.CancelClusterAdmission{
+	receipt, err := steps.client.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{
 		RequestID: iggcon.NewClusterRequestID(), ExpectedRevision: steps.receipt.Revision, OperationID: steps.receipt.OperationID,
 	})
 	if err != nil {

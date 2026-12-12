@@ -28,6 +28,23 @@ use iggy::prelude::{
 };
 use iggy_common::ClusterIdentity as RustClusterIdentity;
 
+#[php_class]
+#[php(name = "Iggy\\JoinGrantSecret")]
+pub struct JoinGrantSecret {
+    pub(crate) inner: sdk::JoinGrantSecret,
+}
+
+#[php_impl]
+impl JoinGrantSecret {
+    pub fn expose_hex(&self) -> String {
+        self.inner.expose_hex()
+    }
+
+    pub fn __to_string(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
 /// The transport of a client and the server that it talks to, when the call was made.
 #[php_class]
 #[php(name = "Iggy\\ConnectionInfo")]

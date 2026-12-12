@@ -38,10 +38,10 @@ extension IggyClient {
             action: .admitClusterNode(requestedSlot: requestedSlot, endpoint: endpoint, rack: rack, grantVerifier: grantVerifier, expiresAt: expiresAt))
     }
 
-    public func cancelClusterAdmission(requestID: UInt128Value, expectedRevision: UInt64, operationID: UInt64) async throws -> ClusterMutation {
+    public func cancelClusterOperation(requestID: UInt128Value, expectedRevision: UInt64, operationID: UInt64) async throws -> ClusterMutation {
         try await manageCluster(
             requestID: requestID, expectedRevision: expectedRevision,
-            action: .cancelClusterAdmission(operationID: operationID))
+            action: .cancelClusterOperation(operationID: operationID))
     }
 
     public func moveClusterPartition(

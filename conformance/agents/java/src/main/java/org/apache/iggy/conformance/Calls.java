@@ -261,7 +261,7 @@ final class Calls {
                     "get_cluster_members_page",
                     "get_cluster_operation",
                     "admit_cluster_node",
-                    "cancel_cluster_admission",
+                    "cancel_cluster_operation",
                     "move_cluster_partition",
                     "evacuate_cluster_node",
                     "redistribute_cluster_nodes",

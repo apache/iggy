@@ -254,7 +254,7 @@ public class SystemTcpClient implements SystemClient {
     }
 
     @Override
-    public CompletableFuture<ClusterMutation> cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request) {
+    public CompletableFuture<ClusterMutation> cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
         return mutate(request);
     }
 

@@ -162,7 +162,7 @@ public interface IIggySystem
         Task.FromException<ClusterMutation>(new FeatureUnavailableException());
 
     /// <summary>Cancel a cluster operation while its current phase permits cancellation.</summary>
-    Task<ClusterMutation> CancelClusterAdmissionAsync(CancelClusterAdmission request, CancellationToken token = default) =>
+    Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default) =>
         Task.FromException<ClusterMutation>(new FeatureUnavailableException());
 
     /// <summary>Move a partition to an ordered voter set.</summary>

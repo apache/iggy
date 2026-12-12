@@ -21,7 +21,7 @@ A client using the static route (command 105) can still read an untouched partit
 | Replacement | `replace_cluster_node` | `POST /cluster/replacements` | Moves every copy of one node to a spare node that stores nothing yet. |
 | Maintenance | `maintain_cluster_node` | `POST /cluster/maintenance` | Drains the primary duties of one node and assesses whether it may stop. |
 
-`cancel_cluster_admission` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+`cancel_cluster_operation` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
 
 A node is the subject of at most one placement operation at a time. A second request naming it fails with `ClusterOperationActive`. A node that is not in the cluster fails with `ClusterNodeUnknown`, a node without a recorded disk with `ClusterNodeStorageUnknown`, and a spare that already stores a copy with `ClusterSpareInUse`.
 

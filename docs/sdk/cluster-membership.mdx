@@ -52,7 +52,7 @@ let committed = client.admit_cluster_node(&admission).await?;
 
 Keep the original 32-byte secret and request together until the join is resolved. Send only the verifier to the admission API. Give the joining node the secret as 64 hex digits and keep both values out of logs. The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
 
-The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterInvalidAdmissionExpiry` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
+The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterInvalidAdmissionExpiry` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_operation` cancels a pending admission and revokes its grant.
 
 A completed evacuation or replacement releases the named disk and revokes its admission grant. A new disk can bind the released slot with a fresh grant. A slot whose object namespace is still delegated to another node remains reserved, together with that node, until that duty ends. The duty ends when a sweep by that node lists the namespace from its first key and finds no object left. A namespace that still holds objects a topic keeps stays delegated until retention removes them.
 
@@ -83,7 +83,7 @@ To scale out, admit the node and wait for it to bind its disk. Promote it explic
 
 Call the Rust method `activate_release(&ActivateRelease { request_id, expected_revision, source_level: 1, target_level: 2 })` or send `POST /cluster/activations` with those four fields. In JSON, encode the request ID as a 32-digit hexadecimal string. Read the expected revision from cluster members. Keep the request and retry it unchanged if the reply is lost. Read the returned operation ID with `get_cluster_operation`. Binary clients need protocol 0.12.5 to read activation status.
 
-If stored data needs a store root and no node claims it, activation returns `ClusterStoreAuthorityUnknown` (15056). While the intent is pending, call `cancel_cluster_admission` with its operation ID, a new request ID and the expected revision, or send `POST /cluster/operations/{operation_id}/cancel`. Retry a lost cancellation reply with the same request ID and expected revision. After dispatch is authorized, cancellation returns `ClusterActivationCancellationClosed` (15055).
+If stored data needs a store root and no node claims it, activation returns `ClusterStoreAuthorityUnknown` (15056). While the intent is pending, call `cancel_cluster_operation` with its operation ID, a new request ID and the expected revision, or send `POST /cluster/operations/{operation_id}/cancel`. Retry a lost cancellation reply with the same request ID and expected revision. After dispatch is authorized, cancellation returns `ClusterActivationCancellationClosed` (15055).
 
 The operation waits for authenticated readiness from the frozen participants. Error 15053 (`ClusterActivationRequiresAuth`) means the cluster needs authenticated replica links.
 
@@ -116,7 +116,7 @@ Use the following names on your authenticated client. The table groups SDKs that
 | Read members | `get_cluster_members_page` | `getClusterMembersPage` | `GetClusterMembersPage` | `GetClusterMembersPageAsync` |
 | Read status | `get_cluster_operation` | `getClusterOperation` | `GetClusterOperation` | `GetClusterOperationAsync` |
 | Admit | `admit_cluster_node` | `admitClusterNode` | `AdmitClusterNode` | `AdmitClusterNodeAsync` |
-| Cancel | `cancel_cluster_admission` | `cancelClusterAdmission` | `CancelClusterAdmission` | `CancelClusterAdmissionAsync` |
+| Cancel | `cancel_cluster_operation` | `cancelClusterOperation` | `CancelClusterOperation` | `CancelClusterOperationAsync` |
 | Promote | `promote_metadata_voters` | `promoteMetadataVoters` | `PromoteMetadataVoters` | `PromoteMetadataVotersAsync` |
 | Remove vote | `remove_metadata_voter` | `removeMetadataVoter` | `RemoveMetadataVoter` | `RemoveMetadataVoterAsync` |
 | Activate | `activate_release` | `activateRelease` | `ActivateRelease` | `ActivateReleaseAsync` |

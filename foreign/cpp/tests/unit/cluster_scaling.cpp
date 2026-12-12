@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,16 +45,21 @@ TEST(ClusterScaling, DerivesClusterBoundJoinGrantVerifiers) {
 TEST(ClusterScaling, RejectsInvalidGrantMaterialWithoutExposingTheSecret) {
     const auto secret = iggy::GenerateJoinGrantSecret();
     const auto id     = iggy::GenerateClusterRequestId();
-    ASSERT_EQ(secret.size(), 64U);
+    std::ostringstream printed;
+    printed << secret;
+    EXPECT_EQ(printed.str(), "JoinGrantSecret(<redacted>)");
+    const auto hex = secret.ExposeHex();
+    ASSERT_EQ(hex.size(), 64U);
+    EXPECT_EQ(iggy::DeriveJoinGrantVerifier(id, secret), iggy::DeriveJoinGrantVerifier(id, hex));
     ASSERT_EQ(id.size(), 32U);
     EXPECT_NE(id, std::string(32, '0'));
     EXPECT_EQ(iggy::DeriveJoinGrantVerifier(id, secret).size(), 64U);
     EXPECT_THROW(iggy::DeriveJoinGrantVerifier("+" + id.substr(1), secret), iggy::IggyException);
     try {
-        iggy::DeriveJoinGrantVerifier(id, secret.substr(0, 63) + "z");
+        iggy::DeriveJoinGrantVerifier(id, hex.substr(0, 63) + "z");
         FAIL() << "Accepted a malformed join secret";
     } catch (const iggy::IggyException &error) {
-        EXPECT_EQ(std::string(error.what()).find(secret.substr(0, 16)), std::string::npos);
+        EXPECT_EQ(std::string(error.what()).find(hex.substr(0, 16)), std::string::npos);
     }
 }
 
@@ -67,7 +73,7 @@ TEST(ClusterScaling, PreservesOrderedVotersAndFullWidthIds) {
     EXPECT_EQ(std::vector<std::uint8_t>(movement.target_nodes.begin(), movement.target_nodes.end()), voters);
     const auto promotion = iggy::PromoteMetadataVoters{request, revision, voters, 31}.ToFfi();
     EXPECT_EQ(std::vector<std::uint8_t>(promotion.nodes.begin(), promotion.nodes.end()), voters);
-    const auto cancellation = iggy::CancelClusterAdmission{request, revision, 1ULL << 63}.ToFfi();
+    const auto cancellation = iggy::CancelClusterOperation{request, revision, 1ULL << 63}.ToFfi();
     EXPECT_EQ(cancellation.operation_id, 1ULL << 63);
 }
 
@@ -85,9 +91,11 @@ TEST(ClusterScaling, SelectsOperationsByActiveIdOrRequest) {
 
 TEST(ClusterScaling, PreservesPlacementProgressAndZeroOffsets) {
     iggy::ffi::ClusterOperation reply{};
-    reply.kind         = "evacuation";
-    reply.state        = "in_progress";
-    reply.operation_id = 1ULL << 63;
+    reply.observation.observer_role = "primary";
+    reply.blocker                   = "no_eligible_destination";
+    reply.kind                      = "evacuation";
+    reply.state                     = "in_progress";
+    reply.operation_id              = 1ULL << 63;
     iggy::ffi::ClusterPlacementStatus placement{};
     placement.phase = "moving";
     placement.subject_nodes.push_back(2);
@@ -129,7 +137,11 @@ TEST(ClusterScaling, PreservesPlacementProgressAndZeroOffsets) {
     ASSERT_TRUE(operation.placement);
     EXPECT_EQ(operation.placement->blocked_node, 0);
     EXPECT_EQ(operation.placement->blocked_group, 42);
-    EXPECT_EQ(operation.placement->choices, std::vector<std::string>{"cancel"});
+    EXPECT_EQ(operation.observation.observer_role, iggy::ClusterObserverRole::Primary);
+    EXPECT_EQ(operation.blocker, iggy::ClusterOperationBlocker::NoEligibleDestination);
+    EXPECT_EQ(operation.placement->phase, iggy::ClusterPlacementPhase::Moving);
+    EXPECT_EQ(operation.placement->choices,
+              std::vector<iggy::ClusterOperationChoice>{iggy::ClusterOperationChoice::Cancel});
     ASSERT_TRUE(operation.placement->stop);
     EXPECT_EQ(operation.placement->stop->kind, iggy::ClusterNodeStopKind::Assessed);
     EXPECT_EQ(operation.placement->stop->primaries, 1U);
@@ -142,14 +154,19 @@ TEST(ClusterScaling, PreservesPlacementProgressAndZeroOffsets) {
     EXPECT_EQ(item.movement->primary_node, 0);
     EXPECT_EQ(item.movement->missing_nodes, std::vector<std::uint8_t>{0});
     ASSERT_TRUE(item.movement->store_blocker);
+    EXPECT_EQ(item.movement->phase, iggy::ClusterGroupMovePhase::Staging);
+    EXPECT_EQ(item.movement->store_blocker->reason, iggy::ClusterStoreBlockerReason::UnreadableSegment);
     EXPECT_EQ(item.movement->store_blocker->start_offset, 0U);
 }
 
 TEST(ClusterScaling, KeepsMetadataVotersAndActivationBarriersDistinct) {
     iggy::ffi::ClusterOperation membership{};
-    membership.kind  = "metadata_membership";
-    membership.state = "completed";
+    membership.observation.observer_role = "backup";
+    membership.blocker                   = "none";
+    membership.kind                      = "metadata_membership";
+    membership.state                     = "completed";
     iggy::ffi::ClusterMetadataTransition metadata{};
+    metadata.phase = "completed";
     metadata.source_voters.push_back(0);
     metadata.target_voters.push_back(0);
     metadata.target_voters.push_back(31);
@@ -159,12 +176,15 @@ TEST(ClusterScaling, KeepsMetadataVotersAndActivationBarriersDistinct) {
     const auto voters = iggy::ClusterOperation::FromFfi(std::move(membership));
     ASSERT_TRUE(voters.metadata);
     EXPECT_EQ(voters.metadata->target_voters, (std::vector<std::uint8_t>{0, 31}));
+    EXPECT_EQ(voters.metadata->phase, iggy::ClusterGroupMovePhase::Completed);
     EXPECT_EQ(voters.metadata->primary_node, 31);
     EXPECT_FALSE(voters.activation);
 
     iggy::ffi::ClusterOperation reply{};
-    reply.kind  = "release_activation";
-    reply.state = "in_progress";
+    reply.observation.observer_role = "primary";
+    reply.blocker                   = "none";
+    reply.kind                      = "release_activation";
+    reply.state                     = "in_progress";
     iggy::ffi::ClusterActivationStatus activation{};
     activation.groups_total   = 2;
     activation.groups_crossed = 1;
@@ -183,7 +203,7 @@ TEST(ClusterScaling, KeepsMetadataVotersAndActivationBarriersDistinct) {
     EXPECT_EQ(operation.activation->groups_crossed, 1U);
     ASSERT_TRUE(operation.activation->blocker);
     EXPECT_EQ(operation.activation->blocker->namespace_id, 42U);
-    EXPECT_EQ(operation.activation->blocker->reason, "durable_crossing");
+    EXPECT_EQ(operation.activation->blocker->reason, iggy::ClusterActivationBlockerReason::DurableCrossing);
     ASSERT_EQ(operation.groups.items.size(), 1U);
     const auto &item = operation.groups.items.front();
     EXPECT_FALSE(item.movement);
@@ -196,6 +216,12 @@ TEST(ClusterScaling, RejectsUnknownOperationTagsAndPreservesReplayedReceipts) {
     iggy::ffi::ClusterOperation reply{};
     reply.kind = "unknown";
     EXPECT_THROW(iggy::ClusterOperation::FromFfi(std::move(reply)), iggy::IggyException);
+    iggy::ffi::ClusterOperation unknown_blocker{};
+    unknown_blocker.kind                      = "maintenance";
+    unknown_blocker.state                     = "in_progress";
+    unknown_blocker.observation.observer_role = "primary";
+    unknown_blocker.blocker                   = "unknown";
+    EXPECT_THROW(iggy::ClusterOperation::FromFfi(std::move(unknown_blocker)), iggy::IggyException);
     const auto receipt =
         iggy::ClusterMutation::FromFfi({std::numeric_limits<std::uint64_t>::max(), 1ULL << 63, 31, true});
     EXPECT_EQ(receipt.operation_id, std::numeric_limits<std::uint64_t>::max());
@@ -206,6 +232,7 @@ TEST(ClusterScaling, RejectsUnknownOperationTagsAndPreservesReplayedReceipts) {
 
 TEST(ClusterScaling, PreservesOptionalMemberFieldsAndTheNextPage) {
     iggy::ffi::ClusterMembers reply{};
+    reply.observation.observer_role = "learner";
     reply.active_operation.push_back(1ULL << 63);
     reply.members.next.push_back("pg1_AR8AAAAAAAAA");
     iggy::ffi::ClusterMember member{};
@@ -213,6 +240,7 @@ TEST(ClusterScaling, PreservesOptionalMemberFieldsAndTheNextPage) {
     member.intent         = "learner";
     member.committed_role = "none";
     member.rack.push_back("rack-z");
+    member.observation.reachability = "unknown";
     member.observation.answer_age.push_back(0);
     reply.members.items.push_back(std::move(member));
 
@@ -224,5 +252,6 @@ TEST(ClusterScaling, PreservesOptionalMemberFieldsAndTheNextPage) {
     EXPECT_EQ(learner.intent, iggy::ClusterMemberIntent::Learner);
     EXPECT_EQ(learner.committed_role, iggy::ClusterCommittedRole::None);
     EXPECT_EQ(learner.rack, "rack-z");
+    EXPECT_EQ(learner.observation.reachability, iggy::ClusterReachability::Unknown);
     EXPECT_EQ(learner.observation.answer_age, 0U);
 }

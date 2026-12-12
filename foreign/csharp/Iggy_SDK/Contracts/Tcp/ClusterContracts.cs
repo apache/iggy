@@ -152,7 +152,7 @@ internal static class ClusterContracts
                 writer.Write(Convert.FromHexString(admit.GrantVerifier));
                 writer.Write(admit.ExpiresAt);
                 break;
-            case CancelClusterAdmission cancel:
+            case CancelClusterOperation cancel:
                 writer.Write((byte)2);
                 writer.Write(cancel.OperationId);
                 break;

@@ -110,7 +110,7 @@ namespace Iggy {
          * @param mixed $operation_id
          * @return \Iggy\ClusterMutation
          */
-        public function cancelClusterAdmission(string $request_id, mixed $expected_revision, mixed $operation_id): \Iggy\ClusterMutation {}
+        public function cancelClusterOperation(string $request_id, mixed $expected_revision, mixed $operation_id): \Iggy\ClusterMutation {}
 
         /**
          * Connects the `IggyClient` to its service.
@@ -387,10 +387,10 @@ namespace Iggy {
 
         /**
          * @param string $cluster_id
-         * @param string $secret
+         * @param mixed $secret
          * @return string
          */
-        public static function deriveJoinGrantVerifier(string $cluster_id, string $secret): string {}
+        public static function deriveJoinGrantVerifier(string $cluster_id, mixed $secret): string {}
 
         /**
          * The server's option catalog for one resource: each key's kind and whether an update
@@ -446,9 +446,9 @@ namespace Iggy {
         public static function generateClusterRequestId(): string {}
 
         /**
-         * @return string
+         * @return \Iggy\JoinGrantSecret
          */
-        public static function generateJoinGrantSecret(): string {}
+        public static function generateJoinGrantSecret(): \Iggy\JoinGrantSecret {}
 
         /**
          * Reads the name, the geo origin and the cluster uid of the cluster that the client talks
@@ -1870,6 +1870,20 @@ namespace Iggy {
         public readonly int $user_id;
 
         public function __construct() {}
+    }
+
+    class JoinGrantSecret {
+        public function __construct() {}
+
+        /**
+         * @return string
+         */
+        public function __toString(): string {}
+
+        /**
+         * @return string
+         */
+        public function exposeHex(): string {}
     }
 
     class MemberObservation {

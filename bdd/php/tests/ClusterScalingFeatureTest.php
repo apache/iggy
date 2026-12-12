@@ -90,7 +90,7 @@ final class ClusterScalingFeatureTest extends TestCase
                     self::assertSame(1, $active->node_id);
                     break;
                 case 'I cancel the maintenance operation':
-                    $client->cancelClusterAdmission(Client::generateClusterRequestId(), $receipt->revision, $receipt->operation_id);
+                    $client->cancelClusterOperation(Client::generateClusterRequestId(), $receipt->revision, $receipt->operation_id);
                     break;
                 case 'the operation should be cancelled':
                     $operation = $client->getClusterOperation(['operation' => $receipt->operation_id]);

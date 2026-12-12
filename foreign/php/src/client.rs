@@ -32,7 +32,7 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, Client, ClusterClient,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, Client, ClusterClient,
     ClusterRequestId, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
     ConsumerOffsetClient, EvacuateClusterNode, GeoMode, GeoTopicDurations, Identifier,
     IggyByteSize, IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder,
@@ -252,20 +252,28 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    pub fn generate_join_grant_secret() -> PhpResult<String> {
+    pub fn generate_join_grant_secret() -> PhpResult<cluster::JoinGrantSecret> {
         JoinGrantSecret::generate()
-            .map(|secret| secret.expose_hex())
+            .map(|inner| cluster::JoinGrantSecret { inner })
             .map_err(to_php_exception)
     }
 
-    pub fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> PhpResult<String> {
+    pub fn derive_join_grant_verifier(cluster_id: &str, secret: &Zval) -> PhpResult<String> {
         if cluster_id.len() != 32 || !cluster_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(to_php_exception(IggyError::InvalidFormat));
         }
         let id = u128::from_str_radix(cluster_id, 16)
             .map_err(|_| to_php_exception(IggyError::InvalidFormat))?;
-        let secret = JoinGrantSecret::from_str(secret).map_err(to_php_exception)?;
-        let verifier = secret.verifier(id);
+        let verifier = if let Some(secret) = secret.extract::<&cluster::JoinGrantSecret>() {
+            secret.inner.verifier(id)
+        } else {
+            let text = secret
+                .str()
+                .ok_or_else(|| to_php_exception(IggyError::InvalidFormat))?;
+            JoinGrantSecret::from_str(text)
+                .map_err(to_php_exception)?
+                .verifier(id)
+        };
         let mut encoded = String::with_capacity(verifier.as_bytes().len() * 2);
         for byte in verifier.as_bytes() {
             write!(encoded, "{byte:02x}")
@@ -343,19 +351,19 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    pub fn cancel_cluster_admission(
+    pub fn cancel_cluster_operation(
         &self,
         request_id: &str,
         expected_revision: &Zval,
         operation_id: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
-        let request = CancelClusterAdmission {
+        let request = CancelClusterOperation {
             request_id: request_id.parse().map_err(to_php_exception)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             operation_id: unsigned_argument(operation_id, "operation_id")?,
         };
         runtime()
-            .block_on(self.inner.cancel_cluster_admission(&request))
+            .block_on(self.inner.cancel_cluster_operation(&request))
             .map(Into::into)
             .map_err(to_php_exception)
     }

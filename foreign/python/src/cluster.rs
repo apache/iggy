@@ -18,7 +18,7 @@
 use std::str::FromStr;
 
 use iggy::prelude::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation,
     ClusterActivationBlocker as RustClusterActivationBlocker,
     ClusterActivationBlockerReason as RustClusterActivationBlockerReason,
     ClusterActivationStatus as RustClusterActivationStatus,
@@ -2119,12 +2119,12 @@ pub fn build_admit_cluster_node(
     })
 }
 
-pub fn build_cancel_cluster_admission(
+pub fn build_cancel_cluster_operation(
     request_id: &str,
     expected_revision: u64,
     operation_id: u64,
-) -> PyResult<CancelClusterAdmission> {
-    Ok(CancelClusterAdmission {
+) -> PyResult<CancelClusterOperation> {
+    Ok(CancelClusterOperation {
         request_id: parse_request_id(request_id)?,
         expected_revision,
         operation_id,
@@ -2549,7 +2549,7 @@ mod tests {
             mutations["admit_hex"].as_str().unwrap()
         );
 
-        let cancel = build_cancel_cluster_admission(
+        let cancel = build_cancel_cluster_operation(
             request_id,
             expected_revision,
             9_223_372_036_854_775_808,

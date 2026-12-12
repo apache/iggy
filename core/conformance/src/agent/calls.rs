@@ -22,7 +22,7 @@ use super::forms::ConvertError;
 use super::{RustAgent, sdk_error};
 use crate::api::{
     AbandonOperationArgs, ActivateReleaseArgs, AdmitClusterNodeArgs, BinaryRequestArgs,
-    BinaryRequestToReplicaArgs, BuildConsumerArgs, BuildReaderArgs, CancelClusterAdmissionArgs,
+    BinaryRequestToReplicaArgs, BuildConsumerArgs, BuildReaderArgs, CancelClusterOperationArgs,
     ClusterNodeEndpointArg, ClusterOperationSelectorArg, Commit, ConsumerArg, ConsumerGroupArgs,
     CreateConsumerGroupArgs, CreateStreamArgs, CreateTopicArgs, CreateUserArgs,
     DescribeOptionsArgs, EvacuateClusterNodeArgs, Expiry, ExpiryKeyword, GetClusterOperationArgs,
@@ -43,7 +43,7 @@ use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
-    ActivateRelease, AdmitClusterNode, AutoCommit, CancelClusterAdmission, Client, ClusterClient,
+    ActivateRelease, AdmitClusterNode, AutoCommit, CancelClusterOperation, Client, ClusterClient,
     ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector, ClusterRequestId, CommitAfter,
     CommitEvery, CommitPolicy, Consumer, ConsumerGroupClient, EvacuateClusterNode,
     GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient, IggyConsumer, IggyDuration,
@@ -202,7 +202,7 @@ async fn client_call(
         Method::GetClusterMembersPage => get_cluster_members_page(client, args).await?,
         Method::GetClusterOperation => get_cluster_operation(client, args).await?,
         Method::AdmitClusterNode => admit_cluster_node(client, args).await?,
-        Method::CancelClusterAdmission => cancel_cluster_admission(client, args).await?,
+        Method::CancelClusterOperation => cancel_cluster_operation(client, args).await?,
         Method::MoveClusterPartition => move_cluster_partition(client, args).await?,
         Method::EvacuateClusterNode => evacuate_cluster_node(client, args).await?,
         Method::RedistributeClusterNodes => redistribute_cluster_nodes(client, args).await?,
@@ -778,15 +778,15 @@ async fn admit_cluster_node(client: &IggyClient, args: Value) -> Result<Value, R
     json(&mutation)
 }
 
-async fn cancel_cluster_admission(client: &IggyClient, args: Value) -> Result<Value, Reply> {
-    let args: CancelClusterAdmissionArgs = decode(args)?;
-    let cancellation = CancelClusterAdmission {
+async fn cancel_cluster_operation(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: CancelClusterOperationArgs = decode(args)?;
+    let cancellation = CancelClusterOperation {
         request_id: cluster_request_id(&args.request_id)?,
         expected_revision: args.expected_revision.0,
         operation_id: args.operation_id.0,
     };
     let mutation = client
-        .cancel_cluster_admission(&cancellation)
+        .cancel_cluster_operation(&cancellation)
         .await
         .map_err(sdk)?;
     json(&mutation)

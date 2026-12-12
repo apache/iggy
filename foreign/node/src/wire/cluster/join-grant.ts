@@ -16,6 +16,7 @@
 // under the License.
 
 import { randomBytes } from 'node:crypto';
+import { inspect } from 'node:util';
 import { u128ToBuf } from '../number.utils.js';
 
 const IV = new Uint32Array([
@@ -68,7 +69,23 @@ function blake3SingleBlock(input: Buffer, key: Uint32Array, mode: number): Uint3
 
 const contextKey = blake3SingleBlock(Buffer.from('apache.iggy join grant v1'), IV, DERIVE_KEY_CONTEXT);
 
-export const generateJoinGrantSecret = (): Buffer => randomBytes(32);
+export class JoinGrantSecret {
+  readonly #bytes = randomBytes(32);
+
+  exposeBytes(): Buffer {
+    return Buffer.from(this.#bytes);
+  }
+
+  toString(): string {
+    return 'JoinGrantSecret(<redacted>)';
+  }
+
+  [inspect.custom](): string {
+    return this.toString();
+  }
+}
+
+export const generateJoinGrantSecret = (): JoinGrantSecret => new JoinGrantSecret();
 
 export const generateClusterRequestId = (): bigint => {
   let id: bigint;
@@ -79,7 +96,8 @@ export const generateClusterRequestId = (): bigint => {
   return id;
 };
 
-export const deriveJoinGrantVerifier = (clusterId: bigint, secret: Uint8Array): Buffer => {
+export const deriveJoinGrantVerifier = (clusterId: bigint, secret: Uint8Array | JoinGrantSecret): Buffer => {
+  if (secret instanceof JoinGrantSecret) secret = secret.exposeBytes();
   if (!(secret instanceof Uint8Array) || secret.length !== 32)
     throw new RangeError('A join grant secret must contain exactly 32 bytes');
   const material = Buffer.concat([u128ToBuf(clusterId), secret]);

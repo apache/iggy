@@ -160,7 +160,7 @@ tests:
           state: in_progress
           node_id: 1
       - object: client0
-        name: cancel_cluster_admission
+        name: cancel_cluster_operation
         arguments:
           request_id: "11111111111111111111111111111103"
           expected_revision: {$$ref: rev1}
@@ -181,7 +181,7 @@ tests:
             phase: cancelled
             cancellable: false
       - object: client0
-        name: cancel_cluster_admission
+        name: cancel_cluster_operation
         arguments:
           request_id: "11111111111111111111111111111104"
           expected_revision: {$$ref: rev2}
@@ -243,7 +243,7 @@ tests:
           operation_id: {$$capture: op_id}
           revision: {$$capture: rev1}
       - object: client0
-        name: cancel_cluster_admission
+        name: cancel_cluster_operation
         arguments:
           request_id: "33333333333333333333333333333302"
           expected_revision: {$$ref: rev1}

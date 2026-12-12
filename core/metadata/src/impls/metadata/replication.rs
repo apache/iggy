@@ -196,6 +196,9 @@ where
         header: &RoutedRequestHeader,
         request_body: &[u8],
     ) -> Result<Message<PrepareHeader>, IggyError> {
+        self.mux_stm
+            .users()
+            .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
         let request = ManageClusterRequest::decode_from(request_body)
             .map_err(|_| IggyError::InvalidCommand)?;
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
@@ -225,9 +228,6 @@ where
         let resolved = resolve_manage_cluster(request, roster);
         if matches!(resolved.request.action, WireClusterAction::MovePartition(_)) {
             self.check_pending_placement_changes()?;
-            self.mux_stm
-                .users()
-                .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
             self.mux_stm
                 .streams()
                 .read(|inner| inner.cluster.admit_move(&resolved, inner))?;

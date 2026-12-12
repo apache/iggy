@@ -3502,7 +3502,7 @@ TEST_F(E2E_Client, ClusterMutationsWithStaleRevisionsLeaveMembershipUnchanged) {
     refused(operation_not_found, [&] { client.GetClusterOperation(iggy::ClusterOperationSelector::Request(id())); });
     refused(requires_cluster,
             [&] { client.AdmitClusterNode({id(), stale, 31, endpoint, "rack-z", verifier, 1ULL << 63}); });
-    refused(revision_changed, [&] { client.CancelClusterAdmission({id(), stale, stale}); });
+    refused(revision_changed, [&] { client.CancelClusterOperation({id(), stale, stale}); });
     refused(revision_changed, [&] { client.MoveClusterPartition({id(), stale, 3, 4, 5, {31, 1, 2}, 31}); });
     refused(revision_changed, [&] { client.EvacuateClusterNode({id(), stale, 31}); });
     refused(revision_changed, [&] { client.RedistributeClusterNodes({id(), stale, {3, 31}}); });
