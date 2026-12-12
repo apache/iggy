@@ -34,6 +34,7 @@
 mod common;
 
 use async_channel::Receiver;
+use aws_lc_rs::digest::{SHA256, digest};
 use common::{
     header_only, install_dialed_replicas_locally, install_replicas_locally, loopback,
     set_replica_ctx, set_replica_ctx_with_tls,
@@ -384,7 +385,7 @@ fn trusted_roots<const N: usize>(keys: [&TlsServerCredentials; N]) -> Arc<RootCe
 }
 
 fn fingerprint(key: &TlsServerCredentials) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, key.cert_chain[0].as_ref())
+    digest(&SHA256, key.cert_chain[0].as_ref())
         .as_ref()
         .try_into()
         .expect("a SHA-256 digest")

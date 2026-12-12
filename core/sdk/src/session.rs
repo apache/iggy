@@ -140,11 +140,9 @@ impl ConsensusSession {
         if let Some(identifier) = self.register_request_identifier {
             return Ok(identifier);
         }
-        let random = ring::rand::SystemRandom::new();
         loop {
             let mut bytes = [0u8; 16];
-            ring::rand::SecureRandom::fill(&random, &mut bytes)
-                .map_err(|_| IggyError::InvalidConfiguration)?;
+            aws_lc_rs::rand::fill(&mut bytes).map_err(|_| IggyError::InvalidConfiguration)?;
             let identifier = u128::from_le_bytes(bytes);
             if identifier != 0 {
                 self.register_request_identifier = Some(identifier);

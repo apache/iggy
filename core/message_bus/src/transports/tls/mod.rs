@@ -18,18 +18,18 @@
 //! Shared TLS plumbing for the in-process TCP-TLS and WSS transports.
 //!
 //! Hosts the credentials newtypes, PEM loaders, and the idempotent
-//! rustls/ring crypto provider initializer. The hand-rolled
+//! rustls/aws-lc-rs crypto provider initializer. The hand-rolled
 //! `UnbufferedConnection` driver was retired in favour of `compio-tls`;
 //! the per-transport handshake + steady-state pump now lives directly
 //! in `transports/tcp_tls.rs` and `transports/wss.rs`.
 //!
 //! # Why an explicit `install_default_crypto_provider`
 //!
-//! `rustls` 0.23 requires a crypto provider to be installed before any
+//! `rustls` 0.23 installs a process-wide crypto provider before any
 //! `ServerConfig::builder()` / `ClientConfig::builder()` call. The
-//! workspace pins `rustls = { features = ["ring"] }`, so the
-//! provider is `rustls::crypto::ring::default_provider()`. Multiple
-//! call sites (transports, tests, the server bootstrap) may attempt to
+//! workspace uses `aws-lc-rs`, so the provider is
+//! `rustls::crypto::aws_lc_rs::default_provider()`. Multiple call
+//! sites (transports, tests, the server bootstrap) may attempt to
 //! install it; the wrapper here is idempotent and safe under races
 //! between concurrent first-use sites.
 
@@ -209,7 +209,7 @@ pub fn load_ca_pem(ca_path: &Path) -> io::Result<rustls::RootCertStore> {
 /// `cluster.auth.enabled`; never wire it anywhere a certificate is the
 /// only authentication.
 ///
-/// Verifies against the workspace's ring provider: handshake signatures
+/// Verifies against the workspace's aws-lc-rs provider: handshake signatures
 /// are still validated (so the peer must hold the private key for
 /// whatever certificate it presents), only chain / name verification is
 /// skipped.
@@ -238,7 +238,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -252,18 +252,18 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-/// Install the rustls/ring crypto provider as the process-wide
+/// Install the rustls/aws-lc-rs crypto provider as the process-wide
 /// default. Idempotent and safe to call from multiple sites.
 ///
 /// rustls 0.23 requires a default provider before any
@@ -276,7 +276,7 @@ pub fn install_default_crypto_provider() {
     // is already installed (either by us on a prior call or by another
     // crate in the workspace). Either outcome is a successful no-op
     // for the caller.
-    let _: Option<()> = rustls::crypto::ring::default_provider()
+    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
 }

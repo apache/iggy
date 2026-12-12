@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn given_enabled_config_with_https_url_when_probing_runtime_should_accept() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = ExternalAuthConfig {
             enabled: true,
             url: "https://auth.example.com/verify".to_owned(),
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn given_enabled_config_with_http_url_when_probing_runtime_should_accept() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = ExternalAuthConfig {
             enabled: true,
             url: "http://localhost:8080/auth".to_owned(),

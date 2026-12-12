@@ -158,6 +158,19 @@ runs:
       run: cargo check --all --all-features
       shell: bash
 
+    - name: Check that the Rust SDK and server build without ring
+      if: inputs.task == 'check'
+      shell: bash
+      run: |
+        for package in iggy server; do
+          dependencies=$(cargo tree --locked -p "$package" --all-features -e normal,build --prefix none)
+          if grep -q '^ring v' <<< "$dependencies"; then
+            echo "::error::$package depends on ring"
+            cargo tree --locked -p "$package" --all-features -e normal,build -i ring
+            exit 1
+          fi
+        done
+
     # MSRV gate: compile-check the published crates against the declared
     # workspace `rust-version`. The MSRV is read from Cargo.toml so this stays
     # in sync with the single source of truth. The `+<msrv>` override beats the

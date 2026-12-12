@@ -286,7 +286,7 @@ fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 #[compio::test]
 async fn shard_zero_binds_all_six_planes_when_configured() {
     // Idempotent across same-process retries.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
@@ -367,7 +367,7 @@ async fn shard_zero_binds_all_six_planes_when_configured() {
 
 #[compio::test]
 async fn tcp_tls_listen_addr_without_credentials_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
@@ -409,7 +409,7 @@ async fn tcp_tls_listen_addr_without_credentials_rejected() {
 
 #[compio::test]
 async fn wss_listen_addr_without_credentials_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);

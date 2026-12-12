@@ -1484,7 +1484,7 @@ mod tests {
     /// The configuration of a store at `endpoint`. An `https` client takes
     /// the process's TLS provider, which the server installs at boot.
     fn config(endpoint: &str) -> GcsConfig {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         GcsConfig {
             endpoint: endpoint.to_owned(),
             bucket: "segments".to_owned(),

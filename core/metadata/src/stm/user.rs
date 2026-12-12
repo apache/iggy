@@ -597,7 +597,7 @@ impl Users {
 /// `token_hash` is the hash of the raw token, generated once by the primary
 /// in `maybe_rewrite_pat_request` and shipped in the prepare body. Apply
 /// stores it directly via `PersonalAccessToken::raw`; calling
-/// `PersonalAccessToken::new` inside apply would `ring::rand` per-replica
+/// `PersonalAccessToken::new` inside apply would call `aws_lc_rs::rand` per-replica
 /// and produce divergent state (different hash → divergent
 /// `personal_access_token_index`).
 ///
@@ -1307,7 +1307,7 @@ fn permissioner_of(items: &IdSlab<User>) -> Permissioner {
 ///
 /// The primary mints the raw token and its hash at ingress (server
 /// `pat::rewrite_pat_request_for_user`) and replicates only the hash. Minting
-/// inside this apply would call `ring::rand` on every replica and diverge the
+/// inside this apply would call `aws_lc_rs::rand` on every replica and diverge the
 /// token index, and replicating the raw token would persist a live credential in
 /// every WAL and snapshot. So the raw token leaves the primary by a side channel
 /// (`maybe_rewrite_pat_request` returns it alongside the rewritten request) and
@@ -1346,7 +1346,7 @@ impl StateHandler for CreatePersonalAccessTokenRequest {
         }
 
         // Replicas store the primary's hash directly via `raw`. Calling
-        // `PersonalAccessToken::new` here would re-roll `ring::rand` per
+        // `PersonalAccessToken::new` here would re-roll `aws_lc_rs::rand` per
         // replica and diverge `personal_access_token_index` -- a
         // deterministic-apply violation.
         let token_hash_str = std::str::from_utf8(&self.token_hash)

@@ -86,7 +86,7 @@ pub fn rewrite_pat_request_for_user(
             // Primary mints the raw token + hash here and ships the hash
             // through consensus. Replicas decode the hash directly. Doing
             // this inside `CreatePersonalAccessTokenRequest::apply` would
-            // call `ring::rand` per-replica and diverge state. The raw token
+            // call `aws_lc_rs::rand` per-replica and diverge state. The raw token
             // is returned to this client only (see `handle_client_request`).
             let (raw, token_hash) = mint_pat_raw_and_hash();
             raw_token = Some(raw);

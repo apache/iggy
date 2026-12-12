@@ -21,10 +21,9 @@ use crate::utils::hex;
 use crate::utils::text;
 use aes_gcm::aead::{Aead, Generate, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aws_lc_rs::{digest, hkdf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{digest, hkdf};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use std::fmt::{Debug, Formatter};
@@ -137,9 +136,7 @@ impl StreamEncryptionKey {
     /// `CannotEncryptData` when the generator fails.
     pub fn generate() -> Result<Self, IggyError> {
         let mut key = SecretBox::new(Box::new([0u8; STREAM_KEY_LENGTH]));
-        SystemRandom::new()
-            .fill(key.expose_secret_mut())
-            .map_err(|_| IggyError::CannotEncryptData)?;
+        aws_lc_rs::rand::fill(key.expose_secret_mut()).map_err(|_| IggyError::CannotEncryptData)?;
         Ok(Self(key))
     }
 

@@ -22,9 +22,9 @@
 
 use std::fmt::{self, Write as _};
 
+use aws_lc_rs::{digest, hmac};
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use ring::{digest, hmac};
 
 /// The payload hash of a body that the signature does not cover. A streamed
 /// body goes out before its hash is known.

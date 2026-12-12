@@ -425,13 +425,11 @@ pub fn bootstrap(
     lost_voters: &[u8],
 ) -> Result<ShardHandles, ServerError> {
     // One process-wide rustls provider, installed before any shard thread
-    // exists. rustls is compiled with both `ring` and `aws-lc-rs`, so a
-    // `ServerConfig` / `ClientConfig` builder reached before this line panics
-    // ("could not determine process-level CryptoProvider") instead of picking
-    // one; every TLS surface (client listeners, the replica mesh, HTTP
-    // forwarding) resolves the default this call sets. message_bus keeps its
-    // own idempotent install in its TLS listeners for embedders that never
-    // run this bootstrap; after this line those are no-ops.
+    // exists so every TLS surface (client listeners, the replica mesh, HTTP
+    // forwarding) sees an explicit default via `CryptoProvider::get_default`.
+    // message_bus keeps its own idempotent install in its TLS listeners for
+    // embedders that never run this bootstrap; after this line those are
+    // no-ops.
     install_default_crypto_provider();
     let retirement_requests =
         lost_voter_requests(&config, current_replica_id, admission, lost_voters)?;

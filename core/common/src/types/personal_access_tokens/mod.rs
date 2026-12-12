@@ -21,7 +21,6 @@ use crate::IggyTimestamp;
 use crate::UserId;
 use crate::text::as_base64;
 use crate::utils::hash;
-use ring::rand::SecureRandom;
 use std::sync::Arc;
 
 const SIZE: usize = 50;
@@ -77,20 +76,20 @@ impl PersonalAccessToken {
     /// `maybe_rewrite_pat_request` so the hash is replicated in the prepare
     /// body; replicas decode and store it directly via
     /// [`Self::raw`]. Calling [`Self::new`] inside the state-machine apply
-    /// would re-roll `ring::rand` per replica and diverge state.
+    /// would re-roll `aws_lc_rs::rand` per replica and diverge state.
     ///
     /// # Panics
     ///
     /// Panics when the system random source fails.
     #[must_use]
     #[expect(
-        clippy::unwrap_used,
+        clippy::expect_used,
         reason = "the public signature has no error path, and a token without system randomness is guessable"
     )]
     pub fn mint_raw_and_hash() -> (String, String) {
         let mut buffer: [u8; SIZE] = [0; SIZE];
-        let system_random = ring::rand::SystemRandom::new();
-        system_random.fill(&mut buffer).unwrap();
+        aws_lc_rs::rand::fill(&mut buffer)
+            .expect("a personal access token requires secure randomness");
         let token = as_base64(&buffer);
         let hash = Self::hash_token(&token);
         (token, hash)

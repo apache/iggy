@@ -29,6 +29,7 @@ publish = false
 
 [dependencies]
 async-channel = { workspace = true }
+aws-lc-rs = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
@@ -36,7 +37,6 @@ futures = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 message_bus = { workspace = true }
-ring = { workspace = true }
 rustls = { workspace = true }
 server_common = { workspace = true }
 thiserror = { workspace = true }

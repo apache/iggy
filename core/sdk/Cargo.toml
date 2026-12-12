@@ -36,6 +36,7 @@ reader-diagnostics = ["iggy_common/reader-diagnostics"]
 async-broadcast = { workspace = true }
 async-dropper = { workspace = true }
 async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
 bon = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -52,7 +53,6 @@ reqwest = { workspace = true }
 reqwest-middleware = { workspace = true }
 reqwest-retry = { workspace = true }
 reqwest-tracing = { workspace = true }
-ring = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
