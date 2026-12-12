@@ -121,6 +121,8 @@ func main() {
 
 `CreateTopic` accepts `*iggcon.TopicOptions`. A nil value selects server defaults. `CreateStream` accepts `*iggcon.StreamOptions`. `UpdateTopic`, `UpdateStream` and `UpdateUser` accept typed patches. `DescribeOptions` lists the keys and mutability flags.
 
+If the stream does not exist, `GetStream` returns a nil stream and no error, as the Rust SDK returns `None`.
+
 ### Consumer
 
 ```go
@@ -232,7 +234,7 @@ Crash durability follows the topic's `durability` policy: `replicated` confirms 
 
 The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGroup`, `GetConsumerGroups` and `SyncConsumerGroup`. A one-shot `PollMessages` reads an explicit partition. Use `reader.NewPartitionReader` or `reader.NewIggyConsumer` with `iggcon.NewGroupConsumer` to read the full assignment.
 
-The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
+The reader joins, refreshes assignments and leaves on `Close`. If the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
 
 ## Connection strings and metadata
 

@@ -138,7 +138,7 @@ func ensureStream(ctx context.Context, cli iggcon.Client, name string) (*iggcon.
 		return nil, err
 	}
 	stream, err := cli.GetStream(ctx, identifier)
-	if err == nil {
+	if err == nil && stream != nil {
 		log.Printf("Reusing stream %q (id %d) from an earlier run", name, stream.Id)
 		return stream, nil
 	}
@@ -154,6 +154,9 @@ func ensureStream(ctx context.Context, cli iggcon.Client, name string) (*iggcon.
 	stream, err = cli.GetStream(ctx, identifier)
 	if err != nil {
 		return nil, fmt.Errorf("read stream %q after it already existed: %w", name, err)
+	}
+	if stream == nil {
+		return nil, fmt.Errorf("stream %q already existed, and then it was deleted", name)
 	}
 	log.Printf("Reusing stream %q (id %d) from an earlier run", name, stream.Id)
 	return stream, nil

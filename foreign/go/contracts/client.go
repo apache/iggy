@@ -65,6 +65,8 @@ type Client interface {
 	RetireGeoOrigin(ctx context.Context, origin string) error
 
 	// GetStream get the info about a specific stream by unique ID or name.
+	// If the stream does not exist, it returns a nil stream and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the streams.
 	GetStream(ctx context.Context, streamId Identifier) (*StreamDetails, error)
 
