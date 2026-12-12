@@ -186,6 +186,8 @@ export class CommandResponseStream extends EventEmitter {
   private readonly vsrSession = new VsrSession();
   private readonly lanes: MutationLanes;
   private readonly replicas = new Map<number, ReplicaSlot>();
+  private readonly connections = new Set<IggyConnection>();
+  private connecting = false;
   private readonly partitionRoutes = new Map<string, CachedRoute>();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
@@ -227,9 +229,13 @@ export class CommandResponseStream extends EventEmitter {
   private heartbeatIntervalHandler?: NodeJS.Timeout;
   isAuthenticated = false;
   userId?: number;
+  /** Settles once `destroy()` has closed every link and emitted `end`, whatever the `end` listeners do. */
+  readonly ended: Promise<void>;
+  private resolveEnded!: () => void;
 
   constructor(config: ClientConfigOrString) {
     super();
+    this.ended = new Promise<void>((resolve) => { this.resolveEnded = resolve; });
     this.options = normalizeClientConfig(config);
     this.signInCredentials = this.options.credentials;
     this.configuredEndpoint = { host: this.options.options.host ?? '127.0.0.1', port: this.options.options.port };
@@ -1257,8 +1263,47 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private connectionFor(endpoint: Endpoint): IggyConnection {
+    this.lifetime.signal.throwIfAborted();
     const connection = new IggyConnection({ ...this.options, options: { ...this.options.options, ...endpoint } });
-    connection.on('eviction', (error) => this.emit('eviction', error));
+    this.connections.add(connection);
+    void connection.socketClosed.then(() => this.connections.delete(connection));
+    connection.on('connecting', () => {
+      if (!this.lifetime.signal.aborted && !this.connecting) {
+        this.connecting = true;
+        this.emit('connecting');
+      }
+    });
+    connection.on('connect', () => {
+      if (!this.lifetime.signal.aborted) {
+        this.connecting = false;
+        // Listener exceptions must not enter the dial's transport retry path.
+        process.nextTick(() => {
+          if (!this.lifetime.signal.aborted)
+            this.emit('connected');
+        });
+      }
+    });
+    // The link reports failures and evictions from inside its socket handlers,
+    // whose catch blocks would take a listener exception for a transport
+    // failure, so public listeners run on the next tick instead.
+    connection.on('error', (error: unknown) => {
+      if (connection.ending || this.lifetime.signal.aborted) return;
+      // A custom DNS lookup can fail with a value that is not an Error.
+      const reported = error instanceof Error ? error : new Error('connection failed', { cause: error });
+      process.nextTick(() => {
+        // Keep diagnostic link errors separate from EventEmitter's special
+        // 'error' event: internal events.once waits must survive link recovery.
+        if (!this.lifetime.signal.aborted)
+          this.emit('connectionError', reported);
+      });
+    });
+    connection.on('eviction', (error) => {
+      if (this.lifetime.signal.aborted) return;
+      process.nextTick(() => {
+        if (!this.lifetime.signal.aborted)
+          this.emit('eviction', error);
+      });
+    });
     return connection;
   }
 
@@ -1675,6 +1720,18 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   destroy(): void {
+    if (this.lifetime.signal.aborted) return;
+    const closed = Array.from(this.connections, (connection) => connection.socketClosed);
+    void Promise.all(closed).then(() => {
+      // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+      process.nextTick(() => {
+        try {
+          this.emit('end');
+        } finally {
+          this.resolveEnded();
+        }
+      });
+    });
     this.signInCredentials = undefined;
     this.lifetime.abort(new Error('client destroyed'));
     this.resetSession();
