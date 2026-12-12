@@ -316,7 +316,7 @@ fn new_partition_store(
         )
         .map_err(|error| ServerError::Iggy(Box::new(error)))?,
     );
-    let solo = topology.replica_count == 1 && topology.admission.is_none();
+    let solo = topology.is_solo();
     if shard_id == 0 {
         refuse_partitionless_stream_keys(streams, &key_context, solo)?;
     }
@@ -973,17 +973,11 @@ pub(in crate::boot) struct RecoveredOwnerState {
     pub(in crate::boot) recovered_state: Option<VsrState>,
     pub(in crate::boot) snapshot_checkpoint: (u64, u128),
     pub(in crate::boot) history: HistoryRecovery,
-    /// This node may have acknowledged metadata ops its storage lost, see
-    /// `VsrConsensus::begin_storage_recovery`.
-    pub(in crate::boot) verify_storage: bool,
     /// The voters `--lost-voter` asks the others to retire, a node bitmask.
     pub(in crate::boot) retirement_requests: u32,
     /// The metadata store held nothing at boot.
     pub(in crate::boot) storage_empty: bool,
-    /// The role metadata recovery checked against the superblock.
-    pub(in crate::boot) metadata_role: MetadataRestore,
-    /// The source of the metadata transition the bootstrap record holds.
-    pub(in crate::boot) metadata_source: Option<GroupConfiguration>,
+    pub(super) metadata_group: Option<RestoredMetadataGroup>,
 }
 
 /// Rebuild metadata consensus from what recovery read off this replica's own disk.
@@ -998,7 +992,6 @@ pub(in crate::boot) fn restore_metadata_consensus(
     bus: Rc<IggyMessageBus>,
 ) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
     let journal = &owner.journal;
-    let replica_count = topology.replica_count;
     let recovered_state = &owner.recovered_state;
     let snapshot_floor = owner
         .snapshot
@@ -1013,15 +1006,6 @@ pub(in crate::boot) fn restore_metadata_consensus(
     let prepare_queue_depth = config.metadata.prepare_queue_depth;
 
     let last_header = journal_head(journal, owner.last_journaled_op);
-    // Every multi-voter group probes before voting. Only a singleton can
-    // initialize locally because it has no peer to ask.
-    let join = if replica_count > 1 {
-        JoinMode::ProbeAsBackup {
-            await_state_transfer: true,
-        }
-    } else {
-        JoinMode::Init
-    };
     let timers = consensus_timers(config);
     // Request queue keeps the stock 2x ratio over the prepare queue
     // (32 -> 64 at defaults): buffered requests are cheap relative to
@@ -1055,10 +1039,10 @@ pub(in crate::boot) fn restore_metadata_consensus(
         // guard treats as set. The deterministic simulator overrides this
         // with a seed-derived value bumped per restart.
         incarnation: Some(rand::random::<u128>() | 1),
-        join,
+        join: metadata_voter_join(topology.replica_count),
     };
     let retired_nodes = bus.retired_nodes();
-    if !matches!(owner.metadata_role, MetadataRestore::Static) {
+    if owner.metadata_group.is_some() {
         let slot = topology.self_replica_id;
         info!(
             slot,
@@ -1069,18 +1053,13 @@ pub(in crate::boot) fn restore_metadata_consensus(
     }
     let consensus = restore_metadata_group(
         topology,
-        &owner.metadata_role,
-        owner.metadata_source.as_ref(),
+        owner.metadata_group.as_ref(),
         bus,
         local_pipeline,
         restore,
     )?;
     restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
-    if owner.verify_storage
-        || recovered_state
-            .as_ref()
-            .is_some_and(|state| state.storage_recovering)
-    {
+    if consensus.replica_count() > 1 {
         consensus.require_recovery_view();
     }
     consensus.sequencer().set_sequence(restored_op);
@@ -1089,18 +1068,9 @@ pub(in crate::boot) fn restore_metadata_consensus(
         last_header.map_or((snapshot_floor, 0), |header| (header.op, header.checksum)),
         recovered_state.as_ref(),
     );
-    // A SOLO replica's durable journal head IS its commit point: quorum is
-    // 1-of-1, so an entry commits the instant it is durable, and the acks
-    // the cluster ceremony below would wait on cannot topologically exist.
-    // The embedded watermark is structurally one op stale (the commit point
-    // is only ever written down inside the NEXT entry), so trusting it solo
-    // manufactures an "uncommitted" suffix that provably committed and
-    // wedges the recovery barrier forever.
-    let commit_watermark = if replica_count == 1 && !consensus.is_learner() {
-        restored_op
-    } else {
-        commit_watermark
-    };
+    // Replay already applies the entire journal for a singleton. After
+    // promotion the original roster can still have one entry, but the
+    // journal head may be ahead of what the state machine applied.
     // The commit point is restored from the WAL's embedded watermark (each
     // journaled prepare carries the primary's commit at send time), NOT from
     // the journal head: journaled does not imply committed, and claiming
@@ -1233,31 +1203,25 @@ fn restore_retirements(
     consensus.set_retirement_requests(owner.retirement_requests);
 }
 
-/// A bootstrap record, when one exists, decides the voters. The roster
-/// derives them only for the static epoch.
-fn restore_metadata_group(
+/// Resolve the opening group once so the storage gate and consensus use
+/// the same voters. A pending transition still opens its source group.
+pub(super) struct RestoredMetadataGroup {
+    pub(super) configuration: GroupConfiguration,
+    pub(super) learner: Option<Learner>,
+}
+
+/// Only an original voter without a durable configuration uses the static roster.
+pub(super) fn resolve_metadata_group(
     topology: &TcpTopology,
     role: &MetadataRestore,
     transition_source: Option<&GroupConfiguration>,
-    bus: Rc<IggyMessageBus>,
-    pipeline: LocalPipeline,
-    restore: VsrRestore<'_>,
-) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+) -> Result<Option<RestoredMetadataGroup>, ServerError> {
     let slot = topology.self_replica_id;
-    let metadata_group = server_common::sharding::METADATA_GROUP;
     let (configuration, learner) = match *role {
         MetadataRestore::Static => {
             let voters = ReplicaSet::all(topology.replica_count);
             let Some(admission) = &topology.admission else {
-                return Ok(VsrConsensus::restored(
-                    topology.cluster_id,
-                    slot,
-                    voters,
-                    metadata_group,
-                    bus,
-                    pipeline,
-                    restore,
-                ));
+                return Ok(None);
             };
             info!(slot, storage_incarnation = %admission.storage_incarnation, "Node {slot} runs as a learner of the metadata group.");
             (
@@ -1300,6 +1264,36 @@ fn restore_metadata_group(
             });
         }
     };
+    Ok(Some(RestoredMetadataGroup {
+        configuration,
+        learner,
+    }))
+}
+
+fn restore_metadata_group(
+    topology: &TcpTopology,
+    group: Option<&RestoredMetadataGroup>,
+    bus: Rc<IggyMessageBus>,
+    pipeline: LocalPipeline,
+    restore: VsrRestore<'_>,
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+    let slot = topology.self_replica_id;
+    let metadata_group = server_common::sharding::METADATA_GROUP;
+    let Some(&RestoredMetadataGroup {
+        configuration,
+        learner,
+    }) = group
+    else {
+        return Ok(VsrConsensus::restored(
+            topology.cluster_id,
+            slot,
+            ReplicaSet::all(topology.replica_count),
+            metadata_group,
+            bus,
+            pipeline,
+            restore,
+        ));
+    };
     if let Some(learner) = learner {
         let learners = LearnerSet::new(&configuration.members(), &[learner])
             .map_err(|source| JoinError::LearnerSet { slot, source })?;
@@ -1323,9 +1317,22 @@ fn restore_metadata_group(
             metadata_group,
             bus,
             pipeline,
-            restore,
+            VsrRestore {
+                join: metadata_voter_join(configuration.members().len()),
+                ..restore
+            },
         )
         .map_err(|source| ServerError::MetadataRole { node: slot, source })
+    }
+}
+
+const fn metadata_voter_join(voters: u8) -> JoinMode {
+    if voters == 1 {
+        JoinMode::Init
+    } else {
+        JoinMode::ProbeAsBackup {
+            await_state_transfer: true,
+        }
     }
 }
 
@@ -1414,8 +1421,7 @@ mod tests {
         let restore_as = |role: &MetadataRestore, source: Option<&GroupConfiguration>| {
             restore_metadata_group(
                 &topology,
-                role,
-                source,
+                resolve_metadata_group(&topology, role, source)?.as_ref(),
                 Rc::new(IggyMessageBus::new(0)),
                 LocalPipeline::new(),
                 VsrRestore {
@@ -1463,6 +1469,28 @@ mod tests {
         assert_eq!(learner.members().nodes(), &[0, 7]);
         assert_eq!((learner.node_id(), learner.configuration_epoch()), (31, 1));
         assert!(learner.is_learner());
+
+        let sole = |epoch| {
+            GroupConfiguration::new(
+                ConfigurationEpoch::from(epoch),
+                ReplicaSet::new(&[31]).expect("sole voter"),
+                &[StorageIncarnation::from(0x2F)],
+            )
+            .expect("sole voter")
+        };
+        let growing = restore_as(&entering, Some(&sole(1))).expect("reopen sole source voter");
+        assert_eq!(growing.replica_count(), 1);
+        assert!(!growing.is_learner());
+        let shrinking = restore_as(
+            &MetadataRestore::Voter {
+                configuration: sole(3),
+                entry_view: Some(10),
+            },
+            Some(&configuration),
+        )
+        .expect("reopen multi-voter source");
+        assert_eq!(shrinking.replica_count(), 3);
+        assert!(!shrinking.is_learner());
     }
 
     #[test]

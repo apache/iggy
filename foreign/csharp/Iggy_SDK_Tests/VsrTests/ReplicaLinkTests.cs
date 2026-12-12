@@ -205,6 +205,24 @@ public sealed class ReplicaLinkTests
         Assert.True(restarts[^1] > restarts[0], "At least one held sync exhausted the shared refresh budget.");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task given_a_transient_bind_refusal_when_reading_metadata_should_retry_on_the_same_connection(
+        bool reconnect)
+    {
+        using var cluster = new LinkCluster(refuseFirstCoordinatorBind: true);
+        using var client = await SignedInAsync(cluster.Primary.Port, reconnect);
+
+        var metadata = await client.GetClusterMetadataAsync(TestContext.Current.CancellationToken);
+
+        Assert.NotNull(metadata);
+        Assert.Equal(1, cluster.Coordinator.Connections);
+        Assert.Equal(2, cluster.Coordinator.Requests(BIND_SESSION_CODE));
+        Assert.Equal(1, cluster.Coordinator.Requests(GET_CLUSTER_METADATA_CODE));
+        Assert.Equal(0, cluster.Coordinator.Registrations);
+    }
+
     [Fact]
     public async Task given_reconnection_disabled_when_a_link_drops_should_keep_it_down()
     {
@@ -416,10 +434,15 @@ public sealed class ReplicaLinkTests
         internal int PrimaryWrites;
         internal Action? OnPrimaryBind;
 
-        internal LinkCluster()
+        internal LinkCluster(bool refuseFirstCoordinatorBind = false)
         {
             Coordinator.Serve(request =>
             {
+                if (refuseFirstCoordinatorBind && request.Code == BIND_SESSION_CODE
+                    && Coordinator.Requests(BIND_SESSION_CODE) == 1)
+                {
+                    return Reply(request.Operation, [], TRANSIENT_NOT_ACCEPTED);
+                }
                 if (SyncsHeld && request.Code == CommandCodes.SYNC_CONSUMER_GROUP_CODE)
                 {
                     _syncRelease.Task.GetAwaiter().GetResult();

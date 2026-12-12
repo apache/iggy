@@ -83,7 +83,7 @@ async fn try_send_returns_backpressure_when_queue_full() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_0,
         bus0.config().reconnect_period,
     )

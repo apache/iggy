@@ -13,8 +13,10 @@
     "external-authentication",
     "monitoring",
     "docker",
+    "helm",
     "testing",
     "linux-tuning",
+    "cpu-placement",
     "benchmarking"
   ]
 }

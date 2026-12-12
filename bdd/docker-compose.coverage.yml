@@ -39,7 +39,7 @@ services:
         trap 'cargo llvm-cov report --lcov --output-path /reports/rust-bdd-coverage.lcov' EXIT
         TEST_ARGS=()
         case "$$BDD_FEATURE" in
-          raw_command|deferred_polling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
+          deferred_polling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
         esac
         cargo test --locked -p bdd --features "$$BDD_RUST_FEATURES" "$${TEST_ARGS[@]}"
 
@@ -101,7 +101,6 @@ services:
       - |
         FILTER=""
         case "$$BDD_FEATURE" in
-          raw_command)        FILTER='--filter-trait Category=raw-command' ;;
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
         esac
         dotnet test $$FILTER --coverage --coverage-output-format cobertura --coverage-output csharp-bdd-coverage.cobertura.xml --results-directory /reports
@@ -114,7 +113,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
         esac
         gradle --no-daemon test jacocoTestReport && cp build/reports/jacoco/test/jacocoTestReport.xml /reports/java-bdd-coverage.xml

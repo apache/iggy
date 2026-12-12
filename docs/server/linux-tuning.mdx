@@ -1,11 +1,45 @@
 ---
 title: Linux tuning
-description: "Prepare Linux hosts for Iggy and measure the effects of memory, CPU, storage, and network tuning."
+description: "Prepare Linux hosts and cloud VMs for Iggy: the build, the allocator and huge pages, writeback, storage, network and CPU placement, with measured results and experiments."
 ---
 
-Host settings affect both production latency and benchmark results. Start with the distribution defaults, satisfy Iggy's runtime requirements, then change one setting at a time. The examples below are experiments for dedicated Linux hosts, not a configuration to apply unchanged to every VM.
+Host settings affect production latency and benchmark results. The tables identify what changed in recorded runs, including the host and workload where known. Treat other tuning suggestions as experiments. Start from the distribution defaults, change one setting at a time and keep it only if your measurements support it.
 
 Use the [benchmarking guide](/docs/server/benchmarking) to compare throughput, p50, p99 and p99.9 latency, memory use, and errors under the same workload. Keep the server version, transport, topic durability, CPU allocation, and storage identical between runs.
+
+## Baseline for a dedicated host
+
+Check these first on a host that runs only Iggy. Each row has a section below.
+
+| Area | Starting point | Basis |
+| --- | --- | --- |
+| Build | A release build compiled for the CPU of the host | [Build for the host CPU](#build-for-the-host-cpu) |
+| Allocator | `MIMALLOC_ALLOW_THP=0` in the environment of the server process | Measured. Compaction stalls fell from over 1,000 in 30 seconds to 0, and p99.9 latency from 37 ms to 3.6 ms |
+| Huge page pool | Optional. A HugeTLB pool of whole GiB with `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` | Experiment |
+| Writeback | `vm.dirty_background_bytes` in place of the percentage limit | Measured together with two other writeback settings. Flush bursts of 4 to 5 seconds stopped on a 128 GiB host |
+| Data volume | A dedicated disk, `noatime`, the `none` I/O scheduler on NVMe and periodic `fstrim` where supported | TRIM is measured, the rest are experiments |
+| Network | The defaults, then `net.ipv4.tcp_slow_start_after_idle=0` when clients wait in long polls | Experiment |
+| CPUs | Shards alone on their cores, interrupts and other processes on housekeeping cores | Measured fewer network interrupts on shard CPUs. See [CPU placement](/docs/server/cpu-placement) |
+| Process limits | File descriptor and locked-memory limits set on the service | Runtime requirement |
+
+Inspect the host first and save the current values. The following examples assume an existing `iggy-server.service`. A systemd drop-in sets the allocator option before startup. Adjust the example limits to fit the service's [memory and file descriptor budget](#runtime-access-and-process-limits).
+
+```ini
+# /etc/systemd/system/iggy-server.service.d/tuning.conf
+[Service]
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+Environment="MIMALLOC_ALLOW_THP=0"
+```
+
+Test writeback separately. This example starts background writeback at 256 MiB of dirty memory and affects the whole host.
+
+```ini
+# /etc/sysctl.d/90-iggy.conf
+vm.dirty_background_bytes = 268435456
+```
+
+After installing the drop-in, run `systemctl daemon-reload` and restart the server. Apply the writeback file with `sysctl -p /etc/sysctl.d/90-iggy.conf` when you are ready to test that change. [Verify under load](#verify-under-load) after each step.
 
 ## Inspect the host first
 
@@ -22,11 +56,46 @@ ulimit -Sl
 ulimit -Hl
 sysctl vm.swappiness vm.dirty_background_bytes vm.dirty_bytes
 sysctl vm.dirty_background_ratio vm.dirty_ratio
+sysctl net.ipv4.tcp_slow_start_after_idle
+cat /sys/kernel/mm/transparent_hugepage/enabled
+cat /sys/kernel/mm/transparent_hugepage/defrag
 grep -E '^(HugePages_|Hugepagesize|Hugetlb|AnonHugePages)' /proc/meminfo
 ls /sys/kernel/mm/hugepages/
+lsblk -o NAME,MODEL,ROTA,SCHED,DISC-MAX,MOUNTPOINT,FSTYPE
+findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS --target /var/lib/iggy
 ```
 
-The shell's limits are not necessarily the service's limits. For a running process, inspect `/proc/PID/limits`, `/proc/PID/status`, and its cgroup limits. Replace `PID` with that process's ID. Record the VM type, vCPU topology, memory limit, disk type and provisioned throughput, filesystem, and network bandwidth with the result.
+Use the server's data directory for the `findmnt` lookup. The storage examples below assume `/var/lib/iggy` is a dedicated mount point. Verify the returned `TARGET` before you remount or trim anything. Both operations affect the whole filesystem.
+
+The shell's limits are not necessarily the service's limits. For a running process, inspect `/proc/PID/limits`, `/proc/PID/status`, and its cgroup limits. Replace `PID` with that process's ID. Record the VM type, vCPU topology, memory limit, disk type and provisioned throughput, filesystem, mount options, and network bandwidth with the result.
+
+## Build for the host CPU
+
+Measure and deploy a release build. Use the same build profile for every run you compare. The release profile of the Iggy workspace sets `lto = true` and `codegen-units = 1`.
+
+`-C target-cpu` instructs rustc to generate code specifically for a particular processor, and `native` selects the processor of the build host. `rustc --print target-cpus` lists the valid names and the default CPU of the current target. The Iggy repository's standard performance suite builds the server with `RUSTFLAGS="-C target-cpu=native"`:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin iggy-server
+```
+
+If an x86-64 build with Rust 1.100.0 fails with `rustc-LLVM ERROR: Cannot select` in `libbz2_rs_sys::compress_block`, retry with `RUSTFLAGS="-C target-cpu=native -C target-feature=-avx512f"`. This workaround keeps the native CPU target and disables AVX-512 for Rust code. Use the same flags for both sides of a comparison and record them. See the [rustc code generation options](https://doc.rust-lang.org/rustc/codegen-options/index.html#target-feature).
+
+Without a CPU override, rustc uses the default CPU of its target. For a benchmark, and for a host where tail latency matters, build from source on the machine type you deploy to and run the binary natively under its own systemd unit. A container works too, with the extra settings under [Containers](#containers).
+
+Add `--features systemd` for a unit with `Type=notify`. With that feature the server sends `READY=1` only after every enabled transport is bound and accepting, and it answers `WatchdogSec=` with watchdog pings.
+
+A binary built for one CPU needs a CPU with the same instruction set extensions. The Rust Reference calls executing code with unsupported features undefined behavior on x86. Build on the machine type you deploy to, or name the oldest CPU of the fleet instead of `native`. For AWS Graviton, the [Graviton getting started guide](https://github.com/aws/aws-graviton-getting-started/blob/main/rust.md) gives `-Ctarget-cpu=neoverse-n1` for code that will only run on Graviton2 and later, and `-Ctarget-feature=+lse` for code that also runs on other Arm CPUs with the Large System Extensions. Since Rust 1.57, arm64 Linux builds use outline atomics by default, which run LSE instructions where the CPU has them.
+
+### Profile-guided builds
+
+The repository's `scripts/pgo.sh`, added after server 0.10.0, builds a profile-guided (PGO) server, or a BOLT and PGO server with `--bolt`. It takes `--target-cpu <cpu>`, with `native` as the default. It trains the server on a 3-node cluster on the build host with plain TCP clients, and its own help lists the trade-offs:
+
+- Code the training does not run is treated as cold and can run slower than in a normal release build, for example the QUIC, WebSocket, HTTP and TLS paths, a server without cluster mode, failover, and the recovery of existing data at startup.
+- PGO and `--target-cpu` do not reach C code that cc-rs builds, for example the mimalloc allocator.
+- The binaries have the default cargo features only, so they lack the `systemd` feature that a `Type=notify` unit needs.
+
+Compare a PGO binary with a plain `target-cpu` build under your own load before you deploy it.
 
 ## Runtime access and process limits
 
@@ -50,34 +119,104 @@ Unlimited locked memory is an option for a dedicated service with a planned memo
 
 Recheck the actual process limits after restarting the service. PAM settings in `/etc/security/limits.conf` do not configure a system service. See [systemd resource limits](https://man7.org/linux/man-pages/man5/systemd.exec.5.html#PROCESS_PROPERTIES).
 
-## Swapping and writeback
+## Transparent huge pages and mimalloc
 
-On a host with disk-backed swap and enough RAM for the workload, try `vm.swappiness=10` and compare it with the existing value. It reduces the preference for swapping relative to reclaiming file cache. It does not disable swapping, and even `0` permits swapping under sufficient pressure. zram and zswap can warrant different values. See [Linux swappiness](https://docs.kernel.org/admin-guide/sysctl/vm.html#swappiness).
+Iggy's default server build uses mimalloc, and the server logs `Using mimalloc allocator` at startup. Builds that disable mimalloc do not use its environment options.
 
-```bash
-# Optional experiment. Record the previous value first.
-sudo sysctl -w vm.swappiness=10
+By default mimalloc asks the kernel for transparent huge pages (THP) on eligible heap mappings with `madvise(MADV_HUGEPAGE)`. What the kernel does with that request depends on `/sys/kernel/mm/transparent_hugepage/defrag`. In the `madvise` mode, which the kernel documentation calls the default behaviour, a page fault in an advised region can enter direct reclaim in the thread that faulted, in an effort to allocate the huge page immediately. An Iggy shard is one thread. While it waits in that page fault, every partition and every connection of the shard waits with it.
+
+### THP measurements
+
+Three servers with three shards each shared a 16-core host with the load generator. The servers used `tmpfs` and `replicated` durability for messages and offsets. After an 8-second warmup, an open-loop TCP workload sent 4,000 requests per second for 30 seconds. Each request carried 100 bytes and each resulting event carried 1,024 bytes. The host used `enabled=madvise` and `defrag=madvise` with no HugeTLB pool.
+
+Two pairs of runs alternated the order of the settings. Only `MIMALLOC_ALLOW_THP` changed. The table shows the pair in which the load generator met its pacing target in both runs.
+
+| Per 30-second run | mimalloc default | `MIMALLOC_ALLOW_THP=0` |
+| --- | --- | --- |
+| Server memory in transparent huge pages | 3,768 MiB | 0 |
+| Host compaction stalls, `compact_stall` in `/proc/vmstat` | 1,571 | 0 |
+| End-to-end p99 latency | 2.93 ms | 1.62 ms |
+| End-to-end p99.9 latency | 37.44 ms | 3.57 ms |
+| End-to-end p99.99 latency | 54.46 ms | 6.67 ms |
+
+Disabling THP cost 3.4% more server user CPU cycles per request in that pair. In the reverse order, p99.9 was 3.55 ms with THP disabled and 42.38 ms at the default. The load generator missed its pacing target in that default run, so the pair is excluded from the comparison.
+
+### Turn THP off for the server
+
+Set the option in the environment that starts the server:
+
+```ini
+[Service]
+Environment="MIMALLOC_ALLOW_THP=0"
 ```
 
-Leave memory for the kernel, page cache, other processes, and Iggy's buffers. Watch swap-in/out with `vmstat 1` and memory pressure in `/proc/pressure/memory`. Disabling swap does not fix an undersized memory budget.
+With it, mimalloc calls `prctl(PR_SET_THP_DISABLE)` at startup and no longer advises its mappings. The kernel documentation says that this flag disables THP completely for the process, irrespective of the global THP controls, and the [manual page](https://man7.org/linux/man-pages/man2/PR_SET_THP_DISABLE.2const.html) says that a child created with `fork` inherits it and that it is preserved across `execve`. The host mode stays as it is, so other processes on the host keep their huge pages.
 
-Dirty-page limits govern buffered writeback. Large percentage limits, such as `dirty_background_ratio=10` and `dirty_ratio=30`, can permit large bursts on high-memory VMs. If writeback coincides with latency spikes, compare explicit byte limits sized from disk throughput and the acceptable backlog.
+Set allocator variables in the launching environment or the service's `Environment=` entries before process startup. The server can allocate before loading its `.env` file, so a `MIMALLOC_` line in that file is too late.
 
-Byte and ratio forms are alternatives. Writing one disables its corresponding other form. These settings do not replace Iggy's persistence barriers. See [Linux writeback controls](https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-background-bytes).
+Where the kernel reports it, `/proc/PID/status` shows the result. `THP_enabled: 0` means the process runs without THP:
 
-## Huge pages and mimalloc
+```bash
+grep THP_enabled /proc/PID/status
+grep -E '^(Rss|AnonHugePages|Private_Hugetlb|Shared_Hugetlb)' /proc/PID/smaps_rollup
+```
 
-Huge pages can reduce translation overhead, but they consume memory differently from ordinary pages. Measure both throughput and tail latency. Iggy's default server build uses mimalloc. Check the startup allocator message, since builds that disable mimalloc do not use its environment options.
+`AnonHugePages` of the server should read 0 kB.
+
+### The host modes
+
+The kernel documents five `defrag` modes. Only two of them keep an advised region out of direct reclaim:
+
+| `defrag` | A page fault in a region advised with `MADV_HUGEPAGE` |
+| --- | --- |
+| `always` | Can stall for direct reclaim and compaction, including outside advised regions |
+| `madvise` | Enters direct reclaim like `always` |
+| `defer+madvise` | Enters direct reclaim and compaction like `always` |
+| `defer` | Wakes `kswapd` and `kcompactd` for background work |
+| `never` | Skips defragmentation for the THP fault |
+
+`defer+madvise` is sometimes suggested as the low-latency mode. For an allocator that advises its heap, as mimalloc does, it behaves like `madvise`.
+
+On a dedicated host, you can also disable automatic THP allocation for page sizes that inherit the top-level policy. Check each size before changing the host default.
+
+```bash
+cat /sys/kernel/mm/transparent_hugepage/enabled
+grep . /sys/kernel/mm/transparent_hugepage/hugepages-*/enabled
+echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+```
+
+The per-process option is enough for the server. A write to sysfs lasts until reboot. To apply the top-level setting at boot, install and enable this unit before restarting the host.
+
+```ini
+# /etc/systemd/system/thp-off.service
+[Unit]
+Description=Disable automatic transparent huge pages for sizes that inherit the host policy
+Before=iggy-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/enabled'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Per-size policies can override the top-level setting. Explicit `MADV_COLLAPSE` requests can bypass even a `never` setting on all sizes. The server's process-wide `PR_SET_THP_DISABLE` flag also blocks those requests. See [transparent huge-page controls](https://docs.kernel.org/admin-guide/mm/transhuge.html).
+
+## Explicit huge pages
+
+A reserved HugeTLB pool can reduce translation lookaside buffer (TLB) misses without relying on THP compaction at fault time. Its effect on Iggy was not measured. Compare throughput and tail latency with and without a pool.
 
 There are three distinct controls:
 
 | Control | Meaning |
 | --- | --- |
-| Transparent huge pages (THP) | Kernel promotion of eligible mappings. Inspect the top-level and per-size THP policies. |
+| Transparent huge pages (THP) | Kernel promotion of eligible mappings. Covered in the section above. |
 | Linux HugeTLB pools | Explicitly reserved pages. `vm.nr_hugepages` counts pages of the default size reported by `Hugepagesize`. |
 | mimalloc environment options | Tell the allocator which page mechanisms to request. They are not kernel pool sizes. |
 
-### Explicit large pages
+### Reserve the pool
 
 First verify the default page size and leave sufficient ordinary memory. If `Hugepagesize` is `2048 kB`, 512 reserved pages consume 1 GiB:
 
@@ -90,34 +229,136 @@ grep -E '^(HugePages_|Hugepagesize|Hugetlb)' /proc/meminfo
 
 The requested count may not be allocated on a fragmented host. Boot-time reservation is more reliable. Reserved HugeTLB memory is unavailable for ordinary allocations or page cache, even while unused. Check NUMA placement and the actual pool, not just the requested count. See [HugeTLB administration](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html).
 
-Try the allocator option on a mimalloc-enabled server, with access to the pool configured for its service account:
+For the default 64-bit mimalloc build, budget in whole GiB. Arena reservations start at 1 GiB and can grow. A smaller remainder cannot back another full arena, and the page cache cannot use it.
 
-```bash
-MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_VERBOSE=1 ./target/release/iggy-server
+### Let mimalloc use it
+
+Set both options on a mimalloc-enabled server, with access to the pool configured for its service account:
+
+```ini
+[Service]
+Environment="MIMALLOC_ALLOW_LARGE_OS_PAGES=1"
+Environment="MIMALLOC_ALLOW_THP=0"
 ```
 
-Set allocator variables in the launching environment or the service's `Environment=` entries before process startup. The server can allocate before loading its `.env` file. Verbose allocator output is useful for checking the experiment, then turn it off for timed runs.
+With `MIMALLOC_ALLOW_LARGE_OS_PAGES=1`, mimalloc first tries to map from the 2 MiB pool and falls back to an ordinary mapping when the pool cannot back the request. Without `MIMALLOC_ALLOW_THP=0` it advises that fallback mapping for transparent huge pages, which is the stalling case measured above. With both options, ordinary mappings use the host's base page size.
 
-**Do not copy a Linux page count into `MIMALLOC_RESERVE_HUGE_OS_PAGES`.** That mimalloc option counts **1 GiB pages**. A value of `2048` requests 2 TiB, whereas `vm.nr_hugepages=2048` represents 4 GiB only when the default HugeTLB page size is 2 MiB. A 2 MiB pool does not provide a matching 1 GiB reservation.
-
-A separate 1 GiB-page experiment requires platform support, a suitable pool, and a budget for each process. mimalloc advises normally choosing this reservation mode separately from `MIMALLOC_ALLOW_LARGE_OS_PAGES`. See [mimalloc environment options](https://github.com/microsoft/mimalloc#environment-options). HugeTLB allocation can require `CAP_IPC_LOCK` or membership in `vm.hugetlb_shm_group`, as described in [mmap permissions](https://man7.org/linux/man-pages/man2/mmap.2.html).
-
-### Transparent huge pages
-
-Inspect the current policy instead of universally enabling or disabling THP:
+To check the options in a foreground run, add `MIMALLOC_VERBOSE=1`. Verbose allocator output is useful for checking the experiment, then turn it off for timed runs:
 
 ```bash
-cat /sys/kernel/mm/transparent_hugepage/enabled
-cat /sys/kernel/mm/transparent_hugepage/defrag
+MIMALLOC_ALLOW_THP=0 MIMALLOC_ALLOW_LARGE_OS_PAGES=1 MIMALLOC_VERBOSE=1 ./target/release/iggy-server
 ```
 
-Compare the existing policy with `madvise` if allocator page promotion or compaction is relevant. Direct reclaim and compaction can stall allocations. On recent kernels, per-size policies and explicit `MADV_COLLAPSE` requests also matter, so the top-level switch alone does not describe all behavior. See [transparent huge-page controls](https://docs.kernel.org/admin-guide/mm/transhuge.html).
+HugeTLB allocation can require `CAP_IPC_LOCK` or membership in `vm.hugetlb_shm_group`, as described in [mmap permissions](https://man7.org/linux/man-pages/man2/mmap.2.html).
 
-Verify actual usage in `/proc/PID/smaps`: `AnonHugePages` reports PMD-sized anonymous THP, while `Private_Hugetlb` and `Shared_Hugetlb` identify explicit huge-page mappings. A successful pool reservation alone does not prove Iggy used it.
+Verify actual usage in `/proc/PID/smaps_rollup`: `Private_Hugetlb` and `Shared_Hugetlb` identify explicit huge-page mappings, while `AnonHugePages` reports PMD-sized anonymous THP. `HugePages_Free` in `/proc/meminfo` falls once the server uses the pool. A successful pool reservation alone does not prove Iggy used it.
+
+### Reserve at startup
+
+**Do not copy a Linux page count into `MIMALLOC_RESERVE_HUGE_OS_PAGES`.** That mimalloc option counts **1 GiB** of memory per unit. A value of `2048` requests 2 TiB, whereas `vm.nr_hugepages=2048` represents 4 GiB only when the default HugeTLB page size is 2 MiB.
+
+At startup the bundled mimalloc tries 1 GiB pages. If a 1 GiB page allocation fails, it retries with 2 MiB pages and uses that size for subsequent requests. It reserves whole GiB at a time and can stop short if a mapping fails or the reservation times out. For a dedicated pool of 2048 free 2 MiB pages, `4` requests the full 4 GiB. Budget across all processes and NUMA nodes and check how much was actually mapped.
+
+mimalloc advises normally choosing this reservation mode separately from `MIMALLOC_ALLOW_LARGE_OS_PAGES`. See [mimalloc environment options](https://github.com/microsoft/mimalloc#environment-options). A reservation of real 1 GiB pages requires platform support, a suitable pool, and a budget for each process.
+
+## Swapping and writeback
+
+On a host with disk-backed swap and enough RAM for the workload, try `vm.swappiness=10` and compare it with the existing value. It reduces the preference for swapping relative to reclaiming file cache. It does not disable swapping, and even `0` permits swapping under sufficient pressure. zram and zswap can warrant different values. See [Linux swappiness](https://docs.kernel.org/admin-guide/sysctl/vm.html#swappiness).
+
+```bash
+# Optional experiment. Record the previous value first.
+sudo sysctl -w vm.swappiness=10
+```
+
+Leave memory for the kernel, page cache, other processes, and Iggy's buffers. Watch swap-in/out with `vmstat 1` and memory pressure in `/proc/pressure/memory`. Disabling swap does not fix an undersized memory budget.
+
+Dirty-page limits govern buffered writeback. `vm.dirty_background_ratio` and `vm.dirty_background_bytes` set the amount of dirty memory at which the kernel's flusher threads start writing. `vm.dirty_ratio` and `vm.dirty_bytes` set the amount at which a process that writes has to write out dirty data itself. A percentage limit grows with the memory of the host, so on a large host it permits a large backlog.
+
+### Writeback measurements
+
+A host with 128 GiB of RAM and local NVMe storage ran a sustained produce workload with `vm.dirty_background_ratio=10`. It wrote nothing to disk for about 36 seconds. Then it flushed 10 to 12 GB in 4 to 5 seconds with the disk fully busy, and repeated that about every 40 seconds. These bursts can delay `fsync` calls and replica writes that share the disk.
+
+A second configuration used `vm.dirty_background_bytes=268435456` (256 MiB), `vm.dirty_bytes=2147483648` and `vm.dirty_expire_centisecs=500`. Writeback started within about a second and then kept pace with incoming data. The run did not isolate the effect of any one setting. To test the background threshold alone, record the old values and change just that threshold.
+
+```bash
+sudo sysctl -w vm.dirty_background_bytes=268435456
+cat /proc/sys/vm/dirty_background_bytes /proc/sys/vm/dirty_background_ratio
+```
+
+Size the threshold from the workload's write rate and the backlog you can accept. A byte limit for writers can throttle a burst that a percentage limit would have absorbed in memory, so compare it on your own storage before you keep it.
+
+Byte and ratio forms are alternatives. Writing one disables its corresponding other form, and the background pair and the writer pair are set independently, so a byte limit for background writeback works with a percentage limit for writers. These settings do not replace Iggy's persistence barriers. See [Linux writeback controls](https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-background-bytes).
+
+## Storage
+
+Give the data directory a disk of its own where you can, apart from the root filesystem, swap and system logs, so that their writes do not queue in front of the server's. Use storage with measured sustained bandwidth and latency, and record cloud volume and instance limits. Keep free space for segments, WAL, and recovery.
+
+ext4 and XFS both work for the data directory. Their defaults are a reasonable start.
+
+### Access times
+
+Linux normally uses `relatime`. A read can update the access time when it is no newer than the modification or change time, or when it is more than a day old. Reading a segment while a producer appends to it can therefore dirty the inode. To test `noatime` on a dedicated data mount, first save its current options.
+
+```bash
+sudo mount -o remount,noatime /var/lib/iggy
+findmnt -no OPTIONS --target /var/lib/iggy
+```
+
+Add `noatime` to the options of the mount in `/etc/fstab` to keep it. The effect of `noatime` alone was not measured for Iggy. See [mount(8)](https://man7.org/linux/man-pages/man8/mount.8.html).
+
+### I/O scheduler
+
+Check the I/O scheduler of each data device and compare `none` with the current setting under your load:
+
+```bash
+cat /sys/block/nvme0n1/queue/scheduler
+echo none | sudo tee /sys/block/nvme0n1/queue/scheduler
+```
+
+The bracketed name is the active scheduler. Use the actual device behind the data mount and try `none` only if the file lists it. On test VMs, NVMe devices with eight hardware queues showed `[none] mq-deadline`. Distribution defaults vary. To persist a measured improvement, use a udev rule that sets `ATTR{queue/scheduler}` for the data devices. See [Switching I/O schedulers](https://docs.kernel.org/block/switching-sched.html).
+
+### TRIM
+
+ext4 does not issue discard commands by default, so a deleted segment leaves its blocks marked as used on the SSD until something reports them free. `fstrim` reports unused blocks on a mounted filesystem. Check that the device and filesystem support discard first. A zero `DISC-MAX` in `lsblk` indicates no discard support from the device.
+
+Measured on local NVMe disks of a cloud VM: the data directory was deleted between benchmark passes and never trimmed, and persisted produce throughput fell from 1.88 million to 1.46 million messages per second over three passes. One `fstrim` of the data mount brought it back to 1.85 million.
+
+```bash
+sudo fstrim -v /var/lib/iggy
+systemctl status fstrim.timer
+```
+
+Check the schedule of `fstrim.timer` if the distribution provides it. A weekly trim suffices for most systems. After large deletions between benchmark runs, trim before the next measurement if the storage supports it. Trimming can delay other I/O. XFS also recommends periodic trim over continuous discard. See [fstrim(8)](https://man7.org/linux/man-pages/man8/fstrim.8.html), [ext4(5)](https://man7.org/linux/man-pages/man5/ext4.5.html) and [xfs(5)](https://man7.org/linux/man-pages/man5/xfs.5.html).
+
+### Journal and preallocation
+
+ext4 commits its journal every 5 seconds by default (`commit=5`).
+
+The topic setting `preallocate_segments` reserves each new segment with `fallocate` where the filesystem supports it. It is off by default, and with the default 1 GiB segment size it costs 1 GiB of disk per partition at creation. The server reserves with `FALLOC_FL_KEEP_SIZE`, which allocates the blocks without changing the file size.
+
+Compare warm-cache and cold-cache runs explicitly. Do not periodically drop caches or disable storage flushes to improve a benchmark number. Storage, retention, and the selected durability policy must match the workload being evaluated.
+
+## Network
+
+Socket-buffer requirements depend on bandwidth and round-trip time. For example, 10 Gbit/s across 10 ms has a bandwidth-delay product of about 12.5 MB. If the connection is window-limited, inspect `net.core.rmem_max`, `net.core.wmem_max`, `net.ipv4.tcp_rmem`, and `net.ipv4.tcp_wmem`. Larger ceilings permit larger buffers, but do not force the application to use them or guarantee higher throughput.
+
+Raise `somaxconn`, `tcp_max_syn_backlog`, or `netdev_max_backlog` only when backlog pressure or drops show the need. QUIC uses UDP, so TCP tuning does not configure its flow-control windows or UDP receive buffers.
+
+With the default `net.ipv4.tcp_slow_start_after_idle=1`, Linux can reduce the congestion window after a connection has been idle for the current retransmission timeout. A [deferred poll](/docs/sdk/deferred-polling) or a gap between replica writes can last that long. To test whether retaining the window helps, save the previous value and compare with `0`.
+
+```bash
+sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+```
+
+This is an experiment. Its effect on Iggy was not measured.
+
+Keep changes such as `tcp_tw_reuse`, shorter TCP timeouts, and wider ephemeral-port ranges tied to a demonstrated connection-churn problem. See [TCP controls](https://docs.kernel.org/networking/ip-sysctl.html) and [core networking controls](https://docs.kernel.org/admin-guide/sysctl/net.html).
 
 ## CPU placement and NUMA
 
 Allocate dedicated CPUs where possible. On the current server, `[sharding] cpu_allocation` and `pin_cores` control shard placement, and the process's allowed CPU set constrains allocation. Check the embedded configuration for the exact version being deployed. Separate server CPUs from a colocated load generator and leave capacity for kernel and network work.
+
+With the default `pin_cores = true` each shard thread is pinned to one CPU, and it does its best work when nothing else runs there. On an untuned host, network interrupts and every other process can land on shard CPUs. [CPU placement](/docs/server/cpu-placement) builds a split with standard Linux interfaces: a few housekeeping cores take every movable interrupt and every other process, and the remaining cores run the shards alone. Measured on a 16 vCPU guest: an `iperf3` run of 15 seconds delivered 427,280 network queue interrupts to the CPUs that would run shards, and 4 after the split. That page also covers SMT siblings, hosts with several NUMA nodes, irqbalance, kernel boot parameters and the network drivers of AWS, Google Cloud and Azure.
 
 Inspect NUMA topology with `lscpu` or `numactl --hardware`. Compare physical-core-only placement with SMT when relevant. Match memory placement and any per-node huge-page reservation to the CPUs running the shards. Avoid assuming that allocating a pool on one NUMA node helps shards running on another.
 
@@ -125,20 +366,72 @@ For a reproducible dedicated-host experiment, compare the `performance` CPU gove
 
 Inspect CPU steal time, cgroup throttling, and per-core utilization before increasing shard counts. If one core handles most interrupts or receive processing, inspect RSS queue distribution and IRQ affinity. Do not disable irqbalance or assign every IRQ to a fixed core without measuring. See [Linux network scaling](https://docs.kernel.org/networking/scaling.html).
 
-## Network and storage
+## Cloud VMs
 
-Socket-buffer requirements depend on bandwidth and round-trip time. For example, 10 Gbit/s across 10 ms has a bandwidth-delay product of about 12.5 MB. If the connection is window-limited, inspect `net.core.rmem_max`, `net.core.wmem_max`, `net.ipv4.tcp_rmem`, and `net.ipv4.tcp_wmem`. Larger ceilings permit larger buffers, but do not force the application to use them or guarantee higher throughput.
+Everything above applies to a cloud VM. A VM adds a few rules of its own.
 
-Raise `somaxconn`, `tcp_max_syn_backlog`, or `netdev_max_backlog` only when backlog pressure or drops show the need. QUIC uses UDP, so TCP tuning does not configure its flow-control windows or UDP receive buffers.
+### Rules for any provider
 
-Keep changes such as `tcp_tw_reuse`, shorter TCP timeouts, and wider ephemeral-port ranges tied to a demonstrated connection-churn problem. See [TCP controls](https://docs.kernel.org/networking/ip-sysctl.html) and [core networking controls](https://docs.kernel.org/admin-guide/sysctl/net.html).
+- Read the image, do not assume it. The THP mode, the I/O scheduler, the mount options and whether irqbalance runs differ between images and between releases of one image. Run the checks under [Inspect the host first](#inspect-the-host-first) on a VM from the image you deploy.
+- Size from the VM at boot, not at image build. A resize can change memory and CPU topology. Recheck the page budget and CPU lists before the server starts, including after a resize.
+- Order the boot. THP mode, sysctl values, the pool, the data mount and the CPU layout must be in place before the server starts, because the server reads its allocator options and pins its shards once, at start.
+- Treat local instance storage as temporary. Keep independent replicas and plan for recovery after disk loss. On boot, verify the device identity and mount an existing filesystem intact. Format only a confirmed new, empty temporary disk. If the device or its contents are uncertain, stop before formatting or starting Iggy.
+- Prefer settings that apply live on a VM that holds data on a local disk. Sysctl values, a remount with `noatime`, the scheduler and the THP mode all change without a restart. Stopping and starting a VM can cost a node its local data. Check the provider's rules first.
+- Watch the provider's limits as well as the device. A network volume has provisioned IOPS and throughput, the VM type has its own caps on top, and the network interface has bandwidth and packet allowances. A workload that reaches one of them shows the same tail latency as a slow server.
+- Count physical cores. On many VM types a vCPU is one hardware thread and two vCPUs share a core. [CPU placement](/docs/server/cpu-placement#smt-siblings) shows how to read the topology.
+- Record steal time. `mpstat -P ALL 1` shows `%steal`, the time the hypervisor gave to someone else.
 
-Use storage with measured sustained bandwidth and latency, and record cloud volume and instance limits. Keep free space for segments, WAL, and recovery. Compare warm-cache and cold-cache runs explicitly. Do not periodically drop caches or disable storage flushes to improve a benchmark number. Storage, retention, and the selected durability policy must match the workload being evaluated.
+### AWS
+
+- EC2 instance store data [survives a reboot but is lost on stop, hibernation or termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html). Instance store volumes that support TRIM are fully trimmed before they are allocated, and AWS advises skipping the TRIM operation when you format them and using `fstrim` for periodic TRIM afterwards. See [SSD instance store volumes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ssd-instance-store.html).
+- The ENA driver counts the packets that the instance's network allowances queued or dropped. Read them with `ethtool -S` on the interface: `bw_in_allowance_exceeded`, `bw_out_allowance_exceeded`, `pps_allowance_exceeded`, `conntrack_allowance_exceeded` and `linklocal_allowance_exceeded`. An increase identifies the allowance the instance exceeded. Correlate it with the affected traffic before attributing a slowdown to that limit. See [Monitor network performance for ENA](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-network-performance-ena.html).
+- A cluster placement group is a logical grouping of instances within a single Availability Zone, and AWS recommends it for applications that benefit from low network latency, high network throughput, or both. It trades zone failure isolation for latency. See [placement strategies](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/placement-strategies.html).
+- ENA interrupts, the Rx ring, the NVMe I/O timeout for EBS volumes, ENA Express and time sync are in the [AWS section of CPU placement](/docs/server/cpu-placement#aws).
+
+### Google Cloud
+
+- To achieve the highest Local SSD performance, the disks must be attached with the NVMe interface. Local SSD data survives a guest reboot. A stop or suspension can discard it unless you explicitly select preservation where supported. See [About Local SSD disks](https://docs.cloud.google.com/compute/docs/disks/local-ssd).
+- The guest agent rewrites network queue affinity at every boot, and Compute Engine images run without irqbalance by default. gVNIC, Tier_1 networking, Persistent Disk and Hyperdisk interfaces and time sync are in the [Google Cloud section of CPU placement](/docs/server/cpu-placement#google-cloud).
+
+### Azure
+
+- On the v6 VM sizes, temporary NVMe disks are ephemeral and arrive raw and unformatted. After a user-initiated stop, a deallocation, planned maintenance or an automatic recovery event, the VM starts up with only raw temporary NVMe disks, so check each temporary disk before initializing it. Never reformat an existing filesystem on a routine reboot. See the [temporary NVMe disk FAQ](https://learn.microsoft.com/en-us/azure/virtual-machines/enable-nvme-temp-faqs).
+- With Accelerated Networking each virtual NIC has two interfaces, and part of its interrupts are VMBus channels that irqbalance cannot move. Those, the returning virtual function, Azure disks and time sync are in the [Azure section of CPU placement](/docs/server/cpu-placement#azure).
+
+### Other providers and bare metal
+
+The rules for any provider hold everywhere. Find the provider's statements on the lifetime of local disks, the network driver of the VM type and its limits before you size a cluster. Bare metal adds firmware settings, NIC placement and queue counts, which are in the [on premise section of CPU placement](/docs/server/cpu-placement#on-premise-and-bare-metal).
+
+## Containers
+
+A container shares the kernel of its host. The THP mode, the writeback limits, the I/O scheduler and the mount options of the data volume are host settings, so apply them on the host.
+
+The allocator options are process settings. Pass them as environment variables of the container, for example `-e MIMALLOC_ALLOW_THP=0` with `docker run` or an `environment:` entry in a compose file. [Docker deployment guidance](/docs/server/docker) covers the syscall profile and the locked-memory limit, and [CPU placement](/docs/server/cpu-placement#containers) covers the container's CPU set.
+
+## Verify under load
+
+Read each setting back from the running system, then watch the counters while the workload runs.
+
+1. On a mimalloc build with `MIMALLOC_ALLOW_THP=0`, check the process where the kernel exposes these fields. `THP_enabled` in `/proc/PID/status` reads 0 and `AnonHugePages` in `/proc/PID/smaps_rollup` reads 0 kB.
+2. Take the following host counters before and after each load window. `compact_stall` counts stalls for memory compaction. `thp_fault_fallback` counts faults that used smaller pages because allocation or charging failed. A fallback can occur without a stall. Other processes can increase either counter even when THP is disabled for Iggy.
+
+   ```bash
+   grep -E '^(compact_stall|compact_fail|thp_fault_alloc|thp_fault_fallback|pgscan_direct|allocstall)' /proc/vmstat
+   ```
+
+3. Watch `iostat -xz 1` for writeback bursts and elevated device latency under sustained load.
+4. Verify mount options with `findmnt -no OPTIONS --target /var/lib/iggy` and check the bracketed scheduler in `/sys/block/DEVICE/queue/scheduler`.
+5. Check memory, I/O and CPU pressure with `cat /proc/pressure/memory /proc/pressure/io /proc/pressure/cpu`.
+6. Check per-CPU load and steal time with `mpstat -P ALL 1`.
+7. Check the interface's drop counters with `ethtool -S` and compare `nstat -az TcpRetransSegs TcpExtListenOverflows` before and after the run.
+8. After a reboot, every check above passes with no manual step.
+
+The iostat and mpstat tools are provided by the sysstat package.
 
 ## Apply, verify, and reproduce
 
 Trial a change with a runtime setting first. Keep the previous value for rollback. Persist accepted sysctl values in a dedicated `/etc/sysctl.d/` file and accepted service limits or allocator variables in that service's systemd drop-in. THP sysfs writes require a boot-time mechanism of their own. Recheck effective values after reboot and process restart.
 
-Collect `vmstat 1`, `iostat -xz 1`, `mpstat -P ALL 1`, pressure counters, and network drop/retransmission counters alongside benchmark results. The iostat and mpstat tools are provided by the sysstat package. Run long enough to include segment flushes, WAL checkpoints, and sustained device limits, rather than measuring only buffered admission.
+Collect `vmstat 1`, `iostat -xz 1`, `mpstat -P ALL 1`, pressure counters, and network drop/retransmission counters alongside benchmark results. Run long enough to include segment flushes, WAL checkpoints, and sustained device limits, rather than measuring only buffered admission.
 
 Iggy's topic `durability` and `consumer_offset_durability` independently default to `replicated`. `persisted` changes completion guarantees, and huge pages or sysctl settings do not replace it. Poll auto-commit remains asynchronous. Record both policies, replication-group size, payload and batch sizes, warmup, CPU allocation, and the exact host changes with each benchmark result.

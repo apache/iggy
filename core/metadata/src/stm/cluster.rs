@@ -1003,7 +1003,7 @@ impl ClusterState {
         let mut bound_endpoints = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         for admission in self.admissions.values() {
-            let Some(endpoint) = admission.endpoint.replica_endpoint() else {
+            let Some(endpoint) = admission.endpoint.replica_target() else {
                 return Err(SnapshotError::InvalidState(
                     "invalid admission replica endpoint",
                 ));
@@ -1057,13 +1057,13 @@ impl ClusterState {
         if taken & (1 << slot.get()) != 0 {
             return Err(ManageClusterResult::NodeConflict);
         }
-        let endpoint = ClusterNodeEndpoint::from(admission.endpoint.clone());
+        let mut endpoint = ClusterNodeEndpoint::from(admission.endpoint.clone());
         let address = endpoint
-            .replica_endpoint()
+            .replica_target()
             .ok_or(ManageClusterResult::InvalidCommand)?;
         if self
             .admitted_nodes(now_us)
-            .any(|admitted| admitted.endpoint.replica_endpoint() == Some(address))
+            .any(|admitted| admitted.endpoint.replica_target().as_ref() == Some(&address))
         {
             return Err(ManageClusterResult::NodeConflict);
         }
@@ -1078,6 +1078,7 @@ impl ClusterState {
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
+        endpoint.ip = address.host().to_string();
         let record = AdmissionRecord {
             operation_id: metadata_op,
             request_id,

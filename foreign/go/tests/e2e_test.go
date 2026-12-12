@@ -309,9 +309,7 @@ func TestE2E_MetadataRequestsAcceptCounterGapsFromRawRequests(t *testing.T) {
 
 	for range 5 {
 		_, err := connected.SendBinaryRequest(ctx, vendorCode, nil)
-		// The server may not implement the code. What matters is that the
-		// exchange leaves the session usable for the metadata command below.
-		_ = err
+		require.ErrorIs(t, err, ierror.ErrInvalidCommand)
 	}
 
 	streamId, topicId := scratchTopic(t, connected, 1)

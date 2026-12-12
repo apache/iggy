@@ -89,6 +89,7 @@ pub mod framing;
 pub mod installer;
 pub mod lifecycle;
 pub mod replica;
+pub mod resolver;
 pub(crate) mod socket_opts;
 pub mod transports;
 
@@ -2615,7 +2616,9 @@ mod tests {
         DirectoryPeer {
             certificate: None,
             slot,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
             storage_incarnation: StorageIncarnation::from(incarnation),
         }
     }
@@ -2634,9 +2637,9 @@ mod tests {
         let events = logged_events(|| {
             bus.set_directory_peers(vec![
                 directory_peer(SELF_ID, BOUND),
-                roster_peer,
+                roster_peer.clone(),
                 directory_peer(6, 0),
-                admitted,
+                admitted.clone(),
             ]);
         });
 

@@ -22,5 +22,4 @@
 
 pub mod auth;
 pub mod deferred_polling;
-pub mod raw_command;
 pub mod server;
