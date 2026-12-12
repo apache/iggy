@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Pins the exact bytes of the `ApiVersions` v1 and v3 and the `Metadata` v0 responses, so a
+//! wrong varint, tagged-fields byte or field order fails here.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
+
 #[path = "common/codec.rs"]
 mod codec;
 #[path = "common/wire.rs"]

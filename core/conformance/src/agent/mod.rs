@@ -22,6 +22,8 @@
 
 mod calls;
 mod forms;
+#[cfg(test)]
+mod tests;
 
 use crate::format::Transport;
 use crate::protocol::{

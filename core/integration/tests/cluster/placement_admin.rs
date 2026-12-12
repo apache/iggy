@@ -93,8 +93,8 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         primary_node: node_id(0),
     };
 
-    let (leader, follower) = leader_and_follower(harness).await;
-    for node in [leader, follower] {
+    let nodes: [usize; 2] = leader_and_follower(harness).await.into();
+    for node in nodes {
         let reader = binary_reader(harness, node).await;
         assert_unauthorized(
             reader.maintain_cluster_node(&refused).await.map(|_| ()),
@@ -164,7 +164,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterNodeConflict,
+        &IggyError::ClusterNodeConflict,
     );
     assert_code(
         root.remove_metadata_voter(&RemoveMetadataVoter {
@@ -173,7 +173,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterNotMetadataVoter,
+        &IggyError::ClusterNotMetadataVoter,
     );
 
     let window = maintenance(after.revision, 2);
@@ -197,7 +197,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterRequestMismatch,
+        &IggyError::ClusterRequestMismatch,
     );
     assert_code(
         root.evacuate_cluster_node(&EvacuateClusterNode {
@@ -207,7 +207,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterOperationActive,
+        &IggyError::ClusterOperationActive,
     );
     assert_code(
         root.evacuate_cluster_node(&EvacuateClusterNode {
@@ -217,7 +217,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterNodeUnknown,
+        &IggyError::ClusterNodeUnknown,
     );
 
     let relogged = harness.tcp_root_client().await.expect("a new root login");
@@ -251,7 +251,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
     };
     assert_code(
         root.move_cluster_partition(&stale_move).await.map(|_| ()),
-        IggyError::ClusterRevisionChanged,
+        &IggyError::ClusterRevisionChanged,
     );
 
     let cancellation = CancelClusterAdmission {
@@ -281,7 +281,7 @@ async fn given_placement_operations_when_managing_should_authorize_replay_refuse
             })
             .await
             .map(|_| ()),
-        IggyError::ClusterOperationFinished,
+        &IggyError::ClusterOperationFinished,
     );
 
     let reopened = relogged
@@ -353,7 +353,7 @@ fn node_id(node: u8) -> ClusterNodeId {
 }
 
 #[track_caller]
-fn assert_code(result: Result<(), IggyError>, expected: IggyError) {
+fn assert_code(result: Result<(), IggyError>, expected: &IggyError) {
     let error = result.expect_err("the request is refused");
     assert_eq!(error.as_code(), expected.as_code(), "{error}");
 }
@@ -509,7 +509,7 @@ async fn given_a_node_in_maintenance_when_moving_a_partition_onto_it_should_refu
         })
         .await
         .map(|_| ()),
-        IggyError::ClusterOperationActive,
+        &IggyError::ClusterOperationActive,
     );
     let unchanged = root
         .get_topic(&stream, &topic_ident)
@@ -856,7 +856,7 @@ async fn given_a_staging_move_when_deleting_and_recreating_the_topic_should_fenc
             })
             .await
             .map(|_| ()),
-        IggyError::ClusterOperationActive,
+        &IggyError::ClusterOperationActive,
     );
     other.delete_topic(&stream, &id).await.unwrap();
     let status = other

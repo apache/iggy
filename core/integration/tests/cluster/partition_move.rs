@@ -386,7 +386,7 @@ fn assert_local_records(node: u8, segments: &BTreeMap<String, Vec<u8>>, expected
             let batch = decode_batch_slice(remaining).unwrap_or_else(|error| {
                 panic!("node {node}'s segment {name} has an invalid batch: {error}")
             });
-            for record in batch.iter() {
+            for record in &batch {
                 assert_eq!(
                     batch.header.base_offset + u64::from(record.header.offset_delta),
                     u64::from(offset),
@@ -487,32 +487,7 @@ async fn move_one_copy(
     .await;
     let stream = Identifier::named(STREAM_NAME).expect("stream name");
     let topic = Identifier::named(TOPIC_NAME).expect("topic name");
-
-    send(&setup, &stream, &topic, MOVED_PARTITION, 0..MESSAGES_BEFORE).await;
-    send(
-        &setup,
-        &stream,
-        &topic,
-        ACTIVE_PARTITION,
-        0..MESSAGES_BEFORE,
-    )
-    .await;
-    let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).expect("consumer id"));
-    setup
-        .store_consumer_offset(
-            &consumer,
-            &stream,
-            &topic,
-            Some(MOVED_PARTITION),
-            STORED_OFFSET,
-        )
-        .await
-        .expect("store the consumer offset");
-    let producer = BatchProducer::new(PRODUCER_ID, 0, 0).expect("a producer");
-    assert_eq!(
-        send_producer_batch(&setup, (&stream, &topic), producer).await,
-        u64::from(MESSAGES_BEFORE)
-    );
+    let (consumer, producer) = seed_partitions(&setup, &stream, &topic).await;
 
     let route = partition_route(&setup, &stream, &topic, MOVED_PARTITION).await;
     let planned = plan_move(
@@ -566,35 +541,15 @@ async fn move_one_copy(
     await_move(harness, &planned).await;
 
     let reader = root_client(harness, usize::from(planned.incoming)).await;
-    assert_eq!(
-        send_producer_batch(&reader, (&stream, &topic), producer).await,
-        u64::from(MESSAGES_BEFORE),
-        "a batch resent after the move gets the offset of its first write"
-    );
-    expect_messages(&reader, &stream, &topic, MOVED_PARTITION, MESSAGES_WRITTEN).await;
-    expect_messages(
+    assert_moved_partition_serves(
         &reader,
         &stream,
         &topic,
-        ACTIVE_PARTITION,
-        MESSAGES_BEFORE + MESSAGES_AFTER,
-    )
-    .await;
-    expect_offset(
-        &reader,
         &consumer,
-        (&stream, &topic),
-        MOVED_PARTITION,
-        STORED_OFFSET,
+        producer,
+        admitted.operation_id,
     )
     .await;
-    assert_eq!(
-        epoch_route(&reader, &stream, &topic)
-            .await
-            .configuration_epoch,
-        1
-    );
-    expect_single_move(&reader, admitted.operation_id).await;
 
     expect_epoch_routes_required(harness, &stream, &topic, planned.incoming, route.context()).await;
     let moved_primary = epoch_route(&reader, &stream, &topic).await.primary_replica;
@@ -608,6 +563,89 @@ async fn move_one_copy(
     let served = records(&reader, (&stream, &topic)).await;
     drop(reader);
 
+    assert_target_copies_survive_restart(
+        harness, &planned, &stream, &topic, &consumer, ids, &served,
+    )
+    .await;
+}
+
+/// Fills both partitions, stores the consumer offset and writes the first producer batch.
+async fn seed_partitions(
+    setup: &TcpClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> (Consumer, BatchProducer) {
+    send(setup, stream, topic, MOVED_PARTITION, 0..MESSAGES_BEFORE).await;
+    send(setup, stream, topic, ACTIVE_PARTITION, 0..MESSAGES_BEFORE).await;
+    let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).expect("consumer id"));
+    setup
+        .store_consumer_offset(
+            &consumer,
+            stream,
+            topic,
+            Some(MOVED_PARTITION),
+            STORED_OFFSET,
+        )
+        .await
+        .expect("store the consumer offset");
+    let producer = BatchProducer::new(PRODUCER_ID, 0, 0).expect("a producer");
+    assert_eq!(
+        send_producer_batch(setup, (stream, topic), producer).await,
+        u64::from(MESSAGES_BEFORE)
+    );
+    (consumer, producer)
+}
+
+/// The moved partition dedupes a resent batch, keeps every message and the stored offset, and
+/// records one move.
+async fn assert_moved_partition_serves(
+    reader: &TcpClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    consumer: &Consumer,
+    producer: BatchProducer,
+    operation_id: u64,
+) {
+    assert_eq!(
+        send_producer_batch(reader, (stream, topic), producer).await,
+        u64::from(MESSAGES_BEFORE),
+        "a batch resent after the move gets the offset of its first write"
+    );
+    expect_messages(reader, stream, topic, MOVED_PARTITION, MESSAGES_WRITTEN).await;
+    expect_messages(
+        reader,
+        stream,
+        topic,
+        ACTIVE_PARTITION,
+        MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    expect_offset(
+        reader,
+        consumer,
+        (stream, topic),
+        MOVED_PARTITION,
+        STORED_OFFSET,
+    )
+    .await;
+    assert_eq!(
+        epoch_route(reader, stream, topic).await.configuration_epoch,
+        1
+    );
+    expect_single_move(reader, operation_id).await;
+}
+
+/// Every target copy stops and restarts from its own disk, and serves the same messages, offset and
+/// segment bytes.
+async fn assert_target_copies_survive_restart(
+    harness: &mut TestHarness,
+    planned: &PlannedMove,
+    stream: &Identifier,
+    topic: &Identifier,
+    consumer: &Consumer,
+    ids: (u32, u32),
+    served: &[IggyMessage],
+) {
     // Every target copy stops, then all restart from their own disks.
     for node in &planned.target {
         harness
@@ -638,12 +676,12 @@ async fn move_one_copy(
             .expect("restart a target node");
     }
     let reader = root_client(harness, usize::from(planned.incoming)).await;
-    expect_messages(&reader, &stream, &topic, MOVED_PARTITION, MESSAGES_RELAYED).await;
-    assert_eq!(records(&reader, (&stream, &topic)).await, served);
+    expect_messages(&reader, stream, topic, MOVED_PARTITION, MESSAGES_RELAYED).await;
+    assert_eq!(records(&reader, (stream, topic)).await, served);
     expect_offset(
         &reader,
-        &consumer,
-        (&stream, &topic),
+        consumer,
+        (stream, topic),
         MOVED_PARTITION,
         STORED_OFFSET,
     )
@@ -985,7 +1023,7 @@ async fn expect_epoch_routes_required(
             match data_request(&mut socket, &mut request, code, &body, context).await {
                 Err(IggyError::EpochRoutesRequired) => break,
                 Err(IggyError::TransientNotAccepted) if Instant::now() < deadline => {
-                    sleep(POLL_INTERVAL).await
+                    sleep(POLL_INTERVAL).await;
                 }
                 answer => panic!("legacy {name} expected EpochRoutesRequired, got {answer:?}"),
             }
@@ -1155,100 +1193,20 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
         .primary_replica;
     let finished = AtomicBool::new(false);
     let committed = [AtomicU64::new(0), AtomicU64::new(0)];
-    let traffic = async |partition: u32| {
+    let traffic = |partition: u32| {
         let index = partition as usize;
-        let mut ledger = Vec::new();
-        while !finished.load(Ordering::Acquire) {
-            let offset = u32::try_from(ledger.len()).expect("message count");
-            let started = Instant::now();
-            let publish = async {
-                sleep(PHASE_POLL).await;
-                send(
-                    &writers[index],
-                    &stream,
-                    &topic,
-                    partition,
-                    offset..offset + 1,
-                )
-                .await;
-            };
-            let deliver = async {
-                loop {
-                    match reader
-                        .poll_messages(
-                            &stream,
-                            &topic,
-                            partition,
-                            &consumer,
-                            &PollingStrategy::next(),
-                            PollOptions {
-                                count: 1,
-                                commit: CommitPolicy::OnRead,
-                                ..PollOptions::wait(Duration::from_secs(2).into())
-                            },
-                        )
-                        .await
-                    {
-                        Ok(batch) if batch.messages.is_empty() => continue,
-                        Ok(batch) => break batch,
-                        Err(IggyError::TransientNotAccepted) => sleep(PHASE_POLL).await,
-                        Err(error) => panic!("group read {partition}/{offset} failed: {error}"),
-                    }
-                }
-            };
-            let (batch, ()) = tokio::join!(deliver, publish);
-            let [message] = batch.messages.as_slice() else {
-                panic!("expected a single message")
-            };
-            assert_eq!(message.header.offset, u64::from(offset));
-            assert_eq!(
-                message.payload.as_ref(),
-                format!("{partition}-{offset}").as_bytes()
-            );
-            ledger.push(started.elapsed());
-            committed[index].store(u64::from(offset) + 1, Ordering::Release);
-        }
-        ledger
+        run_group_traffic(
+            &reader,
+            &writers[index],
+            (&stream, &topic),
+            &consumer,
+            partition,
+            &finished,
+            &committed[index],
+        )
     };
-    let relocate = async {
-        while committed
-            .iter()
-            .any(|count| count.load(Ordering::Acquire) < 20)
-        {
-            sleep(PHASE_POLL).await;
-        }
-        let planned = plan_move(
-            &harness,
-            ids,
-            MOVED_PARTITION,
-            3,
-            primary,
-            FirstPrimary::Incoming,
-        );
-        let receipt = admit_move(&admin, &planned.request).await;
-        while cut.load(Ordering::Acquire) != receipt.operation_id {
-            sleep(PHASE_POLL).await;
-        }
-        let control = &committed[ACTIVE_PARTITION as usize];
-        let before = control.load(Ordering::Acquire);
-        while control.load(Ordering::Acquire) < before + 8 {
-            sleep(PHASE_POLL).await;
-        }
-        assert_eq!(
-            movement(&admin, receipt.operation_id).await.phase,
-            ClusterGroupMovePhase::Staging
-        );
-        cut.store(u64::MAX, Ordering::Release);
-        await_move(&harness, &planned).await;
-        expect_single_move(&admin, receipt.operation_id).await;
-        let moved = &committed[MOVED_PARTITION as usize];
-        let resumed = moved.load(Ordering::Acquire);
-        while moved.load(Ordering::Acquire) < resumed + 20 {
-            sleep(PHASE_POLL).await;
-        }
-        finished.store(true, Ordering::Release);
-        planned
-    };
+    let relocate =
+        relocate_with_traffic(&harness, &admin, ids, primary, &cut, &committed, &finished);
     let started = Instant::now();
     let (mut moved, mut control, planned) = timeout(MOVE_BUDGET, async {
         tokio::join!(
@@ -1261,27 +1219,104 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
     .unwrap_or_else(|_| panic!("cut {cut:?}, committed {committed:?}"));
     let elapsed = started.elapsed();
     let observer = root_client(&harness, usize::from(planned.incoming)).await;
-    for (partition, ledger) in [
-        (MOVED_PARTITION, &mut moved),
-        (ACTIVE_PARTITION, &mut control),
-    ] {
+    assert_group_resumes(
+        &observer,
+        &reader,
+        (&stream, &topic),
+        &consumer,
+        &mut moved,
+        &mut control,
+        elapsed,
+    )
+    .await;
+    let last = u32::try_from(moved.len()).expect("final group offset");
+    drop((observer, writers, reader, admin));
+    assert_persisted_group(&mut harness, &planned, group_id, last).await;
+}
+
+async fn run_group_traffic(
+    reader: &TcpClient,
+    writer: &TcpClient,
+    (stream, topic): (&Identifier, &Identifier),
+    consumer: &Consumer,
+    partition: u32,
+    finished: &AtomicBool,
+    committed: &AtomicU64,
+) -> Vec<Duration> {
+    let mut ledger = Vec::new();
+    while !finished.load(Ordering::Acquire) {
+        let offset = u32::try_from(ledger.len()).expect("message count");
+        let started = Instant::now();
+        let publish = async {
+            sleep(PHASE_POLL).await;
+            send(writer, stream, topic, partition, offset..offset + 1).await;
+        };
+        let deliver = async {
+            loop {
+                match reader
+                    .poll_messages(
+                        stream,
+                        topic,
+                        partition,
+                        consumer,
+                        &PollingStrategy::next(),
+                        PollOptions {
+                            count: 1,
+                            commit: CommitPolicy::OnRead,
+                            ..PollOptions::wait(Duration::from_secs(2).into())
+                        },
+                    )
+                    .await
+                {
+                    Ok(batch) if batch.messages.is_empty() => {}
+                    Ok(batch) => break batch,
+                    Err(IggyError::TransientNotAccepted) => sleep(PHASE_POLL).await,
+                    Err(error) => panic!("group read {partition}/{offset} failed: {error}"),
+                }
+            }
+        };
+        let (batch, ()) = tokio::join!(deliver, publish);
+        let [message] = batch.messages.as_slice() else {
+            panic!("expected a single message")
+        };
+        assert_eq!(message.header.offset, u64::from(offset));
+        assert_eq!(
+            message.payload.as_ref(),
+            format!("{partition}-{offset}").as_bytes()
+        );
+        ledger.push(started.elapsed());
+        committed.store(u64::from(offset) + 1, Ordering::Release);
+    }
+    ledger
+}
+
+async fn assert_group_resumes(
+    observer: &TcpClient,
+    reader: &TcpClient,
+    (stream, topic): (&Identifier, &Identifier),
+    consumer: &Consumer,
+    moved: &mut [Duration],
+    control: &mut [Duration],
+    elapsed: Duration,
+) {
+    for (partition, ledger) in [(MOVED_PARTITION, moved), (ACTIVE_PARTITION, control)] {
         let count = u32::try_from(ledger.len()).expect("delivered count");
-        expect_messages(&observer, &stream, &topic, partition, count).await;
+        expect_messages(observer, stream, topic, partition, count).await;
         expect_offset(
-            &observer,
-            &consumer,
-            (&stream, &topic),
+            observer,
+            consumer,
+            (stream, topic),
             partition,
             u64::from(count) - 1,
         )
         .await;
-        send(&observer, &stream, &topic, partition, count..count + 1).await;
+        send(observer, stream, topic, partition, count..count + 1).await;
         let next = reader
             .poll_messages(
-                &stream,
-                &topic,
+                stream,
+                topic,
                 partition,
-                &consumer,
+                consumer,
                 &PollingStrategy::next(),
                 PollOptions {
                     count: 1,
@@ -1294,9 +1329,9 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
         assert_eq!(next.messages.len(), 1);
         assert_eq!(next.messages[0].header.offset, u64::from(count));
         expect_offset(
-            &observer,
-            &consumer,
-            (&stream, &topic),
+            observer,
+            consumer,
+            (stream, topic),
             partition,
             u64::from(count),
         )
@@ -1309,8 +1344,14 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
             percentile(99)
         );
     }
+}
 
-    let last = u32::try_from(moved.len()).expect("final group offset");
+async fn assert_persisted_group(
+    harness: &mut TestHarness,
+    planned: &PlannedMove,
+    group_id: u32,
+    last: u32,
+) {
     let offset = u64::from(last).to_le_bytes();
     let expected = [offset, calculate_checksum(&offset).to_le_bytes()].concat();
     let targets: Vec<_> = planned
@@ -1336,7 +1377,6 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
             sleep(PHASE_POLL).await;
         }
     }
-    drop((observer, writers, reader, admin));
     harness
         .stop_all_at_once()
         .await
@@ -1347,7 +1387,7 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
             expected,
             "node {node} stored a different group offset or checksum"
         );
-        let segments = segment_bytes(&harness, *node, &planned.directory);
+        let segments = segment_bytes(harness, *node, &planned.directory);
         assert_local_records(*node, &segments, last + 1);
         segments
     });
@@ -1364,4 +1404,52 @@ async fn given_a_live_group_when_a_partition_moves_should_keep_committing_in_ord
             .exists(),
         "the outgoing node retained a released copy"
     );
+}
+
+async fn relocate_with_traffic(
+    harness: &TestHarness,
+    admin: &TcpClient,
+    ids: (u32, u32),
+    primary: u8,
+    cut: &AtomicU64,
+    committed: &[AtomicU64; 2],
+    finished: &AtomicBool,
+) -> PlannedMove {
+    while committed
+        .iter()
+        .any(|count| count.load(Ordering::Acquire) < 20)
+    {
+        sleep(PHASE_POLL).await;
+    }
+    let planned = plan_move(
+        harness,
+        ids,
+        MOVED_PARTITION,
+        3,
+        primary,
+        FirstPrimary::Incoming,
+    );
+    let receipt = admit_move(admin, &planned.request).await;
+    while cut.load(Ordering::Acquire) != receipt.operation_id {
+        sleep(PHASE_POLL).await;
+    }
+    let control = &committed[ACTIVE_PARTITION as usize];
+    let before = control.load(Ordering::Acquire);
+    while control.load(Ordering::Acquire) < before + 8 {
+        sleep(PHASE_POLL).await;
+    }
+    assert_eq!(
+        movement(admin, receipt.operation_id).await.phase,
+        ClusterGroupMovePhase::Staging
+    );
+    cut.store(u64::MAX, Ordering::Release);
+    await_move(harness, &planned).await;
+    expect_single_move(admin, receipt.operation_id).await;
+    let moved = &committed[MOVED_PARTITION as usize];
+    let resumed = moved.load(Ordering::Acquire);
+    while moved.load(Ordering::Acquire) < resumed + 20 {
+        sleep(PHASE_POLL).await;
+    }
+    finished.store(true, Ordering::Release);
+    planned
 }

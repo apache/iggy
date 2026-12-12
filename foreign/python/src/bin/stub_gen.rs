@@ -16,6 +16,8 @@
  * under the License.
  */
 
+//! Generates the type stubs shipped with the Python extension.
+
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -65,7 +67,7 @@ fn main() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("apache_iggy.pyi");
     let mut f = File::open(&path)?;
     let mut content = LICENSE.to_owned();
-    f.read_to_string(&mut content)?;
+    let _: usize = f.read_to_string(&mut content)?;
     content = content.replacen("__all__ = [", "__all__ = [\n    \"Durability\",", 1);
     // Durability is the only `enum.Enum` left once the pyo3 enums are plain classes.
     content = content.replacen("import typing\n", "import enum\nimport typing\n", 1);
@@ -85,8 +87,8 @@ fn main() -> Result<()> {
     // The runtime creates a str-backed Enum, whose str() differs from StrEnum.
     content.push_str("\nclass Durability(str, enum.Enum):  # noqa: UP042\n    REPLICATED = 'replicated'\n    PERSISTED = 'persisted'\n");
 
-    let mut f = File::create(path)?;
-    f.write_all(content.as_bytes())?;
+    let mut output = File::create(path)?;
+    output.write_all(content.as_bytes())?;
     Ok(())
 }
 
@@ -110,18 +112,17 @@ fn native_class(enum_def: EnumDef) -> ClassDef {
         module: enum_def.module,
         doc: enum_def.doc,
         attrs: variants.chain(enum_def.attrs).collect(),
-        getter_setters: Default::default(),
-        methods: Default::default(),
+        getter_setters: enum_def
+            .getters
+            .into_iter()
+            .map(|getter| (getter.name.to_string(), (Some(getter), None)))
+            .collect(),
+        methods: std::iter::empty().collect(),
         bases: Vec::new(),
         classes: Vec::new(),
         match_args: None,
         subclass: false,
     };
-    for getter in enum_def.getters {
-        class
-            .getter_setters
-            .insert(getter.name.to_string(), (Some(getter), None));
-    }
     for setter in enum_def.setters {
         let name = setter.name.to_string();
         class.getter_setters.entry(name).or_default().1 = Some(setter);

@@ -20,7 +20,10 @@ package tcp
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -259,4 +262,167 @@ func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	candidate.PrimaryReplica = 0
 	_, err = client.acceptLookup(fence, string(query), query, candidate, latest)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+}
+
+func TestScalingClusterReads(t *testing.T) {
+	var fixture struct {
+		Members    map[string]json.RawMessage
+		Operations struct {
+			Selectors  map[string]string
+			Admission  string `json:"admission_0_12_3_hex"`
+			Activation string `json:"activation_nonempty_0_12_5_hex"`
+		}
+	}
+	data, err := os.ReadFile("../../../../core/common/fixtures/cluster_scaling.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	var requestHex, responseHex string
+	require.NoError(t, json.Unmarshal(fixture.Members["request_hex"], &requestHex))
+	require.NoError(t, json.Unmarshal(fixture.Members["response_hex"], &responseHex))
+	response, err := hex.DecodeString(responseHex)
+	require.NoError(t, err)
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, _ request) []byte { return replyFrame(vsr.OperationNonReplicated, response) })
+	query := iggcon.NewPageQuery()
+	members, err := client.GetClusterMembersPage(t.Context(), query)
+	require.NoError(t, err)
+	require.Len(t, members.Members.Items, 2)
+	require.Equal(t, uint8(31), members.Members.Items[1].NodeID)
+	reads := server.recorded()
+	require.Len(t, reads, 1)
+	require.Equal(t, uint32(command.GetClusterMembersCode), reads[0].code())
+	require.Equal(t, requestHex, hex.EncodeToString(reads[0].payload))
+
+	operationID := uint64(1<<53) + 1
+	requestID, err := iggcon.ParseClusterRequestID("fedcba98765432100123456789abcdef")
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name     string
+		selector iggcon.ClusterOperationSelector
+		protocol uint32
+		response string
+		kind     iggcon.ClusterOperationKind
+	}{
+		{"active_hex", iggcon.ClusterOperationSelector{}, vsr.ProtocolVersionMin, fixture.Operations.Admission, iggcon.ClusterOperationKindAdmission},
+		{"operation_hex", iggcon.ClusterOperationSelector{OperationID: &operationID}, vsr.ProtocolVersion | vsr.RoutesByEpoch, fixture.Operations.Activation, iggcon.ClusterOperationKindReleaseActivation},
+		{"request_hex", iggcon.ClusterOperationSelector{RequestID: &requestID}, vsr.ProtocolVersionMin, fixture.Operations.Admission, iggcon.ClusterOperationKindAdmission},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, conn := newPipeClient(t)
+			client.links.bootstrap.bindProtocol(client.sessionFence, test.protocol)
+			payload, err := hex.DecodeString(test.response)
+			require.NoError(t, err)
+			server := serve(conn, func(_ int, _ request) []byte { return replyFrame(vsr.OperationNonReplicated, payload) })
+			op, err := client.GetClusterOperation(t.Context(), test.selector, query)
+			require.NoError(t, err)
+			require.Equal(t, test.kind, op.Kind)
+			reads := server.recorded()
+			require.Len(t, reads, 1)
+			require.Equal(t, uint32(command.GetClusterOperationCode), reads[0].code())
+			require.Equal(t, fixture.Operations.Selectors[test.name], hex.EncodeToString(reads[0].payload))
+		})
+	}
+}
+
+func TestScalingClusterMutations(t *testing.T) {
+	var fixture struct {
+		Mutations map[string]json.RawMessage
+		Grant     struct {
+			Secret string `json:"secret_hex"`
+		} `json:"join_grant"`
+	}
+	data, err := os.ReadFile("../../../../core/common/fixtures/cluster_scaling.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	var replyHex string
+	require.NoError(t, json.Unmarshal(fixture.Mutations["response_hex"], &replyHex))
+	response, err := hex.DecodeString(replyHex)
+	require.NoError(t, err)
+	secret, err := iggcon.ParseJoinGrantSecret(fixture.Grant.Secret)
+	require.NoError(t, err)
+	id, err := iggcon.ParseClusterRequestID("fedcba98765432100123456789abcdef")
+	require.NoError(t, err)
+	revision := uint64(1<<53) + 1
+	slot := uint8(31)
+	rack := "rack-z"
+	endpoint := iggcon.ClusterNodeEndpoint{Name: "joiner-31", IP: "10.0.0.31", TCP: 8090, QUIC: 8080, HTTP: 3000, WebSocket: 8092, Replica: 8091}
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, _ request) []byte {
+		return replyFrame(vsr.OperationManageClusterResolved, append(resultSection(), response...))
+	})
+	ctx := t.Context()
+	check := func(name string) func(*iggcon.ClusterMutation, error) {
+		return func(receipt *iggcon.ClusterMutation, err error) {
+			t.Helper()
+			require.NoError(t, err, name)
+			require.Equal(t, &iggcon.ClusterMutation{OperationID: math.MaxUint64, Revision: 1 << 63, NodeID: 31, Existing: true}, receipt, name)
+			reads := server.recorded()
+			require.NotEmpty(t, reads)
+			last := reads[len(reads)-1]
+			require.Equal(t, vsr.OperationManageCluster, last.operation())
+			var want string
+			require.NoError(t, json.Unmarshal(fixture.Mutations[name], &want))
+			require.Equal(t, want, hex.EncodeToString(last.payload), name)
+		}
+	}
+	check("admit_hex")(client.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{RequestID: id, ExpectedRevision: revision, RequestedSlot: &slot, Endpoint: endpoint, Rack: &rack, GrantVerifier: secret.Verifier(iggcon.Unsigned128(id)), ExpiresAtUS: 1700000060000000}))
+	check("cancel_hex")(client.CancelClusterAdmission(ctx, iggcon.CancelClusterAdmission{RequestID: id, ExpectedRevision: revision, OperationID: 1 << 63}))
+	check("move_partition_hex")(client.MoveClusterPartition(ctx, iggcon.MoveClusterPartition{RequestID: id, ExpectedRevision: revision, StreamID: 3, TopicID: 4, PartitionID: 5, TargetNodes: []uint8{31, 1, 2}, PrimaryNode: 31}))
+	check("evacuate_hex")(client.EvacuateClusterNode(ctx, iggcon.EvacuateClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 2}))
+	check("redistribute_hex")(client.RedistributeClusterNodes(ctx, iggcon.RedistributeClusterNodes{RequestID: id, ExpectedRevision: revision, NodeIDs: []uint8{3, 31}}))
+	check("replace_hex")(client.ReplaceClusterNode(ctx, iggcon.ReplaceClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 2, SpareNodeID: 31}))
+	check("maintain_hex")(client.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: id, ExpectedRevision: revision, NodeID: 1}))
+	check("promote_voters_hex")(client.PromoteMetadataVoters(ctx, iggcon.PromoteMetadataVoters{RequestID: id, ExpectedRevision: revision, Nodes: []uint8{31, 4}, PrimaryNode: 31}))
+	check("remove_voter_hex")(client.RemoveMetadataVoter(ctx, iggcon.RemoveMetadataVoter{RequestID: id, ExpectedRevision: revision, Node: 2, PrimaryNode: 0}))
+	check("activate_release_hex")(client.ActivateRelease(ctx, iggcon.ActivateRelease{RequestID: id, ExpectedRevision: revision, SourceLevel: 1, TargetLevel: 2}))
+
+	require.Len(t, server.recorded(), 10)
+}
+
+func TestScalingInvalidRequestsDoNotWrite(t *testing.T) {
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, _ request) []byte {
+		return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
+	})
+	ctx := t.Context()
+	id := uint64(1)
+	requestID := iggcon.NewClusterRequestID()
+	_, err := client.GetClusterMembersPage(ctx, iggcon.PageQuery{})
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	_, err = client.GetClusterOperation(ctx, iggcon.ClusterOperationSelector{OperationID: &id, RequestID: &requestID}, iggcon.NewPageQuery())
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	_, err = client.GetClusterOperation(ctx, iggcon.ClusterOperationSelector{}, iggcon.PageQuery{})
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	_, err = client.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: requestID, NodeID: 32})
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.Empty(t, server.recorded())
+}
+
+func TestScalingPropagatesClusterRefusals(t *testing.T) {
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, read request) []byte {
+		return statusReplyFrame(read.operation(), uint32(ierror.InvalidCommandCode), nil)
+	})
+	ctx := t.Context()
+	members, err := client.GetClusterMembersPage(ctx, iggcon.NewPageQuery())
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.Nil(t, members)
+	operation, err := client.GetClusterOperation(ctx, iggcon.ClusterOperationSelector{}, iggcon.NewPageQuery())
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.Nil(t, operation)
+	mutation, err := client.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: iggcon.NewClusterRequestID(), NodeID: 1})
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.Nil(t, mutation)
+	require.Len(t, server.recorded(), 3)
+}
+
+func TestScalingRejectsNilContextBeforeEncoding(t *testing.T) {
+	client, _ := newPipeClient(t)
+	var missing context.Context
+	_, err := client.GetClusterMembersPage(missing, iggcon.PageQuery{})
+	require.ErrorIs(t, err, ierror.ErrNilContext)
+	_, err = client.GetClusterOperation(missing, iggcon.ClusterOperationSelector{}, iggcon.PageQuery{})
+	require.ErrorIs(t, err, ierror.ErrNilContext)
+	_, err = client.ActivateRelease(missing, iggcon.ActivateRelease{})
+	require.ErrorIs(t, err, ierror.ErrNilContext)
 }

@@ -20,6 +20,17 @@
 //! user without `manage_servers` still lists groups by scanning, an open connection takes the
 //! permission changes of its Iggy user, and a SASL login from the credential cache ends with a
 //! password change.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

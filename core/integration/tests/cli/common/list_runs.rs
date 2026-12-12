@@ -27,7 +27,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 /// In the arguments of a run, the cursor that the run before it printed.
-pub(crate) const NEXT: &str = "{next}";
+pub const NEXT: &str = "{next}";
 
 const NEXT_PREFIX: &str = "next: ";
 
@@ -41,10 +41,10 @@ const LIMIT_FLAG: &str = "--limit";
 const NAME_KEY: &str = "name";
 
 /// Creates the entities that the runs list.
-pub(crate) type Seed = for<'a> fn(&'a dyn Client) -> BoxFuture<'a, ()>;
+pub type Seed = for<'a> fn(&'a dyn Client) -> BoxFuture<'a, ()>;
 
 /// One run of a list command.
-pub(crate) struct ListRun {
+pub struct ListRun {
     /// The words after `iggy`, split at spaces.
     pub(crate) args: String,
     /// The field of each row that the run must print, in order. In JSON
@@ -67,7 +67,7 @@ impl ListRun {
 
 /// Seeds a new server, then executes the runs in order. `column` is the field
 /// of a list mode row that a run compares.
-pub(crate) async fn execute_list_runs(seed: Seed, column: usize, runs: Vec<ListRun>) {
+pub async fn execute_list_runs(seed: Seed, column: usize, runs: Vec<ListRun>) {
     let mut iggy_cmd_test = IggyCmdTest::default();
     iggy_cmd_test.setup().await;
     let next = Arc::new(Mutex::new(None));

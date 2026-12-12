@@ -47,7 +47,7 @@ use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, WireConsumer, WireDecode, WireEncode, WireError,
     WireIdentifier, WireName,
 };
-use iggy_common::{Credentials, IggyError};
+use iggy_common::{Credentials, Identifier, IggyError};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::SecretString;
 use std::cell::{Cell, RefCell};
@@ -1537,4 +1537,123 @@ async fn given_a_moved_partition_to_newly_added_replica_with_lower_view_when_fet
         ),
         (1, 0, 2)
     );
+}
+
+#[compio::test]
+async fn given_a_stale_leader_when_a_topic_is_missing_should_check_the_new_leader() {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let roster_addresses = Rc::clone(&addresses);
+    let leader = Cell::new(0);
+    let first = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(
+            &roster_addresses.borrow(),
+            leader.get(),
+        ))),
+        GET_PARTITION_EPOCH_ROUTE_CODE => {
+            leader.set(1);
+            Some(Answer::Status(IggyError::TopicIdNotFound(
+                Identifier::numeric(1).unwrap(),
+                Identifier::numeric(2).unwrap(),
+            )))
+        }
+        _ => None,
+    })
+    .await;
+    let second = FakePeer::start(|request| {
+        (request.code == GET_PARTITION_EPOCH_ROUTE_CODE).then(|| epoch_route(2, 1, 1))
+    })
+    .await;
+    addresses
+        .borrow_mut()
+        .extend([first.address, second.address]);
+    let link = link_to(&first);
+    let resolved = link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!(resolved.primary_replica, 1);
+    assert_eq!(resolved.configuration_epoch, 2);
+    assert_eq!(first.with_code(GET_CLUSTER_METADATA_CODE).len(), 2);
+    assert_eq!(second.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_legacy_peer_when_epoch_routes_become_required_should_register_again() {
+    let legacy = Cell::new(true);
+    let peer = FakePeer::start(move |request| {
+        if request.header.operation == Operation::Register && legacy.replace(false) {
+            return Some(Answer::Payload(
+                LoginRegisterResponse {
+                    user_id: TEST_USER,
+                    session: 91,
+                    server_protocol_version: IGGY_PROTOCOL_VERSION_MIN,
+                    server_version: WireName::new("legacy").unwrap(),
+                }
+                .to_bytes()
+                .to_vec(),
+            ));
+        }
+        match request.code {
+            GET_PARTITION_ROUTE_CODE => Some(Answer::Status(IggyError::EpochRoutesRequired)),
+            GET_PARTITION_EPOCH_ROUTE_CODE => Some(epoch_route(1, 0, 0)),
+            _ => None,
+        }
+    })
+    .await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let old_session = link.session().unwrap();
+    assert!(matches!(
+        link.partition_route(&partition(0)).await,
+        Err(LinkError::NotPrimary)
+    ));
+    let route = link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!(route.configuration_epoch, 1);
+    assert_ne!(link.session(), Some(old_session));
+    assert_eq!(peer.with_operation(Operation::Register).len(), 2);
+    assert_eq!(peer.with_code(GET_PARTITION_ROUTE_CODE).len(), 1);
+    assert_eq!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_peer_with_a_lower_protocol_when_reconnecting_should_bind_again_at_its_version() {
+    let peer = FakePeer::start(|request| match request.code {
+        GET_STREAMS_CODE if request.connection == 0 => Some(Answer::Close),
+        BIND_SESSION_CODE if request.connection > 0 => Some(Answer::Payload(
+            LoginRegisterResponse {
+                user_id: TEST_USER,
+                session: request.header.session,
+                server_protocol_version: IGGY_PROTOCOL_VERSION_MIN,
+                server_version: WireName::new("legacy").unwrap(),
+            }
+            .to_bytes()
+            .to_vec(),
+        )),
+        GET_PARTITION_ROUTE_CODE => Some(static_route(3, 0)),
+        _ => echo_streams(request),
+    })
+    .await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    let session = link.session().unwrap();
+    let reply: Text = link.call(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+    assert_eq!(reply, text("streams"));
+    assert_eq!(link.session(), Some(session));
+    let versions: Vec<u32> = peer
+        .with_code(BIND_SESSION_CODE)
+        .into_iter()
+        .filter(|request| request.connection > 0)
+        .map(|request| {
+            BindSessionRequest::decode_from(&request.payload)
+                .unwrap()
+                .version_info
+                .protocol_version
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH,
+            IGGY_PROTOCOL_VERSION_MIN
+        ]
+    );
+    assert_eq!(link.partition_route(&partition(0)).await.unwrap().view, 3);
+    assert!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).is_empty());
 }

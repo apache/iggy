@@ -23,7 +23,6 @@ use super::*;
 /// partition refuses them before reading, and refuses a read captured before
 /// the fence when it completes.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_deleted_history_when_metadata_still_lists_the_partition_should_refuse_every_poll() {
     const CLIENT: u128 = 41;
     const USER: u32 = 7;
@@ -194,7 +193,6 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_admission() {
     const PARENT: u128 = 41;
     const DATA_CLIENT: u128 = PARENT;
@@ -464,7 +462,6 @@ async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_a
 /// must reject the old completion by history, then accept a fresh completion
 /// through the same completion lane without inheriting stale group progress.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale_completion_through_owner_pump()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -616,7 +613,6 @@ async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale
 /// queries with two reads also proves neither lane drains its whole backlog
 /// before giving the other lane a turn.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_full_owner_inbox_when_reserved_reads_complete_should_interleave_both_lanes() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let group_id = 7;
@@ -880,7 +876,6 @@ impl Wake for PumpWakeObserver {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn install_test_group_owner(
     partition: &mut partitions::IggyPartition<Rc<IggyMessageBus>>,
     config: &PartitionsConfig,

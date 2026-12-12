@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::*;
 use configs::cluster::ClusterJoinConfig;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -593,7 +602,6 @@ fn members() -> Vec<DirectoryMember> {
         .collect()
 }
 
-#[allow(clippy::future_not_send)]
 async fn admit(directory: &TempDir, seed: SocketAddr) -> JoinRecord {
     join_with(&joiner_config(directory, &[seed]), Some(SLOT), SCHEDULE)
         .await
@@ -623,7 +631,6 @@ fn joiner_config(directory: &TempDir, seeds: &[SocketAddr]) -> ServerConfig {
 
 /// A seed's replica listener: shard 0 serves join links and drops every
 /// static link, which no test opens.
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> SocketAddr {
     let config = shipped_config();
     let bus = Rc::new(IggyMessageBus::new(0));
@@ -653,7 +660,6 @@ async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> S
 /// A listener on the path to a seed that answers every join hello with a
 /// reject challenge carrying `status`. No MAC covers a reject, so anyone who
 /// can reach the joiner can send one.
-#[allow(clippy::future_not_send)]
 async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await
@@ -677,18 +683,16 @@ async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     address
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn forged_reject(cluster_id: u128, status: HandshakeStatus) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, header: &mut GenericHeader| {
         header.command = Command::ReplicaChallenge;
         header.cluster = cluster_id;
-        header.size = HEADER_SIZE as u32;
+        header.size = u32::try_from(HEADER_SIZE).unwrap();
         header.reserved_command[auth::STATUS_OFFSET] = status as u8;
     })
 }
 
 /// An address nothing listens on.
-#[allow(clippy::future_not_send)]
 async fn unreachable_seed() -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await

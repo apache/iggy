@@ -101,22 +101,24 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_only_be
                     .unwrap();
             }
             let (loaded, _) = load_partition_or_fence(
-                &config,
-                StorageDates {
-                    revision: Some(9),
-                    birth: Some(9),
-                    incarnation: Some(incarnation(REPLICA)),
-                    ..StorageDates::default()
+                PartitionLoad {
+                    config: &config,
+                    dates: StorageDates {
+                        revision: Some(9),
+                        birth: Some(9),
+                        incarnation: Some(incarnation(REPLICA)),
+                        ..StorageDates::default()
+                    },
+                    namespace,
+                    partition_stats: Arc::new(PartitionStats::default()),
+                    partition_metadata: &metadata,
+                    topic_runtime: TopicRuntimeOptions {
+                        tiered_storage,
+                        ..TopicRuntimeOptions::default()
+                    },
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
                 },
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &metadata,
-                TopicRuntimeOptions {
-                    tiered_storage,
-                    ..TopicRuntimeOptions::default()
-                },
-                CLUSTER,
-                REPLICA,
                 singleton_move(cut_committed),
                 Rc::new(IggyMessageBus::new(0)),
                 &partitions,
@@ -165,14 +167,16 @@ async fn given_a_singleton_target_after_cut_when_rebuilding_without_history_shou
                 ..StorageDates::default()
             },
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            7,
-            7,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 7,
+                created_op: 7,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             singleton_move(true),
             0,
             Rc::new(IggyMessageBus::new(0)),

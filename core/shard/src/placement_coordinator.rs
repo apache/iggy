@@ -134,7 +134,7 @@ where
                     let walk = walks.entry(operation_id).or_default();
                     match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
                         PlacementPlan::Step(step) => {
-                            proposed.insert(
+                            let _: Option<ProposedStep> = proposed.insert(
                                 operation_id,
                                 ProposedStep {
                                     revision: record.revision,
@@ -163,6 +163,7 @@ where
         }
     }
 
+    /// Whether a proposed move still matches the cluster and namespace revisions it was planned against.
     #[must_use]
     pub fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
         let ReportClusterTransitionRequest::AdvancePlacement {
@@ -190,7 +191,6 @@ where
     /// stop without a crash. This is the view change a primary timeout starts,
     /// aimed at one voter: the DVC suffix is refreshed and the new view
     /// persisted before any frame leaves, as for a `StartViewChange`.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn tick_metadata_primary_handoff(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {

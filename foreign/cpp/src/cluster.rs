@@ -18,6 +18,7 @@
 use crate::{RUNTIME, client::Client, ffi};
 use iggy::prelude::*;
 use iggy_common::Page;
+use std::fmt::Write;
 use std::future::Future;
 use std::str::FromStr;
 
@@ -40,11 +41,11 @@ pub fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<Stri
     let id = u128::from_str_radix(cluster_id, 16).map_err(|error| error.to_string())?;
     let secret = JoinGrantSecret::from_str(secret).map_err(|error| error.to_string())?;
     let verifier = secret.verifier(id);
-    Ok(verifier
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    let mut encoded = String::with_capacity(verifier.as_bytes().len() * 2);
+    for byte in verifier.as_bytes() {
+        write!(encoded, "{byte:02x}").map_err(|error| error.to_string())?;
+    }
+    Ok(encoded)
 }
 
 fn optional<T>(mut values: Vec<T>) -> Result<Option<T>, IggyError> {
@@ -82,7 +83,7 @@ impl Client {
 
     pub fn get_cluster_operation(
         &self,
-        selector: ffi::ClusterOperationSelector,
+        selector: &ffi::ClusterOperationSelector,
         query: ffi::PageQuery,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterOperation, String> {
@@ -131,7 +132,7 @@ impl Client {
 
     pub fn cancel_cluster_admission(
         &self,
-        request: ffi::CancelClusterAdmission,
+        request: &ffi::CancelClusterAdmission,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -175,7 +176,7 @@ impl Client {
 
     pub fn evacuate_cluster_node(
         &self,
-        request: ffi::EvacuateClusterNode,
+        request: &ffi::EvacuateClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -215,7 +216,7 @@ impl Client {
 
     pub fn replace_cluster_node(
         &self,
-        request: ffi::ReplaceClusterNode,
+        request: &ffi::ReplaceClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -234,7 +235,7 @@ impl Client {
 
     pub fn maintain_cluster_node(
         &self,
-        request: ffi::MaintainClusterNode,
+        request: &ffi::MaintainClusterNode,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -275,7 +276,7 @@ impl Client {
 
     pub fn remove_metadata_voter(
         &self,
-        request: ffi::RemoveMetadataVoter,
+        request: &ffi::RemoveMetadataVoter,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -294,7 +295,7 @@ impl Client {
 
     pub fn activate_release(
         &self,
-        request: ffi::ActivateRelease,
+        request: &ffi::ActivateRelease,
         info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ClusterMutation, String> {
         execute(info, async {
@@ -699,5 +700,75 @@ mod tests {
         );
         assert_eq!(operation.groups.items.len(), 2);
         assert_eq!(operation.activation[0].blocker.len(), 1);
+    }
+
+    #[test]
+    fn given_placement_replies_when_converted_should_preserve_stop_and_voter_details() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/cluster_scaling.json")).unwrap();
+        let operation = |key: &str| {
+            let value: ClusterOperation =
+                serde_json::from_value(fixture["operations"][key].clone()).unwrap();
+            ffi::ClusterOperation::from(value)
+        };
+        let evacuation = operation("evacuation_removed_http_json");
+        let removed = &evacuation.placement[0].stop[0];
+        assert_eq!(removed.kind, "removed");
+        assert_eq!(removed.decided_op, (1 << 63) + 5);
+        assert_eq!(removed.incarnation, "fedcba98765432100123456789abcdef");
+        let maintenance = operation("maintenance_assessed_http_json");
+        let assessed = &maintenance.placement[0].stop[0];
+        assert_eq!(assessed.kind, "assessed");
+        assert!(assessed.safe);
+        assert_eq!(assessed.revision, 9_007_199_254_741_005);
+        let transition = operation("metadata_transition_http_json");
+        let metadata = &transition.metadata[0];
+        assert_eq!(metadata.source_voters, [0, 1, 2]);
+        assert_eq!(metadata.target_voters, [0, 1, 2, 31]);
+        assert_eq!(metadata.staged_nodes, [31]);
+        assert_eq!(metadata.primary_node, 31);
+        let receipt: ClusterMutation =
+            serde_json::from_value(fixture["mutations"]["response_http_json"].clone()).unwrap();
+        let receipt = ffi::ClusterMutation::from(receipt);
+        assert_eq!(receipt.operation_id, u64::MAX);
+        assert_eq!(receipt.revision, 1 << 63);
+        assert!(receipt.existing);
+    }
+
+    #[test]
+    fn given_a_blocked_move_when_converted_should_distinguish_zero_offset_from_absence() {
+        let node = ClusterNodeId::try_from(31).unwrap();
+        for (reason, name, offsets) in [
+            (
+                PartitionStoreBlocker::UnverifiedRoot,
+                "unverified_root",
+                vec![],
+            ),
+            (
+                PartitionStoreBlocker::UnreadableSegment { start_offset: 0 },
+                "unreadable_segment",
+                vec![0],
+            ),
+        ] {
+            let movement = ffi::ClusterGroupMovement::from(ClusterGroupMovement {
+                phase: ClusterGroupMovePhase::Staging,
+                operation_id: 17,
+                target_epoch: 3,
+                target_nodes: vec![node],
+                primary_node: Some(node),
+                cut_op: 0,
+                confirm_op: 0,
+                witnesses_needed: 1,
+                witnesses_present: vec![],
+                missing_nodes: vec![node],
+                released_nodes: vec![],
+                store_blocker: Some(ClusterStoreBlocker { node, reason }),
+            });
+            assert_eq!(movement.phase, "staging");
+            assert_eq!(movement.primary_node, [31]);
+            assert_eq!(movement.missing_nodes, [31]);
+            assert_eq!(movement.store_blocker[0].reason, name);
+            assert_eq!(movement.store_blocker[0].start_offset, offsets);
+        }
     }
 }

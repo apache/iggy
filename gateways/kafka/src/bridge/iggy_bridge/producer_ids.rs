@@ -115,7 +115,7 @@ impl IssuedProducerIds {
         if issued.order.len() > ISSUED_IDS_KEPT
             && let Some(oldest) = issued.order.pop_front()
         {
-            issued.ids.remove(&oldest);
+            let _: bool = issued.ids.remove(&oldest);
         }
     }
 

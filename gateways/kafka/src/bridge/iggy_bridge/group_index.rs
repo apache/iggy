@@ -65,7 +65,7 @@ pub struct OffsetGroups {
 
 impl OffsetGroups {
     #[must_use]
-    pub fn contains(&self, group_id: &str) -> bool {
+    pub(crate) fn contains(&self, group_id: &str) -> bool {
         self.groups.contains(group_id)
     }
 
@@ -278,14 +278,16 @@ impl GroupIndex {
             current.ended
         };
         self.feed.wake.notify_one();
-        // A timeout leaves what the follower published as the answer.
-        let _ = timeout_at(
+        // A timeout leaves what the follower published as the answer. The wait itself cannot fail:
+        // `self.feed` keeps the sender.
+        let _: Option<Result<watch::Ref<'_, Published>, watch::error::RecvError>> = timeout_at(
             deadline,
             published.wait_for(|current| {
                 current.ended > ended || current.source == OffsetGroupSource::Scans
             }),
         )
-        .await;
+        .await
+        .ok();
         let current = published.borrow();
         if current.source == OffsetGroupSource::Scans {
             return None;
@@ -322,12 +324,14 @@ impl GroupIndex {
             }
             _ => self.start(scan),
         }
-        // A timeout leaves the groups of the last scan as the answer.
-        let _ = timeout_at(
+        // A timeout leaves the groups of the last scan as the answer. The wait itself cannot fail:
+        // `self.feed` keeps the sender.
+        let _: Option<Result<watch::Ref<'_, Published>, watch::error::RecvError>> = timeout_at(
             deadline,
             published.wait_for(|current| current.ended > ended),
         )
-        .await;
+        .await
+        .ok();
         let current = published.borrow();
         match &current.groups {
             Some(groups) => ScannedGroups::Found(Arc::clone(groups)),
@@ -376,7 +380,7 @@ impl GroupIndex {
     /// gateway deleted its offsets, so it goes before the next scan.
     pub(super) fn forget(&self, group: &str) {
         self.change(group, false);
-        lock(&self.stored.0).groups.remove(group);
+        let _: Option<HashMap<TopicTarget, Stored>> = lock(&self.stored.0).groups.remove(group);
     }
 
     pub(super) const fn deleted(&self) -> &DeletedGroups {
@@ -384,16 +388,16 @@ impl GroupIndex {
     }
 
     fn change(&self, group: &str, holds: bool) {
-        self.feed.published.send_if_modified(|current| {
+        let _: bool = self.feed.published.send_if_modified(|current| {
             if let Some(changes) = current.changes.as_mut() {
                 if let Some(held) = changes.get_mut(group) {
                     *held = holds;
                 } else {
-                    changes.insert(group.to_owned(), holds);
+                    let _: Option<bool> = changes.insert(group.to_owned(), holds);
                 }
             }
             if current.source == OffsetGroupSource::ChangeLog {
-                current
+                let _: Option<(bool, Instant)> = current
                     .unconfirmed
                     .insert(group.to_owned(), (holds, Instant::now()));
             }
@@ -419,12 +423,12 @@ impl GroupIndex {
             return;
         };
         let published = Arc::clone(&self.feed.published);
-        published.send_if_modified(|current| {
+        let _: bool = published.send_if_modified(|current| {
             current.changes = Some(HashMap::new());
             false
         });
         let scanning = scan();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let found = scanning.await;
             if let Err(error) = &found {
                 warn!(%error, "could not list the Kafka groups that hold offsets in Iggy");
@@ -448,7 +452,7 @@ impl GroupIndex {
                 }));
             });
             drop(permit);
-        });
+        }));
     }
 }
 
@@ -471,7 +475,7 @@ impl GroupFeed {
 
     /// A read of the change log failed. Wakes the callers that wait for the first view.
     pub(super) fn failed(&self) {
-        self.published.send_if_modified(|current| {
+        let _: bool = self.published.send_if_modified(|current| {
             current.ended += 1;
             current.groups.is_none()
         });
@@ -507,7 +511,8 @@ impl StoredTopics {
         } else {
             let mut stored = HashMap::with_capacity(topics.len());
             refresh(&mut stored, topics, now);
-            noted.groups.insert(group.to_owned(), stored);
+            let _: Option<HashMap<TopicTarget, Stored>> =
+                noted.groups.insert(group.to_owned(), stored);
         }
     }
 }
@@ -534,7 +539,7 @@ impl Storing {
         if let Some(id) = topics.get_mut(topic) {
             *id = created.or(*id);
         } else {
-            topics.insert(topic.clone(), created);
+            let _: Option<Option<u32>> = topics.insert(topic.clone(), created);
         }
     }
 }
@@ -557,7 +562,7 @@ impl DeletedGroups {
         let now = Instant::now();
         let mut deleted = lock(&self.0);
         deleted.retain(|_, at| now.duration_since(*at) < DELETED_MAX_AGE);
-        deleted.insert(group.to_owned(), now);
+        let _: Option<Instant> = deleted.insert(group.to_owned(), now);
     }
 
     /// Whether the offsets of `group` went in the last `DELETED_MAX_AGE`. Forgets that they did.
@@ -570,9 +575,9 @@ impl DeletedGroups {
 
 fn apply(groups: &mut BTreeSet<String>, group: String, holds: bool) {
     if holds {
-        groups.insert(group);
+        let _: bool = groups.insert(group);
     } else {
-        groups.remove(&group);
+        let _: bool = groups.remove(&group);
     }
 }
 
@@ -588,7 +593,7 @@ fn refresh(
                 last.id = id.or(last.id);
             }
             None => {
-                stored.insert(topic, Stored { ended, id });
+                let _: Option<Stored> = stored.insert(topic, Stored { ended, id });
             }
         }
     }
@@ -600,6 +605,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -16,7 +16,7 @@
 // under the License.
 
 //! Regression test for HTTP handlers not broadcasting PAT events to other shards.
-//! TCP connections may land on any shard via SO_REUSEPORT, so without broadcast
+//! TCP connections may land on any shard via `SO_REUSEPORT`, so without broadcast
 //! they won't see PATs created via HTTP (which runs only on shard 0).
 
 use iggy::prelude::*;
@@ -44,7 +44,7 @@ pub async fn should_see_pat_created_via_http_when_listing_via_tcp(harness: &Test
         .await
         .expect("Failed to create PAT via HTTP");
 
-    assert!(!created_pat.token.is_empty());
+    assert_ne!(created_pat.token, "");
 
     let http_pats = http_client
         .get_personal_access_tokens()
@@ -64,7 +64,7 @@ pub async fn should_see_pat_created_via_http_when_listing_via_tcp(harness: &Test
             .expect("Failed to get PATs via TCP");
 
         if tcp_pats.is_empty() {
-            failures.push(format!("TCP client {} saw 0 PATs (expected 1)", i));
+            failures.push(format!("TCP client {i} saw 0 PATs (expected 1)"));
         } else if tcp_pats.len() != 1 {
             failures.push(format!(
                 "TCP client {} saw {} PATs (expected 1)",
@@ -100,7 +100,7 @@ pub async fn should_see_pat_created_via_tcp_when_listing_via_http(harness: &Test
         .await
         .expect("Failed to create PAT via TCP");
 
-    assert!(!created_pat.token.is_empty());
+    assert_ne!(created_pat.token, "");
 
     let http_client = create_root_client(harness, TransportProtocol::Http).await;
 
@@ -148,7 +148,6 @@ pub async fn should_not_see_pat_deleted_via_http_when_listing_via_tcp(harness: &
 
     assert_eq!(
         still_visible_count, 0,
-        "Deleted PAT still visible to {} TCP clients",
-        still_visible_count
+        "Deleted PAT still visible to {still_visible_count} TCP clients"
     );
 }

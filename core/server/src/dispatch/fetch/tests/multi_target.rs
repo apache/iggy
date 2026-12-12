@@ -18,6 +18,10 @@
 use super::*;
 
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the filter keeps only the deferred polls among the frames that the owner got"
+)]
 async fn given_next_targets_whose_stored_offsets_show_min_count_messages_when_fetching_should_read_without_a_wait()
  {
     // The wait after the stored-offset reads found at once what those reads

@@ -32,9 +32,6 @@
 //! access log keeps every call with the cluster that made it, and the change
 //! log keeps the key of every put and delete that committed.
 
-// The clusters of a run share one thread, as the shards of a node do.
-#![allow(clippy::future_not_send)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::poll_fn;
@@ -82,8 +79,8 @@ pub struct BucketFaults {
 /// One call that reached a bucket, in the order the calls arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
-    pub cluster: ClusterId,
-    pub call: StoreCall,
+    pub(crate) cluster: ClusterId,
+    pub(crate) call: StoreCall,
 }
 
 /// A bucket that the clusters of a run share. A clone is another handle to
@@ -161,11 +158,6 @@ impl SimBucket {
         }
     }
 
-    #[must_use]
-    pub fn owner(&self) -> ClusterId {
-        self.shared.owner
-    }
-
     /// The faults that calls draw from now on.
     pub fn set_faults(&self, faults: BucketFaults) {
         self.shared.faults.set(faults);
@@ -228,6 +220,7 @@ impl SimBucket {
     }
 
     /// Every key, in byte order.
+    #[cfg(test)]
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.shared.objects.borrow().keys()
@@ -253,6 +246,7 @@ impl SimBucket {
     }
 
     /// Every call so far, in the order the calls arrived.
+    #[cfg(test)]
     #[must_use]
     pub fn accesses(&self) -> Vec<Access> {
         self.shared.accesses.borrow().clone()
@@ -314,11 +308,6 @@ impl Shared {
 }
 
 impl BucketHandle {
-    #[must_use]
-    pub const fn cluster(&self) -> ClusterId {
-        self.cluster
-    }
-
     /// Log `call`, draw its faults, and wait out its latency and any stall.
     /// The error is the one the call fails with before it reaches the
     /// objects.

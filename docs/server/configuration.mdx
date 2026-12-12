@@ -508,11 +508,12 @@ Readahead takes the speculative fetch caps of `[tiered_storage.jobs]`: at most `
 
 ### `[node]`
 
-This node's own client-facing identity. The address is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. The key is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
+This node's own client-facing identity, and the free space it keeps on its data disk. `advertised_address` is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. `advertised_address` is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `advertised_address` | unset | The address clients dial, published in cluster metadata. A literal IP or a DNS hostname. Left unset, the server derives it from the bind address of the first enabled listener. That fails when the listener binds a wildcard, and the server refuses to start rather than publish an address no client can use. Declaring the unspecified address (`0.0.0.0`, `::`) is refused for the same reason. |
+| `free_space_reserve` | `"1 GiB"` | Free space the node keeps on the disk of its data directory. While less is free, the node refuses new messages for the partitions it leads with a transient error that SDKs retry, and accepts them again once space returns. `"0"` disables the reserve. While the data disk reports no size, as ramfs and a tmpfs mounted with `size=0` do, the reserve refuses nothing. With `"0"`, the metrics `data_disk_free_bytes`, `data_disk_free_space_reserve_bytes`, `data_disk_below_free_space_reserve` and `messages_refused_for_free_space_total` are absent. While the disk reports no size, `data_disk_below_free_space_reserve` is 0 and `data_disk_free_bytes` is absent, as it is before the first sample of the disk. An alert on a missing `data_disk_free_bytes` must allow for both. `/metrics` exports these metrics only to a token with the `read_servers` or `manage_servers` permission. A scrape with any other token gets HTTP 200 without them, so alerts on them need a token with one of the two. |
 
 ### `[cluster]`
 

@@ -82,7 +82,7 @@ const CLIENT_ID: u128 = 0xBAD_C0DE;
 async fn given_bound_session_when_unknown_or_retired_code_sent_should_deny_invalid_command(
     harness: &TestHarness,
 ) {
-    for code in [UNKNOWN_CODE].into_iter().chain(RETIRED_COMMAND_CODES) {
+    for code in std::iter::once(UNKNOWN_CODE).chain(RETIRED_COMMAND_CODES) {
         assert!(
             lookup_command(code).is_none(),
             "code {code} must stay retired"

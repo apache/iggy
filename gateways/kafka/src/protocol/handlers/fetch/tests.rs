@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
+
 use std::collections::BTreeMap;
 
 use iggy::prelude::{HeaderKey, HeaderValue};
@@ -1703,7 +1710,7 @@ async fn watch_of(board: &ProbeBoard, topic: &str) -> TopicWatch {
     let (handed, watch) = tokio::sync::oneshot::channel();
     let started = board.watch(topic, move |watch| {
         Some(async move {
-            let _ = handed.send(watch);
+            assert!(handed.send(watch).is_ok(), "watch receiver dropped");
         })
     });
     assert!(started);

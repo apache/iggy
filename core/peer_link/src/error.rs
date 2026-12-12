@@ -80,6 +80,7 @@ pub enum LinkError {
     /// The link did not send the request: the peer would refuse its limits.
     #[error("invalid request: {0}")]
     InvalidRequest(WireError),
+    /// The link could not initialize with the supplied settings.
     #[error("invalid link settings: {0}")]
     Settings(#[from] SettingsError),
 }
@@ -116,6 +117,10 @@ impl LinkError {
 }
 
 impl From<IggyError> for LinkError {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "peer errors without a specific link reaction are returned as rejections"
+    )]
     fn from(error: IggyError) -> Self {
         match error {
             IggyError::TransientNotCommitted => Self::NotCommitted,
@@ -144,18 +149,30 @@ impl From<WireError> for LinkError {
 /// Settings the link cannot start with.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum SettingsError {
+    /// No TCP seed address was supplied.
     #[error("no peer address")]
     NoAddresses,
+    /// The named timeout, backoff or request limit was zero.
     #[error("{0} must not be zero")]
     ZeroLimit(&'static str),
+    /// The maximum reconnect delay is below the initial delay.
     #[error("reconnect_backoff_max is below reconnect_backoff")]
     BackoffRange,
+    /// The link could not load its configured trust roots.
     #[error("cannot read the certificate authorities in {path}: {kind}")]
-    CaFile { path: PathBuf, kind: io::ErrorKind },
+    CaFile {
+        /// The configured certificate authority file.
+        path: PathBuf,
+        /// The file or certificate decoding error category.
+        kind: io::ErrorKind,
+    },
+    /// The name used for certificate verification is invalid.
     #[error("{0} is not a valid TLS server name")]
     InvalidDomain(String),
+    /// The credentials could not be encoded in a sign-in request.
     #[error("invalid credentials: {0}")]
     Credentials(IggyError),
+    /// The operating system could not supply randomness for the session.
     #[error("the secure random source failed")]
     RandomSource,
 }

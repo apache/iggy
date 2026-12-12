@@ -115,16 +115,18 @@ struct Node {
 /// One node of the peer cluster, as the link knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerNode {
+    /// The client listener address used to dial this node.
     pub address: SocketAddr,
     /// `None` for a seed address that the peer cluster did not list.
     pub replica_id: Option<u8>,
-    pub is_leader: bool,
-    pub is_connected: bool,
+    pub(crate) is_leader: bool,
+    pub(crate) is_connected: bool,
 }
 
 /// The partition a partition request goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionTarget {
+    /// The stream, topic and partition on the peer.
     pub key: PartitionKey,
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
@@ -397,7 +399,7 @@ impl PeerLink {
                     } else {
                         if !refreshed {
                             refreshed = true;
-                            let _ = self.refresh_nodes_until(deadline).await;
+                            self.try_refresh_nodes(deadline).await;
                         }
                         self.replica_node(route.primary_replica)
                     };
@@ -475,8 +477,8 @@ impl PeerLink {
         }
         let context = self.read_context();
         let requests: Vec<R> = nodes.iter().map(|node| request(node.address)).collect();
-        let replies = join_all(nodes.iter().zip(&requests).map(|(node, request)| {
-            self.node_request(node, code, context, (request, None), deadline)
+        let replies = join_all(nodes.iter().zip(&requests).map(|(node, node_request)| {
+            self.node_request(node, code, context, (node_request, None), deadline)
         }))
         .await;
         Ok(nodes
@@ -600,26 +602,17 @@ impl PeerLink {
                 }
                 Err(error) => error,
             };
-            let again = match &error {
-                LinkError::NotPrimary => {
-                    self.leader_moved(&node, deadline).await;
-                    refused = Some(node.address);
-                    attempt += 1;
-                    true
-                }
-                LinkError::Unreachable => {
-                    refused = Some(node.address);
-                    attempt += 1;
-                    true
-                }
-                LinkError::ConnectionLost => {
-                    refused = Some(node.address);
-                    attempt += 1;
-                    !replicated
-                }
-                error => retries.same_node(error, write.as_ref()),
-            };
-            if !again || !retries.pause().await {
+            if matches!(error, LinkError::NotPrimary) {
+                self.leader_moved(&node, deadline).await;
+            }
+            if matches!(
+                error,
+                LinkError::NotPrimary | LinkError::Unreachable | LinkError::ConnectionLost
+            ) {
+                refused = Some(node.address);
+                attempt += 1;
+            }
+            if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {
                 return Err(WriteId::settle(write.as_ref(), error));
             }
         }
@@ -649,12 +642,7 @@ impl PeerLink {
                 Ok(payload) => return Ok(payload),
                 Err(error) => error,
             };
-            let again = match &error {
-                LinkError::NotPrimary | LinkError::Unreachable => true,
-                LinkError::ConnectionLost => !replicated,
-                error => retries.same_node(error, write.as_ref()),
-            };
-            if !again || !retries.pause().await {
+            if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {
                 return Err(WriteId::settle(write.as_ref(), error));
             }
         }
@@ -672,7 +660,7 @@ impl PeerLink {
         let node = if let Some(node) = self.replica_node(replica) {
             node
         } else {
-            let _ = self.refresh_nodes_until(deadline).await;
+            self.try_refresh_nodes(deadline).await;
             if let Some(node) = self.replica_node(replica) {
                 node
             } else {
@@ -799,7 +787,7 @@ impl PeerLink {
                     if is_namespace_miss(&error) {
                         if !*refreshed {
                             *refreshed = true;
-                            let _ = self.refresh_nodes_until(deadline).await;
+                            self.try_refresh_nodes(deadline).await;
                         }
                         if self.inner.leader.get() != Some(node.address) {
                             last = LinkError::NotPrimary;
@@ -1018,7 +1006,8 @@ impl PeerLink {
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);
-                node.connection.replace(Some(Rc::clone(&connection)));
+                let _: Option<Rc<Connection>> =
+                    node.connection.replace(Some(Rc::clone(&connection)));
                 node.retry_at.set(None);
                 node.backoff.set(settings.reconnect_backoff);
                 Ok(connection)
@@ -1071,13 +1060,13 @@ impl PeerLink {
             || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
                 && bound.protocol & ROUTES_BY_EPOCH == 0);
         if should_reset
-            && let Err(error) = self
+            && let Err(reset_error) = self
                 .inner
                 .session
                 .borrow_mut()
                 .reset(bound.fence, bound.session)
         {
-            warn!(%error, "cannot start a new peer session");
+            warn!(error = %reset_error, "cannot start a new peer session");
         }
     }
 
@@ -1094,7 +1083,15 @@ impl PeerLink {
             LinkError::Fenced | LinkError::Rejected(IggyError::EpochRoutesRequired) => {
                 routes.invalidate(key, fence);
             }
-            _ => {}
+            LinkError::Transient(_)
+            | LinkError::NotCommitted
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_)
+            | LinkError::Rejected(_)
+            | LinkError::Protocol(_)
+            | LinkError::InvalidRequest(_)
+            | LinkError::Settings(_) => {}
         }
     }
 
@@ -1107,7 +1104,7 @@ impl PeerLink {
             lanes.retain(|_, lane| Rc::strong_count(lane) > 1);
         }
         let lane = Lane::default();
-        lanes.insert(key.clone(), Rc::clone(&lane));
+        let _: Option<Lane> = lanes.insert(key.clone(), Rc::clone(&lane));
         lane
     }
 
@@ -1129,8 +1126,12 @@ impl PeerLink {
         if self.inner.leader.get() == Some(refused.address) {
             self.inner.leader.set(None);
         }
+        self.try_refresh_nodes(deadline).await;
+    }
+
+    async fn try_refresh_nodes(&self, deadline: Instant) {
         if let Err(error) = self.refresh_nodes_until(deadline).await {
-            debug!(%error, "cannot ask the peer cluster for its leader");
+            debug!(%error, "cannot refresh the peer cluster roster");
         }
     }
 
@@ -1190,7 +1191,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
-        inner.unresolved_hosts.replace(unresolved);
+        let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
         drop(nodes);
         self.keep_nodes(&listed_addresses);
     }
@@ -1374,7 +1375,13 @@ impl WriteId {
             | LinkError::Settings(_)
             | LinkError::ConnectionLost
             | LinkError::Timeout => error,
-            _ => LinkError::NotCommitted,
+            LinkError::Transient(_)
+            | LinkError::NotCommitted
+            | LinkError::NotPrimary
+            | LinkError::Unreachable
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_) => LinkError::NotCommitted,
         }
     }
 }
@@ -1395,10 +1402,11 @@ impl Retries {
         }
     }
 
-    /// Whether the same request can go to the same node again.
-    fn same_node(&mut self, error: &LinkError, write: Option<&WriteId>) -> bool {
+    /// Whether another attempt can safely send the request.
+    fn should_retry(&mut self, error: &LinkError, write: Option<&WriteId>) -> bool {
         match error {
-            LinkError::Transient(_) => true,
+            LinkError::Transient(_) | LinkError::NotPrimary | LinkError::Unreachable => true,
+            LinkError::ConnectionLost => write.is_none(),
             // Only under the id it took, which another session cannot replay.
             LinkError::NotCommitted => write.is_none_or(WriteId::replayable),
             // The link forgot the session, so one more try signs in again.
@@ -1406,7 +1414,15 @@ impl Retries {
                 self.signed_in_again = true;
                 true
             }
-            _ => false,
+            LinkError::Timeout
+            | LinkError::Fenced
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_)
+            | LinkError::Rejected(_)
+            | LinkError::Protocol(_)
+            | LinkError::InvalidRequest(_)
+            | LinkError::Settings(_) => false,
         }
     }
 

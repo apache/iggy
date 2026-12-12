@@ -32,15 +32,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-/// External identity presented to the ext-auth service. This username must
-/// NOT exist as a local Iggy user, so `verify_login_credentials` returns
-/// `InvalidCredentials` and the ext-auth guard enters the callout path.
+/// External identity presented to the ext-auth service.
+///
+/// This username must NOT exist as a local Iggy user, so
+/// `verify_login_credentials` returns `InvalidCredentials` and the ext-auth
+/// guard enters the callout path.
 pub const EXT_AUTH_USERNAME: &str = "ext-alice";
+/// The password that the service accepts for [`EXT_AUTH_USERNAME`].
 pub const EXT_AUTH_PASSWORD: &str = "ext-pass";
 /// The pre-provisioned Iggy user the ext-auth service maps `ext-alice` to.
 pub const EXT_AUTH_IGGY_USERNAME: &str = "iggy-alice";
 
+/// An external identity that the service knows and denies by policy.
 pub const EXT_DENIED_USERNAME: &str = "ext-denied";
+/// The password of [`EXT_DENIED_USERNAME`]. The service denies it with the
+/// reason `access denied by policy`, and any other password as bad
+/// credentials.
 pub const EXT_DENIED_PASSWORD: &str = "ext-denied-pass";
 
 fn allow_response(iggy_username: &str) -> String {
@@ -82,21 +89,41 @@ enum Mode {
     Slow(Duration),
 }
 
+/// A running ext-auth service on `127.0.0.1`. Drop stops it.
 pub struct ExtAuthServer {
+    /// The bound port, chosen by the OS.
     pub port: u16,
     shutdown: Arc<Notify>,
     request_count: Arc<AtomicU32>,
 }
 
 impl ExtAuthServer {
+    /// Starts the service that answers each callout by the presented
+    /// credentials: allow [`EXT_AUTH_USERNAME`] as [`EXT_AUTH_IGGY_USERNAME`],
+    /// deny every other user.
+    ///
+    /// # Panics
+    ///
+    /// When no port on `127.0.0.1` can be bound.
     pub async fn start() -> Self {
         Self::start_with_mode(Mode::Normal).await
     }
 
+    /// Starts the service that answers every callout with HTTP 500.
+    ///
+    /// # Panics
+    ///
+    /// When no port on `127.0.0.1` can be bound.
     pub async fn start_failing() -> Self {
         Self::start_with_mode(Mode::Failing).await
     }
 
+    /// Starts the service that waits `delay`, then allows every callout as
+    /// [`EXT_AUTH_IGGY_USERNAME`].
+    ///
+    /// # Panics
+    ///
+    /// When no port on `127.0.0.1` can be bound.
     pub async fn start_slow(delay: Duration) -> Self {
         Self::start_with_mode(Mode::Slow(delay)).await
     }
@@ -134,11 +161,14 @@ impl ExtAuthServer {
         }
     }
 
+    /// The callout URL to configure in the server, `http://127.0.0.1:<port>/auth`.
+    #[must_use]
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/auth", self.port)
     }
 
     /// Number of HTTP requests the server has received.
+    #[must_use]
     pub fn request_count(&self) -> u32 {
         self.request_count.load(Ordering::Relaxed)
     }
@@ -187,8 +217,9 @@ async fn handle_connection(stream: tokio::net::TcpStream, mode: Mode) {
             http_response(200, &allow_response(EXT_AUTH_IGGY_USERNAME))
         }
         Mode::Normal => {
-            let decision = match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(req) => {
+            let decision = serde_json::from_slice::<serde_json::Value>(&body).map_or_else(
+                |_| deny_response("malformed request"),
+                |req| {
                     let creds = req.get("credentials");
                     let username = creds
                         .and_then(|c| c.get("username"))
@@ -207,9 +238,8 @@ async fn handle_connection(stream: tokio::net::TcpStream, mode: Mode) {
                         }
                         _ => deny_response("unknown user or bad credentials"),
                     }
-                }
-                _ => deny_response("malformed request"),
-            };
+                },
+            );
             http_response(200, &decision)
         }
     };

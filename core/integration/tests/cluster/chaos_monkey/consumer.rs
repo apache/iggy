@@ -32,7 +32,7 @@ pub(super) struct Churn {
 }
 
 impl ConsumerOutcome {
-    fn new(name: String, started: Instant) -> Self {
+    const fn new(name: String, started: Instant) -> Self {
         Self {
             name,
             deliveries: 0,
@@ -81,22 +81,19 @@ async fn poll_and_commit(
         count: POLL_BATCH,
         ..PollOptions::default()
     };
-    let polled = match reader.partition {
-        Some(partition) => {
-            call(client.poll_messages(
-                &target.stream,
-                &target.topic,
-                partition,
-                &reader.consumer,
-                &strategy,
-                options,
-            ))
-            .await?
-        }
-        None => {
-            let poller = group_poller.expect("a group member polls through its GroupPoller");
-            call(poller.poll(client, &target.stream, &target.topic, &strategy, options)).await?
-        }
+    let polled = if let Some(partition) = reader.partition {
+        call(client.poll_messages(
+            &target.stream,
+            &target.topic,
+            partition,
+            &reader.consumer,
+            &strategy,
+            options,
+        ))
+        .await?
+    } else {
+        let poller = group_poller.expect("a group member polls through its GroupPoller");
+        call(poller.poll(client, &target.stream, &target.topic, &strategy, options)).await?
     };
     outcome.errors.succeeded();
     let Some(last) = polled.messages.last().map(|message| message.header.offset) else {

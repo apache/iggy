@@ -109,7 +109,6 @@ impl SegmentUploader for RecordingUploader {
 
 /// A shard whose partition [`namespace`] is a tiered single-replica primary
 /// on disk, with a segment size that seals every segment at its first batch.
-#[allow(clippy::future_not_send)]
 pub(super) async fn tiered_owner(directory: &Path) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
@@ -140,7 +139,6 @@ const PUMP_STOP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Run `body` beside the owner's pump, and stop the pump when it ends. A
 /// shard runs its pump once, so everything that needs a commit goes in here.
-#[allow(clippy::future_not_send)]
 pub(super) async fn pumped<T>(owner: &IoTestShard, body: impl Future<Output = T>) -> T {
     let (stop, stopped) = channel(1);
     let (ended, body_ended) = channel::<()>(1);
@@ -171,7 +169,6 @@ pub(super) async fn pumped<T>(owner: &IoTestShard, body: impl Future<Output = T>
 }
 
 /// Wait for the pump to bring the owner to `done`.
-#[allow(clippy::future_not_send)]
 pub(super) async fn until(owner: &IoTestShard, done: impl Fn(&IoTestShard) -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !done(owner) {
@@ -185,7 +182,6 @@ pub(super) async fn until(owner: &IoTestShard, done: impl Fn(&IoTestShard) -> bo
 
 /// Commit [`SEALED_SEGMENTS`] sends, each of which seals its segment and
 /// records it in the chain on the commit path.
-#[allow(clippy::future_not_send)]
 pub(super) async fn seal_segments(owner: &IoTestShard) {
     for request in 1..=SEALED_SEGMENTS {
         owner.senders[0]
@@ -211,7 +207,6 @@ pub(super) async fn seal_segments(owner: &IoTestShard) {
 
 /// [`tiered_owner`] with its segments sealed and its pump stopped, for the
 /// tests that call the pump's handlers themselves.
-#[allow(clippy::future_not_send)]
 pub(super) async fn sealed_owner(directory: &Path) -> IoTestShard {
     let owner = tiered_owner(directory).await;
     pumped(&owner, seal_segments(&owner)).await;
@@ -268,7 +263,6 @@ fn upload_in_flight(owner: &IoTestShard) -> bool {
 
 /// The result frame of the upload a pass started, taken off the inbox the
 /// way the pump would.
-#[allow(clippy::future_not_send)]
 async fn finished_upload(owner: &IoTestShard) -> FinishedSegmentUpload {
     until(owner, |owner| owner.inbox_len() > 0).await;
     match owner.inbox.try_recv() {
@@ -1021,7 +1015,6 @@ async fn given_a_retention_pass_of_another_incarnation_when_it_runs_should_send_
 /// the chain recorded the trim point that left, with no truncation
 /// committed: what a replica is left with when its own retention ran before
 /// the topic was tiered. Returns the trim point.
-#[allow(clippy::future_not_send)]
 async fn owner_with_uncommitted_trim_point(directory: &Path) -> (IoTestShard, u64) {
     let owner = tiered_owner(directory).await;
     let trim_point = 1;

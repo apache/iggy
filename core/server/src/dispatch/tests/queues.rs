@@ -37,9 +37,11 @@ async fn given_client_frames_when_enqueued_should_count_each_under_its_command()
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             ROOT_TRANSPORT,
             message,
@@ -319,9 +321,11 @@ async fn given_a_lost_connection_when_requests_are_in_flight_should_remove_the_d
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             ROOT_TRANSPORT,
             message,
@@ -396,9 +400,11 @@ async fn given_a_queue_at_its_byte_budget_when_another_frame_arrives_should_deny
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             ROOT_TRANSPORT,
             message,

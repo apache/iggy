@@ -163,7 +163,7 @@ impl Connection {
         let (returned_slots, free_slots) = async_channel::bounded(settings.max_in_flight);
         for _ in 0..settings.max_in_flight {
             // The channel holds exactly this many slots.
-            let _ = returned_slots.try_send(());
+            let _: Option<()> = returned_slots.try_send(()).ok();
         }
         let reader = compio::runtime::spawn(read_replies(read, Rc::clone(&shared)));
         let writer = compio::runtime::spawn(write_frames(
@@ -188,7 +188,7 @@ impl Connection {
 
     pub(crate) fn close(&self) {
         self.shared.close(&LinkError::ConnectionLost);
-        self.outbound.close();
+        let _: bool = self.outbound.close();
     }
 
     /// The session this connection is bound to.
@@ -233,7 +233,7 @@ impl Connection {
         context.stamp(&mut header);
         stamp_header(&mut frame, &header);
         let (reply, answered) = oneshot::channel();
-        shared
+        let _: Option<Pending> = shared
             .pending
             .borrow_mut()
             .insert(request_id, Pending { expect, reply });
@@ -255,7 +255,7 @@ struct Slot<'a>(&'a async_channel::Sender<()>);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        let _ = self.0.try_send(());
+        let _: Option<()> = self.0.try_send(()).ok();
     }
 }
 
@@ -278,10 +278,11 @@ impl Drop for PendingGuard<'_> {
         // timeout of the request. Best effort: without room in the queue the
         // peer ends the wait on its own.
         if unanswered && let Some(cancellation) = self.cancellation {
-            let _ = self
+            let _: Option<()> = self
                 .connection
                 .outbound
-                .try_send(bytemuck::bytes_of(&cancellation).to_vec());
+                .try_send(bytemuck::bytes_of(&cancellation).to_vec())
+                .ok();
         }
     }
 }
@@ -298,7 +299,7 @@ impl Shared {
         };
         debug!(address = %self.address, %error, waiting = pending.len(), "peer connection closed");
         for (_, waiting) in pending {
-            let _ = waiting.reply.send(Err(error.clone()));
+            let _: Option<()> = waiting.reply.send(Err(error.clone())).ok();
         }
     }
 
@@ -386,11 +387,11 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
             let sections = match read_fetch(read, &head, targets, limit).await {
                 Ok(sections) => sections,
                 Err(error) => {
-                    let _ = reply.send(Err(error.clone()));
+                    let _: Option<()> = reply.send(Err(error.clone())).ok();
                     return Err(error);
                 }
             };
-            let _ = reply.send(Ok(Reply::Fetch(sections)));
+            let _: Option<()> = reply.send(Ok(Reply::Fetch(sections))).ok();
         }
         Some(pending) => {
             if head.size > MAX_MESSAGE_SIZE {
@@ -400,7 +401,7 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
                 .read_more(buffer, head.body_len())
                 .await
                 .map_err(|_| LinkError::ConnectionLost)?;
-            let _ = pending.reply.send(Ok(Reply::Frame { head, frame }));
+            let _: Option<()> = pending.reply.send(Ok(Reply::Frame { head, frame })).ok();
         }
         // No caller waits for the reply to a ping, nor for one that came
         // after its caller left.
@@ -532,8 +533,8 @@ async fn register(
     loop {
         let reply = exchange(read, write, frame.clone(), REGISTER_REQUEST_ID).await;
         match reply {
-            Ok(payload) => {
-                let registered = LoginRegisterResponse::decode_from(&payload)?;
+            Ok(response) => {
+                let registered = LoginRegisterResponse::decode_from(&response)?;
                 if registered.session == 0 {
                     return Err(LinkError::malformed("the peer registered session zero"));
                 }
@@ -614,9 +615,16 @@ async fn bind(
     };
     let negotiated = Session::server_protocol(reply.server_protocol_version);
     if negotiated != declared {
-        let request_id = session.borrow_mut().next_request_id();
-        let _: LoginRegisterResponse =
-            send_bind(read, write, identity, bind_secret, negotiated, request_id).await?;
+        let negotiated_request_id = session.borrow_mut().next_request_id();
+        let _: LoginRegisterResponse = send_bind(
+            read,
+            write,
+            identity,
+            bind_secret,
+            negotiated,
+            negotiated_request_id,
+        )
+        .await?;
         session.borrow_mut().record_protocol_at(fence, negotiated);
     }
     Ok(Bound {
@@ -656,11 +664,11 @@ async fn send_bind(
 async fn exchange(
     read: &mut ReadHalf,
     write: &mut WriteHalf,
-    frame: Vec<u8>,
+    request_frame: Vec<u8>,
     request_id: u64,
 ) -> Result<Vec<u8>, LinkError> {
     write
-        .write_frame(frame)
+        .write_frame(request_frame)
         .await
         .map_err(|_| LinkError::ConnectionLost)?;
     loop {

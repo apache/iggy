@@ -25,7 +25,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-pub(crate) struct ServerBuild {
+pub struct ServerBuild {
     pub(super) executable: String,
     config: String,
 }

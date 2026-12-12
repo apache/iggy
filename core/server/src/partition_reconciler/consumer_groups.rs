@@ -21,8 +21,8 @@ use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
 use iggy_binary_protocol::{
-    AckLevel, Command, Operation, PrepareHeader, RoutedRequestHeader, WireConsumer, WireEncode,
-    WireIdentifier,
+    AckLevel, Command, GenericHeader, Operation, PrepareHeader, RoutedRequestHeader, WireConsumer,
+    WireEncode, WireIdentifier,
 };
 use iggy_common::ConsumerKind;
 use journal::superblock::SuperblockStore;
@@ -160,20 +160,20 @@ pub(super) fn reconcile_group_offsets<B, MJ, S, SB>(
         if tickets.is_empty() && retirement_ticket.is_none() {
             continue;
         }
-        cleanup.inflight.borrow_mut().insert(namespace);
+        let _: bool = cleanup.inflight.borrow_mut().insert(namespace);
         let inflight = Rc::clone(&cleanup.inflight);
         let shard = Rc::clone(shard);
         shard.bus.clone().spawn(async move {
-            futures::future::join_all(
+            let _: Vec<Option<Message<GenericHeader>>> = futures::future::join_all(
                 tickets
                     .into_iter()
                     .map(|ticket| shard.await_partition_submit(ticket)),
             )
             .await;
             if let Some(ticket) = retirement_ticket {
-                shard.await_partition_submit(ticket).await;
+                let _: Option<Message<GenericHeader>> = shard.await_partition_submit(ticket).await;
             }
-            inflight.borrow_mut().remove(&namespace);
+            let _: bool = inflight.borrow_mut().remove(&namespace);
             shard
                 .plane
                 .partitions()
@@ -267,6 +267,10 @@ where
     ))
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "IggyNamespace returns each id from a masked field of at most 20 bits, so each fits u32"
+)]
 pub(super) fn group_offset_delete_request(
     namespace: IggyNamespace,
     kind: ConsumerKind,
@@ -297,6 +301,10 @@ pub(super) fn group_offset_delete_request(
     )
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a body is a fixed-size offset delete, owner install or history transition, or an owner retirement catalog of 8-byte group ids: the live groups of one topic, which the create guard of metadata keeps below CONSUMER_GROUP_OWNERS_MAX (2^20), and the deleted groups that still hold a durable offset, which `ConsumerOffsetCapacity::check` caps at `consumer_offsets_max` when each offset is stored, a value that config validation keeps at most PARTITION_CONSUMER_OFFSETS_CEILING (2^18); about 10 MiB in all, far below u32::MAX bytes"
+)]
 pub(super) fn partition_maintenance_request(
     namespace: IggyNamespace,
     operation: Operation,
@@ -373,7 +381,7 @@ pub fn reconcile_pending_revocations<B, MJ, S, SB>(
         {
             continue;
         }
-        submit_partition_fence(
+        let _: bool = submit_partition_fence(
             shard,
             namespace,
             LifecycleFence::Owner(transition.installation),

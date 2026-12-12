@@ -36,20 +36,20 @@ use std::collections::BTreeMap;
 /// A `Commit` entry and the member index of its target in the group,
 /// `u8::MAX` for a learner.
 #[derive(Debug, Clone, Copy)]
-pub struct QueuedCommit {
+pub(crate) struct QueuedCommit {
     pub entry: CommitEntry,
     pub member: u8,
 }
 
 /// Entries that wait for the next batch, one queue per peer node.
 #[derive(Debug)]
-pub struct PeerOutbox<T> {
+pub(crate) struct PeerOutbox<T> {
     queued: RefCell<Option<QueuedBatches<T>>>,
 }
 
 /// The queues of one flush, and the cluster and the node that send them.
 #[derive(Debug)]
-pub struct QueuedBatches<T> {
+pub(crate) struct QueuedBatches<T> {
     pub cluster: u128,
     pub sender: u8,
     pub peers: BTreeMap<u8, Vec<T>>,
@@ -66,7 +66,7 @@ impl<T> Default for PeerOutbox<T> {
 impl<T> PeerOutbox<T> {
     /// Queue `item` for node `peer`. All entries of one shard come from the
     /// same cluster and the same node.
-    pub fn push(&self, cluster: u128, sender: u8, peer: u8, item: T) {
+    pub(crate) fn push(&self, cluster: u128, sender: u8, peer: u8, item: T) {
         self.queued
             .borrow_mut()
             .get_or_insert_with(|| QueuedBatches {
@@ -81,22 +81,23 @@ impl<T> PeerOutbox<T> {
     }
 
     /// Take every queue and leave the outbox empty.
-    pub fn take(&self) -> Option<QueuedBatches<T>> {
+    pub(crate) fn take(&self) -> Option<QueuedBatches<T>> {
         self.queued.borrow_mut().take()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.queued.borrow().is_none()
     }
 }
 
-pub type CommitOutbox = PeerOutbox<QueuedCommit>;
-pub type ReplyOutbox = PeerOutbox<CommitReplyEntry>;
+pub(crate) type CommitOutbox = PeerOutbox<QueuedCommit>;
+pub(crate) type ReplyOutbox = PeerOutbox<CommitReplyEntry>;
 
 /// Move every `SendCommit` of `actions` into `outbox`. A heartbeat goes to
 /// every other member of the group.
-pub fn queue_commits<B, P>(
+pub(crate) fn queue_commits<B, P>(
     outbox: &CommitOutbox,
     consensus: &VsrConsensus<B, P>,
     actions: &mut Vec<VsrAction>,
@@ -161,7 +162,7 @@ pub fn queue_commits<B, P>(
 
 /// Queue for each learner of `consensus` the `Commit` they are owed. A
 /// learner holds no member index, so its send records no member reachability.
-pub fn queue_learner_commit<B, P>(outbox: &CommitOutbox, consensus: &VsrConsensus<B, P>)
+pub(crate) fn queue_learner_commit<B, P>(outbox: &CommitOutbox, consensus: &VsrConsensus<B, P>)
 where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
@@ -183,7 +184,7 @@ where
 }
 
 /// Queue the reply that `consensus` owes for the accepted `commit`.
-pub fn queue_commit_reply<B, P>(
+pub(crate) fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
     commit: &CommitEntry,
@@ -213,7 +214,7 @@ pub fn queue_commit_reply<B, P>(
 /// The reply `consensus` sends for a commit of `group` in `view`, flagged
 /// with the fences a primary needs to count its acknowledgers.
 #[must_use]
-pub fn commit_reply_entry<B, P>(
+pub(crate) fn commit_reply_entry<B, P>(
     consensus: &VsrConsensus<B, P>,
     group: u64,
     view: u32,
@@ -244,7 +245,7 @@ where
 /// `bus_max_message_size` bytes. Never zero, so a queue split always moves
 /// forward; config validation makes the cap hold at least one entry.
 #[must_use]
-pub fn entries_per_frame<E>(bus_max_message_size: usize) -> usize {
+pub(crate) fn entries_per_frame<E>(bus_max_message_size: usize) -> usize {
     let body_max = bus_max_message_size
         .min(COMMIT_BATCH_FRAME_MAX)
         .saturating_sub(HEADER_SIZE);
@@ -349,6 +350,10 @@ fn body_checksum(body: &[u8]) -> u128 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use consensus::LocalPipeline;

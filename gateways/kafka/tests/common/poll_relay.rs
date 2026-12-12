@@ -19,7 +19,11 @@
 //! or every send, as a node does that stops answering, or sends replies slowly, as a slow link
 //! does.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::mem::offset_of;
 use std::sync::Arc;

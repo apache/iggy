@@ -155,8 +155,8 @@ async fn consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
 /// send messages, restart server, produce+consume concurrently, verify no offset
 /// gaps.
 ///
-/// Config: high messages_required_to_save so post-restart messages accumulate in
-/// the journal (exposing the base_offset=0 bug).
+/// Config: high `messages_required_to_save` so post-restart messages accumulate in
+/// the journal (exposing the `base_offset=0` bug).
 #[iggy_harness]
 async fn restart_offset_skip(harness: &mut TestHarness) {
     restart_offset_skip_scenario::run(harness).await;
@@ -164,13 +164,13 @@ async fn restart_offset_skip(harness: &mut TestHarness) {
 
 /// This test configures the server to trigger frequent segment rotations and runs
 /// multiple concurrent producers across all protocols (TCP, HTTP, QUIC, WebSocket)
-/// to maximize the chance of hitting the race condition between persist_messages_to_disk
-/// and handle_full_segment.
+/// to maximize the chance of hitting the race condition between `persist_messages_to_disk`
+/// and `handle_full_segment`.
 ///
 /// Server configuration:
 /// - Smallest segment size a topic may declare (1 MiB), plus a payload sized
 ///   to keep rotations frequent at that floor (~240 rolls per run)
-/// - Small messages_required_to_save (32) to trigger more frequent saves
+/// - Small `messages_required_to_save` (32) to trigger more frequent saves
 ///
 /// Test configuration:
 /// - 8 producers total (2 per protocol: TCP, HTTP, QUIC, WebSocket)
@@ -308,7 +308,9 @@ async fn stalled_tls_clients(harness: &TestHarness, shard_count: usize) -> Vec<T
     let address = match harness.transport().unwrap() {
         TransportProtocol::Tcp => harness.server().tcp_addr().unwrap(),
         TransportProtocol::WebSocket => harness.server().websocket_addr().unwrap(),
-        transport => panic!("expected TCP-TLS or WSS, got {transport:?}"),
+        transport @ (TransportProtocol::Quic | TransportProtocol::Http) => {
+            panic!("expected TCP-TLS or WSS, got {transport:?}")
+        }
     };
     for _ in 0..shard_count {
         let mut invalid = TcpStream::connect(address).await.unwrap();

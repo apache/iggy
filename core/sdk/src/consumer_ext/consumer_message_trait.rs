@@ -20,24 +20,24 @@ use crate::prelude::ReadError;
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
-/// Runs a handler on each message of a consumer, until a shutdown signal or an error.
+/// Reads an [`IggyConsumer`] in a loop and hands every message to a [`MessageConsumer`].
+///
+/// [`IggyConsumer`] implements this trait, and the trait is in the prelude, so
+/// [`consume_messages()`](Self::consume_messages) is available on any consumer you build. It
+/// replaces the `while let` loop you would otherwise write around
+/// [`StreamExt::next`](futures_util::StreamExt::next).
+///
+/// The [module example](crate::consumer_ext#examples) reads a topic until Ctrl-C, and shuts the
+/// consumer down also after an error.
+///
+/// [`IggyConsumer`]: crate::prelude::IggyConsumer
 #[async_trait]
 pub trait IggyConsumerMessageExt<'a> {
-    /// This function starts an event loop that consumes messages from the stream and
-    /// applies the provided consumer. The loop will exit when the shutdown receiver is triggered.
+    /// Reads messages until a shutdown signal arrives, and hands each one to `message_consumer`.
     ///
-    /// Under `CommitPolicy::Auto`, a message counts before the consumer runs with
-    /// `CommitAfter::Delivery`, and once it returns with success with `CommitAfter::Processing`.
-    /// With `Processing`, a consumer that fails ends the loop and leaves its message uncounted.
+    /// # Errors
     ///
-    /// An error that ends the loop names its partition, if it has one, so the caller can
-    /// recover that partition and consume again.
-    ///
-    /// # Arguments
-    ///
-    /// * `message_consumer`: The consumer to send messages to.
-    /// * `shutdown_rx`: The receiver to listen to for shutdown.
-    ///
+    /// Returns the [`ReadError`] that ended the loop. It names its partition, if it has one.
     async fn consume_messages<P>(
         &mut self,
         message_consumer: &'a P,

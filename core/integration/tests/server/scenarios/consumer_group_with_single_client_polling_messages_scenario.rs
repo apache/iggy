@@ -83,7 +83,10 @@ async fn init_system(client: &IggyClient) {
     assert_eq!(consumer_group_info.members_count, 1);
     assert_eq!(consumer_group_info.members.len(), 1);
     let member = &consumer_group_info.members[0];
-    assert_eq!(member.partitions.len() as u32, PARTITIONS_COUNT);
+    assert_eq!(
+        u32::try_from(member.partitions.len()).unwrap(),
+        PARTITIONS_COUNT
+    );
     assert_eq!(member.partitions_count, PARTITIONS_COUNT);
 }
 
@@ -127,16 +130,14 @@ async fn execute_using_messages_key_key(client: &IggyClient) {
             let entity_id = parse_entity_id_from_payload(payload);
             assert!(
                 (1..=MESSAGES_COUNT).contains(&entity_id),
-                "entity_id {} out of expected range 1..={}",
-                entity_id,
-                MESSAGES_COUNT
+                "entity_id {entity_id} out of expected range 1..={MESSAGES_COUNT}"
             );
             received_entity_ids.insert(entity_id);
         }
     }
 
     assert_eq!(
-        received_entity_ids.len() as u32,
+        u32::try_from(received_entity_ids.len()).unwrap(),
         MESSAGES_COUNT,
         "Expected {} unique messages, got {}",
         MESSAGES_COUNT,
@@ -231,7 +232,7 @@ async fn execute_using_none_key(client: &IggyClient) {
             )
             .await
             .unwrap();
-        assert!(polled_messages.messages.is_empty());
+        assert_eq!(polled_messages.messages, [] as [IggyMessage; 0]);
     }
 }
 

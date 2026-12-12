@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! How a Kafka topic name maps to an Iggy stream and topic, the shadows of geo topics included.
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -226,7 +228,7 @@ impl Shadows {
         topics: impl IntoIterator<Item = String>,
     ) {
         let topics = topics.into_iter().collect();
-        self.streams.insert(stream, ShadowStream { origin, topics });
+        let _: Option<ShadowStream> = self.streams.insert(stream, ShadowStream { origin, topics });
     }
 
     /// The datacenter of shadow stream `stream`, `None` for a stream of this datacenter.
@@ -253,8 +255,8 @@ impl Shadows {
 /// The Iggy stream and topic of one Kafka topic name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IggyNames {
-    pub stream: String,
-    pub topic: String,
+    pub(crate) stream: String,
+    pub(crate) topic: String,
     /// The datacenter whose geo topic this topic copies, `None` for a topic of this datacenter.
     pub origin: Option<String>,
 }
@@ -262,14 +264,14 @@ pub struct IggyNames {
 /// The shadow that a name `<origin>.<kafka topic>` would name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowCandidate<'a> {
-    pub origin: &'a str,
-    pub stream: String,
-    pub topic: &'a str,
+    pub(crate) origin: &'a str,
+    pub(crate) stream: String,
+    pub(crate) topic: &'a str,
 }
 
 impl ShadowCandidate<'_> {
     #[must_use]
-    pub fn names(&self) -> IggyNames {
+    pub(crate) fn names(&self) -> IggyNames {
         IggyNames {
             stream: self.stream.clone(),
             topic: self.topic.to_owned(),
@@ -284,7 +286,9 @@ impl ShadowCandidate<'_> {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TopicOverride {
+    /// The Iggy stream of the Kafka topic.
     pub stream: String,
+    /// The Iggy topic of the Kafka topic.
     pub topic: String,
 }
 
@@ -636,6 +640,12 @@ impl TopicMapping {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use super::*;
 

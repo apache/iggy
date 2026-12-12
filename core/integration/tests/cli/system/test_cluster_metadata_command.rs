@@ -33,7 +33,7 @@ struct TestClusterMetadataCmd {
 }
 
 impl TestClusterMetadataCmd {
-    fn new(output_mode: TestClusterMetadataCmdOutput) -> Self {
+    const fn new(output_mode: TestClusterMetadataCmdOutput) -> Self {
         Self { output_mode }
     }
 }
@@ -115,54 +115,49 @@ pub async fn should_be_successful_list_mode() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "metadata", "--help"],
-            format!(
-                r#"Get cluster metadata
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "metadata", "--help"],
+        format!(
+            r"Get cluster metadata
 
 {USAGE_PREFIX} cluster metadata [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  [default: table] [possible values: table, list]
   -h, --help                   Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "metadata", "-h"],
-            format!(
-                r#"Get cluster metadata
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "metadata", "-h"],
+        format!(
+            r"Get cluster metadata
 
 {USAGE_PREFIX} cluster metadata [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  [default: table] [possible values: table, list]
   -h, --help                   Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_cluster_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "--help"],
-            format!(
-                r#"cluster operations
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "--help"],
+        format!(
+            r"cluster operations
 
 {USAGE_PREFIX} cluster <COMMAND>
 
@@ -184,8 +179,7 @@ Commands:
 
 Options:
   -h, --help  Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

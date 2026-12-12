@@ -92,7 +92,7 @@ impl DirectProducerConfig {
     /// Maximum number of messages sent in one request.
     /// A value of zero uses the internal limit of 1,000,000 messages.
     #[getter]
-    fn batch_length(&self) -> u32 {
+    const fn batch_length(&self) -> u32 {
         self.inner.batch_length
     }
 
@@ -160,7 +160,7 @@ impl From<&BackpressureMode> for RustBackpressureMode {
 impl BackpressureMode {
     /// Wait indefinitely for buffer capacity.
     #[staticmethod]
-    fn block() -> Self {
+    const fn block() -> Self {
         Self {
             kind: BackpressureKind::Block,
         }
@@ -168,6 +168,10 @@ impl BackpressureMode {
 
     /// Wait up to `timeout` for buffer capacity.
     #[staticmethod]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn block_with_timeout(
         #[gen_stub(override_type(type_repr = "datetime.timedelta", imports=("datetime")))]
         timeout: Py<PyDelta>,
@@ -179,7 +183,7 @@ impl BackpressureMode {
 
     /// Fail immediately when the producer buffer is full.
     #[staticmethod]
-    fn fail_immediately() -> Self {
+    const fn fail_immediately() -> Self {
         Self {
             kind: BackpressureKind::FailImmediately,
         }
@@ -212,7 +216,7 @@ impl BackpressureMode {
 /// Immutable configuration for a producer that queues sends on background workers.
 ///
 /// For detailed background-producer semantics, see
-/// https://iggy.apache.org/docs/sdk/rust/high-level-sdk/.
+/// <https://iggy.apache.org/docs/sdk/rust/high-level-sdk/>.
 #[derive(Clone)]
 #[gen_stub_pyclass]
 #[pyclass(frozen, from_py_object)]
@@ -260,7 +264,7 @@ impl TryFrom<&BackgroundProducerConfig> for RustBackgroundConfig {
             )));
         }
 
-        Ok(RustBackgroundConfig::builder()
+        Ok(Self::builder()
             .num_shards(config.num_shards)
             .linger_time(config.linger_time)
             .batch_size(config.batch_size)
@@ -278,14 +282,17 @@ impl TryFrom<&BackgroundProducerConfig> for RustBackgroundConfig {
 impl BackgroundProducerConfig {
     /// Constructs background batching, capacity, backpressure, and sharding configuration.
     #[new]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
     #[pyo3(signature = (
         *,
         num_shards=1,
         linger_time=DefaultDuration::one_millisecond(),
-        batch_size=1048576,
+        batch_size=1_048_576,
         batch_length=1000,
-        max_buffer_size=33554432,
+        max_buffer_size=33_554_432,
         failure_mode=DefaultBackpressureMode::default(),
         max_in_flight=1,
         sharding=DefaultProducerSharding::default(),
@@ -316,7 +323,7 @@ impl BackgroundProducerConfig {
     /// Number of background worker shards, each with its own queue.
     /// A value of zero is treated as one shard.
     #[getter]
-    fn num_shards(&self) -> usize {
+    const fn num_shards(&self) -> usize {
         self.num_shards
     }
 
@@ -331,21 +338,21 @@ impl BackgroundProducerConfig {
     /// Per-worker flush threshold in buffered bytes.
     /// A value of zero disables this threshold.
     #[getter]
-    fn batch_size(&self) -> usize {
+    const fn batch_size(&self) -> usize {
         self.batch_size
     }
 
     /// Per-worker flush threshold in queued sends, not individual messages.
     /// A value of zero disables this threshold.
     #[getter]
-    fn batch_length(&self) -> usize {
+    const fn batch_length(&self) -> usize {
         self.batch_length
     }
 
     /// Maximum bytes buffered or in flight across all worker shards.
     /// A value of zero makes the byte budget unlimited.
     #[getter]
-    fn max_buffer_size(&self) -> u64 {
+    const fn max_buffer_size(&self) -> u64 {
         self.max_buffer_size.as_bytes_u64()
     }
 
@@ -358,7 +365,7 @@ impl BackgroundProducerConfig {
     /// Maximum number of requests written concurrently across all workers.
     /// A value of zero uses the runtime's maximum semaphore permit count.
     #[getter]
-    fn max_in_flight(&self) -> usize {
+    const fn max_in_flight(&self) -> usize {
         self.max_in_flight
     }
 
@@ -366,7 +373,7 @@ impl BackgroundProducerConfig {
     /// Ordered sharding preserves per-destination dispatch order, while balanced
     /// sharding distributes sends round-robin and may reorder them.
     #[getter]
-    fn sharding(&self) -> ProducerSharding {
+    const fn sharding(&self) -> ProducerSharding {
         self.sharding
     }
 
@@ -392,6 +399,10 @@ impl BackgroundProducerConfig {
 /// `__cause__` is the `IggyError` that ended the send.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends=PyIggyError)]
+#[expect(
+    clippy::rc_buffer,
+    reason = "the SDK shares the original recovery buffers with the exception"
+)]
 pub struct ProducerSendError {
     cause: String,
     operation_id: Option<u64>,
@@ -405,7 +416,7 @@ pub struct ProducerSendError {
 impl ProducerSendError {
     /// The retained operation to resolve or abandon, when the send is uncertain or blocked.
     #[getter]
-    fn operation_id(&self) -> Option<u64> {
+    const fn operation_id(&self) -> Option<u64> {
         self.operation_id
     }
 
@@ -433,7 +444,7 @@ impl ProducerSendError {
     /// operation of an `uncertain` cause carried, or those of an HTTP send whose
     /// outcome is unknown (code 57). Zero for any other cause.
     #[getter]
-    fn uncertain(&self) -> usize {
+    const fn uncertain(&self) -> usize {
         self.uncertain
     }
 
@@ -448,6 +459,10 @@ impl ProducerSendError {
 }
 
 impl ProducerSendError {
+    #[expect(
+        clippy::rc_buffer,
+        reason = "the SDK shares the original recovery buffers with the exception"
+    )]
     fn new_err(
         coded: PyIggyError,
         cause: IggyError,
@@ -483,7 +498,7 @@ impl ProducerSendError {
 /// Python port of the Rust high-level producer API, bound to one stream and topic.
 ///
 /// For detailed producer semantics, see
-/// https://iggy.apache.org/docs/sdk/rust/high-level-sdk/.
+/// <https://iggy.apache.org/docs/sdk/rust/high-level-sdk/>.
 ///
 /// Direct sends complete after the server responds and contain commit confirmations.
 /// Background sends complete once accepted by a worker and contain no confirmations.
@@ -504,6 +519,10 @@ impl IggyProducer {
     }
 }
 
+#[expect(
+    clippy::used_underscore_items,
+    reason = "PyO3 generates internal method wrappers for this class"
+)]
 #[gen_stub_pymethods]
 #[pymethods]
 impl IggyProducer {
@@ -536,6 +555,10 @@ impl IggyProducer {
     /// Sends one message to the producer's bound stream and topic.
     /// It has the same mode-dependent completion semantics as `send()`.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[SendMessagesResponse]", imports=("collections.abc")))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn send_one<'py>(
         &self,
         py: Python<'py>,
@@ -636,7 +659,7 @@ impl IggyProducer {
     }
 
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyProducer]", imports=("collections.abc")))]
-    fn __aenter__<'py>(this: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn __aenter__(this: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         future_into_py(py, async move { Ok(this) })
     }
 
@@ -657,7 +680,7 @@ impl IggyProducer {
 }
 
 #[derive(Clone, FromPyObject)]
-pub(crate) enum ProducerMode {
+pub enum ProducerMode {
     #[pyo3(transparent)]
     Direct(DirectProducerConfig),
     #[pyo3(transparent)]
@@ -681,7 +704,7 @@ impl Default for DefaultBackpressureMode {
 }
 
 impl DefaultBackpressureMode {
-    fn resolve(self) -> BackpressureMode {
+    const fn resolve(self) -> BackpressureMode {
         self.0
     }
 }
@@ -717,7 +740,7 @@ impl Default for DefaultProducerSharding {
 }
 
 impl DefaultProducerSharding {
-    fn resolve(self) -> ProducerSharding {
+    const fn resolve(self) -> ProducerSharding {
         self.0
     }
 }
@@ -751,7 +774,7 @@ enum DefaultDuration {
 }
 
 impl DefaultDuration {
-    fn one_millisecond() -> Self {
+    const fn one_millisecond() -> Self {
         Self::OneMillisecond
     }
 }
@@ -849,6 +872,10 @@ fn clone_rust_message(message: &SendMessage) -> RustIggyMessage {
     message.clone().inner
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only these SDK errors carry the data exposed by this binding"
+)]
 fn to_send_error(error: IggyError) -> PyErr {
     let coded = PyIggyError::from(&error);
     match error {
@@ -863,7 +890,7 @@ fn to_send_error(error: IggyError) -> PyErr {
     }
 }
 
-pub(crate) fn u32_param(value: i64, parameter: &str) -> PyResult<u32> {
+pub fn u32_param(value: i64, parameter: &str) -> PyResult<u32> {
     u32::try_from(value).map_err(|_| {
         PyValueError::new_err(format!("'{parameter}' must be between 0 and {}", u32::MAX))
     })
@@ -885,6 +912,11 @@ fn u64_param(value: i128, parameter: &str) -> PyResult<u64> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    unused_results,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -950,6 +982,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     fn producer_send_error_preserves_recovery_state() {
         Python::initialize();
         Python::attach(|py| {
@@ -1003,33 +1039,7 @@ mod tests {
                     cause_message
                 );
 
-                let failed = error
-                    .value(py)
-                    .getattr("failed")
-                    .unwrap()
-                    .extract::<Vec<Py<SendMessage>>>()
-                    .unwrap();
-                assert_eq!(failed.len(), 1);
-                assert_eq!(failed[0].borrow(py).inner.payload.as_ref(), b"failed");
-                assert_eq!(
-                    error
-                        .value(py)
-                        .getattr("uncertain")
-                        .unwrap()
-                        .extract::<usize>()
-                        .unwrap(),
-                    uncertain
-                );
-
-                let committed = error
-                    .value(py)
-                    .getattr("committed")
-                    .unwrap()
-                    .extract::<Vec<Py<SendMessagesConfirmation>>>()
-                    .unwrap();
-                assert_eq!(committed.len(), 1);
-                assert_eq!(committed[0].borrow(py).inner.base_offset, 4);
-
+                assert_recovery_buffers(py, &error, uncertain);
                 assert_eq!(
                     error
                         .value(py)
@@ -1072,6 +1082,35 @@ mod tests {
                 );
             }
         });
+    }
+
+    fn assert_recovery_buffers(py: Python<'_>, error: &PyErr, uncertain: usize) {
+        let failed = error
+            .value(py)
+            .getattr("failed")
+            .unwrap()
+            .extract::<Vec<Py<SendMessage>>>()
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].borrow(py).inner.payload.as_ref(), b"failed");
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("uncertain")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            uncertain
+        );
+
+        let committed = error
+            .value(py)
+            .getattr("committed")
+            .unwrap()
+            .extract::<Vec<Py<SendMessagesConfirmation>>>()
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].borrow(py).inner.base_offset, 4);
     }
 
     #[test]
@@ -1309,7 +1348,7 @@ mod tests {
             usize::MAX
         );
         assert_eq!(
-            u64_param(u64::MAX as i128, "max_buffer_size").unwrap(),
+            u64_param(i128::from(u64::MAX), "max_buffer_size").unwrap(),
             u64::MAX
         );
     }

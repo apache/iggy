@@ -728,47 +728,7 @@ async fn restart_bound_learner_across_release(checkpointed: bool) {
         (committed.operation_id, Operation::ManageClusterResolved),
         (revision, Operation::BindClusterNode),
     ];
-    let deadline = Instant::now() + APPLY_TIMEOUT;
-    loop {
-        let all_copies = harness.all_servers()[..STATIC_NODES].iter().all(|server| {
-            let wal = server.data_path().join("metadata/journal.wal");
-            records.iter().all(|(op, expected)| {
-                find_prepare_header(&wal, *op)
-                    .expect("inspect source journal")
-                    .header
-                    .is_some_and(|header| header.operation == *expected)
-            })
-        });
-        if all_copies {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "all voter WALs must contain the admission and binding"
-        );
-        sleep(APPLY_POLL).await;
-    }
-    if checkpointed {
-        for index in 0..140 {
-            root.create_stream(
-                &format!("learner-checkpoint-{index}"),
-                &StreamCreateOptions::default(),
-            )
-            .await
-            .expect("fill the journal past its checkpoint boundary");
-        }
-        let deadline = Instant::now() + APPLY_TIMEOUT;
-        while !harness.all_servers()[..STATIC_NODES]
-            .iter()
-            .all(|server| server.stdout_contains("forced checkpoint completed"))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "all three voters must checkpoint"
-            );
-            sleep(APPLY_POLL).await;
-        }
-    }
+    prepare_learner_restart(&harness, &root, &records, checkpointed).await;
     drop(root);
     harness
         .node_mut(node)
@@ -840,6 +800,56 @@ async fn restart_bound_learner_across_release(checkpointed: bool) {
     println!(
         "voters and learner reopened, and the same learner disk applied new metadata without the join secret"
     );
+}
+
+#[cfg(target_os = "linux")]
+async fn prepare_learner_restart(
+    harness: &TestHarness,
+    root: &IggyClient,
+    records: &[(u64, Operation)],
+    checkpointed: bool,
+) {
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    loop {
+        let all_copies = harness.all_servers()[..STATIC_NODES].iter().all(|server| {
+            let wal = server.data_path().join("metadata/journal.wal");
+            records.iter().all(|(op, expected)| {
+                find_prepare_header(&wal, *op)
+                    .expect("inspect source journal")
+                    .header
+                    .is_some_and(|header| header.operation == *expected)
+            })
+        });
+        if all_copies {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all voter WALs must contain the admission and binding"
+        );
+        sleep(APPLY_POLL).await;
+    }
+    if checkpointed {
+        for index in 0..140 {
+            root.create_stream(
+                &format!("learner-checkpoint-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .expect("fill the journal past its checkpoint boundary");
+        }
+        let deadline = Instant::now() + APPLY_TIMEOUT;
+        while !harness.all_servers()[..STATIC_NODES]
+            .iter()
+            .all(|server| server.stdout_contains("forced checkpoint completed"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "all three voters must checkpoint"
+            );
+            sleep(APPLY_POLL).await;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

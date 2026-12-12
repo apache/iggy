@@ -3472,3 +3472,51 @@ TEST_F(E2E_Client, CreatePersonalAccessTokenWithBoundedDurationExpirySucceeds) {
     std::this_thread::sleep_for(std::chrono::seconds(5));
     // TODO: get personal access token and check it has expired since GetPersonalAccessToken will be added later
 }
+
+TEST_F(E2E_Client, ClusterMutationsWithStaleRevisionsLeaveMembershipUnchanged) {
+    auto client         = GetLoggedInHighLevelClient();
+    const auto before   = client.GetClusterMembersPage();
+    const auto identity = client.GetClusterIdentity();
+    ASSERT_TRUE(identity.cluster_uid);
+    EXPECT_EQ(identity.name, client.GetClusterMetadata().name);
+    ASSERT_FALSE(before.members.items.empty());
+    constexpr auto stale = std::numeric_limits<std::uint64_t>::max();
+    ASSERT_LT(before.revision, stale);
+    constexpr std::uint32_t revision_changed    = 15000;
+    constexpr std::uint32_t operation_not_found = 15003;
+    constexpr std::uint32_t feature_unavailable = 5;
+    const auto requires_cluster =
+        client.GetClusterMetadata().nodes.size() == 1 ? feature_unavailable : revision_changed;
+    const auto refused = [](std::uint32_t code, auto call) {
+        try {
+            call();
+            FAIL() << "The server accepted a stale or unknown operation";
+        } catch (const iggy::IggyException &error) {
+            EXPECT_EQ(error.Code(), code) << error.what();
+        }
+    };
+    const auto id       = iggy::GenerateClusterRequestId;
+    const auto verifier = iggy::DeriveJoinGrantVerifier(before.cluster_id, iggy::GenerateJoinGrantSecret());
+    const iggy::ClusterNodeEndpoint endpoint{"spare", "127.0.0.1", 26002, 0, 0, 0, 26001};
+    refused(operation_not_found, [&] { client.GetClusterOperation(iggy::ClusterOperationSelector::Operation(stale)); });
+    refused(operation_not_found, [&] { client.GetClusterOperation(iggy::ClusterOperationSelector::Request(id())); });
+    refused(requires_cluster,
+            [&] { client.AdmitClusterNode({id(), stale, 31, endpoint, "rack-z", verifier, 1ULL << 63}); });
+    refused(revision_changed, [&] { client.CancelClusterAdmission({id(), stale, stale}); });
+    refused(revision_changed, [&] { client.MoveClusterPartition({id(), stale, 3, 4, 5, {31, 1, 2}, 31}); });
+    refused(revision_changed, [&] { client.EvacuateClusterNode({id(), stale, 31}); });
+    refused(revision_changed, [&] { client.RedistributeClusterNodes({id(), stale, {3, 31}}); });
+    refused(revision_changed, [&] { client.ReplaceClusterNode({id(), stale, 1, 31}); });
+    refused(revision_changed, [&] { client.MaintainClusterNode({id(), stale, 31}); });
+    refused(revision_changed, [&] { client.PromoteMetadataVoters({id(), stale, {31, 4}, 31}); });
+    refused(revision_changed, [&] { client.RemoveMetadataVoter({id(), stale, 31, 1}); });
+    refused(requires_cluster, [&] { client.ActivateRelease({id(), stale, 1, 2}); });
+    const auto after = client.GetClusterMembersPage();
+    EXPECT_EQ(before.cluster_id, after.cluster_id);
+    EXPECT_EQ(before.revision, after.revision);
+    EXPECT_EQ(before.active_operation, after.active_operation);
+    ASSERT_EQ(before.members.items.size(), after.members.items.size());
+    for (std::size_t index = 0; index < before.members.items.size(); ++index) {
+        EXPECT_EQ(before.members.items[index].node_id, after.members.items[index].node_id);
+    }
+}

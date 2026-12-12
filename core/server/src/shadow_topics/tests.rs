@@ -131,7 +131,17 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         ShadowTopicRequest::AddPartitions { create, .. } => {
             create.partitions = assignments(create.request.partitions_count, 200);
         }
-        _ => {}
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::SetReadCache { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+        | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::RestorePartitions { .. } => {}
     }
     apply(inner, &proposal);
 }

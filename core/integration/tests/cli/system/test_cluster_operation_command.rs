@@ -130,7 +130,7 @@ impl TestClusterOperationCmd {
         });
     }
 
-    fn expected_state(&self) -> ClusterOperationState {
+    const fn expected_state(&self) -> ClusterOperationState {
         match self.step {
             Step::Admit => ClusterOperationState::Pending,
             Step::Read(state) => state,
@@ -222,7 +222,9 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
     fn verify_command(&self, command_state: Assert) {
         let command_state = match self.step {
             Step::RefusedCancel { .. } => command_state.failure(),
-            _ => command_state.success(),
+            Step::Admit | Step::Read(_) | Step::Cancel | Step::RepeatCancel | Step::RepeatAdmit => {
+                command_state.success()
+            }
         };
         let output = command_state.get_output().clone();
         let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");

@@ -29,8 +29,11 @@ const MAX_CACHED_ROUTES: usize = 4096;
 /// A partition of the peer cluster, as the caller names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionKey {
+    /// The stream ID or name on the peer.
     pub stream_id: WireIdentifier,
+    /// The topic ID or name within that stream.
     pub topic_id: WireIdentifier,
+    /// The partition number within that topic.
     pub partition_id: u32,
 }
 
@@ -51,9 +54,10 @@ pub struct PartitionRoute {
     pub incarnation: u64,
     /// Configuration epoch of the partition's voter set.
     pub configuration_epoch: u64,
-    pub metadata_op: u64,
-    pub view: u32,
-    pub partitions_count: u32,
+    pub(crate) metadata_op: u64,
+    pub(crate) view: u32,
+    partitions_count: u32,
+    /// The replica that leads this partition in the reported view.
     pub primary_replica: u8,
 }
 
@@ -194,14 +198,14 @@ impl RouteCache {
         }
 
         if let Some(lookup) = self.entry(key).map(|old| old.lookup) {
-            self.by_lookup.remove(&lookup);
+            let _: Option<PartitionKey> = self.by_lookup.remove(&lookup);
         } else if self.by_lookup.len() >= MAX_CACHED_ROUTES {
             self.evict_oldest();
         }
         let lookup = self.next_lookup;
         self.next_lookup = self.next_lookup.saturating_add(1);
-        self.by_lookup.insert(lookup, key.clone());
-        self.entries.entry(key.partition_id).or_default().insert(
+        let _: Option<PartitionKey> = self.by_lookup.insert(lookup, key.clone());
+        let _: Option<Entry> = self.entries.entry(key.partition_id).or_default().insert(
             key.clone(),
             Entry {
                 route: answer,
@@ -308,15 +312,20 @@ impl RouteCache {
         if let Some((_, oldest_key)) = self.by_lookup.pop_first()
             && let Some(siblings) = self.entries.get_mut(&oldest_key.partition_id)
         {
-            siblings.remove(&oldest_key);
+            let _: Option<Entry> = siblings.remove(&oldest_key);
             if siblings.is_empty() {
-                self.entries.remove(&oldest_key.partition_id);
+                let _: Option<HashMap<PartitionKey, Entry>> =
+                    self.entries.remove(&oldest_key.partition_id);
             }
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "setup seeds the route cache before testing subsequent lookups"
+)]
 mod tests {
     use super::*;
 
@@ -483,6 +492,34 @@ mod tests {
             cache.merge(&key(0), 1, route(5, 1, 4, 2), None),
             Some(route(5, 1, 4, 2))
         );
+    }
+
+    #[test]
+    fn given_a_newer_view_with_older_metadata_when_merged_should_keep_the_current_partition_count()
+    {
+        let mut cache = RouteCache::default();
+        let original = route(5, 1, 2, 0);
+        cache.merge(&key(0), 1, original, None);
+        let answer = PartitionRoute {
+            metadata_op: 8,
+            partitions_count: 1,
+            ..route(5, 1, 3, 1)
+        };
+        let merged = cache.merge(&key(0), 1, answer, None).unwrap();
+        assert_eq!(merged, route(5, 1, 3, 1));
+        assert_eq!(cache.fresh(&key(0), 1, original.metadata_op), Some(merged));
+    }
+
+    #[test]
+    fn given_a_replaced_session_when_old_requests_fail_should_keep_the_new_route_and_hints() {
+        let mut cache = RouteCache::default();
+        let current = route(5, 1, 2, 1);
+        cache.merge(&key(0), 2, current, None);
+        cache.not_primary(&key(0), 1, 1);
+        cache.failed(&key(0), 1, 1);
+        cache.invalidate(&key(0), 1);
+        assert_eq!(cache.fresh(&key(0), 2, 0), Some(current));
+        assert_eq!(cache.hint(&key(0), 2), LookupHint::default());
     }
 
     #[test]

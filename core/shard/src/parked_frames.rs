@@ -35,6 +35,17 @@ use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
+impl ParkedFrame {
+    pub(super) fn footprint(&self) -> usize {
+        parked_footprint(self.message.as_slice().len())
+    }
+
+    /// No client on this node: nothing to answer, nothing recovers it.
+    fn is_replicated(&self) -> bool {
+        self.message.header().command != Command::Request
+    }
+}
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus,
@@ -293,7 +304,7 @@ where
             if emptied {
                 // Through the shared remover so the shed-episode flag clears
                 // with it; the entry is already empty, so this only unhooks it.
-                self.take_parked_partition_frames(namespace);
+                let _: Option<Vec<ParkedFrame>> = self.take_parked_partition_frames(namespace);
             }
             self.parked_partition_bytes
                 .set(self.parked_partition_bytes.get().saturating_sub(freed));
@@ -430,7 +441,7 @@ where
                 "rejecting parked partition frame from a prior incarnation"
             );
         }
-        self.retire_parked_frame(frame);
+        let _: bool = self.retire_parked_frame(frame);
     }
 
     /// Park a partition-plane frame whose namespace this shard has not yet
@@ -607,7 +618,6 @@ where
     /// anywhere, and partition rebuild completes well inside the replay
     /// budget. Sent by client id, which only a raw request without a reply
     /// channel reaches, and which the production bus refuses.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn deny_partition_request_transient(
         &self,
         request_header: &RoutedRequestHeader,
@@ -646,7 +656,6 @@ where
     /// `InvalidCommand` because no retry makes an operation routable. Counted as
     /// a drop even though the client is answered: nothing was routed or
     /// journaled, and `unroutable` is the counter a simulator run asserts on.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn deny_unroutable_request(&self, request_header: &RoutedRequestHeader) {
         self.metrics.record_frame_drop(
             crate::metrics::frame_drop_variant::CONSENSUS,
@@ -757,7 +766,6 @@ where
     /// Single entry point for first and re-delivered partition submits.
     /// Session and operation checks precede parking. Partition readiness and
     /// metadata fences are rechecked when the owning partition materializes.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn dispatch_partition_submit(
         &self,
         request: Message<RoutedRequestHeader>,
@@ -780,20 +788,18 @@ where
             None,
             request.body(),
         ) {
-            Self::answer_partition_submit_deny(header, Some(reply), &IggyError::InvalidCommand);
+            let _: bool =
+                Self::answer_partition_submit_deny(header, Some(reply), &IggyError::InvalidCommand);
             return;
         }
         if let Some(attachment) = &attachment
             && let Err(error) =
-                attachment.validate_write(request.header().operation, self.bus.realtime_micros())
+                attachment.validate_write(header.operation, self.bus.realtime_micros())
         {
-            Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+            let _: bool = Self::answer_partition_submit_deny(header, Some(reply), &error);
             return;
         }
-        let routing = {
-            let header = request.header();
-            (header.operation, header.group)
-        };
+        let routing = (header.operation, header.group);
         // The frame takes a clone of the sender only when it parks; every other
         // outcome answers on the original below, so no arm can lose the waiter
         // to a `None` it would have to guard against. The clone is an `Rc`
@@ -809,7 +815,7 @@ where
             ParkOutcome::Deliver(request)
                 if !self.serves_committed_incarnation(routing.0, routing.1) =>
             {
-                Self::answer_partition_submit_deny(
+                let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
                     Some(reply),
                     &IggyError::TransientNotAccepted,
@@ -819,19 +825,20 @@ where
                 if let Some(attachment) = attachment
                     && let Err(error) = self.validate_partition_attachment(&request, &attachment)
                 {
-                    Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
                     return;
                 }
                 match self.route_send(request.header()) {
                     SendRoute::Place => {
-                        self.offer_routed_fresh_send(request, reply);
+                        let _: bool = self.offer_routed_fresh_send(request, reply);
                     }
                     SendRoute::Hold => self.hold_send(request, reply),
                     SendRoute::Direct => self.submit_paced_direct_send(request, reply).await,
                 }
             }
             ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
-                Self::answer_partition_submit_deny(
+                let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
                     Some(reply),
                     &IggyError::TransientNotAccepted,
@@ -845,7 +852,6 @@ where
 
     /// Hand `request` to its partition with its messages, and answer its
     /// producer once it commits.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn submit_direct_send(
         &self,
         request: Message<RoutedRequestHeader>,
@@ -884,7 +890,7 @@ where
             match (receiver.await.ok(), hold) {
                 (Some(committed), Some(hold)) => hold.keep(committed, reply),
                 (committed, _) => {
-                    let _ = reply.try_send(committed.map(Message::into_generic));
+                    let _: Option<()> = reply.try_send(committed.map(Message::into_generic)).ok();
                 }
             }
             drop(direct_send);

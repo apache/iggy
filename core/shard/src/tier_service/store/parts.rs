@@ -464,7 +464,7 @@ where
                 });
             }
             sent += 1;
-            let error = match self
+            let completion_error = match self
                 .bounded(
                     "COMPLETE",
                     self.provider.complete_parts(upload, parts, options, len),
@@ -474,46 +474,28 @@ where
                 Ok(()) => return Ok(Completed::Clean),
                 Err(error) => error,
             };
-            match error {
+            match completion_error {
                 // Nothing of this upload can have created the object, so
                 // another writer did: a conflict that the caller settles.
                 ObjectStoreError::PreconditionFailed { .. } if !reached => {
-                    return Err(UploadEnd::Failed(error));
+                    return Err(UploadEnd::Failed(completion_error));
                 }
                 ObjectStoreError::NotFound { .. } if !reached => {
-                    return Err(UploadEnd::Gone(error));
+                    return Err(UploadEnd::Gone(completion_error));
                 }
                 // The upload can create nothing any more: S3 asks for a new
                 // upload after a conditional conflict, and a store that does
                 // not complete uploads in parts takes the object whole. An
                 // earlier attempt may have created it first.
                 ObjectStoreError::UploadConflict { .. } | ObjectStoreError::Unsupported(_) => {
-                    if reached {
-                        match self.holder(key, len, options, options.crc32c).await {
-                            Ok(Holder::Ours { .. }) => {
-                                self.counters.record_own_object_found();
-                                return Ok(Completed::Found);
-                            }
-                            Ok(Holder::Another) => {
-                                return Err(UploadEnd::Failed(
-                                    ObjectStoreError::PreconditionFailed {
-                                        key: key.to_owned(),
-                                    },
-                                ));
-                            }
-                            Ok(Holder::Nothing) => {}
-                            Err(error) => return Err(UploadEnd::Failed(error)),
-                        }
-                    }
-                    return Err(match error {
-                        ObjectStoreError::Unsupported(_) => UploadEnd::Refused,
-                        error => UploadEnd::Gone(error),
-                    });
+                    return self
+                        .end_dead_upload(key, len, options, reached, completion_error)
+                        .await;
                 }
                 // An earlier attempt may have created the object, and the
                 // object decides at the top of the loop.
                 ObjectStoreError::PreconditionFailed { .. } | ObjectStoreError::NotFound { .. } => {
-                    last = Some(error);
+                    last = Some(completion_error);
                 }
                 error if worth_another_attempt(&error, options) => {
                     reached |= error.put_may_have_stored();
@@ -530,8 +512,57 @@ where
                     delay = delay.saturating_mul(2).min(self.policy.max_retry_delay);
                     last = Some(error);
                 }
-                error => return Err(UploadEnd::Failed(error)),
+                ObjectStoreError::Throttled(_)
+                | ObjectStoreError::Unavailable(_)
+                | ObjectStoreError::Transport(_)
+                | ObjectStoreError::NotSent(_)
+                | ObjectStoreError::ChecksumMismatch { .. }
+                | ObjectStoreError::Contended { .. }
+                | ObjectStoreError::Auth(_)
+                | ObjectStoreError::BucketNotFound(_)
+                | ObjectStoreError::Archived { .. }
+                | ObjectStoreError::Malformed(_)
+                | ObjectStoreError::InvalidRange { .. }
+                | ObjectStoreError::InvalidKey { .. }
+                | ObjectStoreError::InvalidRequest(_)
+                | ObjectStoreError::ReadOnly { .. }
+                | ObjectStoreError::Body(_)
+                | _ => return Err(UploadEnd::Failed(completion_error)),
             }
+        }
+    }
+
+    /// The end of an upload in parts whose completion failed with
+    /// `completion_error`, a refusal after which the upload can create
+    /// nothing any more. When an attempt may have created the object first,
+    /// as `reached` says, the object under `key` decides.
+    async fn end_dead_upload(
+        &self,
+        key: &str,
+        len: u64,
+        options: &PutOptions,
+        reached: bool,
+        completion_error: ObjectStoreError,
+    ) -> Result<Completed, UploadEnd> {
+        if reached {
+            match self.holder(key, len, options, options.crc32c).await {
+                Ok(Holder::Ours { .. }) => {
+                    self.counters.record_own_object_found();
+                    return Ok(Completed::Found);
+                }
+                Ok(Holder::Another) => {
+                    return Err(UploadEnd::Failed(ObjectStoreError::PreconditionFailed {
+                        key: key.to_owned(),
+                    }));
+                }
+                Ok(Holder::Nothing) => {}
+                Err(error) => return Err(UploadEnd::Failed(error)),
+            }
+        }
+        if matches!(completion_error, ObjectStoreError::Unsupported(_)) {
+            Err(UploadEnd::Refused)
+        } else {
+            Err(UploadEnd::Gone(completion_error))
         }
     }
 }
@@ -563,6 +594,11 @@ fn not_in_body(upload: &PartsUpload, number: u32) -> ObjectStoreError {
 /// On the compio runtime, whose timer [`yield_to_reactor`] needs.
 #[cfg(test)]
 mod tests {
+    #![expect(
+        unused_results,
+        reason = "tests check the resulting state at each step"
+    )]
+
     use std::cell::RefCell;
     use std::future::Future;
     use std::pin::pin;

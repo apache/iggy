@@ -15,19 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Tcp;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Mappers;
+using Apache.Iggy.Tests.VsrTests;
 using Apache.Iggy.Utils;
 using Apache.Iggy.Vsr;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Apache.Iggy.Tests.ContractsTests;
 
@@ -172,6 +177,70 @@ public sealed class ClusterScalingTests
 
         void Check(string name, ClusterRequest request) =>
             Assert.Equal(Hex(vectors, name), ClusterContracts.Manage(request));
+    }
+
+    [Fact]
+    public async Task given_tcp_cluster_requests_when_sent_should_decode_the_negotiated_page_and_mutation_receipts()
+    {
+        var members = Fixture.GetProperty("members");
+        var operations = Fixture.GetProperty("operations");
+        var mutations = Fixture.GetProperty("mutations");
+        var writes = new ConcurrentQueue<MockRequest>();
+        using var node = new MockNode();
+        node.Serve(request =>
+        {
+            if (request.Operation == (byte)VsrOperation.ManageCluster)
+            {
+                writes.Enqueue(request);
+                return MockFrames.Reply((byte)VsrOperation.ManageClusterResolved, [0, 0, 0, 0, .. Hex(mutations, "response")]);
+            }
+            if (request.Operation == MockFrames.OPERATION_REGISTER)
+            {
+                return MockFrames.Reply(request.Operation, MockFrames.RegisterBody(128, LoginRegister.PROTOCOL_VERSION));
+            }
+            return request.Code switch
+            {
+                MockFrames.BIND_SESSION_CODE => MockFrames.Reply(MockFrames.OPERATION_NON_REPLICATED,
+                    MockFrames.RegisterBody(128, LoginRegister.PROTOCOL_VERSION)[4..]),
+                MockFrames.GET_CLUSTER_METADATA_CODE => MockFrames.StandaloneRoster(node.Port),
+                CommandCodes.GET_CLUSTER_MEMBERS_CODE => MockFrames.Reply(MockFrames.OPERATION_NON_REPLICATED, Hex(members, "response")),
+                CommandCodes.GET_CLUSTER_OPERATION_CODE => MockFrames.Reply(MockFrames.OPERATION_NON_REPLICATED, Hex(operations, "activation_nonempty_0_12_5")),
+                _ => MockFrames.Answer(request)
+            };
+        });
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp
+        }, NullLoggerFactory.Instance);
+        var token = TestContext.Current.CancellationToken;
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        AssertJson(members.GetProperty("http_json"), await client.GetClusterMembersPageAsync(token: token));
+        var operation = await client.GetClusterOperationAsync(ClusterOperationSelector.Active, token: token);
+        AssertJson(operations.GetProperty("activation_nonempty_http_json"), operation);
+
+        var verifier = Fixture.GetProperty("join_grant").GetProperty("cases")[1].GetProperty("verifier_hex").GetString()!;
+        var endpoint = new ClusterNodeEndpoint("joiner-31", "10.0.0.31", 8090, 8080, 3000, 8092, 8091);
+        var admission = new AdmitClusterNode(Id, Revision, 31, endpoint, "rack-z", verifier, 1_700_000_060_000_000);
+        Check("admit", await client.AdmitClusterNodeAsync(admission, token));
+        Check("cancel", await client.CancelClusterAdmissionAsync(new CancelClusterAdmission(Id, Revision, HighBit), token));
+        Check("move_partition", await client.MoveClusterPartitionAsync(new MoveClusterPartition(Id, Revision, 3, 4, 5, [31, 1, 2], 31), token));
+        Check("evacuate", await client.EvacuateClusterNodeAsync(new EvacuateClusterNode(Id, Revision, 2), token));
+        Check("redistribute", await client.RedistributeClusterNodesAsync(new RedistributeClusterNodes(Id, Revision, [3, 31]), token));
+        Check("replace", await client.ReplaceClusterNodeAsync(new ReplaceClusterNode(Id, Revision, 2, 31), token));
+        Check("maintain", await client.MaintainClusterNodeAsync(new MaintainClusterNode(Id, Revision, 1), token));
+        Check("promote_voters", await client.PromoteMetadataVotersAsync(new PromoteMetadataVoters(Id, Revision, [31, 4], 31), token));
+        Check("remove_voter", await client.RemoveMetadataVoterAsync(new RemoveMetadataVoter(Id, Revision, 2, 0), token));
+        Check("activate_release", await client.ActivateReleaseAsync(new ActivateRelease(Id, Revision, 1, 2), token));
+        Assert.Empty(writes);
+
+        void Check(string name, ClusterMutation receipt)
+        {
+            Assert.True(writes.TryDequeue(out var frame));
+            Assert.Equal(Hex(mutations, name), frame.Body);
+            AssertJson(mutations.GetProperty("response_http_json"), receipt);
+        }
     }
 
     [Fact]

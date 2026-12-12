@@ -232,8 +232,7 @@ pub(in crate::http) fn eviction_error(reply: &Message<GenericHeader>) -> IggyErr
 /// Grade a credential-verification failure onto the `IggyError` the legacy
 /// HTTP error map already maps to a status + body, so `CustomError` renders
 /// what the SDKs are tested against. `verify_*` only yield the first three
-/// variants; the tail is unreachable but kept terminal (401) for the
-/// `#[non_exhaustive]` enum.
+/// variants; the tail is unreachable but kept terminal (401).
 pub(in crate::http) const fn login_error_to_iggy(error: &LoginRegisterError) -> IggyError {
     match error {
         LoginRegisterError::InvalidCredentials | LoginRegisterError::UserNotFound => {
@@ -244,7 +243,9 @@ pub(in crate::http) const fn login_error_to_iggy(error: &LoginRegisterError) -> 
         LoginRegisterError::Transient(MetadataSubmitError::NotCaughtUp)
         | LoginRegisterError::ExternalAuthUnavailable
         | LoginRegisterError::CredentialChanged => IggyError::TransientNotAccepted,
-        _ => IggyError::Unauthenticated,
+        LoginRegisterError::Binding(_) | LoginRegisterError::Transient(_) => {
+            IggyError::Unauthenticated
+        }
     }
 }
 

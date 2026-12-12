@@ -149,7 +149,7 @@ impl ClusterNode {
     /// The id that `Client::sendBinaryRequestToReplica()` takes. The position of the node in
     /// the list is not an id.
     #[php(getter, change_case = "snake_case")]
-    pub fn replica_id(&self) -> u8 {
+    pub const fn replica_id(&self) -> u8 {
         self.inner.replica_id
     }
 
@@ -198,27 +198,27 @@ impl From<RustTransportEndpoints> for TransportEndpoints {
 #[php_impl]
 impl TransportEndpoints {
     #[php(getter)]
-    pub fn tcp(&self) -> u16 {
+    pub const fn tcp(&self) -> u16 {
         self.inner.tcp
     }
 
     #[php(getter)]
-    pub fn quic(&self) -> u16 {
+    pub const fn quic(&self) -> u16 {
         self.inner.quic
     }
 
     #[php(getter)]
-    pub fn http(&self) -> u16 {
+    pub const fn http(&self) -> u16 {
         self.inner.http
     }
 
     #[php(getter)]
-    pub fn websocket(&self) -> u16 {
+    pub const fn websocket(&self) -> u16 {
         self.inner.websocket
     }
 }
 
-pub(crate) fn node(value: &Zval) -> PhpResult<sdk::ClusterNodeId> {
+pub fn node(value: &Zval) -> PhpResult<sdk::ClusterNodeId> {
     let slot = value
         .long()
         .and_then(|number| u8::try_from(number).ok())
@@ -226,7 +226,7 @@ pub(crate) fn node(value: &Zval) -> PhpResult<sdk::ClusterNodeId> {
     sdk::ClusterNodeId::try_from(slot).map_err(to_php_exception)
 }
 
-pub(crate) fn nodes(values: &ZendHashTable) -> PhpResult<Vec<sdk::ClusterNodeId>> {
+pub fn nodes(values: &ZendHashTable) -> PhpResult<Vec<sdk::ClusterNodeId>> {
     let mut list = Vec::with_capacity(values.len());
     let mut entries = values.iter();
     while let Some((key, value)) = entries.next_zval() {
@@ -238,7 +238,7 @@ pub(crate) fn nodes(values: &ZendHashTable) -> PhpResult<Vec<sdk::ClusterNodeId>
     Ok(list)
 }
 
-pub(crate) fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndpoint> {
+pub fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndpoint> {
     let text = |field: &str| {
         fields
             .get(field)
@@ -274,7 +274,7 @@ pub(crate) fn endpoint(fields: &ZendHashTable) -> PhpResult<sdk::ClusterNodeEndp
     })
 }
 
-pub(crate) fn selector(value: &Zval) -> PhpResult<sdk::ClusterOperationSelector> {
+pub fn selector(value: &Zval) -> PhpResult<sdk::ClusterOperationSelector> {
     if value.str() == Some("active") {
         return Ok(sdk::ClusterOperationSelector::Active);
     }
@@ -320,27 +320,27 @@ impl ClusterNodeEndpoint {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn tcp(&self) -> u16 {
+    pub const fn tcp(&self) -> u16 {
         self.inner.tcp
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn quic(&self) -> u16 {
+    pub const fn quic(&self) -> u16 {
         self.inner.quic
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn http(&self) -> u16 {
+    pub const fn http(&self) -> u16 {
         self.inner.http
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn websocket(&self) -> u16 {
+    pub const fn websocket(&self) -> u16 {
         self.inner.websocket
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn replica(&self) -> u16 {
+    pub const fn replica(&self) -> u16 {
         self.inner.replica
     }
 }
@@ -360,7 +360,7 @@ impl From<sdk::ClusterObservation> for ClusterObservation {
 #[php_impl]
 impl ClusterObservation {
     #[php(getter, change_case = "snake_case")]
-    pub fn observer(&self) -> u8 {
+    pub const fn observer(&self) -> u8 {
         self.inner.observer.get()
     }
 
@@ -370,7 +370,7 @@ impl ClusterObservation {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn metadata_view(&self) -> u32 {
+    pub const fn metadata_view(&self) -> u32 {
         self.inner.metadata_view
     }
 
@@ -405,7 +405,7 @@ impl MemberObservation {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn ready(&self) -> bool {
+    pub const fn ready(&self) -> bool {
         self.inner.ready
     }
 
@@ -432,7 +432,7 @@ impl From<sdk::ClusterMember> for ClusterMember {
 #[php_impl]
 impl ClusterMember {
     #[php(getter, change_case = "snake_case")]
-    pub fn node_id(&self) -> u8 {
+    pub const fn node_id(&self) -> u8 {
         self.inner.node_id.get()
     }
 
@@ -571,7 +571,7 @@ impl ClusterActivationBlocker {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn node_id(&self) -> u8 {
+    pub const fn node_id(&self) -> u8 {
         self.inner.node_id.get()
     }
 
@@ -596,12 +596,12 @@ impl From<sdk::ClusterActivationStatus> for ClusterActivationStatus {
 #[php_impl]
 impl ClusterActivationStatus {
     #[php(getter, change_case = "snake_case")]
-    pub fn source_level(&self) -> u32 {
+    pub const fn source_level(&self) -> u32 {
         self.inner.source_level
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn target_level(&self) -> u32 {
+    pub const fn target_level(&self) -> u32 {
         self.inner.target_level
     }
 
@@ -675,7 +675,7 @@ impl ClusterNodeStop {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn node_id(&self) -> u8 {
+    pub const fn node_id(&self) -> u8 {
         match self.inner {
             sdk::ClusterNodeStop::Removed { node_id, .. }
             | sdk::ClusterNodeStop::Assessed { node_id, .. } => node_id.get(),
@@ -701,7 +701,7 @@ impl ClusterNodeStop {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn safe(&self) -> Option<bool> {
+    pub const fn safe(&self) -> Option<bool> {
         if let sdk::ClusterNodeStop::Assessed { safe, .. } = self.inner {
             Some(safe)
         } else {
@@ -710,7 +710,7 @@ impl ClusterNodeStop {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn primaries(&self) -> Option<u32> {
+    pub const fn primaries(&self) -> Option<u32> {
         if let sdk::ClusterNodeStop::Assessed { primaries, .. } = self.inner {
             Some(primaries)
         } else {
@@ -776,7 +776,7 @@ impl ClusterPlacementStatus {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn moves_in_flight(&self) -> u32 {
+    pub const fn moves_in_flight(&self) -> u32 {
         self.inner.moves_in_flight
     }
 
@@ -807,7 +807,7 @@ impl ClusterPlacementStatus {
 
     #[php(getter, change_case = "snake_case")]
     pub fn blocked_node(&self) -> Option<u8> {
-        self.inner.blocked_node.map(|value| value.get())
+        self.inner.blocked_node.map(sdk::ClusterNodeId::get)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -816,7 +816,7 @@ impl ClusterPlacementStatus {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn cancellable(&self) -> bool {
+    pub const fn cancellable(&self) -> bool {
         self.inner.cancellable
     }
 
@@ -869,7 +869,7 @@ impl ClusterMetadataTransition {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn primary_node(&self) -> u8 {
+    pub const fn primary_node(&self) -> u8 {
         self.inner.primary_node.get()
     }
 
@@ -908,7 +908,7 @@ impl From<sdk::ClusterStoreBlocker> for ClusterStoreBlocker {
 #[php_impl]
 impl ClusterStoreBlocker {
     #[php(getter, change_case = "snake_case")]
-    pub fn node(&self) -> u8 {
+    pub const fn node(&self) -> u8 {
         self.inner.node.get()
     }
 
@@ -972,7 +972,7 @@ impl ClusterGroupMovement {
 
     #[php(getter, change_case = "snake_case")]
     pub fn primary_node(&self) -> Option<u8> {
-        self.inner.primary_node.map(|value| value.get())
+        self.inner.primary_node.map(sdk::ClusterNodeId::get)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -986,7 +986,7 @@ impl ClusterGroupMovement {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn witnesses_needed(&self) -> u8 {
+    pub const fn witnesses_needed(&self) -> u8 {
         self.inner.witnesses_needed
     }
 
@@ -1043,7 +1043,7 @@ impl ClusterGroupActivation {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn crossed(&self) -> bool {
+    pub const fn crossed(&self) -> bool {
         self.inner.crossed
     }
 }
@@ -1073,7 +1073,7 @@ impl ClusterGroupProgress {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn view(&self) -> u32 {
+    pub const fn view(&self) -> u32 {
         self.inner.view
     }
 
@@ -1088,7 +1088,7 @@ impl ClusterGroupProgress {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn stale(&self) -> bool {
+    pub const fn stale(&self) -> bool {
         self.inner.stale
     }
 
@@ -1168,7 +1168,7 @@ impl ClusterOperation {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn node_id(&self) -> u8 {
+    pub const fn node_id(&self) -> u8 {
         self.inner.node_id.get()
     }
 
@@ -1248,12 +1248,12 @@ impl ClusterMutation {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn node_id(&self) -> u8 {
+    pub const fn node_id(&self) -> u8 {
         self.inner.node_id.get()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn existing(&self) -> bool {
+    pub const fn existing(&self) -> bool {
         self.inner.existing
     }
 }

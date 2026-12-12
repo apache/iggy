@@ -21,13 +21,13 @@
 
 namespace Iggy {
     /**
-     * When CommitPolicy::auto() stores. It also stores on close, on shutdown and before a
+     * When `CommitPolicy::auto()` stores. It also stores on close, on shutdown and before a
      * rebalance takes a partition away. A store only moves forward.
      */
     class AutoCommit {
         /**
          * Stores the latest counted position every `interval_micros`, when it moved, and also on
-         * the event `every`. A message counts as `after` says, CommitAfter::Processing when null.
+         * the event `every`. A message counts as `after` says, `CommitAfter::Processing` when null.
          * Throws for a zero interval, and without an interval and an event, which would store
          * only on close.
          *
@@ -68,7 +68,7 @@ namespace Iggy {
      */
     class Client {
         /**
-         * Constructs a new IggyClient from a TCP server address.
+         * Constructs a new `IggyClient` from a TCP server address.
          *
          * @param string|null $conn
          * @param mixed $pending_operations
@@ -113,7 +113,7 @@ namespace Iggy {
         public function cancelClusterAdmission(string $request_id, mixed $expected_revision, mixed $operation_id): \Iggy\ClusterMutation {}
 
         /**
-         * Connects the IggyClient to its service.
+         * Connects the `IggyClient` to its service.
          *
          * @return void
          */
@@ -122,7 +122,7 @@ namespace Iggy {
         /**
          * Creates and initializes a standalone consumer of `partitions`, identified by `name`: it
          * stores its offsets under that consumer name and joins no group. `partitions` must not be
-         * empty. The other arguments are those of consumerGroup().
+         * empty. The other arguments are those of `consumerGroup()`.
          *
          * @param string $name
          * @param mixed $stream
@@ -145,14 +145,14 @@ namespace Iggy {
          *
          * `stream` and `topic` are an int id or a string name. The member reads the partitions that
          * the server assigns to it. `polling_strategy` is the start of a partition without a stored
-         * offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+         * offset, `PollingStrategy::next()` when null, and a continuation is refused. `poll_options`
          * defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
          * 0 polls an idle topic in a busy loop.
-         * The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
+         * The `commit` of `poll_options` says when offsets are stored. `CommitPolicy::manual()`, the
          * default, stores nothing: commit checkpoints after processing, or each restart reads the
-         * same messages again. With CommitPolicy::onRead() the server stores the offset of each
-         * batch that it reads, and CommitPolicy::auto() stores counted positions.
-         * `prefetch_bytes` and `prefetch_messages` are those of reader().
+         * same messages again. With `CommitPolicy::onRead()` the server stores the offset of each
+         * batch that it reads, and `CommitPolicy::auto()` stores counted positions.
+         * `prefetch_bytes` and `prefetch_messages` are those of `reader()`.
          *
          * @param string $name
          * @param mixed $stream
@@ -171,7 +171,7 @@ namespace Iggy {
         public function consumerGroup(string $name, mixed $stream, mixed $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
-         * Creates a consumer group and returns its details. consumerGroup() creates a missing group
+         * Creates a consumer group and returns its details. `consumerGroup()` creates a missing group
          * by itself.
          *
          * @param mixed $stream_id
@@ -203,7 +203,7 @@ namespace Iggy {
 
         /**
          * Creates a topic and returns its details. The counters in this reply are 0, so read them
-         * with getTopic().
+         * with `getTopic()`.
          *
          * Every option left null resolves against the server default at admission. The 64-bit
          * sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -329,8 +329,8 @@ namespace Iggy {
 
         /**
          * Deletes the offset stored on `partition_id` for a standalone consumer, or for a consumer
-         * group when `group` is true. Throws ConsumerOffsetNotFound (3021) when nothing is stored.
-         * Prefer deleteConsumerPosition() with a checkpoint.
+         * group when `group` is true. Throws `ConsumerOffsetNotFound` (3021) when nothing is stored.
+         * Prefer `deleteConsumerPosition()` with a checkpoint.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -346,9 +346,9 @@ namespace Iggy {
          * for a consumer group when `group` is true, under the partition history that delivered
          * the checkpoint. The offset of the checkpoint is not used.
          *
-         * Throws HistoryUnavailable (87) after the partition was deleted and created again,
-         * ConsumerGroupPartitionNotOwned (5009) after its consumer group owner changed, and
-         * ConsumerOffsetNotFound (3021) when no offset is stored. HTTP sends no partition history,
+         * Throws `HistoryUnavailable` (87) after the partition was deleted and created again,
+         * `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner changed, and
+         * `ConsumerOffsetNotFound` (3021) when no offset is stored. HTTP sends no partition history,
          * so there the server deletes the offset of the history it holds.
          *
          * @param mixed $stream
@@ -402,11 +402,11 @@ namespace Iggy {
         public function describeOptions(\Iggy\OptionsScope $scope): array {}
 
         /**
-         * Closes the current connection. Repeated calls are safe. Call connect() to use the client
-         * again, and loginUser() after it, because the sign-in is dropped. Until then requests
+         * Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
+         * again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
          * fail, and nothing connects the client in the background. A poll with
-         * CommitPolicy::onRead() that waits throws FetchProgressUncertain (14010), and its partition
-         * stays blocked across the reconnect until abandonOperation().
+         * `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
+         * stays blocked across the reconnect until `abandonOperation()`.
          *
          * @return void
          */
@@ -431,7 +431,7 @@ namespace Iggy {
         public function evacuateClusterNode(string $request_id, mixed $expected_revision, mixed $node_id): \Iggy\ClusterMutation {}
 
         /**
-         * Constructs a new IggyClient from a connection string.
+         * Constructs a new `IggyClient` from a connection string.
          *
          * The string is marked `#[\SensitiveParameter]`, so exception traces never hold it.
          *
@@ -505,7 +505,7 @@ namespace Iggy {
 
         /**
          * Reads one page of the consumer groups of a topic. Group ids follow creation, so both
-         * orders walk by id. The other arguments are those of getStreamsPage().
+         * orders walk by id. The other arguments are those of `getStreamsPage()`.
          *
          * @param mixed $stream_id
          * @param mixed $topic_id
@@ -553,7 +553,7 @@ namespace Iggy {
 
         /**
          * Reads one page of the partitions of a topic. Partition ids follow creation, so both
-         * orders walk by id. The other arguments are those of getStreamsPage() except `name`,
+         * orders walk by id. The other arguments are those of `getStreamsPage()` except `name`,
          * because a partition has no name.
          *
          * @param mixed $stream_id
@@ -570,7 +570,7 @@ namespace Iggy {
          * Gets a stream by id or name.
          *
          * Over TCP, QUIC and WebSocket, a stream with too many topics for one reply throws
-         * ReplyTooLarge (97), and the connection stays usable. getTopicsPage() reads its topics
+         * `ReplyTooLarge` (97), and the connection stays usable. `getTopicsPage()` reads its topics
          * page by page.
          *
          * @param mixed $stream_id
@@ -582,7 +582,7 @@ namespace Iggy {
          * Reads all the streams the caller may read, in id order.
          *
          * The list is read page by page, so it is not one consistent read: a stream that someone
-         * creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+         * creates or deletes during the read can appear or not appear. `getStreamsPage()` reads the
          * list one page at a time.
          *
          * @return array
@@ -614,7 +614,7 @@ namespace Iggy {
          * Gets a topic by stream and topic id/name.
          *
          * Over TCP, QUIC and WebSocket, a topic with too many partitions for one reply throws
-         * ReplyTooLarge (97), and the connection stays usable. getPartitionsPage() reads its
+         * `ReplyTooLarge` (97), and the connection stays usable. `getPartitionsPage()` reads its
          * partitions page by page.
          *
          * @param mixed $stream_id
@@ -625,7 +625,7 @@ namespace Iggy {
 
         /**
          * Reads all the topics the caller may read in a stream, in id order. A missing stream gives
-         * an empty list. The list is read page by page, as in getStreams().
+         * an empty list. The list is read page by page, as in `getStreams()`.
          *
          * @param mixed $stream_id
          * @return array
@@ -636,8 +636,8 @@ namespace Iggy {
          * Reads one page of the topics the caller may read in a stream. A missing stream, or one the
          * caller may read no topic of, gives an empty page without `next`. For a caller with a global
          * read grant, a page read with a cursor throws code 1009 instead, which HTTP reports as code
-         * 20 (ResourceNotFound), because the stream was deleted during the walk. The other arguments are those of
-         * getStreamsPage().
+         * 20 (`ResourceNotFound`), because the stream was deleted during the walk. The other arguments are those of
+         * `getStreamsPage()`.
          *
          * @param mixed $stream_id
          * @param \Iggy\PageOrder|null $order
@@ -660,7 +660,7 @@ namespace Iggy {
 
         /**
          * Reads one page of the users, and `name` matches the username. The other arguments are
-         * those of getStreamsPage().
+         * those of `getStreamsPage()`.
          *
          * @param \Iggy\PageOrder|null $order
          * @param bool $descending
@@ -675,8 +675,8 @@ namespace Iggy {
          * Builds a reader of the partitions that a consumer group assigns to this member.
          *
          * The group must exist: the reader joins it, joins again after a session loss, and leaves
-         * it in close(). HTTP cannot join a group, so it throws FeatureUnavailable. The other
-         * arguments are those of reader().
+         * it in `close()`. HTTP cannot join a group, so it throws `FeatureUnavailable`. The other
+         * arguments are those of `reader()`.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -701,7 +701,7 @@ namespace Iggy {
         public function loginUser(string $username, string $password): \Iggy\IdentityInfo {}
 
         /**
-         * Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+         * Logs out the user and keeps the connection. Until the next `loginUser()`, requests that need
          * a user throw Unauthenticated (40).
          *
          * @return void
@@ -738,25 +738,25 @@ namespace Iggy {
         /**
          * Polls messages from one partition of a topic, as the standalone consumer `consumer`.
          *
-         * PollingStrategy::next() starts at the stored offset of `consumer`. `options` defaults to
-         * `new PollOptions()`: up to 1000 messages and no wait. With CommitPolicy::onRead(),
+         * `PollingStrategy::next()` starts at the stored offset of `consumer`. `options` defaults to
+         * `new PollOptions()`: up to 1000 messages and no wait. With `CommitPolicy::onRead()`,
          * the server stores the offset of the batch for `consumer`.
          *
          * To read on, pass `$polled->continuation()` as the next strategy. It keeps the partition
          * history of the batch, so a read after the partition was recreated fails with
-         * HistoryUnavailable (87), and a read of another partition refuses it with InvalidCommand
+         * `HistoryUnavailable` (87), and a read of another partition refuses it with `InvalidCommand`
          * (3).
          *
          * A fresh strategy uses the context of its route. It can fail once with
-         * HistoryUnavailable (87) after another client deleted and recreated the partition. The
+         * `HistoryUnavailable` (87) after another client deleted and recreated the partition. The
          * failed route is dropped, and the next call routes again.
          *
          * `consumer` polls as a standalone consumer, or as a member of the consumer group of that
          * id when `group` is true, which reads only the partitions assigned to it.
          *
-         * Under CommitPolicy::onRead(), a lost reply throws FetchProgressUncertain (14010),
+         * Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
          * because the server can still store the offset. The partition stays blocked, and the
-         * next poll of it throws PartitionLaneBlocked (14009), until abandonOperation().
+         * next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -782,7 +782,7 @@ namespace Iggy {
          * Builds a reader of chosen partitions as a standalone consumer.
          *
          * `partitions` must not be empty. `start` is the start of a partition without a stored
-         * offset, PollingStrategy::next() when null, and a continuation is refused. `options`
+         * offset, `PollingStrategy::next()` when null, and a continuation is refused. `options`
          * defaults to a wait of 5 seconds for up to 1000 messages per request: a reader that waits
          * 0 polls an idle topic in a busy loop. `prefetch_bytes`, 16 MiB when null, and
          * `prefetch_messages`, 16000 when null, set the requested budgets for requests in flight and
@@ -891,9 +891,9 @@ namespace Iggy {
         public function sendMessages(mixed $stream, mixed $topic, int $partition_id, array $messages): \Iggy\SendMessagesResponse {}
 
         /**
-         * Starts the poll of pollMessages() in the background and returns at once, so the caller
-         * can wait for its batch in steps with PendingPoll::wait() or cancel it with
-         * PendingPoll::cancel(). Invalid arguments throw here, a failed poll throws from wait().
+         * Starts the poll of `pollMessages()` in the background and returns at once, so the caller
+         * can wait for its batch in steps with `PendingPoll::wait()` or cancel it with
+         * `PendingPoll::cancel()`. Invalid arguments throw here, a failed poll throws from `wait()`.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -909,8 +909,8 @@ namespace Iggy {
         /**
          * Stores `offset` on `partition_id` for a standalone consumer, or for a consumer group
          * when `group` is true, under the partition history of its route. After another client
-         * deleted and created the partition again, it can throw HistoryUnavailable (87) once, and
-         * the next call routes again. Prefer storeConsumerPosition() with a checkpoint.
+         * deleted and created the partition again, it can throw `HistoryUnavailable` (87) once, and
+         * the next call routes again. Prefer `storeConsumerPosition()` with a checkpoint.
          *
          * @param mixed $stream
          * @param mixed $topic
@@ -927,8 +927,8 @@ namespace Iggy {
          * when `group` is true, under the partition history that delivered the checkpoint, which
          * covers every earlier message of its partition.
          *
-         * Throws HistoryUnavailable (87) after the partition was deleted and created again, and
-         * ConsumerGroupPartitionNotOwned (5009) after its consumer group owner changed, instead of
+         * Throws `HistoryUnavailable` (87) after the partition was deleted and created again, and
+         * `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner changed, instead of
          * storing the offset on the new partition.
          *
          * @param mixed $stream
@@ -1430,7 +1430,7 @@ namespace Iggy {
     }
 
     /**
-     * When a message counts for CommitPolicy::auto().
+     * When a message counts for `CommitPolicy::auto()`.
      */
     enum CommitAfter: string {
     /**
@@ -1443,13 +1443,13 @@ namespace Iggy {
      */
       case Delivery = 'delivery';
     /**
-     * Only when the application calls mark() with its checkpoint.
+     * Only when the application calls `mark()` with its checkpoint.
      */
       case Marked = 'marked';
     }
 
     /**
-     * The event on which CommitPolicy::auto() also stores.
+     * The event on which `CommitPolicy::auto()` also stores.
      */
     class CommitEvery {
         public function __construct() {}
@@ -1492,7 +1492,7 @@ namespace Iggy {
 
         /**
          * A reader or a consumer stores the latest counted position, at least once with
-         * CommitAfter::Processing. pollMessages() refuses it with InvalidConfiguration (2).
+         * `CommitAfter::Processing`. `pollMessages()` refuses it with `InvalidConfiguration` (2).
          *
          * @param \Iggy\AutoCommit $auto
          * @return \Iggy\CommitPolicy
@@ -1548,13 +1548,13 @@ namespace Iggy {
          * Stores the offset of a checkpoint that this consumer delivered, which covers every
          * earlier message of its partition.
          *
-         * Pass $message->checkpoint() to commit a message after later polls or a rebalance. A
-         * checkpoint of an older generation of its partition, after seek() or a new assignment, or
+         * Pass $`message->checkpoint()` to commit a message after later polls or a rebalance. A
+         * checkpoint of an older generation of its partition, after `seek()` or a new assignment, or
          * at or below the last commit of its generation, stores nothing. One from a deleted or
-         * recreated partition fails with HistoryUnavailable (87), and one from a previous owner
-         * fails with ConsumerGroupPartitionNotOwned (5009). A checkpoint that this consumer did not
-         * deliver, and every commit under CommitPolicy::onRead(), fail with InvalidCommand (3).
-         * The call ends at a deadline 10 s after its start, as PartitionReader::commit() does.
+         * recreated partition fails with `HistoryUnavailable` (87), and one from a previous owner
+         * fails with `ConsumerGroupPartitionNotOwned` (5009). A checkpoint that this consumer did not
+         * deliver, and every commit under `CommitPolicy::onRead()`, fail with `InvalidCommand` (3).
+         * The call ends at a deadline 10 s after its start, as `PartitionReader::commit()` does.
          *
          * @param \Iggy\Checkpoint $checkpoint
          * @return void
@@ -1565,17 +1565,17 @@ namespace Iggy {
          * Consumes messages with a PHP callback, and returns how many it consumed.
          *
          * The callback is called as callback(ReceiveMessage $message). A finite limit is required.
-         * The run ends after `limit` messages, after shutdown(), or with an exception.
+         * The run ends after `limit` messages, after `shutdown()`, or with an exception.
          *
-         * Under CommitPolicy::auto(), a message counts before its callback with
-         * CommitAfter::Delivery, and after its callback returns with CommitAfter::Processing. An
-         * exception of the callback ends the run, and consumeMessages() throws it. Its message
-         * then stays uncounted under CommitAfter::Processing, so the next run reads it again.
+         * Under `CommitPolicy::auto()`, a message counts before its callback with
+         * `CommitAfter::Delivery`, and after its callback returns with `CommitAfter::Processing`. An
+         * exception of the callback ends the run, and `consumeMessages()` throws it. Its message
+         * then stays uncounted under `CommitAfter::Processing`, so the next run reads it again.
          *
          * The consumer retries a failed read by itself and does not throw it. An error that ends
-         * the run throws Iggy\Exception\ReadException: HistoryUnavailable (87) and six refusals
+         * the run throws Iggy\Exception\ReadException: `HistoryUnavailable` (87) and six refusals
          * in a row that a retry does not change, such as Unauthorized (41) or a missing partition,
-         * each of which stops its partition until seek(), and under CommitPolicy::onRead() an
+         * each of which stops its partition until `seek()`, and under `CommitPolicy::onRead()` an
          * unknown outcome, which stops its partition until its operation is abandoned and the
          * partition is sought. A blocked lane, a shut down client and any error while the client
          * cannot reconnect by itself also end the run.
@@ -1584,8 +1584,8 @@ namespace Iggy {
          * the count of the messages it consumed, so a single-threaded worker regains control on an
          * idle topic. Null waits without a limit.
          *
-         * The callback can call commit(), mark(), storeOffset(), deleteOffset() and the getters. seek(),
-         * shutdown(), iterMessages() and consumeMessages() throw in the callback, because the run
+         * The callback can call `commit()`, `mark()`, `storeOffset()`, `deleteOffset()` and the getters. `seek()`,
+         * `shutdown()`, `iterMessages()` and `consumeMessages()` throw in the callback, because the run
          * holds the consumer.
          *
          * @param callable $callback
@@ -1598,12 +1598,12 @@ namespace Iggy {
         /**
          * Deletes the stored offset for the provided partition id.
          *
-         * If partition_id is null, at least one message must have been polled first.
+         * If `partition_id` is null, at least one message must have been polled first.
          *
-         * The delete uses the context of its route. It can fail once with HistoryUnavailable
-         * (87), or ConsumerGroupPartitionNotOwned (5009), after another client deleted and
+         * The delete uses the context of its route. It can fail once with `HistoryUnavailable`
+         * (87), or `ConsumerGroupPartitionNotOwned` (5009), after another client deleted and
          * recreated the partition. The failed route is dropped, and the next call routes again.
-         * The call ends at a deadline 10 s after its start, as commit() does.
+         * The call ends at a deadline 10 s after its start, as `commit()` does.
          *
          * @param int|null $partition_id
          * @return void
@@ -1632,11 +1632,11 @@ namespace Iggy {
          * With `idle_timeout_micros`, the iteration ends when no message arrives for that long,
          * and a later foreach over the same iterator reads on. Null waits without a limit.
          *
-         * Under CommitPolicy::auto(), a message counts when the iterator yields it with
-         * CommitAfter::Delivery, and when the iterator moves past it with CommitAfter::Processing. A
+         * Under `CommitPolicy::auto()`, a message counts when the iterator yields it with
+         * `CommitAfter::Delivery`, and when the iterator moves past it with `CommitAfter::Processing`. A
          * failed read throws Iggy\Exception\ReadException. The consumer stays usable and retries by
-         * itself. HistoryUnavailable (87) and six refusals in a row that a retry does not change,
-         * such as Unauthorized (41), stop their partition until seek().
+         * itself. `HistoryUnavailable` (87) and six refusals in a row that a retry does not change,
+         * such as Unauthorized (41), stop their partition until `seek()`.
          *
          * @param mixed $idle_timeout_micros
          * @return \Iggy\MessageIterator
@@ -1644,11 +1644,11 @@ namespace Iggy {
         public function iterMessages(mixed $idle_timeout_micros = null): \Iggy\MessageIterator {}
 
         /**
-         * Counts a checkpoint that this consumer delivered under CommitPolicy::auto() and stores
+         * Counts a checkpoint that this consumer delivered under `CommitPolicy::auto()` and stores
          * nothing now: the policy stores the latest counted position of its partition. With
-         * CommitAfter::Marked only marks count. It works also in a consumeMessages() callback.
-         * Without CommitPolicy::auto(), and for a checkpoint that this consumer did not deliver,
-         * it throws InvalidCommand (3).
+         * `CommitAfter::Marked` only marks count. It works also in a `consumeMessages()` callback.
+         * Without `CommitPolicy::auto()`, and for a checkpoint that this consumer did not deliver,
+         * it throws `InvalidCommand` (3).
          *
          * @param \Iggy\Checkpoint $checkpoint
          * @return void
@@ -1671,18 +1671,18 @@ namespace Iggy {
 
         /**
          * Sets the next read position of a partition and drops the rest of its current batch. Under
-         * CommitPolicy::onRead(), a seek to an offset above 0 first stores the offset before it, so
-         * a restart resumes at the new position. A seek to offset 0 or PollingStrategy::first()
+         * `CommitPolicy::onRead()`, a seek to an offset above 0 first stores the offset before it, so
+         * a restart resumes at the new position. A seek to offset 0 or `PollingStrategy::first()`
          * deletes the stored offset, and a seek to a timestamp stores the offset before the first
          * message at the timestamp, if there is one. A failed read, lookup, store or delete fails
          * the seek with its exception and moves nothing. Every other seek stores nothing. The call
-         * ends at a deadline 10 s after its start, as commit() does.
+         * ends at a deadline 10 s after its start, as `commit()` does.
          *
-         * It also resumes a partition that stopped, for example after HistoryUnavailable (87), or
-         * after a message that does not decode: seek to the `skip` of its ReadException. A
+         * It also resumes a partition that stopped, for example after `HistoryUnavailable` (87), or
+         * after a message that does not decode: seek to the `skip` of its `ReadException`. A
          * partition that the consumer does not read, and a continuation of another partition, fail
-         * with InvalidCommand (3). Under CommitPolicy::onRead(), a read of the partition with
-         * an unknown outcome fails with PartitionLaneBlocked (14009): abandon its operation first.
+         * with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read of the partition with
+         * an unknown outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
          *
          * @param int $partition_id
          * @param \Iggy\PollingStrategy $start
@@ -1693,15 +1693,15 @@ namespace Iggy {
         /**
          * Stops the consumer after its queued offset stores.
          *
-         * Under CommitPolicy::auto(), it stores the latest counted position of each partition. With
-         * CommitPolicy::onRead(), it moves the offset of each
+         * Under `CommitPolicy::auto()`, it stores the latest counted position of each partition. With
+         * `CommitPolicy::onRead()`, it moves the offset of each
          * partition back to the last delivered message, so the next run reads the prefetched
-         * messages again. A group member then leaves its group. Afterwards consumeMessages()
-         * returns at once and iterMessages() ends, and a second call does nothing. Destroying the
-         * consumer without shutdown() sends only the queued stores and does not leave the group.
+         * messages again. A group member then leaves its group. Afterwards `consumeMessages()`
+         * returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
+         * consumer without `shutdown()` sends only the queued stores and does not leave the group.
          *
-         * The first failed store of the OnRead rewind is thrown. Otherwise a partition with an
-         * unknown outcome throws PartitionLaneBlocked (14009): abandon its operation before a new
+         * The first failed store of the `OnRead` rewind is thrown. Otherwise a partition with an
+         * unknown outcome throws `PartitionLaneBlocked` (14009): abandon its operation before a new
          * consumer reads the partition.
          *
          * @return void
@@ -1711,7 +1711,7 @@ namespace Iggy {
         /**
          * Stores the provided offset for the provided partition id.
          *
-         * If partition_id is null, at least one message must have been polled first.
+         * If `partition_id` is null, at least one message must have been polled first.
          *
          * It always sends, also an offset below the stored one. The offset is committed under the
          * partition context of the latest message consumed from that partition. After the
@@ -1720,11 +1720,11 @@ namespace Iggy {
          * commit under the context that delivered the message.
          *
          * When nothing was consumed from that partition, the store uses the context of its route
-         * and can fail once with HistoryUnavailable (87), or ConsumerGroupPartitionNotOwned
+         * and can fail once with `HistoryUnavailable` (87), or `ConsumerGroupPartitionNotOwned`
          * (5009), after another client deleted and recreated the partition. The failed route is
          * dropped, and the next call routes again.
          *
-         * The call ends at a deadline 10 s after its start, as commit() does.
+         * The call ends at a deadline 10 s after its start, as `commit()` does.
          *
          * @param int $offset
          * @param int|null $partition_id
@@ -3186,19 +3186,19 @@ namespace Iggy {
 
     /**
      * Reads the partitions of a topic in batches, with routing, prefetch and the position of each
-     * partition inside. Build one with Client::reader() or Client::groupReader().
+     * partition inside. Build one with `Client::reader()` or `Client::groupReader()`.
      *
-     * Each partition delivers its batches in offset order, from its first read, from each seek()
-     * and from each new assignment to a group member. The `commit` of its PollOptions says when
-     * offsets are stored. With CommitPolicy::manual() and CommitPolicy::auto(), commit() stores the
-     * offset of a checkpoint, and CommitPolicy::auto() also stores the latest counted position by
-     * itself, which mark() counts under CommitAfter::Marked. With CommitPolicy::onRead(), the server
-     * stores the offset of each reply, the reader reads only while next() waits and then fills its
+     * Each partition delivers its batches in offset order, from its first read, from each `seek()`
+     * and from each new assignment to a group member. The `commit` of its `PollOptions` says when
+     * offsets are stored. With `CommitPolicy::manual()` and `CommitPolicy::auto()`, `commit()` stores the
+     * offset of a checkpoint, and `CommitPolicy::auto()` also stores the latest counted position by
+     * itself, which `mark()` counts under `CommitAfter::Marked`. With `CommitPolicy::onRead()`, the server
+     * stores the offset of each reply, the reader reads only while `next()` waits and then fills its
      * budget (one fetch per primary that may wait for messages, the partitions with messages left
-     * behind spread over the other slots), a seek() to an offset stores the offset before it, and
-     * close() moves the offset back to the last delivered message. Destroying the reader without
-     * close() stops it without waiting, moves no offset back and does not leave the group. Under
-     * onRead(), such a reader or a crash loses the batches that the server stored before the
+     * behind spread over the other slots), a `seek()` to an offset stores the offset before it, and
+     * `close()` moves the offset back to the last delivered message. Destroying the reader without
+     * `close()` stops it without waiting, moves no offset back and does not leave the group. Under
+     * `onRead()`, such a reader or a crash loses the batches that the server stored before the
      * application took them, up to the effective budget, which holds at least 32 batches.
      */
     class PartitionReader {
@@ -3206,13 +3206,13 @@ namespace Iggy {
 
         /**
          * Stops the reader. It waits at most until the deadlines of the reads in flight. Under
-         * CommitPolicy::manual() it commits nothing, and under CommitPolicy::auto() it stores the
+         * `CommitPolicy::manual()` it commits nothing, and under `CommitPolicy::auto()` it stores the
          * latest counted position of each partition. A group reader then leaves its group. A second call does nothing, and
          * every other method of a closed reader throws.
          *
-         * Under CommitPolicy::onRead(), it moves the offset of each partition with undelivered
+         * Under `CommitPolicy::onRead()`, it moves the offset of each partition with undelivered
          * batches back to its last delivered message, and the first failed store is thrown.
-         * Otherwise a partition with an unknown outcome throws PartitionLaneBlocked (14009):
+         * Otherwise a partition with an unknown outcome throws `PartitionLaneBlocked` (14009):
          * abandon its operation before a new reader reads the partition.
          *
          * @return void
@@ -3225,7 +3225,7 @@ namespace Iggy {
          *
          * A checkpoint of an older generation of its partition, or at or below the last commit of
          * its generation, stores nothing. A checkpoint that this reader did not deliver, and every
-         * commit under CommitPolicy::onRead(), fail with InvalidCommand (3).
+         * commit under `CommitPolicy::onRead()`, fail with `InvalidCommand` (3).
          *
          * PHP cannot cancel the call, so it ends at a deadline 10 s after its start: after a
          * refusal for an earlier owner (5009), the read of the new owner retries only until then,
@@ -3237,10 +3237,10 @@ namespace Iggy {
         public function commit(\Iggy\Checkpoint $checkpoint): void {}
 
         /**
-         * Counts a checkpoint that this reader delivered under CommitPolicy::auto() and stores
+         * Counts a checkpoint that this reader delivered under `CommitPolicy::auto()` and stores
          * nothing now: the policy stores the latest counted position of its partition. Without
-         * CommitPolicy::auto(), and for a checkpoint that this reader did not deliver, it throws
-         * InvalidCommand (3).
+         * `CommitPolicy::auto()`, and for a checkpoint that this reader did not deliver, it throws
+         * `InvalidCommand` (3).
          *
          * @param \Iggy\Checkpoint $checkpoint
          * @return void
@@ -3254,8 +3254,8 @@ namespace Iggy {
          * not wait: it returns a batch only if one has already arrived.
          *
          * A failed read throws Iggy\Exception\ReadException. The reader stays usable and retries
-         * by itself. HistoryUnavailable (87) stops its partition until seek(). Under
-         * CommitPolicy::onRead(), an unknown outcome stops its partition until the operation is
+         * by itself. `HistoryUnavailable` (87) stops its partition until `seek()`. Under
+         * `CommitPolicy::onRead()`, an unknown outcome stops its partition until the operation is
          * abandoned on the client and the partition is sought.
          *
          * @param mixed $timeout_micros
@@ -3276,20 +3276,20 @@ namespace Iggy {
          * the queued batches of the partition, ignores its late replies and resumes a stopped
          * partition.
          *
-         * Under CommitPolicy::onRead(), a seek to an offset above 0 first stores the offset before
+         * Under `CommitPolicy::onRead()`, a seek to an offset above 0 first stores the offset before
          * it, under the history of a continuation or else of the last delivered message, so a
-         * restart resumes at the new position. A seek to offset 0 or PollingStrategy::first()
+         * restart resumes at the new position. A seek to offset 0 or `PollingStrategy::first()`
          * deletes the stored offset under the same history when the server holds one, because the
          * commit of a read never moves the offset back. A seek to a timestamp first reads one
          * message at the timestamp without a commit, and then acts as a seek to the offset of that
          * message. Without such a message it stores nothing. A failed read, lookup, store or delete
          * fails the seek with its exception and nothing moves. Every other seek stores nothing. The
          * new position waits for the end of the committing read in flight, whose reply the new
-         * generation drops. The call ends at a deadline 10 s after its start, as commit() does.
+         * generation drops. The call ends at a deadline 10 s after its start, as `commit()` does.
          *
          * A partition that the reader does not read, and a continuation of another partition,
-         * fail with InvalidCommand (3). Under CommitPolicy::onRead(), a read with an unknown
-         * outcome fails with PartitionLaneBlocked (14009): abandon its operation first.
+         * fail with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read with an unknown
+         * outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
          *
          * @param int $partition_id
          * @param \Iggy\PollingStrategy $start
@@ -3341,7 +3341,7 @@ namespace Iggy {
     }
 
     /**
-     * A poll that runs in the background, from Client::startPollMessages(). Wait for its batch in
+     * A poll that runs in the background, from `Client::startPollMessages()`. Wait for its batch in
      * steps, or cancel it. Destroying it cancels the poll.
      */
     class PendingPoll {
@@ -3349,7 +3349,7 @@ namespace Iggy {
 
         /**
          * Drops the request. A parked deferred poll is then cancelled on the server, and one with
-         * CommitPolicy::onRead() that the server had not answered stores nothing. It returns after
+         * `CommitPolicy::onRead()` that the server had not answered stores nothing. It returns after
          * the request was dropped and does nothing after the poll ended.
          *
          * @return void
@@ -3387,7 +3387,7 @@ namespace Iggy {
 
         /**
          * Every argument left null keeps its default: up to 1000 messages, no wait, at least 1
-         * message, 1 MiB and CommitPolicy::manual().
+         * message, 1 MiB and `CommitPolicy::manual()`.
          *
          * `max_wait_micros` is at most 600 seconds, and the server waits that long for
          * `min_count` messages, which must be 1 to `count`. A reader or a consumer that waits 0
@@ -3452,10 +3452,10 @@ namespace Iggy {
          * The position after the batch, for the next read of its partition.
          *
          * After the last message it is the next offset. An empty batch keeps the start of its
-         * request, except that first() becomes offset 0, so a start can take more than one read.
+         * request, except that `first()` becomes offset 0, so a start can take more than one read.
          * The continuation belongs to the partition of the batch, and a read of another partition
-         * refuses it with InvalidCommand (3). It keeps the partition history of the batch, so a
-         * read after the partition was recreated fails with HistoryUnavailable (87).
+         * refuses it with `InvalidCommand` (3). It keeps the partition history of the batch, so a
+         * read after the partition was recreated fails with `HistoryUnavailable` (87).
          *
          * @return \Iggy\PollingStrategy
          */
@@ -3526,7 +3526,7 @@ namespace Iggy {
          * It keeps the partition incarnation and owner that delivered the message, so a commit
          * after the partition was recreated or changed owner is refused instead of landing on
          * the newer partition. Only the reader or the consumer that delivered the message accepts
-         * it in commit().
+         * it in `commit()`.
          *
          * @return \Iggy\Checkpoint
          */
@@ -3608,11 +3608,11 @@ namespace Iggy {
          *
          * The array is empty when the message has none, and when their bytes are not a list of
          * key-value fields: a field that is cut off, a kind of 0, a field of 0 or more than 255
-         * bytes, or a key without a value. A well-formed list throws InvalidHeaderKind (4040) for a
-         * kind that this build does not know, and InvalidHeaderKey (4018) or InvalidHeaderValue
+         * bytes, or a key without a value. A well-formed list throws `InvalidHeaderKind` (4040) for a
+         * kind that this build does not know, and `InvalidHeaderKey` (4018) or `InvalidHeaderValue`
          * (4019) for a field whose length does not fit its kind, such as a `uint32` of 3 bytes. The
-         * `key` and `value` of a header throw InvalidUtf8 (81) for a `string` that is not UTF-8,
-         * and InvalidHeaderValue (4019) for a `bool` other than 0 or 1.
+         * `key` and `value` of a header throw `InvalidUtf8` (81) for a `string` that is not UTF-8,
+         * and `InvalidHeaderValue` (4019) for a `bool` other than 0 or 1.
          *
          * They come in the order of their keys, not in the order of the producer. The headers are
          * rebuilt on each call, so cache the array in PHP if you read it more than once.
@@ -4471,16 +4471,16 @@ namespace Iggy\Exception {
     }
 
     /**
-     * A failed read of a PartitionReader or a Consumer. The reader stays usable and retries by
+     * A failed read of a `PartitionReader` or a Consumer. The reader stays usable and retries by
      * itself.
      *
      * The code is the code of the error, and the previous exception is the error itself, typed as
-     * any other call would throw it, for example a PendingOperationException.
+     * any other call would throw it, for example a `PendingOperationException`.
      */
     class ReadException extends \Iggy\Exception\IggyException {
         /**
          * Whether the reader stopped the partition after six refusals in a row that a retry does
-         * not change, such as Unauthorized (41), or after one TieredReadFailed (96). A seek of the
+         * not change, such as Unauthorized (41), or after one `TieredReadFailed` (96). A seek of the
          * partition reads it again.
          *
          * @var bool
@@ -4489,7 +4489,7 @@ namespace Iggy\Exception {
 
         /**
          * For messages that a lost read committed and that the reader could not read again: their
-         * first and last offset, as [first, last]. The code is then FetchProgressUncertain
+         * first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
          * (14010). Null for every other error. This error stops nothing and needs no seek. A
          * batch that the reader holds after the range comes next, and a seek before the
          * application takes it drops it. If the reader stopped the partition, the error that

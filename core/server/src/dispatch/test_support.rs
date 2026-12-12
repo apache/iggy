@@ -19,6 +19,14 @@
 //! client- and replica-bound frames instead of writing to sockets, and the
 //! builders below assemble minimal shards and wire frames.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that \
+              it does not check with `let _`"
+)]
+
 use bytes::Bytes;
 use consensus::client_table::SessionAttachment;
 use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
@@ -146,7 +154,11 @@ impl SpyBus {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy bus records each replica frame in memory and refuses every client frame, \
+              so its sends have nothing to await"
+)]
 impl MessageBus for SpyBus {
     fn spawn(&self, future: impl Future<Output = ()> + 'static) {
         self.spawned.set(self.spawned.get() + 1);
@@ -205,6 +217,10 @@ impl MessageBus for SpyBus {
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy bus records each client reply in memory, so its send has nothing to await"
+)]
 impl ConnectionInstaller for SpyBus {
     fn install_replica_inbound_fd(
         &self,
@@ -273,7 +289,6 @@ impl ConnectionInstaller for SpyBus {
             .instance(client_id)
             .or_else(|| self.client_installs.insert_in_process(client_id))
     }
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance(
         &self,
         client_id: u128,

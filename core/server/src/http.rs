@@ -192,6 +192,17 @@ impl PreparedHttp {
     }
 }
 
+/// The settings that the HTTP server reads beside its listener: the `[http]`
+/// section, the size of the replicated client table, and the whole config.
+pub struct HttpSettings<'a> {
+    /// The `[http]` section of the config.
+    pub http_config: &'a HttpConfig,
+    /// The `[metadata] clients_table_max` setting.
+    pub clients_table_max: usize,
+    /// The whole server config, shared with the request handlers.
+    pub server_config: Arc<ServerConfig>,
+}
+
 /// Assemble the router over a bound listener and spawn the `cyper-axum`
 /// serve loop as a background task on shard 0's compio runtime. Serves HTTPS
 /// when `http.tls.enabled` (a TLS accept pump feeds handshaken streams to the
@@ -208,14 +219,15 @@ impl PreparedHttp {
 ///
 /// Returns [`ServerError`] if the `[http.tls]` server credentials cannot be
 /// loaded.
-#[allow(clippy::too_many_arguments)]
 pub fn start(
     bound: BoundHttp,
     shard: &Rc<ServerShard>,
     session_liveness: Rc<RefCell<crate::consumer_group::lease::ConsumerGroupLiveness>>,
-    http_config: &HttpConfig,
-    clients_table_max: usize,
-    server_config: Arc<ServerConfig>,
+    HttpSettings {
+        http_config,
+        clients_table_max,
+        server_config: shared_config,
+    }: HttpSettings<'_>,
     roster: Rc<ClusterRoster>,
     connections: &Rc<ConnectionCap>,
     shard_metrics_all: &[shard::metrics::ShardMetrics],
@@ -237,7 +249,7 @@ pub fn start(
         session_liveness,
         shard: Rc::clone(shard),
         jwt,
-        server_config,
+        server_config: shared_config,
         sessions: RefCell::new(HashMap::new()),
         registrations: RegistrationBarrier::default(),
         roster,
@@ -465,7 +477,7 @@ fn router(
     // counted, including CORS preflights answered by the layer beneath.
     let router = match http_requests {
         Some(http_requests) => router.layer(from_fn(move |request: Request, next: Next| {
-            http_requests.inc();
+            let _: u64 = http_requests.inc();
             async move { next.run(request).await }
         })),
         None => router,
@@ -639,7 +651,7 @@ async fn close_on_payload_too_large(request: Request, next: Next) -> Response {
 /// rather than handed a header hyper would strip and warn about.
 fn close_connection(version: Version, mut response: Response) -> Response {
     if version != Version::HTTP_2 {
-        response
+        let _: Option<HeaderValue> = response
             .headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }

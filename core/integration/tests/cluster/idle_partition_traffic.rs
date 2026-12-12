@@ -104,7 +104,8 @@ async fn given_idle_partitions_when_reported_every_interval_should_send_one_batc
             report(total(&now) - total(&previous), REPORT_INTERVAL),
             report(total(&now) - total(&start), elapsed)
         );
-        let frames_max = SHARDS * (REPORT_INTERVAL.as_millis() / CONSENSUS_TICK.as_millis()) as u64;
+        let frames_max = SHARDS
+            * u64::try_from(REPORT_INTERVAL.as_millis() / CONSENSUS_TICK.as_millis()).unwrap();
         for ((from, to, link), (_, _, before)) in now.iter().zip(&previous) {
             let link = *link - *before;
             assert!(
@@ -124,6 +125,10 @@ async fn given_idle_partitions_when_reported_every_interval_should_send_one_batc
 /// `CommitReply`, and each kind per [`HEARTBEAT_INTERVAL`], averaged over
 /// `window`.
 fn report(traffic: PeerTraffic, window: Duration) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the averages only format a report line, where rounding a count by one part in 2^52 does not show"
+    )]
     let per_interval =
         |count: u64| count as f64 * HEARTBEAT_INTERVAL.as_secs_f64() / window.as_secs_f64();
     let other_frames = traffic.frames - traffic.commit_frames - traffic.reply_frames;

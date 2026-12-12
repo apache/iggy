@@ -89,7 +89,7 @@ pub struct TransportEndpoints {
 impl TransportEndpoints {
     #[new]
     #[pyo3(signature = (tcp=0, quic=0, http=0, websocket=0))]
-    pub fn new(tcp: u16, quic: u16, http: u16, websocket: u16) -> Self {
+    pub const fn new(tcp: u16, quic: u16, http: u16, websocket: u16) -> Self {
         Self {
             tcp,
             quic,
@@ -98,6 +98,10 @@ impl TransportEndpoints {
         }
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __repr__(&self) -> String {
         format!(
             "TransportEndpoints(tcp={}, quic={}, http={}, websocket={})",
@@ -131,7 +135,11 @@ pub enum ClusterNodeRole {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterNodeRole {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Leader => "leader",
             Self::Follower => "follower",
@@ -170,7 +178,11 @@ pub enum ClusterNodeStatus {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterNodeStatus {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Healthy => "healthy",
             Self::Starting => "starting",
@@ -299,7 +311,7 @@ pub struct ClusterIdentity {
 }
 
 impl ClusterIdentity {
-    pub(crate) fn from_parts(
+    pub(crate) const fn from_parts(
         name: String,
         geo_origin: Option<String>,
         cluster_uid: Option<String>,
@@ -341,7 +353,11 @@ pub enum ClusterObserverRole {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterObserverRole {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
             Self::Primary => "primary",
@@ -376,7 +392,11 @@ pub enum ClusterMemberIntent {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterMemberIntent {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Voter => "voter",
             Self::Learner => "learner",
@@ -409,7 +429,11 @@ pub enum ClusterCommittedRole {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterCommittedRole {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::None_ => "none",
             Self::Voter => "voter",
@@ -444,7 +468,11 @@ pub enum ClusterReachability {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterReachability {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
             Self::Reachable => "reachable",
@@ -545,7 +573,7 @@ pub struct ClusterNodeEndpoint {
 impl ClusterNodeEndpoint {
     #[new]
     #[pyo3(signature = (name, ip, tcp=0, quic=0, http=0, websocket=0, replica=0))]
-    pub fn new(
+    pub const fn new(
         name: String,
         ip: String,
         tcp: u16,
@@ -809,7 +837,11 @@ pub enum ClusterOperationKind {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterOperationKind {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Admission => "admission",
             Self::PartitionMove => "partition_move",
@@ -855,7 +887,11 @@ pub enum ClusterOperationState {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterOperationState {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Bound => "bound",
@@ -897,7 +933,11 @@ pub enum ClusterPlacementPhase {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterPlacementPhase {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::AwaitingMetadataMembership => "awaiting_metadata_membership",
             Self::Moving => "moving",
@@ -938,7 +978,11 @@ pub enum ClusterGroupMovePhase {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterGroupMovePhase {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Planned => "planned",
             Self::Staging => "staging",
@@ -977,7 +1021,11 @@ pub enum ClusterOperationChoice {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterOperationChoice {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Cancel => "cancel",
             Self::Wait => "wait",
@@ -998,7 +1046,7 @@ impl From<RustClusterOperationChoice> for ClusterOperationChoice {
     }
 }
 
-/// First condition a cluster operation is waiting on. `str()` returns the snake_case wire name.
+/// First condition a cluster operation is waiting on. `str()` returns the `snake_case` wire name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[gen_stub_pyclass_enum]
 #[pyclass(eq, frozen, hash, from_py_object)]
@@ -1025,7 +1073,11 @@ pub enum ClusterOperationBlocker {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterOperationBlocker {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::None_ => "none",
             Self::AwaitingJoiner => "awaiting_joiner",
@@ -1088,7 +1140,11 @@ pub enum ClusterActivationBlockerReason {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ClusterActivationBlockerReason {
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
+    const fn __str__(&self) -> &'static str {
         match self {
             Self::Readiness => "readiness",
             Self::DurableCrossing => "durable_crossing",
@@ -1277,14 +1333,14 @@ pub enum PartitionStoreBlocker {
 impl PartitionStoreBlocker {
     /// Wire tag name: `"unverified_root"` or `"unreadable_segment"`.
     #[getter]
-    pub fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> &'static str {
         match self {
             Self::UnverifiedRoot() => "unverified_root",
             Self::UnreadableSegment { .. } => "unreadable_segment",
         }
     }
 
-    fn __str__(&self) -> &'static str {
+    const fn __str__(&self) -> &'static str {
         self.kind()
     }
 }
@@ -1515,7 +1571,7 @@ pub enum ClusterNodeStop {
 impl ClusterNodeStop {
     /// Discriminator tag: `"removed"` or `"assessed"`.
     #[getter]
-    pub fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> &'static str {
         match self {
             Self::Removed { .. } => "removed",
             Self::Assessed { .. } => "assessed",
@@ -1933,11 +1989,19 @@ impl JoinGrantSecret {
         PyBytes::new(py, self.inner.expose_bytes())
     }
 
-    fn __repr__(&self) -> &'static str {
+    #[expect(
+        clippy::unused_self,
+        reason = "Python calls this method on an instance and the secret must remain redacted"
+    )]
+    const fn __repr__(&self) -> &'static str {
         "JoinGrantSecret(<redacted>)"
     }
 
-    fn __str__(&self) -> &'static str {
+    #[expect(
+        clippy::unused_self,
+        reason = "Python calls this method on an instance and the secret must remain redacted"
+    )]
+    const fn __str__(&self) -> &'static str {
         "JoinGrantSecret(<redacted>)"
     }
 }
@@ -1964,7 +2028,7 @@ pub fn generate_cluster_request_id() -> PyResult<String> {
         .map_err(to_runtime_error)
 }
 
-pub(crate) fn resolve_operation_selector(
+pub fn resolve_operation_selector(
     selector_kind: Option<&Bound<'_, PyAny>>,
     operation_id: Option<u64>,
     request_id: Option<&str>,
@@ -2034,7 +2098,7 @@ pub(crate) fn resolve_operation_selector(
     }
 }
 
-pub(crate) fn build_admit_cluster_node(
+pub fn build_admit_cluster_node(
     request_id: &str,
     expected_revision: u64,
     endpoint: &ClusterNodeEndpoint,
@@ -2055,7 +2119,7 @@ pub(crate) fn build_admit_cluster_node(
     })
 }
 
-pub(crate) fn build_cancel_cluster_admission(
+pub fn build_cancel_cluster_admission(
     request_id: &str,
     expected_revision: u64,
     operation_id: u64,
@@ -2067,7 +2131,7 @@ pub(crate) fn build_cancel_cluster_admission(
     })
 }
 
-pub(crate) fn build_move_cluster_partition(
+pub fn build_move_cluster_partition(
     request_id: &str,
     expected_revision: u64,
     stream_id: u32,
@@ -2087,7 +2151,7 @@ pub(crate) fn build_move_cluster_partition(
     })
 }
 
-pub(crate) fn build_evacuate_cluster_node(
+pub fn build_evacuate_cluster_node(
     request_id: &str,
     expected_revision: u64,
     node_id: u8,
@@ -2099,7 +2163,7 @@ pub(crate) fn build_evacuate_cluster_node(
     })
 }
 
-pub(crate) fn build_redistribute_cluster_nodes(
+pub fn build_redistribute_cluster_nodes(
     request_id: &str,
     expected_revision: u64,
     node_ids: Vec<u8>,
@@ -2111,7 +2175,7 @@ pub(crate) fn build_redistribute_cluster_nodes(
     })
 }
 
-pub(crate) fn build_replace_cluster_node(
+pub fn build_replace_cluster_node(
     request_id: &str,
     expected_revision: u64,
     node_id: u8,
@@ -2125,7 +2189,7 @@ pub(crate) fn build_replace_cluster_node(
     })
 }
 
-pub(crate) fn build_maintain_cluster_node(
+pub fn build_maintain_cluster_node(
     request_id: &str,
     expected_revision: u64,
     node_id: u8,
@@ -2137,7 +2201,7 @@ pub(crate) fn build_maintain_cluster_node(
     })
 }
 
-pub(crate) fn build_promote_metadata_voters(
+pub fn build_promote_metadata_voters(
     request_id: &str,
     expected_revision: u64,
     nodes: Vec<u8>,
@@ -2151,7 +2215,7 @@ pub(crate) fn build_promote_metadata_voters(
     })
 }
 
-pub(crate) fn build_remove_metadata_voter(
+pub fn build_remove_metadata_voter(
     request_id: &str,
     expected_revision: u64,
     node: u8,
@@ -2165,7 +2229,7 @@ pub(crate) fn build_remove_metadata_voter(
     })
 }
 
-pub(crate) fn build_activate_release(
+pub fn build_activate_release(
     request_id: &str,
     expected_revision: u64,
     source_level: u32,
@@ -2404,7 +2468,11 @@ mod tests {
             assert!(targets.is_instance_of::<PyList>());
             assert_eq!(targets.extract::<Vec<u8>>().unwrap(), [0, 1, 2, 31]);
         });
+    }
 
+    #[test]
+    fn given_activation_fixtures_when_converting_operations_should_preserve_groups_and_blockers() {
+        let fixture = scaling_fixture();
         let rust_act: RustClusterOperation =
             serde_json::from_value(fixture["operations"]["activation_nonempty_http_json"].clone())
                 .expect("activation op");
@@ -2491,7 +2559,15 @@ mod tests {
             encode_hex(&ManageClusterRequest::from(&cancel).to_bytes()),
             mutations["cancel_hex"].as_str().unwrap()
         );
+    }
 
+    #[test]
+    fn given_placement_builders_when_encoding_to_wire_should_preserve_voter_order_and_match_fixtures()
+     {
+        let fixture = scaling_fixture();
+        let mutations = &fixture["mutations"];
+        let request_id = "fedcba98765432100123456789abcdef";
+        let expected_revision = 9_007_199_254_740_993;
         // Unsorted voter vector [31, 1, 2] must preserve order on the wire.
         let movement = build_move_cluster_partition(
             request_id,

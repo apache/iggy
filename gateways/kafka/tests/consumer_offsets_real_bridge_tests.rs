@@ -19,6 +19,16 @@
 //! client reaches: commits and offset deletions append Kafka's own offset records, which
 //! `Metadata`, `ListOffsets` and `Fetch` serve as an internal topic, and every write to it is
 //! refused.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

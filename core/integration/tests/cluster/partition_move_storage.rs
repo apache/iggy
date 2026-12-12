@@ -23,7 +23,7 @@ use std::time::Duration;
 use iggy::prelude::*;
 use iggy_common::{ClusterNodeId, link_group_name};
 use integration::harness::{
-    BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
+    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
     resolve_config_paths,
 };
 use tokio::time::{Instant, sleep};
@@ -105,20 +105,7 @@ async fn given_a_multi_segment_and_an_empty_partition_when_both_move_and_the_clu
         )
         .await
         .expect("create the topic");
-    for batch in 0..BATCHES {
-        let mut messages: Vec<IggyMessage> = (0..BATCH_MESSAGES)
-            .map(|index| local_message(batch * BATCH_MESSAGES + index))
-            .collect();
-        client
-            .send_messages(
-                &stream,
-                &topic,
-                &Partitioning::partition_id(FILLED_PARTITION),
-                &mut messages,
-            )
-            .await
-            .expect("send a batch");
-    }
+    send_local_batches(&client, &stream, &topic).await;
     let sent = read_records(
         &client,
         &stream,
@@ -175,33 +162,7 @@ async fn given_a_multi_segment_and_an_empty_partition_when_both_move_and_the_clu
     expect_records(&reader, &stream, &topic, FILLED_PARTITION, &sent).await;
     expect_records(&reader, &stream, &topic, EMPTY_PARTITION, &first).await;
 
-    let tail = poll(
-        &reader,
-        &stream,
-        &topic,
-        FILLED_PARTITION,
-        &PollingStrategy::last(),
-        1,
-    )
-    .await
-    .expect("poll the tail");
-    assert_eq!(tail.as_slice(), &sent[sent.len() - 1..], "the tail differs");
-    let middle = &sent[usize::try_from(BATCHES / 2 * BATCH_MESSAGES).expect("index")];
-    let from_time = poll(
-        &reader,
-        &stream,
-        &topic,
-        FILLED_PARTITION,
-        &PollingStrategy::timestamp(IggyTimestamp::from(middle.timestamp)),
-        1,
-    )
-    .await
-    .expect("poll by timestamp");
-    assert_eq!(
-        from_time.first(),
-        Some(middle),
-        "a poll from the timestamp of a batch must start at that batch"
-    );
+    assert_positional_polls(&reader, &stream, &topic, &sent).await;
     for (node, path) in [
         (filled.outgoing, &filled.directory),
         (empty.outgoing, &empty.directory),
@@ -215,6 +176,61 @@ async fn given_a_multi_segment_and_an_empty_partition_when_both_move_and_the_clu
             "node {node} holds its released copy {path} again after the restart"
         );
     }
+}
+
+/// Sends every batch of local messages to the filled partition.
+async fn send_local_batches(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
+    for batch in 0..BATCHES {
+        let mut messages: Vec<IggyMessage> = (0..BATCH_MESSAGES)
+            .map(|index| local_message(batch * BATCH_MESSAGES + index))
+            .collect();
+        client
+            .send_messages(
+                stream,
+                topic,
+                &Partitioning::partition_id(FILLED_PARTITION),
+                &mut messages,
+            )
+            .await
+            .expect("send a batch");
+    }
+}
+
+/// Polls of the last record and from the timestamp of a middle batch find them on the incoming
+/// node.
+async fn assert_positional_polls(
+    reader: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    sent: &[Record],
+) {
+    let tail = poll(
+        reader,
+        stream,
+        topic,
+        FILLED_PARTITION,
+        &PollingStrategy::last(),
+        1,
+    )
+    .await
+    .expect("poll the tail");
+    assert_eq!(tail.as_slice(), &sent[sent.len() - 1..], "the tail differs");
+    let middle = &sent[usize::try_from(BATCHES / 2 * BATCH_MESSAGES).expect("index")];
+    let from_time = poll(
+        reader,
+        stream,
+        topic,
+        FILLED_PARTITION,
+        &PollingStrategy::timestamp(IggyTimestamp::from(middle.timestamp)),
+        1,
+    )
+    .await
+    .expect("poll by timestamp");
+    assert_eq!(
+        from_time.first(),
+        Some(middle),
+        "a poll from the timestamp of a batch must start at that batch"
+    );
 }
 
 /// The holders evict the stored prefix before the move, so the incoming
@@ -290,16 +306,37 @@ async fn given_a_tiered_partition_with_an_evicted_prefix_when_it_moves_and_the_c
         .restart_cluster()
         .await
         .expect("the cluster restarts");
+    read_and_append_on_incoming(
+        &harness,
+        planned.incoming,
+        &stream,
+        &topic,
+        store.path(),
+        &evicted,
+    )
+    .await;
+}
+
+/// Reads every message through the incoming node after the restart, appends
+/// one, and checks that the store kept every evicted segment.
+async fn read_and_append_on_incoming(
+    harness: &TestHarness,
+    incoming: u8,
+    stream: &Identifier,
+    topic: &Identifier,
+    store: &Path,
+    evicted: &[String],
+) {
     let reader = harness
-        .root_client_for_node(usize::from(planned.incoming))
+        .root_client_for_node(usize::from(incoming))
         .await
         .expect("a client of the incoming node");
-    read_within(&reader, &stream, &topic).await;
+    read_within(&reader, stream, topic).await;
     let mut after = vec![IggyMessage::from_str(AFTER_MOVE_PAYLOAD).expect("message")];
     reader
         .send_messages(
-            &stream,
-            &topic,
+            stream,
+            topic,
             &Partitioning::partition_id(PARTITION_ID),
             &mut after,
         )
@@ -307,8 +344,8 @@ async fn given_a_tiered_partition_with_an_evicted_prefix_when_it_moves_and_the_c
         .expect("send after the move");
     let appended = poll(
         &reader,
-        &stream,
-        &topic,
+        stream,
+        topic,
         PARTITION_ID,
         &PollingStrategy::offset(MESSAGES),
         10,
@@ -323,7 +360,7 @@ async fn given_a_tiered_partition_with_an_evicted_prefix_when_it_moves_and_the_c
         [(MESSAGES, AFTER_MOVE_PAYLOAD.as_bytes())],
         "the message sent after the move must follow the others once"
     );
-    let stored = segment_logs(store.path());
+    let stored = segment_logs(store);
     assert!(
         evicted.iter().all(|segment| stored.contains(segment)),
         "the store lost evicted segments over the move: it held {evicted:?}, it holds {stored:?}"
@@ -711,7 +748,7 @@ async fn check_tiered_create(client: &TcpClient, stream: &Identifier) {
             Err(IggyError::FeatureUnavailable | IggyError::TransientNotAccepted)
                 if Instant::now() < deadline =>
             {
-                sleep(POLL_INTERVAL).await
+                sleep(POLL_INTERVAL).await;
             }
             result => panic!("tiered create after healing learner: {result:?}"),
         }
@@ -1010,6 +1047,53 @@ async fn restart_three_voter_cluster(preflight: bool) {
     for partition in &original.partitions {
         assert_eq!(partition.members.len(), 3);
     }
+    write_checkpoint_and_tail(&harness, &old).await;
+    drop(old);
+    harness.stop_all_at_once().await.unwrap();
+    check_stopped_voters(
+        &harness,
+        preflight.then(|| Path::new(&new_build.executable)),
+    );
+    for slot in 0..harness.cluster_size() {
+        new_build.select(harness.node_mut(slot));
+    }
+    harness.start().await.expect("reopen the stopped cluster");
+    for (slot, node) in harness.all_servers().iter().enumerate() {
+        new_build.assert_running(node, slot);
+    }
+    for index in 0..3 {
+        let reader = harness.root_client_for_node(index).await.unwrap();
+        assert!(
+            reader
+                .get_stream(&Identifier::named("restart-tail").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        expect_messages(&reader, &stream, &topic, 0, 20).await;
+        expect_offset(&reader, &consumer, (&stream, &topic), 0, 12).await;
+        let restored = reader.get_topic(&stream, &topic).await.unwrap().unwrap();
+        assert_eq!(restored.partitions.len(), 2);
+        for (before, after) in original.partitions.iter().zip(restored.partitions.iter()) {
+            assert_eq!(before.id, after.id);
+            assert_eq!(before.members, after.members);
+        }
+    }
+    let new = harness.tcp_root_client().await.unwrap();
+    common_move::send(&new, &stream, &topic, 0, 20..21).await;
+    expect_messages(&new, &stream, &topic, 0, 21).await;
+    common_move::send(&new, &stream, &topic, 1, 0..1).await;
+    expect_messages(&new, &stream, &topic, 1, 1).await;
+    println!(
+        "three entry nodes recovered the WAL tail, ordered partition members, messages and consumer offset"
+    );
+    println!(
+        "reopened cluster accepted offset 20 on the active partition and 0 on the quiet partition"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
     for index in 0..140 {
         old.create_stream(
             &format!("restart-checkpoint-{index}"),
@@ -1033,14 +1117,14 @@ async fn restart_three_voter_cluster(preflight: bool) {
     old.create_stream("restart-tail", &StreamCreateOptions::default())
         .await
         .unwrap();
-    drop(old);
-    harness.stop_all_at_once().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn check_stopped_voters(harness: &TestHarness, preflight: Option<&Path>) {
     for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
-        if preflight {
-            let output = node
-                .storage_preflight(Path::new(&new_build.executable), slot)
-                .unwrap();
+        if let Some(executable) = preflight {
+            let output = node.storage_preflight(executable, slot).unwrap();
             assert!(
                 output.status.success(),
                 "replica {slot}: {}",
@@ -1086,42 +1170,6 @@ async fn restart_three_voter_cluster(preflight: bool) {
             "tail stream was written to a checkpoint segment"
         );
     }
-    for slot in 0..harness.cluster_size() {
-        new_build.select(harness.node_mut(slot));
-    }
-    harness.start().await.expect("reopen the stopped cluster");
-    for (slot, node) in harness.all_servers().iter().enumerate() {
-        new_build.assert_running(node, slot);
-    }
-    for index in 0..3 {
-        let reader = harness.root_client_for_node(index).await.unwrap();
-        assert!(
-            reader
-                .get_stream(&Identifier::named("restart-tail").unwrap())
-                .await
-                .unwrap()
-                .is_some()
-        );
-        expect_messages(&reader, &stream, &topic, 0, 20).await;
-        expect_offset(&reader, &consumer, (&stream, &topic), 0, 12).await;
-        let restored = reader.get_topic(&stream, &topic).await.unwrap().unwrap();
-        assert_eq!(restored.partitions.len(), 2);
-        for (before, after) in original.partitions.iter().zip(restored.partitions.iter()) {
-            assert_eq!(before.id, after.id);
-            assert_eq!(before.members, after.members);
-        }
-    }
-    let new = harness.tcp_root_client().await.unwrap();
-    common_move::send(&new, &stream, &topic, 0, 20..21).await;
-    expect_messages(&new, &stream, &topic, 0, 21).await;
-    common_move::send(&new, &stream, &topic, 1, 0..1).await;
-    expect_messages(&new, &stream, &topic, 1, 1).await;
-    println!(
-        "three entry nodes recovered the WAL tail, ordered partition members, messages and consumer offset"
-    );
-    println!(
-        "reopened cluster accepted offset 20 on the active partition and 0 on the quiet partition"
-    );
 }
 
 async fn send_text(
@@ -1248,6 +1296,52 @@ async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_th
         .await
         .expect("legacy lookup 105 succeeds before the partition moves");
 
+    let evicted = move_geo_link_partition(&origin, stream_id, topic_id).await;
+
+    send_text(&origin, &origin_stream, &topic, 0, "after-moved").await;
+    send_text(&origin, &origin_stream, &topic, 1, "after-control").await;
+    wait_for_text(&shadow_client, &shadow_stream, &topic, 0, 1, "after-moved").await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        1,
+        1,
+        "after-control",
+    )
+    .await;
+
+    // Stop the retired origin member so the peer link cannot rely on its old socket,
+    // then verify further writes on both moved and untouched partitions still arrive.
+    pair.cluster_mut(GeoSide::A)
+        .harness_mut()
+        .stop_node(usize::from(evicted))
+        .expect("stop evicted origin node");
+    send_text(&origin, &origin_stream, &topic, 0, "after-retired").await;
+    send_text(&origin, &origin_stream, &topic, 1, "after-retired-control").await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        0,
+        2,
+        "after-retired",
+    )
+    .await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        1,
+        2,
+        "after-retired-control",
+    )
+    .await;
+}
+
+async fn move_geo_link_partition(origin: &IggyClient, stream_id: u32, topic_id: u32) -> u8 {
+    let origin_stream = Identifier::numeric(stream_id).expect("origin stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
     let members = origin
         .get_topic(&origin_stream, &topic)
         .await
@@ -1311,12 +1405,12 @@ async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_th
     }
 
     // Legacy route command 105 must remain refused on the moved partition alone.
-    let legacy_moved = partition_primary(&origin, &origin_stream, &topic, 0).await;
+    let legacy_moved = partition_primary(origin, &origin_stream, &topic, 0).await;
     assert_eq!(
         legacy_moved.expect_err("moved partition refuses legacy route 105"),
         IggyError::EpochRoutesRequired
     );
-    let _legacy_control = partition_primary(&origin, &origin_stream, &topic, 1)
+    let _legacy_control = partition_primary(origin, &origin_stream, &topic, 1)
         .await
         .expect("untouched partition still serves legacy route 105");
 
@@ -1330,45 +1424,7 @@ async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_th
         .clone();
     assert_eq!(current_members, target);
 
-    send_text(&origin, &origin_stream, &topic, 0, "after-moved").await;
-    send_text(&origin, &origin_stream, &topic, 1, "after-control").await;
-    wait_for_text(&shadow_client, &shadow_stream, &topic, 0, 1, "after-moved").await;
-    wait_for_text(
-        &shadow_client,
-        &shadow_stream,
-        &topic,
-        1,
-        1,
-        "after-control",
-    )
-    .await;
-
-    // Stop the retired origin member so the peer link cannot rely on its old socket,
-    // then verify further writes on both moved and untouched partitions still arrive.
-    pair.cluster_mut(GeoSide::A)
-        .harness_mut()
-        .stop_node(usize::from(evicted))
-        .expect("stop evicted origin node");
-    send_text(&origin, &origin_stream, &topic, 0, "after-retired").await;
-    send_text(&origin, &origin_stream, &topic, 1, "after-retired-control").await;
-    wait_for_text(
-        &shadow_client,
-        &shadow_stream,
-        &topic,
-        0,
-        2,
-        "after-retired",
-    )
-    .await;
-    wait_for_text(
-        &shadow_client,
-        &shadow_stream,
-        &topic,
-        1,
-        2,
-        "after-retired-control",
-    )
-    .await;
+    evicted
 }
 
 #[tokio::test]
@@ -1387,36 +1443,7 @@ async fn given_a_geo_link_behind_by_sealed_segments_when_its_origin_moves_should
     pair.start().await.expect("start linked clusters");
     let origin = pair.a().root_client().await.expect("origin client");
     let follower = pair.b().root_client().await.expect("shadow client");
-    let stream = origin
-        .create_stream(GEO_STREAM, &StreamCreateOptions::default())
-        .await
-        .expect("create origin stream");
-    let stream = Identifier::numeric(stream.id).expect("origin stream id");
-    let options = TopicCreateOptions {
-        partitions_count: Some(1),
-        replication_factor: Some(COPIES),
-        topic_type: Some(TopicType::Geo),
-        geo_mode: Some(GeoMode::GeoLink),
-        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
-        ..TopicCreateOptions::default()
-    };
-    let deadline = Instant::now() + MOVE_DEADLINE;
-    let topic_id = loop {
-        match origin.create_topic(&stream, GEO_TOPIC, &options).await {
-            Ok(topic) => break topic.id,
-            Err(IggyError::FeatureUnavailable) if Instant::now() < deadline => {
-                sleep(POLL_INTERVAL).await
-            }
-            Err(error) => panic!("create geo_link topic failed: {error}"),
-        }
-    };
-    let topic = Identifier::numeric(topic_id).expect("topic id");
-    let adopted = pair
-        .b()
-        .wait_for_shadow_topic(&follower, GEO_STREAM, topic_id)
-        .await
-        .expect("adopt shadow");
-    let shadow_stream = Identifier::numeric(adopted.id).expect("shadow stream id");
+    let (stream, topic, shadow_stream) = create_linked_topic(&pair, &origin, &follower).await;
     let group = Consumer::external_group(
         Identifier::named(&link_group_name(pair.b().origin())).expect("link group"),
     );
@@ -1448,17 +1475,7 @@ async fn given_a_geo_link_behind_by_sealed_segments_when_its_origin_moves_should
         .await
         .expect("read origin history");
     let bucket = pair.a().bucket();
-    let deadline = Instant::now() + MOVE_DEADLINE;
-    let published = loop {
-        let manifests = bucket.manifests().await.expect("read origin manifests");
-        if let Some(floor) = manifests.iter().filter_map(|manifest| manifest.floor).max()
-            && floor >= SENT - 15
-        {
-            break floor;
-        }
-        assert!(Instant::now() < deadline, "no sealed prefix in the bucket");
-        sleep(POLL_INTERVAL).await;
-    };
+    let published = wait_for_sealed_prefix(bucket, SENT - 15).await;
     let mut planned = plan_move(pair.a().harness(), &origin, &stream, &topic, 0).await;
     planned.request.primary_node =
         ClusterNodeId::try_from(planned.incoming).expect("incoming voter");
@@ -1534,4 +1551,56 @@ async fn linked_batches(harness: &TestHarness) -> (u64, u64) {
         }
     }
     (bucket, link)
+}
+
+async fn create_linked_topic(
+    pair: &GeoClusterPair,
+    origin: &IggyClient,
+    follower: &IggyClient,
+) -> (Identifier, Identifier, Identifier) {
+    let stream = origin
+        .create_stream(GEO_STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create origin stream");
+    let stream = Identifier::numeric(stream.id).expect("origin stream id");
+    let options = TopicCreateOptions {
+        partitions_count: Some(1),
+        replication_factor: Some(COPIES),
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        ..TopicCreateOptions::default()
+    };
+    let deadline = Instant::now() + MOVE_DEADLINE;
+    let topic_id = loop {
+        match origin.create_topic(&stream, GEO_TOPIC, &options).await {
+            Ok(topic) => break topic.id,
+            Err(IggyError::FeatureUnavailable) if Instant::now() < deadline => {
+                sleep(POLL_INTERVAL).await;
+            }
+            Err(error) => panic!("create geo_link topic failed: {error}"),
+        }
+    };
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let adopted = pair
+        .b()
+        .wait_for_shadow_topic(follower, GEO_STREAM, topic_id)
+        .await
+        .expect("adopt shadow");
+    let shadow_stream = Identifier::numeric(adopted.id).expect("shadow stream id");
+    (stream, topic, shadow_stream)
+}
+
+async fn wait_for_sealed_prefix(bucket: &Bucket, floor_needed: u64) -> u64 {
+    let deadline = Instant::now() + MOVE_DEADLINE;
+    loop {
+        let manifests = bucket.manifests().await.expect("read origin manifests");
+        if let Some(floor) = manifests.iter().filter_map(|manifest| manifest.floor).max()
+            && floor >= floor_needed
+        {
+            return floor;
+        }
+        assert!(Instant::now() < deadline, "no sealed prefix in the bucket");
+        sleep(POLL_INTERVAL).await;
+    }
 }

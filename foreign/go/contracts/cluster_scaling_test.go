@@ -28,7 +28,6 @@ import (
 	"strings"
 	"testing"
 
-	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
@@ -66,30 +65,6 @@ func vectorBytes(t *testing.T, value json.RawMessage) []byte {
 	body, err := hex.DecodeString(text)
 	require.NoError(t, err)
 	return body
-}
-
-func TestScalingRejectsUnknownOperationTags(t *testing.T) {
-	fixture := scalingVectors(t)
-	for _, test := range []struct {
-		vector  string
-		offset  int
-		invalid byte
-		field   string
-	}{
-		{"evacuation_removed_0_12_5_hex", 172, 3, "node stop kind"},
-		{"activation_nonempty_0_12_5_hex", 266, 7, "movement phase"},
-	} {
-		t.Run(test.field, func(t *testing.T) {
-			data := vectorBytes(t, fixture.Operations[test.vector])
-			for _, tag := range []byte{test.invalid, math.MaxUint8} {
-				data[test.offset] = tag
-				op, err := binaryserialization.DeserializeClusterOperation(data, vsr.ProtocolVersion)
-				require.Nil(t, op)
-				require.ErrorIs(t, err, ierror.ErrInvalidFormat)
-				require.ErrorContains(t, err, test.field)
-			}
-		})
-	}
 }
 
 func TestScalingProtocolsAndRoutes(t *testing.T) {
@@ -172,72 +147,52 @@ func TestScalingGrantAndRequests(t *testing.T) {
 	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
 }
 
-func TestScalingResponses(t *testing.T) {
-	fixture := scalingVectors(t)
-	body := vectorBytes(t, fixture.Members["response_hex"])
-	members, err := binaryserialization.DeserializeClusterMembers(body)
-	require.NoError(t, err)
-	require.Equal(t, "fedcba98765432100123456789abcdef", members.ClusterID.String())
-	require.Equal(t, uint64(1<<63), members.Observation.ConfigurationEpoch)
-	require.Equal(t, uint64(1<<53)+1, members.Revision)
-	require.Equal(t, uint64(1<<53)+2, *members.ActiveOperation)
-	require.Equal(t, "pg1_AR8AAAAAAAAA", members.Members.Next.String())
-	require.Len(t, members.Members.Items, 2)
-	require.Zero(t, *members.Members.Items[0].Observation.AnswerAge)
-	require.Nil(t, members.Members.Items[1].Observation.AnswerAge)
-	require.Equal(t, uint8(31), members.Members.Items[1].NodeID)
-	for length := range len(body) {
-		_, err := binaryserialization.DeserializeClusterMembers(body[:length])
-		require.Error(t, err)
+func TestScalingRequiresNonzeroRequestIDs(t *testing.T) {
+	for _, text := range []string{"", strings.Repeat("a", 31), strings.Repeat("x", 32)} {
+		_, err := iggcon.ParseClusterRequestID(text)
+		require.ErrorIs(t, err, ierror.ErrInvalidFormat)
 	}
-	mutation, err := binaryserialization.DeserializeClusterMutation(vectorBytes(t, fixture.Mutations["response_hex"]))
+	id := iggcon.NewClusterRequestID()
+	parsed, err := iggcon.ParseClusterRequestID(id.String())
 	require.NoError(t, err)
-	require.Equal(t, &iggcon.ClusterMutation{OperationID: math.MaxUint64, Revision: 1 << 63, NodeID: 31, Existing: true}, mutation)
-	for name, version := range map[string]uint32{
-		"admission_0_12_3_hex":            vsr.ProtocolVersionMin,
-		"admission_0_12_5_hex":            vsr.ProtocolVersion,
-		"maintenance_assessed_0_12_4_hex": vsr.PlacementStatusProtocol,
-		"evacuation_removed_0_12_4_hex":   vsr.PlacementStatusProtocol,
-		"evacuation_removed_0_12_5_hex":   vsr.ProtocolVersion,
-		"metadata_transition_0_12_4_hex":  vsr.PlacementStatusProtocol,
-		"activation_nonempty_0_12_5_hex":  vsr.ProtocolVersion,
+	require.Equal(t, id, parsed)
+	zero := iggcon.ClusterRequestID{}
+	for _, request := range []encoding.BinaryMarshaler{
+		iggcon.ClusterOperationSelector{RequestID: &zero},
+		iggcon.AdmitClusterNode{}, iggcon.CancelClusterAdmission{}, iggcon.MoveClusterPartition{},
+		iggcon.EvacuateClusterNode{}, iggcon.RedistributeClusterNodes{}, iggcon.ReplaceClusterNode{},
+		iggcon.MaintainClusterNode{}, iggcon.PromoteMetadataVoters{}, iggcon.RemoveMetadataVoter{}, iggcon.ActivateRelease{},
 	} {
-		t.Run(name, func(t *testing.T) {
-			data := vectorBytes(t, fixture.Operations[name])
-			protocol := vsr.ServerProtocol(version)
-			op, err := binaryserialization.DeserializeClusterOperation(data, protocol)
-			require.NoError(t, err)
-			require.Equal(t, "fedcba98765432100123456789abcdef", op.RequestID.String())
-			for length := range len(data) {
-				_, err := binaryserialization.DeserializeClusterOperation(data[:length], protocol)
-				require.Error(t, err)
-			}
-			_, err = binaryserialization.DeserializeClusterOperation(append(data, 0), protocol)
-			require.Error(t, err)
-			switch op.Kind {
-			case iggcon.ClusterOperationKindReleaseActivation:
-				require.Equal(t, iggcon.ClusterActivationBlockerReasonDurableCrossing, op.Activation.Blocker.Reason)
-				require.Len(t, op.Groups.Items, 2)
-				require.Equal(t, &iggcon.ClusterGroupActivation{BarrierOp: 101, Crossed: true}, op.Groups.Items[0].Activation)
-				require.Zero(t, op.Groups.Items[1].Activation.BarrierOp)
-				_, err = binaryserialization.DeserializeClusterOperation(data, vsr.PlacementStatusProtocol)
-				require.Error(t, err)
-				data[len(data)-1] = 1
-				_, err = binaryserialization.DeserializeClusterOperation(data, protocol)
-				require.Error(t, err)
-			case iggcon.ClusterOperationKindMaintenance:
-				require.True(t, op.Placement.Stop.Safe)
-				require.Equal(t, iggcon.ClusterNodeStopKindAssessed, op.Placement.Stop.Kind)
-			case iggcon.ClusterOperationKindEvacuation:
-				require.Equal(t, iggcon.ClusterNodeStopKindRemoved, op.Placement.Stop.Kind)
-				require.Equal(t, uint64(1<<63)+5, op.Placement.Stop.DecidedOp)
-			case iggcon.ClusterOperationKindMetadataMembership:
-				require.Equal(t, []uint8{0, 1, 2, 31}, op.Metadata.TargetVoters)
-			case iggcon.ClusterOperationKindAdmission:
-				require.Equal(t, iggcon.ClusterOperationBlockerAwaitingJoiner, op.Blocker)
-			default:
-				t.Fatalf("unexpected operation kind %s", op.Kind)
-			}
-		})
+		body, err := request.MarshalBinary()
+		require.ErrorIs(t, err, ierror.ErrInvalidCommand, "%T", request)
+		require.Nil(t, body)
+	}
+}
+
+func TestScalingValidatesAdmissionAndVoterBounds(t *testing.T) {
+	id := iggcon.NewClusterRequestID()
+	admission := iggcon.AdmitClusterNode{RequestID: id, Endpoint: iggcon.ClusterNodeEndpoint{Name: "spare", IP: "::1", Replica: 8091}}
+	body, err := admission.MarshalBinary()
+	require.NoError(t, err)
+	require.Equal(t, byte(255), body[25])
+	require.Zero(t, body[len(body)-len(admission.GrantVerifier)-9])
+	invalid := uint8(32)
+	admission.RequestedSlot = &invalid
+	_, err = admission.MarshalBinary()
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	admission.RequestedSlot = nil
+	for _, name := range []string{"", strings.Repeat("a", 256), string([]byte{0xff})} {
+		request := admission
+		request.Rack = &name
+		_, err = request.MarshalBinary()
+		require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+		request.Rack = nil
+		request.Endpoint.Name = name
+		_, err = request.MarshalBinary()
+		require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+	}
+	for _, voters := range [][]uint8{nil, {0, 32}, make([]uint8, 33)} {
+		_, err := iggcon.PromoteMetadataVoters{RequestID: id, Nodes: voters}.MarshalBinary()
+		require.ErrorIs(t, err, ierror.ErrInvalidCommand)
 	}
 }

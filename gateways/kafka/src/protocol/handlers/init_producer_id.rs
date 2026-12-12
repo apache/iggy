@@ -42,7 +42,7 @@ use crate::protocol::handlers::{
     decode_guarded, decode_request, encode_message, is_transactional, respond_or_close,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_INIT_PRODUCER_ID,
     min_version: 0,
     max_version: 5,
@@ -83,7 +83,7 @@ pub struct ProducerIdAllocator {
 
 impl ProducerIdAllocator {
     #[must_use]
-    pub fn new(instance_id: u16) -> Self {
+    pub(crate) fn new(instance_id: u16) -> Self {
         let first_counter = clock_counter();
         Self {
             instance_id,

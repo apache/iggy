@@ -28,6 +28,7 @@ use predicates::str::{is_match, starts_with};
 use serial_test::parallel;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy)]
 enum TestUser<'a> {
     Existing(&'a str),
     New(&'a str),
@@ -91,7 +92,7 @@ impl TestUserGetCmd {
                 if let Some(topic_id) = self.check_topic_perms {
                     stream_perms.topics =
                         Some(BTreeMap::from([(topic_id, TopicPermissions::default())]));
-                };
+                }
 
                 permissions.streams = Some(BTreeMap::from([(stream_id, stream_perms)]));
             }
@@ -240,13 +241,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "get", "--help"],
-            format!(
-                r#"Get details of a single user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "get", "--help"],
+        format!(
+            r"Get details of a single user with given ID
 
 The user ID can be specified as either a username or an ID
 
@@ -265,22 +265,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "get", "-h"],
-            format!(
-                r#"Get details of a single user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "get", "-h"],
+        format!(
+            r"Get details of a single user with given ID
 
 {USAGE_PREFIX} user get <USER_ID>
 
@@ -289,8 +287,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
