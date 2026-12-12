@@ -1118,6 +1118,42 @@ impl ClusterState {
         Ok(operation_id)
     }
 
+    pub(crate) fn admit_move(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        let request = &resolved.request;
+        let WireClusterAction::MovePartition(movement) = &request.action else {
+            return Ok(());
+        };
+        if self.requests.contains_key(&request.request_id)
+            || request.expected_revision != self.revision
+        {
+            return Ok(());
+        }
+        let Ok(subject) = partitions.move_subject(movement, resolved.static_roster) else {
+            return Ok(());
+        };
+        let target = node_mask(&movement.target_nodes);
+        let incoming = target & !node_mask(&subject.source.members);
+        let excluded = self.leaving_nodes() | self.maintained_nodes();
+        if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
+            return Err(IggyError::ClusterOperationActive);
+        }
+        if target & self.retired_static_slots() != 0 {
+            return Err(IggyError::ClusterNodeStorageUnknown);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retired_static_slots(&self) -> u32 {
+        self.bound_nodes()
+            .fold(self.released_slots(), |slots, admission| {
+                slots & !node_mask(&[admission.slot.get()])
+            })
+    }
+
     /// Start moving the partition `movement` names to its target nodes, each
     /// check in the order of its own result.
     pub(crate) fn start_move(
@@ -1147,11 +1183,6 @@ impl ClusterState {
         }
         if target_members.member(movement.primary_node).is_none() {
             return Err(ManageClusterResult::MovePrimaryNotInTarget);
-        }
-        let excluded = self.leaving_nodes() | self.maintained_nodes();
-        let incoming = node_mask(&movement.target_nodes) & !node_mask(&subject.source.members);
-        if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
-            return Err(ManageClusterResult::OperationActive);
         }
         let incarnations = movement
             .target_nodes

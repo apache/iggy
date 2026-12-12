@@ -373,7 +373,9 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 }
                 // The lookup after the refusal asks the last known primary first.
                 movedLookups.add(lastInt(request.body()));
-                return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, primary.getLocalPort()));
+                return Response.success(
+                        OPERATION_NON_REPLICATED,
+                        pollRoute(request, 1, 1, primary.getLocalPort()).setIntLE(2 * Long.BYTES, 1));
             });
             CompletableFuture<Void> primaryServed = node(
                     primary,
@@ -1859,7 +1861,12 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 request -> request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)
                         ? Response.success(
                                 OPERATION_NON_REPLICATED,
-                                pollRoute(request, 1, 1, socket.getLocalPort(), SINGLE_NODE_INCARNATION))
+                                pollRoute(
+                                        request,
+                                        1,
+                                        request.metadataOp(),
+                                        socket.getLocalPort(),
+                                        SINGLE_NODE_INCARNATION))
                         : data.handle(request));
     }
 

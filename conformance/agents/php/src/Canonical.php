@@ -311,7 +311,7 @@ function cluster_view(object $value): array
             'used_bytes' => $value->used_bytes,
             'reserved_bytes' => $value->reserved_bytes,
             'remaining_bytes' => $value->remaining_bytes,
-            ...($value->blocker === null ? [] : ['blocker' => $value->blocker === null ? null : cluster_view($value->blocker)]),
+            ...($value->blocker === null ? [] : ['blocker' => cluster_view($value->blocker)]),
         ],
         \Iggy\ClusterPlacementStatus::class => [
             'phase' => $value->phase,
@@ -352,7 +352,7 @@ function cluster_view(object $value): array
             'witnesses_present' => $value->witnesses_present,
             'missing_nodes' => $value->missing_nodes,
             'released_nodes' => $value->released_nodes,
-            ...($value->store_blocker === null ? [] : ['store_blocker' => $value->store_blocker === null ? null : cluster_view($value->store_blocker)]),
+            ...($value->store_blocker === null ? [] : ['store_blocker' => cluster_view($value->store_blocker)]),
         ],
         \Iggy\ClusterGroupActivation::class => [
             'barrier_op' => $value->barrier_op,
@@ -366,7 +366,7 @@ function cluster_view(object $value): array
             'age' => $value->age,
             'stale' => $value->stale,
             'movement' => $value->movement === null ? null : cluster_view($value->movement),
-            ...($value->activation === null ? [] : ['activation' => $value->activation === null ? null : cluster_view($value->activation)]),
+            ...($value->activation === null ? [] : ['activation' => cluster_view($value->activation)]),
         ],
         \Iggy\ClusterGroupPage::class => [
             'items' => array_map(cluster_view(...), $value->items),
@@ -387,7 +387,7 @@ function cluster_view(object $value): array
             'observation' => cluster_view($value->observation),
             'placement' => $value->placement === null ? null : cluster_view($value->placement),
             'metadata' => $value->metadata === null ? null : cluster_view($value->metadata),
-            ...($value->activation === null ? [] : ['activation' => $value->activation === null ? null : cluster_view($value->activation)]),
+            ...($value->activation === null ? [] : ['activation' => cluster_view($value->activation)]),
             'groups' => cluster_view($value->groups),
         ],
         \Iggy\ClusterMutation::class => [

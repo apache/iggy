@@ -25,8 +25,8 @@ extension IggyClient {
     public func getClusterOperation(selector: ClusterOperationSelector, query: PageQuery = PageQuery()) async throws -> ClusterOperation {
         let lineage = try await requireAuthenticated()
         let payload = try Requests.clusterOperation(selector: selector, query: query)
-        let body = try await send(.getClusterOperation, payload, lineage: lineage)
-        return try Responses.clusterOperation(body[...], version: await core.negotiatedProtocol)
+        let reply = try await core.exchangeWithCommit(code: CommandCode.getClusterOperation.rawValue, payload: payload, lineage: lineage)
+        return try Responses.clusterOperation(reply.body[...], version: reply.version)
     }
 
     public func admitClusterNode(

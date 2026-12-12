@@ -85,11 +85,15 @@ public class ClusterRedirectionTests
             AutoLoginSettings = new AutoLoginSettings { Enabled = false }
         });
         await client.ConnectAsync();
-        await client.LoginUserAsync("iggy", "iggy");
+        (await client.LoginUserAsync("iggy", "iggy")).ShouldNotBeNull();
 
         var address = client.GetCurrentAddress();
         address.ShouldNotBeNullOrEmpty();
         address.ShouldBe(await Fixture.GetIggyAddressAsync(Protocol.Tcp));
+
+        var stream = await client.CreateStreamAsync($"redirected-{Guid.NewGuid():N}"[..20]);
+        stream.ShouldNotBeNull();
+        await client.DeleteStreamAsync(Identifier.Numeric(stream.Id));
     }
 
     [Test]

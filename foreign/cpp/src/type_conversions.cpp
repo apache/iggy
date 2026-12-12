@@ -19,9 +19,22 @@
 
 #include "iggy.hpp"
 
+#include <initializer_list>
+
 namespace iggy {
 
 namespace {
+
+template <typename Enum>
+Enum ClusterValue(const rust::String &value, std::initializer_list<std::pair<std::string_view, Enum>> choices) {
+    const std::string_view text(value.data(), value.size());
+    for (const auto &[name, result] : choices) {
+        if (name == text) {
+            return result;
+        }
+    }
+    throw IggyException("Unknown cluster value: " + std::string(text));
+}
 
 std::optional<StreamEncryptionSource> EncryptionKeySourceFromFfi(bool has_source, ffi::StreamEncryptionSource source) {
     if (!has_source) {
@@ -182,8 +195,12 @@ ClusterMember ClusterMember::FromFfi(ffi::ClusterMember value) {
     if (!value.rack.empty()) {
         result.rack = std::string(value.rack[0]);
     }
-    result.intent              = std::string(value.intent);
-    result.committed_role      = std::string(value.committed_role);
+    result.intent = ClusterValue<ClusterMemberIntent>(
+        value.intent, {{"voter", ClusterMemberIntent::Voter}, {"learner", ClusterMemberIntent::Learner}});
+    result.committed_role =
+        ClusterValue<ClusterCommittedRole>(value.committed_role, {{"none", ClusterCommittedRole::None},
+                                                                  {"voter", ClusterCommittedRole::Voter},
+                                                                  {"learner", ClusterCommittedRole::Learner}});
     result.storage_incarnation = std::string(value.storage_incarnation);
     result.observation         = MemberObservation::FromFfi(std::move(value.observation));
     return result;
@@ -244,7 +261,8 @@ ClusterActivationStatus ClusterActivationStatus::FromFfi(ffi::ClusterActivationS
 
 ClusterNodeStop ClusterNodeStop::FromFfi(ffi::ClusterNodeStop value) {
     ClusterNodeStop result{};
-    result.kind        = std::string(value.kind);
+    result.kind = ClusterValue<ClusterNodeStopKind>(
+        value.kind, {{"removed", ClusterNodeStopKind::Removed}, {"assessed", ClusterNodeStopKind::Assessed}});
     result.node_id     = value.node_id;
     result.incarnation = std::string(value.incarnation);
     result.decided_op  = value.decided_op;
@@ -392,15 +410,29 @@ ClusterGroupPage ClusterGroupPage::FromFfi(ffi::ClusterGroupPage value) {
 
 ClusterOperation ClusterOperation::FromFfi(ffi::ClusterOperation value) {
     ClusterOperation result{};
-    result.operation_id      = value.operation_id;
-    result.request_id        = std::string(value.request_id);
-    result.kind              = std::string(value.kind);
-    result.state             = std::string(value.state);
-    result.revision          = value.revision;
-    result.node_id           = value.node_id;
-    result.created_at        = value.created_at;
-    result.expires_at        = value.expires_at;
-    result.updated_op        = value.updated_op;
+    result.operation_id = value.operation_id;
+    result.request_id   = std::string(value.request_id);
+    result.kind         = ClusterValue<ClusterOperationKind>(value.kind,
+                                                             {{"admission", ClusterOperationKind::Admission},
+                                                              {"partition_move", ClusterOperationKind::PartitionMove},
+                                                              {"evacuation", ClusterOperationKind::Evacuation},
+                                                              {"redistribution", ClusterOperationKind::Redistribution},
+                                                              {"replacement", ClusterOperationKind::Replacement},
+                                                              {"maintenance", ClusterOperationKind::Maintenance},
+                                                              {"metadata_membership", ClusterOperationKind::MetadataMembership},
+                                                              {"release_activation", ClusterOperationKind::ReleaseActivation}});
+    result.state        = ClusterValue<ClusterOperationState>(value.state, {{"pending", ClusterOperationState::Pending},
+                                                                            {"bound", ClusterOperationState::Bound},
+                                                                            {"cancelled", ClusterOperationState::Cancelled},
+                                                                            {"expired", ClusterOperationState::Expired},
+                                                                            {"in_progress", ClusterOperationState::InProgress},
+                                                                            {"completed", ClusterOperationState::Completed},
+                                                                            {"abandoned", ClusterOperationState::Abandoned}});
+    result.revision     = value.revision;
+    result.node_id      = value.node_id;
+    result.created_at   = value.created_at;
+    result.expires_at   = value.expires_at;
+    result.updated_op   = value.updated_op;
     result.bound_incarnation = std::string(value.bound_incarnation);
     result.blocker           = std::string(value.blocker);
     result.observation       = ClusterObservation::FromFfi(std::move(value.observation));
@@ -533,9 +565,19 @@ ffi::ActivateRelease ActivateRelease::ToFfi() const {
 
 ffi::ClusterOperationSelector ClusterOperationSelector::ToFfi() const {
     ffi::ClusterOperationSelector result{};
-    result.kind         = rust::String(kind);
-    result.operation_id = operation_id;
-    result.request_id   = rust::String(request_id);
+    switch (kind_) {
+        case Kind::Active:
+            result.kind = "active";
+            break;
+        case Kind::Operation:
+            result.kind         = "operation";
+            result.operation_id = operation_id_;
+            break;
+        case Kind::Request:
+            result.kind       = "request";
+            result.request_id = rust::String(request_id_);
+            break;
+    }
     return result;
 }
 

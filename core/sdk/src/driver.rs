@@ -1290,8 +1290,12 @@ impl OperationDriver {
             let partition_id = partition.key.partition_id;
             let replica = route.primary_replica;
             let mut routes = self.routes();
+            let fence = self.session.fence();
+            if call.fence() != Some(fence) {
+                return;
+            }
             match failure {
-                Failure::NotPrimary => routes.not_primary(route, partition_id, replica),
+                Failure::NotPrimary => routes.not_primary(route, partition_id, replica, fence),
                 Failure::Refused | Failure::LostLink => {
                     routes.failed(route, partition_id, replica);
                 }
@@ -1433,7 +1437,7 @@ impl OperationDriver {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
         let (hinted, refusal) = {
             let routes = self.routes();
-            (routes.ask_first(key), routes.refusal(key))
+            (routes.ask_first(key, fence), routes.refusal(key, fence))
         };
         let metadata_primary = self.links.metadata_primary();
         let first = hinted.or(metadata_primary);
@@ -1476,14 +1480,18 @@ impl OperationDriver {
                     let confirmation = refusal.filter(|_| {
                         !legacy
                             && replica == answer.primary_replica
-                            && self.session.fence() == fence
                             && answer.metadata_op >= self.session.metadata_watermark()
                             && self
                                 .links
                                 .link(Target::Replica(replica))
                                 .is_ok_and(|current| Arc::ptr_eq(&current, &link))
                     });
-                    let merged = self.routes().merge_lookup(key, answer, fence, confirmation);
+                    let mut routes = self.routes();
+                    if self.session.fence() != fence {
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    let merged = routes.merge_lookup(key, answer, fence, confirmation);
+                    drop(routes);
                     if let Some(route) = merged {
                         return Ok(route);
                     }

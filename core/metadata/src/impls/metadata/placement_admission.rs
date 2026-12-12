@@ -17,7 +17,7 @@
 
 use super::{
     IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
-    pending_headers, resolve_acting_user_id, validate_partitions_limit,
+    resolve_acting_user_id, validate_partitions_limit,
 };
 use crate::impls::placement::PlacementCounts;
 use crate::placement_plan::PlacementContext;
@@ -59,6 +59,33 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    pub(super) fn check_pending_placement_changes(&self) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let changes = pending_headers(consensus, |header| {
+            matches!(
+                header.operation,
+                Operation::ManageClusterResolved
+                    | Operation::BindClusterNode
+                    | Operation::ReportClusterTransition
+                    | Operation::CreateTopicWithAssignments
+                    | Operation::CreatePartitionsWithAssignments
+                    | Operation::ShadowTopic
+                    | Operation::CompleteLifecycle
+                    | Operation::DeleteStream
+                    | Operation::DeleteTopic
+                    | Operation::DeletePartitions
+            )
+        })?;
+        if changes.is_empty() {
+            Ok(())
+        } else {
+            Err(IggyError::TransientNotAccepted)
+        }
+    }
+
     /// Merge locally published normal views without treating missing reports as
     /// failures. Incarnation checks keep deleted namespaces from transferring load.
     pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {
@@ -481,4 +508,35 @@ where
             )
         })
     }
+}
+
+/// Headers that `keep` selects among the ops prepared after `commit_min`,
+/// oldest first. Refuses while one of those ops is missing from the pipeline:
+/// it could be a create that the caller has to count.
+pub(super) fn pending_headers<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    keep: impl Fn(&PrepareHeader) -> bool,
+) -> Result<Vec<PrepareHeader>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    consensus.with_pipeline(|pipeline| {
+        let committed = consensus.commit_min();
+        let sequence = consensus.sequencer().current_sequence();
+        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        let mut headers = Vec::new();
+        for op in committed.saturating_add(1)..=sequence {
+            let header = pipeline
+                .entry_by_op(op)
+                .ok_or(IggyError::TransientNotAccepted)?
+                .header;
+            if keep(&header) {
+                headers.push(header);
+            }
+        }
+        Ok(headers)
+    })
 }

@@ -335,6 +335,7 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 		}
 	}
+	lookupSequence := c.polls.clock
 	c.polls.mu.Unlock()
 	for _, link := range c.links.lookupCandidates(preferred, after) {
 		if ctx.Err() != nil {
@@ -407,8 +408,8 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 		}
 		// Only an accepted route stores its key, so a cached lookup copies nothing.
 		var confirmation uint64
-		if found && code == command.GetPartitionEpochRouteCode && hint.refusal != 0 && c.links.replica(decoded.PrimaryReplica) == link && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
-			confirmation = hint.refusal
+		if code == command.GetPartitionEpochRouteCode && c.links.replica(decoded.PrimaryReplica) == link && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+			confirmation = lookupSequence
 		}
 		route, err := c.acceptLookup(fence, string(query), query, decoded, confirmation)
 		if err == nil {
@@ -508,12 +509,16 @@ func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, dec
 		c.polls.aliases = make(map[laneKey]int)
 		c.polls.idle = make(map[laneKey]struct{})
 	}
+	streamEnd := fieldPrefixSize + int(query[1])
 	hint, known := c.polls.hints[route.key]
-	if previous, exists := c.polls.routes[key]; exists && previous.fence == fence &&
-		(route.key.incarnation < previous.key.incarnation || decoded.MetadataOp < previous.context.MetadataOp) {
-		return pollRoute{}, ierror.ErrTransientNotAccepted
+	if previous, exists := c.polls.routes[key]; exists && previous.fence == fence {
+		named := query[0] == byte(iggcon.StringId) || query[streamEnd] == byte(iggcon.StringId)
+		if decoded.MetadataOp < previous.context.MetadataOp ||
+			route.key.incarnation < previous.key.incarnation && (!named || decoded.MetadataOp == previous.context.MetadataOp) {
+			return pollRoute{}, ierror.ErrTransientNotAccepted
+		}
 	}
-	if confirmation != 0 && confirmation == hint.refusal && hint.fence == fence &&
+	if hint.refusal != 0 && confirmation >= hint.refusal && hint.fence == fence &&
 		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view && route.primary == hint.primary &&
 		hint.floorEpoch == route.configurationEpoch && hint.floor == route.view+1 {
 		hint.floor = route.view
@@ -542,7 +547,6 @@ func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, dec
 	route.generation = hint.generation
 	route.cleared = c.polls.cleared
 	c.polls.storeLocked(key, route)
-	streamEnd := fieldPrefixSize + int(query[1])
 	topicEnd := len(query) - partitionIdSize
 	c.topics.setPartitionsCount(topicKey{stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd])}, decoded.PartitionsCount)
 	return route, nil

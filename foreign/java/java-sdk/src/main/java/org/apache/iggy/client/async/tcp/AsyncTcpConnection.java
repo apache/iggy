@@ -1073,7 +1073,8 @@ public class AsyncTcpConnection {
                 || code == CommandCode.Messages.POLL_DEFERRED.getValue()
                 || code == CommandCode.Messages.FETCH_MESSAGES.getValue()
                 || code == CommandCode.ConsumerOffset.GET.getValue()
-                || isOffsetWriteCode(code);
+                || code == CommandCode.ConsumerOffset.STORE.getValue()
+                || code == CommandCode.ConsumerOffset.DELETE.getValue();
     }
 
     private static boolean mutatesSessionState(int commandCode) {
@@ -1085,11 +1086,6 @@ public class AsyncTcpConnection {
                 || (sharedSession
                         && (commandCode == CommandCode.System.BIND_SESSION.getValue()
                                 || isPartitionCommand(commandCode)));
-    }
-
-    private static boolean isOffsetWriteCode(int commandCode) {
-        return commandCode == CommandCode.ConsumerOffset.STORE.getValue()
-                || commandCode == CommandCode.ConsumerOffset.DELETE.getValue();
     }
 
     /** Writes the first attempt; an authentication step holds the response future as its caller future. */
@@ -1279,6 +1275,7 @@ public class AsyncTcpConnection {
                 return;
             }
         }
+        exchange.failoverState().replyProtocol = protocol.version();
         channel.writeAndFlush(frame.retainedDuplicate()).addListener((ChannelFutureListener) future -> {
             if (writerTicket != null) {
                 writerTicket.finishWrite();
@@ -1786,6 +1783,7 @@ public class AsyncTcpConnection {
         private long requestId;
         private boolean committed;
         private long replyCommit;
+        private int replyProtocol;
         private boolean linkFailed;
         private boolean detachedSession;
         private boolean uncertain;
@@ -1899,6 +1897,10 @@ public class AsyncTcpConnection {
 
         long replyCommit() {
             return replyCommit;
+        }
+
+        int replyProtocol() {
+            return replyProtocol;
         }
 
         void setLanes(List<ConsensusSession.LaneKey> lanes) {

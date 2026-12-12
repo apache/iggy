@@ -119,3 +119,17 @@ tests:
         name: get_cluster_metadata
         expect_result:
           nodes: {$$len: 2}
+      - object: client_a
+        name: get_cluster_metadata
+        expect_result:
+          nodes:
+            $$unordered:
+              - {role: leader, status: healthy, endpoints: {tcp: {$$gte: 1}}}
+              - {role: follower}
+      - object: client_b
+        name: get_cluster_metadata
+        expect_result:
+          nodes:
+            $$unordered:
+              - {role: leader, status: healthy, endpoints: {tcp: {$$gte: 1}}}
+              - {role: follower}

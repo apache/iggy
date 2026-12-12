@@ -15,13 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use cucumber::{World, given, then, when};
 use iggy::prelude::*;
 use tokio::time::{sleep, timeout};
 
-use crate::helpers::{cluster, env};
+use crate::helpers::env;
 
 #[derive(Debug, Default, World)]
 pub struct ScalingContext {
@@ -44,7 +45,12 @@ impl ScalingContext {
 
 #[given("I am authenticated on the cluster leader")]
 async fn authenticate(world: &mut ScalingContext) -> Result<(), IggyError> {
-    let client = cluster::create_and_connect_client(&env::leader_address()).await;
+    let tcp = TcpClient::create(Arc::new(TcpClientConfig {
+        server_address: env::leader_address(),
+        ..TcpClientConfig::default()
+    }))?;
+    Client::connect(&tcp).await?;
+    let client = IggyClient::create(ClientWrapper::Tcp(tcp), None, None);
     client
         .login_user(&env::root_username(), &env::root_password())
         .await?;

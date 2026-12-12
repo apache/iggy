@@ -1046,10 +1046,13 @@ export class CommandResponseStream extends EventEmitter {
       ? deserializePartitionEpochRoute(response.data) : deserializePartitionRoute(response.data);
     const group = groupKey(route.context, target);
     const cached = this.partitionRoutes.get(target.key);
-    if (route.context.metadataOp < this.metadataWatermark ||
-        (cached && (route.context.incarnation < cached.route.context.incarnation ||
-          (cached.group !== group && route.context.metadataOp < cached.route.context.metadataOp))))
-      return undefined;
+    if (route.context.metadataOp < this.metadataWatermark) return undefined;
+    if (cached && cached.group !== group) {
+      const previous = cached.route.context;
+      const named = target.query[0] === 2 || target.query[IDENTIFIER_PREFIX_SIZE + target.query[1]] === 2;
+      if (route.context.metadataOp < previous.metadataOp || (route.context.incarnation < previous.incarnation &&
+          (!named || route.context.metadataOp === previous.metadataOp))) return undefined;
+    }
     const receivedMetadata = route.context.metadataOp;
     for (const alias of this.partitionRoutes.values()) {
       if (alias.group !== group || alias.generation !== generation) continue;

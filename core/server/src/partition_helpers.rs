@@ -269,9 +269,9 @@ impl GroupPlacement {
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()
-            && self
-                .transition
-                .is_some_and(|(transition, _)| transition.target.members().member(node).is_some())
+            && self.transition.is_some_and(|(transition, _)| {
+                !transition.cut_committed && transition.target.members().member(node).is_some()
+            })
     }
 
     /// The number of voters of the committed configuration.
@@ -336,6 +336,16 @@ impl GroupPlacement {
             }
             RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
         }
+    }
+
+    fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
+        self.replica_count() == 1
+            && !self.stages(node)
+            && (!first_initialization
+                || self.committed.epoch() != ConfigurationEpoch::STATIC
+                || self
+                    .transition
+                    .is_some_and(|(transition, _)| transition.cut_committed))
     }
 }
 
@@ -802,6 +812,7 @@ async fn load_or_fence(
         Err(source) => return Err(revision_io(source)),
     };
     if initialization.is_none()
+        && (replica_count > 1 || !placement.stages(self_replica_id))
         && dates.missing_copy_needs_recovery(
             partition_metadata.created_op,
             partition_metadata.created_at.as_micros(),
@@ -1205,11 +1216,22 @@ async fn load_partition(
         partition_needs_initialization(config, namespace, partition_metadata.created_revision)
             .await?;
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
+    let staging_learner = placement.stages(self_replica_id);
+    let wal_directory =
+        Path::new(&partition_dir).join(format!("prepares-{}", partition_metadata.created_revision));
+    let unbuilt_learner = staging_learner
+        && !journal::PartitionPrepareJournal::has_published_frontier(&wal_directory)
+            .await
+            .map_err(|source| ServerError::PartitionPrepareWalIo {
+                dir: wal_directory.clone(),
+                source,
+            })?;
     // Before the prepare WAL opens and recreates the `.log` its frontier ends
     // in: the refusal holds only while no `.log` stands in the directory, and
     // the store may extend a local log backwards but never stands in for one.
     if keeps_chain(runtime_options)
         && !first_initialization
+        && !unbuilt_learner
         && holds_neither_chain_nor_log(partitions_config, namespace).await?
     {
         let local = LocalFront {
@@ -1276,15 +1298,22 @@ async fn load_partition(
             join,
         },
     )?;
-    consensus.set_recovery_election_allowed(first_initialization);
-    let pending = replica_count > 1
-        && history_record_pending(config, namespace, partition_metadata.created_revision).await?;
+    consensus.set_recovery_election_allowed(first_initialization && !staging_learner);
+    let pending = (replica_count > 1 || staging_learner)
+        && mark_history_pending(
+            config,
+            namespace,
+            partition_metadata.created_revision,
+            unbuilt_learner,
+        )
+        .await?;
     consensus.set_copy_history(consensus::CopyHistory::from_storage(
         !pending,
-        dates.copy_predates_disk(
-            partition_metadata.created_op,
-            partition_metadata.created_at.as_micros(),
-        ),
+        !staging_learner
+            && dates.copy_predates_disk(
+                partition_metadata.created_op,
+                partition_metadata.created_at.as_micros(),
+            ),
     ));
 
     // No prepare-timestamp floor is restored here: the partition consensus
@@ -1295,8 +1324,6 @@ async fn load_partition(
     // recovered message timestamp here, or an NTP rewind across a restart could
     // regress persisted `base_timestamp`.
 
-    let wal_directory =
-        Path::new(&partition_dir).join(format!("prepares-{}", partition_metadata.created_revision));
     let wal_error = |source: std::io::Error| match source.kind() {
         std::io::ErrorKind::InvalidData
         | std::io::ErrorKind::UnexpectedEof
@@ -1319,8 +1346,7 @@ async fn load_partition(
     };
     let recovered_persistence = {
         let directory = wal_directory.clone();
-        if replica_count == 1
-            && !first_initialization
+        if placement.requires_singleton_frontier(self_replica_id, first_initialization)
             && !journal::PartitionPrepareJournal::has_published_frontier(&directory)
                 .await
                 .map_err(wal_error)?
@@ -1943,7 +1969,7 @@ pub async fn build_partition_fresh(
 
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
     let restarted = replica_count > 1 && (!first_initialization || awaits_history);
-    if replica_count == 1 && !first_initialization && !staging_learner {
+    if placement.requires_singleton_frontier(self_replica_id, first_initialization) {
         let directory = Path::new(&partition_dir).join(format!("prepares-{created_revision}"));
         if !journal::PartitionPrepareJournal::has_published_frontier(&directory)
             .await

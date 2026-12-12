@@ -3822,42 +3822,15 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::TransientNotAccepted
+            | IggyError::Unauthorized
+            | IggyError::ClusterOperationActive
+            | IggyError::ClusterNodeStorageUnknown
+            | IggyError::ClusterVoterCertificateUnpinned
             | IggyError::FeatureUnavailable
             | IggyError::InvalidConfiguration
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )
-}
-
-/// Headers that `keep` selects among the ops prepared after `commit_min`,
-/// oldest first. Refuses while one of those ops is missing from the pipeline:
-/// it could be a create that the caller has to count.
-fn pending_headers<B, P>(
-    consensus: &VsrConsensus<B, P>,
-    keep: impl Fn(&PrepareHeader) -> bool,
-) -> Result<Vec<PrepareHeader>, IggyError>
-where
-    B: MessageBus,
-    P: Pipeline<Entry = PipelineEntry>,
-{
-    consensus.with_pipeline(|pipeline| {
-        let committed = consensus.commit_min();
-        let sequence = consensus.sequencer().current_sequence();
-        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
-            return Err(IggyError::TransientNotAccepted);
-        }
-        let mut headers = Vec::new();
-        for op in committed.saturating_add(1)..=sequence {
-            let header = pipeline
-                .entry_by_op(op)
-                .ok_or(IggyError::TransientNotAccepted)?
-                .header;
-            if keep(&header) {
-                headers.push(header);
-            }
-        }
-        Ok(headers)
-    })
 }
 
 /// `requested` more partitions on top of the `held` ones, committed or in

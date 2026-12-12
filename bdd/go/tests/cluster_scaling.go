@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/apache/iggy/bdd/go/tests/env"
+	"github.com/apache/iggy/foreign/go/client"
+	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	"github.com/cucumber/godog"
 )
@@ -55,11 +57,14 @@ func initClusterScalingScenario(scenario *godog.ScenarioContext) {
 }
 
 func (steps *clusterScalingSteps) login(ctx context.Context) error {
-	cli, err := createAndConnectClient(ctx, env.LeaderAddress())
+	cli, err := client.NewIggyClient(client.WithTcp(tcp.WithServerAddress(env.LeaderAddress())))
 	if err != nil {
 		return err
 	}
 	steps.client = cli
+	if err := cli.Connect(ctx); err != nil {
+		return err
+	}
 	username, password := env.RootCredentials()
 	_, err = cli.LoginUser(ctx, username, password)
 	return err

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import inspect
 import json
 import re
 from collections.abc import Awaitable
@@ -97,6 +98,19 @@ def test_given_upper_bits_when_selecting_should_keep_exact_ids():
 
 
 @pytest.mark.unit
+def test_given_cluster_reads_when_inspecting_page_arguments_should_require_keywords():
+    client = IggyClient()
+    for method in (client.get_cluster_members_page, client.get_cluster_operation):
+        parameters = inspect.signature(method).parameters
+        assert "after" not in parameters
+        assert [
+            name
+            for name, parameter in parameters.items()
+            if parameter.kind == inspect.Parameter.KEYWORD_ONLY
+        ] == ["order", "descending", "limit", "cursor"]
+
+
+@pytest.mark.unit
 def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     client = IggyClient()
     request_id = "f" * 32
@@ -110,8 +124,8 @@ def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
         client.move_cluster_partition(request_id, 0, 3, 4, 5, [1, 32], 1)
     with pytest.raises(OverflowError):
         client.cancel_cluster_admission(request_id, U64_MAX + 1, 1)
-    with pytest.raises(ValueError):
-        client.get_cluster_members_page(after="invalid", cursor="invalid")
+    with pytest.raises(IggyError):
+        client.get_cluster_members_page(cursor="invalid")
     with pytest.raises(ValueError):
         client.get_cluster_operation(operation_id=1, request_id=request_id)
     with pytest.raises(ValueError):

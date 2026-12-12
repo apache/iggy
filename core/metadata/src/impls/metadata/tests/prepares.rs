@@ -21,6 +21,7 @@ use super::admission::{
 use super::placement::placement_request;
 use super::topic_options::prepare_topic_with;
 use super::*;
+use crate::impls::metadata::placement_admission::pending_headers;
 use iggy_binary_protocol::ConsensusHeader;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, ManageClusterResolvedRequest};
 

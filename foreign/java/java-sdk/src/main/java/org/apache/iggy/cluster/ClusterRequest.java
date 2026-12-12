@@ -21,7 +21,7 @@ package org.apache.iggy.cluster;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyValidationException;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -49,7 +49,7 @@ public sealed interface ClusterRequest {
                 || value.isEmpty()
                 || value.getBytes(StandardCharsets.UTF_8).length > 255
                 || !StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
-            throw new IggyServerException(IggyErrorCode.INVALID_FORMAT.getCode());
+            throw invalid(IggyErrorCode.INVALID_FORMAT, "Cluster names must contain 1 to 255 UTF-8 bytes");
         }
     }
 
@@ -68,9 +68,13 @@ public sealed interface ClusterRequest {
         return copy;
     }
 
+    private static IggyValidationException invalid(IggyErrorCode code, String reason) {
+        return new IggyValidationException(code, code.getCode(), reason, Optional.empty(), Optional.empty());
+    }
+
     static void check(boolean valid) {
         if (!valid) {
-            throw new IggyServerException(IggyErrorCode.INVALID_COMMAND.getCode());
+            throw invalid(IggyErrorCode.INVALID_COMMAND, "Cluster request argument out of range");
         }
     }
 
@@ -92,7 +96,7 @@ public sealed interface ClusterRequest {
             if (grantVerifier == null
                     || grantVerifier.length() != 64
                     || !grantVerifier.chars().allMatch(HexFormat::isHexDigit)) {
-                throw new IggyServerException(IggyErrorCode.INVALID_FORMAT.getCode());
+                throw invalid(IggyErrorCode.INVALID_FORMAT, "A grant verifier must contain 64 hex characters");
             }
         }
 

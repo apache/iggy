@@ -19,7 +19,20 @@
 
 package org.apache.iggy.cluster;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.math.BigInteger;
 
 public record ClusterObservation(
-        long metadataView, BigInteger configurationEpoch, int observer, String observerRole, BigInteger servedAt) {}
+        long metadataView, BigInteger configurationEpoch, int observer, Role observerRole, BigInteger servedAt) {
+    public enum Role {
+        @JsonProperty("unknown")
+        UNKNOWN,
+        @JsonProperty("primary")
+        PRIMARY,
+        @JsonProperty("backup")
+        BACKUP,
+        @JsonProperty("learner")
+        LEARNER
+    }
+}

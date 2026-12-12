@@ -15,7 +15,7 @@ Once metadata voter membership changes, code 12 lists the committed voters. A pr
 
 `get_cluster_operation` returns one operation with one page of the group progress the observer holds. Select the operation in progress, an operation by id, or the operation a request started. The reply names the first thing the operation waits for and never contains a grant, verifier or secret. A pending admission waits only for its joining node.
 
-Both reads default to ascending ID order and 100 items per page. Choose a limit from 1 to 1,000. Members also support descending order. Group progress always uses ascending namespace order. Pass the page's `next` value as the next query's cursor, keeping the other options unchanged. Stop when `next` is absent, even if an earlier page was short. In Rust, [`PageQuery::next`](/docs/sdk/introduction) checks for a repeated cursor. In Python, use the result's `next` attribute and the `after` argument.
+Both reads default to ascending ID order and 100 items per page. Choose a limit from 1 to 1,000. Members also support descending order. Group progress always uses ascending namespace order. Pass the page's `next` value as the next query's cursor, keeping the other options unchanged. Stop when `next` is absent, even if an earlier page was short. In Rust, [`PageQuery::next`](/docs/sdk/introduction) checks for a repeated cursor. In Python, pass the result's `next` attribute as `cursor`.
 
 The members header's `active_operation` and the active selector use the same priority at a given revision. They select release activation first, then admission, a metadata voter change, the oldest active placement or the oldest active move. To follow one operation across pages, select it by ID. If the revision changes while you read pages, refresh the membership view before deciding whether to make a change.
 
@@ -131,7 +131,7 @@ For admission, derive the verifier from a fresh secret and the `cluster_id` on t
 | Go | `iggcon.NewClusterRequestID()` | `iggcon.NewJoinGrantSecret()`, then `secret.Verifier(clusterID)` | `iggcon.ClusterOperationSelector{RequestID: &requestID}` |
 | Java | `ClusterRequestId.generate()` | `JoinGrant.generateSecret()`, then `JoinGrant.deriveJoinGrantVerifier(clusterId, secret)` | `new ClusterOperationSelector.Request(requestId)` |
 | C# | `ClusterRequest.NewRequestId()` | `JoinGrant.GenerateSecret()`, then `JoinGrant.DeriveJoinGrantVerifier(clusterId, secret)` | `new ClusterOperationSelector.Request(requestId)` |
-| C++ | `iggy::GenerateClusterRequestId()` | `iggy::GenerateJoinGrantSecret()`, then `iggy::DeriveJoinGrantVerifier(cluster_id, secret)` | `iggy::ClusterOperationSelector{"request", 0, request_id}` |
+| C++ | `iggy::GenerateClusterRequestId()` | `iggy::GenerateJoinGrantSecret()`, then `iggy::DeriveJoinGrantVerifier(cluster_id, secret)` | `iggy::ClusterOperationSelector::Request(request_id)` |
 | PHP | `Client::generateClusterRequestId()` | `Client::generateJoinGrantSecret()`, then `Client::deriveJoinGrantVerifier($cluster_id, $secret)` | `['request' => $request_id]` |
 | Swift | `UInt128Value.random()` | `JoinGrant.generateSecret()`, then `try JoinGrant.deriveJoinGrantVerifier(clusterID: clusterID, secret: secret)` | `.request(requestID)` |
 

@@ -413,6 +413,7 @@ pub(crate) struct PlacementIndex {
     /// Partitions with a member list, once for every node storing them.
     pub(crate) stored_replicas: BTreeMap<u8, u64>,
     member_masks: BTreeMap<u32, u64>,
+    pub(crate) layout_revision: u64,
     /// Every committed partition.
     pub(crate) partitions: usize,
 }
@@ -436,16 +437,20 @@ impl PlacementIndex {
             .map(move |&mask| if mask == 0 { static_roster } else { mask })
     }
 
+    pub(crate) fn layouts_from(&self, first: u32) -> impl Iterator<Item = u32> {
+        self.member_masks.range(first..).map(|(&mask, _)| mask)
+    }
+
     fn insert(&mut self, partition: &Partition) {
         self.partitions += 1;
-        *self
-            .member_masks
-            .entry(
-                partition
-                    .members
-                    .map_or(0, |members| node_mask(members.nodes())),
-            )
-            .or_default() += 1;
+        let mask = partition
+            .members
+            .map_or(0, |members| node_mask(members.nodes()));
+        let count = self.member_masks.entry(mask).or_default();
+        if *count == 0 {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        *count += 1;
         let Some(members) = partition.members else {
             *self
                 .created_views

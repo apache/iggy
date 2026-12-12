@@ -1177,6 +1177,114 @@ struct MessagingTests {
         await client.shutdown()
     }
 
+    @Test func anUncachedAliasCanConfirmAMovedPrimary() async throws {
+        let coordinator = try await FakeVSRServer.started()
+        let primary = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let ready = Locked(false)
+        for server in [coordinator, primary] {
+            await server.respond { request in
+                if request.operation == .register || request.code == CommandCode.bindSession.rawValue {
+                    return .ok(FakeVSRServer.registerBody(protocolVersion: .current))
+                }
+                switch request.code.flatMap(CommandCode.init(rawValue:)) {
+                case .getClusterMetadata:
+                    return .ok(FakeVSRServer.rosterBody([coordinator.address, primary.address]))
+                case .getPartitionEpochRoute:
+                    if server === primary && !ready.withLock({ $0 }) { return .status(IggyErrorCode.transientNotAccepted.rawValue) }
+                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1, epoch: 1))
+                case .pollMessages where !ready.withLock({ $0 }):
+                    return .status(IggyErrorCode.notPrimary.rawValue)
+                default:
+                    return FakeVSRServer.defaultReply(request, address: server.address)
+                }
+            }
+        }
+        let client = try await connectedClient(coordinator, requestTimeout: .seconds(2))
+        let payload = try Requests.pollMessages(
+            consumer: .consumer(5), streamID: 1, topicID: "events", partitionID: 0, strategy: .first, count: 1, autoCommit: false)
+        let key = PollRouter.RouteKey(stream: 1, topic: "events", partitionID: 0)
+        await expectCode(.transientNotAccepted) {
+            _ = try await client.core.pollRouter.send(
+                .pollMessages, body: .fixed(payload), key: key, context: FakeVSRServer.routeContext, lineage: await client.core.lineage,
+                coordinator: client.core, deadline: .now + .milliseconds(300))
+        }
+        let before = await requests(primary, .getPartitionEpochRoute).count
+        #expect(before > 0)
+        ready.withLock { $0 = true }
+        _ = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 0, strategy: .first, count: 1, autoCommit: false)
+        #expect(await requests(primary, .getPartitionEpochRoute).count == before + 1)
+        #expect(await requests(primary, .pollMessages).count == 2)
+        await client.shutdown()
+    }
+
+    @Test func batchInvalidationRefreshesAliasesAndAcceptsARenamedOlderTopicOnlyWithNewerMetadata() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lookups = Locked(0)
+        await server.respond { request in
+            if request.code == CommandCode.getPartitionRoute.rawValue {
+                let index = lookups.withLock {
+                    $0 += 1
+                    return $0
+                }
+                let history: UInt64 = index <= 3 ? 9 : index <= 7 ? 4 : 10
+                let context = PartitionContext(incarnation: history, ownerGeneration: 0, metadataOp: index <= 4 ? 12 : 13)
+                return .ok(FakeVSRServer.partitionRouteBody(context))
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server)
+        let router = client.core.pollRouter
+        let named = PollRouter.RouteKey(stream: 1, topic: "events", partitionID: 0)
+        let numeric = PollRouter.RouteKey(stream: 1, topic: 2, partitionID: 0)
+        let second = PollRouter.RouteKey(stream: "orders", topic: 2, partitionID: 1)
+        func lookup(_ key: PollRouter.RouteKey) async throws -> UInt64 {
+            let context = try await router.historyContext(
+                key, context: nil, lineage: await client.core.lineage, coordinator: client.core, deadline: .now + .seconds(1))
+            return context.incarnation
+        }
+        for key in [named, numeric, second] {
+            #expect(try await lookup(key) == 9)
+        }
+        router.dropRoutes([numeric, second])
+        #expect(try await lookup(named) == 4)
+        #expect(lookups.withLock { $0 } == 5)
+        #expect(try await lookup(second) == 4)
+        #expect(lookups.withLock { $0 } == 6)
+        #expect(try await lookup(numeric) == 10)
+        #expect(lookups.withLock { $0 } == 8)
+        await client.shutdown()
+    }
+
+    @Test func aStatusReplyKeepsItsProtocolAfterLogout() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            if request.operation == .register || request.code == CommandCode.bindSession.rawValue {
+                return .ok(FakeVSRServer.registerBody(protocolVersion: .current))
+            }
+            if request.code == CommandCode.getClusterOperation.rawValue {
+                return .ok(GoldenFixture.shared.bytes("cluster.operations.activation_nonempty_0_12_5"))
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server)
+        #expect(try await client.getClusterOperation(selector: .active).kind == .releaseActivation)
+        let payload = try Requests.clusterOperation(selector: .active, query: PageQuery())
+        let reply = try await client.core.exchangeWithCommit(code: CommandCode.getClusterOperation.rawValue, payload: payload)
+        try await client.logout()
+        #expect(await client.core.negotiatedProtocol == .minimum)
+        #expect(reply.version == .current)
+        #expect(try Responses.clusterOperation(reply.body[...], version: reply.version).kind == .releaseActivation)
+        await client.shutdown()
+    }
+
     @Test func anUnreachablePrimaryIsRoutedAgain() async throws {
         let primary = try await FakeVSRServer.started()
         let coordinator = try await FakeVSRServer.started()

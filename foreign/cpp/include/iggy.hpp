@@ -81,12 +81,39 @@ struct MemberObservation {
     static MemberObservation FromFfi(ffi::MemberObservation value);
 };
 
+enum class ClusterMemberIntent : std::uint8_t { Voter, Learner };
+
+enum class ClusterCommittedRole : std::uint8_t { None, Voter, Learner };
+
+enum class ClusterNodeStopKind : std::uint8_t { Removed, Assessed };
+
+enum class ClusterOperationKind : std::uint8_t {
+    Admission,
+    PartitionMove,
+    Evacuation,
+    Redistribution,
+    Replacement,
+    Maintenance,
+    MetadataMembership,
+    ReleaseActivation
+};
+
+enum class ClusterOperationState : std::uint8_t {
+    Pending,
+    Bound,
+    Cancelled,
+    Expired,
+    InProgress,
+    Completed,
+    Abandoned
+};
+
 struct ClusterMember {
     std::uint8_t node_id{};
     ClusterNodeEndpoint endpoint{};
     std::optional<std::string> rack{};
-    std::string intent{};
-    std::string committed_role{};
+    ClusterMemberIntent intent{};
+    ClusterCommittedRole committed_role{};
     std::string storage_incarnation{};
     MemberObservation observation{};
     static ClusterMember FromFfi(ffi::ClusterMember value);
@@ -133,7 +160,7 @@ struct ClusterActivationStatus {
 };
 
 struct ClusterNodeStop {
-    std::string kind{};
+    ClusterNodeStopKind kind{};
     std::uint8_t node_id{};
     std::string incarnation{};
     std::uint64_t decided_op{};
@@ -224,8 +251,8 @@ struct ClusterGroupPage {
 struct ClusterOperation {
     std::uint64_t operation_id{};
     std::string request_id{};
-    std::string kind{};
-    std::string state{};
+    ClusterOperationKind kind{};
+    ClusterOperationState state{};
     std::uint64_t revision{};
     std::uint8_t node_id{};
     std::uint64_t created_at{};
@@ -249,11 +276,24 @@ struct ClusterMutation {
     static ClusterMutation FromFfi(ffi::ClusterMutation value);
 };
 
-struct ClusterOperationSelector {
-    std::string kind{};
-    std::uint64_t operation_id{};
-    std::string request_id{};
+class ClusterOperationSelector {
+  public:
+    static ClusterOperationSelector Active() { return ClusterOperationSelector(Kind::Active, 0, {}); }
+    static ClusterOperationSelector Operation(std::uint64_t id) {
+        return ClusterOperationSelector(Kind::Operation, id, {});
+    }
+    static ClusterOperationSelector Request(std::string id) {
+        return ClusterOperationSelector(Kind::Request, 0, std::move(id));
+    }
     [[nodiscard]] ffi::ClusterOperationSelector ToFfi() const;
+
+  private:
+    enum class Kind : std::uint8_t { Active, Operation, Request };
+    ClusterOperationSelector(Kind kind, std::uint64_t operation_id, std::string request_id)
+        : kind_(kind), operation_id_(operation_id), request_id_(std::move(request_id)) {}
+    Kind kind_;
+    std::uint64_t operation_id_;
+    std::string request_id_;
 };
 
 struct AdmitClusterNode {

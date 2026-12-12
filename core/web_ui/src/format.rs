@@ -47,7 +47,7 @@ pub fn message_expiry(options: &ResourceOptions) -> String {
     duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
 
-/// Renders how long the server has been running, given microseconds.
+/// Renders a duration in whole seconds and larger units, given microseconds.
 pub fn elapsed(micros: u64) -> String {
     duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }

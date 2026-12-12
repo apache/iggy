@@ -43,7 +43,7 @@ use crate::cluster::{
     build_activate_release, build_admit_cluster_node, build_cancel_cluster_admission,
     build_evacuate_cluster_node, build_maintain_cluster_node, build_move_cluster_partition,
     build_promote_metadata_voters, build_redistribute_cluster_nodes, build_remove_metadata_voter,
-    build_replace_cluster_node, resolve_operation_selector, resolve_page_cursor,
+    build_replace_cluster_node, resolve_operation_selector,
 };
 use crate::config::PyClientConfig;
 use crate::consumer::{
@@ -717,30 +717,27 @@ impl IggyClient {
     /// Requires root or the global `manage_servers` permission.
     ///
     /// Args:
-    ///     after: Cursor from a previous page's `next` attribute, or `None` for the first page.
+    ///     order: Order by node ID.
+    ///     descending: Walk in descending node ID order when `True`.
     ///     limit: Maximum members per page, or `None` for the server default.
-    ///     descending: Walk in descending node id order when `True`.
-    ///     cursor: Alias for `after`. Do not pass both.
+    ///     cursor: The previous page's `next` value, or `None` for the first page.
     ///
     /// Returns:
     ///     An awaitable that resolves to `ClusterMembers`.
     ///
     /// Raises:
-    ///     ValueError: If both `after` and `cursor` are provided.
     ///     IggyError: If the query is invalid or the request fails.
-    #[pyo3(signature = (after=None, limit=None, descending=false, *, cursor=None, order=None))]
+    #[pyo3(signature = (*, order=None, descending=false, limit=None, cursor=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMembers]", imports=("collections.abc")))]
     fn get_cluster_members_page<'a>(
         &self,
         py: Python<'a>,
-        #[gen_stub(override_type(type_repr = "builtins.str | None"))] after: Option<&str>,
-        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
-        descending: bool,
-        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
         #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
+        descending: bool,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let page_cursor = resolve_page_cursor(after, cursor)?;
-        let query = validated_page_query(order, descending, limit, page_cursor)?;
+        let query = validated_page_query(order, descending, limit, cursor)?;
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
@@ -761,9 +758,10 @@ impl IggyClient {
     ///         or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
     ///     operation_id: Numeric operation id when selecting by operation.
     ///     request_id: 32-hex-character request id when selecting by request.
-    ///     after: Cursor from a previous operation page's `next` attribute, or `None`.
+    ///     order: Order by group namespace ID.
+    ///     descending: Must be `False` for group progress.
     ///     limit: Maximum group progress entries per page, or `None` for the server default.
-    ///     cursor: Alias for `after`. Do not pass both.
+    ///     cursor: The previous operation page's `next` value, or `None` for the first page.
     ///
     /// Returns:
     ///     An awaitable that resolves to `ClusterOperation`.
@@ -771,7 +769,7 @@ impl IggyClient {
     /// Raises:
     ///     ValueError: If the selector arguments or `request_id` are invalid.
     ///     IggyError: If the query is invalid or the request fails.
-    #[pyo3(signature = (selector_kind=None, operation_id=None, request_id=None, after=None, limit=None, *, cursor=None, order=None, descending=false))]
+    #[pyo3(signature = (selector_kind=None, operation_id=None, request_id=None, *, order=None, descending=false, limit=None, cursor=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterOperation]", imports=("collections.abc")))]
     #[allow(clippy::too_many_arguments)]
     fn get_cluster_operation<'a>(
@@ -781,15 +779,13 @@ impl IggyClient {
         selector_kind: Option<&Bound<'_, PyAny>>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] operation_id: Option<u64>,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] request_id: Option<&str>,
-        #[gen_stub(override_type(type_repr = "builtins.str | None"))] after: Option<&str>,
-        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
-        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
         #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
         descending: bool,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let selector = resolve_operation_selector(selector_kind, operation_id, request_id)?;
-        let page_cursor = resolve_page_cursor(after, cursor)?;
-        let query = validated_page_query(order, descending, limit, page_cursor)?;
+        let query = validated_page_query(order, descending, limit, cursor)?;
         let inner = self.inner.clone();
 
         future_into_py(py, async move {

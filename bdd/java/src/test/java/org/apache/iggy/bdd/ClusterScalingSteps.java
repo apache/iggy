@@ -26,6 +26,7 @@ import io.cucumber.java.en.When;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.cluster.ClusterRequestId;
@@ -95,8 +96,8 @@ public class ClusterScalingSteps {
         for (int id = 0; id < 2; id++) {
             var member = members.get(id);
             assertEquals(id, member.nodeId());
-            assertEquals("voter", member.intent());
-            assertEquals("voter", member.committedRole());
+            assertEquals(ClusterMembers.Intent.VOTER, member.intent());
+            assertEquals(ClusterMembers.CommittedRole.VOTER, member.committedRole());
             assertNotEquals("0".repeat(32), member.storageIncarnation());
         }
     }
@@ -122,9 +123,11 @@ public class ClusterScalingSteps {
         assertEquals(mutation.operationId(), status.operationId());
         assertEquals(request.requestId(), status.requestId());
         assertEquals(1, status.nodeId());
-        assertEquals("maintenance", status.kind());
-        assertEquals("in_progress", status.state());
-        assertEquals("maintaining", status.placement().orElseThrow().phase());
+        assertEquals(ClusterOperation.Kind.MAINTENANCE, status.kind());
+        assertEquals(ClusterOperation.State.IN_PROGRESS, status.state());
+        assertEquals(
+                ClusterOperation.PlacementPhase.MAINTAINING,
+                status.placement().orElseThrow().phase());
         assertTrue(status.placement().orElseThrow().cancellable());
     }
 
@@ -140,8 +143,10 @@ public class ClusterScalingSteps {
     public void cancelled() {
         var status = client.system()
                 .getClusterOperation(new ClusterOperationSelector.Operation(mutation.operationId()), FIRST);
-        assertEquals("cancelled", status.state());
-        assertEquals("cancelled", status.placement().orElseThrow().phase());
+        assertEquals(ClusterOperation.State.CANCELLED, status.state());
+        assertEquals(
+                ClusterOperation.PlacementPhase.CANCELLED,
+                status.placement().orElseThrow().phase());
         assertFalse(status.placement().orElseThrow().cancellable());
     }
 }

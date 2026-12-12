@@ -22,25 +22,36 @@ package org.apache.iggy.cluster;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyValidationException;
 
 import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.Optional;
 
 public record ClusterRequestId(BigInteger value) {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     public ClusterRequestId {
         if (value == null || value.signum() <= 0 || value.bitLength() > 128) {
-            throw new IggyServerException(IggyErrorCode.INVALID_COMMAND.getCode());
+            throw new IggyValidationException(
+                    IggyErrorCode.INVALID_COMMAND,
+                    IggyErrorCode.INVALID_COMMAND.getCode(),
+                    "A request ID must be a nonzero unsigned 128-bit value",
+                    Optional.empty(),
+                    Optional.empty());
         }
     }
 
     @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
     public static ClusterRequestId parse(String text) {
         if (text == null || text.length() != 32 || !text.chars().allMatch(HexFormat::isHexDigit)) {
-            throw new IggyServerException(IggyErrorCode.INVALID_FORMAT.getCode());
+            throw new IggyValidationException(
+                    IggyErrorCode.INVALID_FORMAT,
+                    IggyErrorCode.INVALID_FORMAT.getCode(),
+                    "A request ID must contain 32 hex characters",
+                    Optional.empty(),
+                    Optional.empty());
         }
         return new ClusterRequestId(new BigInteger(text, 16));
     }

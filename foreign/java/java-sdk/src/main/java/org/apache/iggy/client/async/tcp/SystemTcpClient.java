@@ -231,20 +231,21 @@ public class SystemTcpClient implements SystemClient {
     @Override
     public CompletableFuture<ClusterMembers> getClusterMembersPage(PageQuery query) {
         return clusterRequest(
-                connection(),
-                CommandCode.System.GET_CLUSTER_MEMBERS,
-                () -> ClusterSerializer.members(query),
+                () -> connection().send(CommandCode.System.GET_CLUSTER_MEMBERS, ClusterSerializer.members(query)),
                 ClusterDeserializer::members);
     }
 
     @Override
     public CompletableFuture<ClusterOperation> getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
-        AsyncTcpConnection active = connection();
+        var state = new AsyncTcpConnection.TransientFailoverState();
         return clusterRequest(
-                active,
-                CommandCode.System.GET_CLUSTER_OPERATION,
-                () -> ClusterSerializer.operation(selector, query),
-                response -> ClusterDeserializer.operation(response, active.protocolVersion()));
+                () -> connection()
+                        .send(
+                                CommandCode.System.GET_CLUSTER_OPERATION.getValue(),
+                                ClusterSerializer.operation(selector, query),
+                                0,
+                                state),
+                response -> ClusterDeserializer.operation(response, state.replyProtocol()));
     }
 
     @Override
@@ -300,16 +301,14 @@ public class SystemTcpClient implements SystemClient {
 
     private CompletableFuture<ClusterMutation> mutate(ClusterRequest request) {
         return clusterRequest(
-                connection(),
-                CommandCode.System.MANAGE_CLUSTER,
-                () -> ClusterSerializer.mutation(request),
+                () -> connection().send(CommandCode.System.MANAGE_CLUSTER, ClusterSerializer.mutation(request)),
                 ClusterDeserializer::mutation);
     }
 
     private static <T> CompletableFuture<T> clusterRequest(
-            AsyncTcpConnection connection, CommandCode command, Supplier<ByteBuf> body, Function<ByteBuf, T> decode) {
+            Supplier<CompletableFuture<ByteBuf>> send, Function<ByteBuf, T> decode) {
         try {
-            return AsyncTcpConnection.mapResponse(connection.send(command.getValue(), body.get()), response -> {
+            return AsyncTcpConnection.mapResponse(send.get(), response -> {
                 try {
                     return decode.apply(response);
                 } finally {

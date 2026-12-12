@@ -77,7 +77,7 @@ THEN("^I should see voters 0 and 1 in order with bound storage$") {
     for (std::size_t slot = 0; slot < context->voters.size(); ++slot) {
         const auto &member = context->voters[slot];
         EXPECT_EQ(member.node_id, slot);
-        EXPECT_EQ(member.committed_role, "voter");
+        EXPECT_EQ(member.committed_role, iggy::ClusterCommittedRole::Voter);
         EXPECT_NE(member.storage_incarnation, std::string(32, '0'));
     }
 }
@@ -100,9 +100,9 @@ THEN("^replaying the request should return the same operation$") {
 
 THEN("^the active operation should show maintenance on node 1$") {
     cucumber::ScenarioScope<ClusterContext> context;
-    const auto operation = context->client->GetClusterOperation({"active"});
-    EXPECT_EQ(operation.kind, "maintenance");
-    EXPECT_EQ(operation.state, "in_progress");
+    const auto operation = context->client->GetClusterOperation(iggy::ClusterOperationSelector::Active());
+    EXPECT_EQ(operation.kind, iggy::ClusterOperationKind::Maintenance);
+    EXPECT_EQ(operation.state, iggy::ClusterOperationState::InProgress);
     EXPECT_EQ(operation.node_id, 1U);
     EXPECT_EQ(operation.operation_id, context->receipt.operation_id);
 }
@@ -116,6 +116,7 @@ WHEN("^I cancel the maintenance operation$") {
 
 THEN("^the operation should be cancelled$") {
     cucumber::ScenarioScope<ClusterContext> context;
-    const auto operation = context->client->GetClusterOperation({"operation", context->receipt.operation_id});
-    EXPECT_EQ(operation.state, "cancelled");
+    const auto operation =
+        context->client->GetClusterOperation(iggy::ClusterOperationSelector::Operation(context->receipt.operation_id));
+    EXPECT_EQ(operation.state, iggy::ClusterOperationState::Cancelled);
 }

@@ -321,7 +321,10 @@ func (reader *changeReader) readPlacement() *iggcon.ClusterPlacementStatus {
 		}
 	}
 	placement.Cancellable = reader.readFlag()
-	kind := reader.readCode("node stop kind", 2)
+	kind := reader.readCode("node stop kind", uint8(len(clusterNodeStopKindTags)-1))
+	if reader.err != nil {
+		return nil
+	}
 	node := reader.readOptionalNode()
 	safe := reader.readFlag()
 	incarnation := reader.readUnsigned128()
@@ -344,7 +347,10 @@ func (reader *changeReader) readPlacement() *iggcon.ClusterPlacementStatus {
 }
 
 func (reader *changeReader) readMovement() *iggcon.ClusterGroupMovement {
-	phase := reader.readCode("movement phase", 6)
+	phase := reader.readCode("movement phase", uint8(len(clusterGroupMovePhaseTags)-1))
+	if reader.err != nil {
+		return nil
+	}
 	movement := &iggcon.ClusterGroupMovement{
 		Phase:       clusterGroupMovePhaseTags[phase],
 		OperationID: reader.readUint64(), TargetEpoch: reader.readUint64(),

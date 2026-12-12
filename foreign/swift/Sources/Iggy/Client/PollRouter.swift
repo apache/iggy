@@ -59,6 +59,8 @@ final class PollRouter: Sendable {
         let stream: Identifier
         let topic: Identifier
         let partitionID: UInt32
+
+        var usesName: Bool { stream.name != nil || topic.name != nil }
     }
 
     struct ProgressKey: Hashable, Sendable {
@@ -1170,46 +1172,60 @@ final class PollRouter: Sendable {
         if let cached, cached.fence == fence, !cached.stale, cached.askFirst == nil, cached.refusedAt == 0, cached.context.metadataOp >= watermark {
             return cached
         }
-        let (response, source) = try await lookUp(
-            key, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator, deadline: deadline, preferred: cached)
-        guard let session = await coordinator.sessionIdentity(at: response.context.metadataOp) else {
-            throw IggyError(.transientNotAccepted, context: "no session is bound to route partition \(key.partitionID)")
-        }
-        let version = (epoch: response.configurationEpoch, view: response.view)
-        var route = Route(
-            fence: fence, primaryReplica: response.primaryReplica, consumerSession: session, context: response.context, version: version, floor: response)
-        try await validate(route, coordinator: coordinator)
-        try state.withLockedValue { state in
-            try Self.checkFence(route.fence, in: state)
-            if let previous = state.routes[key],
-                route.context.incarnation < previous.context.incarnation || route.context.metadataOp < previous.context.metadataOp
-            {
-                throw IggyError(.transientNotAccepted, context: "the partition route predates the cached history")
+        var preferred = cached
+        while true {
+            let (response, source) = try await lookUp(
+                key, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator,
+                deadline: deadline, preferred: preferred)
+            guard let session = await coordinator.sessionIdentity(at: response.context.metadataOp) else {
+                throw IggyError(.transientNotAccepted, context: "no session is bound to route partition \(key.partitionID)")
             }
-            let aliases = Self.aliases(of: route, partitionID: key.partitionID, in: state)
-            for alias in aliases {
-                guard let known = state.routes[alias], known.accepts(response, from: source, started: started) else {
-                    throw IggyError(.transientNotAccepted, context: "stale or conflicting partition route")
+            let version = (epoch: response.configurationEpoch, view: response.view)
+            var route = Route(
+                fence: fence, primaryReplica: response.primaryReplica, consumerSession: session, context: response.context, version: version, floor: response)
+            try await validate(route, coordinator: coordinator)
+            let confirmation = try state.withLockedValue { state -> Route? in
+                try Self.checkFence(route.fence, in: state)
+                if let previous = state.routes[key],
+                    route.context.metadataOp < previous.context.metadataOp
+                        || route.context.incarnation < previous.context.incarnation
+                            && (!key.usesName || route.context.metadataOp == previous.context.metadataOp)
+                {
+                    throw IggyError(.transientNotAccepted, context: "the partition route predates the cached history")
                 }
-            }
-            for alias in aliases {
-                if var known = state.routes[alias] {
-                    known.floor = response
-                    known.refusedAt = 0
-                    known.stale = known.stale || known.version < version
-                    state.routes[alias] = known
+                let aliases = Self.aliases(of: route, partitionID: key.partitionID, in: state)
+                for alias in aliases {
+                    guard let known = state.routes[alias] else { continue }
+                    if !known.accepts(response, from: source, started: started) {
+                        if clustered, source == nil, preferred?.askFirst == nil, known.askFirst == response.primaryReplica,
+                            known.accepts(response, from: response.primaryReplica, started: started)
+                        {
+                            return known
+                        }
+                        throw IggyError(.transientNotAccepted, context: "stale or conflicting partition route")
+                    }
                 }
+                for alias in aliases {
+                    if var known = state.routes[alias] {
+                        known.floor = response
+                        known.refusedAt = 0
+                        known.stale = known.stale || known.version < version
+                        state.routes[alias] = known
+                    }
+                }
+                if state.routes.count >= Self.maxCachedRoutes, state.routes[key] == nil,
+                    let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence })
+                {
+                    state.routes.removeValue(forKey: oldest.key)
+                }
+                state.sequence &+= 1
+                route.sequence = state.sequence
+                state.routes[key] = route
+                return nil
             }
-            if state.routes.count >= Self.maxCachedRoutes, state.routes[key] == nil,
-                let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence })
-            {
-                state.routes.removeValue(forKey: oldest.key)
-            }
-            state.sequence &+= 1
-            route.sequence = state.sequence
-            state.routes[key] = route
+            guard let confirmation else { return route }
+            preferred = confirmation
         }
-        return route
     }
 
     /// Looks up the route of `key`: on the metadata primary in a cluster, on
@@ -1437,15 +1453,7 @@ final class PollRouter: Sendable {
     }
 
     private func removeRoute(_ key: RouteKey) {
-        state.withLockedValue { state in
-            guard let route = state.routes[key] else { return }
-            for alias in Self.aliases(of: route, partitionID: key.partitionID, in: state) {
-                state.routes[alias]?.stale = true
-                if state.routes[alias]?.refusedAt == 0 {
-                    state.routes[alias]?.askFirst = nil
-                }
-            }
-        }
+        dropRoutes([key])
     }
 
     private func markNotPrimary(_ route: Route, partitionID: UInt32) {
@@ -1465,7 +1473,10 @@ final class PollRouter: Sendable {
     /// Drops the routes of `keys`, whose contexts a fetch found out of date,
     /// so the next request looks each of them up again.
     func dropRoutes(_ keys: [RouteKey]) {
-        keys.forEach(removeRoute)
+        updateAliases(keys) { route, _ in
+            route.stale = true
+            if route.refusedAt == 0 { route.askFirst = nil }
+        }
     }
 
     /// Marks the routes of `keys` stale after a primary answered a wait or a
@@ -1474,14 +1485,29 @@ final class PollRouter: Sendable {
     /// partition, so every view floor stays, and each next lookup asks the
     /// primary of its route first.
     func mayHaveMoved(_ keys: [RouteKey]) {
+        updateAliases(keys) { route, replica in
+            if route.refusedAt == 0 { route.askFirst = replica }
+        }
+    }
+
+    private func updateAliases(_ keys: [RouteKey], update: (inout Route, UInt8) -> Void) {
+        guard !keys.isEmpty else { return }
         state.withLockedValue { state in
+            var primaries: [ProgressKey: UInt8] = [:]
+            primaries.reserveCapacity(keys.count)
             for key in keys {
-                guard let route = state.routes[key] else {
-                    continue
-                }
-                for alias in Self.aliases(of: route, partitionID: key.partitionID, in: state) {
-                    state.routes[alias]?.askFirst = route.primaryReplica
-                }
+                guard let route = state.routes[key] else { continue }
+                primaries[ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)] = route.primaryReplica
+            }
+            guard !primaries.isEmpty else { return }
+            let aliases = state.routes.compactMap { key, route -> (RouteKey, UInt8)? in
+                let history = ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)
+                return primaries[history].map { (key, $0) }
+            }
+            for (key, primary) in aliases {
+                guard var route = state.routes[key] else { continue }
+                update(&route, primary)
+                state.routes[key] = route
             }
         }
     }

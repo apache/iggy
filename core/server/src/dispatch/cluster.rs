@@ -721,20 +721,20 @@ fn operation_groups(
     now: Instant,
 ) -> (Vec<WireOperationGroup>, Option<u64>) {
     let cluster = &inner.cluster;
-    let report_for = |namespace: u64| {
-        directory
+    let progress = |namespace: u64, incarnation: Option<u64>, movement| {
+        let report = directory
             .progress_after(namespace.checked_sub(1), 1)
             .0
             .into_iter()
             .find(|progress| progress.report.namespace == namespace)
-    };
-    let progress = |namespace, movement| {
-        WireOperationGroup::Partition(group_progress(
-            namespace,
-            report_for(namespace),
-            movement,
-            now,
-        ))
+            .filter(|progress| {
+                incarnation.is_none_or(|revision| progress.report.created_revision == revision)
+            });
+        let mut progress = group_progress(namespace, report, movement, now);
+        if let Some(revision) = incarnation {
+            progress.created_revision = revision;
+        }
+        progress
     };
     let moving = |namespace: u64| {
         cluster
@@ -763,7 +763,13 @@ fn operation_groups(
         SelectedOperation::Move(movement) => {
             let groups = after
                 .is_none_or(|after| movement.namespace > after)
-                .then(|| progress(movement.namespace, group_movement(movement)))
+                .then(|| {
+                    WireOperationGroup::Partition(progress(
+                        movement.namespace,
+                        Some(movement.partition_incarnation),
+                        group_movement(movement),
+                    ))
+                })
                 .into_iter()
                 .take(limit)
                 .collect();
@@ -773,7 +779,12 @@ fn operation_groups(
             let (page, next) = placement_groups_page(inner, record, after, limit);
             let groups = page
                 .into_iter()
-                .map(|(namespace, movement)| progress(namespace, movement))
+                .map(|(namespace, movement)| {
+                    let incarnation = cluster
+                        .move_record(movement.operation_id)
+                        .map(|record| record.partition_incarnation);
+                    WireOperationGroup::Partition(progress(namespace, incarnation, movement))
+                })
                 .collect();
             (groups, next)
         }
@@ -789,14 +800,12 @@ fn operation_groups(
                 .take(limit)
                 .map(|(key, group)| {
                     last = Some(key.namespace);
-                    let report = report_for(key.namespace)
-                        .filter(|progress| progress.report.created_revision == key.incarnation);
-                    let progress = ClusterGroupProgressResponse {
-                        created_revision: key.incarnation,
-                        ..group_progress(key.namespace, report, WireGroupMovement::NONE, now)
-                    };
                     WireOperationGroup::Activation {
-                        progress,
+                        progress: progress(
+                            key.namespace,
+                            Some(key.incarnation),
+                            WireGroupMovement::NONE,
+                        ),
                         barrier_op: group.barrier.map_or(0, |barrier| barrier.op),
                         crossed: group.all_crossed(),
                     }
@@ -990,18 +999,77 @@ mod tests {
     use super::*;
     use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};
     use iggy_binary_protocol::primitives::cluster::WireGroupMovePhase;
+    use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
     use iggy_binary_protocol::requests::cluster::{
         ManageClusterRequest, ManageClusterResolvedRequest, WireAdmitNode, WireClusterAction,
     };
     use iggy_binary_protocol::responses::cluster::WireMetadataTransitionStatus;
     use iggy_binary_protocol::version::{IGGY_PROTOCOL_VERSION, pack_protocol_version};
-    use iggy_common::{IggyTimestamp, JoinGrantSecret};
+    use iggy_common::{Durability, IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
     use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
+    use metadata::stm::stream::Streams;
+    use server_common::sharding::IggyNamespace;
     use std::sync::atomic::AtomicU8;
 
     const VIEW: u32 = 4;
     const NOW_US: u64 = 1_000_000;
+
+    #[test]
+    fn given_a_reused_namespace_when_reading_an_old_move_should_ignore_the_new_partition_report() {
+        let streams = Streams::default();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        streams.seed_namespace_on(namespace, namespace.inner(), 0, Durability::Persisted, &[0]);
+        streams.seed_partition_move(namespace, 0b11, &[1], 10);
+        let mut inner = streams.read(Clone::clone);
+        let movement = inner.cluster.moves.values_mut().next().unwrap();
+        movement.phase = MovePhase::Abandoned;
+        let revision = movement.partition_incarnation;
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(movement.operation_id),
+            page: WirePageQuery::default(),
+        };
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let evidence = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Primary, &[], now);
+        let read = || {
+            let response =
+                operation_response(&inner, &evidence, &directory, &request, None, (NOW_US, now))
+                    .unwrap();
+            let [WireOperationGroup::Partition(progress)] = response.groups.items.as_slice() else {
+                panic!("expected one partition");
+            };
+            assert_eq!(progress.created_revision, revision);
+            assert_eq!(progress.movement.phase, WireGroupMovePhase::Abandoned);
+            (
+                progress.view,
+                progress.commit,
+                progress.age_us,
+                progress.stale,
+            )
+        };
+        assert_eq!(read(), (0, 0, NO_ANSWER_AGE, true));
+        for created_revision in [revision, revision + 1] {
+            let report = PartitionStatusEntry {
+                namespace: namespace.inner(),
+                created_revision,
+                configuration_epoch: 0,
+                view: VIEW,
+                commit: 42,
+                current_offset: 1,
+                messages_count: 2,
+                size_bytes: 32,
+                segments_count: 1,
+                in_sync_nodes: 1,
+            };
+            assert_eq!(directory.record([report], now), [report]);
+            if created_revision == revision {
+                assert_eq!(read(), (VIEW, 42, 0, false));
+            } else {
+                assert_eq!(read(), (0, 0, NO_ANSWER_AGE, true));
+            }
+        }
+    }
 
     #[test]
     fn given_owner_activation_evidence_when_reading_status_should_name_its_required_disk() {

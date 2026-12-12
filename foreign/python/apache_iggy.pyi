@@ -2705,12 +2705,11 @@ class IggyClient:
         """
     def get_cluster_members_page(
         self,
-        after: builtins.str | None = None,
-        limit: builtins.int | None = None,
-        descending: builtins.bool = False,
         *,
-        cursor: builtins.str | None = None,
         order: PageOrder | None = None,
+        descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
     ) -> collections.abc.Awaitable[ClusterMembers]:
         r"""
         Read one page of cluster members in node id order with observer evidence.
@@ -2718,16 +2717,15 @@ class IggyClient:
         Requires root or the global `manage_servers` permission.
 
         Args:
-            after: Cursor from a previous page's `next` attribute, or `None` for the first page.
+            order: Order by node ID.
+            descending: Walk in descending node ID order when `True`.
             limit: Maximum members per page, or `None` for the server default.
-            descending: Walk in descending node id order when `True`.
-            cursor: Alias for `after`. Do not pass both.
+            cursor: The previous page's `next` value, or `None` for the first page.
 
         Returns:
             An awaitable that resolves to `ClusterMembers`.
 
         Raises:
-            ValueError: If both `after` and `cursor` are provided.
             IggyError: If the query is invalid or the request fails.
         """
     def get_cluster_operation(
@@ -2735,12 +2733,11 @@ class IggyClient:
         selector_kind: ClusterOperationSelector | builtins.str | None = None,
         operation_id: builtins.int | None = None,
         request_id: builtins.str | None = None,
-        after: builtins.str | None = None,
-        limit: builtins.int | None = None,
         *,
-        cursor: builtins.str | None = None,
         order: PageOrder | None = None,
         descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
     ) -> collections.abc.Awaitable[ClusterOperation]:
         r"""
         Read one cluster operation with one page of its partition group progress.
@@ -2752,9 +2749,10 @@ class IggyClient:
                 or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
             operation_id: Numeric operation id when selecting by operation.
             request_id: 32-hex-character request id when selecting by request.
-            after: Cursor from a previous operation page's `next` attribute, or `None`.
+            order: Order by group namespace ID.
+            descending: Must be `False` for group progress.
             limit: Maximum group progress entries per page, or `None` for the server default.
-            cursor: Alias for `after`. Do not pass both.
+            cursor: The previous operation page's `next` value, or `None` for the first page.
 
         Returns:
             An awaitable that resolves to `ClusterOperation`.

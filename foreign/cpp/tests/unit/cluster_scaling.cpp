@@ -69,3 +69,15 @@ TEST(ClusterScaling, PreservesOrderedVotersAndFullWidthIds) {
     const auto cancellation = iggy::CancelClusterAdmission{request, revision, 1ULL << 63}.ToFfi();
     EXPECT_EQ(cancellation.operation_id, 1ULL << 63);
 }
+
+TEST(ClusterScaling, SelectsOperationsByActiveIdOrRequest) {
+    const auto active = iggy::ClusterOperationSelector::Active().ToFfi();
+    EXPECT_EQ(std::string(active.kind), "active");
+    const auto operation = iggy::ClusterOperationSelector::Operation(1ULL << 63).ToFfi();
+    EXPECT_EQ(std::string(operation.kind), "operation");
+    EXPECT_EQ(operation.operation_id, 1ULL << 63);
+    const auto id      = iggy::GenerateClusterRequestId();
+    const auto request = iggy::ClusterOperationSelector::Request(id).ToFfi();
+    EXPECT_EQ(std::string(request.kind), "request");
+    EXPECT_EQ(std::string(request.request_id), id);
+}

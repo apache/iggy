@@ -23,12 +23,15 @@ import org.apache.iggy.client.ConnectionInfo;
 import org.apache.iggy.client.async.tcp.PollRouter.Route;
 import org.apache.iggy.exception.IggyServerException;
 
+import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 final class PartitionRoutes {
     private static final int MAX_ROUTES = 4096;
-    private final Map<TargetKey, Route> routes = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<TargetKey, Group> routes = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<Group, Map<TargetKey, Route>> aliases = new HashMap<>();
 
     private volatile long refusals;
 
@@ -37,23 +40,30 @@ final class PartitionRoutes {
     }
 
     Route get(TargetKey key) {
-        return routes.get(key);
+        Group group = routes.get(key);
+        return group == null ? null : aliases.get(group).get(key);
     }
 
     void clear() {
         routes.clear();
+        aliases.clear();
     }
 
     void invalidateTopic(TargetKey topic) {
-        routes.replaceAll((key, route) -> key.startsWith(topic)
-                ? route.markedStale(route.minimumView(), route.refusedAt(), route.hint())
-                : route);
+        aliases.values()
+                .forEach(group -> group.replaceAll((key, route) -> key.startsWith(topic)
+                        ? route.markedStale(route.minimumView(), route.refusedAt(), route.hint())
+                        : route));
     }
 
     void markStale(TargetKey key, Route refused, boolean notPrimary, ConnectionInfo hint) {
         long fence = notPrimary ? ++refusals : 0;
-        routes.replaceAll((alias, route) -> {
-            if (!sameGroup(key, refused, alias, route) || route.comparePosition(refused) > 0) {
+        var group = aliases.get(Group.of(key, refused));
+        if (group == null) {
+            return;
+        }
+        group.replaceAll((alias, route) -> {
+            if (route.comparePosition(refused) > 0) {
                 return route;
             }
             if (notPrimary) {
@@ -64,40 +74,46 @@ final class PartitionRoutes {
     }
 
     void put(TargetKey key, Route route, Map<TargetKey, Long> counts, long lookupFence, boolean direct) {
-        validatePosition(key, route, lookupFence, direct);
-        routes.replaceAll((alias, cached) ->
-                sameGroup(key, route, alias, cached) && (route.comparePosition(cached) > 0 || cached.refusedAt() != 0)
-                        ? route.markedStale(route.view(), 0, route.endpoint())
-                        : cached);
-        if (routes.size() >= MAX_ROUTES && !routes.containsKey(key)) {
-            var oldest = routes.keySet().iterator();
-            TargetKey evicted = oldest.next();
+        Group group = Group.of(key, route);
+        Group old = routes.get(key);
+        validatePosition(key, route, group, lookupFence, direct);
+        if (old != null && !old.equals(group)) {
+            removeAlias(key, old);
+        } else if (old == null && routes.size() >= MAX_ROUTES) {
+            var oldest = routes.entrySet().iterator();
+            var evicted = oldest.next();
+            removeAlias(evicted.getKey(), evicted.getValue());
+            counts.remove(evicted.getKey().topic());
             oldest.remove();
-            counts.remove(evicted.topic());
         }
-        routes.put(key, route);
+        var members = aliases.computeIfAbsent(group, ignored -> new HashMap<>());
+        members.replaceAll((alias, cached) -> route.comparePosition(cached) > 0 || cached.refusedAt() != 0
+                ? route.markedStale(route.view(), 0, route.endpoint())
+                : cached);
+        members.put(key, route);
+        routes.put(key, group);
     }
 
-    private static boolean sameGroup(TargetKey key, Route route, TargetKey alias, Route other) {
-        return key.samePartition(alias)
-                && other.generation() == route.generation()
-                && other.context().incarnation().equals(route.context().incarnation());
+    private void removeAlias(TargetKey key, Group group) {
+        var members = aliases.get(group);
+        members.remove(key);
+        if (members.isEmpty()) {
+            aliases.remove(group);
+        }
     }
 
-    private void validatePosition(TargetKey key, Route route, long lookupFence, boolean direct) {
-        Route previous = routes.get(key);
-        if (previous != null
-                && previous.generation() == route.generation()
-                && (previous.context().incarnation().compareTo(route.context().incarnation()) > 0
-                        || previous.context()
-                                        .metadataOp()
-                                        .compareTo(route.context().metadataOp())
-                                > 0)) {
-            throw new IggyServerException(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
+    private void validatePosition(TargetKey key, Route route, Group group, long lookupFence, boolean direct) {
+        Route previous = get(key);
+        if (previous != null && previous.generation() == route.generation()) {
+            int metadata =
+                    route.context().metadataOp().compareTo(previous.context().metadataOp());
+            boolean older = group.incarnation().compareTo(previous.context().incarnation()) < 0;
+            if (metadata < 0 || (older && (metadata == 0 || !key.usesName()))) {
+                throw new IggyServerException(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
+            }
         }
-        for (var entry : routes.entrySet()) {
-            Route alias = entry.getValue();
-            if (sameGroup(key, route, entry.getKey(), alias) && conflicts(route, alias, lookupFence, direct)) {
+        for (Route alias : aliases.getOrDefault(group, Map.of()).values()) {
+            if (conflicts(route, alias, lookupFence, direct)) {
                 throw new IggyServerException(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
             }
         }
@@ -118,5 +134,12 @@ final class PartitionRoutes {
                 || route.epoch().signum() == 0
                 || lookupFence < alias.refusedAt()
                 || route.context().metadataOp().compareTo(alias.context().metadataOp()) < 0;
+    }
+
+    private record Group(int partition, long generation, BigInteger incarnation) {
+        static Group of(TargetKey key, Route route) {
+            return new Group(
+                    key.partitionId(), route.generation(), route.context().incarnation());
+        }
     }
 }

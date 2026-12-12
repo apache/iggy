@@ -21,13 +21,13 @@ package org.apache.iggy.serde;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
+import org.apache.iggy.cluster.ClusterId;
 import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterNodeEndpoint;
 import org.apache.iggy.cluster.ClusterObservation;
 import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterRequestId;
-import org.apache.iggy.cluster.ClusterUid;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 
 import java.math.BigInteger;
@@ -41,58 +41,112 @@ public final class ClusterDeserializer {
     private static final BigInteger NO_ANSWER = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
     private static final int PLACEMENT_PROTOCOL = 12 << 10 | 4;
     private static final int ACTIVATION_PROTOCOL = 12 << 10 | 5;
-    private static final String[] CHOICES = {"cancel", "wait", "add_node", "restore_node"};
-    private static final String[] PHASES = {
-        "none", "planned", "staging", "cut_committed", "confirmed", "completed", "abandoned"
+    private static final ClusterOperation.Choice[] CHOICES = {
+        ClusterOperation.Choice.CANCEL,
+        ClusterOperation.Choice.WAIT,
+        ClusterOperation.Choice.ADD_NODE,
+        ClusterOperation.Choice.RESTORE_NODE
     };
-    private static final String[] KINDS = {
-        null,
-        "admission",
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        "partition_move",
-        "evacuation",
-        "redistribution",
-        "replacement",
-        "maintenance",
-        null,
-        null,
-        null,
-        "metadata_membership",
-        null,
-        "release_activation"
+    private static final ClusterOperation.GroupMovePhase[] PHASES = {
+        ClusterOperation.GroupMovePhase.NONE,
+        ClusterOperation.GroupMovePhase.PLANNED,
+        ClusterOperation.GroupMovePhase.STAGING,
+        ClusterOperation.GroupMovePhase.CUT_COMMITTED,
+        ClusterOperation.GroupMovePhase.CONFIRMED,
+        ClusterOperation.GroupMovePhase.COMPLETED,
+        ClusterOperation.GroupMovePhase.ABANDONED
     };
-    private static final String[] STATES = {
-        null, "pending", "bound", "cancelled", "expired", null, null, null, "in_progress", "completed", "abandoned"
+    private static final ClusterOperation.Kind[] KINDS = {
+        null,
+        ClusterOperation.Kind.ADMISSION,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        ClusterOperation.Kind.PARTITION_MOVE,
+        ClusterOperation.Kind.EVACUATION,
+        ClusterOperation.Kind.REDISTRIBUTION,
+        ClusterOperation.Kind.REPLACEMENT,
+        ClusterOperation.Kind.MAINTENANCE,
+        null,
+        null,
+        null,
+        ClusterOperation.Kind.METADATA_MEMBERSHIP,
+        null,
+        ClusterOperation.Kind.RELEASE_ACTIVATION
     };
-    private static final String[] BLOCKERS = {
-        "none",
-        "awaiting_joiner",
-        "expired",
+    private static final ClusterOperation.State[] STATES = {
+        null,
+        ClusterOperation.State.PENDING,
+        ClusterOperation.State.BOUND,
+        ClusterOperation.State.CANCELLED,
+        ClusterOperation.State.EXPIRED,
+        null,
+        null,
+        null,
+        ClusterOperation.State.IN_PROGRESS,
+        ClusterOperation.State.COMPLETED,
+        ClusterOperation.State.ABANDONED
+    };
+    private static final ClusterOperation.Blocker[] BLOCKERS = {
+        ClusterOperation.Blocker.NONE,
+        ClusterOperation.Blocker.AWAITING_JOINER,
+        ClusterOperation.Blocker.EXPIRED,
         null,
         null,
         null,
         null,
         null,
-        "no_eligible_destination",
-        "failure_budget",
-        "group_busy",
-        "awaiting_metadata_membership",
-        "awaiting_moves",
-        "storage_unknown",
-        "history_full",
-        "primary_duties",
-        "unavailable_voter",
-        "rack_loss",
-        "unique_repair_source",
-        "store_duty",
-        "configuration_epoch_exhausted"
+        ClusterOperation.Blocker.NO_ELIGIBLE_DESTINATION,
+        ClusterOperation.Blocker.FAILURE_BUDGET,
+        ClusterOperation.Blocker.GROUP_BUSY,
+        ClusterOperation.Blocker.AWAITING_METADATA_MEMBERSHIP,
+        ClusterOperation.Blocker.AWAITING_MOVES,
+        ClusterOperation.Blocker.STORAGE_UNKNOWN,
+        ClusterOperation.Blocker.HISTORY_FULL,
+        ClusterOperation.Blocker.PRIMARY_DUTIES,
+        ClusterOperation.Blocker.UNAVAILABLE_VOTER,
+        ClusterOperation.Blocker.RACK_LOSS,
+        ClusterOperation.Blocker.UNIQUE_REPAIR_SOURCE,
+        ClusterOperation.Blocker.STORE_DUTY,
+        ClusterOperation.Blocker.CONFIGURATION_EPOCH_EXHAUSTED
     };
 
+    private static final ClusterMembers.Intent[] INTENTS = {
+        null, ClusterMembers.Intent.VOTER, ClusterMembers.Intent.LEARNER
+    };
+    private static final ClusterMembers.CommittedRole[] ROLES = {
+        ClusterMembers.CommittedRole.NONE, ClusterMembers.CommittedRole.VOTER, ClusterMembers.CommittedRole.LEARNER
+    };
+    private static final ClusterMembers.Reachability[] REACHABILITY = {
+        ClusterMembers.Reachability.UNKNOWN,
+        ClusterMembers.Reachability.REACHABLE,
+        ClusterMembers.Reachability.UNREACHABLE
+    };
+    private static final ClusterObservation.Role[] OBSERVERS = {
+        ClusterObservation.Role.UNKNOWN,
+        ClusterObservation.Role.PRIMARY,
+        ClusterObservation.Role.BACKUP,
+        ClusterObservation.Role.LEARNER
+    };
+    private static final ClusterOperation.PlacementPhase[] PLACEMENT_PHASES = {
+        null,
+        ClusterOperation.PlacementPhase.AWAITING_METADATA_MEMBERSHIP,
+        ClusterOperation.PlacementPhase.MOVING,
+        ClusterOperation.PlacementPhase.COMPLETED,
+        ClusterOperation.PlacementPhase.CANCELLED,
+        ClusterOperation.PlacementPhase.MAINTAINING
+    };
+    private static final ClusterOperation.ActivationReason[] ACTIVATION_REASONS = {
+        null, ClusterOperation.ActivationReason.READINESS, ClusterOperation.ActivationReason.DURABLE_CROSSING
+    };
+    private static final ClusterOperation.StoreReason[] STORE_REASONS = {
+        ClusterOperation.StoreReason.NONE,
+        ClusterOperation.StoreReason.UNVERIFIED_ROOT,
+        ClusterOperation.StoreReason.UNREADABLE_SEGMENT
+    };
     private final ByteBuf data;
 
     private ClusterDeserializer(ByteBuf data) {
@@ -115,7 +169,7 @@ public final class ClusterDeserializer {
 
     private ClusterMembers readMembers() {
         check(data.readableBytes() >= 54);
-        ClusterUid clusterId = new ClusterUid(u128());
+        ClusterId clusterId = new ClusterId(u128());
         BigInteger revision = u64();
         var observation = observation();
         var active = Optional.of(u64()).filter(value -> value.signum() != 0);
@@ -134,41 +188,47 @@ public final class ClusterDeserializer {
                 data.readUnsignedShortLE(),
                 data.readUnsignedShortLE());
         Optional<String> rack = optionalName();
-        String intent = tag(null, "voter", "learner");
-        String role = tag("none", "voter", "learner");
+        var intent = tag(INTENTS);
+        var role = tag(ROLES);
         String storage = storage();
         var observed = new ClusterMembers.Observation(
-                tag("unknown", "reachable", "unreachable"),
-                flag(),
-                Optional.of(u64()).filter(age -> !age.equals(NO_ANSWER)));
+                tag(REACHABILITY), flag(), Optional.of(u64()).filter(age -> !age.equals(NO_ANSWER)));
         return new ClusterMembers.Member(nodeId, endpoint, rack, intent, role, storage, observed);
     }
 
     private ClusterObservation observation() {
-        return new ClusterObservation(
-                data.readUnsignedIntLE(), u64(), node(), tag("unknown", "primary", "backup", "learner"), u64());
+        return new ClusterObservation(data.readUnsignedIntLE(), u64(), node(), tag(OBSERVERS), u64());
     }
 
     private ClusterOperation readOperation(int protocol) {
         try {
             BigInteger operationId = u64();
             ClusterRequestId requestId = new ClusterRequestId(u128());
-            String kind = tag(KINDS);
-            String state = tag(STATES);
+            var kind = tag(KINDS);
+            var state = tag(STATES);
             var revision = u64();
             int nodeId = node();
             var createdAt = u64();
             var expiresAt = u64();
             var updatedOp = u64();
             var boundIncarnation = storage();
-            String blocker = tag(BLOCKERS);
+            var blocker = tag(BLOCKERS);
             var observation = observation();
             boolean extended = protocol >= PLACEMENT_PROTOCOL;
-            boolean activating = "release_activation".equals(kind);
+            boolean activating = kind == ClusterOperation.Kind.RELEASE_ACTIVATION;
             if (!extended) {
-                check("admission".equals(kind)
-                        && List.of("pending", "bound", "cancelled", "expired").contains(state)
-                        && List.of("none", "awaiting_joiner", "expired").contains(blocker));
+                check(kind == ClusterOperation.Kind.ADMISSION
+                        && List.of(
+                                        ClusterOperation.State.PENDING,
+                                        ClusterOperation.State.BOUND,
+                                        ClusterOperation.State.CANCELLED,
+                                        ClusterOperation.State.EXPIRED)
+                                .contains(state)
+                        && List.of(
+                                        ClusterOperation.Blocker.NONE,
+                                        ClusterOperation.Blocker.AWAITING_JOINER,
+                                        ClusterOperation.Blocker.EXPIRED)
+                                .contains(blocker));
             }
             check(!activating || protocol >= ACTIVATION_PROTOCOL);
             return new ClusterOperation(
@@ -195,7 +255,7 @@ public final class ClusterDeserializer {
 
     private ClusterOperation.Placement placement() {
         return new ClusterOperation.Placement(
-                tag(null, "awaiting_metadata_membership", "moving", "completed", "cancelled", "maintaining"),
+                tag(PLACEMENT_PHASES),
                 u64(),
                 nodes(),
                 nodes(),
@@ -218,10 +278,10 @@ public final class ClusterDeserializer {
         return present ? Optional.of(group) : Optional.empty();
     }
 
-    private List<String> choices() {
+    private List<ClusterOperation.Choice> choices() {
         int flags = data.readUnsignedByte();
         check((flags >>> CHOICES.length) == 0);
-        List<String> choices = new ArrayList<>();
+        List<ClusterOperation.Choice> choices = new ArrayList<>();
         for (int bit = 0; bit < CHOICES.length; bit++) {
             if ((flags & (1 << bit)) != 0) {
                 choices.add(CHOICES[bit]);
@@ -248,8 +308,8 @@ public final class ClusterDeserializer {
     }
 
     private ClusterOperation.Metadata metadata() {
-        String phase = tag(PHASES);
-        check(!"none".equals(phase));
+        var phase = tag(PHASES);
+        check(phase != ClusterOperation.GroupMovePhase.NONE);
         return new ClusterOperation.Metadata(phase, u64(), nodes(), nodes(), node(), nodes(), u64(), u64());
     }
 
@@ -274,8 +334,8 @@ public final class ClusterDeserializer {
     }
 
     private ClusterOperation.ActivationBlocker activationBlocker() {
-        var blocker = new ClusterOperation.ActivationBlocker(
-                tag(null, "readiness", "durable_crossing"), u64(), u64(), u64(), node(), storage());
+        var blocker =
+                new ClusterOperation.ActivationBlocker(tag(ACTIVATION_REASONS), u64(), u64(), u64(), node(), storage());
         check(!blocker.storageIncarnation().equals("0".repeat(32)));
         return blocker;
     }
@@ -300,7 +360,7 @@ public final class ClusterDeserializer {
     }
 
     private Optional<ClusterOperation.Movement> movement() {
-        String phase = tag(PHASES);
+        var phase = tag(PHASES);
         var movement = new ClusterOperation.Movement(
                 phase,
                 u64(),
@@ -314,16 +374,16 @@ public final class ClusterDeserializer {
                 nodes(),
                 nodes(),
                 storeBlocker());
-        return "none".equals(phase) ? Optional.empty() : Optional.of(movement);
+        return phase == ClusterOperation.GroupMovePhase.NONE ? Optional.empty() : Optional.of(movement);
     }
 
     private Optional<ClusterOperation.StoreBlocker> storeBlocker() {
         var node = optionalNode();
-        String reason = tag("none", "unverified_root", "unreadable_segment");
+        var reason = tag(STORE_REASONS);
         var offset = u64();
-        boolean segment = "unreadable_segment".equals(reason);
+        boolean segment = reason == ClusterOperation.StoreReason.UNREADABLE_SEGMENT;
         check(segment || offset.signum() == 0);
-        check(node.isEmpty() == "none".equals(reason));
+        check(node.isEmpty() == (reason == ClusterOperation.StoreReason.NONE));
         return node.map(slot ->
                 new ClusterOperation.StoreBlocker(slot, reason, segment ? Optional.of(offset) : Optional.empty()));
     }
@@ -386,7 +446,7 @@ public final class ClusterDeserializer {
         return value != 0;
     }
 
-    private String tag(String... values) {
+    private <T> T tag(T[] values) {
         int value = data.readUnsignedByte();
         check(value < values.length && values[value] != null);
         return values[value];

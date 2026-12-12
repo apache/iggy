@@ -150,6 +150,39 @@ func TestScalingEpochOrderingAndSessionFence(t *testing.T) {
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
 }
 
+func TestScalingReusedNamesRequireNewerMetadata(t *testing.T) {
+	number, err := iggcon.NewIdentifier(uint32(1))
+	require.NoError(t, err)
+	name, err := iggcon.NewIdentifier("events")
+	require.NoError(t, err)
+	for _, test := range []struct {
+		stream, topic iggcon.Identifier
+		named         bool
+	}{
+		{number, name, true},
+		{name, number, true},
+		{number, number, false},
+	} {
+		client, _ := newPipeClient(t)
+		topic, err := iggcon.MarshalIdentifiers(test.stream, test.topic)
+		require.NoError(t, err)
+		query := routeQuery(topic, 0)
+		accept := func(incarnation, metadata uint64) error {
+			_, err := client.acceptRoute(client.sessionFence, string(query), query,
+				iggcon.PartitionRoute{Incarnation: incarnation, MetadataOp: metadata, PartitionsCount: 1})
+			return err
+		}
+		require.NoError(t, accept(7, 9))
+		require.ErrorIs(t, accept(6, 9), ierror.ErrTransientNotAccepted)
+		if test.named {
+			require.NoError(t, accept(6, 10))
+			require.ErrorIs(t, accept(7, 9), ierror.ErrTransientNotAccepted)
+		} else {
+			require.ErrorIs(t, accept(6, 10), ierror.ErrTransientNotAccepted)
+		}
+	}
+}
+
 func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	client, peer := newPipeClient(t)
 	fence := client.sessionFence
@@ -201,6 +234,22 @@ func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	_, err = client.consumerRoute(context.Background(), query)
 	require.NoError(t, err)
 	require.Equal(t, 1, requestCount(server.recorded(), command.GetPartitionEpochRouteCode))
+	client.polls.invalidate(fresh, true)
+	stream, _, _ := groupConsumer(t)
+	name, err := iggcon.NewIdentifier("orders")
+	require.NoError(t, err)
+	topic, err := iggcon.MarshalIdentifiers(stream, name)
+	require.NoError(t, err)
+	alias := routeQuery(topic, 0)
+	require.NotEqual(t, query, alias)
+	candidate.MetadataOp = fresh.context.MetadataOp
+	_, err = client.acceptLookup(fence, string(alias), alias, candidate, latest)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	confirmed, err := client.consumerRoute(context.Background(), alias)
+	require.NoError(t, err)
+	require.Equal(t, fresh.key, confirmed.key)
+	require.Equal(t, fresh.context, confirmed.context)
+	require.Equal(t, 2, requestCount(server.recorded(), command.GetPartitionEpochRouteCode))
 	candidate.View = 3
 	candidate.PrimaryReplica = 2
 	candidate.MetadataOp = 24

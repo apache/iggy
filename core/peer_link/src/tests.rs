@@ -28,6 +28,7 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
+use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::bind_session::BindSessionRequest;
 use iggy_binary_protocol::responses::messages::fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
@@ -664,6 +665,27 @@ async fn given_a_peer_that_is_down_when_it_comes_back_should_connect_after_the_b
 }
 
 #[compio::test]
+async fn given_unresolved_targets_when_fetching_should_refresh_the_roster_once_per_fetch() {
+    let peer = FakePeer::start(|request| {
+        (request.code == GET_PARTITION_EPOCH_ROUTE_CODE)
+            .then_some(Answer::Status(IggyError::NotPrimary))
+    })
+    .await;
+    let link = link_to(&peer);
+    let request = fetch_of(&[(0, 0), (1, 0), (2, 0)]);
+    for expected in 1..=2 {
+        let sections = link.fetch(&request).await.unwrap();
+        assert_eq!(sections.len(), request.targets.len());
+        assert!(
+            sections
+                .iter()
+                .all(|section| matches!(section.status, Err(LinkError::NotPrimary)))
+        );
+        assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), expected);
+    }
+}
+
+#[compio::test]
 async fn given_a_moved_primary_when_it_refuses_once_should_reconfirm_the_same_epoch_and_view() {
     let addresses = Rc::new(RefCell::new(Vec::new()));
     let node = |replica: u8| {
@@ -697,6 +719,49 @@ async fn given_a_moved_primary_when_it_refuses_once_should_reconfirm_the_same_ep
     assert_eq!(answer, Text(vec![1]));
     assert_eq!(second.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
     assert_eq!(second.with_code(GET_CONSUMER_OFFSET_CODE).len(), 2);
+}
+
+#[compio::test]
+async fn given_an_unknown_primary_after_retries_when_the_roster_stalls_should_keep_the_original_deadline()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let listed = Rc::clone(&addresses);
+    let view = Cell::new(0);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE if view.get() == 0 => {
+            Some(Answer::Payload(roster(&listed.borrow(), 0)))
+        }
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Silent),
+        GET_PARTITION_EPOCH_ROUTE_CODE => {
+            view.set(view.get() + 1);
+            Some(route(view.get(), if view.get() > 5 { 2 } else { 0 }))
+        }
+        GET_CONSUMER_OFFSET_CODE => Some(Answer::Status(IggyError::NotPrimary)),
+        _ => None,
+    })
+    .await;
+    let backup = FakePeer::start(|_| None).await;
+    addresses
+        .borrow_mut()
+        .extend([peer.address, backup.address]);
+    let mut settings = settings(vec![peer.address]);
+    settings.request_timeout = Duration::from_secs(1);
+    let link = PeerLink::new(settings).unwrap();
+    link.connect().await.unwrap();
+    let target = PartitionTarget {
+        key: partition(0),
+        incarnation: None,
+        owner_generation: 0,
+    };
+    let result = compio::time::timeout(
+        Duration::from_millis(1400),
+        link.send_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask")),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(LinkError::NotPrimary)));
+    assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), 2);
+    assert!(backup.with_code(GET_CLUSTER_METADATA_CODE).is_empty());
 }
 
 #[compio::test]
@@ -935,6 +1000,38 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
 }
 
 #[compio::test]
+async fn given_a_roster_with_reassigned_ids_when_refreshed_should_close_only_the_changed_connections()
+ {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let leader = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&roster_of.borrow(), 0))),
+        _ => echo_streams(request),
+    })
+    .await;
+    let first = FakePeer::start(echo_streams).await;
+    let second = FakePeer::start(echo_streams).await;
+    listed
+        .borrow_mut()
+        .extend([leader.address, first.address, second.address]);
+    let link = link_to(&leader);
+    let replies = link
+        .call_each_node::<_, Text>(GET_STREAMS_CODE, |_| text("ask"))
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 3);
+    assert!(replies.iter().all(|(_, reply)| reply.is_ok()));
+    assert!(link.nodes().iter().all(|node| node.is_connected));
+    listed.borrow_mut().swap(1, 2);
+    link.refresh_nodes().await.unwrap();
+    let nodes = link.nodes();
+    assert!(nodes[0].is_connected);
+    assert_eq!(nodes[1].replica_id, Some(2));
+    assert_eq!(nodes[2].replica_id, Some(1));
+    assert!(nodes[1..].iter().all(|node| !node.is_connected));
+}
+
+#[compio::test]
 async fn given_a_roster_that_drops_or_moves_a_node_when_refreshed_should_forget_its_old_address() {
     let listed = Rc::new(RefCell::new(Vec::new()));
     let roster_of = Rc::clone(&listed);
@@ -1022,6 +1119,62 @@ async fn given_a_cut_batch_when_fetched_should_decode_each_record_and_join_the_p
         Err(LinkError::NotPrimary)
     ));
     assert_eq!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 3);
+}
+
+#[compio::test]
+async fn given_a_refused_fetch_when_the_session_changes_before_all_replies_should_keep_the_new_route()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let listed = Rc::clone(&addresses);
+    let first = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+        GET_PARTITION_EPOCH_ROUTE_CODE => {
+            let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+            Some(route(1, u8::try_from(query.partition_id).unwrap()))
+        }
+        FETCH_MESSAGES_CODE => Some(fetch_reply(vec![section(
+            0,
+            IggyError::NotPrimary.as_code(),
+            0,
+            0,
+            &[],
+        )])),
+        GET_STREAMS_CODE if request.header.session == 100 => {
+            Some(Answer::Evict(EvictionReason::NoSession))
+        }
+        _ => echo_streams(request),
+    })
+    .await;
+    let second =
+        FakePeer::start(|request| (request.code == FETCH_MESSAGES_CODE).then_some(Answer::Silent))
+            .await;
+    addresses
+        .borrow_mut()
+        .extend([first.address, second.address]);
+    let link = link_to(&first);
+    let request = fetch_of(&[(0, 0), (1, 0)]);
+    let (result, ()) = futures::join!(link.fetch(&request), async {
+        compio::time::timeout(Duration::from_secs(1), async {
+            while first.with_code(FETCH_MESSAGES_CODE).is_empty()
+                || second.with_code(FETCH_MESSAGES_CODE).is_empty()
+            {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let session = link.session().unwrap();
+        link.send(GET_STREAMS_CODE, &text("ask")).await.unwrap();
+        assert_ne!(link.session(), Some(session));
+        link.partition_route(&partition(0)).await.unwrap();
+        addresses.borrow_mut().truncate(1);
+        link.refresh_nodes().await.unwrap();
+    });
+    let fetched = result.unwrap();
+    assert!(matches!(fetched[0].status, Err(LinkError::NotPrimary)));
+    assert!(matches!(fetched[1].status, Err(LinkError::ConnectionLost)));
+    link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!(first.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 3);
 }
 
 #[compio::test]

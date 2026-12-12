@@ -1152,7 +1152,9 @@ public sealed partial class TcpMessageStream
                 _partitionRoutes.TryGetValue(key, out previous);
                 if (route.MetadataOp < _metadataWatermark
                     || previous is not null && (route.MetadataOp < previous.Route.MetadataOp
-                        || route.Incarnation < previous.Route.Incarnation))
+                        || route.Incarnation < previous.Route.Incarnation
+                        && (route.MetadataOp == previous.Route.MetadataOp
+                            || key.StreamId.Kind == IdKind.Numeric && key.TopicId.Kind == IdKind.Numeric)))
                 {
                     continue;
                 }

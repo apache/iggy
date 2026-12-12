@@ -25,7 +25,7 @@
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_common::wire_conversions::identifier_to_wire;
-use iggy_common::{Identifier, IggyError};
+use iggy_common::{IdKind, Identifier, IggyError};
 use std::collections::{BTreeMap, HashMap};
 
 use super::PartitionTarget;
@@ -147,12 +147,16 @@ impl RouteCache {
 
     /// The replica that the next lookup of `key` asks first, if a refusal
     /// or a failure named one.
-    pub(crate) fn ask_first(&self, key: &PartitionKey) -> Option<u8> {
-        self.entry(key).and_then(|entry| entry.ask_first)
+    pub(crate) fn ask_first(&self, key: &PartitionKey, fence: u64) -> Option<u8> {
+        self.entry(key)
+            .filter(|entry| entry.fence == fence)
+            .and_then(|entry| entry.ask_first)
     }
 
-    pub(crate) fn refusal(&self, key: &PartitionKey) -> Option<u64> {
-        self.entry(key).and_then(|entry| entry.refusal)
+    pub(crate) fn refusal(&self, key: &PartitionKey, fence: u64) -> Option<u64> {
+        self.entry(key)
+            .filter(|entry| entry.fence == fence)
+            .and_then(|entry| entry.refusal)
     }
 
     /// Takes a lookup answer for `key`, unless it is older than the cached
@@ -169,17 +173,22 @@ impl RouteCache {
     ) -> Option<PartitionEpochRouteResponse> {
         let mut route = answer;
         if let Some(cached) = self.entry(key) {
+            if fence < cached.fence || (fence != cached.fence && confirmation.is_some()) {
+                return None;
+            }
             let cached_route = cached.route;
             if route.incarnation == cached_route.incarnation {
                 let answered = (route.configuration_epoch, route.view);
-                let newer = answered >= cached.floor
-                    && (answered > (cached_route.configuration_epoch, cached_route.view)
-                        || route.primary_replica == cached_route.primary_replica);
+                let position = (cached_route.configuration_epoch, cached_route.view);
+                let newer = (fence != cached.fence || answered >= cached.floor)
+                    && (answered > position
+                        || (answered == position
+                            && route.primary_replica == cached_route.primary_replica));
                 let confirmed = confirmation.is_some()
                     && confirmation == cached.refusal
                     && cached.fence == fence
                     && route.metadata_op >= cached_route.metadata_op
-                    && answered == (cached_route.configuration_epoch, cached_route.view)
+                    && answered == position
                     && route.primary_replica == cached_route.primary_replica
                     && cached.floor == (route.configuration_epoch, route.view.saturating_add(1));
                 if !newer && !confirmed {
@@ -189,8 +198,11 @@ impl RouteCache {
                     route.metadata_op = cached_route.metadata_op;
                     route.partitions_count = cached_route.partitions_count;
                 }
-            } else if route.incarnation < cached_route.incarnation
-                || route.metadata_op < cached_route.metadata_op
+            } else if route.metadata_op < cached_route.metadata_op
+                || (route.incarnation < cached_route.incarnation
+                    && (route.metadata_op == cached_route.metadata_op
+                        || (key.stream_id.kind == IdKind::Numeric
+                            && key.topic_id.kind == IdKind::Numeric)))
             {
                 return None;
             }
@@ -226,7 +238,10 @@ impl RouteCache {
     /// Marks the history of `route` stale after the history changed or the
     /// owner moved. The next lookup starts at the metadata primary.
     pub(crate) fn invalidate(&mut self, route: &PartitionEpochRouteResponse, partition_id: u32) {
-        self.mark_stale(route, partition_id, |entry| entry.ask_first = None);
+        self.update_aliases(route, partition_id, |entry| {
+            entry.stale = true;
+            entry.ask_first = None;
+        });
     }
 
     /// Marks the history of `route` stale after `replica` refused or failed
@@ -237,7 +252,8 @@ impl RouteCache {
         partition_id: u32,
         replica: u8,
     ) {
-        self.mark_stale(route, partition_id, |entry| {
+        self.update_aliases(route, partition_id, |entry| {
+            entry.stale = true;
             entry.ask_first = Some(replica.wrapping_add(1));
         });
     }
@@ -251,19 +267,29 @@ impl RouteCache {
         route: &PartitionEpochRouteResponse,
         partition_id: u32,
         replica: u8,
+        fence: u64,
     ) {
         let floor = (route.configuration_epoch, route.view.saturating_add(1));
         self.refusals += 1;
         let refusal = self.refusals;
-        self.mark_stale(route, partition_id, |entry| {
-            if route.configuration_epoch != 0
-                && route.configuration_epoch == entry.route.configuration_epoch
-                && route.view == entry.route.view
-                && entry.route.primary_replica == replica
+        self.update_aliases(route, partition_id, |entry| {
+            if entry.fence > fence
+                || (entry.route.configuration_epoch, entry.route.view)
+                    > (route.configuration_epoch, route.view)
             {
-                entry.refusal = Some(refusal);
+                return;
             }
-            entry.floor = entry.floor.max(floor);
+            if route.metadata_op >= entry.route.metadata_op {
+                entry.route = *route;
+            } else {
+                entry.route.configuration_epoch = route.configuration_epoch;
+                entry.route.view = route.view;
+                entry.route.primary_replica = route.primary_replica;
+            }
+            entry.stale = true;
+            entry.fence = fence;
+            entry.refusal = (route.configuration_epoch != 0).then_some(refusal);
+            entry.floor = floor;
             entry.ask_first = Some(replica);
         });
     }
@@ -282,7 +308,8 @@ impl RouteCache {
             let Some(route) = self.route_of(stream_id, topic_id, partition_id) else {
                 continue;
             };
-            self.mark_stale(&route, partition_id, |entry| {
+            self.update_aliases(&route, partition_id, |entry| {
+                entry.stale = true;
                 entry.ask_first = Some(route.primary_replica);
             });
         }
@@ -303,7 +330,7 @@ impl RouteCache {
     }
 
     /// Every spelling of one partition history shares its staleness.
-    fn mark_stale(
+    fn update_aliases(
         &mut self,
         route: &PartitionEpochRouteResponse,
         partition_id: u32,
@@ -316,7 +343,6 @@ impl RouteCache {
             .filter_map(|routes| routes.get_mut(&partition_id));
         for entry in partitions {
             if entry.route.incarnation == route.incarnation {
-                entry.stale = true;
                 update(entry);
             }
         }
@@ -490,14 +516,14 @@ mod tests {
         let (mut cache, route) = cached(5, 2);
         let partition = key(PARTITION_ID);
 
-        cache.not_primary(&route, PARTITION_ID, 2);
+        cache.not_primary(&route, PARTITION_ID, 2, FENCE);
 
-        assert_eq!(cache.ask_first(&partition), Some(2));
+        assert_eq!(cache.ask_first(&partition, FENCE), Some(2));
         let same_view = answer(INCARNATION, METADATA_OP, 5, 2);
         assert_eq!(cache.merge(&partition, same_view, FENCE), None);
         let next_view = answer(INCARNATION, METADATA_OP, 6, 0);
         assert!(cache.merge(&partition, next_view, FENCE).is_some());
-        assert_eq!(cache.ask_first(&partition), None);
+        assert_eq!(cache.ask_first(&partition, FENCE), None);
     }
 
     /// A sealed source keeps running view changes after its cut, so its
@@ -549,7 +575,7 @@ mod tests {
         let target = epoch_answer(1, 3, 2);
         cache.merge(&partition, target, FENCE).unwrap();
 
-        cache.not_primary(&target, PARTITION_ID, 2);
+        cache.not_primary(&target, PARTITION_ID, 2, FENCE);
 
         for refused in [epoch_answer(0, 9, 0), target] {
             assert_eq!(cache.merge(&partition, refused, FENCE), None, "{refused:?}");
@@ -565,12 +591,12 @@ mod tests {
         let mut cache = RouteCache::default();
         let target = epoch_answer(1, 2, 2);
         cache.merge(&partition, target, FENCE).unwrap();
-        let before = cache.refusal(&partition);
-        cache.not_primary(&target, PARTITION_ID, 2);
-        let first = cache.refusal(&partition).unwrap();
+        let before = cache.refusal(&partition, FENCE);
+        cache.not_primary(&target, PARTITION_ID, 2, FENCE);
+        let first = cache.refusal(&partition, FENCE).unwrap();
         assert_eq!(cache.merge_lookup(&partition, target, FENCE, before), None);
-        cache.not_primary(&target, PARTITION_ID, 2);
-        let current = cache.refusal(&partition);
+        cache.not_primary(&target, PARTITION_ID, 2, FENCE);
+        let current = cache.refusal(&partition, FENCE);
         assert_eq!(
             cache.merge_lookup(&partition, target, FENCE, Some(first)),
             None
@@ -598,8 +624,80 @@ mod tests {
         assert_eq!(cache.merge(&partition, next, FENCE), Some(next));
         assert_eq!(cache.merge_lookup(&partition, target, FENCE, current), None);
         let (mut legacy, route) = cached(2, 2);
-        legacy.not_primary(&route, PARTITION_ID, 2);
-        assert_eq!(legacy.refusal(&partition), None);
+        legacy.not_primary(&route, PARTITION_ID, 2, FENCE);
+        assert_eq!(legacy.refusal(&partition, FENCE), None);
+    }
+
+    #[test]
+    fn given_a_reused_name_when_the_new_mapping_is_older_should_require_a_newer_metadata_op() {
+        let mut cache = RouteCache::default();
+        let numeric = key(PARTITION_ID);
+        let named = PartitionKey {
+            topic_id: Identifier::named("events").unwrap(),
+            ..numeric.clone()
+        };
+        let original = epoch_answer(1, 2, 2);
+        let renamed = answer(INCARNATION - 1, METADATA_OP + 1, 0, 0);
+        for alias in [&named, &numeric] {
+            cache.merge(alias, original, FENCE).unwrap();
+            assert_eq!(
+                cache.merge(alias, answer(INCARNATION - 1, METADATA_OP, 0, 0), FENCE),
+                None
+            );
+        }
+        assert_eq!(cache.merge(&named, renamed, FENCE), Some(renamed));
+        assert_eq!(cache.merge(&numeric, renamed, FENCE), None);
+        assert_eq!(cache.merge(&named, original, FENCE), None);
+    }
+
+    #[test]
+    fn given_a_refused_route_when_the_session_changes_should_only_keep_the_observed_position() {
+        let partition = key(PARTITION_ID);
+        let mut cache = RouteCache::default();
+        let route = epoch_answer(1, 2, 2);
+        cache.merge(&partition, route, FENCE).unwrap();
+        cache.not_primary(&route, PARTITION_ID, 2, FENCE);
+        let next = FENCE + 1;
+        assert_eq!(cache.refusal(&partition, next), None);
+        assert_eq!(cache.ask_first(&partition, next), None);
+        for stale in [
+            epoch_answer(0, 9, 2),
+            epoch_answer(1, 1, 2),
+            epoch_answer(1, 2, 1),
+        ] {
+            assert_eq!(cache.merge(&partition, stale, next), None);
+        }
+        assert_eq!(cache.merge(&partition, route, next), Some(route));
+        cache.not_primary(&route, PARTITION_ID, 2, FENCE);
+        assert_eq!(cache.merge(&partition, epoch_answer(2, 1, 1), FENCE), None);
+        assert_eq!(cache.usable(&partition, next, METADATA_OP), Some(route));
+    }
+
+    #[test]
+    fn given_an_older_alias_when_the_primary_refuses_should_confirm_the_moved_route_by_either_key()
+    {
+        let mut cache = RouteCache::default();
+        let numeric = key(PARTITION_ID);
+        let named = PartitionKey {
+            topic_id: Identifier::named("events").unwrap(),
+            ..key(PARTITION_ID)
+        };
+        let old = epoch_answer(0, 10, 0);
+        let moved = epoch_answer(1, 2, 2);
+        cache.merge(&named, old, FENCE).unwrap();
+        cache.merge(&numeric, moved, FENCE).unwrap();
+        cache.not_primary(&moved, PARTITION_ID, 2, FENCE);
+        let refusal = cache.refusal(&numeric, FENCE).unwrap();
+        for alias in [&named, &numeric] {
+            assert_eq!(cache.usable(alias, FENCE, METADATA_OP), None);
+            assert_eq!(cache.refusal(alias, FENCE), Some(refusal));
+            assert_eq!(cache.merge(alias, moved, FENCE), None);
+            assert_eq!(cache.merge_lookup(alias, old, FENCE, Some(refusal)), None);
+            assert_eq!(
+                cache.merge_lookup(alias, moved, FENCE, Some(refusal)),
+                Some(moved)
+            );
+        }
     }
 
     #[test]
@@ -620,11 +718,11 @@ mod tests {
 
         assert_eq!(cache.usable(&key(PARTITION_ID), FENCE, METADATA_OP), None);
         assert_eq!(cache.usable(&named, FENCE, METADATA_OP), None);
-        assert_eq!(cache.ask_first(&named), Some(3));
+        assert_eq!(cache.ask_first(&named, FENCE), Some(3));
         assert!(cache.usable(&neighbor, FENCE, METADATA_OP).is_some());
 
         cache.invalidate(&route, PARTITION_ID);
-        assert_eq!(cache.ask_first(&named), None);
+        assert_eq!(cache.ask_first(&named, FENCE), None);
     }
 
     #[test]

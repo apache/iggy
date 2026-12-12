@@ -244,6 +244,27 @@ func singleNodeHandler(t *testing.T, address func() string) func(int, int, reque
 	}
 }
 
+// listenLeaderAndFollower starts a leader and a follower. The follower
+// completes the sign-in (the server forwards the register to the primary) and
+// only then reports the leader elsewhere.
+func listenLeaderAndFollower(t *testing.T) (leader, follower *testListener) {
+	t.Helper()
+	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
+	follower = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.code() == uint32(command.BindSessionCode):
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 512)
+		default:
+			return replyFrame(vsr.OperationNonReplicated, nil)
+		}
+	})
+	return leader, follower
+}
+
 func TestConnect_SignsInAndThenSettlesLeadership(t *testing.T) {
 	var server *testListener
 	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
@@ -298,23 +319,7 @@ func TestConnect_SendsNothingWithoutAutoLogin(t *testing.T) {
 }
 
 func TestConnect_RedirectsToTheLeaderAfterSigningIn(t *testing.T) {
-	var leader *testListener
-	leader = listenVSR(t, nil, singleNodeHandler(t, func() string { return leader.address() }))
-
-	// The follower completes the sign-in (the server forwards the register to
-	// the primary) and only then reports the leader elsewhere.
-	follower := listenVSR(t, nil, func(_, _ int, read request) []byte {
-		switch {
-		case read.code() == uint32(command.BindSessionCode):
-			return bindReplyFrame(7, read.sessionID())
-		case read.code() == uint32(command.GetClusterMetadataCode):
-			return clusterMetadataFrame(t, 1, "127.0.0.1:1", leader.address())
-		case read.operation() == vsr.OperationRegister:
-			return registerReplyFrame(7, 512)
-		default:
-			return replyFrame(vsr.OperationNonReplicated, nil)
-		}
-	})
+	leader, follower := listenLeaderAndFollower(t)
 
 	client := newDialingClient(t, follower.address(),
 		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
@@ -333,6 +338,19 @@ func TestConnect_RedirectsToTheLeaderAfterSigningIn(t *testing.T) {
 	assert.True(t, client.session.Bound())
 	assert.Equal(t, uint64(512), client.session.SessionID(),
 		"the leader resumes the original session")
+}
+
+func TestLoginUser_ReportsTheLeaderOnReturnAndClosesCleanly(t *testing.T) {
+	leader, follower := listenLeaderAndFollower(t)
+
+	client := newDialingClient(t, follower.address())
+	require.NoError(t, client.Connect(context.Background()))
+	_, err := client.LoginUser(context.Background(), "iggy", "iggy")
+	require.NoError(t, err)
+
+	assert.Equal(t, leader.address(), client.GetConnectionInfo().ServerAddress)
+	require.Eventually(t, func() bool { return client.links.replica(1) != nil }, time.Second, time.Millisecond)
+	require.NoError(t, client.Close())
 }
 
 func TestConnect_KeepsTheConnectionWhenTheRosterHasOneNode(t *testing.T) {
@@ -372,15 +390,19 @@ func TestExchange_ResumesBeforeReplayingANonReplicatedRequest(t *testing.T) {
 
 	assert.Equal(t, 2, server.connections())
 	recorded := server.recorded()
-	require.Len(t, recorded, 5)
-
+	require.GreaterOrEqual(t, len(recorded), 5)
 	assert.Equal(t, uint32(command.PingCode), recorded[2].code(), "the dropped attempt")
 	assert.Equal(t, uint32(command.BindSessionCode), recorded[3].code(),
 		"the replay resumes before it repeats the request")
-	assert.Equal(t, uint32(command.PingCode), recorded[4].code())
-
-	assert.Equal(t, recorded[2].header, recorded[4].header)
-	assert.Equal(t, recorded[2].clientID(), recorded[4].clientID(),
+	afterBind := recorded[4:]
+	if afterBind[0].code() == uint32(command.GetClusterMetadataCode) {
+		afterBind = afterBind[1:]
+	}
+	require.Len(t, afterBind, 1)
+	replay := afterBind[0]
+	assert.Equal(t, uint32(command.PingCode), replay.code())
+	assert.Equal(t, recorded[2].header, replay.header)
+	assert.Equal(t, recorded[2].clientID(), replay.clientID(),
 		"a replacement connection preserves the client identity")
 	assert.Equal(t, uint64(128), client.session.SessionID())
 }

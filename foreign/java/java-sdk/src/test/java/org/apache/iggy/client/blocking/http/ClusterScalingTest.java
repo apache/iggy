@@ -23,6 +23,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.RustSources;
+import org.apache.iggy.cluster.ClusterId;
 import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterNodeEndpoint;
@@ -30,10 +31,9 @@ import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.cluster.ClusterRequestId;
-import org.apache.iggy.cluster.ClusterUid;
 import org.apache.iggy.cluster.JoinGrant;
 import org.apache.iggy.exception.IggyMalformedResponseException;
-import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.partition.PartitionRoute;
 import org.apache.iggy.serde.ClusterDeserializer;
 import org.apache.iggy.serde.ClusterSerializer;
@@ -70,7 +70,7 @@ class ClusterScalingTest {
         var grants = fixture.get("join_grant");
         byte[] secret = HexFormat.of().parseHex(grants.get("secret_hex").asString());
         for (var vector : grants.get("cases")) {
-            var id = ClusterUid.parse(vector.get("cluster_id_hex").asString());
+            var id = ClusterId.parse(vector.get("cluster_id_hex").asString());
             assertThat(JoinGrant.deriveJoinGrantVerifier(id, secret))
                     .isEqualTo(vector.get("verifier_hex").asString());
         }
@@ -168,9 +168,10 @@ class ClusterScalingTest {
         assertThat(mutation)
                 .isEqualTo(ObjectMapperFactory.getInstance()
                         .treeToValue(response.get("response_http_json"), ClusterMutation.class));
-        assertThatThrownBy(() -> new ClusterRequestId(BigInteger.ZERO)).isInstanceOf(IggyServerException.class);
+        assertThatThrownBy(() -> ClusterRequestId.parse("not-hex")).isInstanceOf(IggyValidationException.class);
+        assertThatThrownBy(() -> new ClusterRequestId(BigInteger.ZERO)).isInstanceOf(IggyValidationException.class);
         assertThatThrownBy(() -> new ClusterRequest.MaintainClusterNode(REQUEST, REVISION, 32))
-                .isInstanceOf(IggyServerException.class);
+                .isInstanceOf(IggyValidationException.class);
     }
 
     private static void mutation(String name, ClusterRequest request) {

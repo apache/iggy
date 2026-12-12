@@ -48,7 +48,7 @@ public final class JoinGrant {
         return secret;
     }
 
-    public static String deriveJoinGrantVerifier(ClusterUid clusterId, byte[] secret) {
+    public static String deriveJoinGrantVerifier(ClusterId clusterId, byte[] secret) {
         if (secret.length != 32) {
             throw new IggyInvalidArgumentException("A join grant secret must contain 32 bytes");
         }

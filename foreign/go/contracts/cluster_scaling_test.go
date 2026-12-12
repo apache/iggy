@@ -68,6 +68,30 @@ func vectorBytes(t *testing.T, value json.RawMessage) []byte {
 	return body
 }
 
+func TestScalingRejectsUnknownOperationTags(t *testing.T) {
+	fixture := scalingVectors(t)
+	for _, test := range []struct {
+		vector  string
+		offset  int
+		invalid byte
+		field   string
+	}{
+		{"evacuation_removed_0_12_5_hex", 172, 3, "node stop kind"},
+		{"activation_nonempty_0_12_5_hex", 266, 7, "movement phase"},
+	} {
+		t.Run(test.field, func(t *testing.T) {
+			data := vectorBytes(t, fixture.Operations[test.vector])
+			for _, tag := range []byte{test.invalid, math.MaxUint8} {
+				data[test.offset] = tag
+				op, err := binaryserialization.DeserializeClusterOperation(data, vsr.ProtocolVersion)
+				require.Nil(t, op)
+				require.ErrorIs(t, err, ierror.ErrInvalidFormat)
+				require.ErrorContains(t, err, test.field)
+			}
+		})
+	}
+}
+
 func TestScalingProtocolsAndRoutes(t *testing.T) {
 	fixture := scalingVectors(t)
 	require.Equal(t, fixture.Protocol.Min, vsr.ProtocolVersionMin)

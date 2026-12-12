@@ -83,18 +83,60 @@ class PartitionRoutesTest {
                 .isInstanceOf(IggyServerException.class);
     }
 
+    @Test
+    void acceptsAnOlderHistoryOnlyForRenamedKeysWithNewerMetadata() {
+        PartitionRoutes routes = new PartitionRoutes();
+        Map<TargetKey, Long> counts = new HashMap<>();
+        var numeric = TargetKey.of(new byte[] {1, 4, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0, 0, 0, 0, 0});
+        var namedTopic = TargetKey.of(new byte[] {1, 4, 1, 0, 0, 0, 2, 1, 'a', 0, 0, 0, 0});
+        var namedStream = TargetKey.of(new byte[] {2, 1, 's', 1, 4, 2, 0, 0, 0, 0, 0, 0, 0});
+        for (var key : new TargetKey[] {numeric, namedTopic, namedStream}) {
+            routes.put(key, route(2, 9, 1, 21, 7), counts, 0, false);
+            assertThatThrownBy(() -> routes.put(key, route(0, 1, 2, 21, 4), counts, 0, false))
+                    .isInstanceOf(IggyServerException.class);
+        }
+        var renamed = route(0, 1, 2, 22, 4);
+        assertThatThrownBy(() -> routes.put(numeric, renamed, counts, 0, false))
+                .isInstanceOf(IggyServerException.class);
+        routes.put(namedTopic, renamed, counts, 0, false);
+        routes.put(namedStream, renamed, counts, 0, false);
+        assertThat(routes.get(namedStream)).isEqualTo(renamed);
+        assertThat(routes.get(namedTopic)).isEqualTo(renamed);
+        assertThat(routes.get(numeric).context().incarnation()).isEqualTo(BigInteger.valueOf(7));
+    }
+
+    @Test
+    void forgetsAliasFloorsOnEvictionAndClear() {
+        PartitionRoutes routes = new PartitionRoutes();
+        Map<TargetKey, Long> counts = new HashMap<>();
+        routes.put(NAME, route(2, 33, 1), counts, 0, false);
+        for (int id = 1; id <= 4096; id++) {
+            var key = TargetKey.of(new byte[] {1, (byte) id, (byte) (id >>> 8), 0, 0});
+            routes.put(key, route(2, 33, 1), counts, 0, false);
+        }
+        assertThat(routes.get(NAME)).isNull();
+        routes.put(NUMERIC, route(1, 0, 2), counts, 0, false);
+        routes.clear();
+        routes.put(NAME, route(1, 0, 1), counts, 0, false);
+        assertThat(routes.get(NAME).primaryReplica()).isEqualTo(1);
+    }
+
     private static PollRouter.Route route(long epoch, long view, int primary) {
         return route(epoch, view, primary, 10);
     }
 
     private static PollRouter.Route route(long epoch, long view, int primary, long metadataOp) {
+        return route(epoch, view, primary, metadataOp, 1);
+    }
+
+    private static PollRouter.Route route(long epoch, long view, int primary, long metadataOp, long incarnation) {
         return new PollRouter.Route(
                 new ConnectionInfo("127.0.0.1", 8090 + primary),
                 null,
                 null,
                 1,
                 new byte[32],
-                new PartitionContext(BigInteger.ONE, BigInteger.ZERO, BigInteger.valueOf(metadataOp)),
+                new PartitionContext(BigInteger.valueOf(incarnation), BigInteger.ZERO, BigInteger.valueOf(metadataOp)),
                 1,
                 false,
                 primary,

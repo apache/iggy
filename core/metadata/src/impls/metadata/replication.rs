@@ -175,43 +175,7 @@ where
                 Ok(build_prepare_message(consensus, &header, operation, &body))
             }
             Operation::ManageCluster => {
-                let request = ManageClusterRequest::decode_from(request_body)
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
-                    (self.pinned_slots.get(), &request.action)
-                    && self.mux_stm.streams().read(|inner| {
-                        promotion.nodes.iter().any(|node| {
-                            inner
-                                .cluster
-                                .admissions
-                                .values()
-                                .find(|entry| {
-                                    entry.slot.get() == *node
-                                        && entry.state == AdmissionState::Bound
-                                })
-                                .map_or_else(
-                                    || {
-                                        pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0)
-                                            == 0
-                                    },
-                                    |entry| entry.certificate.is_none(),
-                                )
-                        })
-                    })
-                {
-                    return Err(IggyError::ClusterVoterCertificateUnpinned);
-                }
-                let roster = self
-                    .static_roster
-                    .get()
-                    .unwrap_or_else(|| consensus.replica_count());
-                let body = resolve_manage_cluster(request, roster).to_bytes();
-                Ok(build_prepare_message(
-                    consensus,
-                    &header,
-                    Operation::ManageClusterResolved,
-                    &body,
-                ))
+                self.project_manage_cluster(consensus, &header, request_body)
             }
             _ => Ok(message.project(consensus)),
         }?;
@@ -224,6 +188,57 @@ where
             .borrow_mut()
             .remember(&prepare, consensus.replica_count())?;
         Ok(prepare)
+    }
+
+    fn project_manage_cluster(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        header: &RoutedRequestHeader,
+        request_body: &[u8],
+    ) -> Result<Message<PrepareHeader>, IggyError> {
+        let request = ManageClusterRequest::decode_from(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
+            (self.pinned_slots.get(), &request.action)
+            && self.mux_stm.streams().read(|inner| {
+                promotion.nodes.iter().any(|node| {
+                    inner
+                        .cluster
+                        .admissions
+                        .values()
+                        .find(|entry| {
+                            entry.slot.get() == *node && entry.state == AdmissionState::Bound
+                        })
+                        .map_or_else(
+                            || pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0) == 0,
+                            |entry| entry.certificate.is_none(),
+                        )
+                })
+            })
+        {
+            return Err(IggyError::ClusterVoterCertificateUnpinned);
+        }
+        let roster = self
+            .static_roster
+            .get()
+            .unwrap_or_else(|| consensus.replica_count());
+        let resolved = resolve_manage_cluster(request, roster);
+        if matches!(resolved.request.action, WireClusterAction::MovePartition(_)) {
+            self.check_pending_placement_changes()?;
+            self.mux_stm
+                .users()
+                .authorize(|permissions| permissions.manage_cluster(header.user_id))?;
+            self.mux_stm
+                .streams()
+                .read(|inner| inner.cluster.admit_move(&resolved, inner))?;
+        }
+        let body = resolved.to_bytes();
+        Ok(build_prepare_message(
+            consensus,
+            header,
+            Operation::ManageClusterResolved,
+            &body,
+        ))
     }
 
     /// Project a `CreateTopic` request into a `CreateTopicWithAssignments`

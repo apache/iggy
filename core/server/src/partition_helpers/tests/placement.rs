@@ -65,6 +65,7 @@ fn given_a_committed_cut_when_resolving_should_start_target_members_at_the_targe
     let target = placement.transition.expect("transition").0.target;
 
     for node in [0, 3] {
+        assert!(!placement.stages(node));
         assert_eq!(
             resolve(&placement, node, incarnation(node)),
             Ok(ResolvedGroup::voter(&target, Some(TARGET_VIEW)))
@@ -77,7 +78,135 @@ fn given_a_committed_cut_when_resolving_should_start_target_members_at_the_targe
     );
 }
 
+#[compio::test]
+async fn given_an_interrupted_singleton_move_when_reloading_should_stage_only_before_the_cut() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for (initialized, tiered_storage) in [(false, false), (true, false), (true, true)] {
+        for cut_committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = solo_config(&root);
+            let partitions = solo_partitions(&config);
+            let directory = config.get_partition_path(1, 1, 0);
+            std::fs::create_dir_all(&directory).unwrap();
+            record_created_revision(&directory, metadata.created_revision)
+                .await
+                .unwrap();
+            if initialized {
+                record_partition_initialization(&config, namespace, metadata.created_revision)
+                    .await
+                    .unwrap();
+            }
+            let (loaded, _) = load_partition_or_fence(
+                &config,
+                StorageDates {
+                    revision: Some(9),
+                    birth: Some(9),
+                    incarnation: Some(incarnation(REPLICA)),
+                    ..StorageDates::default()
+                },
+                namespace,
+                Arc::new(PartitionStats::default()),
+                &metadata,
+                TopicRuntimeOptions {
+                    tiered_storage,
+                    ..TopicRuntimeOptions::default()
+                },
+                CLUSTER,
+                REPLICA,
+                singleton_move(cut_committed),
+                Rc::new(IggyMessageBus::new(0)),
+                &partitions,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(partitions.is_tombstoned(&namespace), cut_committed);
+            if cut_committed {
+                assert!(loaded.is_none());
+            } else {
+                let learner = loaded.expect("staging learner");
+                assert!(learner.consensus().is_learner());
+                assert_eq!(
+                    learner.consensus().state_transfer_stage(),
+                    consensus::StateTransferStage::AwaitingTarget
+                );
+                assert!(!learner.consensus().holds_history_record());
+                assert!(!learner.consensus().history_gone());
+                assert!(!learner.consensus().recovery_election_allowed());
+                assert!(
+                    history_record_pending(&config, namespace, metadata.created_revision)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_singleton_target_after_cut_when_rebuilding_without_history_should_refuse() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for initialized in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        if initialized {
+            record_partition_initialization(&config, namespace, 7)
+                .await
+                .unwrap();
+        }
+        let result = build_partition_fresh(
+            &config,
+            StorageDates {
+                incarnation: Some(incarnation(REPLICA)),
+                ..StorageDates::default()
+            },
+            &solo_partitions_config(&config),
+            namespace,
+            Arc::new(PartitionStats::default()),
+            7,
+            7,
+            0,
+            TopicRuntimeOptions::default(),
+            CLUSTER,
+            REPLICA,
+            singleton_move(true),
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ServerError::PartitionPrepareWalIo { .. })
+        ));
+        assert!(!Path::new(&config.get_partition_path(1, 1, 0)).exists());
+    }
+}
+
 const TARGET_VIEW: u32 = 7;
+
+fn singleton_move(cut_committed: bool) -> GroupPlacement {
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[REPLICA]).unwrap(),
+        &[incarnation(REPLICA)],
+    )
+    .unwrap();
+    GroupPlacement {
+        committed: GroupConfiguration::derived(ReplicaSet::all(1)),
+        committed_view: None,
+        transition: Some((
+            AuthorizedTransition {
+                target,
+                cut_committed,
+            },
+            cut_committed.then_some(TARGET_VIEW),
+        )),
+    }
+}
 
 fn moving(cut_committed: bool, target_view: Option<u32>) -> GroupPlacement {
     let target = GroupConfiguration::new(

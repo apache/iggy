@@ -532,7 +532,7 @@ extension IggyClient {
         let state = core.groupState
         let scope = state.sessionScope
         let payload = try Requests.consumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
-        let (body, commit) = try await core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
+        let (body, commit, _) = try await core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
         let key = ConsumerGroupState.GroupKey(stream: streamID, topic: topicID, group: groupID)
         if body.isEmpty {
             // The coordinator answers any member, even one holding no

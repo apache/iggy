@@ -49,9 +49,17 @@ final class TargetKey {
         return new TargetKey(target, length - Integer.BYTES);
     }
 
-    boolean samePartition(TargetKey other) {
-        return Arrays.equals(
-                target, length - Integer.BYTES, length, other.target, other.length - Integer.BYTES, other.length);
+    int partitionId() {
+        int offset = length - Integer.BYTES;
+        return Byte.toUnsignedInt(target[offset])
+                | Byte.toUnsignedInt(target[offset + 1]) << 8
+                | Byte.toUnsignedInt(target[offset + 2]) << 16
+                | target[offset + 3] << 24;
+    }
+
+    boolean usesName() {
+        int topic = 2 + Byte.toUnsignedInt(target[1]);
+        return target[0] == 2 || (topic < length - Integer.BYTES && target[topic] == 2);
     }
 
     boolean startsWith(TargetKey prefix) {

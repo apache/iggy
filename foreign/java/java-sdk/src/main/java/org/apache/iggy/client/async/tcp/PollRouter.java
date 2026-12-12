@@ -1412,8 +1412,11 @@ final class PollRouter {
             poll.terminalRoutingRefusal = true;
             throw notAccepted();
         }
-        if (generation != parent.sessionOwner().generation()
-                || Long.compareUnsigned(decoded.metadataOp().longValue(), parent.metadataWatermark()) < 0) {
+        if (generation != parent.sessionOwner().generation()) {
+            poll.lookupVisited.clear();
+            throw notAccepted();
+        }
+        if (Long.compareUnsigned(decoded.metadataOp().longValue(), parent.metadataWatermark()) < 0) {
             throw notAccepted();
         }
         long[] identity = parent.sessionIdentity();
@@ -1440,11 +1443,11 @@ final class PollRouter {
                 || parent.sessionOwner().generation() != generation) {
             throw notAccepted();
         }
-        poll.lookupVisited.clear();
         Slot slot = connections.get(endpoint);
         boolean direct = (slot != null && slot.connection == poll.lookupSource)
                 || (rosterSize == 1 && endpoint != null && poll.lookupSource == coordinator.get());
         routes.put(poll.key, route, partitionCounts, poll.lookupFence, direct);
+        poll.lookupVisited.clear();
         partitionCounts.put(poll.key.topic(), decoded.partitionsCount());
         return route;
     }

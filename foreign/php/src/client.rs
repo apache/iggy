@@ -294,7 +294,10 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "one PHP argument per cluster request field")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
     pub fn admit_cluster_node(
         &self,
         request_id: &str,
@@ -345,7 +348,10 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "one PHP argument per cluster request field")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
     pub fn move_cluster_partition(
         &self,
         request_id: &str,

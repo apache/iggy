@@ -19,7 +19,6 @@
 #![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::unwrap_used,
     unused_results,
     reason = "test code stops at the first broken assumption"
 )]

@@ -21,8 +21,11 @@ import { After, Given, Then, When } from '@cucumber/cucumber';
 import {
   Client, generateClusterRequestId, type ClusterMember, type ClusterMutation, type MaintainClusterNode
 } from '../index.js';
+import { OPERATION_TIMEOUT_MS } from '../client/client.operation.js';
 import { getLeaderAddress, getRootCredentials } from './env.js';
 import type { TestWorld } from './world.js';
+
+const clusterStartupOptions = { timeout: OPERATION_TIMEOUT_MS + 5_000 };
 
 interface ClusterWorld extends TestWorld {
   revision: bigint,
@@ -31,15 +34,15 @@ interface ClusterWorld extends TestWorld {
   mutation: ClusterMutation
 }
 
-Given('I am authenticated on the cluster leader', async function (this: ClusterWorld) {
+Given('I am authenticated on the cluster leader', clusterStartupOptions, async function (this: ClusterWorld) {
   const [host, port] = getLeaderAddress();
   const credentials = getRootCredentials();
   this.client = new Client({ transport: 'TCP', options: { host, port }, credentials });
   assert.equal((await this.client.session.login(credentials)).userId, 0);
 });
 
-When('I read cluster members one at a time', { timeout: 35_000 }, async function (this: ClusterWorld) {
-  const deadline = Date.now() + 30_000;
+When('I read cluster members one at a time', clusterStartupOptions, async function (this: ClusterWorld) {
+  const deadline = Date.now() + OPERATION_TIMEOUT_MS;
   for (;;) {
     const first = await this.client.cluster.getClusterMembersPage({ limit: 1 });
     assert.equal(first.members.items.length, 1);

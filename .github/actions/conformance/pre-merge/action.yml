@@ -108,10 +108,14 @@ runs:
     - name: Download runtime binaries
       uses: ./.github/actions/utils/download-runtime
 
+    # The Go agent runs the session scenarios that the Go BDD suite ran with the race
+    # detector. A race stops the agent, so the run fails.
     - name: Run the conformance corpus
       shell: bash
       env:
         TASK: ${{ inputs.task }}
+        CONFORMANCE_GO_BUILD_FLAGS: ${{ inputs.task == 'conformance-go' && '-race' || '' }}
+        GORACE: halt_on_error=1
       run: ./scripts/run-conformance-tests.sh "${TASK#conformance-}"
 
     # Each agent is linted here and not in the job of its SDK, so an edit of

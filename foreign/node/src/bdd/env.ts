@@ -37,8 +37,6 @@ export const getServerAddress = (): [string, number] => getAddress('IGGY_TCP_ADD
 
 export const getLeaderAddress = (): [string, number] => getAddress('IGGY_TCP_ADDRESS_LEADER');
 
-export const getNoQuorumAddress = (): [string, number] => getAddress('IGGY_TCP_ADDRESS_NO_QUORUM');
-
 export const getRootCredentials = () => ({
   username: requiredEnv('IGGY_ROOT_USERNAME'),
   password: requiredEnv('IGGY_ROOT_PASSWORD')

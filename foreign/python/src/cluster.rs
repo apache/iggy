@@ -43,7 +43,7 @@ use iggy::prelude::{
     ClusterPlacementPhase as RustClusterPlacementPhase,
     ClusterPlacementStatus as RustClusterPlacementStatus,
     ClusterReachability as RustClusterReachability, ClusterRequestId,
-    ClusterStoreBlocker as RustClusterStoreBlocker, EvacuateClusterNode, IggyTimestamp,
+    ClusterStoreBlocker as RustClusterStoreBlocker, EvacuateClusterNode, IggyError, IggyTimestamp,
     JoinGrantSecret as RustJoinGrantSecret, JoinGrantVerifier, MaintainClusterNode,
     MemberObservation as RustMemberObservation, MoveClusterPartition,
     PartitionStoreBlocker as RustPartitionStoreBlocker, PromoteMetadataVoters,
@@ -2034,20 +2034,6 @@ pub(crate) fn resolve_operation_selector(
     }
 }
 
-pub(crate) fn resolve_page_cursor<'a>(
-    after: Option<&'a str>,
-    cursor: Option<&'a str>,
-) -> PyResult<Option<&'a str>> {
-    match (after, cursor) {
-        (Some(_), Some(_)) => Err(PyValueError::new_err(
-            "pass either after or cursor, not both",
-        )),
-        (Some(after), None) => Ok(Some(after)),
-        (None, Some(cursor)) => Ok(Some(cursor)),
-        (None, None) => Ok(None),
-    }
-}
-
 pub(crate) fn build_admit_cluster_node(
     request_id: &str,
     expected_revision: u64,
@@ -2064,7 +2050,8 @@ pub(crate) fn build_admit_cluster_node(
         endpoint: RustClusterNodeEndpoint::from(endpoint),
         rack,
         grant_verifier: parse_grant_verifier(grant_verifier)?,
-        expires_at: IggyTimestamp::from(expires_at_us),
+        expires_at: IggyTimestamp::checked_from_micros(expires_at_us)
+            .ok_or_else(|| to_runtime_error(IggyError::InvalidCommand))?,
     })
 }
 

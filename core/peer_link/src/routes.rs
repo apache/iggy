@@ -113,7 +113,7 @@ impl Entry {
 
 #[derive(Debug, Default)]
 pub struct RouteCache {
-    entries: HashMap<PartitionKey, Entry>,
+    entries: HashMap<u32, HashMap<PartitionKey, Entry>>,
     by_lookup: BTreeMap<u64, PartitionKey>,
     next_lookup: u64,
 }
@@ -126,15 +126,13 @@ impl RouteCache {
         fence: u64,
         watermark: u64,
     ) -> Option<PartitionRoute> {
-        self.entries
-            .get(key)
+        self.entry(key)
             .filter(|entry| entry.is_usable(fence, watermark))
             .map(|entry| entry.route)
     }
 
     pub(crate) fn hint(&self, key: &PartitionKey, fence: u64) -> LookupHint {
-        self.entries
-            .get(key)
+        self.entry(key)
             .filter(|entry| entry.fence == fence)
             .map_or_default(|entry| entry.hint)
     }
@@ -145,7 +143,7 @@ impl RouteCache {
         fence: u64,
         source: Option<u8>,
     ) -> Option<u64> {
-        let entry = self.entries.get(key)?;
+        let entry = self.entry(key)?;
         (entry.fence == fence && source == Some(entry.route.primary_replica))
             .then_some(entry.refusal)
             .flatten()
@@ -160,7 +158,7 @@ impl RouteCache {
         mut answer: PartitionRoute,
         confirmation: Option<u64>,
     ) -> Option<PartitionRoute> {
-        if let Some(existing) = self.entries.get(key)
+        if let Some(existing) = self.entry(key)
             && existing.fence == fence
         {
             let cached = existing.route;
@@ -186,23 +184,24 @@ impl RouteCache {
                     answer.metadata_op = cached.metadata_op;
                     answer.partitions_count = cached.partitions_count;
                 }
-            } else if answer.incarnation < cached.incarnation
-                || answer.metadata_op < cached.metadata_op
+            } else if answer.metadata_op < cached.metadata_op
+                || (answer.incarnation < cached.incarnation
+                    && (answer.metadata_op == cached.metadata_op
+                        || (key.stream_id.as_u32().is_some() && key.topic_id.as_u32().is_some())))
             {
                 return None;
             }
         }
 
-        if !self.entries.contains_key(key) && self.entries.len() >= MAX_CACHED_ROUTES {
+        if let Some(lookup) = self.entry(key).map(|old| old.lookup) {
+            self.by_lookup.remove(&lookup);
+        } else if self.by_lookup.len() >= MAX_CACHED_ROUTES {
             self.evict_oldest();
-        }
-        if let Some(old) = self.entries.get(key) {
-            self.by_lookup.remove(&old.lookup);
         }
         let lookup = self.next_lookup;
         self.next_lookup = self.next_lookup.saturating_add(1);
         self.by_lookup.insert(lookup, key.clone());
-        self.entries.insert(
+        self.entries.entry(key.partition_id).or_default().insert(
             key.clone(),
             Entry {
                 route: answer,
@@ -220,7 +219,7 @@ impl RouteCache {
     /// `replica` refused as not primary, so the primary moved in a later
     /// view or epoch than the one the cache holds.
     pub(crate) fn not_primary(&mut self, key: &PartitionKey, fence: u64, replica: u8) {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self.entry(key) else {
             return;
         };
         if entry.fence != fence {
@@ -233,7 +232,11 @@ impl RouteCache {
     /// `replica` did not answer. Another node may know a new primary, or the
     /// same one may come back.
     pub(crate) fn failed(&mut self, key: &PartitionKey, fence: u64, replica: u8) {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&key.partition_id)
+            .and_then(|entries| entries.get_mut(key))
+        else {
             return;
         };
         if entry.fence != fence {
@@ -249,7 +252,11 @@ impl RouteCache {
     /// The partition has another history or may have moved; force a fresh
     /// lookup without discarding the `(epoch, view)` floor.
     pub(crate) fn invalidate(&mut self, key: &PartitionKey, fence: u64) {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&key.partition_id)
+            .and_then(|entries| entries.get_mut(key))
+        else {
             return;
         };
         if entry.fence != fence {
@@ -261,6 +268,10 @@ impl RouteCache {
         self.mark_siblings_stale(fence, incarnation, key.partition_id, None);
     }
 
+    fn entry(&self, key: &PartitionKey) -> Option<&Entry> {
+        self.entries.get(&key.partition_id)?.get(key)
+    }
+
     fn mark_siblings_stale(
         &mut self,
         fence: u64,
@@ -270,11 +281,11 @@ impl RouteCache {
     ) {
         let refusal = self.next_lookup;
         self.next_lookup = self.next_lookup.saturating_add(1);
-        for (other_key, other) in &mut self.entries {
-            if other.fence == fence
-                && other.route.incarnation == incarnation
-                && other_key.partition_id == partition_id
-            {
+        let Some(siblings) = self.entries.get_mut(&partition_id) else {
+            return;
+        };
+        for other in siblings.values_mut() {
+            if other.fence == fence && other.route.incarnation == incarnation {
                 other.stale = true;
                 if let Some(replica) = ask_first {
                     if other.route.primary_replica == replica {
@@ -294,8 +305,13 @@ impl RouteCache {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some((_, oldest_key)) = self.by_lookup.pop_first() {
-            self.entries.remove(&oldest_key);
+        if let Some((_, oldest_key)) = self.by_lookup.pop_first()
+            && let Some(siblings) = self.entries.get_mut(&oldest_key.partition_id)
+        {
+            siblings.remove(&oldest_key);
+            if siblings.is_empty() {
+                self.entries.remove(&oldest_key.partition_id);
+            }
         }
     }
 }
@@ -486,6 +502,23 @@ mod tests {
     }
 
     #[test]
+    fn given_an_older_topic_when_it_takes_a_name_should_require_newer_metadata() {
+        let mut cache = RouteCache::default();
+        let original = route(5, 1, 2, 1);
+        let renamed = PartitionRoute {
+            metadata_op: 10,
+            ..route(4, 0, 0, 0)
+        };
+        for alias in [key(0), numeric_key(0)] {
+            cache.merge(&alias, 1, original, None);
+            assert_eq!(cache.merge(&alias, 1, route(4, 0, 0, 0), None), None);
+        }
+        assert_eq!(cache.merge(&key(0), 1, renamed, None), Some(renamed));
+        assert_eq!(cache.merge(&numeric_key(0), 1, renamed, None), None);
+        assert_eq!(cache.merge(&key(0), 1, original, None), None);
+    }
+
+    #[test]
     fn given_name_and_numeric_aliases_when_not_primary_should_stale_both() {
         let mut cache = RouteCache::default();
         cache.merge(&key(0), 1, route(5, 1, 2, 1), None);
@@ -493,6 +526,21 @@ mod tests {
         cache.not_primary(&key(0), 1, 1);
         assert_eq!(cache.fresh(&key(0), 1, 0), None);
         assert_eq!(cache.fresh(&numeric_key(0), 1, 0), None);
+    }
+
+    #[test]
+    fn given_aliases_when_evicting_one_should_preserve_the_other_and_bound_the_cache() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(1, 0, 1, 0), None);
+        cache.merge(&numeric_key(0), 1, route(1, 0, 1, 0), None);
+        for id in 1..u32::try_from(MAX_CACHED_ROUTES).unwrap() {
+            cache.merge(&key(id), 1, route(1, 0, 1, 0), None);
+        }
+        assert_eq!(cache.by_lookup.len(), MAX_CACHED_ROUTES);
+        assert!(cache.fresh(&key(0), 1, 0).is_none());
+        assert!(cache.fresh(&numeric_key(0), 1, 0).is_some());
+        cache.invalidate(&numeric_key(0), 1);
+        assert!(cache.fresh(&key(1), 1, 0).is_some());
     }
 
     #[test]

@@ -235,6 +235,50 @@ public sealed class PartitionContextTests
         Assert.Equal(new[] { Polled with { OwnerGeneration = 0 }, Polled with { OwnerGeneration = 0 } }, sends.Select(send => send.Context));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task given_an_older_history_when_the_name_changes_should_require_newer_metadata(bool namedStream, bool namedTopic)
+    {
+        using var node = new MockNode();
+        var routes = 0;
+        var sends = new ConcurrentQueue<MockRequest>();
+        node.Serve(request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var context = Interlocked.Increment(ref routes) switch
+                {
+                    1 => Polled,
+                    2 => Polled with { Incarnation = 8 },
+                    3 => Replaced with { Incarnation = 8 },
+                    _ => Replaced
+                };
+                return RouteReply(request, context, 0);
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                sends.Enqueue(request);
+                return sends.Count == 2 ? Reply(request.Operation, [], VsrError.HISTORY_UNAVAILABLE)
+                    : Reply(request.Operation, new byte[4]);
+            }
+            return Standalone(node, request);
+        });
+        using var client = new TcpMessageStream(Configuration(node), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        var stream = namedStream ? Identifier.String("stream") : Identifier.Numeric(1);
+        var topic = namedTopic ? Identifier.String("events") : Identifier.Numeric(2);
+        for (var index = 0; index < 2; index++)
+        {
+            await client.SendMessagesAsync(stream, topic, Partitioning.PartitionId(PartitionId),
+                [new Message(Guid.NewGuid(), "payload"u8.ToArray())], TestContext.Current.CancellationToken);
+        }
+        Assert.Equal(namedStream || namedTopic ? 3 : 4, routes);
+        Assert.Equal(new ulong[] { 17, 17, namedStream || namedTopic ? 8UL : 18UL },
+            sends.Select(send => send.Context.Incarnation));
+    }
+
     [Fact]
     public async Task given_a_replaced_incarnation_when_a_cached_send_is_refused_should_resend_once_with_a_fresh_context()
     {

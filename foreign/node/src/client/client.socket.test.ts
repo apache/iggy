@@ -8063,6 +8063,29 @@ describe('disconnect and connect', () => {
 });
 
 describe('epoch-aware partition routing', () => {
+  for (const [streamId, topicId] of [['stream', 2], [1, 'topic'], [1, 2]] as const) {
+    it(`accepts an older history only after a rename with newer metadata for ${streamId}/${topicId}`, async () => {
+      const numeric = typeof streamId === 'number' && typeof topicId === 'number';
+      const replies = [routingBody(10n, 9n), routingBody(10n, 4n), routingBody(11n, 4n), routingBody(12n, 10n)];
+      const route = (frame: Buffer, socket: Socket) => {
+        if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetPartitionRoute) return false;
+        socket.write(replyFrame(frame, Operation.NonReplicated, replies.shift()!));
+        return true;
+      };
+      const cluster = await startPollCluster(route, route);
+      try {
+        for (let index = 0; index < 2; index++)
+          await cluster.client.partitionCount(streamId, topicId, { deadline: Date.now() + 2_000 });
+        const send = SEND_MESSAGES.serialize({ streamId, topicId, partition: Partitioning.PartitionId(0),
+          messages: [{ payload: 'after rename' }] });
+        await cluster.client.sendCommand(COMMAND_CODE.SendMessages, send);
+        const [sent] = framesOf(cluster.primary, Operation.SendMessages);
+        assert.equal(sent.readBigUInt64LE(REQUEST_OFFSET.partitionIncarnation), numeric ? 10n : 4n);
+        assert.equal(replies.length, numeric ? 0 : 1);
+      } finally { await cluster.close(); }
+    });
+  }
+
   for (const fallback of [false, true]) {
     it(fallback ? 'falls back to static routes after an incompatible bind' :
       'binds before discovery and follows a lower view in a newer epoch', async () => {

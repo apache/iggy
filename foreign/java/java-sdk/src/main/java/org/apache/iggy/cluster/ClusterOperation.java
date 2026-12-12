@@ -36,15 +36,15 @@ import java.util.Optional;
 public record ClusterOperation(
         BigInteger operationId,
         ClusterRequestId requestId,
-        String kind,
-        String state,
+        Kind kind,
+        State state,
         BigInteger revision,
         int nodeId,
         BigInteger createdAt,
         BigInteger expiresAt,
         BigInteger updatedOp,
         String boundIncarnation,
-        String blocker,
+        Blocker blocker,
         ClusterObservation observation,
         Optional<Placement> placement,
         Optional<Metadata> metadata,
@@ -52,7 +52,7 @@ public record ClusterOperation(
         Page<Group> groups) {
 
     public record Placement(
-            String phase,
+            PlacementPhase phase,
             BigInteger operationRevision,
             List<Integer> subjectNodes,
             List<Integer> awaitingVoters,
@@ -64,7 +64,7 @@ public record ClusterOperation(
             BigInteger lastProgressOp,
             Optional<BigInteger> blockedGroup,
             Optional<Integer> blockedNode,
-            List<String> choices,
+            List<Choice> choices,
             boolean cancellable,
             Optional<Stop> stop) {}
 
@@ -82,7 +82,7 @@ public record ClusterOperation(
     public record Assessed(int nodeId, boolean safe, long primaries, BigInteger revision) implements Stop {}
 
     public record Metadata(
-            String phase,
+            GroupMovePhase phase,
             BigInteger targetEpoch,
             List<Integer> sourceVoters,
             List<Integer> targetVoters,
@@ -105,7 +105,7 @@ public record ClusterOperation(
             Optional<ActivationBlocker> blocker) {}
 
     public record ActivationBlocker(
-            String reason,
+            ActivationReason reason,
             BigInteger namespace,
             BigInteger incarnation,
             BigInteger configurationEpoch,
@@ -125,7 +125,7 @@ public record ClusterOperation(
     public record GroupActivation(BigInteger barrierOp, boolean crossed) {}
 
     public record Movement(
-            String phase,
+            GroupMovePhase phase,
             BigInteger operationId,
             BigInteger targetEpoch,
             List<Integer> targetNodes,
@@ -138,17 +138,17 @@ public record ClusterOperation(
             List<Integer> releasedNodes,
             Optional<StoreBlocker> storeBlocker) {}
 
-    public record StoreBlocker(int node, String reason, Optional<BigInteger> startOffset) {
+    public record StoreBlocker(int node, StoreReason reason, Optional<BigInteger> startOffset) {
         @JsonCreator
         public static StoreBlocker read(@JsonProperty("node") int node, @JsonProperty("reason") JsonNode reason) {
             if (reason.isString() && reason.asString().equals("unverified_root")) {
-                return new StoreBlocker(node, "unverified_root", Optional.empty());
+                return new StoreBlocker(node, StoreReason.UNVERIFIED_ROOT, Optional.empty());
             }
             JsonNode offset = reason.path("unreadable_segment").path("start_offset");
             if (!offset.isIntegralNumber()) {
                 throw new IggyMalformedResponseException("Invalid partition store blocker");
             }
-            return new StoreBlocker(node, "unreadable_segment", Optional.of(offset.bigIntegerValue()));
+            return new StoreBlocker(node, StoreReason.UNREADABLE_SEGMENT, Optional.of(offset.bigIntegerValue()));
         }
 
         @JsonValue
@@ -158,8 +158,136 @@ public record ClusterOperation(
                     node,
                     "reason",
                     startOffset.isPresent()
-                            ? Map.of(reason, Map.of("start_offset", startOffset.orElseThrow()))
+                            ? Map.of("unreadable_segment", Map.of("start_offset", startOffset.orElseThrow()))
                             : reason);
         }
+    }
+
+    public enum Choice {
+        @JsonProperty("cancel")
+        CANCEL,
+        @JsonProperty("wait")
+        WAIT,
+        @JsonProperty("add_node")
+        ADD_NODE,
+        @JsonProperty("restore_node")
+        RESTORE_NODE
+    }
+
+    public enum GroupMovePhase {
+        @JsonProperty("none")
+        NONE,
+        @JsonProperty("planned")
+        PLANNED,
+        @JsonProperty("staging")
+        STAGING,
+        @JsonProperty("cut_committed")
+        CUT_COMMITTED,
+        @JsonProperty("confirmed")
+        CONFIRMED,
+        @JsonProperty("completed")
+        COMPLETED,
+        @JsonProperty("abandoned")
+        ABANDONED
+    }
+
+    public enum Kind {
+        @JsonProperty("admission")
+        ADMISSION,
+        @JsonProperty("partition_move")
+        PARTITION_MOVE,
+        @JsonProperty("evacuation")
+        EVACUATION,
+        @JsonProperty("redistribution")
+        REDISTRIBUTION,
+        @JsonProperty("replacement")
+        REPLACEMENT,
+        @JsonProperty("maintenance")
+        MAINTENANCE,
+        @JsonProperty("metadata_membership")
+        METADATA_MEMBERSHIP,
+        @JsonProperty("release_activation")
+        RELEASE_ACTIVATION
+    }
+
+    public enum State {
+        @JsonProperty("pending")
+        PENDING,
+        @JsonProperty("bound")
+        BOUND,
+        @JsonProperty("cancelled")
+        CANCELLED,
+        @JsonProperty("expired")
+        EXPIRED,
+        @JsonProperty("in_progress")
+        IN_PROGRESS,
+        @JsonProperty("completed")
+        COMPLETED,
+        @JsonProperty("abandoned")
+        ABANDONED
+    }
+
+    public enum Blocker {
+        @JsonProperty("none")
+        NONE,
+        @JsonProperty("awaiting_joiner")
+        AWAITING_JOINER,
+        @JsonProperty("expired")
+        EXPIRED,
+        @JsonProperty("no_eligible_destination")
+        NO_ELIGIBLE_DESTINATION,
+        @JsonProperty("failure_budget")
+        FAILURE_BUDGET,
+        @JsonProperty("group_busy")
+        GROUP_BUSY,
+        @JsonProperty("awaiting_metadata_membership")
+        AWAITING_METADATA_MEMBERSHIP,
+        @JsonProperty("awaiting_moves")
+        AWAITING_MOVES,
+        @JsonProperty("storage_unknown")
+        STORAGE_UNKNOWN,
+        @JsonProperty("history_full")
+        HISTORY_FULL,
+        @JsonProperty("primary_duties")
+        PRIMARY_DUTIES,
+        @JsonProperty("unavailable_voter")
+        UNAVAILABLE_VOTER,
+        @JsonProperty("rack_loss")
+        RACK_LOSS,
+        @JsonProperty("unique_repair_source")
+        UNIQUE_REPAIR_SOURCE,
+        @JsonProperty("store_duty")
+        STORE_DUTY,
+        @JsonProperty("configuration_epoch_exhausted")
+        CONFIGURATION_EPOCH_EXHAUSTED
+    }
+
+    public enum PlacementPhase {
+        @JsonProperty("awaiting_metadata_membership")
+        AWAITING_METADATA_MEMBERSHIP,
+        @JsonProperty("moving")
+        MOVING,
+        @JsonProperty("completed")
+        COMPLETED,
+        @JsonProperty("cancelled")
+        CANCELLED,
+        @JsonProperty("maintaining")
+        MAINTAINING
+    }
+
+    public enum ActivationReason {
+        @JsonProperty("readiness")
+        READINESS,
+        @JsonProperty("durable_crossing")
+        DURABLE_CROSSING
+    }
+
+    public enum StoreReason {
+        @JsonProperty("none")
+        NONE,
+        @JsonProperty("unverified_root")
+        UNVERIFIED_ROOT,
+        @JsonProperty("unreadable_segment")
+        UNREADABLE_SEGMENT
     }
 }

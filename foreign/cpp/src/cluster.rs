@@ -119,7 +119,8 @@ impl Client {
                     request.grant_verifier,
                 ))
                 .map_err(|_| IggyError::InvalidFormat)?,
-                expires_at: request.expires_at.into(),
+                expires_at: IggyTimestamp::checked_from_micros(request.expires_at)
+                    .ok_or(IggyError::InvalidCommand)?,
             };
             self.inner
                 .admit_cluster_node(&request)

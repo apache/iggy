@@ -147,7 +147,10 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                 {
                     return;
                 }
-                if relay_cluster_transition(&shard, &report).await || !shard.store_heir_ready(&report) {
+                if relay_cluster_transition(&shard, &report).await
+                    || !shard.store_heir_ready(&report)
+                    || !shard.placement_step_current(&report)
+                {
                     return;
                 }
                 if let Err(error) = shard
