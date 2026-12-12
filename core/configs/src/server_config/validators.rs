@@ -552,6 +552,9 @@ impl ServerConfig {
             }
         }
 
+        let join_endpoint = (self.cluster.enabled && self.cluster.join.enabled)
+            .then(|| self.cluster.join.endpoint_address())
+            .transpose()?;
         let mut warnings = Vec::new();
         for listener in self.client_listeners() {
             if !listener.enabled {
@@ -559,6 +562,22 @@ impl ServerConfig {
             }
             let bind = parse_bind_address(listener.key, listener.address)?;
             let ip = bind.ip().to_canonical();
+
+            // A DNS endpoint binds the wildcard. Detect collisions before a seed
+            // can bind the admission to this disk.
+            if let Some(replica) = &join_endpoint
+                && listener.key != "quic.address"
+                && bind.port() == replica.port()
+                && replica
+                    .socket()
+                    .is_none_or(|addr| ip.is_unspecified() || addr.ip().to_canonical() == ip)
+            {
+                eprintln!(
+                    "{COMPONENT} - cluster.join.endpoint {replica} conflicts with {} {bind}",
+                    listener.key
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
 
             if ip.is_loopback() && is_container {
                 let env_var =
@@ -1370,6 +1389,40 @@ mod tests {
         cfg.cluster.name = "test-cluster".to_string();
         cfg.cluster.nodes = nodes;
         cfg
+    }
+
+    #[test]
+    fn validate_join_rejects_replica_conflicts_with_enabled_tcp_listeners() {
+        let mut cfg = clustered_http_config(Vec::new());
+        cfg.cluster.auth.enabled = true;
+        cfg.cluster.auth.shared_secret = "0123456789abcdef0123456789abcdef".to_string();
+        cfg.cluster.join.enabled = true;
+        cfg.cluster.join.operation_id = 1;
+        cfg.cluster.join.seeds = vec!["seed.example:9090".to_string()];
+        cfg.tcp.enabled = true;
+        cfg.tcp.address = "0.0.0.0:8090".to_string();
+        cfg.http.address = "127.0.0.1:3000".to_string();
+        cfg.websocket.enabled = true;
+        cfg.websocket.address = "0.0.0.0:8092".to_string();
+        cfg.quic.enabled = true;
+        cfg.quic.address = "0.0.0.0:8080".to_string();
+
+        for endpoint in ["joiner.example:8080", "127.0.0.2:3000"] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_ok(), "{endpoint} should be available");
+        }
+        for endpoint in [
+            "joiner.example:8090",
+            "joiner.example:8092",
+            "127.0.0.1:8090",
+            "127.0.0.1:3000",
+            "joiner.example:3000",
+        ] {
+            cfg.cluster.join.endpoint = endpoint.to_string();
+            assert!(cfg.validate().is_err(), "{endpoint} should conflict");
+        }
+        cfg.http.enabled = false;
+        assert!(cfg.validate().is_ok());
     }
 
     // Keyless cluster+http boots: forwarding degrades to off instead of
