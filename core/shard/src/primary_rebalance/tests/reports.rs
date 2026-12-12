@@ -438,7 +438,6 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
 }
 
 /// Answers the newest probe sent to `peer`, reporting `tiered_storage_ready`.
-#[allow(clippy::future_not_send)]
 async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: u8) {
     let (_, mut reply) = *shard
         .bus
@@ -459,7 +458,6 @@ async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: 
 }
 
 /// Moves the clock one probe interval on, probes, and has both peers answer.
-#[allow(clippy::future_not_send)]
 async fn probe_round(shard: &TestShard, tiered_storage_ready: [u8; 2]) -> bool {
     let at = shard.bus.monotonic_now() + PROBE_INTERVAL;
     shard.bus.now.set(Some(at));
@@ -539,7 +537,6 @@ async fn given_a_bound_learner_when_checking_store_readiness_should_require_its_
 }
 
 /// From a ready cluster: one peer stops answering, and its report ages out.
-#[allow(clippy::future_not_send)]
 async fn let_one_peer_age_out(shard: &TestShard) {
     let metadata = shard.plane.metadata();
     let reported = shard.bus.monotonic_now();
@@ -847,7 +844,6 @@ fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<Shard
     owner_of(bus, consensus, None)
 }
 
-#[allow(clippy::future_not_send)]
 async fn answer_probe_of(shard: &TestShard, node: u8) {
     let (_, mut reply) = *shard
         .bus

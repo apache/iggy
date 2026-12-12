@@ -21,7 +21,7 @@ use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader, StartViewHeader};
 use journal::Journal;
 
 use message_bus::MessageBus;
-use partitions::IggyPartition;
+use partitions::{IggyPartition, ViewWindowVerdict};
 
 /// The lowest header in a view's suffix that can anchor a fence. A blank slot
 /// names no identity, so its zero `parent` would link anything below it.
@@ -63,7 +63,6 @@ pub fn fence_view_window_below<B, SB>(
 
 /// Anchor a fence that adopted a blank head once a proven repair body fills that
 /// head in the view's log, as a `StartView` naming the header would have.
-#[allow(clippy::future_not_send)]
 pub async fn anchor_view_fence_from_view_log<B, SB>(
     partition: &mut IggyPartition<B, SB>,
     pending: Option<&MergedLog>,
@@ -77,7 +76,7 @@ pub async fn anchor_view_fence_from_view_log<B, SB>(
         return;
     }
     fence_view_window_below(partition, pending);
-    partition.prove_view_window().await;
+    let _: Option<ViewWindowVerdict> = partition.prove_view_window().await;
 }
 
 /// From this view's primary, and not behind what this replica already holds: an
@@ -94,7 +93,6 @@ pub const fn start_view_may_anchor(
 /// Hand a fence still waiting for its anchor the headers a same-view `StartView`
 /// carries: the probe answer a fenced replica asked for. A held entry the answer
 /// names differently, or a proof that breaks, queues a truncation, as on adoption.
-#[allow(clippy::future_not_send)]
 pub async fn anchor_view_fence_from_start_view<B, SB>(
     shard: u16,
     partition: &mut IggyPartition<B, SB>,
@@ -115,8 +113,8 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
     {
         return;
     }
-    let pending = match MergedLog::from_start_view(header, suffix_body) {
-        Ok(pending) if !pending.headers.is_empty() => pending,
+    let suffix_log = match MergedLog::from_start_view(header, suffix_body) {
+        Ok(suffix_log) if !suffix_log.headers.is_empty() => suffix_log,
         Ok(_) => return,
         Err(error) => {
             tracing::warn!(
@@ -134,9 +132,9 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
         view: header.view,
         group: consensus.group(),
         partition_incarnation: consensus.partition_incarnation(),
-        op_head: pending.op_head,
-        commit_max: pending.commit_max,
-        headers: pending.headers,
+        op_head: suffix_log.op_head,
+        commit_max: suffix_log.commit_max,
+        headers: suffix_log.headers,
     };
     if let Err(error) = proof.validate(consensus.cluster(), consensus.view()) {
         tracing::warn!(
@@ -169,7 +167,7 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
         }
     }
     fence_view_window_below(partition, Some(&pending));
-    partition.prove_view_window().await;
+    let _: Option<ViewWindowVerdict> = partition.prove_view_window().await;
 }
 
 /// The lowest op above the fence floor where this replica holds an entry the view's

@@ -280,7 +280,6 @@ fn live_rollback_preserves_public_index_handles_for_replacement_and_checkpoint()
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn completed_prefix_validation_remains_available_during_a_pending_append() {
     block_on(async {
         for durable in [false, true] {
@@ -298,10 +297,7 @@ fn completed_prefix_validation_remains_available_during_a_pending_append() {
             persistence.append(first.clone(), durable).unwrap();
             assert!(persistence.start());
             Rc::clone(&persistence).run().await;
-            let parent = bytemuck::checked::from_bytes::<PrepareHeader>(
-                &first.as_slice()[..size_of::<PrepareHeader>()],
-            )
-            .checksum;
+            let parent = header_checksum(first.as_slice());
             let second = owned_prepare(2, parent, 1).into_frozen();
             let first_prefix = std::slice::from_ref(&first);
             let second_prefix = std::slice::from_ref(&second);
@@ -370,7 +366,7 @@ fn completed_prefix_validation_remains_available_during_a_pending_append() {
                     },
                     (4 * OWNED_BATCH_BYTES) as u64,
                     None,
-                    false,
+                    journal::partition_journal::SegmentBodies::Whole,
                 )),
             );
             assert!(
@@ -383,6 +379,12 @@ fn completed_prefix_validation_remains_available_during_a_pending_append() {
             assert!(persistence.failure().is_none());
         }
     });
+}
+
+/// The header checksum of an encoded prepare, which the next prepare names
+/// as its parent.
+fn header_checksum(prepare: &[u8]) -> u128 {
+    bytemuck::checked::from_bytes::<PrepareHeader>(&prepare[..size_of::<PrepareHeader>()]).checksum
 }
 
 #[test]

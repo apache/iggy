@@ -15,6 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod user_identity_info;
-pub(crate) mod user_info;
-pub(crate) mod user_status;
+pub mod user_identity_info;
+pub mod user_info;
+pub mod user_status;

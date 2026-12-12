@@ -27,13 +27,12 @@ use iggy::prelude::{
     AutoCommit as RustAutoCommit, CommitAfter as RustCommitAfter, CommitEvery as RustCommitEvery,
     CommitPolicy as RustCommitPolicy, CompressionAlgorithm as RustCompressionAlgorithm,
     ConnectionInfo as RustConnectionInfo, ConsumerGroupDetails as RustConsumerGroupDetails,
-    Durability as RustDurability, GeoMode as RustGeoMode,
-    GeoTopicDurations as RustGeoTopicDurations, IdKind, Identifier as RustIdentifier,
-    IggyByteSize as RustIggyByteSize, IggyDuration as RustIggyDuration,
-    IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage, MaxTopicSize as RustMaxTopicSize,
-    NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey, OptionSpec as RustOptionSpec,
-    Partition as RustPartition, PartitionContext as RustPartitionContext,
-    PartitionResizePolicy as RustPartitionResizePolicy, PollOptions as RustPollOptions,
+    GeoMode as RustGeoMode, GeoTopicDurations as RustGeoTopicDurations, IdKind,
+    Identifier as RustIdentifier, IggyByteSize as RustIggyByteSize,
+    IggyDuration as RustIggyDuration, IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage,
+    MaxTopicSize as RustMaxTopicSize, NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey,
+    OptionSpec as RustOptionSpec, Partition as RustPartition,
+    PartitionContext as RustPartitionContext, PollOptions as RustPollOptions,
     PolledMessages as RustPolledMessages, PollingStrategy as RustPollingStrategy,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse, Stream as RustStream,
@@ -54,14 +53,14 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 use iggy_common::{
     CacheMetrics as RustCacheMetrics, CacheMetricsKey as RustCacheMetricsKey,
     ClientInfo as RustClientInfo, ClientInfoDetails as RustClientInfoDetails,
-    ClusterMetadata as RustClusterMetadata, ClusterNode as RustClusterNode,
-    ConsumerGroup as RustConsumerGroup, ConsumerGroupInfo as RustConsumerGroupInfo,
-    ConsumerGroupMember as RustConsumerGroupMember, ConsumerOffsetInfo as RustConsumerOffsetInfo,
-    GlobalPermissions as RustGlobalPermissions, HeaderEntry as RustHeaderEntry,
-    HeaderField as RustHeaderField, HeaderFieldMarker, HeaderKind as RustHeaderKind,
-    IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp, MetadataChange,
-    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord, MetadataChangeStart,
-    MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
+    ClusterIdentity as RustClusterIdentity, ClusterMetadata as RustClusterMetadata,
+    ClusterNode as RustClusterNode, ConsumerGroup as RustConsumerGroup,
+    ConsumerGroupInfo as RustConsumerGroupInfo, ConsumerGroupMember as RustConsumerGroupMember,
+    ConsumerOffsetInfo as RustConsumerOffsetInfo, GlobalPermissions as RustGlobalPermissions,
+    HeaderEntry as RustHeaderEntry, HeaderField as RustHeaderField, HeaderFieldMarker,
+    HeaderKind as RustHeaderKind, IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp,
+    MetadataChange, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord,
+    MetadataChangeStart, MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
     MetadataConsumerGroupDeleted, MetadataConsumerGroupItem, MetadataCurrentItem,
     MetadataCurrentPageToken, MetadataMemberItem, MetadataMemberJoined, MetadataMemberLeft,
     MetadataOptions, MetadataPartitionHandedOver, MetadataPartitionsChanged,
@@ -84,7 +83,7 @@ impl From<RustIdentifier> for ffi::Identifier {
             IdKind::String => "string".to_string(),
         };
 
-        ffi::Identifier {
+        Self {
             kind,
             length: identifier.length,
             value: identifier.value,
@@ -107,7 +106,7 @@ impl TryFrom<ffi::Identifier> for RustIdentifier {
             }
         };
 
-        let rust_identifier = RustIdentifier {
+        let rust_identifier = Self {
             kind,
             length: identifier.length,
             value: identifier.value,
@@ -124,7 +123,7 @@ impl TryFrom<ffi::Identifier> for RustIdentifier {
 impl From<RustClientInfo> for ffi::ClientInfo {
     fn from(client: RustClientInfo) -> Self {
         let has_user_id = client.user_id.is_some();
-        ffi::ClientInfo {
+        Self {
             client_id: client.client_id,
             has_user_id,
             user_id: client.user_id.unwrap_or(u32::MAX),
@@ -138,7 +137,7 @@ impl From<RustClientInfo> for ffi::ClientInfo {
 impl From<RustClientInfoDetails> for ffi::ClientInfoDetails {
     fn from(client: RustClientInfoDetails) -> Self {
         let has_user_id = client.user_id.is_some();
-        ffi::ClientInfoDetails {
+        Self {
             client_id: client.client_id,
             has_user_id,
             user_id: client.user_id.unwrap_or(u32::MAX),
@@ -158,10 +157,10 @@ impl TryFrom<Option<RustClientInfoDetails>> for ffi::ClientInfoDetails {
     type Error = String;
 
     fn try_from(client: Option<RustClientInfoDetails>) -> Result<Self, Self::Error> {
-        match client {
-            Some(client) => Ok(ffi::ClientInfoDetails::from(client)),
-            None => Err("client not found".to_string()),
-        }
+        client.map_or_else(
+            || Err("client not found".to_string()),
+            |client| Ok(Self::from(client)),
+        )
     }
 }
 
@@ -173,7 +172,7 @@ impl From<RustIdentityInfo> for ffi::LoginInfo {
             .map(|token| (token.token, token.expiry))
             .unwrap_or_default();
 
-        ffi::LoginInfo {
+        Self {
             user_id: identity.user_id,
             has_access_token,
             access_token,
@@ -184,7 +183,7 @@ impl From<RustIdentityInfo> for ffi::LoginInfo {
 
 impl From<RustUserInfo> for ffi::UserInfo {
     fn from(user: RustUserInfo) -> Self {
-        ffi::UserInfo {
+        Self {
             id: user.id,
             created_at: user.created_at.as_micros(),
             status: ffi::UserStatus::from(user.status),
@@ -198,7 +197,7 @@ impl From<RustUserInfo> for ffi::UserInfo {
 impl From<RustUserInfoDetails> for ffi::UserInfoDetails {
     fn from(user: RustUserInfoDetails) -> Self {
         let has_permissions = user.permissions.is_some();
-        ffi::UserInfoDetails {
+        Self {
             id: user.id,
             created_at: user.created_at.as_micros(),
             status: ffi::UserStatus::from(user.status),
@@ -214,7 +213,7 @@ impl From<RustUserInfoDetails> for ffi::UserInfoDetails {
 impl From<RustPersonalAccessTokenInfo> for ffi::PersonalAccessTokenInfo {
     fn from(token: RustPersonalAccessTokenInfo) -> Self {
         let has_expiry = token.expiry_at.is_some();
-        ffi::PersonalAccessTokenInfo {
+        Self {
             name: token.name,
             has_expiry,
             expiry: token.expiry_at.map_or(0, |expiry_at| expiry_at.as_micros()),
@@ -225,8 +224,8 @@ impl From<RustPersonalAccessTokenInfo> for ffi::PersonalAccessTokenInfo {
 impl From<RustUserStatus> for ffi::UserStatus {
     fn from(status: RustUserStatus) -> Self {
         match status {
-            RustUserStatus::Active => ffi::UserStatus::Active,
-            RustUserStatus::Inactive => ffi::UserStatus::Inactive,
+            RustUserStatus::Active => Self::Active,
+            RustUserStatus::Inactive => Self::Inactive,
         }
     }
 }
@@ -236,8 +235,8 @@ impl TryFrom<ffi::UserStatus> for RustUserStatus {
 
     fn try_from(status: ffi::UserStatus) -> Result<Self, Self::Error> {
         match status {
-            ffi::UserStatus::Active => Ok(RustUserStatus::Active),
-            ffi::UserStatus::Inactive => Ok(RustUserStatus::Inactive),
+            ffi::UserStatus::Active => Ok(Self::Active),
+            ffi::UserStatus::Inactive => Ok(Self::Inactive),
             _ => Err("invalid user status".to_owned()),
         }
     }
@@ -247,10 +246,10 @@ impl TryFrom<Option<RustUserInfoDetails>> for ffi::UserInfoDetails {
     type Error = String;
 
     fn try_from(user: Option<RustUserInfoDetails>) -> Result<Self, Self::Error> {
-        match user {
-            Some(user) => Ok(ffi::UserInfoDetails::from(user)),
-            None => Err("user not found".to_string()),
-        }
+        user.map_or_else(
+            || Err("user not found".to_string()),
+            |user| Ok(Self::from(user)),
+        )
     }
 }
 
@@ -258,20 +257,22 @@ impl TryFrom<Option<RustConsumerOffsetInfo>> for ffi::ConsumerOffsetInfo {
     type Error = String;
 
     fn try_from(offset: Option<RustConsumerOffsetInfo>) -> Result<Self, Self::Error> {
-        match offset {
-            Some(offset) => Ok(ffi::ConsumerOffsetInfo {
-                partition_id: offset.partition_id,
-                current_offset: offset.current_offset,
-                stored_offset: offset.stored_offset,
-            }),
-            None => Err("consumer offset not found".to_string()),
-        }
+        offset.map_or_else(
+            || Err("consumer offset not found".to_string()),
+            |offset| {
+                Ok(Self {
+                    partition_id: offset.partition_id,
+                    current_offset: offset.current_offset,
+                    stored_offset: offset.stored_offset,
+                })
+            },
+        )
     }
 }
 
 impl From<(RustCacheMetricsKey, RustCacheMetrics)> for ffi::CacheMetricEntry {
     fn from((key, metrics): (RustCacheMetricsKey, RustCacheMetrics)) -> Self {
-        ffi::CacheMetricEntry {
+        Self {
             stream_id: key.stream_id,
             topic_id: key.topic_id,
             partition_id: key.partition_id,
@@ -285,7 +286,7 @@ impl From<(RustCacheMetricsKey, RustCacheMetrics)> for ffi::CacheMetricEntry {
 impl From<RustStats> for ffi::Stats {
     fn from(stats: RustStats) -> Self {
         let has_server_semver = stats.iggy_server_semver.is_some();
-        ffi::Stats {
+        Self {
             process_id: stats.process_id,
             cpu_usage: stats.cpu_usage,
             total_cpu_usage: stats.total_cpu_usage,
@@ -327,7 +328,7 @@ impl From<RustStats> for ffi::Stats {
 
 impl From<RustTransportEndpoints> for ffi::TransportEndpoints {
     fn from(endpoints: RustTransportEndpoints) -> Self {
-        ffi::TransportEndpoints {
+        Self {
             tcp: endpoints.tcp,
             quic: endpoints.quic,
             http: endpoints.http,
@@ -338,7 +339,7 @@ impl From<RustTransportEndpoints> for ffi::TransportEndpoints {
 
 impl From<RustClusterNode> for ffi::ClusterNode {
     fn from(node: RustClusterNode) -> Self {
-        ffi::ClusterNode {
+        Self {
             replica_id: node.replica_id,
             name: node.name,
             ip: node.ip,
@@ -351,7 +352,7 @@ impl From<RustClusterNode> for ffi::ClusterNode {
 
 impl From<RustClusterMetadata> for ffi::ClusterMetadata {
     fn from(metadata: RustClusterMetadata) -> Self {
-        ffi::ClusterMetadata {
+        Self {
             name: metadata.name,
             nodes: metadata
                 .nodes
@@ -362,9 +363,23 @@ impl From<RustClusterMetadata> for ffi::ClusterMetadata {
     }
 }
 
+impl From<RustClusterIdentity> for ffi::ClusterIdentity {
+    fn from(identity: RustClusterIdentity) -> Self {
+        let cluster_uid = identity.cluster_uid.map(u128::from);
+        Self {
+            name: identity.name,
+            has_geo_origin: identity.geo_origin.is_some(),
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            has_cluster_uid: cluster_uid.is_some(),
+            cluster_uid_lo: low_u64(cluster_uid.unwrap_or_default()),
+            cluster_uid_hi: (cluster_uid.unwrap_or_default() >> 64) as u64,
+        }
+    }
+}
+
 impl From<RustConnectionInfo> for ffi::ConnectionInfo {
     fn from(info: RustConnectionInfo) -> Self {
-        ffi::ConnectionInfo {
+        Self {
             protocol: info.protocol.as_str().to_owned(),
             server_address: info.server_address,
         }
@@ -373,7 +388,7 @@ impl From<RustConnectionInfo> for ffi::ConnectionInfo {
 
 impl From<RustGlobalPermissions> for ffi::GlobalPermissions {
     fn from(permissions: RustGlobalPermissions) -> Self {
-        ffi::GlobalPermissions {
+        Self {
             manage_servers: permissions.manage_servers,
             read_servers: permissions.read_servers,
             manage_users: permissions.manage_users,
@@ -390,7 +405,7 @@ impl From<RustGlobalPermissions> for ffi::GlobalPermissions {
 
 impl From<RustTopicPermissions> for ffi::TopicPermissions {
     fn from(permissions: RustTopicPermissions) -> Self {
-        ffi::TopicPermissions {
+        Self {
             manage_topic: permissions.manage_topic,
             read_topic: permissions.read_topic,
             poll_messages: permissions.poll_messages,
@@ -400,8 +415,12 @@ impl From<RustTopicPermissions> for ffi::TopicPermissions {
 }
 
 impl From<RustStreamPermissions> for ffi::StreamPermissions {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream and topic permission keys originate from 32-bit protocol identifiers"
+    )]
     fn from(permissions: RustStreamPermissions) -> Self {
-        ffi::StreamPermissions {
+        Self {
             manage_stream: permissions.manage_stream,
             read_stream: permissions.read_stream,
             manage_topics: permissions.manage_topics,
@@ -422,8 +441,12 @@ impl From<RustStreamPermissions> for ffi::StreamPermissions {
 }
 
 impl From<RustPermissions> for ffi::Permissions {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream and topic permission keys originate from 32-bit protocol identifiers"
+    )]
     fn from(permissions: RustPermissions) -> Self {
-        ffi::Permissions {
+        Self {
             global: ffi::GlobalPermissions::from(permissions.global),
             streams: permissions
                 .streams
@@ -440,7 +463,7 @@ impl From<RustPermissions> for ffi::Permissions {
 
 impl From<ffi::GlobalPermissions> for RustGlobalPermissions {
     fn from(permissions: ffi::GlobalPermissions) -> Self {
-        RustGlobalPermissions {
+        Self {
             manage_servers: permissions.manage_servers,
             read_servers: permissions.read_servers,
             manage_users: permissions.manage_users,
@@ -457,7 +480,7 @@ impl From<ffi::GlobalPermissions> for RustGlobalPermissions {
 
 impl From<ffi::TopicPermissions> for RustTopicPermissions {
     fn from(permissions: ffi::TopicPermissions) -> Self {
-        RustTopicPermissions {
+        Self {
             manage_topic: permissions.manage_topic,
             read_topic: permissions.read_topic,
             poll_messages: permissions.poll_messages,
@@ -482,7 +505,7 @@ impl TryFrom<ffi::StreamPermissions> for RustStreamPermissions {
         }
         let topics = (!topics.is_empty()).then_some(topics);
 
-        Ok(RustStreamPermissions {
+        Ok(Self {
             manage_stream: permissions.manage_stream,
             read_stream: permissions.read_stream,
             manage_topics: permissions.manage_topics,
@@ -508,7 +531,7 @@ impl TryFrom<ffi::Permissions> for RustPermissions {
         }
         let streams = (!streams.is_empty()).then_some(streams);
 
-        Ok(RustPermissions {
+        Ok(Self {
             global: RustGlobalPermissions::from(permissions.global),
             streams,
         })
@@ -517,7 +540,7 @@ impl TryFrom<ffi::Permissions> for RustPermissions {
 
 impl From<RustPartitionContext> for ffi::PartitionContext {
     fn from(context: RustPartitionContext) -> Self {
-        ffi::PartitionContext {
+        Self {
             incarnation: context.incarnation,
             owner_generation: context.owner_generation,
             metadata_op: context.metadata_op,
@@ -527,7 +550,7 @@ impl From<RustPartitionContext> for ffi::PartitionContext {
 
 impl From<RustPartition> for ffi::Partition {
     fn from(partition: RustPartition) -> Self {
-        ffi::Partition {
+        Self {
             id: partition.id,
             created_at: partition.created_at.as_micros(),
             segments_count: partition.segments_count,
@@ -575,7 +598,7 @@ fn resource_options_to_ffi(
 /// value. A key this build cannot read at all is dropped rather than guessed.
 /// String entries skip the header codec so the Rust SDK reports length bounds
 /// with the same error categories it uses for its own raw entries.
-pub(crate) fn ffi_options_to_raw(
+pub fn ffi_options_to_raw(
     options: Vec<ffi::HeaderEntry>,
 ) -> Result<BTreeMap<String, String>, String> {
     let string_kind = RustHeaderKind::String.as_code();
@@ -604,7 +627,7 @@ pub(crate) fn ffi_options_to_raw(
 
 /// Resolve reset key names into the typed set the Rust SDK validates against
 /// the scope's catalog. The C++ wrapper sends only catalog names.
-pub(crate) fn ffi_reset_keys(names: Vec<String>) -> Result<BTreeSet<OptionKey>, String> {
+pub fn ffi_reset_keys(names: Vec<String>) -> Result<BTreeSet<OptionKey>, String> {
     names
         .into_iter()
         .map(|name| {
@@ -627,7 +650,7 @@ impl ffi::StreamCreateOptions {
     }
 }
 
-pub(crate) fn parse_message_expiry(kind: &str, value: u64) -> Result<RustIggyExpiry, String> {
+pub fn parse_message_expiry(kind: &str, value: u64) -> Result<RustIggyExpiry, String> {
     parse_expiry("message expiry", kind, value)
 }
 
@@ -668,7 +691,7 @@ fn parse_topic_size(option: &str, value: &str) -> Result<RustMaxTopicSize, Strin
 
 impl From<RustOptionSpec> for ffi::OptionSpec {
     fn from(spec: RustOptionSpec) -> Self {
-        ffi::OptionSpec {
+        Self {
             key: spec.key,
             kind: spec.kind.as_code(),
             default_value: spec.default_value,
@@ -686,143 +709,93 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
     type Error = String;
 
     fn try_from(options: ffi::TopicCreateOptions) -> Result<Self, Self::Error> {
-        let compression_algorithm = if options.has_compression_algorithm {
-            Some(parse_compression_algorithm(&options.compression_algorithm)?)
-        } else {
-            None
-        };
-        let message_expiry = if options.has_message_expiry {
-            Some(parse_message_expiry(
-                &options.message_expiry_kind,
-                options.message_expiry_value,
-            )?)
-        } else {
-            None
-        };
-        let max_topic_size = if options.has_max_topic_size {
-            Some(parse_max_topic_size(&options.max_topic_size)?)
-        } else {
-            None
-        };
-        let segment_max_age = if options.has_segment_max_age {
-            Some(parse_expiry(
-                "segment max age",
-                &options.segment_max_age_kind,
-                options.segment_max_age_value,
-            )?)
-        } else {
-            None
-        };
-        let local_retention_age = if options.has_local_retention_age {
-            Some(parse_expiry(
-                "local retention age",
-                &options.local_retention_age_kind,
-                options.local_retention_age_value,
-            )?)
-        } else {
-            None
-        };
-        let local_retention_size = if options.has_local_retention_size {
-            Some(parse_topic_size(
-                "local retention size",
-                &options.local_retention_size,
-            )?)
-        } else {
-            None
-        };
-        let durability = if options.has_durability {
-            RustDurability::from_str(&options.durability)
-                .map_err(|error| format!("invalid durability '{}': {error}", options.durability))?
-        } else {
-            RustDurability::default()
-        };
-        let consumer_offset_durability = if options.has_consumer_offset_durability {
-            RustDurability::from_str(&options.consumer_offset_durability).map_err(|error| {
-                format!(
-                    "invalid consumer offset durability '{}': {error}",
-                    options.consumer_offset_durability
+        let compression_algorithm = options
+            .has_compression_algorithm
+            .then(|| parse_compression_algorithm(&options.compression_algorithm))
+            .transpose()?;
+        let message_expiry = options
+            .has_message_expiry
+            .then(|| {
+                parse_message_expiry(&options.message_expiry_kind, options.message_expiry_value)
+            })
+            .transpose()?;
+        let max_topic_size = options
+            .has_max_topic_size
+            .then(|| parse_max_topic_size(&options.max_topic_size))
+            .transpose()?;
+        let segment_max_age = options
+            .has_segment_max_age
+            .then(|| {
+                parse_expiry(
+                    "segment max age",
+                    &options.segment_max_age_kind,
+                    options.segment_max_age_value,
                 )
-            })?
-        } else {
-            RustDurability::default()
-        };
-        let partition_resize_policy = if options.has_partition_resize_policy {
-            Some(
-                RustPartitionResizePolicy::from_str(&options.partition_resize_policy).map_err(
-                    |error| {
-                        format!(
-                            "invalid partition resize policy '{}': {error}",
-                            options.partition_resize_policy
-                        )
-                    },
-                )?,
-            )
-        } else {
-            None
-        };
-        let topic_type = if options.has_topic_type {
-            Some(
-                RustTopicType::from_str(&options.topic_type).map_err(|error| {
-                    format!("invalid topic type '{}': {error}", options.topic_type)
-                })?,
-            )
-        } else {
-            None
-        };
-        let geo_mode = if options.has_geo_mode {
-            Some(
-                RustGeoMode::from_str(&options.geo_mode)
-                    .map_err(|error| format!("invalid geo mode '{}': {error}", options.geo_mode))?,
-            )
-        } else {
-            None
-        };
-        let mut raw = ffi_options_to_raw(options.raw_options)?;
-        if options.has_durability {
-            raw.remove("durability");
-        }
-        if options.has_consumer_offset_durability {
-            raw.remove("consumer_offset_durability");
-        }
-        Ok(RustTopicCreateOptions {
-            partitions_count: if options.has_partitions_count {
-                Some(options.partitions_count)
-            } else {
-                None
-            },
+            })
+            .transpose()?;
+        let local_retention_age = options
+            .has_local_retention_age
+            .then(|| {
+                parse_expiry(
+                    "local retention age",
+                    &options.local_retention_age_kind,
+                    options.local_retention_age_value,
+                )
+            })
+            .transpose()?;
+        let local_retention_size = options
+            .has_local_retention_size
+            .then(|| parse_topic_size("local retention size", &options.local_retention_size))
+            .transpose()?;
+        let durability =
+            parse_optional_option(options.has_durability, &options.durability, "durability")?
+                .unwrap_or_default();
+        let consumer_offset_durability = parse_optional_option(
+            options.has_consumer_offset_durability,
+            &options.consumer_offset_durability,
+            "consumer offset durability",
+        )?
+        .unwrap_or_default();
+        let partition_resize_policy = parse_optional_option(
+            options.has_partition_resize_policy,
+            &options.partition_resize_policy,
+            "partition resize policy",
+        )?;
+        let topic_type =
+            parse_optional_option(options.has_topic_type, &options.topic_type, "topic type")?;
+        let geo_mode = parse_optional_option(options.has_geo_mode, &options.geo_mode, "geo mode")?;
+        let raw = topic_raw_options(
+            options.raw_options,
+            options.has_durability,
+            options.has_consumer_offset_durability,
+        )?;
+        Ok(Self {
+            partitions_count: options
+                .has_partitions_count
+                .then_some(options.partitions_count),
             compression_algorithm,
             message_expiry,
             max_topic_size,
-            segment_size: if options.has_segment_size {
-                Some(RustIggyByteSize::from(options.segment_size))
-            } else {
-                None
-            },
+            segment_size: options
+                .has_segment_size
+                .then_some(RustIggyByteSize::from(options.segment_size)),
             durability,
             consumer_offset_durability,
             partition_resize_policy,
-            messages_required_to_save: if options.has_messages_required_to_save {
-                Some(options.messages_required_to_save)
-            } else {
-                None
-            },
-            size_of_messages_required_to_save: if options.has_size_of_messages_required_to_save {
-                Some(RustIggyByteSize::from(
+            messages_required_to_save: options
+                .has_messages_required_to_save
+                .then_some(options.messages_required_to_save),
+            size_of_messages_required_to_save: options
+                .has_size_of_messages_required_to_save
+                .then_some(RustIggyByteSize::from(
                     options.size_of_messages_required_to_save,
-                ))
-            } else {
-                None
-            },
-            preallocate_segments: if options.has_preallocate_segments {
-                Some(options.preallocate_segments)
-            } else {
-                None
-            },
-            replication_factor: if options.has_replication_factor {
-                Some(options.replication_factor)
-            } else {
-                None
-            },
+                )),
+            preallocate_segments: options
+                .has_preallocate_segments
+                .then_some(options.preallocate_segments),
+            replication_factor: options
+                .has_replication_factor
+                .then_some(options.replication_factor),
             segment_max_age,
             tiered_storage: options.has_tiered_storage.then_some(options.tiered_storage),
             local_retention_age,
@@ -834,6 +807,38 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
             raw,
         })
     }
+}
+
+fn topic_raw_options(
+    entries: Vec<ffi::HeaderEntry>,
+    has_durability: bool,
+    has_consumer_offset_durability: bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut raw = ffi_options_to_raw(entries)?;
+    if has_durability {
+        let _: Option<String> = raw.remove("durability");
+    }
+    if has_consumer_offset_durability {
+        let _: Option<String> = raw.remove("consumer_offset_durability");
+    }
+    Ok(raw)
+}
+
+fn parse_optional_option<T: FromStr>(
+    present: bool,
+    value: &str,
+    name: &str,
+) -> Result<Option<T>, String>
+where
+    T::Err: std::fmt::Display,
+{
+    present
+        .then(|| {
+            value
+                .parse()
+                .map_err(|error| format!("invalid {name} '{value}': {error}"))
+        })
+        .transpose()
 }
 
 impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
@@ -870,7 +875,7 @@ impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
         } else {
             None
         };
-        Ok(RustTopicUpdateOptions {
+        Ok(Self {
             name: options.has_name.then_some(options.name),
             message_expiry,
             max_topic_size,
@@ -878,6 +883,7 @@ impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
             local_retention_age,
             local_retention_size,
             geo_durations: options.geo_durations.into(),
+            geo_mode: parse_optional_option(options.has_geo_mode, &options.geo_mode, "geo mode")?,
             read_cache: options.read_cache.into(),
             reset: ffi_reset_keys(options.reset)?,
             raw_reset: options.raw_reset.into_iter().collect(),
@@ -890,7 +896,7 @@ impl TryFrom<ffi::StreamUpdateOptions> for RustStreamUpdateOptions {
     type Error = String;
 
     fn try_from(options: ffi::StreamUpdateOptions) -> Result<Self, Self::Error> {
-        Ok(RustStreamUpdateOptions {
+        Ok(Self {
             name: options.has_name.then_some(options.name),
             reset: ffi_reset_keys(options.reset)?,
             raw_reset: options.raw_reset.into_iter().collect(),
@@ -903,7 +909,7 @@ impl TryFrom<ffi::UserCreateOptions> for RustUserCreateOptions {
     type Error = String;
 
     fn try_from(options: ffi::UserCreateOptions) -> Result<Self, Self::Error> {
-        Ok(RustUserCreateOptions {
+        Ok(Self {
             raw: ffi_options_to_raw(options.raw_options)?,
         })
     }
@@ -913,7 +919,7 @@ impl TryFrom<ffi::UserUpdateOptions> for RustUserUpdateOptions {
     type Error = String;
 
     fn try_from(options: ffi::UserUpdateOptions) -> Result<Self, Self::Error> {
-        Ok(RustUserUpdateOptions {
+        Ok(Self {
             username: options.has_username.then_some(options.username),
             status: parse_user_status(options.has_status, options.status)?,
             reset: ffi_reset_keys(options.reset)?,
@@ -926,9 +932,9 @@ impl TryFrom<ffi::UserUpdateOptions> for RustUserUpdateOptions {
 impl From<RustStreamEncryptionSource> for ffi::StreamEncryptionSource {
     fn from(source: RustStreamEncryptionSource) -> Self {
         match source {
-            RustStreamEncryptionSource::None => ffi::StreamEncryptionSource::None,
-            RustStreamEncryptionSource::Stream => ffi::StreamEncryptionSource::Stream,
-            RustStreamEncryptionSource::Server => ffi::StreamEncryptionSource::Server,
+            RustStreamEncryptionSource::None => Self::None,
+            RustStreamEncryptionSource::Stream => Self::Stream,
+            RustStreamEncryptionSource::Server => Self::Server,
         }
     }
 }
@@ -936,8 +942,8 @@ impl From<RustStreamEncryptionSource> for ffi::StreamEncryptionSource {
 impl From<RustTopicType> for ffi::TopicType {
     fn from(topic_type: RustTopicType) -> Self {
         match topic_type {
-            RustTopicType::Normal => ffi::TopicType::Normal,
-            RustTopicType::Geo => ffi::TopicType::Geo,
+            RustTopicType::Normal => Self::Normal,
+            RustTopicType::Geo => Self::Geo,
         }
     }
 }
@@ -945,8 +951,9 @@ impl From<RustTopicType> for ffi::TopicType {
 impl From<RustGeoMode> for ffi::GeoMode {
     fn from(geo_mode: RustGeoMode) -> Self {
         match geo_mode {
-            RustGeoMode::Geo => ffi::GeoMode::Geo,
-            RustGeoMode::GeoTiered => ffi::GeoMode::GeoTiered,
+            RustGeoMode::Geo => Self::Geo,
+            RustGeoMode::GeoTiered => Self::GeoTiered,
+            RustGeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -955,7 +962,7 @@ impl From<ffi::GeoTopicDurations> for RustGeoTopicDurations {
     fn from(durations: ffi::GeoTopicDurations) -> Self {
         let duration =
             |has_value: bool, micros: u64| has_value.then(|| RustIggyDuration::from(micros));
-        RustGeoTopicDurations {
+        Self {
             fresh_upload_interval: duration(
                 durations.has_fresh_upload_interval,
                 durations.fresh_upload_interval_micros,
@@ -989,7 +996,7 @@ impl From<RustGeoTopicDurations> for ffi::GeoTopicDurations {
         let micros = |duration: Option<RustIggyDuration>| {
             duration.map_or(0, |duration| duration.as_micros())
         };
-        ffi::GeoTopicDurations {
+        Self {
             has_fresh_upload_interval: durations.fresh_upload_interval.is_some(),
             fresh_upload_interval_micros: micros(durations.fresh_upload_interval),
             has_consumer_offset_upload_interval: durations
@@ -1013,7 +1020,7 @@ impl From<RustGeoTopicDurations> for ffi::GeoTopicDurations {
 impl From<ffi::TopicReadCache> for RustTopicReadCache {
     fn from(read_cache: ffi::TopicReadCache) -> Self {
         let size = |has_value: bool, bytes: u64| has_value.then(|| RustIggyByteSize::from(bytes));
-        RustTopicReadCache {
+        Self {
             size: size(read_cache.has_read_cache_size, read_cache.read_cache_size),
             read_ahead: size(read_cache.has_read_ahead, read_cache.read_ahead),
         }
@@ -1023,7 +1030,7 @@ impl From<ffi::TopicReadCache> for RustTopicReadCache {
 impl From<RustTopicReadCache> for ffi::TopicReadCache {
     fn from(read_cache: RustTopicReadCache) -> Self {
         let bytes = |size: Option<RustIggyByteSize>| size.map_or(0, |size| size.as_bytes_u64());
-        ffi::TopicReadCache {
+        Self {
             has_read_cache_size: read_cache.size.is_some(),
             read_cache_size: bytes(read_cache.size),
             has_read_ahead: read_cache.read_ahead.is_some(),
@@ -1035,7 +1042,7 @@ impl From<RustTopicReadCache> for ffi::TopicReadCache {
 impl From<RustTopic> for ffi::Topic {
     fn from(topic: RustTopic) -> Self {
         let resolved = topic.resolved_options();
-        ffi::Topic {
+        Self {
             id: topic.id,
             created_at: topic.created_at.as_micros(),
             name: topic.name,
@@ -1059,7 +1066,7 @@ impl From<RustTopic> for ffi::Topic {
 impl From<RustTopicDetails> for ffi::TopicDetails {
     fn from(topic: RustTopicDetails) -> Self {
         let resolved = topic.resolved_options();
-        ffi::TopicDetails {
+        Self {
             id: topic.id,
             created_at: topic.created_at.as_micros(),
             name: topic.name,
@@ -1091,7 +1098,7 @@ impl From<RustStream> for ffi::Stream {
         let fingerprint = stream.encryption_key_fingerprint();
         let kek_fingerprints = stream.encryption_kek_fingerprints();
         let shadow_origin = stream.shadow_origin();
-        ffi::Stream {
+        Self {
             id: stream.id,
             created_at: stream.created_at.as_micros(),
             name: stream.name,
@@ -1117,7 +1124,7 @@ impl From<RustStreamDetails> for ffi::StreamDetails {
         let fingerprint = stream.encryption_key_fingerprint();
         let kek_fingerprints = stream.encryption_kek_fingerprints();
         let shadow_origin = stream.shadow_origin();
-        ffi::StreamDetails {
+        Self {
             id: stream.id,
             created_at: stream.created_at.as_micros(),
             name: stream.name,
@@ -1140,7 +1147,7 @@ impl From<RustStreamDetails> for ffi::StreamDetails {
 
 impl From<RustConsumerGroupInfo> for ffi::ConsumerGroupInfo {
     fn from(group: RustConsumerGroupInfo) -> Self {
-        ffi::ConsumerGroupInfo {
+        Self {
             stream_id: group.stream_id,
             topic_id: group.topic_id,
             group_id: group.group_id,
@@ -1150,7 +1157,7 @@ impl From<RustConsumerGroupInfo> for ffi::ConsumerGroupInfo {
 
 impl From<RustConsumerGroupMember> for ffi::ConsumerGroupMember {
     fn from(member: RustConsumerGroupMember) -> Self {
-        ffi::ConsumerGroupMember {
+        Self {
             id: member.id,
             partitions_count: member.partitions_count,
             partitions: member.partitions,
@@ -1160,7 +1167,7 @@ impl From<RustConsumerGroupMember> for ffi::ConsumerGroupMember {
 
 impl From<RustConsumerGroup> for ffi::ConsumerGroup {
     fn from(group: RustConsumerGroup) -> Self {
-        ffi::ConsumerGroup {
+        Self {
             id: group.id,
             name: group.name,
             partitions_count: group.partitions_count,
@@ -1171,7 +1178,7 @@ impl From<RustConsumerGroup> for ffi::ConsumerGroup {
 
 impl From<RustConsumerGroupDetails> for ffi::ConsumerGroupDetails {
     fn from(group: RustConsumerGroupDetails) -> Self {
-        ffi::ConsumerGroupDetails {
+        Self {
             id: group.id,
             name: group.name,
             partitions_count: group.partitions_count,
@@ -1185,38 +1192,39 @@ impl From<RustConsumerGroupDetails> for ffi::ConsumerGroupDetails {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the C++ bridge carries the high 64 bits in a separate field"
+)]
+const fn low_u64(value: u128) -> u64 {
+    value as u64
+}
+
 impl From<RustIggyMessage> for ffi::IggyMessagePolled {
     fn from(message: RustIggyMessage) -> Self {
-        let id_bytes = message.header.id.to_le_bytes();
-        let id_lo = u64::from_le_bytes(id_bytes[0..8].try_into().unwrap());
-        let id_hi = u64::from_le_bytes(id_bytes[8..16].try_into().unwrap());
-        let user_headers = match message.user_headers {
-            Some(raw_headers) => {
-                // Keep polling forward-compatible with future header kinds. Unlike the Rust SDK's
-                // typed decoder, this structural decoder preserves unknown kinds and values whose
-                // lengths do not match their fixed-width kind.
-                match WireUserHeaders::from_bytes(raw_headers) {
-                    Ok(wire_headers) => wire_headers
-                        .iter()
-                        .map(|entry| ffi::HeaderEntry {
-                            key: ffi::HeaderField {
-                                kind: entry.key_kind.0,
-                                value: entry.key.to_vec(),
-                            },
-                            value: ffi::HeaderField {
-                                kind: entry.value_kind.0,
-                                value: entry.value.to_vec(),
-                            },
-                        })
-                        .collect(),
-                    // A malformed header must not make its message or poll batch unreadable.
-                    Err(_) => Vec::new(),
-                }
-            }
-            None => Vec::new(),
-        };
+        let id_lo = low_u64(message.header.id);
+        let id_hi = (message.header.id >> 64) as u64;
+        // Preserve unknown header kinds. A malformed header must not hide the rest of the batch.
+        let user_headers = message
+            .user_headers
+            .and_then(|bytes| WireUserHeaders::from_bytes(bytes).ok())
+            .map_or_else(Vec::new, |wire_headers| {
+                wire_headers
+                    .iter()
+                    .map(|entry| ffi::HeaderEntry {
+                        key: ffi::HeaderField {
+                            kind: entry.key_kind.0,
+                            value: entry.key.to_vec(),
+                        },
+                        value: ffi::HeaderField {
+                            kind: entry.value_kind.0,
+                            value: entry.value.to_vec(),
+                        },
+                    })
+                    .collect()
+            });
 
-        ffi::IggyMessagePolled {
+        Self {
             checksum: message.header.checksum,
             id_lo,
             id_hi,
@@ -1236,7 +1244,7 @@ impl TryFrom<ffi::HeaderEntry> for RustHeaderEntry {
     type Error = String;
 
     fn try_from(entry: ffi::HeaderEntry) -> Result<Self, Self::Error> {
-        Ok(RustHeaderEntry {
+        Ok(Self {
             key: decode_field(entry.key.kind, entry.key.value)?,
             value: decode_field(entry.value.kind, entry.value.value)?,
         })
@@ -1266,91 +1274,52 @@ fn decode_field<T: HeaderFieldMarker>(
                 Err("Could not convert header field: bool values must encode as 0 or 1".to_string())
             }
         },
-        RustHeaderKind::Int8 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(i8::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: int8 values require exactly 1 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Int16 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(i16::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: int16 values require exactly 2 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Int32 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(i32::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: int32 values require exactly 4 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Int64 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(i64::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: int64 values require exactly 8 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Int128 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(i128::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: int128 values require exactly 16 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Uint8 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(u8::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: uint8 values require exactly 1 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Uint16 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(u16::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: uint16 values require exactly 2 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Uint32 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(u32::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: uint32 values require exactly 4 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Uint64 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(u64::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: uint64 values require exactly 8 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Uint128 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(u128::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: uint128 values require exactly 16 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Float32 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(f32::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: float32 values require exactly 4 bytes, got {}",
-                value.len()
-            )),
-        },
-        RustHeaderKind::Float64 => match value.try_into() {
-            Ok(bytes) => Ok(RustHeaderField::from(f64::from_le_bytes(bytes))),
-            Err(value) => Err(format!(
-                "Could not convert header field: float64 values require exactly 8 bytes, got {}",
-                value.len()
-            )),
-        },
+        RustHeaderKind::Int8 => Ok(RustHeaderField::from(i8::from_le_bytes(header_bytes(
+            value, "int8",
+        )?))),
+        RustHeaderKind::Int16 => Ok(RustHeaderField::from(i16::from_le_bytes(header_bytes(
+            value, "int16",
+        )?))),
+        RustHeaderKind::Int32 => Ok(RustHeaderField::from(i32::from_le_bytes(header_bytes(
+            value, "int32",
+        )?))),
+        RustHeaderKind::Int64 => Ok(RustHeaderField::from(i64::from_le_bytes(header_bytes(
+            value, "int64",
+        )?))),
+        RustHeaderKind::Int128 => Ok(RustHeaderField::from(i128::from_le_bytes(header_bytes(
+            value, "int128",
+        )?))),
+        RustHeaderKind::Uint8 => Ok(RustHeaderField::from(u8::from_le_bytes(header_bytes(
+            value, "uint8",
+        )?))),
+        RustHeaderKind::Uint16 => Ok(RustHeaderField::from(u16::from_le_bytes(header_bytes(
+            value, "uint16",
+        )?))),
+        RustHeaderKind::Uint32 => Ok(RustHeaderField::from(u32::from_le_bytes(header_bytes(
+            value, "uint32",
+        )?))),
+        RustHeaderKind::Uint64 => Ok(RustHeaderField::from(u64::from_le_bytes(header_bytes(
+            value, "uint64",
+        )?))),
+        RustHeaderKind::Uint128 => Ok(RustHeaderField::from(u128::from_le_bytes(header_bytes(
+            value, "uint128",
+        )?))),
+        RustHeaderKind::Float32 => Ok(RustHeaderField::from(f32::from_le_bytes(header_bytes(
+            value, "float32",
+        )?))),
+        RustHeaderKind::Float64 => Ok(RustHeaderField::from(f64::from_le_bytes(header_bytes(
+            value, "float64",
+        )?))),
     }
+}
+
+fn header_bytes<const N: usize>(value: Vec<u8>, kind: &str) -> Result<[u8; N], String> {
+    value.try_into().map_err(|value: Vec<u8>| {
+        format!(
+            "Could not convert header field: {kind} values require exactly {N} bytes, got {}",
+            value.len()
+        )
+    })
 }
 
 impl TryFrom<ffi::IggyMessageToSend> for RustIggyMessage {
@@ -1373,9 +1342,9 @@ impl TryFrom<ffi::IggyMessageToSend> for RustIggyMessage {
                 );
             }
         }
-        let id = ((message.id_hi as u128) << 64) | (message.id_lo as u128);
+        let id = (u128::from(message.id_hi) << 64) | u128::from(message.id_lo);
         let payload = Bytes::from(message.payload);
-        RustIggyMessage::builder()
+        Self::builder()
             .id(id)
             .payload(payload)
             .maybe_user_headers((!user_headers.is_empty()).then_some(user_headers))
@@ -1387,7 +1356,7 @@ impl TryFrom<ffi::IggyMessageToSend> for RustIggyMessage {
 impl From<RustPolledMessages> for ffi::PolledMessages {
     fn from(messages: RustPolledMessages) -> Self {
         let positions = Box::new(BatchPositions::from(&messages));
-        ffi::PolledMessages {
+        Self {
             partition_id: messages.partition_id,
             current_offset: messages.current_offset,
             count: messages.count,
@@ -1413,7 +1382,7 @@ impl From<RustPollOptions> for ffi::PollOptions {
             Some(RustCommitEvery::Messages(count)) => (ffi::CommitEvery::Messages, count.get()),
             Some(RustCommitEvery::Batch) => (ffi::CommitEvery::Batch, 0),
         };
-        ffi::PollOptions {
+        Self {
             count: options.count,
             max_wait_micros: options.max_wait.as_micros(),
             min_count: options.min_count,
@@ -1445,7 +1414,7 @@ impl TryFrom<ffi::PollOptions> for RustPollOptions {
             ffi::CommitPolicy::Auto => RustCommitPolicy::Auto(RustAutoCommit::try_from(&options)?),
             _ => return Err("invalid commit policy".to_owned()),
         };
-        Ok(RustPollOptions {
+        Ok(Self {
             count: options.count,
             max_wait: RustIggyDuration::from(options.max_wait_micros),
             min_count: options.min_count,
@@ -1483,7 +1452,7 @@ impl TryFrom<&ffi::PollOptions> for RustAutoCommit {
             ffi::CommitAfter::Marked => RustCommitAfter::Marked,
             _ => return Err("invalid auto commit point".to_owned()),
         };
-        Ok(RustAutoCommit {
+        Ok(Self {
             interval,
             every,
             after,
@@ -1496,13 +1465,11 @@ impl TryFrom<ffi::PollingStrategy> for RustPollingStrategy {
 
     fn try_from(strategy: ffi::PollingStrategy) -> Result<Self, Self::Error> {
         match strategy.kind.as_str() {
-            "offset" => Ok(RustPollingStrategy::offset(strategy.value)),
-            "timestamp" => Ok(RustPollingStrategy::timestamp(IggyTimestamp::from(
-                strategy.value,
-            ))),
-            "first" => Ok(RustPollingStrategy::first()),
-            "last" => Ok(RustPollingStrategy::last()),
-            "next" => Ok(RustPollingStrategy::next()),
+            "offset" => Ok(Self::offset(strategy.value)),
+            "timestamp" => Ok(Self::timestamp(IggyTimestamp::from(strategy.value))),
+            "first" => Ok(Self::first()),
+            "last" => Ok(Self::last()),
+            "next" => Ok(Self::next()),
             kind => Err(format!("invalid polling strategy: {kind}")),
         }
     }
@@ -1510,7 +1477,7 @@ impl TryFrom<ffi::PollingStrategy> for RustPollingStrategy {
 
 impl From<RustSendMessagesConfirmationResponse> for ffi::SendMessagesConfirmation {
     fn from(confirmation: RustSendMessagesConfirmationResponse) -> Self {
-        ffi::SendMessagesConfirmation {
+        Self {
             stream_id: confirmation.stream_id,
             topic_id: confirmation.topic_id,
             partition_id: confirmation.partition_id,
@@ -1521,7 +1488,7 @@ impl From<RustSendMessagesConfirmationResponse> for ffi::SendMessagesConfirmatio
 
 impl From<RustSendMessagesResponse> for ffi::SendMessagesResponse {
     fn from(response: RustSendMessagesResponse) -> Self {
-        ffi::SendMessagesResponse {
+        Self {
             confirmations: response
                 .confirmations
                 .into_iter()
@@ -1644,11 +1611,11 @@ impl TryFrom<ffi::MetadataChangesQuery> for MetadataChangesQuery {
 
 impl From<MetadataChangeCursor> for ffi::MetadataChangeCursor {
     fn from(cursor: MetadataChangeCursor) -> Self {
-        ffi::MetadataChangeCursor {
-            log_id_lo: cursor.log_id as u64,
+        Self {
+            log_id_lo: low_u64(cursor.log_id),
             log_id_hi: (cursor.log_id >> 64) as u64,
             op: cursor.op,
-            checksum_lo: cursor.checksum as u64,
+            checksum_lo: low_u64(cursor.checksum),
             checksum_hi: (cursor.checksum >> 64) as u64,
             ordinal: cursor.ordinal,
             text: cursor.to_string(),
@@ -1658,7 +1625,7 @@ impl From<MetadataChangeCursor> for ffi::MetadataChangeCursor {
 
 impl From<MetadataCurrentPageToken> for ffi::MetadataCurrentPageToken {
     fn from(token: MetadataCurrentPageToken) -> Self {
-        ffi::MetadataCurrentPageToken {
+        Self {
             text: token.to_string(),
             anchor: token.anchor().into(),
             required_head: token.required_head(),
@@ -1672,11 +1639,11 @@ impl From<MetadataCurrentPageToken> for ffi::MetadataCurrentPageToken {
 impl From<MetadataChanges> for ffi::MetadataChanges {
     fn from(changes: MetadataChanges) -> Self {
         let log_id = changes.log_id.unwrap_or_default();
-        ffi::MetadataChanges {
+        Self {
             status: WireMetadataChangeStatus::from(changes.status).as_u8(),
             phase: WireMetadataChangePhase::from(changes.phase).as_u8(),
             has_log_id: changes.log_id.is_some(),
-            log_id_lo: log_id as u64,
+            log_id_lo: low_u64(log_id),
             log_id_hi: (log_id >> 64) as u64,
             oldest_op: changes.oldest_op,
             retained_since: changes.retained_since,
@@ -1705,10 +1672,10 @@ impl From<MetadataChanges> for ffi::MetadataChanges {
 
 impl From<MetadataChangeRecord> for ffi::MetadataChangeRecord {
     fn from(record: MetadataChangeRecord) -> Self {
-        let mut converted = ffi::MetadataChangeRecord {
+        let mut converted = Self {
             op: record.op,
             ordinal: record.ordinal,
-            checksum_lo: record.checksum as u64,
+            checksum_lo: low_u64(record.checksum),
             checksum_hi: (record.checksum >> 64) as u64,
             timestamp: record.timestamp,
             has_actor_user_id: record.actor_user_id.is_some(),
@@ -1771,12 +1738,12 @@ impl From<MetadataChangeRecord> for ffi::MetadataChangeRecord {
 
 impl From<MetadataCurrentItem> for ffi::MetadataCurrentItem {
     fn from(item: MetadataCurrentItem) -> Self {
-        let group = item
+        let known_group = item
             .group()
             .map_or(0, |group| WireMetadataChangeGroup::from(group).as_u8());
-        let known = |body: ffi::MetadataChangeBody| ffi::MetadataCurrentItem {
+        let known = |body: ffi::MetadataChangeBody| Self {
             form: ffi::MetadataChangeForm::Known,
-            group,
+            group: known_group,
             group_name: String::new(),
             body,
         };
@@ -1789,7 +1756,7 @@ impl From<MetadataCurrentItem> for ffi::MetadataCurrentItem {
             MetadataCurrentItem::User(body) => known(body.into()),
             MetadataCurrentItem::PersonalAccessToken(body) => known(body.into()),
             MetadataCurrentItem::Session(body) => known(body.into()),
-            MetadataCurrentItem::Unknown { group, body } => ffi::MetadataCurrentItem {
+            MetadataCurrentItem::Unknown { group, body } => Self {
                 form: ffi::MetadataChangeForm::Unknown,
                 group,
                 group_name: String::new(),
@@ -1798,7 +1765,7 @@ impl From<MetadataCurrentItem> for ffi::MetadataCurrentItem {
                     ..ffi::MetadataChangeBody::default()
                 },
             },
-            MetadataCurrentItem::UnknownJson { group, body } => ffi::MetadataCurrentItem {
+            MetadataCurrentItem::UnknownJson { group, body } => Self {
                 form: ffi::MetadataChangeForm::UnknownJson,
                 group: 0,
                 group_name: group,
@@ -1813,7 +1780,7 @@ impl From<MetadataCurrentItem> for ffi::MetadataCurrentItem {
 
 impl Default for ffi::MetadataChangeBody {
     fn default() -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: 0,
             stream_created_op: 0,
             topic_id: 0,
@@ -1852,20 +1819,20 @@ impl Default for ffi::MetadataChangeBody {
 impl From<MetadataOptions> for ffi::MetadataChangeBody {
     fn from(options: MetadataOptions) -> Self {
         match options {
-            MetadataOptions::Readable(options) => ffi::MetadataChangeBody {
+            MetadataOptions::Readable(options) => Self {
                 options_readable: true,
                 options: resource_options_to_ffi(&options, true),
                 derived_options: resource_options_to_ffi(&options, false),
-                ..ffi::MetadataChangeBody::default()
+                ..Self::default()
             },
-            MetadataOptions::Unreadable => ffi::MetadataChangeBody::default(),
+            MetadataOptions::Unreadable => Self::default(),
         }
     }
 }
 
 impl From<MetadataStreamChange> for ffi::MetadataChangeBody {
     fn from(body: MetadataStreamChange) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             created_at: body.created_at,
@@ -1877,21 +1844,21 @@ impl From<MetadataStreamChange> for ffi::MetadataChangeBody {
 
 impl From<MetadataStreamDeleted> for ffi::MetadataChangeBody {
     fn from(body: MetadataStreamDeleted) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             created_at: body.created_at,
             name: body.name,
             has_requested_op: body.requested_op.is_some(),
             requested_op: body.requested_op.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataTopicChange> for ffi::MetadataChangeBody {
     fn from(body: MetadataTopicChange) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1906,7 +1873,7 @@ impl From<MetadataTopicChange> for ffi::MetadataChangeBody {
 
 impl From<MetadataTopicItem> for ffi::MetadataChangeBody {
     fn from(body: MetadataTopicItem) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1920,7 +1887,7 @@ impl From<MetadataTopicItem> for ffi::MetadataChangeBody {
 
 impl From<MetadataTopicDeleted> for ffi::MetadataChangeBody {
     fn from(body: MetadataTopicDeleted) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1929,14 +1896,14 @@ impl From<MetadataTopicDeleted> for ffi::MetadataChangeBody {
             name: body.name,
             has_requested_op: body.requested_op.is_some(),
             requested_op: body.requested_op.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataPartitionsChanged> for ffi::MetadataChangeBody {
     fn from(body: MetadataPartitionsChanged) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1945,27 +1912,27 @@ impl From<MetadataPartitionsChanged> for ffi::MetadataChangeBody {
             partition_ids: body.removed_partition_ids,
             has_requested_op: body.requested_op.is_some(),
             requested_op: body.requested_op.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataPartitionsItem> for ffi::MetadataChangeBody {
     fn from(body: MetadataPartitionsItem) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
             topic_created_op: body.topic_created_op,
             partitions_count: body.partitions_count,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataConsumerGroupCreated> for ffi::MetadataChangeBody {
     fn from(body: MetadataConsumerGroupCreated) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1973,14 +1940,14 @@ impl From<MetadataConsumerGroupCreated> for ffi::MetadataChangeBody {
             group_id: body.group_id,
             name: body.name,
             consumer_groups_count: body.consumer_groups_count,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataConsumerGroupDeleted> for ffi::MetadataChangeBody {
     fn from(body: MetadataConsumerGroupDeleted) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1990,28 +1957,28 @@ impl From<MetadataConsumerGroupDeleted> for ffi::MetadataChangeBody {
             consumer_groups_count: body.consumer_groups_count,
             has_requested_op: body.requested_op.is_some(),
             requested_op: body.requested_op.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataConsumerGroupItem> for ffi::MetadataChangeBody {
     fn from(body: MetadataConsumerGroupItem) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
             topic_created_op: body.topic_created_op,
             group_id: body.group_id,
             name: body.name,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataMemberJoined> for ffi::MetadataChangeBody {
     fn from(body: MetadataMemberJoined) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -2019,18 +1986,18 @@ impl From<MetadataMemberJoined> for ffi::MetadataChangeBody {
             group_id: body.group_id,
             has_member_id: true,
             member_id: body.member_id,
-            client_id_lo: body.client_id as u64,
+            client_id_lo: low_u64(body.client_id),
             client_id_hi: (body.client_id >> 64) as u64,
             members_count: body.members_count,
             partition_ids: body.partition_ids,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataMemberLeft> for ffi::MetadataChangeBody {
     fn from(body: MetadataMemberLeft) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -2038,18 +2005,18 @@ impl From<MetadataMemberLeft> for ffi::MetadataChangeBody {
             group_id: body.group_id,
             has_member_id: true,
             member_id: body.member_id,
-            client_id_lo: body.client_id as u64,
+            client_id_lo: low_u64(body.client_id),
             client_id_hi: (body.client_id >> 64) as u64,
             members_count: body.members_count,
             reason: WireMemberLeftReason::from(body.reason).as_u8(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataPartitionHandedOver> for ffi::MetadataChangeBody {
     fn from(body: MetadataPartitionHandedOver) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -2058,14 +2025,14 @@ impl From<MetadataPartitionHandedOver> for ffi::MetadataChangeBody {
             partition_id: body.partition_id,
             has_member_id: body.member_id.is_some(),
             member_id: body.member_id.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataMemberItem> for ffi::MetadataChangeBody {
     fn from(body: MetadataMemberItem) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -2073,17 +2040,17 @@ impl From<MetadataMemberItem> for ffi::MetadataChangeBody {
             group_id: body.group_id,
             has_member_id: true,
             member_id: body.member_id,
-            client_id_lo: body.client_id as u64,
+            client_id_lo: low_u64(body.client_id),
             client_id_hi: (body.client_id >> 64) as u64,
             partition_ids: body.partition_ids,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataUserChange> for ffi::MetadataChangeBody {
     fn from(body: MetadataUserChange) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
             name: body.username,
@@ -2097,77 +2064,77 @@ impl From<MetadataUserChange> for ffi::MetadataChangeBody {
 
 impl From<MetadataUserIdentity> for ffi::MetadataChangeBody {
     fn from(body: MetadataUserIdentity) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
             name: body.username,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataUserPermissionsUpdated> for ffi::MetadataChangeBody {
     fn from(body: MetadataUserPermissionsUpdated) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
             name: body.username,
             has_permissions: body.permissions.is_some(),
             permissions: ffi::Permissions::from(body.permissions.unwrap_or_default()),
             reason: WirePermissionsUpdatedReason::from(body.reason).as_u8(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataTokenChange> for ffi::MetadataChangeBody {
     fn from(body: MetadataTokenChange) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
             name: body.name,
             has_expiry: body.expiry.is_some(),
             expiry: body.expiry.unwrap_or_default(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataTokenDeleted> for ffi::MetadataChangeBody {
     fn from(body: MetadataTokenDeleted) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
             name: body.name,
             reason: WireTokenDeletedReason::from(body.reason).as_u8(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataSession> for ffi::MetadataChangeBody {
     fn from(body: MetadataSession) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
-            client_id_lo: body.client_id as u64,
+            client_id_lo: low_u64(body.client_id),
             client_id_hi: (body.client_id >> 64) as u64,
             session: body.session,
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }
 
 impl From<MetadataSessionClosed> for ffi::MetadataChangeBody {
     fn from(body: MetadataSessionClosed) -> Self {
-        ffi::MetadataChangeBody {
+        Self {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
-            client_id_lo: body.client_id as u64,
+            client_id_lo: low_u64(body.client_id),
             client_id_hi: (body.client_id >> 64) as u64,
             session: body.session,
             reason: WireSessionClosedReason::from(body.reason).as_u8(),
-            ..ffi::MetadataChangeBody::default()
+            ..Self::default()
         }
     }
 }

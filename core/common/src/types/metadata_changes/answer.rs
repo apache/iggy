@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 /// One page of the change log, or of the current state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetadataChanges {
+    /// Outcome of the query, which says what the caller does next.
     pub status: MetadataChangeStatus,
+    /// Whether the page holds change records or current state items.
     pub phase: MetadataChangePhase,
     /// This node's log id, absent before it applied op 1.
     #[serde(with = "hex_u128_option")]
@@ -42,7 +44,9 @@ pub struct MetadataChanges {
     pub next: Option<MetadataChangeCursor>,
     /// More entries remain after `next`, or another state page exists.
     pub has_more: bool,
+    /// Change records of a changes page.
     pub records: Vec<MetadataChangeRecord>,
+    /// Current state items of a current page.
     pub items: Vec<MetadataCurrentItem>,
     /// Continuation of a current state scan, absent once it is complete. On
     /// `behind` it echoes the token of the page to retry, with `has_more`

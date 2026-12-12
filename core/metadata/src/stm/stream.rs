@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The streams state machine: streams, topics, partitions and their consumer
+//! groups, with the pending deletes, the shadow and cluster state, and the
+//! segment list that share its snapshot.
+
 use crate::stm::cluster::ClusterState;
 use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_configuration};
 
@@ -48,7 +52,7 @@ use crate::{collect_handlers, define_state, impl_fill_restore};
 use ahash::{AHashMap, AHashSet};
 use bytes::{BufMut, Bytes, BytesMut};
 use consensus::{ConfigurationError, GroupConfiguration, ReplicaSet, ReplicaSetError};
-use iggy_binary_protocol::codec::{WireDecode, WireEncode};
+use iggy_binary_protocol::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
 
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 
@@ -81,7 +85,7 @@ use iggy_binary_protocol::{WireIdentifier, WireName};
 use iggy_common::{
     IggyTimestamp, NodeStats, NodeStatsSample, PartitionStats, ResourceOptions, StorageIncarnation,
     StreamStats, TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType,
-    store_fixed_durability,
+    fix_options_by_mode,
 };
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +97,7 @@ use std::time::Instant;
 mod groups;
 mod handlers;
 mod lookups;
+pub use lookups::{GeoLinkHolder, LinkedShadowSource};
 mod partition_queries;
 mod replication;
 #[cfg(any(test, feature = "simulator"))]
@@ -110,8 +115,11 @@ pub const RECENT_PARTITION_CHANGES_RETAINED: usize = 65_536;
 /// Partition snapshot representation for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionSnapshot {
+    /// Partition id within its topic.
     pub id: usize,
+    /// Consensus group that replicates the partition.
     pub consensus_group_id: u64,
+    /// When the partition was created.
     pub created_at: IggyTimestamp,
     /// `#[serde(default)]` so snapshots predating this field restore
     /// with revision 0 instead of failing to decode.
@@ -151,10 +159,14 @@ pub struct PartitionSnapshot {
     pub transition: Option<u64>,
 }
 
+/// A committed partition of a topic.
 #[derive(Debug, Clone)]
 pub struct Partition {
+    /// Partition id within its topic.
     pub id: usize,
+    /// Consensus group that replicates the partition.
     pub consensus_group_id: u64,
+    /// When the partition was created.
     pub created_at: IggyTimestamp,
     /// `StreamsInner::revision` at creation. Reconciler compares it to the
     /// epoch it stored at materialisation; a mismatch means a delete+recreate
@@ -195,6 +207,9 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// A partition that every node stores, with nothing trimmed and no
+    /// retirement debt.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn new(
         id: usize,
@@ -218,12 +233,6 @@ impl Partition {
             epoch_view: 0,
             transition: None,
         }
-    }
-
-    #[must_use]
-    pub const fn with_members(mut self, members: ReplicaSet) -> Self {
-        self.members = Some(members);
-        self
     }
 
     /// The nodes storing this partition in a cluster of `nodes` nodes.
@@ -291,7 +300,11 @@ fn committed_report(inner: &StreamsInner, status: &PartitionStatusEntry) -> bool
 /// [`Streams::partition_replication`] counts them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PartitionReplication {
+    /// Partitions with fewer in-sync replicas than members.
     pub under_replicated: usize,
+    /// Partitions that cannot commit: fewer in-sync replicas than a write
+    /// quorum, or, with the primary down, fewer live members than a view
+    /// change needs.
     pub below_write_quorum: usize,
 }
 
@@ -438,7 +451,7 @@ impl PlacementIndex {
             if let Some(count) = counts.get_mut(key) {
                 *count -= 1;
                 if *count == 0 {
-                    counts.remove(key);
+                    let _: Option<u64> = counts.remove(key);
                 }
             }
         }
@@ -485,9 +498,13 @@ impl CatalogCounts {
 /// Committed resources of every kind, counted without a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceCounts {
+    /// Committed streams.
     pub streams: usize,
+    /// Committed topics.
     pub topics: usize,
+    /// Committed partitions.
     pub partitions: usize,
+    /// Committed consumer groups.
     pub consumer_groups: usize,
 }
 
@@ -499,29 +516,42 @@ pub struct ResourceCounts {
 /// deltas. Dropping the fields would break decode of existing checkpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsSnapshot {
+    /// Size of the stored messages in bytes.
     pub size_bytes: u64,
+    /// Number of stored messages.
     pub messages_count: u64,
+    /// Number of segments.
     pub segments_count: u32,
 }
 
 /// Topic snapshot representation for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopicSnapshot {
+    /// Topic id within its stream.
     pub id: usize,
+    /// Topic name, unique within its stream.
     pub name: String,
+    /// When the topic was created.
     pub created_at: IggyTimestamp,
+    /// Topic totals, see [`StatsSnapshot`].
     pub stats: StatsSnapshot,
+    /// The topic's partitions, in id order.
     pub partitions: Vec<PartitionSnapshot>,
     // `round_robin_counter` is intentionally NOT snapshotted. It is a local
     // load-balancing hint advanced on the `Balanced`-send read path (outside
     // the replicated apply), so each replica's value drifts independently;
     // persisting it would make the snapshot diverge per replica. Restored to 0.
+    /// The topic's consumer groups by group id, in id order.
     #[serde(default)]
     pub consumer_groups: Vec<(u64, ConsumerGroupSnapshot)>,
+    /// Id that the next consumer group create takes, see
+    /// [`Topic::next_consumer_group_id`].
     #[serde(default)]
     pub next_consumer_group_id: u64,
+    /// The topic's stored options, see [`Topic::options`].
     #[serde(default)]
     pub options: ResourceOptions,
+    /// See [`Topic::consumer_group_catalog_op`].
     #[serde(default)]
     pub consumer_group_catalog_op: u64,
     /// Metadata op that created this topic incarnation. A reused topic id
@@ -535,10 +565,14 @@ pub struct TopicSnapshot {
     pub recovered_from: Option<u128>,
 }
 
+/// A committed topic of a stream, with its partitions and consumer groups.
 #[derive(Debug, Clone)]
 pub struct Topic {
+    /// Topic id within its stream.
     pub id: usize,
+    /// Topic name, unique within its stream.
     pub name: Arc<str>,
+    /// When the topic was created.
     pub created_at: IggyTimestamp,
     /// The client's explicit keys plus the defaults derived at admission, the
     /// single source of truth for the topic's settings. `partitions_count` is
@@ -548,8 +582,13 @@ pub struct Topic {
     /// Typed view of `options`, rebuilt whenever they change. Not persisted.
     pub resolved: TopicResolvedOptions,
 
+    /// Topic totals, one `Arc` for both left-right buffers (see
+    /// [`StatsRegistry`]).
     pub stats: Arc<TopicStats>,
+    /// The topic's partitions. Ids ascend over the vector.
     pub partitions: Vec<Partition>,
+    /// Position of the next partition that a `Balanced` send picks. Local to
+    /// this node and not snapshotted.
     pub round_robin_counter: Arc<AtomicUsize>,
 
     /// Consumer groups belonging to this topic, keyed by monotonic group id.
@@ -607,6 +646,9 @@ impl Default for Topic {
 }
 
 impl Topic {
+    /// A topic with no partitions or consumer groups and default options. Its
+    /// totals roll up into `stream_stats`.
+    #[cfg(any(test, feature = "simulator"))]
     pub fn new(name: Arc<str>, created_at: IggyTimestamp, stream_stats: Arc<StreamStats>) -> Self {
         Self {
             id: 0,
@@ -640,7 +682,7 @@ impl Topic {
     /// the durability that the topic's mode fixes.
     pub fn set_options(&mut self, mut options: ResourceOptions) {
         self.resolved =
-            store_fixed_durability(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
+            fix_options_by_mode(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
         self.options = options;
     }
 
@@ -651,14 +693,30 @@ impl Topic {
     }
 
     /// Whether the deletes of removed incarnations leave the objects of the
-    /// topic's partitions alone. A geo topic's objects wait for the topic's
-    /// tombstone, and a shadow topic keeps none in this cluster's store.
+    /// topic's partitions alone. The objects of a geo topic that places its
+    /// batches wait for the topic's tombstone, because its peers read them,
+    /// and a shadow topic that reads its peer's store keeps none in this
+    /// cluster's store. A geo topic in the `geo_link` mode and a linked
+    /// shadow topic tier their own logs into this cluster's store, where no
+    /// peer reads them, so their objects go with the incarnation.
     #[must_use]
     pub fn skips_object_deletes(&self) -> bool {
+        (self.is_geo() && !self.resolved.runtime.geo_link_origin)
+            || self.shadow.is_some_and(|shadow| !shadow.is_linked())
+    }
+
+    /// Whether every partition of the topic carries one incarnation, the
+    /// revision of its first partition. The peers address the partitions of
+    /// a geo topic in any mode under one incarnation: in its store, in its
+    /// positions, and in the fence of the reads of a link. A shadow topic
+    /// keeps the same shape. Neither deletes a partition, so no partition id
+    /// comes back under it.
+    #[must_use]
+    pub fn shares_one_incarnation(&self) -> bool {
         self.is_geo() || self.shadow.is_some()
     }
 
-    pub fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {
+    pub(crate) fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {
         for group in self.consumer_groups.values_mut() {
             group.rebalance_members(&self.partitions, metadata_op, timestamp.as_micros());
         }
@@ -694,7 +752,17 @@ impl Topic {
 
     /// The list item of `group`, one of the consumer groups of this topic.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::missing_panics_doc)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "partition and member counts fit `u32`, and a group id passes `u32::MAX` only \
+                  after about 4 billion creates on one topic, which \
+                  `Topic::next_consumer_group_id` calls unreachable in practice"
+    )]
+    #[expect(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "`unknown` is a valid name, so the fallback cannot panic"
+    )]
     pub fn consumer_group_response(&self, group: &ConsumerGroup) -> ConsumerGroupResponse {
         ConsumerGroupResponse {
             id: group.id as u32,
@@ -738,11 +806,17 @@ impl Topic {
 /// Stream snapshot representation for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamSnapshot {
+    /// Stream id.
     pub id: usize,
+    /// Stream name, unique among streams.
     pub name: String,
+    /// When the stream was created.
     pub created_at: IggyTimestamp,
+    /// Stream totals, see [`StatsSnapshot`].
     pub stats: StatsSnapshot,
+    /// The stream's topics by topic id.
     pub topics: Vec<(usize, TopicSnapshot)>,
+    /// The stream's stored options.
     #[serde(default)]
     pub options: ResourceOptions,
     /// Metadata op that created this stream incarnation. A reused stream id
@@ -753,11 +827,16 @@ pub struct StreamSnapshot {
     pub shadow: Option<ShadowStream>,
 }
 
+/// A committed stream with its topics.
 #[derive(Debug)]
 pub struct Stream {
+    /// Stream id.
     pub id: usize,
+    /// Stream name, unique among streams.
     pub name: Arc<str>,
+    /// When the stream was created.
     pub created_at: IggyTimestamp,
+    /// The stream's stored options.
     pub options: ResourceOptions,
     /// Metadata op that created this stream incarnation.
     pub created_op: u64,
@@ -765,7 +844,10 @@ pub struct Stream {
     /// a stream of this cluster.
     pub shadow: Option<ShadowStream>,
 
+    /// Stream totals, one `Arc` for both left-right buffers (see
+    /// [`StatsRegistry`]).
     pub stats: Arc<StreamStats>,
+    /// The stream's topics by topic id.
     pub topics: IdSlab<Topic>,
     pub(crate) topic_index: AHashMap<Arc<str>, usize>,
     pub(crate) topics_by_creation: BTreeSet<(u64, usize)>,
@@ -806,6 +888,8 @@ impl Clone for Stream {
 }
 
 impl Stream {
+    /// A stream with no topics and default options.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn new(name: Arc<str>, created_at: IggyTimestamp) -> Self {
         Self {
@@ -822,6 +906,8 @@ impl Stream {
         }
     }
 
+    /// The topics after `after` in creation order, newest first when
+    /// `descending`. The key of a topic is `(created_at micros, topic id)`.
     pub fn topics_by_created_after(
         &self,
         after: Option<(u64, usize)>,
@@ -836,7 +922,11 @@ impl Stream {
     }
 
     #[must_use]
-    pub fn with_stats(name: Arc<str>, created_at: IggyTimestamp, stats: Arc<StreamStats>) -> Self {
+    pub(crate) fn with_stats(
+        name: Arc<str>,
+        created_at: IggyTimestamp,
+        stats: Arc<StreamStats>,
+    ) -> Self {
         Self {
             id: 0,
             name,
@@ -928,6 +1018,7 @@ struct CounterSample {
 }
 
 impl StatsRegistry {
+    /// The partitions this node hears about but does not store.
     #[must_use]
     pub const fn directory(&self) -> &PartitionDirectory {
         &self.directory
@@ -940,9 +1031,7 @@ impl StatsRegistry {
     }
 
     pub(crate) fn stream(&self, id: usize) -> Arc<StreamStats> {
-        self.streams
-            .lock()
-            .expect("stats registry mutex poisoned")
+        lock_entries(&self.streams)
             .entry(id)
             .or_insert_with(|| Arc::new(StreamStats::new(Arc::clone(&self.node))))
             .clone()
@@ -954,9 +1043,7 @@ impl StatsRegistry {
         topic_id: usize,
         parent: Arc<StreamStats>,
     ) -> Arc<TopicStats> {
-        self.topics
-            .lock()
-            .expect("stats registry mutex poisoned")
+        lock_entries(&self.topics)
             .entry((stream_id, topic_id))
             .or_insert_with(|| Arc::new(TopicStats::new(parent)))
             .clone()
@@ -990,9 +1077,7 @@ impl StatsRegistry {
         partition: &Partition,
         parent: Arc<TopicStats>,
     ) -> Arc<PartitionStats> {
-        self.partitions
-            .lock()
-            .expect("stats registry mutex poisoned")
+        lock_entries(&self.partitions)
             .entry((stream_id, topic_id, partition.id))
             .or_insert_with(|| PartitionEntry {
                 stats: Arc::new(PartitionStats::new(parent)),
@@ -1013,9 +1098,7 @@ impl StatsRegistry {
         topic_id: usize,
         partition_id: usize,
     ) -> Option<Arc<PartitionStats>> {
-        self.partitions
-            .lock()
-            .expect("stats registry mutex poisoned")
+        lock_entries(&self.partitions)
             .get(&(stream_id, topic_id, partition_id))
             .map(|entry| entry.stats.clone())
     }
@@ -1028,8 +1111,8 @@ impl StatsRegistry {
     /// sweep: every entry in the three maps was inserted under ids taken from
     /// that tree, so walking it names all of them, and a `retain` would instead
     /// walk every entry on the node per deleted stream.
-    fn remove_stream(&self, id: usize, stream: &Stream) {
-        for (topic_id, topic) in &stream.topics {
+    fn remove_stream(&self, id: usize, committed_stream: &Stream) {
+        for (topic_id, topic) in &committed_stream.topics {
             let partition_ids: Vec<usize> = topic
                 .partitions
                 .iter()
@@ -1037,11 +1120,7 @@ impl StatsRegistry {
                 .collect();
             self.remove_topic(id, topic_id, &partition_ids);
         }
-        let stream = self
-            .streams
-            .lock()
-            .expect("stats registry mutex poisoned")
-            .remove(&id);
+        let stream = lock_entries(&self.streams).remove(&id);
         // Settles on the node what the topics did not account for, as
         // `remove_topic` does on the stream.
         if let Some(stream) = stream {
@@ -1058,11 +1137,7 @@ impl StatsRegistry {
         // topic into the stream, so zeroing the topic ahead of them would
         // subtract the same bytes from the stream twice.
         self.remove_partitions(stream_id, topic_id, partition_ids);
-        let topic = self
-            .topics
-            .lock()
-            .expect("stats registry mutex poisoned")
-            .remove(&(stream_id, topic_id));
+        let topic = lock_entries(&self.topics).remove(&(stream_id, topic_id));
         // Whatever the topic still counts after the loop above is what its
         // partitions did not account for: a snapshot restore that stored a
         // total this node's partition entries never contributed, or bytes a
@@ -1095,10 +1170,7 @@ impl StatsRegistry {
         // makes the map walk every entry on the node to drop a handful of them.
         // Bulk deletes call this per topic, so that walk squares.
         let dropped: Vec<Arc<PartitionStats>> = {
-            let mut entries = self
-                .partitions
-                .lock()
-                .expect("stats registry mutex poisoned");
+            let mut entries = lock_entries(&self.partitions);
             removed_ids
                 .iter()
                 .filter_map(|partition_id| entries.remove(&(stream_id, topic_id, *partition_id)))
@@ -1135,25 +1207,19 @@ impl StatsRegistry {
         let mut live_topics: AHashSet<(usize, usize)> = AHashSet::new();
         let mut live_partitions: AHashMap<(usize, usize, usize), u64> = AHashMap::new();
         for (stream_key, stream) in &snapshot.items {
-            live_streams.insert(*stream_key);
+            let _: bool = live_streams.insert(*stream_key);
             for (topic_key, topic) in &stream.topics {
-                live_topics.insert((*stream_key, *topic_key));
+                let _: bool = live_topics.insert((*stream_key, *topic_key));
                 for partition in &topic.partitions {
-                    live_partitions.insert(
+                    let _: Option<u64> = live_partitions.insert(
                         (*stream_key, *topic_key, partition.id),
                         partition.created_revision,
                     );
                 }
             }
         }
-        self.streams
-            .lock()
-            .expect("stats registry mutex poisoned")
-            .retain(|id, _| live_streams.contains(id));
-        self.topics
-            .lock()
-            .expect("stats registry mutex poisoned")
-            .retain(|key, _| live_topics.contains(key));
+        lock_entries(&self.streams).retain(|id, _| live_streams.contains(id));
+        lock_entries(&self.topics).retain(|key, _| live_topics.contains(key));
         // Zeroing is the other half of the eviction, exactly as in
         // [`Self::remove_partitions`]: a stale incarnation still mounted holds
         // the same `Arc`, and its `ConfirmRemove` rolls those counters back
@@ -1161,10 +1227,7 @@ impl StatsRegistry {
         // only survivors, so an entry dropped full leaves that later rollback
         // to come out of a live sibling's totals.
         let dropped: Vec<Arc<PartitionStats>> = {
-            let mut entries = self
-                .partitions
-                .lock()
-                .expect("stats registry mutex poisoned");
+            let mut entries = lock_entries(&self.partitions);
             entries
                 .extract_if(|key, entry| {
                     live_partitions
@@ -1229,10 +1292,7 @@ impl StatsRegistry {
     /// entry registered after the partition sample cannot add to the node
     /// ahead of the node sample.
     fn sample_counters(&self) -> CounterSample {
-        let entries = self
-            .partitions
-            .lock()
-            .expect("stats registry mutex poisoned");
+        let entries = lock_entries(&self.partitions);
         let partitions = entries
             .iter()
             .map(|(key, entry)| {
@@ -1307,60 +1367,73 @@ impl StatsRegistry {
     }
 }
 
+/// Locks one map of the registry.
+#[expect(
+    clippy::expect_used,
+    reason = "no code under a registry guard panics, so the mutex is never poisoned"
+)]
+fn lock_entries<T>(entries: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    entries.lock().expect("stats registry mutex poisoned")
+}
+
 define_state! {
     Streams {
         pub(crate) index: AHashMap<Arc<str>, usize>,
-        // Each stream sits behind an `Arc`, so a checkpoint capture copies
-        // pointers. Change a stream only through `StampedSlab::make_mut`,
-        // which copies it while a capture still shares it and records the op
-        // that a checkpoint finds the change by.
+        /// Each stream sits behind an `Arc`, so a checkpoint capture copies
+        /// pointers. Change a stream only through `StampedSlab::make_mut`,
+        /// which copies it while a capture still shares it and records the op
+        /// that a checkpoint finds the change by.
         pub items: StampedSlab<Stream>,
-        // Monotonic counter bumped by every commit that creates, removes or
-        // truncates partitions, by the final consumer group delete, and by a
-        // few ownership and lifecycle commits. Each new partition takes it as
-        // `Partition::created_revision`, which peers compare as the partition
-        // incarnation, so no bump may move or go away. Readers of
-        // `recent_partition_changes` use it as their cursor. Deterministic
-        // across replicas: same ops, same order.
+        /// Monotonic counter bumped by every commit that creates, removes or
+        /// truncates partitions, by the final consumer group delete, and by a
+        /// few ownership and lifecycle commits. Each new partition takes it as
+        /// `Partition::created_revision`, which peers compare as the partition
+        /// incarnation, so no bump may move or go away. Readers of
+        /// `recent_partition_changes` use it as their cursor. Deterministic
+        /// across replicas: same ops, same order.
         pub revision: u64,
-        // Changes with the set of partition incarnations, never with a
-        // truncation. Keys the caches that the retirement sweep builds from
-        // that set.
+        /// Changes with the set of partition incarnations, never with a
+        /// truncation. Keys the caches that the retirement sweep builds from
+        /// that set.
         pub namespace_revision: u64,
-        // Newest op that recorded a retirement debt. Rebuilt on restore.
-        pub retirement_debt_revision: u64,
-        // Debts the newest commits recorded, so a debt reader absorbs only new
-        // ones without a walk. A restore starts it empty.
+        /// Newest op that recorded a retirement debt. Rebuilt on restore.
+        pub(crate) retirement_debt_revision: u64,
+        /// Debts the newest commits recorded, so a debt reader absorbs only new
+        /// ones without a walk. A restore starts it empty.
         pub(crate) recent_retirement_debts: RecentRetirementDebts,
+        /// Open lifecycle intents, by the metadata op that began each one.
         pub lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
-        // The keys of `lifecycle_intents` ordered by stream and topic, so a
-        // blocker query visits only its own scope. Rebuilt on restore.
+        /// The keys of `lifecycle_intents` ordered by stream and topic, so a
+        /// blocker query visits only its own scope. Rebuilt on restore.
         pub(crate) lifecycle_scopes: BTreeSet<LifecycleScope>,
-        // The context of the intent a `CompleteLifecycle` is finishing, so its
-        // delete records name the request and the requester.
+        /// The context of the intent a `CompleteLifecycle` is finishing, so its
+        /// delete records name the request and the requester.
         pub(crate) finalizing_lifecycle: Option<ApplyContext>,
-        // Set while a `ShadowTopic` op applies, the one writer of shadow
-        // streams.
+        /// Set while a `ShadowTopic` op applies, the one writer of shadow
+        /// streams.
         pub(crate) shadow_write: bool,
-        // The geo peers that never return, by origin name.
+        /// The geo peers that never return, by origin name.
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
-        // The membership revision, the admission operations and their requests.
+        /// The membership revision, the admission operations and their requests.
         pub cluster: ClusterState,
-        // Rebuilt after membership changes and restore; ticks visit only open transitions.
+        /// The clusters whose geo topics a recovery restored, kept after
+        /// those topics are gone.
+        pub predecessors: BTreeSet<u128>,
+        /// Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
-        // Locations are (stream, topic, group, member); never persisted.
+        /// Locations are (stream, topic, group, member); never persisted.
         pub(crate) consumer_group_members: AHashMap<u128, Vec<(usize, usize, u64, usize)>>,
         pub(crate) placement_index: PlacementIndex,
         pub(crate) catalog_counts: CatalogCounts,
-        // Partition changes of the newest commits, so placement and the
-        // reconcilers catch up without a walk. A restore starts it empty.
+        /// Partition changes of the newest commits, so placement and the
+        /// reconcilers catch up without a walk. A restore starts it empty.
         pub(crate) recent_partition_changes: RecentPartitionChanges,
-        // Shared aggregate stats, one `Arc` per stream/topic across both
-        // left-right buffers (see `StatsRegistry`). Not snapshotted -- rebuilt
-        // as streams/topics restore.
+        /// Shared aggregate stats, one `Arc` per stream/topic across both
+        /// left-right buffers (see `StatsRegistry`). Not snapshotted -- rebuilt
+        /// as streams/topics restore.
         pub stats_registry: Arc<StatsRegistry>,
-        // `(created_at micros, stream id)` of every stream, so a page in
-        // creation order seeks by key. Never persisted, rebuilt on restore.
+        /// `(created_at micros, stream id)` of every stream, so a page in
+        /// creation order seeks by key. Never persisted, rebuilt on restore.
         pub(crate) created_index: BTreeSet<(u64, usize)>,
     }
 }
@@ -1446,8 +1519,12 @@ pub(crate) type RecentRetirementDebts =
 /// What one commit did to a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionChangeKind {
+    /// The commit created the partition.
     Created,
+    /// The commit removed the partition.
     Removed,
+    /// The commit applied a truncate to the partition, see
+    /// [`TruncatePartitionRequest`].
     Truncated,
     /// A consumer group of the partition's topic was deleted, so the group's
     /// offsets on the partition are now dead.
@@ -1455,6 +1532,10 @@ pub enum PartitionChangeKind {
     /// The partition's topic turned tiered storage on, so every replica of
     /// the partition starts its chain file.
     TieringEnabled,
+    /// The partition's geo topic switched between `geo` and `geo_tiered`, so
+    /// the replica that leads the partition writes its next sends the other
+    /// way.
+    GeoModeSwitched,
     /// A move named another voter configuration for the partition.
     Reconfigured,
 }
@@ -1462,8 +1543,11 @@ pub enum PartitionChangeKind {
 /// One partition change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionChange {
+    /// The partition.
     pub namespace: IggyNamespace,
+    /// The partition incarnation, its [`Partition::created_revision`].
     pub created_revision: u64,
+    /// What the commit did.
     pub kind: PartitionChangeKind,
     /// Whether the deletes of removed incarnations leave the partition's
     /// objects alone, see [`Topic::skips_object_deletes`].
@@ -1488,9 +1572,13 @@ pub(crate) type RecentPartitionChanges =
 /// applies the same monotonic watermark (see [`Partition::deleted_up_to_offset`]).
 #[derive(Debug, Clone)]
 pub struct TruncatePartitionRequest {
+    /// Stream of the partition.
     pub stream_id: WireIdentifier,
+    /// Topic of the partition.
     pub topic_id: WireIdentifier,
+    /// Partition to truncate.
     pub partition_id: u32,
+    /// The new delete watermark.
     pub up_to_offset: u64,
     /// `created_revision` captured with the offset on its owner. Absent in
     /// unresolved-target rejections and owner-missing no-ops.
@@ -1522,37 +1610,16 @@ impl WireDecode for TruncatePartitionRequest {
         let (stream_id, mut pos) = WireIdentifier::decode(buf)?;
         let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
         pos += n;
-        let partition_slice = buf.get(pos..pos + 4).ok_or_else(|| {
-            iggy_binary_protocol::WireError::UnexpectedEof {
-                offset: pos,
-                need: 4,
-                have: buf.len().saturating_sub(pos),
-            }
-        })?;
-        let partition_id = u32::from_le_bytes(partition_slice.try_into().expect("4 bytes"));
+        let partition_id = read_u32_le(buf, pos)?;
         pos += 4;
-        let offset_slice = buf.get(pos..pos + 8).ok_or_else(|| {
-            iggy_binary_protocol::WireError::UnexpectedEof {
-                offset: pos,
-                need: 8,
-                have: buf.len().saturating_sub(pos),
-            }
-        })?;
-        let up_to_offset = u64::from_le_bytes(offset_slice.try_into().expect("8 bytes"));
+        let up_to_offset = read_u64_le(buf, pos)?;
         pos += 8;
         let expected_history = if pos == buf.len() {
             None
         } else {
-            let history_size = size_of::<u64>();
-            let history = buf.get(pos..pos + history_size).ok_or_else(|| {
-                iggy_binary_protocol::WireError::UnexpectedEof {
-                    offset: pos,
-                    need: history_size,
-                    have: buf.len().saturating_sub(pos),
-                }
-            })?;
-            pos += history_size;
-            Some(u64::from_le_bytes(history.try_into().expect("8 bytes")))
+            let history = read_u64_le(buf, pos)?;
+            pos += size_of::<u64>();
+            Some(history)
         };
         Ok((
             Self {
@@ -1588,34 +1655,33 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
             }
 
-            let Some(stream) = state.items.get(stream_id) else {
+            let Some(committed_stream) = state.items.get(stream_id) else {
                 return ApplyReply::err(TruncatePartitionResult::StreamNotFound);
             };
-            let Some(topic) = stream.topics.get(topic_id) else {
+            let Some(committed_topic) = committed_stream.topics.get(topic_id) else {
                 return ApplyReply::err(TruncatePartitionResult::TopicNotFound);
             };
-            let skips_object_deletes = topic.skips_object_deletes();
-            let Some(index) = topic
+            let skips_object_deletes = committed_topic.skips_object_deletes();
+            let Some(index) = committed_topic
                 .partitions
                 .iter()
                 .position(|partition| partition.id == self.partition_id as usize)
             else {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
-            let partition = &topic.partitions[index];
-            if self
-                .expected_history
-                .is_some_and(|created_revision| created_revision != partition.created_revision)
-            {
+            let committed_partition = &committed_topic.partitions[index];
+            if self.expected_history.is_some_and(|created_revision| {
+                created_revision != committed_partition.created_revision
+            }) {
                 return ApplyReply::err(TruncatePartitionResult::HistoryChanged);
             }
             let truncated = (
-                IggyNamespace::new(stream_id, topic_id, partition.id),
-                partition.created_revision,
+                IggyNamespace::new(stream_id, topic_id, committed_partition.id),
+                committed_partition.created_revision,
                 skips_object_deletes,
             );
             // Monotonic within the resolved history.
-            if self.up_to_offset > partition.deleted_up_to_offset
+            if self.up_to_offset > committed_partition.deleted_up_to_offset
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1683,7 +1749,7 @@ collect_handlers! {
 /// the wire: the op body carries them.
 #[derive(Debug, Clone)]
 pub struct RecordRetirementDebtRequest {
-    pub debts: Vec<RetirementDebt>,
+    pub(crate) debts: Vec<RetirementDebt>,
 }
 
 impl StateHandler for RecordRetirementDebtRequest {
@@ -1722,6 +1788,8 @@ impl StateHandler for RecordRetirementDebtRequest {
 }
 
 impl StreamsInner {
+    /// Committed streams, topics, partitions and consumer groups, read from
+    /// the counts that the applies keep.
     #[must_use]
     pub const fn resource_counts(&self) -> ResourceCounts {
         ResourceCounts {
@@ -2061,6 +2129,8 @@ impl StreamsInner {
 /// What a route lookup reads from committed metadata, under one guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedRoute {
+    /// The `created_revision` of the partition, which a recreated partition
+    /// changes.
     pub incarnation: u64,
     /// The partition count of the topic, as `GetTopic` reports it.
     pub partitions_count: usize,
@@ -2073,8 +2143,12 @@ pub struct CommittedRoute {
 /// epoch, or the view the epoch started in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacementRoute {
+    /// The nodes storing the partition, `None` for one created before
+    /// replication factors, which every node stores.
     pub members: Option<ReplicaSet>,
+    /// The committed configuration epoch of the partition.
     pub configuration_epoch: u64,
+    /// The view of the group in that epoch, from which the primary follows.
     pub view: u32,
 }
 
@@ -2087,6 +2161,8 @@ pub struct PollMetadata {
 }
 
 impl PollMetadata {
+    /// The context of a request admitted at `metadata_op`: the partition
+    /// incarnation and the owner generation, `0` without a group.
     #[must_use]
     pub const fn context(&self, metadata_op: u64) -> PartitionContext {
         PartitionContext {
@@ -2099,11 +2175,14 @@ impl PollMetadata {
         }
     }
 
+    /// The client this metadata was resolved for.
     #[must_use]
     pub const fn client_id(&self) -> u128 {
         self.client_id
     }
 
+    /// Whether `created_revision` names the partition incarnation this
+    /// metadata was resolved against.
     #[must_use]
     pub fn matches_partition(&self, created_revision: Option<u64>) -> bool {
         created_revision == Some(self.created_revision)
@@ -2118,6 +2197,8 @@ impl PollMetadata {
             && self.group == Some((group_id, owner.generation))
     }
 
+    /// Whether the committed state still resolves the same poll metadata for
+    /// `namespace`.
     #[must_use]
     pub fn is_valid(&self, streams: &Streams, namespace: IggyNamespace) -> bool {
         streams
@@ -2126,6 +2207,8 @@ impl PollMetadata {
             == Some(self)
     }
 
+    /// Whether the committed state still resolves the same consumer offset
+    /// metadata for `namespace`.
     #[must_use]
     pub fn is_valid_for_offset(&self, streams: &Streams, namespace: IggyNamespace) -> bool {
         streams
@@ -2138,8 +2221,11 @@ impl PollMetadata {
 /// What one partition of [`Streams::poll_targets`] resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTarget {
+    /// The client can poll the partition.
     Pollable {
+        /// The partition.
         namespace: IggyNamespace,
+        /// The metadata that the poll is checked against.
         metadata: PollMetadata,
     },
     /// The group does not hold the partition pollable for the client, as
@@ -2231,11 +2317,14 @@ fn absolute_partition_ids_fault(
 /// `Vec`s, so two replicas with the same state write the same bytes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamsSnapshot {
+    /// The streams by stream id.
     pub items: Vec<(usize, StreamSnapshot)>,
     /// `#[serde(default)]` so older snapshots restore at revision 0.
     #[serde(default)]
     pub revision: u64,
+    /// See [`StreamsInner::namespace_revision`].
     pub namespace_revision: u64,
+    /// See [`StreamsInner::lifecycle_intents`].
     pub lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     /// `#[serde(default)]` so older snapshots restore with no retired origin.
     #[serde(default)]
@@ -2250,6 +2339,13 @@ pub struct StreamsSnapshot {
     /// this list. Its streams are in `items`, which is what an empty list says.
     #[serde(default)]
     pub segments: Vec<StreamSegmentRef>,
+    /// The clusters whose geo topics a recovery restored, kept after those
+    /// topics are gone.
+    ///
+    /// `#[serde(default)]` because a section of an earlier format ends ahead
+    /// of it.
+    #[serde(default)]
+    pub predecessors: BTreeSet<u128>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -2287,11 +2383,12 @@ pub struct StreamsCapture {
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
     pub(crate) segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
 }
 
 impl StreamsInner {
     #[must_use]
-    pub fn capture(&self) -> StreamsCapture {
+    pub(crate) fn capture(&self) -> StreamsCapture {
         StreamsCapture {
             items: self
                 .items
@@ -2313,6 +2410,7 @@ impl StreamsInner {
             retired_origins: self.retired_origins.clone(),
             cluster: self.cluster.clone(),
             segments: Vec::new(),
+            predecessors: self.predecessors.clone(),
         }
     }
 
@@ -2343,13 +2441,13 @@ impl StreamsInner {
 
 impl Streams {
     #[must_use]
-    pub fn capture(&self) -> StreamsCapture {
+    pub(crate) fn capture(&self) -> StreamsCapture {
         self.inner.read(StreamsInner::capture)
     }
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 7;
+const STREAMS_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -2361,7 +2459,7 @@ const KEYED_FIELDS: usize = 2;
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
 /// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
-/// membership and the segment list.
+/// membership, the segment list and the predecessors.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2379,6 +2477,7 @@ pub(crate) struct StreamsEncoder {
     cluster: ClusterState,
     /// One entry for each segment file, so the last step writes them whole.
     segments: Vec<StreamSegmentRef>,
+    predecessors: BTreeSet<u128>,
     headers_written: bool,
 }
 
@@ -2392,6 +2491,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
             headers_written: false,
         }
     }
@@ -2426,6 +2526,7 @@ impl StreamsEncoder {
         encode_value(out, &self.retired_origins)?;
         encode_value(out, &self.cluster)?;
         encode_value(out, &self.segments)?;
+        encode_value(out, &self.predecessors)?;
         Ok(false)
     }
 }
@@ -2486,7 +2587,6 @@ impl StreamSteps {
     }
 
     /// Append the next step to `out` and return whether steps remain.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
         let stream = self.stream.as_ref();
         self.next = match self.next {
@@ -2548,48 +2648,68 @@ impl StreamSteps {
                 topic_id,
                 group_id,
                 key,
-            } => {
-                let group = captured_group(stream, topic_id, group_id)?;
-                if let Some((member_key, member)) = group.members.iter_from(key).next() {
-                    let member = ConsumerGroupMemberSnapshot::from(member);
-                    encode_value(out, &(member_key, member))?;
-                    StreamStep::Member {
-                        topic_id,
-                        group_id,
-                        key: member_key + 1,
-                    }
-                } else {
-                    encode_map_len(out, group.assignments.len())?;
-                    StreamStep::Assignment {
-                        topic_id,
-                        group_id,
-                        after: None,
-                    }
-                }
-            }
+            } => encode_member_step(out, stream, topic_id, group_id, key)?,
             StreamStep::Assignment {
                 topic_id,
                 group_id,
                 after,
-            } => {
-                let group = captured_group(stream, topic_id, group_id)?;
-                if let Some((partition_id, assignment)) = first_after(&group.assignments, after) {
-                    encode_value(out, partition_id)?;
-                    encode_value(out, assignment)?;
-                    StreamStep::Assignment {
-                        topic_id,
-                        group_id,
-                        after: Some(*partition_id),
-                    }
-                } else {
-                    StreamStep::Group {
-                        topic_id,
-                        after: Some(group_id),
-                    }
-                }
-            }
+            } => encode_assignment_step(out, stream, topic_id, group_id, after)?,
         };
         Ok(true)
+    }
+}
+
+/// The [`StreamStep::Member`] step: the first member of the group from `key`
+/// on, or the header of the group's assignments.
+fn encode_member_step(
+    out: &mut Vec<u8>,
+    stream: &Stream,
+    topic_id: usize,
+    group_id: u64,
+    key: usize,
+) -> Result<StreamStep, SnapshotError> {
+    let group = captured_group(stream, topic_id, group_id)?;
+    if let Some((member_key, member)) = group.members.iter_from(key).next() {
+        let member = ConsumerGroupMemberSnapshot::from(member);
+        encode_value(out, &(member_key, member))?;
+        Ok(StreamStep::Member {
+            topic_id,
+            group_id,
+            key: member_key + 1,
+        })
+    } else {
+        encode_map_len(out, group.assignments.len())?;
+        Ok(StreamStep::Assignment {
+            topic_id,
+            group_id,
+            after: None,
+        })
+    }
+}
+
+/// The [`StreamStep::Assignment`] step: the first assignment of the group
+/// after partition `after`, or the step after the group.
+fn encode_assignment_step(
+    out: &mut Vec<u8>,
+    stream: &Stream,
+    topic_id: usize,
+    group_id: u64,
+    after: Option<usize>,
+) -> Result<StreamStep, SnapshotError> {
+    let group = captured_group(stream, topic_id, group_id)?;
+    if let Some((partition_id, assignment)) = first_after(&group.assignments, after) {
+        encode_value(out, partition_id)?;
+        encode_value(out, assignment)?;
+        Ok(StreamStep::Assignment {
+            topic_id,
+            group_id,
+            after: Some(*partition_id),
+        })
+    } else {
+        Ok(StreamStep::Group {
+            topic_id,
+            after: Some(group_id),
+        })
     }
 }
 
@@ -2700,6 +2820,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
             segments: capture.segments,
+            predecessors: capture.predecessors,
         }
     }
 }
@@ -2762,6 +2883,7 @@ impl Snapshotable for Streams {
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
         snapshot.cluster.validate()?;
+        snapshot.validate_activation_inventory()?;
         // Boot: no live registry exists yet, so mint one. Safe because
         // `new_from_empty` clones this single inner onto the other left-right
         // buffer rather than building a second one.
@@ -2939,7 +3061,6 @@ impl StreamsInner {
     /// stream that never held it, clamps, and raises the rollup-underflow alarm
     /// on every boot with no real divergence behind it. A snapshot's totals are
     /// the DONOR's, over children the receiver kept the whole time.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn inner_from_snapshot(
         snapshot: StreamsSnapshot,
         stats_registry: Arc<StatsRegistry>,
@@ -2957,55 +3078,10 @@ impl StreamsInner {
             for (topic_slab_key, topic_snap) in stream_snap.topics {
                 let topic_stats =
                     stats_registry.topic(slab_key, topic_slab_key, stream_stats.clone());
-                let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
-                let mut options = topic_snap.options;
-                let resolved = store_fixed_durability(
-                    &mut options,
-                    topic_snap.shadow.map(|shadow| shadow.geo_mode),
-                );
-                let topic = Topic {
-                    id: topic_snap.id,
-                    name: topic_name.clone(),
-                    created_at: topic_snap.created_at,
-                    resolved,
-                    options,
-                    stats: topic_stats,
-                    partitions: topic_snap
-                        .partitions
-                        .into_iter()
-                        .map(|partition| {
-                            Partition::try_from(partition).expect(
-                                "StreamsSnapshot::validate_partition_members runs before restore",
-                            )
-                        })
-                        .collect(),
-                    // Not snapshotted (see `TopicSnapshot`): start fresh.
-                    round_robin_counter: Arc::new(AtomicUsize::new(0)),
-                    consumer_group_index: topic_snap
-                        .consumer_groups
-                        .iter()
-                        .map(|(_, group_snap)| (Arc::from(group_snap.name.as_str()), group_snap.id))
-                        .collect(),
-                    next_consumer_group_id: topic_snap.next_consumer_group_id.max(
-                        topic_snap
-                            .consumer_groups
-                            .iter()
-                            .map(|(id, _)| id + 1)
-                            .max()
-                            .unwrap_or(0),
-                    ),
-                    consumer_group_catalog_op: topic_snap.consumer_group_catalog_op,
-                    created_op: topic_snap.created_op,
-                    shadow: topic_snap.shadow,
-                    recovered_from: topic_snap.recovered_from,
-                    consumer_groups: topic_snap
-                        .consumer_groups
-                        .into_iter()
-                        .map(|(id, group_snap)| (id, Box::new(group_snap.into_group())))
-                        .collect(),
-                };
-                topic_index.insert(topic_name, topic_slab_key);
-                topics_by_creation.insert((topic.created_at.as_micros(), topic_slab_key));
+                let topic = Self::topic_from_snapshot(topic_snap, topic_stats);
+                let _: Option<usize> = topic_index.insert(topic.name.clone(), topic_slab_key);
+                let _: bool =
+                    topics_by_creation.insert((topic.created_at.as_micros(), topic_slab_key));
                 topic_entries.push((topic_slab_key, topic));
             }
 
@@ -3025,7 +3101,7 @@ impl StreamsInner {
                 topics_by_creation,
             };
 
-            index.insert(stream_name, slab_key);
+            let _: Option<usize> = index.insert(stream_name, slab_key);
             stream_entries.push((slab_key, Arc::new(stream)));
         }
 
@@ -3065,6 +3141,7 @@ impl StreamsInner {
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
             cluster: snapshot.cluster,
+            predecessors: snapshot.predecessors,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),
@@ -3078,6 +3155,62 @@ impl StreamsInner {
         };
         inner.recompute_consumer_group_metadata();
         inner
+    }
+
+    /// The topic that `topic_snap` describes, counting into `topic_stats`.
+    #[expect(
+        clippy::expect_used,
+        reason = "every restore runs `StreamsSnapshot::validate_partition_members` first: \
+                  `Snapshotable::from_snapshot` itself, and the state transfer through \
+                  `MetadataSnapshot::validate`"
+    )]
+    fn topic_from_snapshot(topic_snap: TopicSnapshot, topic_stats: Arc<TopicStats>) -> Topic {
+        let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
+        let mut options = topic_snap.options;
+        let resolved = fix_options_by_mode(
+            &mut options,
+            topic_snap.shadow.map(|shadow| shadow.geo_mode),
+        );
+        Topic {
+            id: topic_snap.id,
+            name: topic_name,
+            created_at: topic_snap.created_at,
+            resolved,
+            options,
+            stats: topic_stats,
+            partitions: topic_snap
+                .partitions
+                .into_iter()
+                .map(|partition| {
+                    Partition::try_from(partition)
+                        .expect("StreamsSnapshot::validate_partition_members runs before restore")
+                })
+                .collect(),
+            // Not snapshotted (see `TopicSnapshot`): start fresh.
+            round_robin_counter: Arc::new(AtomicUsize::new(0)),
+            consumer_group_index: topic_snap
+                .consumer_groups
+                .iter()
+                .map(|(_, group_snap)| (Arc::from(group_snap.name.as_str()), group_snap.id))
+                .collect(),
+            next_consumer_group_id: topic_snap.next_consumer_group_id.max(
+                topic_snap
+                    .consumer_groups
+                    .iter()
+                    .map(|(id, _)| id + 1)
+                    .max()
+                    .unwrap_or(0),
+            ),
+            consumer_group_catalog_op: topic_snap.consumer_group_catalog_op,
+            created_op: topic_snap.created_op,
+            shadow: topic_snap.shadow,
+            recovered_from: topic_snap.recovered_from,
+            consumer_groups: topic_snap
+                .consumer_groups
+                .into_iter()
+                .map(|(id, group_snap)| (id, Box::new(group_snap.into_group())))
+                .collect(),
+        }
     }
 }
 
@@ -3094,6 +3227,9 @@ impl FillSnapshot<MetadataCapture> for Streams {
                 inner.items.len(),
             )
         });
+        if root.cluster.activation.requires_activated_snapshot() {
+            capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        }
         capture.streams = Some(root);
         capture.changes = changes;
         capture.stream_count = stream_count;

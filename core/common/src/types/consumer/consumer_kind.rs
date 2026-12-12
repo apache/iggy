@@ -28,7 +28,7 @@ use std::str::FromStr;
 /// It consists of the following fields:
 /// - `kind`: the type of consumer.
 /// - `id`: the unique identifier of the consumer.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct Consumer {
     /// The type of consumer. It can be either `Consumer`, `ConsumerGroup` or `ExternalGroup`.
     #[serde(rename = "consumer_kind", default)]
@@ -57,6 +57,7 @@ pub enum ConsumerKind {
     ExternalGroup,
 }
 
+#[expect(clippy::unwrap_used, reason = "Identifier::numeric accepts every u32")]
 fn default_id() -> Identifier {
     Identifier::numeric(1).unwrap()
 }
@@ -69,7 +70,8 @@ impl Validatable<IggyError> for Consumer {
 
 impl Consumer {
     /// Creates a new `Consumer` from a `Consumer`.
-    pub fn from_consumer(consumer: &Consumer) -> Self {
+    #[must_use]
+    pub fn from_consumer(consumer: &Self) -> Self {
         Self {
             kind: consumer.kind,
             id: consumer.id.clone(),
@@ -77,15 +79,17 @@ impl Consumer {
     }
 
     /// Creates a new `Consumer` from the `Identifier`.
-    pub fn new(id: Identifier) -> Self {
+    #[must_use]
+    pub const fn new(id: Identifier) -> Self {
         Self {
             kind: ConsumerKind::Consumer,
             id,
         }
     }
 
-    // Creates a new `ConsumerGroup` from the `Identifier`.
-    pub fn group(id: Identifier) -> Self {
+    /// Creates a new `ConsumerGroup` from the `Identifier`.
+    #[must_use]
+    pub const fn group(id: Identifier) -> Self {
         Self {
             kind: ConsumerKind::ConsumerGroup,
             id,
@@ -97,7 +101,8 @@ impl Consumer {
     /// For offset calls only: no membership check, no range check, never polled, and no hold on
     /// retention. Deleting the group deletes its offsets. A poll with it returns
     /// [`IggyError::FeatureUnavailable`].
-    pub fn external_group(id: Identifier) -> Self {
+    #[must_use]
+    pub const fn external_group(id: Identifier) -> Self {
         Self {
             kind: ConsumerKind::ExternalGroup,
             id,
@@ -111,45 +116,48 @@ impl ConsumerKind {
     pub const COUNT: usize = 3;
 
     /// Every kind, in [`ConsumerKind::index`] order.
-    pub const ALL: [ConsumerKind; Self::COUNT] = [
-        ConsumerKind::Consumer,
-        ConsumerKind::ConsumerGroup,
-        ConsumerKind::ExternalGroup,
-    ];
+    pub const ALL: [Self; Self::COUNT] = [Self::Consumer, Self::ConsumerGroup, Self::ExternalGroup];
 
     /// The position of the kind in [`ConsumerKind::ALL`], for arrays with one slot per kind.
+    #[must_use]
     pub const fn index(self) -> usize {
         match self {
-            ConsumerKind::Consumer => 0,
-            ConsumerKind::ConsumerGroup => 1,
-            ConsumerKind::ExternalGroup => 2,
+            Self::Consumer => 0,
+            Self::ConsumerGroup => 1,
+            Self::ExternalGroup => 2,
         }
     }
 
     /// The name that [`Display`] writes, as a static string for labels.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            ConsumerKind::Consumer => "consumer",
-            ConsumerKind::ConsumerGroup => "consumer_group",
-            ConsumerKind::ExternalGroup => "external_group",
+            Self::Consumer => "consumer",
+            Self::ConsumerGroup => "consumer_group",
+            Self::ExternalGroup => "external_group",
         }
     }
 
     /// Returns the code of the `ConsumerKind`.
-    pub fn as_code(&self) -> u8 {
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            ConsumerKind::Consumer => 1,
-            ConsumerKind::ConsumerGroup => 2,
-            ConsumerKind::ExternalGroup => 3,
+            Self::Consumer => 1,
+            Self::ConsumerGroup => 2,
+            Self::ExternalGroup => 3,
         }
     }
 
     /// Creates a new `ConsumerKind` from the code.
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidCommand` for a code other than 1, 2 or 3.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(ConsumerKind::Consumer),
-            2 => Ok(ConsumerKind::ConsumerGroup),
-            3 => Ok(ConsumerKind::ExternalGroup),
+            1 => Ok(Self::Consumer),
+            2 => Ok(Self::ConsumerGroup),
+            3 => Ok(Self::ExternalGroup),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -180,7 +188,7 @@ where
 {
     struct IdentifierVisitor;
 
-    impl<'de> serde::de::Visitor<'de> for IdentifierVisitor {
+    impl serde::de::Visitor<'_> for IdentifierVisitor {
         type Value = Identifier;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -205,36 +213,28 @@ where
         where
             E: serde::de::Error,
         {
-            if value > u32::MAX as u64 {
-                return Err(serde::de::Error::custom(
-                    "numeric identifier must fit in u32",
-                ));
-            }
-            Identifier::numeric(value as u32).map_err(serde::de::Error::custom)
+            let value = u32::try_from(value)
+                .map_err(|_| serde::de::Error::custom("numeric identifier must fit in u32"))?;
+            Identifier::numeric(value).map_err(serde::de::Error::custom)
         }
 
         fn visit_i32<E>(self, value: i32) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            if value < 0 {
-                return Err(serde::de::Error::custom(
-                    "numeric identifier must be positive",
-                ));
-            }
-            Identifier::numeric(value as u32).map_err(serde::de::Error::custom)
+            let value = u32::try_from(value)
+                .map_err(|_| serde::de::Error::custom("numeric identifier must be positive"))?;
+            Identifier::numeric(value).map_err(serde::de::Error::custom)
         }
 
         fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            if value < 0 || value > u32::MAX as i64 {
-                return Err(serde::de::Error::custom(
-                    "numeric identifier must be a positive u32",
-                ));
-            }
-            Identifier::numeric(value as u32).map_err(serde::de::Error::custom)
+            let value = u32::try_from(value).map_err(|_| {
+                serde::de::Error::custom("numeric identifier must be a positive u32")
+            })?;
+            Identifier::numeric(value).map_err(serde::de::Error::custom)
         }
     }
 

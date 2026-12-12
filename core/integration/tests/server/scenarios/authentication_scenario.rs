@@ -19,8 +19,8 @@
 //!
 //! Validates that all commands require authentication except:
 //! - Ping (health check)
-//! - LoginUser (authenticate with username/password)
-//! - LoginWithPersonalAccessToken (authenticate with PAT)
+//! - `LoginUser` (authenticate with username/password)
+//! - `LoginWithPersonalAccessToken` (authenticate with PAT)
 //!
 //! Covers all command codes from the dispatch table to ensure no command
 //! is missed when new commands are added.
@@ -32,10 +32,12 @@ use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
 use iggy_binary_protocol::dispatch::COMMAND_TABLE;
+use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
     GetPartitionRouteRequest, PollMessagesRequest,
 };
+use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
@@ -131,7 +133,7 @@ pub async fn run(harness: &TestHarness) {
 }
 
 /// Tests all commands require authentication by iterating the dispatch table.
-/// New entries in `COMMAND_TABLE` will hit the wildcard arm and panic,
+/// A new entry in `COMMAND_TABLE` that no command group handles panics,
 /// forcing an explicit decision about each new command.
 async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: SessionIdentity) {
     let ctx = TestContext::new();
@@ -179,255 +181,358 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
         // ================================================================
         // REQUIRES AUTH
         // ================================================================
-        let result: Result<(), IggyError> = match code {
-            // System
-            GET_STATS_CODE => client.get_stats().await.map(|_| ()),
-            GET_ME_CODE => client.get_me().await.map(|_| ()),
-            GET_CLIENT_CODE => client.get_client(1).await.map(|_| ()),
-            GET_CLIENTS_CODE => client.get_clients().await.map(|_| ()),
-
-            GET_CLUSTER_METADATA_CODE => client.get_cluster_metadata().await.map(|_| ()),
-            RETIRE_GEO_ORIGIN_CODE => client.retire_geo_origin("dc-a").await,
-            GET_CLUSTER_MEMBERS_CODE => client
-                .get_cluster_members_page(&PageQuery::default())
-                .await
-                .map(|_| ()),
-            GET_CLUSTER_OPERATION_CODE => client
-                .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
-                .await
-                .map(|_| ()),
-            MANAGE_CLUSTER_CODE => client
-                .cancel_cluster_admission(&CancelClusterAdmission {
-                    request_id: ClusterRequestId::generate().unwrap(),
-                    expected_revision: 0,
-                    operation_id: 1,
-                })
-                .await
-                .map(|_| ()),
-            DESCRIBE_OPTIONS_CODE => client
-                .describe_options(OptionsScope::Topic)
-                .await
-                .map(|_| ()),
-            GET_METADATA_CHANGES_CODE => client
-                .get_metadata_changes(&MetadataChangesQuery::default())
-                .await
-                .map(|_| ()),
-            BIND_SESSION_CODE => client
-                .send_binary_request(
-                    code,
-                    BindSessionRequest {
-                        version_info: ClientVersionInfo {
-                            protocol_version: IGGY_PROTOCOL_VERSION,
-                            sdk_name: WireName::new("authentication-test").unwrap(),
-                            sdk_version: WireName::new(env!("CARGO_PKG_VERSION")).unwrap(),
-                        },
-                        identity: binding_identity,
-                        bind_secret: BindSecret::new(Box::new(INVALID_BIND_SECRET)),
-                    }
-                    .to_bytes(),
-                )
-                .await
-                .map(|_| ()),
-
-            // Users
-            GET_USER_CODE => client.get_user(&ctx.user_id).await.map(|_| ()),
-            GET_USERS_CODE => client.get_users().await.map(|_| ()),
-            CREATE_USER_CODE => client
-                .create_user(
-                    "test",
-                    "test",
-                    UserStatus::Active,
-                    None,
-                    &UserCreateOptions::default(),
-                )
-                .await
-                .map(|_| ()),
-            DELETE_USER_CODE => client.delete_user(&ctx.user_id).await,
-            UPDATE_PERMISSIONS_CODE => client.update_permissions(&ctx.user_id, None).await,
-            CHANGE_PASSWORD_CODE => client.change_password(&ctx.user_id, "old", "new").await,
-
-            // PAT
-            GET_PERSONAL_ACCESS_TOKENS_CODE => {
-                client.get_personal_access_tokens().await.map(|_| ())
-            }
-            CREATE_PERSONAL_ACCESS_TOKEN_CODE => client
-                .create_personal_access_token("x", PersonalAccessTokenExpiry::NeverExpire)
-                .await
-                .map(|_| ()),
-            DELETE_PERSONAL_ACCESS_TOKEN_CODE => client.delete_personal_access_token("x").await,
-
-            // Streams
-            GET_STREAM_CODE => client.get_stream(&ctx.stream_id).await.map(|_| ()),
-            GET_STREAMS_CODE => client.get_streams().await.map(|_| ()),
-            CREATE_STREAM_CODE => client
-                .create_stream("x", &StreamCreateOptions::default())
-                .await
-                .map(|_| ()),
-            DELETE_STREAM_CODE => client.delete_stream(&ctx.stream_id).await,
-            UPDATE_RESOURCE_CODE => {
-                client
-                    .update_stream(
-                        &ctx.stream_id,
-                        &StreamUpdateOptions {
-                            name: Some("x".to_owned()),
-                            ..StreamUpdateOptions::default()
-                        },
-                    )
-                    .await
-            }
-
-            // Topics
-            GET_TOPIC_CODE => client
-                .get_topic(&ctx.stream_id, &ctx.topic_id)
-                .await
-                .map(|_| ()),
-            GET_TOPICS_CODE => client.get_topics(&ctx.stream_id).await.map(|_| ()),
-            CREATE_TOPIC_CODE => client
-                .create_topic(
-                    &ctx.stream_id,
-                    "x",
-                    &TopicCreateOptions {
-                        partitions_count: Some(1),
-                        message_expiry: Some(IggyExpiry::NeverExpire),
-                        ..TopicCreateOptions::default()
-                    },
-                )
-                .await
-                .map(|_| ()),
-            DELETE_TOPIC_CODE => client.delete_topic(&ctx.stream_id, &ctx.topic_id).await,
-
-            // Partitions
-            CREATE_PARTITIONS_CODE => {
-                client
-                    .create_partitions(&ctx.stream_id, &ctx.topic_id, 1)
-                    .await
-            }
-            DELETE_PARTITIONS_CODE => {
-                client
-                    .delete_partitions(&ctx.stream_id, &ctx.topic_id, 1)
-                    .await
-            }
-            GET_PARTITIONS_CODE => client
-                .get_partitions_page(&ctx.stream_id, &ctx.topic_id, &PageQuery::default())
-                .await
-                .map(|_| ()),
-
-            // Messages
-            GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => client
-                .send_binary_request(
-                    code,
-                    GetPartitionRouteRequest {
-                        stream_id: identifier_to_wire(&ctx.stream_id).unwrap(),
-                        topic_id: identifier_to_wire(&ctx.topic_id).unwrap(),
-                        partition_id: 0,
-                    }
-                    .to_bytes(),
-                )
-                .await
-                .map(|_| ()),
-            SEND_MESSAGES_CODE => {
-                let mut msgs = vec![
-                    IggyMessage::builder()
-                        .payload(Bytes::from("x"))
-                        .build()
-                        .unwrap(),
-                ];
-                client
-                    .send_messages(
-                        &ctx.stream_id,
-                        &ctx.topic_id,
-                        &Partitioning::partition_id(0),
-                        &mut msgs,
-                    )
-                    .await
-                    .map(|_| ())
-            }
-            // `poll_messages` sends the deferred poll, so the plain poll goes
-            // as a raw frame.
-            POLL_MESSAGES_CODE => client
-                .send_binary_request(code, poll_request(&ctx).to_bytes())
-                .await
-                .map(|_| ()),
-            POLL_MESSAGES_DEFERRED_CODE => {
-                let options = DeferredPollOptions::default();
-                let request = DeferredPollMessagesRequest {
-                    poll: poll_request(&ctx),
-                    wait_us: options.max_wait.as_micros(),
-                    min_count: options.min_count,
-                    max_bytes: options.max_bytes,
-                    request_timeout_us: options.request_timeout.as_micros(),
-                };
-                client
-                    .send_binary_request(code, request.to_bytes())
-                    .await
-                    .map(|_| ())
-            }
-            FETCH_MESSAGES_CODE => {
-                let options = DeferredPollOptions::default();
-                let poll = poll_request(&ctx);
-                let request = FetchMessagesRequest {
-                    consumer: poll.consumer,
-                    stream_id: poll.stream_id,
-                    topic_id: poll.topic_id,
-                    wait_us: options.max_wait.as_micros(),
-                    request_timeout_us: options.request_timeout.as_micros(),
-                    min_count: options.min_count,
-                    count: poll.count,
-                    max_bytes: options.max_bytes,
-                    auto_commit: false,
-                    targets: vec![FetchMessagesTarget {
-                        partition_id: 0,
-                        strategy: poll.strategy,
-                        max_bytes: options.max_bytes,
-                        incarnation: 0,
-                        owner_generation: 0,
-                    }],
-                };
-                client
-                    .send_binary_request(code, request.to_bytes())
-                    .await
-                    .map(|_| ())
-            }
-            // Consumer Offsets
-            GET_CONSUMER_OFFSET_CODE => client
-                .get_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0))
-                .await
-                .map(|_| ()),
-            STORE_CONSUMER_OFFSET_CODE => {
-                client
-                    .store_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0), 0)
-                    .await
-            }
-            DELETE_CONSUMER_OFFSET_CODE => {
-                client
-                    .delete_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0))
-                    .await
-            }
-
-            // Consumer Groups
-            GET_CONSUMER_GROUP_CODE => client
-                .get_consumer_group(&ctx.stream_id, &ctx.topic_id, &ctx.group_id)
-                .await
-                .map(|_| ()),
-            GET_CONSUMER_GROUPS_CODE => client
-                .get_consumer_groups(&ctx.stream_id, &ctx.topic_id)
-                .await
-                .map(|_| ()),
-            CREATE_CONSUMER_GROUP_CODE => client
-                .create_consumer_group(&ctx.stream_id, &ctx.topic_id, "x")
-                .await
-                .map(|_| ()),
-            DELETE_CONSUMER_GROUP_CODE => {
-                client
-                    .delete_consumer_group(&ctx.stream_id, &ctx.topic_id, &ctx.group_id)
-                    .await
-            }
-
-            _ => panic!("Unhandled command code {code} ({name}) in auth test"),
+        let result = if let Some(result) = call_system_command(client, binding_identity, code).await
+        {
+            result
+        } else if let Some(result) = call_user_command(client, &ctx, code).await {
+            result
+        } else if let Some(result) = call_stream_command(client, &ctx, code).await {
+            result
+        } else if let Some(result) = call_message_command(client, &ctx, code).await {
+            result
+        } else if let Some(result) = call_offset_command(client, &ctx, code).await {
+            result
+        } else {
+            panic!("Unhandled command code {code} ({name}) in auth test")
         };
 
         assert_unauthenticated(result, name);
     }
+}
+
+/// Calls the system command with `code` without a session, or returns `None` for
+/// a code of another group.
+async fn call_system_command(
+    client: &IggyClient,
+    binding_identity: SessionIdentity,
+    code: u32,
+) -> Option<Result<(), IggyError>> {
+    let result = match code {
+        // System
+        GET_STATS_CODE => client.get_stats().await.map(|_| ()),
+        GET_ME_CODE => client.get_me().await.map(|_| ()),
+        GET_CLIENT_CODE => client.get_client(1).await.map(|_| ()),
+        GET_CLIENTS_CODE => client.get_clients().await.map(|_| ()),
+
+        GET_CLUSTER_METADATA_CODE => client.get_cluster_metadata().await.map(|_| ()),
+        GET_CLUSTER_IDENTITY_CODE => client.get_cluster_identity().await.map(|_| ()),
+        RETIRE_GEO_ORIGIN_CODE => client.retire_geo_origin("dc-a").await,
+        GET_CLUSTER_MEMBERS_CODE => client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .map(|_| ()),
+        GET_CLUSTER_OPERATION_CODE => client
+            .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+            .await
+            .map(|_| ()),
+        MANAGE_CLUSTER_CODE => client
+            .cancel_cluster_admission(&CancelClusterAdmission {
+                request_id: ClusterRequestId::generate().unwrap(),
+                expected_revision: 0,
+                operation_id: 1,
+            })
+            .await
+            .map(|_| ()),
+        DESCRIBE_OPTIONS_CODE => client
+            .describe_options(OptionsScope::Topic)
+            .await
+            .map(|_| ()),
+        GET_METADATA_CHANGES_CODE => client
+            .get_metadata_changes(&MetadataChangesQuery::default())
+            .await
+            .map(|_| ()),
+        BIND_SESSION_CODE => client
+            .send_binary_request(
+                code,
+                BindSessionRequest {
+                    version_info: ClientVersionInfo {
+                        protocol_version: IGGY_PROTOCOL_VERSION,
+                        sdk_name: WireName::new("authentication-test").unwrap(),
+                        sdk_version: WireName::new(env!("CARGO_PKG_VERSION")).unwrap(),
+                    },
+                    identity: binding_identity,
+                    bind_secret: BindSecret::new(Box::new(INVALID_BIND_SECRET)),
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Calls the user or personal access token command with `code` without a session, or returns `None`
+/// for a code of another group.
+async fn call_user_command(
+    client: &IggyClient,
+    ctx: &TestContext,
+    code: u32,
+) -> Option<Result<(), IggyError>> {
+    let result = match code {
+        // Users
+        GET_USER_CODE => client.get_user(&ctx.user_id).await.map(|_| ()),
+        GET_USERS_CODE => client.get_users().await.map(|_| ()),
+        CREATE_USER_CODE => client
+            .create_user(
+                "test",
+                "test",
+                UserStatus::Active,
+                None,
+                &UserCreateOptions::default(),
+            )
+            .await
+            .map(|_| ()),
+        DELETE_USER_CODE => client.delete_user(&ctx.user_id).await,
+        UPDATE_PERMISSIONS_CODE => client.update_permissions(&ctx.user_id, None).await,
+        CHANGE_PASSWORD_CODE => client.change_password(&ctx.user_id, "old", "new").await,
+
+        // PAT
+        GET_PERSONAL_ACCESS_TOKENS_CODE => client.get_personal_access_tokens().await.map(|_| ()),
+        CREATE_PERSONAL_ACCESS_TOKEN_CODE => client
+            .create_personal_access_token("x", PersonalAccessTokenExpiry::NeverExpire)
+            .await
+            .map(|_| ()),
+        DELETE_PERSONAL_ACCESS_TOKEN_CODE => client.delete_personal_access_token("x").await,
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Calls the stream, topic or partition command with `code` without a session, or returns `None`
+/// for a code of another group.
+async fn call_stream_command(
+    client: &IggyClient,
+    ctx: &TestContext,
+    code: u32,
+) -> Option<Result<(), IggyError>> {
+    let result = match code {
+        // Streams
+        GET_STREAM_CODE => client.get_stream(&ctx.stream_id).await.map(|_| ()),
+        GET_STREAMS_CODE => client.get_streams().await.map(|_| ()),
+        CREATE_STREAM_CODE => client
+            .create_stream("x", &StreamCreateOptions::default())
+            .await
+            .map(|_| ()),
+        DELETE_STREAM_CODE => client.delete_stream(&ctx.stream_id).await,
+        UPDATE_RESOURCE_CODE => {
+            client
+                .update_stream(
+                    &ctx.stream_id,
+                    &StreamUpdateOptions {
+                        name: Some("x".to_owned()),
+                        ..StreamUpdateOptions::default()
+                    },
+                )
+                .await
+        }
+
+        // Topics
+        GET_TOPIC_CODE => client
+            .get_topic(&ctx.stream_id, &ctx.topic_id)
+            .await
+            .map(|_| ()),
+        GET_TOPICS_CODE => client.get_topics(&ctx.stream_id).await.map(|_| ()),
+        CREATE_TOPIC_CODE => client
+            .create_topic(
+                &ctx.stream_id,
+                "x",
+                &TopicCreateOptions {
+                    partitions_count: Some(1),
+                    message_expiry: Some(IggyExpiry::NeverExpire),
+                    ..TopicCreateOptions::default()
+                },
+            )
+            .await
+            .map(|_| ()),
+        DELETE_TOPIC_CODE => client.delete_topic(&ctx.stream_id, &ctx.topic_id).await,
+
+        // Partitions
+        CREATE_PARTITIONS_CODE => {
+            client
+                .create_partitions(&ctx.stream_id, &ctx.topic_id, 1)
+                .await
+        }
+        DELETE_PARTITIONS_CODE => {
+            client
+                .delete_partitions(&ctx.stream_id, &ctx.topic_id, 1)
+                .await
+        }
+        GET_SHADOW_PARTITION_CODE => client
+            .send_binary_request(
+                code,
+                GetShadowPartitionRequest {
+                    origin: "dc-a".to_owned(),
+                    stream_id: 1,
+                    topic_id: 1,
+                    created_revision: 1,
+                    origin_cluster_uid: 1,
+                    successor_cluster_uid: 2,
+                    partition_id: 0,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
+        GET_PARTITIONS_CODE => client
+            .get_partitions_page(&ctx.stream_id, &ctx.topic_id, &PageQuery::default())
+            .await
+            .map(|_| ()),
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Calls the message command with `code` without a session, or returns `None` for
+/// a code of another group.
+async fn call_message_command(
+    client: &IggyClient,
+    ctx: &TestContext,
+    code: u32,
+) -> Option<Result<(), IggyError>> {
+    let result = match code {
+        // Messages
+        GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => client
+            .send_binary_request(
+                code,
+                GetPartitionRouteRequest {
+                    stream_id: identifier_to_wire(&ctx.stream_id).unwrap(),
+                    topic_id: identifier_to_wire(&ctx.topic_id).unwrap(),
+                    partition_id: 0,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
+        SEND_MESSAGES_CODE => {
+            let mut msgs = vec![
+                IggyMessage::builder()
+                    .payload(Bytes::from("x"))
+                    .build()
+                    .unwrap(),
+            ];
+            client
+                .send_messages(
+                    &ctx.stream_id,
+                    &ctx.topic_id,
+                    &Partitioning::partition_id(0),
+                    &mut msgs,
+                )
+                .await
+                .map(|_| ())
+        }
+        // `poll_messages` sends the deferred poll, so the plain poll goes
+        // as a raw frame.
+        POLL_MESSAGES_CODE => client
+            .send_binary_request(code, poll_request(ctx).to_bytes())
+            .await
+            .map(|_| ()),
+        POLL_MESSAGES_DEFERRED_CODE => {
+            let options = DeferredPollOptions::default();
+            let request = DeferredPollMessagesRequest {
+                poll: poll_request(ctx),
+                wait_us: options.max_wait.as_micros(),
+                min_count: options.min_count,
+                max_bytes: options.max_bytes,
+                request_timeout_us: options.request_timeout.as_micros(),
+            };
+            client
+                .send_binary_request(code, request.to_bytes())
+                .await
+                .map(|_| ())
+        }
+        FETCH_MESSAGES_CODE => {
+            let options = DeferredPollOptions::default();
+            let poll = poll_request(ctx);
+            let request = FetchMessagesRequest {
+                consumer: poll.consumer,
+                stream_id: poll.stream_id,
+                topic_id: poll.topic_id,
+                wait_us: options.max_wait.as_micros(),
+                request_timeout_us: options.request_timeout.as_micros(),
+                min_count: options.min_count,
+                count: poll.count,
+                max_bytes: options.max_bytes,
+                auto_commit: false,
+                targets: vec![FetchMessagesTarget {
+                    partition_id: 0,
+                    strategy: poll.strategy,
+                    max_bytes: options.max_bytes,
+                    incarnation: 0,
+                    owner_generation: 0,
+                }],
+            };
+            client
+                .send_binary_request(code, request.to_bytes())
+                .await
+                .map(|_| ())
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Calls the consumer offset or consumer group command with `code` without a session, or returns
+/// `None` for a code of another group.
+async fn call_offset_command(
+    client: &IggyClient,
+    ctx: &TestContext,
+    code: u32,
+) -> Option<Result<(), IggyError>> {
+    let result = match code {
+        // Consumer Offsets
+        GET_GEO_POSITIONS_CODE => client
+            .send_binary_request(
+                code,
+                GetGeoPositionsRequest {
+                    origin: "dc-a".to_owned(),
+                    stream_id: 1,
+                    topic_id: 1,
+                    created_revision: 1,
+                    origin_cluster_uid: 1,
+                    known_marker: 0,
+                    from_partition_id: 0,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
+        GET_CONSUMER_OFFSET_CODE => client
+            .get_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0))
+            .await
+            .map(|_| ()),
+        STORE_CONSUMER_OFFSET_CODE => {
+            client
+                .store_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0), 0)
+                .await
+        }
+        DELETE_CONSUMER_OFFSET_CODE => {
+            client
+                .delete_consumer_offset(&ctx.consumer, &ctx.stream_id, &ctx.topic_id, Some(0))
+                .await
+        }
+
+        // Consumer Groups
+        GET_CONSUMER_GROUP_CODE => client
+            .get_consumer_group(&ctx.stream_id, &ctx.topic_id, &ctx.group_id)
+            .await
+            .map(|_| ()),
+        GET_CONSUMER_GROUPS_CODE => client
+            .get_consumer_groups(&ctx.stream_id, &ctx.topic_id)
+            .await
+            .map(|_| ()),
+        CREATE_CONSUMER_GROUP_CODE => client
+            .create_consumer_group(&ctx.stream_id, &ctx.topic_id, "x")
+            .await
+            .map(|_| ()),
+        DELETE_CONSUMER_GROUP_CODE => {
+            client
+                .delete_consumer_group(&ctx.stream_id, &ctx.topic_id, &ctx.group_id)
+                .await
+        }
+        _ => return None,
+    };
+    Some(result)
 }
 
 fn poll_request(ctx: &TestContext) -> PollMessagesRequest {

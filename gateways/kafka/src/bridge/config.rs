@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The configuration of the Iggy bridge, read from the `IGGY_KAFKA_*` environment.
+
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
@@ -47,6 +49,12 @@ pub const DEFAULT_FETCH_SLOTS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Most read slots. Each opens an Iggy session at startup, and Iggy holds 8192 for every client
 /// of the cluster, so a typo cannot take them or the memory of their clients.
 pub const MAX_FETCH_SLOTS: usize = 256;
+/// Record waits that the gateway holds in Iggy at once, when `IGGY_KAFKA_RECORD_WAITS` is unset:
+/// one for each of 128 topics of one partition that consumers of this gateway wait on.
+pub const DEFAULT_RECORD_WAITS: usize = 128;
+/// Most record waits. They spread over Iggy clients of 32 waits each, each with a session of its
+/// own, so 1024 waits take 32 sessions.
+pub const MAX_RECORD_WAITS: usize = 1024;
 
 /// How the gateway reaches Iggy: the bridge's own clients and the SASL credential check alike.
 ///
@@ -55,6 +63,7 @@ pub const MAX_FETCH_SLOTS: usize = 256;
 /// independently because they protect different hops.
 #[derive(Debug, Clone, Default)]
 pub struct IggyTls {
+    /// Whether the clients reach Iggy over TLS. Off by default.
     pub enabled: bool,
     /// Name checked against the server certificate. Empty means derive it from the address.
     pub domain: String,
@@ -162,9 +171,13 @@ impl ProduceSessionLimits {
 /// treatment.
 #[derive(Debug, Clone)]
 pub struct IggyBridgeConfig {
+    /// The Iggy server that each new client dials first, as `host:port`.
     pub address: String,
+    /// The Iggy user that the bridge's clients sign in as.
     pub username: String,
+    /// The password of [`Self::username`].
     pub password: SecretString,
+    /// Which Iggy stream and topic each Kafka topic maps to.
     pub topic_mapping: TopicMapping,
     /// Iggy's `message_bus.max_message_size`, in bytes. Larger partitions answer 10.
     pub max_message_size: u64,
@@ -172,8 +185,14 @@ pub struct IggyBridgeConfig {
     /// [`MAX_FETCH_SLOTS`], which [`IggyBridge::connect`](crate::bridge::IggyBridge::connect)
     /// checks too.
     pub fetch_slots: NonZeroUsize,
+    /// Waits in Iggy for the next record of the topics that Fetches wait on, on Iggy clients of
+    /// 32 waits each. They count against Iggy's quota of deferred polls, which native long polls
+    /// share. 0 turns them off. At most [`MAX_RECORD_WAITS`], which
+    /// [`IggyBridge::connect`](crate::bridge::IggyBridge::connect) checks too.
+    pub record_waits: usize,
     /// Transport security of every client the bridge opens.
     pub tls: IggyTls,
+    /// How many producers get an Iggy session of their own.
     pub produce_sessions: ProduceSessionLimits,
     /// Pass the producer of an idempotent Kafka batch to Iggy, so the partition writes the batch
     /// once. On by default. Iggy clients from before the 0.10.0 release cannot poll such batches.
@@ -210,12 +229,15 @@ impl IggyBridgeConfig {
         "IGGY_KAFKA_IGGY_TLS_DOMAIN",
         "IGGY_KAFKA_IGGY_TLS_CA_FILE",
         "IGGY_KAFKA_FETCH_SLOTS",
+        "IGGY_KAFKA_RECORD_WAITS",
         "IGGY_KAFKA_PRODUCE_SESSIONS",
         "IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS",
         "IGGY_KAFKA_IDEMPOTENT_PRODUCERS",
         "IGGY_KAFKA_TOPIC_RETENTION_MS",
         "IGGY_KAFKA_TOPIC_RETENTION_BYTES",
         "IGGY_KAFKA_TOPIC_DURABILITY",
+        "IGGY_KAFKA_TOPIC_PARTITIONS",
+        "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
         "IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC",
     ];
 
@@ -243,7 +265,7 @@ impl IggyBridgeConfig {
     /// `IGGY_KAFKA_IGGY_USERNAME` is set but empty, or if `IGGY_KAFKA_TOPIC_MAP_PATH` is set but
     /// the file is missing, fails to parse, or fails validation (e.g. a malformed mapping key or
     /// an empty `default_stream`), or if `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE`,
-    /// `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_PRODUCE_SESSIONS`,
+    /// `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_PRODUCE_SESSIONS`,
     /// `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS`, `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` or one of
     /// [`TopicDefaults::KNOWN_ENV_VARS`] does not parse.
     pub fn from_env() -> Result<Self, BridgeError> {
@@ -358,6 +380,7 @@ impl IggyBridgeConfig {
             topic_mapping,
             max_message_size,
             fetch_slots,
+            record_waits: record_waits_from_env()?,
             tls,
             produce_sessions,
             idempotent_producers,
@@ -366,6 +389,26 @@ impl IggyBridgeConfig {
             topic_defaults,
         })
     }
+}
+
+/// `IGGY_KAFKA_RECORD_WAITS`, or [`DEFAULT_RECORD_WAITS`] when it is unset.
+fn record_waits_from_env() -> Result<usize, BridgeError> {
+    // With 0, every waiting Fetch keeps to its probe rounds.
+    std::env::var("IGGY_KAFKA_RECORD_WAITS").map_or_else(
+        |_| Ok(DEFAULT_RECORD_WAITS),
+        |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|waits| *waits <= MAX_RECORD_WAITS)
+                .ok_or_else(|| {
+                    BridgeError::InvalidConfig(format!(
+                        "IGGY_KAFKA_RECORD_WAITS '{value}' is not a count from 0 to \
+                         {MAX_RECORD_WAITS}, for example 128"
+                    ))
+                })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -408,6 +451,7 @@ mod tests {
                 .expect("valid mapping for this test's fixture data"),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: DEFAULT_FETCH_SLOTS,
+            record_waits: DEFAULT_RECORD_WAITS,
             tls: IggyTls::default(),
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: false,
@@ -437,6 +481,12 @@ mod tests {
     /// actually ran.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_uses_documented_defaults_when_only_password_is_set() {
         // Safety: process-wide, not per-variable - env::set_var/remove_var race any concurrent
         // env read or write on another thread, not just ones touching these same vars.
@@ -452,6 +502,7 @@ mod tests {
             std::env::remove_var("IGGY_KAFKA_IGGY_TLS_DOMAIN");
             std::env::remove_var("IGGY_KAFKA_IGGY_TLS_CA_FILE");
             std::env::remove_var("IGGY_KAFKA_FETCH_SLOTS");
+            std::env::remove_var("IGGY_KAFKA_RECORD_WAITS");
             std::env::remove_var("IGGY_KAFKA_PRODUCE_SESSIONS");
             std::env::remove_var("IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS");
         }
@@ -463,6 +514,7 @@ mod tests {
         let config = result.expect("valid config from documented defaults alone");
         assert_eq!(config.max_message_size, DEFAULT_MAX_MESSAGE_SIZE);
         assert_eq!(config.fetch_slots, DEFAULT_FETCH_SLOTS);
+        assert_eq!(config.record_waits, DEFAULT_RECORD_WAITS);
         assert!(
             !config.tls.enabled,
             "the Iggy hop is in the clear unless switched on"
@@ -481,6 +533,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_reads_the_iggy_message_size_cap() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -504,6 +562,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_reads_the_fetch_slot_count() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -548,6 +612,61 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
+    fn from_env_reads_the_record_wait_count() {
+        // Safety: process-wide, not per-variable - see the note on
+        // from_env_uses_documented_defaults_when_only_password_is_set above.
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_PASSWORD", "iggy");
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", "0");
+        }
+        let off = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", MAX_RECORD_WAITS.to_string());
+        }
+        let most = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var(
+                "IGGY_KAFKA_RECORD_WAITS",
+                (MAX_RECORD_WAITS + 1).to_string(),
+            );
+        }
+        let too_many = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", "some");
+        }
+        let garbage = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_PASSWORD");
+            std::env::remove_var("IGGY_KAFKA_RECORD_WAITS");
+        }
+
+        assert_eq!(off.unwrap().record_waits, 0, "0 turns record waits off");
+        assert_eq!(most.unwrap().record_waits, MAX_RECORD_WAITS);
+        for refused in [too_many, garbage] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(BridgeError::InvalidConfig(message)) if message.contains("IGGY_KAFKA_RECORD_WAITS")
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_reads_the_produce_session_limits() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -586,6 +705,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_reads_the_idempotent_producers_switch() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -613,6 +738,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_missing_password() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -628,6 +759,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_empty_password() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -646,6 +783,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_empty_username() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -667,6 +810,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_missing_topic_map_file() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -684,6 +833,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_prefers_topic_map_files_default_stream_over_env_var() {
         let file = tempfile::NamedTempFile::new().expect("create temp file");
         std::fs::write(file.path(), "default_stream = \"from-toml\"\n").expect("write temp file");
@@ -710,6 +865,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_ignores_invalid_stream_env_var_when_topic_map_file_is_set() {
         // Regression test: IGGY_KAFKA_IGGY_STREAM is documented (README.md) and warn!()-logged as
         // fully ignored once IGGY_KAFKA_TOPIC_MAP_PATH is set - a padded/empty value there must
@@ -742,6 +903,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_empty_stream_env_var() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -759,6 +926,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_rejects_stream_env_var_with_whitespace_instead_of_trimming_it() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.

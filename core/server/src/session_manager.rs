@@ -26,12 +26,14 @@
 //! transport connection and the consensus-level `(client_id, session)` pair.
 
 use crate::cluster_meta::ClusterRoster;
+use crate::fetch_chains::{ChainTicket, FetchChains};
 use ahash::AHashMap;
 use consensus::client_table::SessionAttachment;
 use futures::future::{AbortHandle, AbortRegistration};
 use iggy_binary_protocol::ConsumerSession;
 use iggy_common::IggyError;
 use message_bus::installer::conn_info::ClientTransportKind;
+use server_common::sharding::IggyNamespace;
 use shard::config::DeferredPollConfig;
 use shard::{CommitGate, ConnectedClientInfo};
 use std::cell::RefCell;
@@ -66,6 +68,14 @@ pub struct ConnectionContext {
     /// nothing, so its reads wait for nothing.
     pub metadata_watermark: u64,
     pub protocol_version: u32,
+}
+
+/// The VSR session that a connection binds to: the client id, the session, and
+/// the user that the session acts for.
+pub struct SessionBinding {
+    pub client_id: u128,
+    pub session: u64,
+    pub user_id: u32,
 }
 
 /// A binding is local to a connection; several connections can share a session.
@@ -124,6 +134,7 @@ pub struct Connection {
     frontier_wait_expired_at: Option<u64>,
     consumer_session: Option<(u128, SessionAttachment)>,
     deferred_requests: AHashMap<u64, DeferredRequestEntry>,
+    fetch_chains: FetchChains,
 }
 
 /// Bridges transport connections to consensus sessions.
@@ -179,20 +190,22 @@ impl SessionManager {
         transport: ClientTransportKind,
         now: Instant,
     ) {
-        self.connections
-            .entry(connection_id)
-            .or_insert_with(|| Connection {
-                address,
-                transport,
-                state: ConnectionState::Connected,
-                last_heartbeat: now,
-                sdk: None,
-                protocol_version: 0,
-                metadata_watermark: 0,
-                frontier_wait_expired_at: None,
-                consumer_session: None,
-                deferred_requests: AHashMap::new(),
-            });
+        let _: &mut Connection =
+            self.connections
+                .entry(connection_id)
+                .or_insert_with(|| Connection {
+                    address,
+                    transport,
+                    state: ConnectionState::Connected,
+                    last_heartbeat: now,
+                    sdk: None,
+                    protocol_version: 0,
+                    metadata_watermark: 0,
+                    frontier_wait_expired_at: None,
+                    consumer_session: None,
+                    deferred_requests: AHashMap::new(),
+                    fetch_chains: FetchChains::default(),
+                });
     }
 
     /// The request funnel's per-frame view of a connection: stamp the
@@ -297,7 +310,11 @@ impl SessionManager {
         if let Some(conn) = self.connections.remove(&connection_id) {
             for entry in conn.deferred_requests.into_values() {
                 if let Some(gate) = &entry.commit_gate {
-                    let _ = gate.cancel();
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a lost cancel means that a read already passed the gate, but the connection is removed and its request is aborted next either way"
+                    )]
+                    let _: bool = gate.cancel();
                 }
                 entry.abort.abort();
             }
@@ -332,7 +349,7 @@ impl SessionManager {
             .connections
             .get_mut(&connection_id)
             .ok_or(IggyError::StaleClient)?;
-        connection.deferred_requests.insert(
+        let _: Option<DeferredRequestEntry> = connection.deferred_requests.insert(
             request_id,
             DeferredRequestEntry {
                 wire_request_id,
@@ -391,6 +408,27 @@ impl SessionManager {
     /// parked waits and the reads that other shards send for the session, so
     /// it can still refuse a reserved read.
     #[must_use]
+    /// Put the chained targets of a fetch on `connection_id` at the end of
+    /// their chains, each as `(namespace, partition_id, offset, after)`.
+    /// A connection that is gone keeps no chain, and each target reads from
+    /// its own offset.
+    pub(crate) fn link_fetch_chains(
+        &mut self,
+        connection_id: u128,
+        targets: impl Iterator<Item = (IggyNamespace, u32, u64, bool)>,
+    ) -> Vec<ChainTicket> {
+        let mut unlinked = FetchChains::default();
+        let chains = self
+            .connections
+            .get_mut(&connection_id)
+            .map_or(&mut unlinked, |connection| &mut connection.fetch_chains);
+        targets
+            .map(|(namespace, partition_id, offset, after)| {
+                ChainTicket::new(partition_id, offset, chains.link(namespace, after))
+            })
+            .collect()
+    }
+
     pub fn reserve_fetch_read(
         sessions: &Rc<RefCell<Self>>,
         (client_id, owner): (u128, u16),
@@ -404,7 +442,7 @@ impl SessionManager {
         if running.reads >= limits.max_pending_per_session || bytes > limits.max_inflight_bytes {
             return None;
         }
-        manager.fetch_reads.insert(
+        let _: Option<FetchReads> = manager.fetch_reads.insert(
             key,
             FetchReads {
                 reads: running.reads + 1,
@@ -418,13 +456,14 @@ impl SessionManager {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn bind_authenticated_connection(
         &mut self,
         connection_id: u128,
-        client_id: u128,
-        session: u64,
-        user_id: u32,
+        SessionBinding {
+            client_id,
+            session,
+            user_id,
+        }: SessionBinding,
         attachment: SessionAttachment,
         metadata_watermark: u64,
         now: Instant,
@@ -657,7 +696,8 @@ impl Drop for DeferredRequestGuard {
             .connections
             .get_mut(&self.connection_id)
         {
-            connection.deferred_requests.remove(&self.request_id);
+            let _: Option<DeferredRequestEntry> =
+                connection.deferred_requests.remove(&self.request_id);
         }
     }
 }
@@ -711,7 +751,7 @@ impl Drop for FetchReadGuard {
         running.reads -= 1;
         running.bytes = running.bytes.saturating_sub(self.cost);
         if running.reads == 0 {
-            manager.fetch_reads.remove(&self.key);
+            let _: Option<FetchReads> = manager.fetch_reads.remove(&self.key);
         }
     }
 }
@@ -743,6 +783,12 @@ fn record_from(connection_id: u128, conn: &Connection) -> ConnectedClientInfo {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use futures::FutureExt;
 
@@ -794,9 +840,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 connection,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
                 std::time::Instant::now(),
@@ -973,9 +1021,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment.clone(),
                 EPOCH + 5,
                 std::time::Instant::now(),
@@ -984,12 +1034,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT + 1,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT + 1,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::AlreadyAuthenticated)
         ));
@@ -1010,12 +1062,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment.clone(),
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::Unauthenticated)
         ));
@@ -1029,12 +1083,14 @@ mod tests {
         assert!(matches!(
             sessions.bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
-                std::time::Instant::now()
+                std::time::Instant::now(),
             ),
             Err(IggyError::Unauthenticated)
         ));
@@ -1090,9 +1146,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT,
-                EPOCH,
-                USER,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: EPOCH,
+                    user_id: USER,
+                },
                 attachment,
                 EPOCH,
                 std::time::Instant::now(),
@@ -1166,9 +1224,11 @@ mod tests {
         sessions
             .bind_authenticated_connection(
                 1,
-                CLIENT + 1,
-                EPOCH + 2,
-                USER + 1,
+                SessionBinding {
+                    client_id: CLIENT + 1,
+                    session: EPOCH + 2,
+                    user_id: USER + 1,
+                },
                 attachment,
                 EPOCH + 2,
                 std::time::Instant::now(),

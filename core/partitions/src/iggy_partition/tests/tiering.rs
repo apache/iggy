@@ -75,7 +75,15 @@ async fn next_tiering_plan(
             }
             crate::PartitionIoStep::Progress => {}
             crate::PartitionIoStep::Pending => return None,
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
 }

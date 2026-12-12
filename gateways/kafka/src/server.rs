@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The gateway server: its configuration, the listeners it binds, and the connection loop that
+//! reads Kafka requests and writes their responses.
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,7 +31,7 @@ use kafka_protocol::protocol::Decodable;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -122,6 +125,8 @@ fn sdk_quieted_filter(rust_log: Option<&str>) -> String {
     format!("{base},iggy=warn,{GATEWAY_LOG_TARGET}={default_level}")
 }
 
+/// The settings of a [`KafkaGateway`]. `main` reads them from the `IGGY_KAFKA_*` environment, and
+/// [`Default`] gives one `PLAINTEXT` listener on `127.0.0.1:9093`.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     /// The listeners, one per security protocol (`IGGY_KAFKA_LISTENERS`, or the single-listener
@@ -131,6 +136,8 @@ pub struct GatewayConfig {
     /// Certificate, key and client-authentication policy for every `SSL` and `SASL_SSL` listener.
     /// Required exactly when one of those exists.
     pub tls: Option<TlsConfig>,
+    /// The largest request frame a connection accepts, in bytes (`IGGY_KAFKA_MAX_FRAME_SIZE`). A
+    /// larger length prefix closes the connection.
     pub max_frame_size: usize,
     /// Maximum concurrent connections each listener accepts before rejecting new ones. Every
     /// listener has its own allowance, so clients of one cannot use up another's.
@@ -139,7 +146,10 @@ pub struct GatewayConfig {
     /// frame's length prefix. Kafka brokers default `connections.max.idle.ms` to 10 minutes;
     /// match that so well-behaved idle clients aren't dropped.
     pub idle_timeout: Duration,
+    /// How long the rest of a frame may take to arrive after its length prefix
+    /// (`IGGY_KAFKA_READ_TIMEOUT_SECS`).
     pub read_timeout: Duration,
+    /// How long one response may take to write (`IGGY_KAFKA_WRITE_TIMEOUT_SECS`).
     pub write_timeout: Duration,
     /// Cap on how long graceful shutdown waits for in-flight connections to finish. Without
     /// this, a connection idling inside `idle_timeout` (10 minutes by default) would otherwise
@@ -179,8 +189,8 @@ pub struct GatewayConfig {
     ///
     /// Client certificate user lookups get the same number of slots again, separate from these.
     pub max_concurrent_authentications: usize,
-    /// Whether a `Metadata` lookup of a missing topic creates it, and with how many partitions
-    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_*`). Off by default.
+    /// Whether a `Metadata` lookup of a missing topic creates it
+    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`). Off by default.
     pub auto_topic_creation: AutoTopicCreationConfig,
     /// This gateway's node id among `brokers` (`IGGY_KAFKA_NODE_ID`). Metadata names it as the
     /// leader of every partition.
@@ -322,11 +332,12 @@ pub fn bind_listener(addr: &str) -> Result<TcpListener> {
 
 /// A listener bound by the caller, paired with the configuration it was bound from.
 pub struct BoundListener {
-    pub config: ListenerConfig,
-    pub socket: TcpListener,
+    pub(crate) config: ListenerConfig,
+    pub(crate) socket: TcpListener,
 }
 
 impl BoundListener {
+    /// Pairs `socket` with the `config` that it was bound from.
     #[must_use]
     pub const fn new(config: ListenerConfig, socket: TcpListener) -> Self {
         Self { config, socket }
@@ -363,6 +374,8 @@ pub fn bind_listeners(config: &GatewayConfig) -> Result<Vec<BoundListener>> {
         .collect()
 }
 
+/// The Kafka gateway. [`Self::run`] serves Kafka clients on bound listeners, and answers their
+/// requests through the Iggy bridge when [`Self::with_bridge`] set one.
 pub struct KafkaGateway {
     config: Arc<GatewayConfig>,
     authenticator: Option<Arc<dyn SaslAuthenticator>>,
@@ -439,6 +452,8 @@ impl Listener {
 }
 
 impl KafkaGateway {
+    /// A gateway with `config`, no bridge, no SASL authenticator and metrics of its own. The `with_*`
+    /// methods add the rest.
     #[must_use]
     pub fn new(config: GatewayConfig) -> Self {
         Self {
@@ -600,7 +615,9 @@ impl KafkaGateway {
 
         if let Some(tls) = &tls {
             // Not tracked: it ends on the cancel token, which the drain fires first.
-            tokio::spawn(Arc::clone(tls).reload_until_cancelled(cancel.child_token()));
+            drop(tokio::spawn(
+                Arc::clone(tls).reload_until_cancelled(cancel.child_token()),
+            ));
         }
 
         let mut accept_loops =
@@ -656,7 +673,7 @@ impl KafkaGateway {
         for (listener, socket) in bound {
             let conn_limiter = Arc::new(Semaphore::new(self.config.max_connections));
             connection_limits.push((listener.protocol, Arc::clone(&conn_limiter)));
-            accept_loops.spawn(accept_loop(AcceptLoop {
+            let _: AbortHandle = accept_loops.spawn(accept_loop(AcceptLoop {
                 socket,
                 listener,
                 config: Arc::clone(&self.config),
@@ -702,7 +719,7 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
-        .with_auto_topic_creation(self.config.auto_topic_creation)?;
+        .with_auto_topic_creation(self.config.auto_topic_creation);
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
         }
@@ -989,6 +1006,12 @@ impl CensusSource for ServingView {
                 used,
                 capacity,
             });
+            let (waits_used, wait_capacity) = bridge.record_wait_use();
+            pools.push(PoolCensus {
+                pool: Pool::RecordWait,
+                used: waits_used,
+                capacity: wait_capacity,
+            });
             let (large, memory) = self.state.produce_use();
             pools.push(large);
             memory
@@ -1067,10 +1090,10 @@ async fn accept_loop(this: AcceptLoop) {
                     tls: this.tls.clone(),
                     observability: Arc::clone(&this.observability),
                 };
-                this.tracker.spawn(async move {
+                drop(this.tracker.spawn(async move {
                     let _permit = permit;
                     serve_connection(stream, connection).await;
-                });
+                }));
             }
             Err(e) => {
                 let Some(delay) = backoff.after(&e) else {
@@ -1157,13 +1180,13 @@ async fn serve_tls(stream: TcpStream, connection: Connection) -> Disconnect {
     };
     // Bounded like everything else a connection does before proving who it is: an unfinished
     // handshake holds a `max_connections` permit.
-    let handshake = timeout(
+    let bounded_handshake = timeout(
         connection.config.pre_auth_timeout,
         tls.acceptor(connection.listener.protocol).accept(stream),
     );
     let handshake = tokio::select! {
         () = connection.cancel.cancelled() => return Disconnect::new(CloseCause::Shutdown),
-        handshake = handshake => handshake,
+        handshake = bounded_handshake => handshake,
     };
     let tls_stream = match handshake {
         Ok(Ok(tls_stream)) => tls_stream,
@@ -1212,7 +1235,7 @@ async fn drain(
     let until = Instant::now() + deadline;
     state.hand_over_groups(until).await;
     cancel.cancel();
-    tracker.close();
+    let _: bool = tracker.close();
     if timeout_at(until, tracker.wait()).await.is_err() {
         warn!(
             ?deadline,
@@ -1323,7 +1346,7 @@ async fn route_frame(
     // The mechanism name lives in the handshake body, and the state machine needs it to decide.
     // Decoding it here keeps `classify` free of wire concerns; a body that will not decode yields
     // `None`, which `classify` already treats as an unsupported mechanism.
-    let mechanism = if req.request_api_key == API_KEY_SASL_HANDSHAKE {
+    let requested_mechanism = if req.request_api_key == API_KEY_SASL_HANDSHAKE {
         decode_sasl_mechanism(req.request_api_version, body.clone()).ok()
     } else {
         None
@@ -1332,7 +1355,7 @@ async fn route_frame(
     let action = sasl_state.classify(
         req.request_api_key,
         req.request_api_version,
-        mechanism.as_deref(),
+        requested_mechanism.as_deref(),
     );
     match action {
         // Answered here rather than in the stateless dispatch, because it describes the principal
@@ -1864,7 +1887,7 @@ impl Unchecked {
                 cause: CloseCause::Shutdown,
                 reason: None,
             },
-            _ => Closing {
+            Self::Throttled | Self::NoSlot | Self::TimedOut | Self::IggyUnreachable => Closing {
                 cause: CloseCause::AuthenticationDropped,
                 reason: Some(self.reason()),
             },
@@ -2262,9 +2285,11 @@ pub async fn read_frame<S: AsyncRead + Unpin>(
     if frame_len_i32 <= 0 {
         return Err(KafkaWireError::InvalidFrameLength(frame_len_i32).into());
     }
-    // frame_len_i32 is validated > 0 above, so it always fits usize on every
-    // platform this crate targets (32-bit and 64-bit).
-    #[allow(clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "the check above returns for every `frame_len_i32 <= 0`, and a positive `i32` \
+                  fits `usize` on the 32-bit and 64-bit targets of this crate"
+    )]
     let frame_len = frame_len_i32 as usize;
     if frame_len > max_frame_size {
         return Err(KafkaWireError::FrameTooLarge {
@@ -2326,11 +2351,13 @@ pub fn init_tracing() -> WorkerGuard {
         Err(error) => (EnvFilter::new(sdk_quieted_filter(None)), Some(error)),
     };
     let (non_blocking_stdout, guard) = tracing_appender::non_blocking(io::stdout());
-    let _ = tracing_subscriber::fmt()
+    if let Err(e) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(non_blocking_stdout)
         .try_init()
-        .map_err(|e| error!("failed to initialize tracing: {e}"));
+    {
+        error!("failed to initialize tracing: {e}");
+    }
     if let Some(error) = rejected {
         warn!(%error, "RUST_LOG is invalid; logging at the default level instead");
     }
@@ -2338,6 +2365,10 @@ pub fn init_tracing() -> WorkerGuard {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;

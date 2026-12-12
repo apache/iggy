@@ -114,7 +114,7 @@ async fn assert_serving_owners(
             client,
             stream,
             topic,
-            partition as u32,
+            u32::try_from(partition).unwrap(),
             next_offset,
             owner,
         )
@@ -143,7 +143,7 @@ pub(super) async fn assert_serving_owner(
         )
         .await
         .unwrap();
-    assert!(result.messages.is_empty());
+    assert_eq!(result.messages, [] as [IggyMessage; 0]);
     // The shard that serves the waiter increments this counter before it replies.
     expected[owner] += 1;
     assert_eq!(

@@ -48,6 +48,13 @@ type Client interface {
 	// Authentication is required.
 	GetClusterMetadata(ctx context.Context) (*ClusterMetadata, error)
 
+	// GetClusterIdentity gets what tells this cluster apart from every other
+	// one: its name, its geo origin and its cluster uid. Any node answers,
+	// from its configuration and the id of the metadata change log, so the
+	// answer of one cluster never differs between its nodes.
+	// Authentication is required, and no permission.
+	GetClusterIdentity(ctx context.Context) (*ClusterIdentity, error)
+
 	// RetireGeoOrigin retires the geo peer origin, a datacenter that never
 	// returns. The cluster then follows nothing of it again: its shadow topics
 	// serve what they hold until their retention removes it, and a client may
@@ -132,6 +139,16 @@ type Client interface {
 	// ierror.ErrInvalidCommand before anything is sent.
 	// Authentication is required, and the permission to manage the servers.
 	GetMetadataChanges(ctx context.Context, query MetadataChangesQuery) (*MetadataChanges, error)
+
+	// Snapshot returns a ZIP archive of the requested server diagnostics.
+	// It requires authentication and the global manage_servers permission.
+	// A nil or empty snapshotTypes slice requests an empty archive. Pass
+	// SystemSnapshotTypeAll alone for all diagnostics except the test section.
+	// Snapshot returns ierror.ErrInvalidCommand without sending a request
+	// if compression is zero, the list exceeds 255 types, or All appears
+	// alongside another type.
+	// The call has a 30-second timeout unless ctx has an earlier deadline.
+	Snapshot(ctx context.Context, compression SnapshotCompression, snapshotTypes []SystemSnapshotType) ([]byte, error)
 
 	// CreateTopic create a new topic. Nil options select the defaults.
 	// Authentication is required, and the permission to manage the topics.

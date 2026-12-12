@@ -571,8 +571,9 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	// ones are ignored rather than trusted.
 	if topic.TopicType == iggcon.TopicTypeGeo {
 		mode := iggcon.GeoModeGeo
-		if topicStringOption(topic, iggcon.TopicOptionGeoMode) == string(iggcon.GeoModeGeoTiered) {
-			mode = iggcon.GeoModeGeoTiered
+		switch stored := iggcon.GeoMode(topicStringOption(topic, iggcon.TopicOptionGeoMode)); stored {
+		case iggcon.GeoModeGeoTiered, iggcon.GeoModeGeoLink:
+			mode = stored
 		}
 		topic.GeoMode = &mode
 		topic.FreshUploadInterval = topicDurationOption(topic, iggcon.TopicOptionFreshUploadInterval)
@@ -962,6 +963,8 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = string(iggcon.Tcp)
 	case 2:
 		transport = string(iggcon.Quic)
+	case 4:
+		transport = string(iggcon.WebSocket)
 	}
 
 	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))

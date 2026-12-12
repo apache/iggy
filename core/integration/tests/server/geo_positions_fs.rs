@@ -526,6 +526,10 @@ struct Ids {
 }
 
 impl Ids {
+    #[expect(
+        clippy::unused_self,
+        reason = "`own` and `shadow` name the two topics of one `Ids`, and the own topic has fixed names"
+    )]
     fn own(self) -> (Identifier, Identifier) {
         (named(STREAM), named(TOPIC))
     }
@@ -608,14 +612,13 @@ impl Group {
                 },
             )
             .await
-            .map(|polled| {
+            .map_or_default(|polled| {
                 polled
                     .messages
                     .iter()
                     .map(|message| message.header.offset)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// One poll of the next `count` messages that commits nothing. Empty
@@ -635,14 +638,13 @@ impl Group {
                 },
             )
             .await
-            .map(|polled| {
+            .map_or_default(|polled| {
                 polled
                     .messages
                     .iter()
                     .map(|message| message.header.offset)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Store `offset` as the group's offset, as an application commits a
@@ -781,14 +783,13 @@ impl Reader {
                 },
             )
             .await
-            .map(|polled| {
+            .map_or_default(|polled| {
                 polled
                     .messages
                     .iter()
                     .map(|message| message.header.offset)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         if polled.is_empty() {
             sleep(RETRY).await;
         }

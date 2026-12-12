@@ -62,7 +62,7 @@ use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
 use iggy_common::{
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
+    ActivateRelease, EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
@@ -76,13 +76,14 @@ use crate::http::handlers::{
     create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
     delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
     delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
-    get_client, get_clients, get_cluster_members, get_cluster_metadata, get_cluster_operation,
-    get_cluster_operation_of_request, get_consumer_offset, get_metadata_changes, get_partitions,
-    get_pats, get_snapshot, get_stats, get_stream, get_streams, get_topic, get_topics, get_user,
-    get_users, login_user, login_with_personal_access_token, logout_user, manage_cluster_with,
-    ping, poll_messages, poll_messages_committing, poll_messages_deferred, refresh_token,
-    retire_geo_origin, send_messages, store_consumer_offset, update_permissions, update_stream,
-    update_topic, update_user,
+    get_client, get_clients, get_cluster_identity, get_cluster_members, get_cluster_metadata,
+    get_cluster_operation, get_cluster_operation_of_request, get_consumer_offset,
+    get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats, get_stream,
+    get_streams, get_topic, get_topics, get_user, get_users, login_user,
+    login_with_personal_access_token, logout_user, manage_cluster_with, ping, poll_messages,
+    poll_messages_committing, poll_messages_deferred, refresh_token, retire_geo_origin,
+    send_messages, store_consumer_offset, update_permissions, update_stream, update_topic,
+    update_user,
 };
 use crate::http::jwt::JwtManager;
 use crate::http::session::RegistrationBarrier;
@@ -191,6 +192,17 @@ impl PreparedHttp {
     }
 }
 
+/// The settings that the HTTP server reads beside its listener: the `[http]`
+/// section, the size of the replicated client table, and the whole config.
+pub struct HttpSettings<'a> {
+    /// The `[http]` section of the config.
+    pub http_config: &'a HttpConfig,
+    /// The `[metadata] clients_table_max` setting.
+    pub clients_table_max: usize,
+    /// The whole server config, shared with the request handlers.
+    pub server_config: Arc<ServerConfig>,
+}
+
 /// Assemble the router over a bound listener and spawn the `cyper-axum`
 /// serve loop as a background task on shard 0's compio runtime. Serves HTTPS
 /// when `http.tls.enabled` (a TLS accept pump feeds handshaken streams to the
@@ -207,14 +219,15 @@ impl PreparedHttp {
 ///
 /// Returns [`ServerError`] if the `[http.tls]` server credentials cannot be
 /// loaded.
-#[allow(clippy::too_many_arguments)]
 pub fn start(
     bound: BoundHttp,
     shard: &Rc<ServerShard>,
     session_liveness: Rc<RefCell<crate::consumer_group::lease::ConsumerGroupLiveness>>,
-    http_config: &HttpConfig,
-    clients_table_max: usize,
-    server_config: Arc<ServerConfig>,
+    HttpSettings {
+        http_config,
+        clients_table_max,
+        server_config: shared_config,
+    }: HttpSettings<'_>,
     roster: Rc<ClusterRoster>,
     connections: &Rc<ConnectionCap>,
     shard_metrics_all: &[shard::metrics::ShardMetrics],
@@ -236,7 +249,7 @@ pub fn start(
         session_liveness,
         shard: Rc::clone(shard),
         jwt,
-        server_config,
+        server_config: shared_config,
         sessions: RefCell::new(HashMap::new()),
         registrations: RegistrationBarrier::default(),
         roster,
@@ -420,6 +433,7 @@ fn router(
         .route("/snapshot", post(get_snapshot))
         .route("/metadata/changes", get(get_metadata_changes))
         .route("/cluster/metadata", get(get_cluster_metadata))
+        .route("/cluster/identity", get(get_cluster_identity))
         .route(
             forward::METADATA_FLOOR_PATH,
             get(forward::answer_metadata_floor),
@@ -463,7 +477,7 @@ fn router(
     // counted, including CORS preflights answered by the layer beneath.
     let router = match http_requests {
         Some(http_requests) => router.layer(from_fn(move |request: Request, next: Next| {
-            http_requests.inc();
+            let _: u64 = http_requests.inc();
             async move { next.run(request).await }
         })),
         None => router,
@@ -605,6 +619,10 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
             post(manage_cluster_with::<PromoteMetadataVoters>),
         )
         .route(
+            "/cluster/activations",
+            post(manage_cluster_with::<ActivateRelease>),
+        )
+        .route(
             "/cluster/metadata/voters/remove",
             post(manage_cluster_with::<RemoveMetadataVoter>),
         )
@@ -633,7 +651,7 @@ async fn close_on_payload_too_large(request: Request, next: Next) -> Response {
 /// rather than handed a header hyper would strip and warn about.
 fn close_connection(version: Version, mut response: Response) -> Response {
     if version != Version::HTTP_2 {
-        response
+        let _: Option<HeaderValue> = response
             .headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }

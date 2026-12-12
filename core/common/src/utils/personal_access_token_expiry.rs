@@ -17,4 +17,6 @@
 
 use crate::utils::expiry::IggyExpiry;
 
+/// The expiry of a personal access token. `ServerDefault` and `NeverExpire`
+/// keep their [`IggyExpiry`] meaning.
 pub type PersonalAccessTokenExpiry = IggyExpiry;

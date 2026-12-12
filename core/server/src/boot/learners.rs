@@ -71,7 +71,7 @@ impl LearnerSync {
         let self_node = consensus.node_id();
         let members = consensus.members();
         // An admitted node that entered the voters keeps its directory entry.
-        let (peers, mut learners, released) = streams.read(|inner| {
+        let (directory_peers, mut learners, released) = streams.read(|inner| {
             let mut peers = Vec::new();
             let mut learners = Vec::new();
             for admission in inner.cluster.bound_nodes() {
@@ -130,7 +130,7 @@ impl LearnerSync {
             bus.set_directory_peers(peers.clone());
             return;
         }
-        bus.set_placement_directory(peers, released);
+        bus.set_placement_directory(directory_peers, released);
     }
 }
 

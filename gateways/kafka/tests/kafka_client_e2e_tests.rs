@@ -35,6 +35,17 @@
 //! `offsetsForTimes` probe. Missing any skips, the way the wire-fixture suites do, unless
 //! `KAFKA_E2E_REQUIRED=1` is set, which turns a skip into a failure so a broken CI step cannot
 //! leave these silently green.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -58,8 +69,9 @@ use tokio::task::JoinHandle;
 
 use iggy_gateway_kafka::auth::IggyAuthenticator;
 use iggy_gateway_kafka::bridge::{
-    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridge, IggyBridgeConfig, IggyTls,
-    KnownNodes, ProduceSessionLimits, SignIns, TopicDefaults, TopicMapping,
+    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridge,
+    IggyBridgeConfig, IggyTls, KnownNodes, ProduceSessionLimits, SignIns, TopicDefaults,
+    TopicMapping,
 };
 use iggy_gateway_kafka::listener::{ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::auto_topic_creation::AutoTopicCreationConfig;
@@ -399,6 +411,7 @@ async fn root_bridge(server: &TestServer) -> IggyBridge {
             .expect("the default mapping is valid"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: true,

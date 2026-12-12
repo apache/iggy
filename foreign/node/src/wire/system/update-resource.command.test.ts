@@ -292,6 +292,7 @@ describe('given shared vectors when encoding should match server contract', () =
       ['topic', ['tombstone_grace'], 4104],
       ['topic', ['consumer_offset_upload_interval', 'message_expiry'], 4104],
       ['topic', ['read_cache_size'], 4104],
+      ['topic', ['geo_mode'], 4104],
       ['topic', ['read_ahead', 'max_topic_size'], 4104],
       ['user', ['username'], 4104],
       ['topic', ['name', 'encryption_key'], 4041]
@@ -465,6 +466,8 @@ describe('given shared vectors when encoding should match server contract', () =
           updateBlock(UPDATE_TOPIC.serialize({ streamId: 1, topicId: 1, positionsResumeTimeout: 0n }), 2),
         long_term_rewrite_max_interval: () =>
           updateBlock(UPDATE_TOPIC.serialize({ streamId: 1, topicId: 1, longTermRewriteMaxInterval: 1n }), 2),
+        geo_mode: () =>
+          updateBlock(UPDATE_TOPIC.serialize({ streamId: 1, topicId: 1, geoMode: GeoMode.GeoTiered }), 2),
         read_cache_size: () =>
           updateBlock(UPDATE_TOPIC.serialize({ streamId: 1, topicId: 1, readCacheSize: 0n }), 2),
         read_ahead: () =>

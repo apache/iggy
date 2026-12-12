@@ -47,20 +47,22 @@ pub mod submit;
 #[cfg(test)]
 pub mod test_support;
 
+pub use crate::dispatch::authz::offset_names_link_group;
 pub use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::failure::{
     FrameChannel, send_deny_reply, send_eviction, send_host_frame, send_pre_consensus_deny,
     send_unbound_deny_reply, send_undeclared_operation_deny,
 };
 use crate::dispatch::partition::{
-    dispatch_partition_request, handle_delete_segments_request, progress_keys,
+    PartitionAdmission, PartitionRequester, dispatch_partition_request,
+    handle_delete_segments_request, progress_keys,
 };
 use crate::dispatch::reads::handle_non_replicated_request;
 use crate::dispatch::session_ops::{handle_login_register_request, handle_logout_request};
 use crate::dispatch::submit::{committed_reply_commit, submit_client_request_on_owner};
 use crate::reply_frame::build_raw_pat_reply;
 use crate::rewrite::{RewriteDeny, tcp_chain};
-use crate::session_manager::{ConnectionContext, SessionManager};
+use crate::session_manager::{ConnectionContext, SessionBinding, SessionManager};
 use crate::shell::{ShellBus, ShellShard, ShellShardHandle};
 use ahash::{AHashMap, AHashSet};
 use configs::server::ServerConfig;
@@ -209,13 +211,22 @@ const UNDECLARED_COMMAND_CODE: u32 = u32::MAX;
 // public client id and epoch alone. It retains the original retry identity;
 // unbound replicated frames still fail with Eviction(NoSession).
 
-#[allow(clippy::too_many_arguments)]
+/// The client request state of a shard: its sessions, the server config, and
+/// the request queue of each client.
+struct ClientDispatch<'a> {
+    sessions: &'a Rc<RefCell<SessionManager>>,
+    server_config: &'a Arc<ServerConfig>,
+    queues: &'a ClientRequestQueues,
+}
+
 fn enqueue_client_request<B, MJ, S, SB>(
     bus: &B,
     shard_handle: &ShellShardHandle<B, MJ, S, SB>,
-    sessions: &Rc<RefCell<SessionManager>>,
-    server_config: &Arc<ServerConfig>,
-    queues: &ClientRequestQueues,
+    ClientDispatch {
+        sessions,
+        server_config,
+        queues,
+    }: ClientDispatch<'_>,
     active: &ActiveClientRequests,
     client_id: u128,
     message: Message<GenericHeader>,
@@ -270,7 +281,7 @@ fn enqueue_client_request<B, MJ, S, SB>(
                 }
             }
             if queue.requests.is_empty() {
-                queues.remove(&client_id);
+                let _: Option<ClientRequestQueue> = queues.remove(&client_id);
             }
         }
         drop(queues);
@@ -309,7 +320,7 @@ fn enqueue_client_request<B, MJ, S, SB>(
         return;
     }
     let drain = Rc::new(ClientDrain::new(server_config));
-    active.borrow_mut().insert(client_id, Rc::clone(&drain));
+    let _: Option<Rc<ClientDrain>> = active.borrow_mut().insert(client_id, Rc::clone(&drain));
 
     let shard_handle = Rc::clone(shard_handle);
     let sessions = Rc::clone(sessions);
@@ -330,6 +341,10 @@ fn enqueue_client_request<B, MJ, S, SB>(
 
 /// The command code of a client frame: the code in the header of a
 /// non-replicated request, else the code of its operation.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` other than the three named here takes its own command code, or `UNDECLARED_COMMAND_CODE` when it has none"
+)]
 fn client_request_code(message: &Message<GenericHeader>) -> u32 {
     let Ok(request) = message.try_as_typed::<RequestHeader>() else {
         return UNDECLARED_COMMAND_CODE;
@@ -464,7 +479,7 @@ struct ActiveDrainSlot {
 
 impl Drop for ActiveDrainSlot {
     fn drop(&mut self) {
-        self.active.borrow_mut().remove(&self.client_id);
+        let _: Option<Rc<ClientDrain>> = self.active.borrow_mut().remove(&self.client_id);
     }
 }
 
@@ -552,7 +567,6 @@ impl ClientDrain {
     }
 
     /// Count one more request task, after waiting for what `admission` needs.
-    #[allow(clippy::future_not_send)]
     async fn admit(self: &Rc<Self>, admission: Admission) -> InFlight {
         let metadata_write = admission == Admission::MetadataLane;
         poll_fn(|cx| {
@@ -589,7 +603,6 @@ impl ClientDrain {
     }
 
     /// Wait until a frame arrives or a request task ends.
-    #[allow(clippy::future_not_send)]
     async fn park(&self) {
         let mut parked = false;
         poll_fn(|cx| {
@@ -619,20 +632,20 @@ pub struct InFlight {
 }
 
 impl InFlight {
-    /// Moves the progress lane of an offset write to `key`, which the write
+    /// Moves the progress lane of an offset write to `lane`, which the write
     /// resolved after the drain took it: without a lane, because its target
     /// did not resolve there yet, or with the lane of metadata that changed
-    /// meanwhile. `false` when another request of the connection holds `key`:
+    /// meanwhile. `false` when another request of the connection holds `lane`:
     /// nothing orders the two then, and a second holder would free the lane
     /// of the first when it ends. Also `false` when an older frame of the
-    /// connection still waits in the queue for `key`, as `resolve` reads its
+    /// connection still waits in the queue for `lane`, as `resolve` reads its
     /// lanes now: the write would pass it.
     pub(in crate::dispatch) fn claim_progress(
         &mut self,
-        key: ConsumerProgress,
+        lane: ConsumerProgress,
         resolve: impl Fn(&Message<GenericHeader>) -> Option<ProgressKeys>,
     ) -> bool {
-        if matches!(self.progress, Some(ProgressKeys::One(held)) if held == key) {
+        if matches!(self.progress, Some(ProgressKeys::One(held)) if held == lane) {
             return true;
         }
         // A cancel can remove one of the frames that the drain passed. The
@@ -644,21 +657,21 @@ impl InFlight {
                     .iter()
                     .take(self.drain.passed.get())
                     .any(|queued| {
-                        resolve(&queued.message).is_some_and(|keys| keys.as_slice().contains(&key))
+                        resolve(&queued.message).is_some_and(|keys| keys.as_slice().contains(&lane))
                     })
             })
         {
             return false;
         }
         let mut progress = self.drain.progress.borrow_mut();
-        if !progress.insert(key) {
+        if !progress.insert(lane) {
             return false;
         }
         // No wake: the drain runs this request inline and checks the lanes
         // again when it pops next.
-        if let Some(stale) = self.progress.replace(ProgressKeys::One(key)) {
+        if let Some(stale) = self.progress.replace(ProgressKeys::One(lane)) {
             for key in stale.as_slice() {
-                progress.remove(key);
+                let _: bool = progress.remove(key);
             }
         }
         true
@@ -674,14 +687,13 @@ impl Drop for InFlight {
         if let Some(keys) = &self.progress {
             let mut progress = self.drain.progress.borrow_mut();
             for key in keys.as_slice() {
-                progress.remove(key);
+                let _: bool = progress.remove(key);
             }
         }
         self.drain.wake();
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn drain_client_requests<B, MJ, S, SB>(
     shard: Rc<ShellShard<B, MJ, S, SB>>,
     sessions: Rc<RefCell<SessionManager>>,
@@ -696,7 +708,8 @@ async fn drain_client_requests<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    drain.queue.get_or_init(|| (Rc::clone(&queues), client_id));
+    let _: &(ClientRequestQueues, u128) =
+        drain.queue.get_or_init(|| (Rc::clone(&queues), client_id));
     drain
         .frontier_wait_expired_at
         .set(sessions.borrow().frontier_wait_expired_at(client_id));
@@ -735,9 +748,11 @@ async fn drain_client_requests<B, MJ, S, SB>(
                 .map(|keys| drain.admit_progress(keys));
             handle_client_request(
                 &shard,
-                &sessions,
-                &server_config,
-                &queues,
+                ClientDispatch {
+                    sessions: &sessions,
+                    server_config: &server_config,
+                    queues: &queues,
+                },
                 drain,
                 queued.origin,
                 queued.message,
@@ -804,7 +819,7 @@ fn pop_next_client_request(
     })?;
     let message = queue.remove(index);
     if queue.requests.is_empty() {
-        queues.remove(&client_id);
+        let _: Option<ClientRequestQueue> = queues.remove(&client_id);
     }
     message.map(|message| (index, message))
 }
@@ -908,8 +923,8 @@ pub(in crate::dispatch) fn classify(header: &RoutedRequestHeader, bound: bool) -
 
 /// The command code a `NonReplicated` header carries in its first four
 /// reserved bytes.
-fn non_replicated_code(header: &RoutedRequestHeader) -> u32 {
-    u32::from_le_bytes(header.reserved[..4].try_into().unwrap())
+const fn non_replicated_code(header: &RoutedRequestHeader) -> u32 {
+    u32::from_le_bytes(header.reserved)
 }
 
 /// A copy of the header of a client frame whose operation byte this build
@@ -928,7 +943,6 @@ fn undeclared_operation_header(message: &Message<GenericHeader>) -> Option<[u8; 
 /// will not cast is dropped with a warning: both return `None`. Probing the
 /// byte first skips the cast's command check, which is safe because the
 /// transport admits only `Request` frames.
-#[allow(clippy::future_not_send)]
 async fn decode_or_deny_client_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -959,16 +973,13 @@ where
     }
 }
 
-#[allow(
-    clippy::future_not_send,
-    clippy::too_many_arguments,
-    clippy::too_many_lines
-)]
 async fn handle_client_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    sessions: &Rc<RefCell<SessionManager>>,
-    server_config: &Arc<ServerConfig>,
-    queues: &ClientRequestQueues,
+    ClientDispatch {
+        sessions,
+        server_config,
+        queues,
+    }: ClientDispatch<'_>,
     drain: &Rc<ClientDrain>,
     origin: ClientOrigin,
     message: Message<iggy_binary_protocol::GenericHeader>,
@@ -990,14 +1001,100 @@ async fn handle_client_request<B, MJ, S, SB>(
     // resolution sites below stamp it before anything routes on it.
     let request = request.into_routed();
 
-    // ONE `connections` walk for the whole prologue. Any request is liveness
-    // proof, not just PING: an idle-but-active client (e.g. an admin issuing
-    // reads between long sleeps) must not be evicted by the heartbeat
-    // verifier. A genuinely dead connection sends nothing, so the intended
-    // stale-client eviction still fires.
+    let include_attachment = request.header().operation == Operation::NonReplicated;
+    let context = touch_client_connection(shard, sessions, transport_client_id, include_attachment);
+    let origin = if iggy_binary_protocol::routes_by_epoch(context.protocol_version) {
+        origin
+    } else {
+        origin.routing_by_view()
+    };
+
+    // Borrowed, not copied: the 256-byte header is only worth a by-value
+    // snapshot where an arm rewrites it (`ReplicatedMetadata`) and still has
+    // to echo the client's original fields on a deny.
+    let header = request.header();
+    let class = classify(header, context.bound.is_some());
+    if removed_voter_refuses(shard, class, header, context.bound.is_some()) {
+        send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
+        return;
+    }
+    match class {
+        RequestClass::LegacyLogin => reject_legacy_login(shard, origin, header).await,
+        RequestClass::UnauthenticatedRead => {
+            deny_unauthenticated_read(shard, origin, header).await;
+        }
+        RequestClass::NonReplicatedRead => {
+            let dispatch = ClientDispatch {
+                sessions,
+                server_config,
+                queues,
+            };
+            serve_non_replicated_read(shard, dispatch, drain, origin, request, context, progress)
+                .await;
+        }
+        RequestClass::LoginRegister => {
+            let _in_flight = drain.admit(Admission::MetadataLane).await;
+            handle_login_register_request(
+                shard,
+                sessions,
+                &server_config.external_auth,
+                origin,
+                request,
+            )
+            .await;
+        }
+        RequestClass::Logout => {
+            let _in_flight = drain.admit(Admission::MetadataLane).await;
+            handle_logout_request(shard, sessions, origin, request).await;
+        }
+        RequestClass::UnboundReplicated => evict_unbound_replicated(shard, origin, header).await,
+        RequestClass::DeleteSegments => {
+            delete_segments_off_drain(shard, sessions, drain, origin, context.bound, request).await;
+        }
+        RequestClass::Partition => {
+            dispatch_client_partition_request(
+                shard, sessions, drain, origin, &context, progress, request,
+            )
+            .await;
+        }
+        RequestClass::ReplicatedMetadata => {
+            let bound = context.bound;
+            submit_replicated_metadata(
+                shard,
+                sessions,
+                server_config,
+                drain,
+                origin,
+                bound,
+                request,
+            )
+            .await;
+        }
+    }
+}
+
+/// Look up the connection of a client request in ONE `connections` walk,
+/// and record it first when this is the first frame of its transport.
+///
+/// Any request is liveness proof, not just PING: an idle-but-active client
+/// (e.g. an admin issuing reads between long sleeps) must not be evicted by
+/// the heartbeat verifier. A genuinely dead connection sends nothing, so the
+/// intended stale-client eviction still fires.
+fn touch_client_connection<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    transport_client_id: u128,
+    include_attachment: bool,
+) -> ConnectionContext
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     // Bound, not matched: a `match` on `borrow_mut()` would hold the guard
     // across the arm that borrows again.
-    let include_attachment = request.header().operation == Operation::NonReplicated;
     let mut touched = sessions.borrow_mut().touch_connection(
         transport_client_id,
         include_attachment,
@@ -1015,28 +1112,29 @@ async fn handle_client_request<B, MJ, S, SB>(
             shard.bus.realtime_micros(),
         );
     }
-    let ConnectionContext {
-        bound,
-        attachment,
-        user_id,
-        address: client_address,
-        metadata_watermark,
-        protocol_version,
-    } = touched.unwrap_or_default();
-    let origin = if iggy_binary_protocol::routes_by_epoch(protocol_version) {
-        origin
-    } else {
-        origin.routing_by_view()
-    };
+    touched.unwrap_or_default()
+}
 
-    // Borrowed, not copied: the 256-byte header is only worth a by-value
-    // snapshot where an arm rewrites it (`ReplicatedMetadata`) and still has
-    // to echo the client's original fields on a deny.
-    let header = request.header();
-    let class = classify(header, bound.is_some());
-    if (class == RequestClass::ReplicatedMetadata
+/// Whether this replica, which the cluster roster names as a removed
+/// metadata voter, refuses the request with `NotPrimary`: a replicated
+/// metadata request, or a bound non-replicated read other than `PING`,
+/// `BIND_SESSION` and `GET_CLUSTER_METADATA`.
+fn removed_voter_refuses<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    class: RequestClass,
+    header: &RoutedRequestHeader,
+    bound: bool,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    (class == RequestClass::ReplicatedMetadata
         || (class == RequestClass::NonReplicatedRead
-            && bound.is_some()
+            && bound
             && !matches!(
                 non_replicated_code(header),
                 PING_CODE
@@ -1049,346 +1147,449 @@ async fn handle_client_request<B, MJ, S, SB>(
                 .removed_metadata_voter(shard.replica_topology().self_replica_id)
                 .is_some()
         })
-    {
-        send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
+}
+
+/// Legacy (pre-register) login codes. The server authenticates only via
+/// the Register handshake (`LOGIN_REGISTER` / `LOGIN_REGISTER_WITH_PAT`,
+/// `Operation::Register`); the vsr SDK funnels both logins there and never
+/// emits these. Reject them uniformly with a typed `MalformedLogin` (the
+/// SDK maps it to `InvalidFormat`) before the session gate, so a legacy or
+/// foreign client fails fast instead of getting the generic
+/// `Unauthenticated` deny the pre-auth guard would send unbound, or the
+/// silent empty-ok Reply the bound non-replicated path would send.
+async fn reject_legacy_login<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    let nr_code = non_replicated_code(header);
+    warn!(
+        transport_client_id,
+        code = nr_code,
+        "rejecting legacy login code; server requires the register handshake"
+    );
+    send_eviction(
+        shard,
+        origin,
+        header.client,
+        EvictionReason::MalformedLogin,
+        "legacy_login_rejection",
+    )
+    .await;
+}
+
+/// Deny a non-replicated read other than PING on an unbound transport.
+async fn deny_unauthenticated_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    let nr_code = non_replicated_code(header);
+    // No per-code exemption: every in-tree SDK reads the roster only
+    // after login, so an unauthenticated roster read is a real event
+    // and not something to hide at debug.
+    warn!(
+        transport_client_id,
+        code = nr_code,
+        "denying pre-auth non-replicated read with Unauthenticated"
+    );
+    // A plain deny Reply, not an Eviction: there is no session to
+    // evict, and an Eviction is session-terminal by wire contract,
+    // so SDKs would tear down the very connection their login is
+    // about to use. The status channel carries the error the same
+    // way the request-checksum denial above does.
+    send_unbound_deny_reply(shard, origin, header, IggyError::Unauthenticated.as_code()).await;
+}
+
+/// Serve a bound non-replicated read.
+///
+/// The auth-bypass guard is `classify`'s `UnauthenticatedRead` class:
+/// `PING`, the liveness probe, is the only pre-auth code, on every
+/// roster shape. `GET_CLUSTER_METADATA` describes the private replica
+/// network and is not something an unauthenticated caller gets to
+/// read; a client that dialed a backup no longer needs it to find the
+/// leader, because the backup authenticates the login locally and
+/// forwards only the consensus proposal
+/// (`submit_register_local_or_forward`). Every other non-replicated
+/// code MUST go through Register first, which binds the acting user
+/// the per-op authz gates resolve.
+async fn serve_non_replicated_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientDispatch {
+        sessions,
+        server_config,
+        queues,
+    }: ClientDispatch<'_>,
+    drain: &Rc<ClientDrain>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    context: ConnectionContext,
+    progress: Option<InFlight>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    // `ClientDrain` says which frames stay on the drain.
+    if matches!(
+        non_replicated_code(request.header()),
+        PING_CODE | BIND_SESSION_CODE | CANCEL_DEFERRED_REQUEST_CODE
+    ) {
+        handle_non_replicated_request(
+            shard,
+            sessions,
+            server_config,
+            origin,
+            request,
+            context,
+            MAX_RECORD_REPLY_SIZE,
+        )
+        .await;
         return;
     }
-    match class {
-        RequestClass::LegacyLogin => {
-            // Legacy (pre-register) login codes. The server authenticates only via
-            // the Register handshake (LOGIN_REGISTER / LOGIN_REGISTER_WITH_PAT,
-            // Operation::Register); the vsr SDK funnels both logins there and never
-            // emits these. Reject them uniformly with a typed MalformedLogin (the
-            // SDK maps it to InvalidFormat) before the session gate, so a legacy or
-            // foreign client fails fast instead of getting the generic
-            // Unauthenticated deny the pre-auth guard would send unbound, or the
-            // silent empty-ok Reply the bound non-replicated path would send.
-            let nr_code = non_replicated_code(header);
-            warn!(
-                transport_client_id,
-                code = nr_code,
-                "rejecting legacy login code; server requires the register handshake"
-            );
-            send_eviction(
-                shard,
-                origin,
-                header.client,
-                EvictionReason::MalformedLogin,
-                "legacy_login_rejection",
-            )
-            .await;
+    let in_flight = match progress {
+        Some(progress) => progress,
+        None => drain.admit(Admission::Cap).await,
+    };
+    let task_shard = Rc::clone(shard);
+    let task_sessions = Rc::clone(sessions);
+    let task_config = Arc::clone(server_config);
+    // Heap pinning lets a suspended read move to a child task without
+    // restarting its handler or releasing its progress guard.
+    let mut read = Box::pin(async move {
+        let _in_flight = in_flight;
+        handle_non_replicated_request(
+            &task_shard,
+            &task_sessions,
+            &task_config,
+            origin,
+            request,
+            context,
+            MAX_RECORD_REPLY_SIZE,
+        )
+        .await;
+    });
+    let completed = poll_fn(|cx| {
+        drain.parked.set(Some(cx.waker().clone()));
+        if read.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(true);
         }
-        RequestClass::UnauthenticatedRead => {
-            let nr_code = non_replicated_code(header);
-            // No per-code exemption: every in-tree SDK reads the roster only
-            // after login, so an unauthenticated roster read is a real event
-            // and not something to hide at debug.
-            warn!(
-                transport_client_id,
-                code = nr_code,
-                "denying pre-auth non-replicated read with Unauthenticated"
-            );
-            // A plain deny Reply, not an Eviction: there is no session to
-            // evict, and an Eviction is session-terminal by wire contract,
-            // so SDKs would tear down the very connection their login is
-            // about to use. The status channel carries the error the same
-            // way the request-checksum denial above does.
-            send_unbound_deny_reply(
-                shard,
-                origin,
-                request.header(),
-                IggyError::Unauthenticated.as_code(),
-            )
-            .await;
+        if queues
+            .borrow()
+            .get(&transport_client_id)
+            .is_some_and(|queue| !queue.requests.is_empty())
+        {
+            return Poll::Ready(false);
         }
-        RequestClass::NonReplicatedRead => {
-            // The auth-bypass guard is `classify`'s `UnauthenticatedRead` class:
-            // `PING`, the liveness probe, is the only pre-auth code, on every
-            // roster shape. `GET_CLUSTER_METADATA` describes the private replica
-            // network and is not something an unauthenticated caller gets to
-            // read; a client that dialed a backup no longer needs it to find the
-            // leader, because the backup authenticates the login locally and
-            // forwards only the consensus proposal
-            // (`submit_register_local_or_forward`). Every other non-replicated
-            // code MUST go through Register first, which binds the acting user
-            // the per-op authz gates resolve.
-            let context = ConnectionContext {
-                bound,
-                attachment,
-                user_id,
-                address: client_address,
-                metadata_watermark,
-                protocol_version,
-            };
-            // `ClientDrain` says which frames stay on the drain.
-            if matches!(
-                non_replicated_code(header),
-                PING_CODE | BIND_SESSION_CODE | CANCEL_DEFERRED_REQUEST_CODE
-            ) {
-                handle_non_replicated_request(
-                    shard,
-                    sessions,
-                    server_config,
-                    origin,
-                    request,
-                    context,
-                    MAX_RECORD_REPLY_SIZE,
-                )
-                .await;
-                return;
-            }
-            let in_flight = match progress {
-                Some(progress) => progress,
-                None => drain.admit(Admission::Cap).await,
-            };
-            let task_shard = Rc::clone(shard);
-            let task_sessions = Rc::clone(sessions);
-            let task_config = Arc::clone(server_config);
-            // Heap pinning lets a suspended read move to a child task without
-            // restarting its handler or releasing its progress guard.
-            let mut read = Box::pin(async move {
-                let _in_flight = in_flight;
-                handle_non_replicated_request(
-                    &task_shard,
-                    &task_sessions,
-                    &task_config,
-                    origin,
-                    request,
-                    context,
-                    MAX_RECORD_REPLY_SIZE,
-                )
-                .await;
-            });
-            let completed = poll_fn(|cx| {
-                drain.parked.set(Some(cx.waker().clone()));
-                if read.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(true);
-                }
-                if queues
-                    .borrow()
-                    .get(&transport_client_id)
-                    .is_some_and(|queue| !queue.requests.is_empty())
-                {
-                    return Poll::Ready(false);
-                }
-                Poll::Pending
-            })
-            .await;
-            drain.parked.take();
-            if !completed {
-                shard.bus.spawn(read);
-            }
-        }
-        RequestClass::LoginRegister => {
-            let _in_flight = drain.admit(Admission::MetadataLane).await;
-            handle_login_register_request(
-                shard,
-                sessions,
-                &server_config.external_auth,
-                origin,
-                request,
-            )
-            .await;
-        }
-        RequestClass::Logout => {
-            let _in_flight = drain.admit(Admission::MetadataLane).await;
-            handle_logout_request(shard, sessions, origin, request).await;
-        }
-        RequestClass::UnboundReplicated => {
-            // Replicated request on an unbound transport. Without this short-
-            // circuit, the rewrite below overwrites `header.client` with
-            // `transport_client_id` and dispatches; the request_preflight then
-            // rejects with `NoSession`/`Fenced` and the failure disappears
-            // silently, wedging the SDK until the socket timeout. A typed
-            // `Eviction(NoSession)` is right here, unlike the plain deny of
-            // `UnauthenticatedRead`: a replicated request implies the client
-            // believes it has a session, and that session is gone, so it must
-            // register again. An empty status-0 Reply is not safe here, because
-            // SendMessages is the one replicated operation without a result
-            // section, and its decoder would read the empty body as a
-            // successful send.
-            warn!(
-                transport_client_id,
-                operation = ?header.operation,
-                "rejecting replicated request from unbound transport with Eviction(NoSession)"
-            );
-            // The eviction context is best-effort off the metadata consensus
-            // (peer shards have none; zeroes are cosmetic -- the SDK only
-            // reads the reason), and the evicted id is the transport id: no
-            // VSR session exists to name.
-            send_eviction(
-                shard,
-                origin,
-                transport_client_id,
-                EvictionReason::NoSession,
-                "unbound_replicated_request",
-            )
-            .await;
-        }
-        RequestClass::DeleteSegments => {
-            // DeleteSegments is neither a partition nor a metadata consensus op: the
-            // owning shard resolves the requested count to a concrete offset, then a
-            // `TruncatePartition` is replicated through metadata (Option A). Each
-            // replica's reconciler trims to the committed watermark. `classify`
-            // names it ahead of the partition and metadata classes.
-            let in_flight = drain.admit(Admission::MetadataLane).await;
-            if !holds_binding(&shard.bus, sessions, transport_client_id, bound) {
-                evict_lapsed_binding(shard, origin, transport_client_id).await;
-                return;
-            }
-            let task_shard = Rc::clone(shard);
-            shard.bus.spawn(async move {
-                let _in_flight = in_flight;
-                handle_delete_segments_request(&task_shard, origin, bound, &request).await;
-            });
-        }
-        RequestClass::Partition => {
-            // `bound` is Some here: `classify` sends unbound transports to
-            // `UnboundReplicated`.
-            let (vsr_client_id, bound_session) = bound.unwrap_or((0, 0));
-            let consumer_session = {
-                let attachment = sessions
-                    .borrow()
-                    .attached_consumer_session(transport_client_id);
-                match attachment {
-                    Ok(attachment) => attachment,
-                    Err(error) => {
-                        send_deny_reply(shard, origin, request.header(), error.as_code()).await;
-                        return;
-                    }
-                }
-            };
-            let in_flight = match progress {
-                Some(progress) => progress,
-                None => drain.admit(Admission::Cap).await,
-            };
-            // The acting user comes from the prologue's lookup. A bound
-            // transport always has one, but the gate below fails closed on
-            // `None` rather than trust that.
-            dispatch_partition_request(
-                shard,
-                request,
-                vsr_client_id,
-                bound_session,
-                origin,
-                user_id,
-                consumer_session,
-                None,
-                Some(in_flight),
-            )
-            .await;
-        }
-        RequestClass::ReplicatedMetadata => {
-            // The one arm that needs the by-value copy: the rewrite below
-            // stamps the consensus client / session / group over the header,
-            // and a pre-consensus deny still has to echo what the client sent.
-            let header = *header;
-            let in_flight = drain.admit(Admission::MetadataLane).await;
-            if !holds_binding(&shard.bus, sessions, transport_client_id, bound) {
-                evict_lapsed_binding(shard, origin, transport_client_id).await;
-                return;
-            }
-            let request =
-                request.transmute_header(|header, new_header: &mut RoutedRequestHeader| {
-                    *new_header = header;
-                    // Metadata-plane ops route by operation: stamp the sentinel group.
-                    new_header.group = server_common::sharding::METADATA_GROUP;
-                    // `bound` is always Some here (`classify` sends unbound transports to
-                    // `UnboundReplicated`); this sets the consensus client id + session
-                    // for the replicated op.
-                    if let Some((bound_client_id, bound_session)) = bound {
-                        new_header.client = bound_client_id;
-                        new_header.session = bound_session;
-                    }
-                });
-            let (request, raw_pat_token) = match tcp_chain(
-                shard,
-                sessions,
-                &server_config.cluster,
-                transport_client_id,
-                request,
-            ) {
-                Ok(rewritten) => rewritten,
-                Err(RewriteDeny { stage, error }) => {
-                    send_pre_consensus_deny(shard, origin, &header, &error, stage).await;
-                    return;
-                }
-            };
-            let request_header = *request.header();
-            // Replicated request: run consensus on the metadata owner (shard 0) and
-            // bring the committed reply back here. This shard owns the connection,
-            // so it writes the reply to the connection the request arrived on --
-            // shard 0 can't route by the consensus client id (no home-shard bits).
-            // The wait for the commit runs off the drain, and its task holds the
-            // metadata lane until the reply is out.
-            let task_shard = Rc::clone(shard);
-            let task_sessions = Rc::clone(sessions);
-            shard.bus.spawn(async move {
-                let _in_flight = in_flight;
-                let (shard, sessions) = (&task_shard, &task_sessions);
-                let submitted =
-                    submit_client_request_on_owner(shard, request, origin.arrived_us()).await;
-                let Some(reply) = submitted else {
-                    // No verdict came back, for example because the inbox of
-                    // shard 0 refused the forward. The outcome is unknown, so
-                    // only a replay of this request id is safe. A silent drop
-                    // leaves the client waiting for its whole read timeout.
-                    warn!(
-                        transport_client_id,
-                        operation = ?header.operation,
-                        "replicated request has no metadata verdict; client replays"
-                    );
-                    send_deny_reply(
-                        shard,
-                        origin,
-                        &header,
-                        IggyError::TransientNotCommitted.as_code(),
-                    )
-                    .await;
-                    return;
-                };
-                // Recorded before the reply reaches the socket, so a read the client
-                // sends the instant it decodes this frame already sees the mark.
-                if let Some(commit) = committed_reply_commit(&reply) {
-                    sessions
-                        .borrow_mut()
-                        .record_metadata_watermark(transport_client_id, commit);
-                }
-                // The raw PAT token never enters consensus (it is non-deterministic
-                // and secret), so the committed reply body is empty. Substitute the
-                // raw-token response here, on the minting client's home shard, using
-                // the confirmed commit position from the committed reply.
-                let reply = match build_raw_pat_reply(&request_header, reply, raw_pat_token) {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        warn!(
-                            transport_client_id,
-                            error = %error,
-                            "failed to build raw PAT reply"
-                        );
-                        // The op COMMITTED; only the reply could not be
-                        // rendered. A typed deny is still the right frame:
-                        // silence wedges the lockstep connection on a
-                        // request that succeeded server-side. The raw
-                        // token is unrecoverable either way -- it lives in
-                        // that one reply and a retry dedups to the empty
-                        // committed body -- so the caller must delete the
-                        // token and mint a new one.
-                        send_deny_reply(shard, origin, &header, error.as_code()).await;
-                        return;
-                    }
-                };
-                send_host_frame(
-                    shard,
-                    origin,
-                    reply.into_frozen(),
-                    FrameChannel::Reply,
-                    "committed_reply",
-                )
-                .await;
-            });
-        }
+        Poll::Pending
+    })
+    .await;
+    let _: Option<Waker> = drain.parked.take();
+    if !completed {
+        shard.bus.spawn(read);
     }
+}
+
+/// Replicated request on an unbound transport. Without this short-
+/// circuit, the rewrite overwrites `header.client` with
+/// `transport_client_id` and dispatches; the `request_preflight` then
+/// rejects with `NoSession`/`Fenced` and the failure disappears
+/// silently, wedging the SDK until the socket timeout. A typed
+/// `Eviction(NoSession)` is right here, unlike the plain deny of
+/// `UnauthenticatedRead`: a replicated request implies the client
+/// believes it has a session, and that session is gone, so it must
+/// register again. An empty status-0 Reply is not safe here, because
+/// `SendMessages` is the one replicated operation without a result
+/// section, and its decoder would read the empty body as a
+/// successful send.
+async fn evict_unbound_replicated<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    warn!(
+        transport_client_id,
+        operation = ?header.operation,
+        "rejecting replicated request from unbound transport with Eviction(NoSession)"
+    );
+    // The eviction context is best-effort off the metadata consensus
+    // (peer shards have none; zeroes are cosmetic -- the SDK only
+    // reads the reason), and the evicted id is the transport id: no
+    // VSR session exists to name.
+    send_eviction(
+        shard,
+        origin,
+        transport_client_id,
+        EvictionReason::NoSession,
+        "unbound_replicated_request",
+    )
+    .await;
+}
+
+/// `DeleteSegments` is neither a partition nor a metadata consensus op: the
+/// owning shard resolves the requested count to a concrete offset, then a
+/// `TruncatePartition` is replicated through metadata (Option A). Each
+/// replica's reconciler trims to the committed watermark. `classify`
+/// names it ahead of the partition and metadata classes.
+async fn delete_segments_off_drain<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    drain: &Rc<ClientDrain>,
+    origin: ClientOrigin,
+    bound: Option<(u128, u64)>,
+    request: Message<RoutedRequestHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    let in_flight = drain.admit(Admission::MetadataLane).await;
+    if !holds_binding(&shard.bus, sessions, transport_client_id, bound) {
+        evict_lapsed_binding(shard, origin, transport_client_id).await;
+        return;
+    }
+    let task_shard = Rc::clone(shard);
+    shard.bus.spawn(async move {
+        let _in_flight = in_flight;
+        handle_delete_segments_request(&task_shard, origin, bound, &request).await;
+    });
+}
+
+/// Admit a partition-plane request and route it to its partition.
+async fn dispatch_client_partition_request<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    drain: &Rc<ClientDrain>,
+    origin: ClientOrigin,
+    context: &ConnectionContext,
+    progress: Option<InFlight>,
+    request: Message<RoutedRequestHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    // `bound` is Some here: `classify` sends unbound transports to
+    // `UnboundReplicated`.
+    let (vsr_client_id, bound_session) = context.bound.unwrap_or((0, 0));
+    let consumer_session = {
+        let attachment = sessions
+            .borrow()
+            .attached_consumer_session(transport_client_id);
+        match attachment {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                send_deny_reply(shard, origin, request.header(), error.as_code()).await;
+                return;
+            }
+        }
+    };
+    let in_flight = match progress {
+        Some(progress) => progress,
+        None => drain.admit(Admission::Cap).await,
+    };
+    // The acting user comes from the prologue's lookup. A bound
+    // transport always has one, but the gate below fails closed on
+    // `None` rather than trust that.
+    let _: PartitionAdmission = dispatch_partition_request(
+        shard,
+        request,
+        PartitionRequester {
+            vsr_client_id,
+            bound_session,
+            origin,
+            acting_user_id: context.user_id,
+        },
+        consumer_session,
+        None,
+        Some(in_flight),
+    )
+    .await;
+}
+
+/// Rewrite a replicated metadata request for consensus, and wait for its
+/// commit off the drain.
+async fn submit_replicated_metadata<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    server_config: &Arc<ServerConfig>,
+    drain: &Rc<ClientDrain>,
+    origin: ClientOrigin,
+    bound: Option<(u128, u64)>,
+    request: Message<RoutedRequestHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    // The one arm that needs the by-value copy: the rewrite below
+    // stamps the consensus client / session / group over the header,
+    // and a pre-consensus deny still has to echo what the client sent.
+    let client_header = *request.header();
+    let in_flight = drain.admit(Admission::MetadataLane).await;
+    if !holds_binding(&shard.bus, sessions, transport_client_id, bound) {
+        evict_lapsed_binding(shard, origin, transport_client_id).await;
+        return;
+    }
+    let request = request.transmute_header(|header, new_header: &mut RoutedRequestHeader| {
+        *new_header = header;
+        // Metadata-plane ops route by operation: stamp the sentinel group.
+        new_header.group = server_common::sharding::METADATA_GROUP;
+        // `bound` is always Some here (`classify` sends unbound transports to
+        // `UnboundReplicated`); this sets the consensus client id + session
+        // for the replicated op.
+        if let Some((bound_client_id, bound_session)) = bound {
+            new_header.client = bound_client_id;
+            new_header.session = bound_session;
+        }
+    });
+    let (request, raw_pat_token) = match tcp_chain(
+        shard,
+        sessions,
+        &server_config.cluster,
+        transport_client_id,
+        request,
+    ) {
+        Ok(rewritten) => rewritten,
+        Err(RewriteDeny { stage, error }) => {
+            send_pre_consensus_deny(shard, origin, &client_header, &error, stage).await;
+            return;
+        }
+    };
+    let request_header = *request.header();
+    // Replicated request: run consensus on the metadata owner (shard 0) and
+    // bring the committed reply back here. This shard owns the connection,
+    // so it writes the reply to the connection the request arrived on --
+    // shard 0 can't route by the consensus client id (no home-shard bits).
+    // The wait for the commit runs off the drain, and its task holds the
+    // metadata lane until the reply is out.
+    let task_shard = Rc::clone(shard);
+    let task_sessions = Rc::clone(sessions);
+    shard.bus.spawn(async move {
+        let _in_flight = in_flight;
+        answer_replicated_request(
+            &task_shard,
+            &task_sessions,
+            origin,
+            request,
+            &client_header,
+            request_header,
+            raw_pat_token,
+        )
+        .await;
+    });
+}
+
+/// Run consensus on the metadata owner (shard 0) for a replicated request,
+/// and write its committed reply to the connection the request arrived on.
+async fn answer_replicated_request<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    origin: ClientOrigin,
+    request: Message<RoutedRequestHeader>,
+    client_header: &RoutedRequestHeader,
+    request_header: RoutedRequestHeader,
+    raw_pat_token: Option<String>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    let submitted = submit_client_request_on_owner(shard, request, origin.arrived_us()).await;
+    let Some(reply) = submitted else {
+        // No verdict came back, for example because the inbox of
+        // shard 0 refused the forward. The outcome is unknown, so
+        // only a replay of this request id is safe. A silent drop
+        // leaves the client waiting for its whole read timeout.
+        warn!(
+            transport_client_id,
+            operation = ?client_header.operation,
+            "replicated request has no metadata verdict; client replays"
+        );
+        send_deny_reply(
+            shard,
+            origin,
+            client_header,
+            IggyError::TransientNotCommitted.as_code(),
+        )
+        .await;
+        return;
+    };
+    // Recorded before the reply reaches the socket, so a read the client
+    // sends the instant it decodes this frame already sees the mark.
+    if let Some(commit) = committed_reply_commit(&reply) {
+        sessions
+            .borrow_mut()
+            .record_metadata_watermark(transport_client_id, commit);
+    }
+    // The raw PAT token never enters consensus (it is non-deterministic
+    // and secret), so the committed reply body is empty. Substitute the
+    // raw-token response here, on the minting client's home shard, using
+    // the confirmed commit position from the committed reply.
+    let reply = match build_raw_pat_reply(&request_header, reply, raw_pat_token) {
+        Ok(reply) => reply,
+        Err(error) => {
+            warn!(
+                transport_client_id,
+                error = %error,
+                "failed to build raw PAT reply"
+            );
+            // The op COMMITTED; only the reply could not be
+            // rendered. A typed deny is still the right frame:
+            // silence wedges the lockstep connection on a
+            // request that succeeded server-side. The raw
+            // token is unrecoverable either way -- it lives in
+            // that one reply and a retry dedups to the empty
+            // committed body -- so the caller must delete the
+            // token and mint a new one.
+            send_deny_reply(shard, origin, client_header, error.as_code()).await;
+            return;
+        }
+    };
+    send_host_frame(
+        shard,
+        origin,
+        reply.into_frozen(),
+        FrameChannel::Reply,
+        "committed_reply",
+    )
+    .await;
 }
 
 fn ensure_transport_connection<B, MJ, S, SB>(
@@ -1433,7 +1634,6 @@ fn holds_binding<B: ShellBus>(
 }
 
 /// Answers a write whose binding lapsed while it waited the way an unbound write is answered.
-#[allow(clippy::future_not_send)]
 async fn evict_lapsed_binding<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -1471,7 +1671,6 @@ where
         .and_then(std::rc::Weak::upgrade)
 }
 
-#[allow(clippy::future_not_send)]
 async fn complete_session_binding<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -1490,7 +1689,7 @@ where
         return Err(IggyError::Unauthenticated);
     }
     let watermark = identity.metadata_watermark.max(identity.session);
-    reads::await_metadata_read_frontier(shard, watermark).await?;
+    let _: reads::FrontierWait = reads::await_metadata_read_frontier(shard, watermark).await?;
     let (user_id, session, attachment, token_id) = if shard.id == 0 {
         shard
             .plane
@@ -1539,9 +1738,11 @@ where
     }
     sessions.borrow_mut().bind_authenticated_connection(
         transport_client_id,
-        identity.client_id,
-        session,
-        user_id,
+        SessionBinding {
+            client_id: identity.client_id,
+            session,
+            user_id,
+        },
         attachment,
         watermark,
         shard.bus.monotonic_now(),

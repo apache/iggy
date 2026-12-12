@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for \
+              each step, and ignores the outcome of setup steps"
+)]
+
 use super::*;
 use crate::stm::consumer_group::{ConsumerGroupAssignment, ConsumerGroupMember};
 use crate::stm::result::{
@@ -61,6 +69,7 @@ mod captures;
 mod changes;
 mod counts;
 mod durability;
+mod geo_link;
 mod replication;
 mod resolution;
 mod snapshots;

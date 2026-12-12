@@ -62,6 +62,10 @@ use std::rc::Rc;
 /// [`verify_and_rewrite_change_password`]). Every other operation passes
 /// through unchanged. Returns [`IggyError::InvalidCommand`] only on an
 /// undecodable password body.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` other than a user create or password change passes through unchanged"
+)]
 pub fn maybe_rewrite_user_password_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: Message<RoutedRequestHeader>,

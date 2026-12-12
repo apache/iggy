@@ -91,9 +91,11 @@ const FINAL_READ_STEPS: u64 = 3_000;
 /// How a run is built.
 #[derive(Debug, Clone)]
 pub struct GeoFuzzOptions {
+    /// The run seed. [`GeoSeeds::derive`] draws every seed of the run from it.
     pub seed: u64,
     /// Steps of the run before every fault heals.
     pub ticks: u64,
+    /// Replicas of each cluster.
     pub replicas: u8,
     /// Clients of each cluster.
     pub clients: u8,
@@ -111,7 +113,7 @@ pub struct GeoFuzzOptions {
 /// The faults of a run besides its networks' own. Each chance is per step.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GeoFaults {
-    pub bucket: BucketFaults,
+    pub(crate) bucket: BucketFaults,
     /// A replica stops, while a majority of its cluster stays up.
     pub crash: f64,
     /// A replica that stopped on its own starts again.
@@ -126,10 +128,10 @@ pub struct GeoFaults {
     pub reconnect: f64,
     /// A bucket stalls every call until it heals.
     pub stall: f64,
-    pub stall_end: f64,
+    pub(crate) stall_end: f64,
     /// A bucket fails every call.
     pub outage: f64,
-    pub outage_end: f64,
+    pub(crate) outage_end: f64,
     /// How far each cluster's wall clock is from the shared one.
     pub clock_skews_micros: [i64; 2],
 }
@@ -204,24 +206,24 @@ pub struct GeoFuzzReport {
     /// Sends started, acknowledged, and left with an unknown outcome, per
     /// cluster.
     pub sends: [u64; 2],
-    pub acknowledged: [u64; 2],
-    pub unknown: [u64; 2],
+    pub(crate) acknowledged: [u64; 2],
+    pub(crate) unknown: [u64; 2],
     /// Answers that refused a send and did not ask for a retry, by code.
     pub refusals: BTreeMap<u32, u64>,
-    pub evictions: u64,
-    pub crashes: u64,
-    pub dc_stops: u64,
-    pub cuts: u64,
-    pub stalls: u64,
-    pub outages: u64,
+    pub(crate) evictions: u64,
+    pub(crate) crashes: u64,
+    pub(crate) dc_stops: u64,
+    pub(crate) cuts: u64,
+    pub(crate) stalls: u64,
+    pub(crate) outages: u64,
     /// Polls of a shadow during the run that held at least one message, all
     /// of them checked against the origin's log.
     pub shadow_reads: u64,
     /// Steps of the drain and of the convergence wait, the steps of its
     /// reads included.
     pub drain_steps: u64,
-    pub converge_steps: u64,
-    pub schedule_hashes: [u64; 2],
+    pub(crate) converge_steps: u64,
+    pub(crate) schedule_hashes: [u64; 2],
 }
 
 impl GeoFuzzReport {
@@ -701,7 +703,7 @@ impl Run {
                     at: self.step,
                 }
             }
-            other => other,
+            other @ (State::Idle | State::LoggingIn { .. }) => other,
         };
     }
 

@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A scripted demo of the simulator on a perfect network with three replicas:
+//! one client sends messages, creates and deletes a stream, sends again after
+//! a follower crashes, then polls the partition. It prints each reply.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use bytes::Bytes;
 use futures::FutureExt;
 use iggy_binary_protocol::ReplyHeader;

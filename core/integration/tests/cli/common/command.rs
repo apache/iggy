@@ -18,7 +18,7 @@
 use iggy::prelude::defaults::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
 use std::collections::HashMap;
 
-pub(crate) struct IggyCmdCommand {
+pub struct IggyCmdCommand {
     opts: Vec<String>,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -41,7 +41,7 @@ impl IggyCmdCommand {
     pub(crate) fn opts(mut self, opts: Vec<impl Into<String>>) -> Self {
         self.opts.append(
             opts.into_iter()
-                .map(|a| a.into())
+                .map(std::convert::Into::into)
                 .collect::<Vec<_>>()
                 .as_mut(),
         );
@@ -56,7 +56,7 @@ impl IggyCmdCommand {
     pub(crate) fn args(mut self, args: Vec<impl Into<String>>) -> Self {
         self.args.append(
             args.into_iter()
-                .map(|a| a.into())
+                .map(std::convert::Into::into)
                 .collect::<Vec<_>>()
                 .as_mut(),
         );

@@ -21,13 +21,12 @@ use serial_test::parallel;
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["client", "help"],
-            format!(
-                r#"client operations
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["client", "help"],
+        format!(
+            r"client operations
 
 {USAGE_PREFIX} client <COMMAND>
 
@@ -38,8 +37,7 @@ Commands:
 
 Options:
   -h, --help  Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

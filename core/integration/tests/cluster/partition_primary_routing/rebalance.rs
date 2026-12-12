@@ -526,11 +526,8 @@ fn assert_produced_history(topic: &Identifier, log: &ProducerLog, sequences: &[u
         stalled.is_empty(),
         "{topic}: sends stalled past {MOVE_STALL_BOUND:?}: {stalled:?}"
     );
-    if let Some(pair) = sequences.windows(2).find(|pair| pair[0] >= pair[1]) {
-        panic!(
-            "{topic}: sequence {} follows {} in the log",
-            pair[1], pair[0]
-        );
+    if let Some(&[earlier, later]) = sequences.windows(2).find(|pair| pair[0] >= pair[1]) {
+        panic!("{topic}: sequence {later} follows {earlier} in the log");
     }
     let read: HashSet<u64> = sequences.iter().copied().collect();
     let lost: Vec<_> = log

@@ -28,9 +28,9 @@ use crate::runtime::runtime;
 
 const ENDED: &str = "the poll already ended";
 
-pub(crate) type PollTask = JoinHandle<Result<RustPolledMessages, IggyError>>;
+pub type PollTask = JoinHandle<Result<RustPolledMessages, IggyError>>;
 
-/// A poll that runs in the background, from Client::startPollMessages(). Wait for its batch in
+/// A poll that runs in the background, from `Client::startPollMessages()`. Wait for its batch in
 /// steps, or cancel it. Destroying it cancels the poll.
 #[php_class]
 #[php(name = "Iggy\\PendingPoll")]
@@ -75,7 +75,7 @@ impl PendingPoll {
     }
 
     /// Drops the request. A parked deferred poll is then cancelled on the server, and one with
-    /// CommitPolicy::onRead() that the server had not answered stores nothing. It returns after
+    /// `CommitPolicy::onRead()` that the server had not answered stores nothing. It returns after
     /// the request was dropped and does nothing after the poll ended.
     pub fn cancel(&mut self) {
         if let Some(task) = self.task.take() {

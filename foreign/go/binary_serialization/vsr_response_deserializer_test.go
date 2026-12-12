@@ -693,12 +693,26 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 	}
 	geo := iggcon.GeoModeGeo
 	geoTiered := iggcon.GeoModeGeoTiered
+	geoLink := iggcon.GeoModeGeoLink
 	for _, tc := range []struct {
 		name              string
 		explicit, derived []iggcon.HeaderEntry
 		topicType         iggcon.TopicType
 		geoMode           *iggcon.GeoMode
+		tieredStorage     bool
 	}{
+		{
+			name:     "a geo_link topic with the tiered storage its mode fixes",
+			explicit: []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_link")},
+			derived: []iggcon.HeaderEntry{
+				iggcon.TieredStorageOption(true),
+				stringEntry("durability", "persisted"),
+				stringEntry("consumer_offset_durability", "persisted"),
+			},
+			topicType:     iggcon.TopicTypeGeo,
+			geoMode:       &geoLink,
+			tieredStorage: true,
+		},
 		{
 			name:      "a geo topic with an explicit mode",
 			explicit:  []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_tiered")},
@@ -742,6 +756,7 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 			assert.Equal(t, len(payload), readBytes)
 			assert.Equal(t, tc.topicType, topic.TopicType)
 			assert.Equal(t, tc.geoMode, topic.GeoMode)
+			assert.Equal(t, tc.tieredStorage, topic.TieredStorage)
 		})
 	}
 }

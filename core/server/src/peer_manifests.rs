@@ -112,8 +112,13 @@ struct Wanted {
 /// Where this node is in its cluster.
 #[derive(Clone, Copy)]
 pub struct NodePlace {
+    /// The replica ID of this node, which the geo passes compare with the
+    /// primary of each partition.
     pub self_replica_id: u8,
+    /// The number of replicas, from which a view picks the primary of each
+    /// partition.
     pub replica_count: u8,
+    /// Which shard of this node owns each partition.
     pub partition_shards: PartitionShards,
 }
 
@@ -121,7 +126,8 @@ impl PeerManifestLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (!config.peers.is_empty())
+            interval: config
+                .has_store_peers()
                 .then(|| micros(config.manifest_poll_interval.get_duration())),
             keep_copy: CopySelection::new(config),
             state: Rc::default(),
@@ -132,7 +138,7 @@ impl PeerManifestLister {
     /// an interval. A pass while that task runs starts nothing.
     pub fn pass<B, MJ, S, SB>(
         &self,
-        shard: &Rc<ShellShard<B, MJ, S, SB>>,
+        shell: &Rc<ShellShard<B, MJ, S, SB>>,
         now: IggyTimestamp,
         place: NodePlace,
     ) where
@@ -145,31 +151,31 @@ impl PeerManifestLister {
         let Some(interval) = self.interval else {
             return;
         };
-        if shard.id != 0 {
+        if shell.id != 0 {
             return;
         }
-        self.hand_out_copy_passes(shard, now, place, interval);
-        let mut state = self.state.borrow_mut();
-        if state.running.is_some() || now.as_micros() < state.next_pass_at {
+        self.hand_out_copy_passes(shell, now, place, interval);
+        let mut lister_state = self.state.borrow_mut();
+        if lister_state.running.is_some() || now.as_micros() < lister_state.next_pass_at {
             return;
         }
-        state.next_pass_at = now.as_micros().saturating_add(interval);
-        let wanted = shard
+        lister_state.next_pass_at = now.as_micros().saturating_add(interval);
+        let wanted_streams = shell
             .plane
             .metadata()
             .mux_stm
             .streams()
             .read(|inner| wanted(inner, place));
-        let due: Vec<Wanted> = wanted
+        let due: Vec<Wanted> = wanted_streams
             .into_iter()
             .filter(|wanted| {
-                state
+                lister_state
                     .backoff
                     .get(&wanted.origin)
                     .is_none_or(|(_, next_at)| now.as_micros() >= *next_at)
             })
             .collect();
-        let peers = shard.peer_stores();
+        let peers = shell.peer_stores();
         let mut listings = Vec::new();
         let scope = TierScope::new();
         for wanted in due {
@@ -189,13 +195,13 @@ impl PeerManifestLister {
         if listings.is_empty() {
             return;
         }
-        state.running = Some(scope);
-        drop(state);
-        let task_shard = Rc::clone(shard);
+        lister_state.running = Some(scope);
+        drop(lister_state);
+        let task_shard = Rc::clone(shell);
         let state = Rc::clone(&self.state);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
-        shard.bus.spawn(async move {
+        shell.bus.spawn(async move {
             let shard = task_shard;
             let mut found: BTreeMap<String, Vec<ListedPeerManifest>> = BTreeMap::new();
             let mut failed: BTreeMap<String, bool> = BTreeMap::new();
@@ -206,7 +212,7 @@ impl PeerManifestLister {
                             &wanted.origin,
                             Some(now.as_micros() / 1_000_000),
                         );
-                        failed.entry(wanted.origin.clone()).or_insert(false);
+                        let _: &mut bool = failed.entry(wanted.origin.clone()).or_insert(false);
                         found
                             .entry(wanted.origin.clone())
                             .or_default()
@@ -222,7 +228,7 @@ impl PeerManifestLister {
                             error,
                             "listing the manifests of a geo peer stream failed; the next pass lists them again"
                         );
-                        failed.insert(wanted.origin.clone(), true);
+                        let _: Option<bool> = failed.insert(wanted.origin.clone(), true);
                     }
                 }
             }
@@ -259,7 +265,7 @@ impl PeerManifestLister {
             }
             state.next_copy_pass_at = now.as_micros().saturating_add(interval);
         }
-        let targets = shard
+        let node_targets = shard
             .plane
             .metadata()
             .mux_stm
@@ -268,7 +274,7 @@ impl PeerManifestLister {
         let partition_shards = place.partition_shards;
         let mut by_shard: Vec<Vec<PeerCopyTarget>> =
             vec![Vec::new(); usize::from(partition_shards.shard_count())];
-        for target in targets {
+        for target in node_targets {
             let owner = partition_shards.shard_for(&target.namespace);
             if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
                 owned.push(target);
@@ -325,10 +331,15 @@ impl CopySelection {
 impl State {
     /// End a pass: start the wait of each peer whose listing failed, and end
     /// it for each one whose listings succeeded.
-    fn settle(&mut self, failed: BTreeMap<String, bool>, now: IggyTimestamp, interval: u64) {
-        for (origin, failed) in failed {
+    fn settle(
+        &mut self,
+        listings_failed: BTreeMap<String, bool>,
+        now: IggyTimestamp,
+        interval: u64,
+    ) {
+        for (origin, failed) in listings_failed {
             if !failed {
-                self.backoff.remove(&origin);
+                let _: Option<(u32, u64)> = self.backoff.remove(&origin);
                 continue;
             }
             let (failures, _) = self.backoff.get(&origin).copied().unwrap_or_default();
@@ -340,7 +351,7 @@ impl State {
                 );
             }
             let next_at = now.as_micros().saturating_add(backoff(interval, failures));
-            self.backoff.insert(origin, (failures, next_at));
+            let _: Option<(u32, u64)> = self.backoff.insert(origin, (failures, next_at));
         }
         self.running = None;
     }
@@ -365,11 +376,11 @@ pub async fn list_all<E: TierExecutor>(
     let mut keys = Vec::new();
     let mut next: Option<String> = None;
     loop {
-        let request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
+        let job_request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
         let page_prefix = prefix.clone();
         let continuation = next.clone();
         let page = service
-            .submit(request, move |store| async move {
+            .submit(job_request, move |store| async move {
                 let first = ListRequest::new(&page_prefix);
                 let request = continuation
                     .as_deref()
@@ -418,7 +429,7 @@ fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
     now: IggyTimestamp,
-    manifests: Vec<ListedPeerManifest>,
+    origin_manifests: Vec<ListedPeerManifest>,
     partition_shards: PartitionShards,
 ) where
     B: ShellBus + Unpin,
@@ -429,7 +440,7 @@ fn hand_out<B, MJ, S, SB>(
 {
     let mut by_shard: Vec<Vec<ListedPeerManifest>> =
         vec![Vec::new(); usize::from(partition_shards.shard_count())];
-    for manifest in manifests {
+    for manifest in origin_manifests {
         let owner = partition_shards.shard_for(&manifest.namespace);
         if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
             owned.push(manifest);
@@ -446,7 +457,8 @@ fn hand_out<B, MJ, S, SB>(
 /// The shadow partitions whose primary this node is, as their last reported
 /// view names it, grouped by peer stream. A detached shadow topic takes no
 /// new data, and nothing of a retired origin is followed, so both are left
-/// out.
+/// out. So is a linked shadow topic, which follows no manifest: the link
+/// between the clusters appends to its own log.
 fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
     let mut wanted = Vec::new();
     for (stream_id, stream) in &inner.items {
@@ -459,7 +471,10 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
         };
         let mut partitions = HashMap::new();
         for (topic_id, topic) in &stream.topics {
-            let Some(shadow) = topic.shadow.filter(|shadow| !shadow.is_detached()) else {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|shadow| !shadow.is_detached() && !shadow.is_linked())
+            else {
                 continue;
             };
             for partition in &topic.partitions {
@@ -473,7 +488,7 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
                 {
                     continue;
                 }
-                partitions.insert(
+                let _: Option<(IggyNamespace, u64)> = partitions.insert(
                     ObjectPrefix {
                         stream_id: source.stream_id,
                         topic_id: topic_id as u64,
@@ -497,7 +512,8 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
 
 /// The shadow partitions whose primary this node is, as their last
 /// reported view names it, of the topics that `keep_copy` holds. Retired
-/// origins and detached shadow topics are in: their copies still serve.
+/// origins and detached shadow topics are in: their copies still serve. A
+/// linked shadow topic is out: it holds its own log, so it has no copy.
 fn copy_targets(
     inner: &StreamsInner,
     place: NodePlace,
@@ -509,7 +525,8 @@ fn copy_targets(
             continue;
         };
         for (topic_id, topic) in &stream.topics {
-            if topic.shadow.is_none() || !keep_copy.holds(&source.origin, &stream.name, &topic.name)
+            if topic.shadow.is_none_or(|shadow| shadow.is_linked())
+                || !keep_copy.holds(&source.origin, &stream.name, &topic.name)
             {
                 continue;
             }
@@ -542,6 +559,10 @@ pub fn micros(duration: Duration) -> u64 {
 /// Shadow streams and peers that keep a copy of some of them, for the tests
 /// of the selection.
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 pub mod selection_fixtures {
     use configs::geo::{GeoConfig, GeoPeerConfig};
     use configs::tiered_storage::TieredStorageBackend;
@@ -659,6 +680,7 @@ pub mod selection_fixtures {
 mod tests {
     use super::*;
     use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
 
     /// The origin and the peer's topic id of each copy target.
     fn targeted(dc_b_topics: &[&str]) -> Vec<(String, usize)> {
@@ -718,6 +740,57 @@ mod tests {
             owned(&[("dc-c:7", 1)]),
             "the peer's names, not the shadow stream's"
         );
+    }
+
+    #[test]
+    fn given_a_linked_shadow_topic_when_choosing_what_to_follow_and_copy_should_leave_it_out() {
+        let mut inner = shadow_streams();
+        let stream_id = inner
+            .resolve_stream_id(
+                &iggy_binary_protocol::WireIdentifier::named("__shadow_dc-b_orders").unwrap(),
+            )
+            .expect("the shadow stream of dc-b's orders");
+        let linked_topic_id = 2;
+        inner
+            .items
+            .make_mut(stream_id, WITHOUT_OP)
+            .and_then(|stream| stream.topics.get_mut(linked_topic_id))
+            .and_then(|topic| topic.shadow.as_mut())
+            .expect("the shadow topic us")
+            .geo_mode = iggy_common::GeoMode::GeoLink;
+        let place = NodePlace {
+            self_replica_id: 0,
+            replica_count: 1,
+            partition_shards: PartitionShards::new(1, false),
+        };
+
+        let mut followed: Vec<(String, u64, u64)> = wanted(&inner, place)
+            .into_iter()
+            .flat_map(|wanted| {
+                let origin = wanted.origin.clone();
+                let peer_stream_id = wanted.peer_stream_id;
+                wanted
+                    .partitions
+                    .into_keys()
+                    .map(move |prefix| (origin.clone(), peer_stream_id, prefix.topic_id))
+            })
+            .collect();
+        followed.sort();
+        assert_eq!(
+            followed,
+            [
+                ("dc-b".to_owned(), 7, 1),
+                ("dc-b".to_owned(), 8, 1),
+                ("dc-c".to_owned(), 7, 1)
+            ]
+        );
+
+        let copied = copy_targets(&inner, place, &CopySelection::new(&copying(&[])));
+        assert_eq!(copied.len(), 3);
+        assert!(copied.iter().all(|target| {
+            target.namespace.stream_id() != stream_id
+                || target.namespace.topic_id() != linked_topic_id
+        }));
     }
 
     #[test]

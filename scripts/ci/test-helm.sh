@@ -743,6 +743,22 @@ validate_kafka_gateway() {
   fi
   grep -q 'name: iggy-credentials' "$render/existing-secret.yaml"
 
+  # The gateway does not start when the two names of the partition count hold different counts,
+  # so the chart sets only one of them. extraEnv may set neither, further down.
+  helm template kafka "$chart" "${required[@]}" \
+    --set kafka.autoCreateTopics.enabled=true \
+    > "$render/auto-create.yaml"
+  grep -A1 'name: IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS$' "$render/auto-create.yaml" | grep -q 'value: "1"'
+  helm template kafka "$chart" "${required[@]}" \
+    --set kafka.autoCreateTopics.enabled=true \
+    --set kafka.topicPartitions=48 \
+    > "$render/topic-partitions.yaml"
+  grep -A1 'name: IGGY_KAFKA_TOPIC_PARTITIONS$' "$render/topic-partitions.yaml" | grep -q 'value: "48"'
+  if grep -q 'IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS' "$render/topic-partitions.yaml"; then
+    echo "Error: the Kafka gateway chart set both names of the partition count" >&2
+    exit 1
+  fi
+
   CHART_DIR="$chart" assert_render_rejected "a gateway without an Iggy address" \
     --set iggy.password=secret
   CHART_DIR="$chart" assert_render_rejected "a gateway without Iggy credentials" \
@@ -751,7 +767,8 @@ validate_kafka_gateway() {
   CHART_DIR="$chart" assert_render_rejected "one port for Kafka and HTTP" "${required[@]}" \
     --set http.port=9093
   for env_name in IGGY_KAFKA_ADVERTISED_HOST IGGY_KAFKA_COORDINATOR_LOG IGGY_KAFKA_LISTENERS \
-    IGGY_KAFKA_ADVERTISED_LISTENERS IGGY_KAFKA_TLS_CERT_FILE; do
+    IGGY_KAFKA_ADVERTISED_LISTENERS IGGY_KAFKA_TLS_CERT_FILE IGGY_KAFKA_TOPIC_PARTITIONS \
+    IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS; do
     CHART_DIR="$chart" assert_render_rejected "extraEnv with ${env_name}" "${required[@]}" \
       --set "extraEnv[0].name=${env_name},extraEnv[0].value=x"
   done

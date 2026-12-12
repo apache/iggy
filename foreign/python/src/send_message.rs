@@ -96,6 +96,10 @@ impl SendMessage {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes the conversion error by value"
+)]
 fn to_value_error(error: impl ToString) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
@@ -130,19 +134,19 @@ impl From<&RustSendMessagesConfirmationResponse> for SendMessagesConfirmation {
 impl SendMessagesConfirmation {
     /// Gets the unique identifier (numeric) of the stream the batch was written to.
     #[getter]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
     /// Gets the unique identifier (numeric) of the topic the batch was written to.
     #[getter]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
     /// Gets the identifier of the partition the batch was written to.
     #[getter]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.inner.partition_id
     }
 
@@ -154,7 +158,7 @@ impl SendMessagesConfirmation {
     /// Confirmation follows VSR quorum commit. A topic with persisted message
     /// durability also waits for recoverable stable-storage copies on the quorum.
     #[getter]
-    pub fn base_offset(&self) -> u64 {
+    pub const fn base_offset(&self) -> u64 {
         self.inner.base_offset
     }
 }

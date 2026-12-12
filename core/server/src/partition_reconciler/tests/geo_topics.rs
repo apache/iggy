@@ -148,7 +148,9 @@ fn read_topic(objects: &MemoryTopicObjects, key: TopicKey) -> TopicRead {
 fn stored_object(objects: &MemoryTopicObjects, key: TopicKey) -> TopicObject {
     match read_topic(objects, key) {
         TopicRead::Found(object) => object,
-        read => panic!("no topic object under {key:?}: {read:?}"),
+        read @ (TopicRead::Missing | TopicRead::Invalid(_)) => {
+            panic!("no topic object under {key:?}: {read:?}")
+        }
     }
 }
 

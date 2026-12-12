@@ -94,9 +94,11 @@ let (producer, consumer) = IggyStream::build(&client, &config).await?;
 
 `IggyStream::with_client_from_connection_string` also creates the client. Its result contains the client, producer and consumer. Resource creation flags remain explicit on the consumer configuration.
 
+The URL helpers also sign in over HTTP with the credentials of the connection string. Over HTTP, use `ConsumerKind::Consumer`, because a consumer group fails with `FeatureUnavailable` there.
+
 ## Defaults and buffering
 
-`IggyConsumerConfig::default()` names `test_stream`, `test_topic` and `test_consumer`. It uses a group, `next()`, a five-second deferred wait and manual commits. It retries initialization five times at three-second intervals. It does not create a missing stream or topic by default.
+`IggyConsumerConfig::default()` names `test_stream`, `test_topic` and `test_consumer`. It uses a group, `next()`, a five-second deferred wait and manual commits. It retries initialization five times at three-second intervals. It does not create a missing stream or topic by default. If only `create_topic_if_not_exists` is set and the stream is missing, the build waits for the stream with the init retries and then creates the topic.
 
 The reader reserves up to 16 MiB and 16000 messages for buffered and in-flight replies. If the poll count is larger, that count is the default message reservation. Configure `prefetch_bytes` and `prefetch_messages` to bound read-ahead independently of each fetch.
 

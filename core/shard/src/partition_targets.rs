@@ -37,6 +37,8 @@ use partitions::{IggyPartition, IggyPartitions};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 #[cfg(feature = "simulator")]
+use server_common::sharding::LocalIdx;
+#[cfg(feature = "simulator")]
 use std::rc::Rc;
 #[cfg(feature = "simulator")]
 use std::sync::Arc;
@@ -46,8 +48,7 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    #[allow(clippy::future_not_send)]
-    pub async fn on_request(&self, request: Message<RoutedRequestHeader>)
+    pub(super) async fn on_request(&self, request: Message<RoutedRequestHeader>)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -62,11 +63,20 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let header = request.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            None,
+            request.body(),
+        ) {
+            return;
+        }
         self.plane.on_request(request).await;
     }
 
-    #[allow(clippy::future_not_send)]
-    pub async fn on_replicate(&self, prepare: Message<PrepareHeader>)
+    pub(super) async fn on_replicate(&self, prepare: Message<PrepareHeader>)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -81,11 +91,20 @@ where
                 metadata::stm::snapshot::MetadataSnapshot,
             >,
     {
+        let header = prepare.header();
+        if !self.admits_partition_activation(
+            header.operation,
+            header.group,
+            header.partition_incarnation,
+            Some(header.configuration_epoch),
+            prepare.body(),
+        ) {
+            return;
+        }
         self.plane.on_replicate(prepare).await;
     }
 
-    #[allow(clippy::future_not_send)]
-    pub async fn on_ack(&self, prepare_ok: Message<PrepareOkHeader>)
+    pub(super) async fn on_ack(&self, prepare_ok: Message<PrepareOkHeader>)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -105,7 +124,6 @@ where
 
     /// Append ready self-acks in metadata/namespace/FIFO order on every call.
     /// Backup acks can commit and refill a partition while older entries wait.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn process_loopback(&self, round: &mut router::LoopbackRound) -> usize
     where
         B: MessageBus,
@@ -154,6 +172,12 @@ where
             let Some((incarnation, message)) = round.entries.pop_front() else {
                 break;
             };
+            #[expect(
+                clippy::expect_used,
+                reason = "frames enter the loopback queue only through `send_or_loopback` of \
+                          `consensus`, and its one caller outside tests, `send_prepare_ok`, sends \
+                          the `PrepareOk` that it built"
+            )]
             let message: Message<PrepareOkHeader> = message
                 .try_into_typed()
                 .expect("loopback queue must only contain PrepareOk messages");
@@ -204,9 +228,7 @@ where
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| {
-                    iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)
-                })
+                .map_or_default(|topic| topic.resolved.runtime)
         })
     }
 
@@ -319,7 +341,7 @@ where
             created_op,
             ..
         } = materialisation;
-        let Ok((mut consensus, created_view, joins_history)) =
+        let Ok((mut built_consensus, created_view, joins_history)) =
             materialisation.consensus(&self.partition_consensus, namespace)
         else {
             tracing::warn!(
@@ -330,12 +352,12 @@ where
             );
             return;
         };
-        let members = consensus.members();
+        let members = built_consensus.members();
         let durable_view = recovered_state.map(|state| (state.view, state.log_view));
         // The harness's incarnation-qualified store is its initialization ledger.
         // Recovered metadata can precede the group's first materialization;
         // missing retained history alone cannot distinguish that from data loss.
-        consensus.set_recovery_election_allowed(
+        built_consensus.set_recovery_election_allowed(
             (first_initialization || retained.is_some()) && !joins_history,
         );
         let restarted =
@@ -348,14 +370,14 @@ where
 
         // Recorded view first, exactly as the two boot paths order it: restoring
         // after `init` would advertise a view older than the recorded one.
-        consensus.restore_view(consensus::ViewRestore {
+        built_consensus.restore_view(consensus::ViewRestore {
             durable_view,
             view_fallback,
             seed_view,
         });
-        if consensus.is_learner() {
+        if built_consensus.is_learner() {
             // A learner pulls the history it stages, as `restored_learner` does.
-            consensus.begin_state_transfer_await();
+            built_consensus.begin_state_transfer_await();
         } else {
             // A rebuilt replica cannot know the group's `(op, commit)`: the
             // partition journal is in-memory and segments carry no op numbers.
@@ -364,15 +386,21 @@ where
             // replaced. Plain `init` would set `Status::Normal` and arm the
             // commit broadcast on whichever replica is primary-by-index, the
             // split-brain `init_as_backup` exists to prevent.
-            consensus.join(join);
+            built_consensus.join(join);
         }
 
         let stats = Arc::new(PartitionStats::default());
         let mut partition = IggyPartition::with_in_memory_storage(
             stats,
-            consensus,
+            built_consensus,
             partitions.config().segment_size,
         );
+        #[expect(
+            clippy::expect_used,
+            reason = "the partition was built just above and has registered, restored and \
+                      applied nothing, and the built-in machines have distinct ids and kinds: \
+                      the partitions tests register them on each partition that they build"
+        )]
         partition
             .register_builtin_state_machines()
             .expect("a fresh partition registers its built-in state machines");
@@ -414,7 +442,7 @@ where
         }
         // After the retained log, whose frontier the adoption assigns.
         partition.start_at_create_op(created_op);
-        partitions.insert(namespace, partition);
+        let _: LocalIdx = partitions.insert(namespace, partition);
         if self.redispatch_parked_frames(namespace, epoch) {
             // This mutation occurs outside the pump, unlike production's
             // `InsertOwned`. Wake the ranked redispatch arm so quiescence does
@@ -553,7 +581,6 @@ where
     /// `on_do_view_change` / `on_commit` need it for `commit_journal`; the read-
     /// only callers reborrow `&`. Pump-only (sole mutator), so the `&mut` formed
     /// here via interior mutability cannot alias a concurrent reconcile.
-    #[allow(clippy::mut_from_ref, clippy::too_many_arguments)]
     pub(super) fn resolve_partition_target<'a>(
         &self,
         partitions: &'a IggyPartitions<B, SB>,

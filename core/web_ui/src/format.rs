@@ -47,7 +47,7 @@ pub fn message_expiry(options: &ResourceOptions) -> String {
     duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
 
-/// Renders how long the server has been running, given microseconds.
+/// Renders a duration in whole seconds and larger units, given microseconds.
 pub fn elapsed(micros: u64) -> String {
     duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
@@ -161,7 +161,7 @@ pub fn thread_count(count: u32) -> String {
 }
 
 /// Shows the payload as text when it is UTF-8 and as hex otherwise.
-pub fn payload(base64_payload: &str) -> String {
+fn payload(base64_payload: &str) -> String {
     STANDARD.decode(base64_payload).map_or_else(
         |_| base64_payload.to_owned(),
         |bytes| String::from_utf8(bytes).unwrap_or_else(|error| hex(error.as_bytes())),
@@ -200,8 +200,13 @@ pub fn payload_preview(base64_payload: &str, max_chars: usize) -> String {
     }
 }
 
-/// Message IDs are 128-bit and usually UUIDs, so they read best in that form.
+/// Message IDs are 128-bit. One past the 64-bit range is usually a UUID and
+/// reads best in that form. A smaller one is usually a producer's own number,
+/// shown in decimal as the API returns it.
 pub fn message_id(id: u128) -> String {
+    if !is_uuid_like(id) {
+        return id.to_string();
+    }
     let hex = format!("{id:032x}");
     format!(
         "{}-{}-{}-{}-{}",
@@ -213,7 +218,12 @@ pub fn message_id(id: u128) -> String {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Whether [`message_id`] shows `id` as a UUID rather than in decimal.
+pub fn is_uuid_like(id: u128) -> bool {
+    id > u128::from(u64::MAX)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 3);
     for (index, byte) in bytes.iter().enumerate() {
         if index > 0 {
@@ -444,12 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn given_message_id_should_render_uuid_form() {
+    fn given_message_id_should_render_decimal_or_uuid_form() {
         assert_eq!(
             message_id(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
             "01234567-89ab-cdef-0123-456789abcdef"
         );
-        assert_eq!(message_id(1), "00000000-0000-0000-0000-000000000001");
+        assert_eq!(message_id(42), "42");
+        assert_eq!(message_id(u128::from(u64::MAX)), "18446744073709551615");
+        assert_eq!(
+            message_id(u128::from(u64::MAX) + 1),
+            "00000000-0000-0001-0000-000000000000"
+        );
     }
 
     #[test]

@@ -346,7 +346,7 @@ struct ResourceOptionsTests {
             name: "renamed", messageExpiry: .never, maxTopicSize: .bytes(1 << 30), tieredStorage: true, localRetentionAge: .after(.seconds(1_800)),
             localRetentionSize: .bytes(1 << 29), freshUploadInterval: .milliseconds(50), consumerOffsetUploadInterval: .zero,
             positionsPublishInterval: .seconds(2), tombstoneGrace: .seconds(3_600), positionsResumeTimeout: .zero, longTermRewriteMaxInterval: .seconds(20),
-            readCacheSizeBytes: 0, readAheadBytes: 1 << 20)
+            geoMode: .geoTiered, readCacheSizeBytes: 0, readAheadBytes: 1 << 20)
         let userUpdate = UserUpdateOptions(username: "renamed", status: .inactive)
         let untyped: Set<String> = ["reset", "raw", "rawReset"]
         #expect(unsetFields(streamUpdate, except: untyped).isEmpty)
@@ -380,6 +380,16 @@ struct ResourceOptionsTests {
                 #expect(reads(stream), "\(vector.name) \(key)")
             }
         }
+    }
+
+    /// Which switch of mode is allowed is the server's call, so the client
+    /// only sends the mode and refuses a reset of it.
+    @Test func givenGeoModeWhenPatchingShouldSendItAsTextAndRefuseAReset() throws {
+        let patch = try TopicUpdateOptions(geoMode: .geoTiered).toPatch()
+        let geoTiered = OptionValue.explicit(try .string("geo_tiered"))
+        #expect(patch.set == [TopicOptionKey.geoMode.rawValue: geoTiered])
+        #expect(patch.reset.isEmpty)
+        #expect(throws: IggyError(.optionNotResettable)) { try TopicUpdateOptions(reset: [.geoMode]).toPatch() }
     }
 
     /// A raw key or reset name may be one a newer server knows, so only the
@@ -518,6 +528,23 @@ struct ResourceOptionsTests {
         let geoType = optionEntry("topic_type", kind: HeaderKind.string.rawValue, value: Array("geo".utf8))
         let defaultMode = try Responses.topicDetails(topicResponse(explicit: geoType, derived: [])[...])
         #expect(defaultMode.geoMode == .geo)
+
+        // The server stores what the linked mode fixes as derived options.
+        let link =
+            optionEntry("geo_mode", kind: HeaderKind.string.rawValue, value: Array("geo_link".utf8))
+            + optionEntry("topic_type", kind: HeaderKind.string.rawValue, value: Array("geo".utf8))
+        let fixed =
+            optionEntry("durability", kind: HeaderKind.string.rawValue, value: Array("persisted".utf8))
+            + optionEntry("tiered_storage", kind: HeaderKind.bool.rawValue, value: [1])
+        let linked = try Responses.topicDetails(topicResponse(explicit: link, derived: fixed)[...])
+        #expect(linked.topicType == .geo)
+        #expect(linked.geoMode == .geoLink)
+        #expect(linked.tieredStorage)
+        #expect(linked.options[TopicOptionKey.durability.rawValue] == .derived("persisted"))
+        var linkedReader = ByteReader(try topicResponse(explicit: link, derived: fixed))
+        let listedLink = try Responses.topic(from: &linkedReader)
+        #expect(listedLink.geoMode == .geoLink)
+        #expect(listedLink.tieredStorage)
 
         let normal = optionEntry("topic_type", kind: HeaderKind.string.rawValue, value: Array("normal".utf8))
         let normalTopic = try Responses.topicDetails(topicResponse(explicit: [], derived: normal)[...])

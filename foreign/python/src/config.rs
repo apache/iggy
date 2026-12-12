@@ -69,12 +69,12 @@ impl PendingOperationsConfig {
     }
 
     #[getter]
-    fn max_operations(&self) -> usize {
+    const fn max_operations(&self) -> usize {
         self.inner.max_operations.get()
     }
 
     #[getter]
-    fn max_bytes(&self) -> usize {
+    const fn max_bytes(&self) -> usize {
         self.inner.max_bytes.get()
     }
 
@@ -103,7 +103,7 @@ pub struct AutoLogin {
 impl AutoLogin {
     /// No automatic login. `login_user()` must be called by hand after every connect.
     #[staticmethod]
-    fn disabled() -> Self {
+    const fn disabled() -> Self {
         Self {
             inner: RustAutoLogin::Disabled,
         }
@@ -132,7 +132,7 @@ impl AutoLogin {
 
     /// Whether automatic login is enabled.
     #[getter]
-    fn enabled(&self) -> bool {
+    const fn enabled(&self) -> bool {
         matches!(self.inner, RustAutoLogin::Enabled(_))
     }
 
@@ -144,7 +144,7 @@ impl AutoLogin {
             RustAutoLogin::Enabled(RustCredentials::UsernamePassword(username, _)) => {
                 Some(username.clone())
             }
-            _ => None,
+            RustAutoLogin::Disabled | RustAutoLogin::Enabled(_) => None,
         }
     }
 
@@ -176,7 +176,7 @@ impl TcpReconnectionConfig {
     ///
     /// Args:
     ///     enabled: Whether to reconnect at all. Defaults to enabled.
-    ///     max_retries: Retry passes over known endpoints after the initial
+    ///     `max_retries`: Retry passes over known endpoints after the initial
     ///         connect pass, or retries per background replica link. `None`
     ///         means unlimited; `0` permits only the initial attempt. An
     ///         explicit `connect()` may wait indefinitely with unlimited retries.
@@ -187,16 +187,20 @@ impl TcpReconnectionConfig {
     ///     interval: Base delay for exponential backoff with full jitter,
     ///         capped at 10 seconds. Defaults to 1 second. Explicit connect
     ///         starts immediately; background links wait before their first dial.
-    ///     reestablish_after: Connection lifetime that resets a background
+    ///     `reestablish_after`: Connection lifetime that resets a background
     ///         link's retry counter after loss. Defaults to 5 seconds.
     ///
     /// Raises:
-    ///     ValueError: If a duration is negative, if `max_retries` is outside the
+    ///     `ValueError`: If a duration is negative, if `max_retries` is outside the
     ///         range of an unsigned 32-bit integer, or if `interval` is zero.
-    ///     OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+    ///     `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (*, enabled=None, max_retries=None, interval=None, reestablish_after=None))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))] enabled: Option<bool>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] max_retries: Option<i64>,
@@ -232,13 +236,13 @@ impl TcpReconnectionConfig {
     }
 
     #[getter]
-    fn enabled(&self) -> bool {
+    const fn enabled(&self) -> bool {
         self.inner.enabled
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_retries(&self) -> Option<u32> {
+    const fn max_retries(&self) -> Option<u32> {
         self.inner.max_retries
     }
 
@@ -255,10 +259,10 @@ impl TcpReconnectionConfig {
     }
 
     fn __repr__(&self) -> String {
-        let max_retries = match self.inner.max_retries {
-            Some(max_retries) => max_retries.to_string(),
-            None => "None".to_owned(),
-        };
+        let max_retries = self
+            .inner
+            .max_retries
+            .map_or_else(|| "None".to_owned(), |max_retries| max_retries.to_string());
         format!(
             "TcpReconnectionConfig(enabled={}, max_retries={max_retries}, interval={}, reestablish_after={})",
             python_bool(self.inner.enabled),
@@ -291,19 +295,19 @@ impl TcpConfig {
     /// Constructs a TCP configuration.
     ///
     /// Args:
-    ///     server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8090`.
-    ///     auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-    ///     pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+    ///     `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8090`.
+    ///     `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+    ///     `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
     ///     reconnection: Reconnection policy. Defaults to `TcpReconnectionConfig()`.
-    ///     heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
-    ///     tls_enabled: Whether to connect over TLS. Defaults to disabled.
-    ///     tls_domain: Domain to validate the certificate against. Empty means it is
+    ///     `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+    ///     `tls_enabled`: Whether to connect over TLS. Defaults to disabled.
+    ///     `tls_domain`: Domain to validate the certificate against. Empty means it is
     ///         taken from `server_address`.
-    ///     tls_ca_file: Path to the CA file for TLS. Read only when `tls_enabled`
+    ///     `tls_ca_file`: Path to the CA file for TLS. Read only when `tls_enabled`
     ///         and `tls_validate_certificate` are both on; with either one off it
     ///         is kept but never consulted, so pairing it with
     ///         `tls_validate_certificate=False` pins nothing.
-    ///     tls_validate_certificate: Whether to validate the server certificate.
+    ///     `tls_validate_certificate`: Whether to validate the server certificate.
     ///         Defaults to validating. Disabling this accepts any certificate the
     ///         server presents, including self-signed and mismatched ones, and
     ///         takes precedence over `tls_ca_file`; intended for local development
@@ -312,7 +316,7 @@ impl TcpConfig {
     ///         leaving it on.
     ///
     /// Raises:
-    ///     ValueError: If `server_address` is not a valid `host:port` pair, if a
+    ///     `ValueError`: If `server_address` is not a valid `host:port` pair, if a
     ///         duration is negative, or if `heartbeat_interval` is zero.
     #[new]
     #[pyo3(signature = (
@@ -328,7 +332,10 @@ impl TcpConfig {
         tls_validate_certificate=None,
         nodelay=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] server_address: Option<
             String,
@@ -452,10 +459,10 @@ impl TcpConfig {
     }
 
     fn __repr__(&self) -> String {
-        let tls_ca_file = match &self.inner.tls_ca_file {
-            Some(tls_ca_file) => format!("{tls_ca_file:?}"),
-            None => "None".to_owned(),
-        };
+        let tls_ca_file = self.inner.tls_ca_file.as_ref().map_or_else(
+            || "None".to_owned(),
+            |tls_ca_file| format!("{tls_ca_file:?}"),
+        );
         format!(
             "TcpConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={}, nodelay={})",
             self.inner.server_address,
@@ -486,7 +493,7 @@ impl QuicReconnectionConfig {
     ///
     /// Args:
     ///     enabled: Whether to reconnect at all. Defaults to enabled.
-    ///     max_retries: Retry passes over known endpoints after the initial
+    ///     `max_retries`: Retry passes over known endpoints after the initial
     ///         connect pass, or retries per background replica link. `None`
     ///         means unlimited; `0` permits only the initial attempt. An
     ///         explicit `connect()` may wait indefinitely with unlimited retries.
@@ -497,16 +504,20 @@ impl QuicReconnectionConfig {
     ///     interval: Base delay for exponential backoff with full jitter,
     ///         capped at 10 seconds. Defaults to 1 second. Explicit connect
     ///         starts immediately; background links wait before their first dial.
-    ///     reestablish_after: Connection lifetime that resets a background
+    ///     `reestablish_after`: Connection lifetime that resets a background
     ///         link's retry counter after loss. Defaults to 5 seconds.
     ///
     /// Raises:
-    ///     ValueError: If a duration is negative, if `max_retries` is outside the
+    ///     `ValueError`: If a duration is negative, if `max_retries` is outside the
     ///         range of an unsigned 32-bit integer, or if `interval` is zero.
-    ///     OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+    ///     `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (*, enabled=None, max_retries=None, interval=None, reestablish_after=None))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))] enabled: Option<bool>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] max_retries: Option<i64>,
@@ -542,13 +553,13 @@ impl QuicReconnectionConfig {
     }
 
     #[getter]
-    fn enabled(&self) -> bool {
+    const fn enabled(&self) -> bool {
         self.inner.enabled
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_retries(&self) -> Option<u32> {
+    const fn max_retries(&self) -> Option<u32> {
         self.inner.max_retries
     }
 
@@ -565,10 +576,10 @@ impl QuicReconnectionConfig {
     }
 
     fn __repr__(&self) -> String {
-        let max_retries = match self.inner.max_retries {
-            Some(max_retries) => max_retries.to_string(),
-            None => "None".to_owned(),
-        };
+        let max_retries = self
+            .inner
+            .max_retries
+            .map_or_else(|| "None".to_owned(), |max_retries| max_retries.to_string());
         format!(
             "QuicReconnectionConfig(enabled={}, max_retries={max_retries}, interval={}, reestablish_after={})",
             python_bool(self.inner.enabled),
@@ -606,44 +617,44 @@ impl QuicConfig {
     /// Constructs a QUIC configuration.
     ///
     /// Args:
-    ///     server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
-    ///     client_address: `host:port` to bind the local UDP socket to. Defaults to
+    ///     `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
+    ///     `client_address`: `host:port` to bind the local UDP socket to. Defaults to
     ///         `127.0.0.1:0`, which binds to any available port. That exact value,
     ///         passed or defaulted, binds `[::1]:0` instead when `server_address`
     ///         resolves to IPv6, so the socket in use may not be the address read
     ///         back here. Any other value binds as given.
-    ///     server_name: Server name used for the QUIC/TLS handshake. Defaults to
+    ///     `server_name`: Server name used for the QUIC/TLS handshake. Defaults to
     ///         `localhost`.
-    ///     auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-    ///     pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+    ///     `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+    ///     `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
     ///     reconnection: Reconnection policy. Defaults to `QuicReconnectionConfig()`.
-    ///     heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
-    ///     response_buffer_size: Size of the response buffer in bytes. Defaults to one reply
+    ///     `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+    ///     `response_buffer_size`: Size of the response buffer in bytes. Defaults to one reply
     ///         that holds the largest message, about 64 MB.
-    ///     max_concurrent_bidi_streams: Maximum number of concurrent bidirectional
+    ///     `max_concurrent_bidi_streams`: Maximum number of concurrent bidirectional
     ///         streams. Defaults to 10,000.
-    ///     datagram_send_buffer_size: Size of the datagram send buffer in bytes.
+    ///     `datagram_send_buffer_size`: Size of the datagram send buffer in bytes.
     ///         Defaults to 100,000.
-    ///     initial_mtu: Initial MTU in bytes. Defaults to 1200.
-    ///     send_window: Send window size in bytes. Defaults to 100,000.
-    ///     receive_window: Receive window size in bytes. Defaults to 100,000.
-    ///     keep_alive_interval: Interval between QUIC keep-alive pings, or a zero
+    ///     `initial_mtu`: Initial MTU in bytes. Defaults to 1200.
+    ///     `send_window`: Send window size in bytes. Defaults to 100,000.
+    ///     `receive_window`: Receive window size in bytes. Defaults to 100,000.
+    ///     `keep_alive_interval`: Interval between QUIC keep-alive pings, or a zero
     ///         duration to disable them. Defaults to 5 seconds.
-    ///     max_idle_timeout: How long the connection tolerates silence before it is
+    ///     `max_idle_timeout`: How long the connection tolerates silence before it is
     ///         considered dead, or a zero duration to use quinn's own default (30
     ///         seconds) instead, since `configure()` skips the setter entirely when
     ///         zero. Defaults to 10 seconds.
-    ///     validate_certificate: Whether to validate the server certificate. Defaults
+    ///     `validate_certificate`: Whether to validate the server certificate. Defaults
     ///         to disabled; only the TCP transport validates by default.
     ///
     /// Raises:
-    ///     ValueError: If `server_address` or `client_address` is not a valid
+    ///     `ValueError`: If `server_address` or `client_address` is not a valid
     ///         `host:port` pair, if a duration is negative, if
     ///         `heartbeat_interval` is zero, if `keep_alive_interval` or
     ///         `max_idle_timeout` is not a whole number of milliseconds, if
     ///         `initial_mtu` is below quinn's minimum of 1200, or if a numeric
     ///         field is outside the range of its underlying wire type.
-    ///     OverflowError: If a numeric field does not fit a signed 64-bit integer,
+    ///     `OverflowError`: If a numeric field does not fit a signed 64-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (
@@ -665,7 +676,10 @@ impl QuicConfig {
         max_idle_timeout=None,
         validate_certificate=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] server_address: Option<
             String,
@@ -715,10 +729,10 @@ impl QuicConfig {
             // an IPv6 socket for an IPv6 server, and a rewritten string would not
             // match.
             let client_address = client_address.trim();
-            client_address
+            let _: SocketAddr = client_address
                 .parse::<SocketAddr>()
                 .map_err(|e| invalid_address("client_address", e))?;
-            inner.client_address = client_address.to_owned();
+            client_address.clone_into(&mut inner.client_address);
         }
         if let Some(server_name) = server_name {
             inner.server_name = server_name;
@@ -929,7 +943,7 @@ impl HttpConfig {
     /// Constructs an HTTP configuration.
     ///
     /// Args:
-    ///     api_url: Base URL of the Iggy HTTP API, as `scheme://host[:port]`
+    ///     `api_url`: Base URL of the Iggy HTTP API, as `scheme://host[:port]`
     ///         only - no path, query, fragment, or credentials. Defaults to
     ///         `http://127.0.0.1:3000`.
     ///     retries: Number of retries to perform on transient errors, each one
@@ -946,17 +960,17 @@ impl HttpConfig {
     ///         Rejected if empty or whitespace-only: accepting it would make
     ///         `has_jwt` report `True` while every call still fails
     ///         `Unauthenticated`.
-    ///     heartbeat_interval: Interval between the client's liveness probes
+    ///     `heartbeat_interval`: Interval between the client's liveness probes
     ///         (a bare `GET /ping`). Defaults to 5 seconds. Unlike TCP/QUIC,
     ///         HTTP has no persistent connection or session for this to keep
     ///         alive; it only proves the server is reachable.
     ///
     /// Raises:
-    ///     ValueError: If `api_url` is not a valid URL, if `retries` is outside
+    ///     `ValueError`: If `api_url` is not a valid URL, if `retries` is outside
     ///         the range of an unsigned 32-bit integer, if `jwt` is empty or
     ///         whitespace-only, if a duration is negative, or if
     ///         `heartbeat_interval` is zero.
-    ///     OverflowError: If `retries` does not fit a signed 64-bit integer,
+    ///     `OverflowError`: If `retries` does not fit a signed 64-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (*, api_url=None, retries=None, jwt=None, heartbeat_interval=None))]
@@ -1052,7 +1066,7 @@ impl WebSocketReconnectionConfig {
     ///
     /// Args:
     ///     enabled: Whether to reconnect at all. Defaults to enabled.
-    ///     max_retries: Retry passes over known endpoints after the initial
+    ///     `max_retries`: Retry passes over known endpoints after the initial
     ///         connect pass, or retries per background replica link. `None`
     ///         means unlimited; `0` permits only the initial attempt. An
     ///         explicit `connect()` may wait indefinitely with unlimited retries.
@@ -1063,16 +1077,20 @@ impl WebSocketReconnectionConfig {
     ///     interval: Base delay for exponential backoff with full jitter,
     ///         capped at 10 seconds. Defaults to 1 second. Explicit connect
     ///         starts immediately; background links wait before their first dial.
-    ///     reestablish_after: Connection lifetime that resets a background
+    ///     `reestablish_after`: Connection lifetime that resets a background
     ///         link's retry counter after loss. Defaults to 5 seconds.
     ///
     /// Raises:
-    ///     ValueError: If a duration is negative, if `max_retries` is outside the
+    ///     `ValueError`: If a duration is negative, if `max_retries` is outside the
     ///         range of an unsigned 32-bit integer, or if `interval` is zero.
-    ///     OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+    ///     `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (*, enabled=None, max_retries=None, interval=None, reestablish_after=None))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.bool | None"))] enabled: Option<bool>,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] max_retries: Option<i64>,
@@ -1108,13 +1126,13 @@ impl WebSocketReconnectionConfig {
     }
 
     #[getter]
-    fn enabled(&self) -> bool {
+    const fn enabled(&self) -> bool {
         self.inner.enabled
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_retries(&self) -> Option<u32> {
+    const fn max_retries(&self) -> Option<u32> {
         self.inner.max_retries
     }
 
@@ -1131,10 +1149,10 @@ impl WebSocketReconnectionConfig {
     }
 
     fn __repr__(&self) -> String {
-        let max_retries = match self.inner.max_retries {
-            Some(max_retries) => max_retries.to_string(),
-            None => "None".to_owned(),
-        };
+        let max_retries = self
+            .inner
+            .max_retries
+            .map_or_else(|| "None".to_owned(), |max_retries| max_retries.to_string());
         format!(
             "WebSocketReconnectionConfig(enabled={}, max_retries={max_retries}, interval={}, reestablish_after={})",
             python_bool(self.inner.enabled),
@@ -1162,30 +1180,30 @@ impl WebSocketFramingConfig {
     /// Constructs a WebSocket framing configuration.
     ///
     /// Args:
-    ///     read_buffer_size: Read buffer size in bytes. Defaults to 128 KiB.
-    ///     write_buffer_size: Write buffer size in bytes. Defaults to 128 KiB.
-    ///     max_write_buffer_size: Maximum write buffer size in bytes. Defaults to
+    ///     `read_buffer_size`: Read buffer size in bytes. Defaults to 128 KiB.
+    ///     `write_buffer_size`: Write buffer size in bytes. Defaults to 128 KiB.
+    ///     `max_write_buffer_size`: Maximum write buffer size in bytes. Defaults to
     ///         unbounded, which reads back as the largest value a pointer-sized
     ///         unsigned integer holds rather than as `None`.
-    ///     max_message_size: Maximum message size in bytes, or an explicit `None`
+    ///     `max_message_size`: Maximum message size in bytes, or an explicit `None`
     ///         to lift the limit entirely. Omitting the argument is not the same
     ///         as passing `None`: it keeps the underlying default of 64 MiB.
     ///         Lifting the limit lets a peer queue an arbitrarily large message
     ///         in memory, so prefer a finite value.
-    ///     max_frame_size: Maximum frame size in bytes, or an explicit `None` to
+    ///     `max_frame_size`: Maximum frame size in bytes, or an explicit `None` to
     ///         lift the limit entirely. Omitting the argument keeps the SDK
     ///         default of 64,156,564 bytes, which holds the largest reply of one
     ///         record, with the same caveat as `max_message_size`.
-    ///     accept_unmasked_frames: Whether to accept unmasked frames. Defaults to
+    ///     `accept_unmasked_frames`: Whether to accept unmasked frames. Defaults to
     ///         `False`; clients should typically keep this off for RFC compliance.
     ///
     /// Raises:
-    ///     ValueError: If a numeric field is outside the range of a pointer-sized
+    ///     `ValueError`: If a numeric field is outside the range of a pointer-sized
     ///         unsigned integer, or if `max_write_buffer_size` does not come out
     ///         greater than `write_buffer_size`. tungstenite enforces the same
     ///         invariant with an `assert!` at connect time, which would otherwise
     ///         surface as an unrecoverable Rust panic instead of a `ValueError`.
-    ///     OverflowError: If a numeric field does not fit a signed 128-bit integer,
+    ///     `OverflowError`: If a numeric field does not fit a signed 128-bit integer,
     ///         raised by the underlying conversion before this constructor runs.
     #[new]
     #[pyo3(signature = (
@@ -1194,7 +1212,7 @@ impl WebSocketFramingConfig {
         write_buffer_size=None,
         max_write_buffer_size=None,
         max_message_size=64 << 20,
-        max_frame_size=64156564,
+        max_frame_size=64_156_564,
         accept_unmasked_frames=None,
     ))]
     fn new(
@@ -1239,13 +1257,13 @@ impl WebSocketFramingConfig {
         if let Some(accept_unmasked_frames) = accept_unmasked_frames {
             inner.accept_unmasked_frames = accept_unmasked_frames;
         }
-        if let (Some(write_buffer_size), Some(max_write_buffer_size)) =
+        if let (Some(initial), Some(maximum)) =
             (inner.write_buffer_size, inner.max_write_buffer_size)
-            && max_write_buffer_size <= write_buffer_size
+            && maximum <= initial
         {
             return Err(PyValueError::new_err(format!(
-                "'max_write_buffer_size' ({max_write_buffer_size}) must be greater than \
-                 'write_buffer_size' ({write_buffer_size})"
+                "'max_write_buffer_size' ({maximum}) must be greater than \
+                 'write_buffer_size' ({initial})"
             )));
         }
 
@@ -1254,43 +1272,42 @@ impl WebSocketFramingConfig {
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn read_buffer_size(&self) -> Option<usize> {
+    const fn read_buffer_size(&self) -> Option<usize> {
         self.inner.read_buffer_size
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn write_buffer_size(&self) -> Option<usize> {
+    const fn write_buffer_size(&self) -> Option<usize> {
         self.inner.write_buffer_size
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_write_buffer_size(&self) -> Option<usize> {
+    const fn max_write_buffer_size(&self) -> Option<usize> {
         self.inner.max_write_buffer_size
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_message_size(&self) -> Option<usize> {
+    const fn max_message_size(&self) -> Option<usize> {
         self.inner.max_message_size
     }
 
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
     #[getter]
-    fn max_frame_size(&self) -> Option<usize> {
+    const fn max_frame_size(&self) -> Option<usize> {
         self.inner.max_frame_size
     }
 
     #[getter]
-    fn accept_unmasked_frames(&self) -> bool {
+    const fn accept_unmasked_frames(&self) -> bool {
         self.inner.accept_unmasked_frames
     }
 
     fn __repr__(&self) -> String {
-        let optional_usize = |value: Option<usize>| match value {
-            Some(value) => value.to_string(),
-            None => "None".to_owned(),
+        let optional_usize = |value: Option<usize>| {
+            value.map_or_else(|| "None".to_owned(), |value| value.to_string())
         };
         format!(
             "WebSocketFramingConfig(read_buffer_size={}, write_buffer_size={}, max_write_buffer_size={}, max_message_size={}, max_frame_size={}, accept_unmasked_frames={})",
@@ -1327,28 +1344,28 @@ impl WebSocketConfig {
     /// Constructs a WebSocket configuration.
     ///
     /// Args:
-    ///     server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8092`.
-    ///     auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-    ///     pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+    ///     `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8092`.
+    ///     `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+    ///     `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
     ///     reconnection: Reconnection policy. Defaults to `WebSocketReconnectionConfig()`.
-    ///     heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+    ///     `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
     ///     framing: Frame- and buffer-level options. Defaults to `WebSocketFramingConfig()`.
-    ///     tls_enabled: Whether to connect over TLS. Defaults to disabled.
-    ///     tls_domain: Domain to validate the certificate against. Defaults to
+    ///     `tls_enabled`: Whether to connect over TLS. Defaults to disabled.
+    ///     `tls_domain`: Domain to validate the certificate against. Defaults to
     ///         `localhost`. Empty means it is taken from the IP `server_address`
     ///         resolves to.
-    ///     tls_ca_file: Path to the CA file for TLS. Read only when `tls_enabled`
+    ///     `tls_ca_file`: Path to the CA file for TLS. Read only when `tls_enabled`
     ///         and `tls_validate_certificate` are both on; with either one off it
     ///         is kept but never consulted, so pairing it with
     ///         `tls_validate_certificate=False` pins nothing.
-    ///     tls_validate_certificate: Whether to validate the server certificate.
+    ///     `tls_validate_certificate`: Whether to validate the server certificate.
     ///         Defaults to `False`; only the TCP transport validates by default.
     ///         Disabling this accepts any certificate the server presents,
     ///         including self-signed and mismatched ones, and takes precedence
     ///         over `tls_ca_file`.
     ///
     /// Raises:
-    ///     ValueError: If `server_address` is not a valid `host:port` pair, if a
+    ///     `ValueError`: If `server_address` is not a valid `host:port` pair, if a
     ///         duration is negative, or if `heartbeat_interval` is zero.
     #[new]
     #[pyo3(signature = (
@@ -1364,7 +1381,10 @@ impl WebSocketConfig {
         tls_ca_file=None,
         tls_validate_certificate=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] server_address: Option<
             String,
@@ -1491,10 +1511,10 @@ impl WebSocketConfig {
     }
 
     fn __repr__(&self) -> String {
-        let tls_ca_file = match &self.inner.tls_ca_file {
-            Some(tls_ca_file) => format!("{tls_ca_file:?}"),
-            None => "None".to_owned(),
-        };
+        let tls_ca_file = self.inner.tls_ca_file.as_ref().map_or_else(
+            || "None".to_owned(),
+            |tls_ca_file| format!("{tls_ca_file:?}"),
+        );
         format!(
             "WebSocketConfig(server_address={:?}, auto_login={}, pending_operations={}, reconnection={}, heartbeat_interval={}, framing={}, tls_enabled={}, tls_domain={:?}, tls_ca_file={tls_ca_file}, tls_validate_certificate={})",
             self.inner.server_address,
@@ -1510,7 +1530,7 @@ impl WebSocketConfig {
     }
 }
 
-fn python_bool(value: bool) -> &'static str {
+const fn python_bool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
 }
 

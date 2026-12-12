@@ -62,11 +62,6 @@
 //! the peer's own tier service, so it asks before each request whether the
 //! node still serves the peer, see [`PeerAdmits`].
 
-#![allow(
-    clippy::future_not_send,
-    reason = "a pass runs on the shard that started it and never crosses threads"
-)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
@@ -78,9 +73,9 @@ use futures::channel::oneshot;
 use futures::future::{self, FutureExt, LocalBoxFuture};
 use futures::stream;
 use iggy_object_store::{
-    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ObjectPrefix,
-    ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject, TierScopeToken,
-    copies_unsupported,
+    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ManifestWriter,
+    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
+    TierScopeToken, copies_unsupported,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -161,7 +156,8 @@ pub trait PeerCopyStore {
         admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
-        let _ = (source, from, to, size, admits, token);
+        let _: (&CopySource, &str, &str, u64, &PeerAdmits, &TierScopeToken) =
+            (source, from, to, size, admits, token);
         future::ready(Err(copies_unsupported())).boxed_local()
     }
 }
@@ -209,7 +205,24 @@ impl CopyFallback {
             ObjectStoreError::Unsupported(_) => Some(Self::Unsupported),
             ObjectStoreError::Auth(_) => Some(Self::Denied),
             error if error.class() == ErrorClass::Permanent => Some(Self::Refused),
-            _ => None,
+            ObjectStoreError::NotFound { .. }
+            | ObjectStoreError::PreconditionFailed { .. }
+            | ObjectStoreError::Throttled(_)
+            | ObjectStoreError::Unavailable(_)
+            | ObjectStoreError::Transport(_)
+            | ObjectStoreError::NotSent(_)
+            | ObjectStoreError::ChecksumMismatch { .. }
+            | ObjectStoreError::Contended { .. }
+            | ObjectStoreError::UploadConflict { .. }
+            | ObjectStoreError::BucketNotFound(_)
+            | ObjectStoreError::Archived { .. }
+            | ObjectStoreError::Malformed(_)
+            | ObjectStoreError::InvalidRange { .. }
+            | ObjectStoreError::InvalidKey { .. }
+            | ObjectStoreError::InvalidRequest(_)
+            | ObjectStoreError::ReadOnly { .. }
+            | ObjectStoreError::Body(_)
+            | _ => None,
         }
     }
 }
@@ -296,7 +309,10 @@ impl CopyProbe {
     pub const fn refusal(&self, now: u64) -> Option<CopyFallback> {
         match self.state.get() {
             ProbeState::Refused { until, fallback } if now < until => Some(fallback),
-            _ => None,
+            ProbeState::Untried
+            | ProbeState::Probing
+            | ProbeState::Copies
+            | ProbeState::Refused { .. } => None,
         }
     }
 
@@ -331,7 +347,7 @@ impl CopyProbe {
                     self.waiting.borrow_mut().push_back(sender);
                     let mut wait = ProbeWait { probe: self, woken };
                     // A dropped sender wakes as well as a sent one.
-                    let _ = (&mut wait.woken).await;
+                    let _: Option<()> = (&mut wait.woken).await.ok();
                 }
             }
         }
@@ -346,7 +362,8 @@ impl CopyProbe {
 
     fn wake_all(&self) {
         for sender in self.waiting.take() {
-            let _ = sender.send(());
+            // A copy that stopped waiting dropped its receiver.
+            let _: Option<()> = sender.send(()).ok();
         }
     }
 
@@ -480,7 +497,7 @@ impl CopyPassOutcome {
         self.pending.retain(|pending| {
             let dropped = drop(&pending.key);
             if dropped {
-                queued.remove(&pending.key);
+                let _: bool = queued.remove(&pending.key);
             }
             !dropped
         });
@@ -564,7 +581,7 @@ impl CopyPass {
             outcome.error = Some(error);
         }
         if let Err(error) = self.delete_due(own, &mut outcome, token).await {
-            outcome.error.get_or_insert(error);
+            let _: &mut String = outcome.error.get_or_insert(error);
         }
         outcome
     }
@@ -844,7 +861,7 @@ impl CopyPass {
         for segment in attempts {
             if let Err(error) = self.copy_segment(own, peer, &segment, outcome, token).await {
                 outcome.failed.push(bounds(&segment));
-                first_error.get_or_insert(error);
+                let _: &mut String = first_error.get_or_insert(error);
                 continue;
             }
             let Some(held) = outcome.held.as_ref() else {
@@ -892,16 +909,16 @@ impl CopyPass {
         // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
-        for (object, size, crc32c) in copied {
-            let from = self.peer_key(segment, object);
-            let to = self.copy_key(&self.wanted, segment, object);
-            let object = CopiedKey {
+        for (segment_object, size, crc32c) in copied {
+            let from = self.peer_key(segment, segment_object);
+            let to = self.copy_key(&self.wanted, segment, segment_object);
+            let copied_key = CopiedKey {
                 from: &from,
                 to: &to,
                 size,
                 crc32c,
             };
-            let copy = self.copy_object(own, peer, &object, &mut claim, outcome, token);
+            let copy = self.copy_object(own, peer, &copied_key, &mut claim, outcome, token);
             if let Err(error) = copy.await {
                 for object in SegmentObject::ALL {
                     outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
@@ -1099,7 +1116,7 @@ impl CopyPass {
                         lists(&held.manifest, start_offset, end_offset)
                     });
             if named {
-                queued.remove(&pending.key);
+                let _: bool = queued.remove(&pending.key);
             }
             !named
         });
@@ -1182,9 +1199,13 @@ impl CopyPass {
         PartitionManifest {
             prefix: self.wanted.prefix,
             published_at: self.wanted.published_at,
+            // Each version is a key of its own, created only where none is,
+            // so no writer of a copy manifest needs the fence of a writer.
+            writer: ManifestWriter::default(),
             floor: segments.last().map(|segment| segment.end_offset),
             trim_point,
             segments_keyed_by_both_offsets: keyed_by_both_offsets,
+            may_hold_unpublished_whole_batches: false,
             segments: segments.into_iter().copied().collect(),
         }
     }
@@ -1205,11 +1226,11 @@ impl CopyPass {
         if *version != held.version {
             return Ok(false);
         }
-        let stored = own
+        let stored_bytes = own
             .get(key, token)
             .await
             .map_err(|error| format!("reading the copy manifest back failed: {error}"))?;
-        Ok(stored.is_some_and(|bytes| {
+        Ok(stored_bytes.is_some_and(|bytes| {
             PartitionManifest::decode(&bytes).is_ok_and(|stored| stored == held.manifest)
         }))
     }

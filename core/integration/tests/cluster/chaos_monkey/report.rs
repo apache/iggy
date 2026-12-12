@@ -41,7 +41,7 @@ impl Report {
         })
     }
 
-    pub(super) fn record(&mut self, event: &str, details: Value) -> io::Result<()> {
+    pub(super) fn record(&mut self, event: &str, details: &Value) -> io::Result<()> {
         let mut record = serde_json::to_vec(&json!({
             "event": event,
             "elapsed_ms": self.started.elapsed().as_millis(),
@@ -73,10 +73,10 @@ mod tests {
         let directory = tempdir().expect("create report directory");
         let mut report = Report::create(directory.path(), Instant::now()).expect("create report");
         report
-            .record("metadata", json!({ "seed": 7 }))
+            .record("metadata", &json!({ "seed": 7 }))
             .expect("record metadata");
         report
-            .record("kill", json!({ "node_id": 1 }))
+            .record("kill", &json!({ "node_id": 1 }))
             .expect("record fault");
 
         let path = report.path().to_owned();
@@ -110,7 +110,7 @@ mod tests {
         let mut report = Report::create(directory.path(), Instant::now()).expect("create report");
         let details = json!({ "message": "node \"1\" failed\nsecond line\r\nthird line" });
         report
-            .record("failure", details.clone())
+            .record("failure", &details)
             .expect("record multiline failure");
 
         let contents = fs::read_to_string(report.path()).expect("read report");
@@ -144,7 +144,7 @@ mod tests {
         report.file = File::open(report.path()).expect("open report read-only");
 
         assert!(
-            report.record("metadata", json!({ "seed": 7 })).is_err(),
+            report.record("metadata", &json!({ "seed": 7 })).is_err(),
             "write failures must reach the caller"
         );
     }

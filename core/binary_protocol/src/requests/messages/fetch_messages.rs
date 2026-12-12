@@ -36,9 +36,11 @@ const LIMITS_SIZE: usize = TARGETS_COUNT_OFFSET + size_of::<u32>();
 const TARGET_SIZE: usize = 2 * size_of::<u32>() + STRATEGY_SIZE + 2 * size_of::<u64>();
 /// A split `count` would loop or misread the other start points, so the client
 /// resolves them with a deferred poll first.
-const FETCH_STRATEGY_KINDS: [u8; 2] = [
+const FETCH_STRATEGY_KINDS: [u8; 4] = [
     WirePollingStrategy::offset(0).kind,
     WirePollingStrategy::next().kind,
+    WirePollingStrategy::chain_from(0).kind,
+    WirePollingStrategy::chain_after(0).kind,
 ];
 
 /// Waits until the targets hold `min_count` messages, then reads them and
@@ -85,7 +87,9 @@ pub struct FetchMessagesRequest {
 pub struct FetchMessagesTarget {
     /// Partition id within the topic.
     pub partition_id: u32,
-    /// An offset, or the next one after the stored offset.
+    /// An offset, the next one after the stored offset, or a link of a
+    /// chain of the session's reads of the partition (see
+    /// [`WirePollingStrategy::chain_after`]).
     pub strategy: WirePollingStrategy,
     /// Caps the records of this section, at most the request `max_bytes`.
     pub max_bytes: u32,
@@ -204,8 +208,8 @@ impl FetchMessagesRequest {
     /// after the wait (also for a zero wait), a `min_count` outside 1 to
     /// `count`, a byte limit below `MIN_DEFERRED_POLL_MAX_BYTES` or a target
     /// limit above the request limit, no targets, too many targets, a
-    /// duplicate partition, or a start point other than an offset or the next
-    /// one.
+    /// duplicate partition, or a start point other than an offset, the next
+    /// one or a link of a chain.
     pub fn validate(&self) -> Result<(), WireError> {
         if !timers_are_valid(self.wait_us, self.request_timeout_us)
             || self.min_count == 0
@@ -415,10 +419,12 @@ mod tests {
     }
 
     #[test]
-    fn only_offset_and_next_targets_are_fetched() {
+    fn only_offset_next_and_chained_targets_are_fetched() {
         for (strategy, valid) in [
             (WirePollingStrategy::offset(0), true),
             (WirePollingStrategy::next(), true),
+            (WirePollingStrategy::chain_from(3), true),
+            (WirePollingStrategy::chain_after(3), true),
             (WirePollingStrategy::timestamp(1), false),
             (WirePollingStrategy::first(), false),
             (WirePollingStrategy::last(), false),

@@ -21,10 +21,17 @@ use bon::Builder;
 /// the JWKS server seeds a user with this name.
 pub const JWKS_ISSUER_USERNAME: &str = "a2a-test-user";
 
+/// A mock JWKS server that the harness starts before the servers, and the
+/// trusted JWT issuer that it adds to every server's HTTP config.
 #[derive(Debug, Clone, Builder, Default)]
 pub struct JwksConfig {
+    /// Whether the harness starts the mock. Default `false`.
     pub enabled: bool,
+    /// The issuer that the servers trust, `https://test-issuer.com` when
+    /// `None`.
     pub issuer_url: Option<String>,
+    /// The JSON file that the mock serves at `/.well-known/jwks.json`. The
+    /// mock serves no key set when `None`.
     #[builder(into)]
     pub store_path: Option<String>,
 }

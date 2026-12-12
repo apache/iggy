@@ -44,7 +44,7 @@ impl From<RustIdentityInfo> for IdentityInfo {
 #[php_impl]
 impl IdentityInfo {
     #[php(getter, change_case = "snake_case")]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.user_id
     }
 }
@@ -126,7 +126,7 @@ impl From<RustUserInfoDetails> for UserInfoDetails {
 #[php_impl]
 impl UserInfoDetails {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 

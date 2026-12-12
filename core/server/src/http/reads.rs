@@ -21,6 +21,7 @@
 //! entry, and the wire/domain identifier resolvers the read and data-plane
 //! routes ground their scopes through.
 
+use crate::dispatch::offset_names_link_group;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
 };
@@ -30,7 +31,7 @@ use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::GET_STATS_CODE;
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageQuery};
 use iggy_binary_protocol::responses::PageResponse;
-use iggy_binary_protocol::{WireDecode, WireIdentifier};
+use iggy_binary_protocol::{WireConsumer, WireDecode, WireIdentifier};
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{Identifier, IggyError, IggyTimestamp};
 use message_bus::MessageBus;
@@ -334,7 +335,7 @@ pub(in crate::http) async fn await_metadata_floor(
     deadline: Instant,
 ) -> Result<u64, ReadError> {
     let floor = metadata_floor(state, deadline).await?;
-    hold_for_frontier(
+    let _: FrontierWait = hold_for_frontier(
         state.shard.plane.metadata().applied_frontier(),
         floor,
         compio::time::sleep(deadline.saturating_duration_since(Instant::now())),
@@ -521,13 +522,12 @@ pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<()
 pub(in crate::http) fn authorize_data_plane(
     state: &HttpInner,
     user_id: u32,
-    stream_id: &Identifier,
-    topic_id: &Identifier,
+    stream: &Identifier,
+    topic: &Identifier,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError> {
     check_partition_freshness(state)?;
-    let (Ok(wire_stream), Ok(wire_topic)) =
-        (identifier_to_wire(stream_id), identifier_to_wire(topic_id))
+    let (Ok(wire_stream), Ok(wire_topic)) = (identifier_to_wire(stream), identifier_to_wire(topic))
     else {
         return Ok(());
     };
@@ -543,6 +543,40 @@ pub(in crate::http) fn authorize_data_plane(
         .authorize(|permissioner| rule(permissioner, user_id, stream_id, topic_id))
 }
 
+/// [`authorize_data_plane`] for an offset write of `consumer`, which on a link
+/// group of a `geo_link` topic also needs [`Permissioner::manage_link_group`].
+pub(in crate::http) fn authorize_offset_write(
+    state: &HttpInner,
+    user_id: u32,
+    (stream_id, topic_id): (&Identifier, &Identifier),
+    consumer: &WireConsumer,
+    rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
+) -> Result<(), IggyError> {
+    let streams = state.shard.plane.metadata().mux_stm.streams();
+    let link_group =
+        resolve_gate_topic_ids(state, stream_id, topic_id).is_some_and(|(stream_id, topic_id)| {
+            offset_names_link_group(streams, stream_id, topic_id, consumer)
+        });
+    authorize_data_plane(
+        state,
+        user_id,
+        stream_id,
+        topic_id,
+        |permissioner, user_id, stream_id, topic_id| {
+            rule(permissioner, user_id, stream_id, topic_id)?;
+            if link_group {
+                permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "`HeaderKey::from_str` refuses only an empty text or one over 255 bytes, and \
+              \"durability\" is 10 bytes"
+)]
 static DURABILITY_KEY: std::sync::LazyLock<iggy_common::HeaderKey> =
     std::sync::LazyLock::new(|| "durability".parse().expect("catalog key is valid"));
 
@@ -594,11 +628,11 @@ impl TopicDurability {
 
 pub(in crate::http) fn topic_durability(
     state: &HttpInner,
-    stream: &Identifier,
-    topic: &Identifier,
+    stream_identifier: &Identifier,
+    topic_identifier: &Identifier,
 ) -> Option<TopicDurability> {
-    let stream = identifier_to_wire(stream).ok()?;
-    let topic = identifier_to_wire(topic).ok()?;
+    let wire_stream = identifier_to_wire(stream_identifier).ok()?;
+    let wire_topic = identifier_to_wire(topic_identifier).ok()?;
     state
         .shard
         .plane
@@ -606,8 +640,8 @@ pub(in crate::http) fn topic_durability(
         .mux_stm
         .streams()
         .read(|inner| {
-            let stream_id = inner.resolve_stream_id(&stream)?;
-            let topic_id = inner.resolve_topic_id(stream_id, &topic)?;
+            let stream_id = inner.resolve_stream_id(&wire_stream)?;
+            let topic_id = inner.resolve_topic_id(stream_id, &wire_topic)?;
             let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
             let created_revision = topic.partitions.first()?.created_revision;
             Some(TopicDurability {
@@ -625,6 +659,12 @@ pub(in crate::http) fn topic_durability(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 pub(in crate::http) mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::pending;
@@ -665,20 +705,21 @@ pub(in crate::http) mod tests {
     use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_binary_protocol::{
-        ConsumerSession, Operation, PrepareHeader, WireDecode, WireEncode, WireIdentifier,
-        WireName, WireOptions,
+        ConsumerSession, Operation, PrepareHeader, WireConsumer, WireDecode, WireEncode,
+        WireIdentifier, WireName, WireOptions,
     };
     use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID as ROOT_USER_ID;
     use iggy_common::{
-        IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor, MetadataChangePhase,
-        MetadataChangeStatus, UserStatus,
+        Identifier, IggyByteSize, IggyError, IggyTimestamp, MetadataChangeCursor,
+        MetadataChangePhase, MetadataChangeStatus, UserStatus,
     };
     use message_bus::installer::conn_info::ClientTransportKind;
     use message_bus::transports::tls::install_default_crypto_provider;
     use message_bus::{IggyMessageBus, MessageBus};
     use metadata::AppliedFrontier;
     use metadata::impls::metadata::StreamsFrontend;
+    use metadata::permissioner::Permissioner;
     use metadata::stm::StateHandler;
     use metadata::stm::authz::GatedApply;
     use metadata::stm::stamped_slab::WITHOUT_OP;
@@ -699,14 +740,15 @@ pub(in crate::http) mod tests {
     use tokio::sync::Mutex;
 
     use super::{
-        BarrierWait, FrontierWait, ReadError, barrier_state, hold_for_frontier,
-        read_needs_metadata_frontier,
+        BarrierWait, FrontierWait, ReadError, authorize_offset_write, barrier_state,
+        hold_for_frontier, read_needs_metadata_frontier,
     };
     use crate::cluster_meta::ClusterRoster;
     use crate::consumer_group::lease::SessionActivity;
     use crate::dispatch::test_support::{
-        create_one_partition_in, create_reader_request, prepare_message, recreate_topic_in,
-        register_reply,
+        LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, TOPIC_MANAGER,
+        create_link_group_topics, create_one_partition_in, create_reader_request, prepare_message,
+        recreate_topic_in, register_reply,
     };
     use crate::http::error::{AuthError, ConsistencyQuery, WriteError};
     use crate::http::extractor::{Authenticated, Identity, resolve_credential};
@@ -1001,7 +1043,10 @@ pub(in crate::http) mod tests {
 
     /// Account and path changes must not bypass either partition wait's gate.
     #[compio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the test changes the path only through the three `Operation`s named here, so the catch-all arm never runs"
+    )]
     async fn given_a_partition_read_waiting_on_its_owner_when_the_account_changes_should_reject() {
         for uri in [
             "/streams/stream/topics/topic/messages?consumer_id=1&partition_id=0&kind=offset&value=0&count=1",
@@ -1075,7 +1120,20 @@ pub(in crate::http) mod tests {
                                 current_offset: 0,
                             }
                         }
-                        _ => panic!("{uri} sent an unexpected partition read"),
+                        PartitionRead::Primary
+                        | PartitionRead::PrimaryNow
+                        | PartitionRead::DeferredPoll(_)
+                        | PartitionRead::SessionsRetired { .. }
+                        | PartitionRead::RetirementDebt { .. }
+                        | PartitionRead::PollOnPrimary { .. }
+                        | PartitionRead::Poll { .. }
+                        | PartitionRead::ConsumerOffset { .. }
+                        | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+                        | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+                        | PartitionRead::GroupOffsetState { .. }
+                        | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                            panic!("{uri} sent an unexpected partition read")
+                        }
                     };
                     (reply, body)
                 } else {
@@ -1340,7 +1398,6 @@ pub(in crate::http) mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::too_many_lines)]
     async fn given_a_partition_read_when_freshness_expires_before_retry_should_not_read_again() {
         for uri in [
             "/streams/stream/topics/topic/messages?consumer_id=1&partition_id=0&kind=offset&value=0&count=1",
@@ -1570,7 +1627,20 @@ pub(in crate::http) mod tests {
                 stored: Some(0),
                 current_offset: 0,
             },
-            _ => panic!("{uri} sent an unexpected partition read"),
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                panic!("{uri} sent an unexpected partition read")
+            }
         };
         let incarnation = metadata
             .mux_stm
@@ -2188,5 +2258,54 @@ pub(in crate::http) mod tests {
             panic!("the active account's token must authenticate");
         };
         identity
+    }
+
+    #[compio::test]
+    async fn given_a_link_group_of_a_geo_link_topic_when_an_offset_write_over_http_lacks_update_topic_should_refuse_it()
+     {
+        let state = read_state();
+        create_link_group_topics(&state.shard.plane.metadata().mux_stm);
+        let stream = Identifier::numeric(0).unwrap();
+        let link_group = || WireIdentifier::named(LINK_GROUP).unwrap();
+        for (user_id, topic_id, consumer, allowed, reason) in [
+            (
+                STREAM_READER,
+                LINKED_TOPIC,
+                WireConsumer::external_group(link_group()),
+                false,
+                "a link group",
+            ),
+            (
+                STREAM_READER,
+                LINKED_TOPIC,
+                WireConsumer::external_group(WireIdentifier::named("readers").unwrap()),
+                true,
+                "a normal group",
+            ),
+            (
+                STREAM_READER,
+                PLAIN_TOPIC,
+                WireConsumer::external_group(link_group()),
+                true,
+                "not a geo_link topic",
+            ),
+            (
+                TOPIC_MANAGER,
+                LINKED_TOPIC,
+                WireConsumer::external_group(link_group()),
+                true,
+                "the user may update the topic",
+            ),
+        ] {
+            let topic = Identifier::numeric(topic_id).unwrap();
+            for rule in [
+                Permissioner::store_consumer_offset,
+                Permissioner::delete_consumer_offset,
+            ] {
+                let outcome =
+                    authorize_offset_write(&state, user_id, (&stream, &topic), &consumer, rule);
+                assert_eq!(outcome.is_ok(), allowed, "{reason}: {outcome:?}");
+            }
+        }
     }
 }

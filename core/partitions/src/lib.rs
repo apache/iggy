@@ -15,7 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! The replicated partition log of the Iggy server: [`IggyPartition`] with its
+//! journal, segment files, recovery, tiered and long-term object storage, and
+//! state transfer between replicas.
+//!
+//! The `shard` crate drives the partitions of one shard on its compio thread.
+//! The `server` builds them at boot, and the `simulator` builds them on
+//! in-memory storage.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every partition and its I/O jobs live on one compio shard thread, and their \
+              futures hold `Rc`, `Cell` and `RefCell` state that never crosses threads"
+)]
 
 mod chain_rebuild;
 pub use chain_rebuild::{
@@ -36,12 +48,18 @@ mod iggy_partitions;
 pub mod install_backup;
 mod io;
 mod journal;
+mod linked_append;
+pub use linked_append::{
+    LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
+    linked_request_in,
+};
 mod log;
 mod messages_writer;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
 mod peer_copy;
+pub mod release_activation;
 pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;
@@ -102,13 +120,19 @@ pub use fresh_sweep::{
     FreshListRequest, FreshListScope, FreshListedScope, FreshListing, FreshObjectSweeper,
     FreshObjectsInUse, FreshScanFailed, FreshSettled, FreshSweep, ProofFloors, list_fresh_objects,
 };
+mod link_recovery;
+pub use link_recovery::{
+    LINK_RECOVERY_SEGMENTS_MAX, LINK_RECOVERY_TAIL_PAGE_BYTES, LINK_RECOVERY_TAIL_PAGES_MAX,
+    LinkRecoveryPlan, LinkRecoveryPlanError, StopReason, StoreWalk, StoredRecoveryPlan, TailPage,
+    TailPageWriter, walk_store, walk_stored_segments,
+};
 mod origin_recovery;
 mod placed_read;
 mod proven_batch;
 pub use manifest_publish::{
-    ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
-    ManifestReceipt,
+    ExecutorManifestPublisher, MANIFEST_PUT_ATTEMPTS, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
+    ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,
@@ -169,16 +193,17 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use consumer_offset_capacity::{AutoCommitReservation, ConsumerOffsetCapacityError};
-pub use free_space::{FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;
 pub use iggy_index_reader::IggyIndexReader;
 pub use iggy_index_writer::IggyIndexWriter;
+#[cfg(any(test, feature = "simulator"))]
+pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, IggyPartition, LocalEnvelope,
-    RetirementDebtStatus, SegmentEviction, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
+    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentRemoval, copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
@@ -228,18 +253,20 @@ pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollRead
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments,
+    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
+    read_gap_start,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};
 pub use state_transfer::CONSUMER_OFFSETS_ENTRIES_MAX;
 pub use stream_keyring::{StreamKeyIdentity, StreamKeyring};
+pub(crate) use types::PollQueryResult;
 pub use types::{
     AppendResult, COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit,
-    Fragment, PartitionOffsets, PartitionPathLayout, PartitionsConfig, PollFragments,
-    PollQueryResult, PollingArgs, PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_TICKS,
-    RepairConclusion, RepairIngest, RepairSession, SendMessagesResult,
+    Fragment, PartitionOffsets, PartitionPathLayout, PartitionsConfig, PollFragments, PollingArgs,
+    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_TICKS, RepairConclusion, RepairIngest,
+    RepairSession,
 };
 
 /// A partition's message log, named so a caller can carry one across a rebuild.
@@ -257,21 +284,35 @@ pub type RetainedPartitionLog =
 #[cfg(any(test, feature = "simulator"))]
 #[derive(Default)]
 pub struct RetainedPartitionState {
+    /// The message log, segments and journal.
     pub log: RetainedPartitionLog,
+    /// The sequencer's op: the newest prepare the partition held.
     pub head_op: u64,
+    /// The `commit_min` of the partition: the newest op it applied.
     pub applied_op: u64,
+    /// Checksum of the prepare at `head_op`, which the next prepare stamps as
+    /// its parent.
     pub prepare_checksum: u128,
+    /// Capacity of the retry table, `None` while the log has not fixed it.
     pub retry_capacity: Option<usize>,
+    /// The retry table's watermarks, ascending by client.
     pub retry_protection: Vec<consensus::DedupWatermark>,
+    /// Newest metadata op the partition's state depends on. A client request
+    /// with an older metadata watermark is refused.
     pub required_metadata_frontier: u64,
+    /// Newest metadata `FinalizeSession` op whose retirement debt a committed
+    /// payment covers.
     pub retirement_paid_through: u64,
     /// Offset counter the previous incarnation had proved durable.
     pub durable_offset: u64,
     /// Highest offset it had written, durable or not.
     pub write_offset: u64,
     pub(crate) offset_space: iggy_partition::OffsetSpace,
+    /// Stored offsets of consumers, as `(consumer id, offset)`.
     pub consumer_offsets: Vec<(u32, u64)>,
+    /// Stored offsets of consumer groups, as `(group id, offset)`.
     pub consumer_group_offsets: Vec<(u32, u64)>,
+    /// Durable offsets of external groups, as `(group id, offset)`.
     pub external_group_offsets: Vec<(u32, u64)>,
     pub(crate) emptied_at: u64,
     pub(crate) consumer_group_owners:
@@ -307,16 +348,20 @@ impl RetainedPartitionState {
 /// `send_messages` MUST only append to the partition journal (prepare phase),
 /// without committing/persisting to disk.
 pub trait Partition {
+    /// Stamp the batch of `message` with offsets and append it to the journal.
+    /// Returns the offset range the batch got.
     fn append_messages(
         &mut self,
         message: Message<PrepareHeader>,
     ) -> impl Future<Output = Result<AppendResult, IggyError>>;
 
+    /// The offset that `consumer` reads from, `None` when it has none.
     fn get_consumer_offset(&self, consumer: PollingConsumer) -> Option<u64> {
-        let _ = consumer;
+        let _: PollingConsumer = consumer;
         None
     }
 
+    /// The durable and write offsets of the partition.
     fn offsets(&self) -> PartitionOffsets {
         PartitionOffsets::default()
     }

@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Rust implementation of the Apache Iggy C++ bridge.
+
+#![expect(
+    clippy::struct_field_names,
+    clippy::vec_box,
+    clippy::too_many_arguments,
+    clippy::unnecessary_box_returns,
+    reason = "the C++ API owns opaque Rust objects in boxes and fixes these method signatures"
+)]
+
 mod client;
 mod consumer;
 mod identifier;
@@ -38,13 +48,22 @@ use producer::Producer;
 use reader::PartitionReader;
 use std::sync::LazyLock;
 
+#[expect(
+    clippy::expect_used,
+    reason = "bridge calls require a working process-wide Tokio runtime"
+)]
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap()
+        .expect("failed to initialize the C++ client runtime")
 });
 
+#[allow(
+    unsafe_code,
+    clippy::allow_attributes,
+    reason = "CXX generates unsafe ABI shims and its bridge parser does not accept expect"
+)]
 #[cxx::bridge(namespace = "iggy::ffi")]
 mod ffi {
     /// Local to one call. Read after a bridge exception; IDs remain exact u64 values.
@@ -188,6 +207,7 @@ mod ffi {
     enum GeoMode {
         Geo = 0,
         GeoTiered = 1,
+        GeoLink = 2,
     }
 
     /// The durations of a geo topic in microseconds, each overriding the
@@ -468,7 +488,6 @@ mod ffi {
         /// batch first. Empty for every other error: cxx has no `Option`, and
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
-        #[allow(clippy::vec_box)]
         skip: Vec<Box<Continuation>>,
         /// True for messages that a lost read committed and that the reader
         /// could not read again. The error is then `fetch_progress_uncertain`.
@@ -646,6 +665,25 @@ mod ffi {
     struct ClusterMetadata {
         name: String,
         nodes: Vec<ClusterNode>,
+    }
+
+    /// What tells one cluster apart from every other one, as the node of the
+    /// connection reports it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClusterIdentity {
+        /// `cluster.name` of the answering node.
+        name: String,
+        /// False when the node sets no `geo.origin`, and `geo_origin` is then
+        /// empty.
+        has_geo_origin: bool,
+        geo_origin: String,
+        /// False until the first metadata operation of the cluster committed,
+        /// and both halves are then zero.
+        has_cluster_uid: bool,
+        /// Low and high 64 bits of the cluster uid. Its text form is the high
+        /// half then the low half, each as 16 lowercase hex characters.
+        cluster_uid_lo: u64,
+        cluster_uid_hi: u64,
     }
 
     /// The transport of a client and the address of the metadata primary that
@@ -840,6 +878,9 @@ mod ffi {
         local_retention_age_value: u64,
         has_local_retention_size: bool,
         local_retention_size: String,
+        /// Set-only: a mode cannot be reset.
+        has_geo_mode: bool,
+        geo_mode: String,
         /// Set-only: none of the durations can be reset.
         geo_durations: GeoTopicDurations,
         /// Set-only, as the durations are.
@@ -1267,7 +1308,6 @@ mod ffi {
             group_id: Identifier,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        #[allow(clippy::too_many_arguments)]
         fn store_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1336,7 +1376,6 @@ mod ffi {
         /// FetchProgressUncertain (14010) and blocks the partition on this
         /// client: later polls of it fail with PartitionLaneBlocked (14009)
         /// until `abandon_operation` of the operation that the error names.
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1351,7 +1390,6 @@ mod ffi {
         /// Reads on from the continuation of a batch of the same partition.
         /// A continuation of another partition fails with InvalidCommand (3).
         #[cxx_name = "poll_messages"]
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages_from(
             self: &Client,
             stream_id: Identifier,
@@ -1390,7 +1428,6 @@ mod ffi {
 
         /// Starts a poll in the background, as `poll_messages` does, so the
         /// caller can wait for it in steps or cancel it.
-        #[allow(clippy::too_many_arguments)]
         fn start_poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1499,7 +1536,6 @@ mod ffi {
 
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
-        #[allow(clippy::too_many_arguments)]
         fn send_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1615,7 +1651,6 @@ mod ffi {
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<UsersPage>;
-        #[allow(clippy::too_many_arguments)]
         fn create_user(
             self: &Client,
             username: String,
@@ -1655,6 +1690,12 @@ mod ffi {
             self: &Client,
             error_info: &mut ErrorInfo,
         ) -> Result<ClusterMetadata>;
+        /// Reads the name, the geo origin and the cluster uid of the cluster
+        /// behind the connection. Any signed-in user may read them.
+        fn get_cluster_identity(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClusterIdentity>;
         /// Retires the geo origin of a datacenter that never returns. Needs
         /// root or the global manage_servers permission.
         fn retire_geo_origin(self: &Client, origin: &str, error_info: &mut ErrorInfo)

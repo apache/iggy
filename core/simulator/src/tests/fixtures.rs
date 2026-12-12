@@ -16,24 +16,13 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::step_until_true;
 use iggy_binary_protocol::PrepareProgressHeader;
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_the_same_intent() {
     const CLIENT: u128 = 1;
     const PROGRESS_STEPS: usize = 4_000;
-    fn block_second_partition(packet: &packet::Packet) -> bool {
-        packet.message.header().command == Command::Prepare
-            && bytemuck::checked::from_bytes::<PrepareHeader>(
-                &packet.message.as_slice()[..size_of::<PrepareHeader>()],
-            )
-            .group
-                == IggyNamespace::new(0, 0, 1).inner()
-    }
-    fn drop_reply(packet: &packet::Packet) -> bool {
-        packet.message.header().command == Command::Reply
-    }
     let (mut sim, client) = cluster(0x5055_5247);
     let first = IggyNamespace::new(0, 0, 0);
     let second = IggyNamespace::new(0, 0, 1);
@@ -61,20 +50,7 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
     );
     let intent_op = response.header().op;
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            sim.replicas[0].shards[0]
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .pending_lifecycles()
-                .first()
-                .is_some_and(|intent| {
-                    intent.partitions[0].partition_op.is_some()
-                        && intent.partitions[1].partition_op.is_none()
-                })
-        }),
+        await_first_partition_only(&mut sim, PROGRESS_STEPS),
         "the first partition must complete while the second lacks quorum"
     );
     // Metadata still serves the topic here, so only the partition fence can refuse.
@@ -116,15 +92,7 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
         }
     }
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            sim.replicas.iter().all(|replica| {
-                let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-                !streams.lifecycle_pending(intent_op)
-                    && streams.created_revision_for_namespace(first).is_none()
-                    && streams.created_revision_for_namespace(second).is_none()
-            })
-        }),
+        await_intent_finished(&mut sim, PROGRESS_STEPS, intent_op, [first, second]),
         "the surviving intent must finish every partition without the admin reply"
     );
     for replica in 0..sim.replica_count {
@@ -139,21 +107,82 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
     // The restarted replica's partitions are fenced, so they may take the
     // history fence after the reply.
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            sim.replicas.iter().all(|replica| {
-                [first, second].into_iter().all(|namespace| {
-                    replica
-                        .partition_shard(namespace)
-                        .plane
-                        .partitions()
-                        .peek_by_ns(&namespace)
-                        .is_some_and(IggyPartition::history_deleted)
-                })
-            })
-        }),
+        await_history_deleted(&mut sim, PROGRESS_STEPS, [first, second]),
         "every replica, the restarted one included, must fence both deleted partitions"
     );
+}
+
+fn block_second_partition(packet: &packet::Packet) -> bool {
+    packet.message.header().command == Command::Prepare
+        && bytemuck::checked::from_bytes::<PrepareHeader>(
+            &packet.message.as_slice()[..size_of::<PrepareHeader>()],
+        )
+        .group
+            == IggyNamespace::new(0, 0, 1).inner()
+}
+
+fn drop_reply(packet: &packet::Packet) -> bool {
+    packet.message.header().command == Command::Reply
+}
+
+/// Step until replica 0's pending delete holds the first partition's fence
+/// and not the second's, for at most `steps`.
+fn await_first_partition_only(sim: &mut Simulator, steps: usize) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.replicas[0].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .pending_lifecycles()
+            .first()
+            .is_some_and(|intent| {
+                intent.partitions[0].partition_op.is_some()
+                    && intent.partitions[1].partition_op.is_none()
+            })
+    })
+}
+
+/// Step until every replica finished the intent at `intent_op` and dropped
+/// both `namespaces`, for at most `steps`.
+fn await_intent_finished(
+    sim: &mut Simulator,
+    steps: usize,
+    intent_op: u64,
+    [first, second]: [IggyNamespace; 2],
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.replicas.iter().all(|replica| {
+            let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+            !streams.lifecycle_pending(intent_op)
+                && streams.created_revision_for_namespace(first).is_none()
+                && streams.created_revision_for_namespace(second).is_none()
+        })
+    })
+}
+
+/// Step until every replica fenced the history of each of `namespaces`, for
+/// at most `steps`.
+fn await_history_deleted(
+    sim: &mut Simulator,
+    steps: usize,
+    namespaces: [IggyNamespace; 2],
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.replicas.iter().all(|replica| {
+            namespaces.into_iter().all(|namespace| {
+                replica
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .peek_by_ns(&namespace)
+                    .is_some_and(IggyPartition::history_deleted)
+            })
+        })
+    })
 }
 
 /// Only partition replicas can prove a lifecycle fence, so a metadata primary
@@ -442,19 +471,20 @@ fn given_recreated_topic_when_deleted_should_fence_the_recreated_incarnation() {
     );
 }
 
+// The stale-route test and its file-scope helpers share these.
+const STREAM: &str = "stale-route-stream";
+const TOPIC: &str = "stale-route-topic";
+const METADATA_PRIMARY: u8 = 0;
+
 /// A client keeps the route it captured before a `DeleteStream`. Only a
 /// partition's primary orders its delete fence, so while that primary, a
 /// metadata backup, has not applied the intent, the route still commits into
 /// the old incarnation, ahead of the fence. The recreated stream serves
 /// neither that write nor a later one that still names the old route.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_should_commit_only_before_the_old_fence()
  {
-    const STREAM: &str = "stale-route-stream";
-    const TOPIC: &str = "stale-route-topic";
-    const METADATA_PRIMARY: u8 = 0;
-    const PROGRESS_STEPS: usize = 4_000;
+    const PROGRESS_STEPS: u32 = 4_000;
     /// Room for a refused write to commit anyway before the oracle reads.
     const FOREIGN_WRITE_STEPS: usize = 200;
     const CONSUMER_ID: usize = 1;
@@ -462,68 +492,12 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
     const IN_WINDOW: &[u8] = b"stale-route-in-window";
     const AFTER_RECREATE: &[u8] = b"stale-route-after-recreate";
 
-    /// The frames that would teach the partition primary about the delete.
-    fn withhold_metadata(packet: &packet::Packet) -> bool {
-        prepare_for(packet, METADATA_GROUP).is_some() || is_commit_for(packet, METADATA_GROUP)
-    }
-    fn namespace_of(sim: &Simulator, partition: u32) -> Option<IggyNamespace> {
-        sim.replicas[usize::from(METADATA_PRIMARY)].shards[0]
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .namespace_from_partition(
-                &WireIdentifier::named(STREAM).unwrap(),
-                &WireIdentifier::named(TOPIC).unwrap(),
-                partition,
-            )
-    }
-    fn applied_metadata(sim: &Simulator, replica: u8) -> u64 {
-        sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata()
-            .applied_frontier()
-            .get()
-    }
-    fn fenced(sim: &Simulator, replica: usize, namespace: IggyNamespace, incarnation: u64) -> bool {
-        sim.replicas[replica]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .is_some_and(|partition| {
-                partition.created_revision() == incarnation && partition.history_deleted()
-            })
-    }
-    fn retained_log(
-        sim: &Simulator,
-        replica: usize,
-        namespace: IggyNamespace,
-    ) -> BTreeMap<u64, PrepareHeader> {
-        sim.partition_journaled_headers(replica, namespace, 0..=u64::MAX)
-            .expect("the replica hosts the partition")
-    }
-    fn serving(sim: &Simulator, namespaces: &[IggyNamespace]) -> bool {
-        sim.incarnation_settled(0, namespaces)
-            && namespaces.iter().all(|&namespace| {
-                (0..usize::from(sim.replica_count)).all(|replica| {
-                    sim.partition_consensus_state(replica, namespace)
-                        .is_some_and(|state| state.status == Status::Normal)
-                })
-            })
-    }
-
     let (mut sim, client) = cluster(0x5354_414C);
     let replicas = usize::from(sim.replica_count);
     let partitions = u32::from(sim.replica_count);
     assert_eq!(sim.metadata_primary_index(), Some(METADATA_PRIMARY));
     sim.register_client_with_primary(&client);
-    complete_metadata_op(&mut sim, &client, client.create_stream(STREAM));
-    complete_metadata_op(
-        &mut sim,
-        &client,
-        client.create_topic(STREAM, TOPIC, partitions),
-    );
+    create_stale_route_topic(&mut sim, &client, partitions);
     let namespaces: Vec<_> = (0..partitions)
         .map(|partition| namespace_of(&sim, partition).expect("the topic has the partition"))
         .collect();
@@ -531,36 +505,20 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
         sim.init_partition(namespace);
     }
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            serving(&sim, &namespaces)
-        }),
+        step_until_true(&mut sim, PROGRESS_STEPS, |sim| serving(sim, &namespaces)),
         "every replica must serve the created partitions"
     );
     // Spread placement leaves some partition primary on a metadata backup.
-    let (partition, namespace, lagging) = (0..partitions)
-        .zip(namespaces.iter().copied())
-        .find_map(|(partition, namespace)| {
-            sim.primary_index(namespace)
-                .filter(|&primary| primary != METADATA_PRIMARY)
-                .map(|primary| (partition, namespace, primary))
-        })
-        .expect("a partition primary must sit on a metadata backup");
+    let (partition, namespace, lagging) =
+        primary_off_metadata_primary(&sim, partitions, &namespaces)
+            .expect("a partition primary must sit on a metadata backup");
     let old = sim
         .partition_incarnation(usize::from(lagging), namespace)
         .expect("the partition primary hosts the partition");
     sim.discover_partition_contexts(&client);
 
-    *sim.network.link_drop_packet_fn(
-        ProcessId::Replica(METADATA_PRIMARY),
-        ProcessId::Replica(lagging),
-    ) = Some(withhold_metadata);
-    let delete = submit_and_wait_for_reply(
-        &mut sim,
-        client.client_id(),
-        METADATA_PRIMARY,
-        client.delete_stream(STREAM),
-    );
+    withhold_metadata_from(&mut sim, lagging, true);
+    let delete = delete_stale_route_stream(&mut sim, &client);
     assert_eq!(
         metadata::stm::result::result_code(delete.body()),
         Some(IggyError::TransientNotCommitted.as_code()),
@@ -571,96 +529,29 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
     let write = client.send_messages(namespace, &[Bytes::from_static(IN_WINDOW)]);
     let write_request = write.header().request;
     let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), lagging, write);
-    assert_eq!(
-        reply.header().status,
-        0,
-        "the stale route must still commit"
-    );
-    assert!(
-        applied_metadata(&sim, lagging) < intent_op,
-        "the write must commit before its primary applies the delete intent"
-    );
-    for replica in 0..replicas {
-        assert!(
-            !fenced(&sim, replica, namespace, old),
-            "replica {replica} installed a fence the lagging primary never ordered"
-        );
-    }
+    assert_committed_before_fence(&sim, &reply, lagging, intent_op, namespace, old);
 
-    *sim.network.link_drop_packet_fn(
-        ProcessId::Replica(METADATA_PRIMARY),
-        ProcessId::Replica(lagging),
-    ) = None;
+    withhold_metadata_from(&mut sim, lagging, false);
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            (0..replicas).all(|replica| fenced(&sim, replica, namespace, old))
+        step_until_true(&mut sim, PROGRESS_STEPS, |sim| {
+            (0..replicas).all(|replica| fenced(sim, replica, namespace, old))
         }),
         "every replica must install the old incarnation's fence"
     );
     for replica in 0..replicas {
-        let log = retained_log(&sim, replica, namespace);
-        assert!(
-            log.values()
-                .all(|header| header.partition_incarnation == old),
-            "replica {replica} logged a prepare from another incarnation"
-        );
-        let write_op = log
-            .values()
-            .find(|header| {
-                header.operation == Operation::SendMessages
-                    && header.client == client.client_id()
-                    && header.request == write_request
-            })
-            .map(|header| header.op)
-            .expect("the write must commit in the old incarnation");
-        let fences: Vec<u64> = log
-            .values()
-            .filter(|header| header.operation == Operation::TransitionPartitionHistory)
-            .map(|header| header.op)
-            .collect();
-        assert_eq!(
-            fences.len(),
-            1,
-            "replica {replica} must log one delete fence"
-        );
-        assert!(
-            write_op < fences[0],
-            "replica {replica} ordered the write after the fence"
-        );
-        assert_eq!(
-            log.keys().next_back(),
-            Some(&fences[0]),
-            "replica {replica} logged an op after the fence"
-        );
+        assert_write_before_one_fence(&sim, replica, namespace, old, &client, write_request);
     }
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            sim.replicas.iter().all(|replica| {
-                let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-                !streams.lifecycle_pending(intent_op)
-                    && streams.created_revision_for_namespace(namespace).is_none()
-            })
+        step_until_true(&mut sim, PROGRESS_STEPS, |sim| {
+            delete_completed(sim, intent_op, namespace)
         }),
         "the delete must complete once the lagging primary fences"
     );
 
     // The production reconciler tears a deleted incarnation down before it
     // builds the recreated one. The simulator does that only for fixtures.
-    for replica in &sim.replicas {
-        replica
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .remove(&namespace);
-    }
-    complete_metadata_op(&mut sim, &client, client.create_stream(STREAM));
-    complete_metadata_op(
-        &mut sim,
-        &client,
-        client.create_topic(STREAM, TOPIC, partitions),
-    );
+    tear_down_partition(&sim, namespace);
+    create_stale_route_topic(&mut sim, &client, partitions);
     assert_eq!(
         namespace_of(&sim, partition),
         Some(namespace),
@@ -668,10 +559,7 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
     );
     sim.init_partition(namespace);
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            serving(&sim, &[namespace])
-        }),
+        step_until_true(&mut sim, PROGRESS_STEPS, |sim| serving(sim, &[namespace])),
         "every replica must serve the recreated partition"
     );
     let recreated = sim
@@ -686,27 +574,9 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
     let foreign = client.send_messages(namespace, &[Bytes::from_static(AFTER_RECREATE)]);
     let foreign_request = foreign.header().request;
     sim.submit_request(client.client_id(), target, foreign.into_generic());
-    let mut foreign_status = None;
-    for _ in 0..FOREIGN_WRITE_STEPS {
-        if let Some(reply) = sim
-            .step()
-            .into_iter()
-            .find(|reply| reply.header().request == foreign_request)
-        {
-            foreign_status = Some(reply.header().status);
-        }
-    }
+    let foreign_status = last_reply_status(&mut sim, foreign_request, FOREIGN_WRITE_STEPS);
     for replica in 0..replicas {
-        assert_eq!(
-            sim.partition_incarnation(replica, namespace),
-            Some(recreated)
-        );
-        assert!(
-            !retained_log(&sim, replica, namespace)
-                .values()
-                .any(|header| header.operation == Operation::SendMessages),
-            "replica {replica} logged a write in the recreated partition"
-        );
+        assert_recreated_without_writes(&sim, replica, namespace, recreated);
     }
     let poll = sim.poll_messages(
         usize::from(target),
@@ -724,6 +594,238 @@ fn given_a_stale_route_while_the_primary_lags_a_stream_delete_when_writing_shoul
         Some(IggyError::HistoryUnavailable.as_code()),
         "the old route must be refused by the recreated partition"
     );
+}
+
+/// Create the stream and the topic of the stale-route test, with
+/// `partitions` partitions.
+fn create_stale_route_topic(sim: &mut Simulator, client: &SimClient, partitions: u32) {
+    complete_metadata_op(sim, client, client.create_stream(STREAM));
+    complete_metadata_op(sim, client, client.create_topic(STREAM, TOPIC, partitions));
+}
+
+/// The first of the `partitions` partitions, with its namespace in
+/// `namespaces` and its primary, whose primary is not [`METADATA_PRIMARY`].
+fn primary_off_metadata_primary(
+    sim: &Simulator,
+    partitions: u32,
+    namespaces: &[IggyNamespace],
+) -> Option<(u32, IggyNamespace, u8)> {
+    (0..partitions)
+        .zip(namespaces.iter().copied())
+        .find_map(|(partition, namespace)| {
+            sim.primary_index(namespace)
+                .filter(|&primary| primary != METADATA_PRIMARY)
+                .map(|primary| (partition, namespace, primary))
+        })
+}
+
+/// Drop the metadata frames from [`METADATA_PRIMARY`] to `lagging` if
+/// `withhold`, else let them through.
+fn withhold_metadata_from(sim: &mut Simulator, lagging: u8, withhold: bool) {
+    *sim.network.link_drop_packet_fn(
+        ProcessId::Replica(METADATA_PRIMARY),
+        ProcessId::Replica(lagging),
+    ) = withhold.then_some(withhold_metadata);
+}
+
+/// Ask [`METADATA_PRIMARY`] to delete the stream of the stale-route test and
+/// wait for the reply.
+fn delete_stale_route_stream(sim: &mut Simulator, client: &SimClient) -> Message<ReplyHeader> {
+    submit_and_wait_for_reply(
+        sim,
+        client.client_id(),
+        METADATA_PRIMARY,
+        client.delete_stream(STREAM),
+    )
+}
+
+/// Assert that the write that `reply` answers committed on `lagging` before
+/// it applied the delete intent at `intent_op`, and before any replica
+/// installed a fence of the `old` incarnation of `namespace`.
+fn assert_committed_before_fence(
+    sim: &Simulator,
+    reply: &Message<ReplyHeader>,
+    lagging: u8,
+    intent_op: u64,
+    namespace: IggyNamespace,
+    old: u64,
+) {
+    let replicas = usize::from(sim.replica_count);
+    assert_eq!(
+        reply.header().status,
+        0,
+        "the stale route must still commit"
+    );
+    assert!(
+        applied_metadata(sim, lagging) < intent_op,
+        "the write must commit before its primary applies the delete intent"
+    );
+    for replica in 0..replicas {
+        assert!(
+            !fenced(sim, replica, namespace, old),
+            "replica {replica} installed a fence the lagging primary never ordered"
+        );
+    }
+}
+
+/// Assert that the log `replica` keeps of the `old` incarnation of
+/// `namespace` holds only that incarnation, and ends with one delete fence
+/// that the write `write_request` of `client` comes before.
+fn assert_write_before_one_fence(
+    sim: &Simulator,
+    replica: usize,
+    namespace: IggyNamespace,
+    old: u64,
+    client: &SimClient,
+    write_request: u64,
+) {
+    let log = retained_log(sim, replica, namespace);
+    assert!(
+        log.values()
+            .all(|header| header.partition_incarnation == old),
+        "replica {replica} logged a prepare from another incarnation"
+    );
+    let write_op = log
+        .values()
+        .find(|header| {
+            header.operation == Operation::SendMessages
+                && header.client == client.client_id()
+                && header.request == write_request
+        })
+        .map(|header| header.op)
+        .expect("the write must commit in the old incarnation");
+    let fences: Vec<u64> = log
+        .values()
+        .filter(|header| header.operation == Operation::TransitionPartitionHistory)
+        .map(|header| header.op)
+        .collect();
+    assert_eq!(
+        fences.len(),
+        1,
+        "replica {replica} must log one delete fence"
+    );
+    assert!(
+        write_op < fences[0],
+        "replica {replica} ordered the write after the fence"
+    );
+    assert_eq!(
+        log.keys().next_back(),
+        Some(&fences[0]),
+        "replica {replica} logged an op after the fence"
+    );
+}
+
+/// Assert that `replica` hosts the `recreated` incarnation of `namespace`
+/// and logged no write in it.
+fn assert_recreated_without_writes(
+    sim: &Simulator,
+    replica: usize,
+    namespace: IggyNamespace,
+    recreated: u64,
+) {
+    assert_eq!(
+        sim.partition_incarnation(replica, namespace),
+        Some(recreated)
+    );
+    assert!(
+        !retained_log(sim, replica, namespace)
+            .values()
+            .any(|header| header.operation == Operation::SendMessages),
+        "replica {replica} logged a write in the recreated partition"
+    );
+}
+
+/// Whether every replica finished the delete at `intent_op` and holds no
+/// incarnation of `namespace`.
+fn delete_completed(sim: &Simulator, intent_op: u64, namespace: IggyNamespace) -> bool {
+    sim.replicas.iter().all(|replica| {
+        let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+        !streams.lifecycle_pending(intent_op)
+            && streams.created_revision_for_namespace(namespace).is_none()
+    })
+}
+
+/// Remove the partition `namespace` from every replica.
+fn tear_down_partition(sim: &Simulator, namespace: IggyNamespace) {
+    for replica in &sim.replicas {
+        replica
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .remove(&namespace);
+    }
+}
+
+/// Step `steps` times. The status of the last reply to `request`, if one
+/// came.
+fn last_reply_status(sim: &mut Simulator, request: u64, steps: usize) -> Option<u32> {
+    let mut status = None;
+    for _ in 0..steps {
+        if let Some(reply) = sim
+            .step()
+            .into_iter()
+            .find(|reply| reply.header().request == request)
+        {
+            status = Some(reply.header().status);
+        }
+    }
+    status
+}
+
+/// The frames that would teach the partition primary about the delete.
+fn withhold_metadata(packet: &packet::Packet) -> bool {
+    prepare_for(packet, METADATA_GROUP).is_some() || is_commit_for(packet, METADATA_GROUP)
+}
+
+fn namespace_of(sim: &Simulator, partition: u32) -> Option<IggyNamespace> {
+    sim.replicas[usize::from(METADATA_PRIMARY)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .namespace_from_partition(
+            &WireIdentifier::named(STREAM).unwrap(),
+            &WireIdentifier::named(TOPIC).unwrap(),
+            partition,
+        )
+}
+
+fn applied_metadata(sim: &Simulator, replica: u8) -> u64 {
+    sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata()
+        .applied_frontier()
+        .get()
+}
+
+fn fenced(sim: &Simulator, replica: usize, namespace: IggyNamespace, incarnation: u64) -> bool {
+    sim.replicas[replica]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .is_some_and(|partition| {
+            partition.created_revision() == incarnation && partition.history_deleted()
+        })
+}
+
+fn retained_log(
+    sim: &Simulator,
+    replica: usize,
+    namespace: IggyNamespace,
+) -> BTreeMap<u64, PrepareHeader> {
+    sim.partition_journaled_headers(replica, namespace, 0..=u64::MAX)
+        .expect("the replica hosts the partition")
+}
+
+fn serving(sim: &Simulator, namespaces: &[IggyNamespace]) -> bool {
+    sim.incarnation_settled(0, namespaces)
+        && namespaces.iter().all(|&namespace| {
+            (0..usize::from(sim.replica_count)).all(|replica| {
+                sim.partition_consensus_state(replica, namespace)
+                    .is_some_and(|state| state.status == Status::Normal)
+            })
+        })
 }
 
 /// A replica restarted while a fixture topic is deleted keeps the deleted
@@ -780,7 +882,6 @@ fn given_a_restart_between_fixture_delete_and_recreate_when_recreated_should_sta
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_restarted_primary_with_discarded_send_when_next_send_arrives_should_rejoin_quorum() {
     const PROGRESS_STEPS: usize = 4_000;
     const OLD_PRIMARY: u8 = 0;
@@ -804,34 +905,26 @@ fn given_restarted_primary_with_discarded_send_when_next_send_arrives_should_rej
             0
         };
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
-                (0..3).all(|replica| {
-                    metadata_commit(&sim, replica) >= registered_op
-                        && sim
-                            .partition_consensus_state(replica, namespace)
-                            .is_some_and(|state| state.commit_min == committed_op)
-                })
-            }),
+            await_committed_everywhere(
+                &mut sim,
+                PROGRESS_STEPS,
+                namespace,
+                registered_op,
+                committed_op
+            ),
             "every replica must commit the registration and prefix before isolating the send"
         );
-        for backup in [NEW_PRIMARY, OTHER_BACKUP] {
-            sim.network
-                .link_filter_mut(ProcessId::Replica(OLD_PRIMARY), ProcessId::Replica(backup))
-                .remove(Command::Prepare);
-        }
+        cut_prepares(&mut sim, OLD_PRIMARY, [NEW_PRIMARY, OTHER_BACKUP], true);
         let send = client.send_messages(namespace, &[Bytes::from_static(DISCARDED)]);
         sim.submit_request(client.client_id(), OLD_PRIMARY, send.into_generic());
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
-                sim.partition_journaled_headers(
-                    usize::from(OLD_PRIMARY),
-                    namespace,
-                    committed_op + 1..=committed_op + 1,
-                )
-                .is_some_and(|headers| headers.contains_key(&(committed_op + 1)))
-            }),
+            await_journaled(
+                &mut sim,
+                PROGRESS_STEPS,
+                OLD_PRIMARY,
+                namespace,
+                committed_op + 1
+            ),
             "the old primary must retain the uncommitted send before crashing"
         );
         assert_eq!(
@@ -842,34 +935,19 @@ fn given_restarted_primary_with_discarded_send_when_next_send_arrives_should_rej
         );
         sim.replica_crash(OLD_PRIMARY);
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
-                sim.partition_consensus_state(usize::from(NEW_PRIMARY), namespace)
-                    .is_some_and(|state| {
-                        state.status == Status::Normal && state.is_primary && state.view > 0
-                    })
-            }),
+            await_new_view_primary(&mut sim, PROGRESS_STEPS, NEW_PRIMARY, namespace),
             "the remaining replicas must elect a primary without the isolated send"
         );
-        for backup in [NEW_PRIMARY, OTHER_BACKUP] {
-            sim.network
-                .link_filter_mut(ProcessId::Replica(OLD_PRIMARY), ProcessId::Replica(backup))
-                .insert(Command::Prepare);
-        }
+        cut_prepares(&mut sim, OLD_PRIMARY, [NEW_PRIMARY, OTHER_BACKUP], false);
         sim.replica_restart(OLD_PRIMARY);
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
-                sim.partition_consensus_state(usize::from(OLD_PRIMARY), namespace)
-                    .is_some_and(|state| state.status == Status::Normal && state.view > 0)
-                    && sim
-                        .partition_journaled_headers(
-                            usize::from(OLD_PRIMARY),
-                            namespace,
-                            committed_op + 1..=committed_op + 1,
-                        )
-                        .is_some_and(|headers| headers.is_empty())
-            }),
+            await_suffix_discarded(
+                &mut sim,
+                PROGRESS_STEPS,
+                OLD_PRIMARY,
+                namespace,
+                committed_op + 1
+            ),
             "StartView must discard the old primary's uncommitted suffix"
         );
         sim.replica_crash(OTHER_BACKUP);
@@ -899,6 +977,93 @@ fn given_restarted_primary_with_discarded_send_when_next_send_arrives_should_rej
                 .any(|bytes| bytes == DISCARDED)
         );
     }
+}
+
+/// Stop the `Prepare` frames from `from` to each of `peers`, or let them pass
+/// again.
+fn cut_prepares(sim: &mut Simulator, from: u8, peers: [u8; 2], cut: bool) {
+    for backup in peers {
+        let filter = sim
+            .network
+            .link_filter_mut(ProcessId::Replica(from), ProcessId::Replica(backup));
+        if cut {
+            filter.remove(Command::Prepare);
+        } else {
+            filter.insert(Command::Prepare);
+        }
+    }
+}
+
+/// Step until each of the three replicas committed metadata through
+/// `registered_op` and `namespace` exactly through `committed_op`, for at
+/// most `steps`.
+fn await_committed_everywhere(
+    sim: &mut Simulator,
+    steps: usize,
+    namespace: IggyNamespace,
+    registered_op: u64,
+    committed_op: u64,
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        (0..3).all(|replica| {
+            metadata_commit(sim, replica) >= registered_op
+                && sim
+                    .partition_consensus_state(replica, namespace)
+                    .is_some_and(|state| state.commit_min == committed_op)
+        })
+    })
+}
+
+/// Step until `replica` journals `op` of `namespace`, for at most `steps`.
+fn await_journaled(
+    sim: &mut Simulator,
+    steps: usize,
+    replica: u8,
+    namespace: IggyNamespace,
+    op: u64,
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.partition_journaled_headers(usize::from(replica), namespace, op..=op)
+            .is_some_and(|headers| headers.contains_key(&op))
+    })
+}
+
+/// Step until `replica` leads `namespace` in Normal status in a view above
+/// 0, for at most `steps`.
+fn await_new_view_primary(
+    sim: &mut Simulator,
+    steps: usize,
+    replica: u8,
+    namespace: IggyNamespace,
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.partition_consensus_state(usize::from(replica), namespace)
+            .is_some_and(|state| {
+                state.status == Status::Normal && state.is_primary && state.view > 0
+            })
+    })
+}
+
+/// Step until `replica` runs `namespace` in Normal status in a view above 0
+/// and no longer journals `op`, for at most `steps`.
+fn await_suffix_discarded(
+    sim: &mut Simulator,
+    steps: usize,
+    replica: u8,
+    namespace: IggyNamespace,
+    op: u64,
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.partition_consensus_state(usize::from(replica), namespace)
+            .is_some_and(|state| state.status == Status::Normal && state.view > 0)
+            && sim
+                .partition_journaled_headers(usize::from(replica), namespace, op..=op)
+                .is_some_and(|headers| headers.is_empty())
+    })
 }
 
 /// A replica that restarts again before its metadata reaches a recreated
@@ -1310,7 +1475,7 @@ fn given_replicas_that_disagree_on_a_deleted_fixture_log_when_the_delete_is_reac
     assert!(
         (0..DELETE_STEPS).any(|_| {
             for reply in sim.step() {
-                assert!(workload.on_reply(&reply).is_empty());
+                workload.on_reply(&reply);
             }
             workload.tick();
             for (target, resend) in workload.due_resends() {

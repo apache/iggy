@@ -29,6 +29,10 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen, hash)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Python exposes these three identifier names"
+)]
 pub struct CacheMetricsKey {
     /// The unique identifier (numeric) of the stream.
     #[pyo3(get)]
@@ -55,7 +59,7 @@ impl From<&RustCacheMetricsKey> for CacheMetricsKey {
 #[pymethods]
 impl CacheMetricsKey {
     #[new]
-    fn new(stream_id: u32, topic_id: u32, partition_id: u32) -> Self {
+    const fn new(stream_id: u32, topic_id: u32, partition_id: u32) -> Self {
         Self {
             stream_id,
             topic_id,
@@ -129,7 +133,7 @@ impl From<RustStats> for Stats {
 impl Stats {
     /// The unique identifier of the server process.
     #[getter]
-    pub fn process_id(&self) -> u32 {
+    pub const fn process_id(&self) -> u32 {
         self.inner.process_id
     }
 
@@ -140,7 +144,7 @@ impl Stats {
     /// Measured as a delta since the previous `get_stats` served by the same
     /// server shard, so the first sample a shard serves is 0.
     #[getter]
-    pub fn cpu_usage(&self) -> f32 {
+    pub const fn cpu_usage(&self) -> f32 {
         self.inner.cpu_usage
     }
 
@@ -151,13 +155,13 @@ impl Stats {
     /// Same per-shard delta sampling as `cpu_usage`: the first sample a shard
     /// serves is 0.
     #[getter]
-    pub fn total_cpu_usage(&self) -> f32 {
+    pub const fn total_cpu_usage(&self) -> f32 {
         self.inner.total_cpu_usage
     }
 
     /// The memory usage of the server process, in bytes.
     #[getter]
-    pub fn memory_usage(&self) -> u64 {
+    pub const fn memory_usage(&self) -> u64 {
         self.inner.memory_usage.as_bytes_u64()
     }
 
@@ -165,14 +169,14 @@ impl Stats {
     /// limit when the server runs inside a memory-capped cgroup (container,
     /// systemd slice).
     #[getter]
-    pub fn total_memory(&self) -> u64 {
+    pub const fn total_memory(&self) -> u64 {
         self.inner.total_memory.as_bytes_u64()
     }
 
     /// The available memory of the system, in bytes, scoped to the cgroup
     /// limit when one applies.
     #[getter]
-    pub fn available_memory(&self) -> u64 {
+    pub const fn available_memory(&self) -> u64 {
         self.inner.available_memory.as_bytes_u64()
     }
 
@@ -192,61 +196,61 @@ impl Stats {
 
     /// The total number of bytes read.
     #[getter]
-    pub fn read_bytes(&self) -> u64 {
+    pub const fn read_bytes(&self) -> u64 {
         self.inner.read_bytes.as_bytes_u64()
     }
 
     /// The total number of bytes written.
     #[getter]
-    pub fn written_bytes(&self) -> u64 {
+    pub const fn written_bytes(&self) -> u64 {
         self.inner.written_bytes.as_bytes_u64()
     }
 
     /// The total size of the messages, in bytes.
     #[getter]
-    pub fn messages_size_bytes(&self) -> u64 {
+    pub const fn messages_size_bytes(&self) -> u64 {
         self.inner.messages_size_bytes.as_bytes_u64()
     }
 
     /// The total number of streams.
     #[getter]
-    pub fn streams_count(&self) -> u32 {
+    pub const fn streams_count(&self) -> u32 {
         self.inner.streams_count
     }
 
     /// The total number of topics.
     #[getter]
-    pub fn topics_count(&self) -> u32 {
+    pub const fn topics_count(&self) -> u32 {
         self.inner.topics_count
     }
 
     /// The total number of partitions.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
     /// The total number of segments.
     #[getter]
-    pub fn segments_count(&self) -> u32 {
+    pub const fn segments_count(&self) -> u32 {
         self.inner.segments_count
     }
 
     /// The total number of messages.
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     /// The total number of connected clients.
     #[getter]
-    pub fn clients_count(&self) -> u32 {
+    pub const fn clients_count(&self) -> u32 {
         self.inner.clients_count
     }
 
     /// The total number of consumer groups.
     #[getter]
-    pub fn consumer_groups_count(&self) -> u32 {
+    pub const fn consumer_groups_count(&self) -> u32 {
         self.inner.consumer_groups_count
     }
 
@@ -284,7 +288,7 @@ impl Stats {
     /// E.g. 1.2.3 -> 1002003 (major * 1000000 + minor * 1000 + patch).
     #[getter]
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
-    pub fn iggy_server_semver(&self) -> Option<u32> {
+    pub const fn iggy_server_semver(&self) -> Option<u32> {
         self.inner.iggy_server_semver
     }
 
@@ -305,7 +309,7 @@ impl Stats {
 
     /// The number of threads in the server process.
     #[getter]
-    pub fn threads_count(&self) -> u32 {
+    pub const fn threads_count(&self) -> u32 {
         self.inner.threads_count
     }
 
@@ -314,7 +318,7 @@ impl Stats {
     /// 0 when the server does not know its data directory or the disk probe
     /// fails.
     #[getter]
-    pub fn free_disk_space(&self) -> u64 {
+    pub const fn free_disk_space(&self) -> u64 {
         self.inner.free_disk_space.as_bytes_u64()
     }
 
@@ -323,7 +327,7 @@ impl Stats {
     /// 0 when the server does not know its data directory or the disk probe
     /// fails.
     #[getter]
-    pub fn total_disk_space(&self) -> u64 {
+    pub const fn total_disk_space(&self) -> u64 {
         self.inner.total_disk_space.as_bytes_u64()
     }
 
@@ -333,7 +337,7 @@ impl Stats {
     /// (Linux before 6.2, macOS), the server scans at least every 10 seconds,
     /// so the count can be 10 seconds old.
     #[getter]
-    pub fn open_files_count(&self) -> u64 {
+    pub const fn open_files_count(&self) -> u64 {
         self.inner.open_files_count
     }
 
@@ -341,7 +345,7 @@ impl Stats {
     ///
     /// 0 when unknown.
     #[getter]
-    pub fn open_files_limit(&self) -> u64 {
+    pub const fn open_files_limit(&self) -> u64 {
         self.inner.open_files_limit
     }
 

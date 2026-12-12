@@ -89,6 +89,8 @@ const BROKER_MIN_INSYNC_REPLICAS_DOC: &str = "The majority of default.replicatio
 const BROKER_MESSAGE_MAX_BYTES_DOC: &str = "The largest record batch that this gateway takes.";
 const RETENTION_BYTES_DEFAULT_DOC: &str = "retention.bytes of each topic the gateway creates without one. Set by \
      IGGY_KAFKA_TOPIC_RETENTION_BYTES.";
+const NUM_PARTITIONS_DOC: &str = "The partitions of each topic the gateway creates without a count, by auto topic \
+     creation or by a CreateTopics that sends -1. Set by IGGY_KAFKA_TOPIC_PARTITIONS.";
 
 /// Kafka's `max.message.bytes` and `message.max.bytes` default: 1 MiB plus the batch log
 /// overhead.
@@ -456,7 +458,11 @@ impl TopicKey {
                 ConfigValue::Long(level) if !(1..=9).contains(level) && *level != -1 => Err(
                     Refusal::value(shown(), "Value must be between 1 and 9 or equal to -1"),
                 ),
-                _ => Ok(()),
+                ConfigValue::Boolean(_)
+                | ConfigValue::String(_)
+                | ConfigValue::Long(_)
+                | ConfigValue::Double(_)
+                | ConfigValue::List(_) => Ok(()),
             },
             Rule::OneOf(allowed) => match value {
                 ConfigValue::String(text) if !allowed.contains(&text.as_str()) => {
@@ -465,7 +471,11 @@ impl TopicKey {
                         format!("String must be one of: {}", allowed.join(", ")),
                     ))
                 }
-                _ => Ok(()),
+                ConfigValue::Boolean(_)
+                | ConfigValue::String(_)
+                | ConfigValue::Long(_)
+                | ConfigValue::Double(_)
+                | ConfigValue::List(_) => Ok(()),
             },
             Rule::ListOf(allowed) => {
                 let ConfigValue::List(items) = value else {
@@ -539,7 +549,7 @@ fn range(value: &ConfigValue, min: Option<i32>, max: Option<i32>) -> Result<(), 
         ConfigValue::Double(number) => number
             .partial_cmp(&f64::from(bound))
             .unwrap_or(Ordering::Equal),
-        _ => Ordering::Equal,
+        ConfigValue::Boolean(_) | ConfigValue::String(_) | ConfigValue::List(_) => Ordering::Equal,
     };
     if let Some(min) = min
         && compare(min).is_lt()
@@ -1017,10 +1027,11 @@ fn all_broker_entries(context: &BrokerContext<'_>) -> Vec<ConfigEntry> {
             source: CONFIG_SOURCE_STATIC_BROKER,
             ..broker_entry("node.id", ConfigType::Int, &node_id)
         },
-        broker_entry(
-            "num.partitions",
-            ConfigType::Int,
+        configured_entry(
+            ("num.partitions", ConfigType::Int),
+            defaults.partitions.map(|count| count.to_string()),
             &DEFAULT_TOPIC_PARTITIONS.to_string(),
+            NUM_PARTITIONS_DOC,
         ),
         broker_entry(
             "unclean.leader.election.enable",
@@ -1074,6 +1085,10 @@ fn distinct(names: &[StrBytes]) -> impl Iterator<Item = &str> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use iggy::prelude::{Durability, IggyByteSize, IggyExpiry, MaxTopicSize, TopicType};
 
@@ -1635,6 +1650,9 @@ mod tests {
         let factor = value_of(&entries, "default.replication.factor").expect("reported");
         assert_eq!(factor.value.as_deref(), Some("3"));
         assert_eq!(factor.source, CONFIG_SOURCE_STATIC_BROKER);
+        let partitions = value_of(&entries, "num.partitions").expect("reported");
+        assert_eq!(partitions.value.as_deref(), Some("1"));
+        assert_eq!(partitions.source, CONFIG_SOURCE_DEFAULT);
 
         let asked = [
             StrBytes::from_static_str(MIN_INSYNC_REPLICAS),
@@ -1664,5 +1682,27 @@ mod tests {
         let min_isr = value_of(&entries, MIN_INSYNC_REPLICAS).expect("reported");
         assert_eq!(min_isr.value.as_deref(), Some("1"));
         assert_eq!(min_isr.source, CONFIG_SOURCE_DEFAULT);
+    }
+
+    /// A client reads `num.partitions` to learn the count a topic gets before it exists, so the
+    /// entry must be the count that auto topic creation and a `CreateTopics` with -1 use.
+    #[test]
+    fn given_configured_topic_partitions_should_report_them_as_num_partitions() {
+        let defaults = TopicDefaults {
+            partitions: Some(48),
+            ..TopicDefaults::default()
+        };
+        for auto_create_topics in [false, true] {
+            let context = BrokerContext {
+                node_id: 1,
+                auto_create_topics,
+                config: context(&defaults),
+            };
+            let entries = broker_entries(&context, None);
+            let partitions = value_of(&entries, "num.partitions").expect("reported");
+            assert_eq!(partitions.value.as_deref(), Some("48"));
+            assert_eq!(partitions.source, CONFIG_SOURCE_STATIC_BROKER);
+            assert!(partitions.read_only);
+        }
     }
 }

@@ -158,3 +158,21 @@ describe('CommandAPI.cluster.retireGeoOrigin', () => {
     assert.equal(await new SimpleClient(raw).cluster.retireGeoOrigin({ origin: 'dc-a' }), true);
   });
 });
+
+describe('CommandAPI.cluster.getClusterIdentity', () => {
+  it('sends an empty request under code 19 and reads the identity', async () => {
+    const reply = Buffer.concat([Buffer.from('0100000063020000006463010201', 'hex'), Buffer.alloc(14)]);
+    const raw = mockRawClient();
+    raw.sendCommand = async (code, payload, options) => {
+      assert.equal(code, COMMAND_CODE.GetClusterIdentity);
+      assert.equal(payload.length, 0);
+      assert.equal(options, undefined);
+      return { status: 0, length: reply.length, data: reply };
+    };
+
+    assert.deepEqual(
+      await new SimpleClient(raw).cluster.getClusterIdentity(),
+      { name: 'c', geoOrigin: 'dc', clusterUid: 0x0102n }
+    );
+  });
+});

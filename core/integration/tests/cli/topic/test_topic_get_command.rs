@@ -53,7 +53,7 @@ struct TestTopicGetCmd {
 }
 
 impl TestTopicGetCmd {
-    fn new(
+    const fn new(
         stream_name: String,
         topic_name: String,
         using_stream_id: TestStreamId,
@@ -75,7 +75,7 @@ impl TestTopicGetCmd {
         }
     }
 
-    fn with_topic_options(
+    const fn with_topic_options(
         mut self,
         partitions_count: u32,
         durability: Durability,
@@ -415,13 +415,12 @@ pub async fn should_report_missing_topic() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["topic", "get", "--help"],
-            format!(
-                r#"Get topic detail for given topic ID and stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["topic", "get", "--help"],
+        format!(
+            r"Get topic detail for given topic ID and stream ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -454,22 +453,21 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "get", "-h"],
             format!(
-                r#"Get topic detail for given topic ID and stream ID
+                r"Get topic detail for given topic ID and stream ID
 
 {USAGE_PREFIX} topic get [OPTIONS] <STREAM_ID> <TOPIC_ID>
 
@@ -480,10 +478,10 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format (table or json) [default: table] [possible values: table, json]
   -h, --help             Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]

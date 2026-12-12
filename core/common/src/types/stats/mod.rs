@@ -104,6 +104,9 @@ pub struct CacheMetricsKey {
 }
 
 impl CacheMetricsKey {
+    /// The key as `stream-topic-partition` text, the form that a JSON map key
+    /// takes.
+    #[must_use]
     pub fn to_string_key(&self) -> String {
         format!("{}-{}-{}", self.stream_id, self.topic_id, self.partition_id)
     }
@@ -121,7 +124,7 @@ pub struct CacheMetrics {
 }
 
 mod cache_metrics_serializer {
-    use super::*;
+    use super::{CacheMetrics, CacheMetricsKey, Serialize};
     use serde::{Deserialize, Deserializer, Serializer};
     use std::collections::HashMap;
 
@@ -162,7 +165,9 @@ mod cache_metrics_serializer {
                     topic_id,
                     partition_id,
                 };
-                result.insert(key, value);
+                // Two texts of one key, such as `1-2-3` and `01-2-3`, leave
+                // one of their values. Which one stays is unspecified.
+                let _: Option<CacheMetrics> = result.insert(key, value);
             }
         }
         Ok(result)

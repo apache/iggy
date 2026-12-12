@@ -72,7 +72,6 @@ pub(in crate::boot) type RootCredentials = CreateUserRequest;
 ///
 /// # Errors
 /// Returns an error if a standalone primary needs credentials or root creation is rejected.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub async fn initialize_root_user<B, J, S, SB, Sleep>(
     shard: &Rc<ShellShard<B, J, S, SB>>,
     root_credentials: Option<&CreateUserRequest>,
@@ -185,6 +184,11 @@ where
 ///
 /// Mutates the process environment, so the caller must still be
 /// single-threaded.
+#[expect(
+    unsafe_code,
+    reason = "`env::set_var` is sound only while the process is single-threaded, which the \
+              caller promises by this function's safety contract"
+)]
 pub unsafe fn apply_default_root_credentials(enabled: bool) {
     if !enabled {
         return;
@@ -223,11 +227,14 @@ pub(in crate::boot) fn resolve_root_credentials(
     let persisted_root = validate_root_journal(&metadata_path)?;
     let is_solo = !config.cluster.enabled || config.cluster.nodes.len() == 1;
     let seed_required = is_solo && !persisted_root;
-    let username = env::var(IGGY_ROOT_USERNAME_ENV).ok();
-    let password = env::var(IGGY_ROOT_PASSWORD_ENV).ok();
+    let env_username = env::var(IGGY_ROOT_USERNAME_ENV).ok();
+    let env_password = env::var(IGGY_ROOT_PASSWORD_ENV).ok();
 
-    let credentials =
-        validate_root_credentials(seed_required, username.as_deref(), password.as_deref())?;
+    let credentials = validate_root_credentials(
+        seed_required,
+        env_username.as_deref(),
+        env_password.as_deref(),
+    )?;
     credentials
         .map(|(username, password)| {
             let username =

@@ -67,7 +67,6 @@ async fn given_fresh_bytes_at_the_cap_when_a_send_arrives_should_answer_it_and_k
 /// shard keeps `bounds` as its cap and share, or its defaults without them.
 /// Returns how many of the two sends committed, and the denials of the share
 /// and of the cap.
-#[allow(clippy::future_not_send)]
 async fn two_large_sends(
     bounds: Option<(u64, u64)>,
     to_another_partition: bool,

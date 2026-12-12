@@ -42,11 +42,14 @@
 //! when replica 0 reaches an empty store and the other nodes reach one that
 //! holds an earlier claim of this cluster.
 //!
-//! The first check of a process that reads back this cluster's id also puts
-//! the same bytes once more as a conditional create, which the store must
-//! refuse. A store that takes it ignores the condition that every object two
-//! writers can race on is created with, so the node fails the check, see
-//! [`StoreIdentity::check_conditional_create`].
+//! The first check of a process that reads back this cluster's id also
+//! checks that the store decides conditional creates and replaces, under a
+//! key of its own and never over the identity object. A store that fails one
+//! ignores a condition that writers which can race rely on: every object two
+//! writers can race to create, and the manifest that each primary of a
+//! partition replaces only over the one it read. So the node fails the
+//! check, see [`check_conditional_writes`]. The rule is the same for tiered
+//! and geo topics, which publish their manifests alike.
 //!
 //! A store that stops answering after the check passed is an outage, and the
 //! node still passes: uploads retry. `object_store_unreachable` is 1 while
@@ -69,6 +72,7 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ErrorClass, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError, StoreIdentity,
+    check_conditional_writes,
 };
 use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
@@ -116,11 +120,10 @@ pub struct IdentityChecker<S> {
     last: Option<Verdict>,
     /// The recovery the operator asked for, `None` when it named no cluster.
     recovery: Option<OriginRecovery>,
-    /// Whether a check of this process saw the store refuse a conditional
-    /// create over the identity object, see
-    /// [`StoreIdentity::check_conditional_create`]. A check sends one until
-    /// it does.
-    conditional_create_checked: bool,
+    /// Whether a check of this process saw the store decide conditional
+    /// puts, see [`check_conditional_writes`]. A check sends them until it
+    /// does.
+    conditional_writes_checked: bool,
     /// The cluster the last check found in the store while metadata held no
     /// topic restored from it. See [`Self::wait`].
     unrestored_claim: Option<u128>,
@@ -144,10 +147,25 @@ enum IdentityCheck {
     /// The call failed in a way that only an operator can fix, such as
     /// rejected credentials or an `fs` file without an object header.
     Refused(ObjectStoreError),
-    /// The object names this cluster, but the store took a conditional
-    /// create over it, so it ignores the condition that every object two
-    /// writers can race on is created with.
-    NoConditionalCreate(ObjectStoreError),
+    /// The object names this cluster, but the store took a conditional put
+    /// over it that it must refuse, or refused one that it must take, so it
+    /// ignores a condition that writers which can race rely on.
+    NoConditionalWrites(ObjectStoreError),
+}
+
+impl IdentityCheck {
+    /// The cluster that a foreign object names, `None` for every other
+    /// result and for bytes that no cluster wrote.
+    const fn foreign_uid(&self) -> Option<u128> {
+        match self {
+            Self::Foreign(found) => *found,
+            Self::Verified { .. }
+            | Self::Missing
+            | Self::Unreachable(_)
+            | Self::Refused(_)
+            | Self::NoConditionalWrites(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +254,26 @@ where
         .flatten()
 }
 
+/// The clusters whose geo topics a recovery restored into committed
+/// metadata, each once, in ascending order: the ones this cluster succeeded
+/// in an origin recovery, also after those topics are gone.
+pub fn recovered_predecessors<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Vec<u128>
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(predecessors_of)
+}
+
+fn predecessors_of(inner: &StreamsInner) -> Vec<u128> {
+    inner.predecessors.iter().copied().collect()
+}
+
 impl<S: ObjectStore> IdentityChecker<S> {
     pub const fn new(
         store: S,
@@ -253,7 +291,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             timeout,
             last: None,
             recovery,
-            conditional_create_checked: false,
+            conditional_writes_checked: false,
             unrestored_claim: None,
             reported: None,
         }
@@ -285,32 +323,26 @@ impl<S: ObjectStore> IdentityChecker<S> {
             .recovery
             .as_ref()
             .map(OriginRecovery::retired_cluster_uid);
-        let found = match check {
-            IdentityCheck::Foreign(found) => found,
-            _ => None,
-        };
-        if may_recover(claimer, retired, found, metadata.is_caught_up_primary())
-            && self.recover(shard, cluster_uid).await
+        if may_recover(
+            claimer,
+            retired,
+            check.foreign_uid(),
+            metadata.is_caught_up_primary(),
+        ) && self.recover(shard, cluster_uid).await
         {
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
         // from the cluster its store names, checks again soon: replica 0
         // claims the store once it restored them.
-        let awaits_recovery = match check {
-            IdentityCheck::Foreign(Some(found)) => {
-                retired == Some(found)
-                    || metadata
-                        .mux_stm
-                        .streams()
-                        .read(|inner| restores_from(inner, found))
-            }
-            _ => false,
-        };
-        self.unrestored_claim = match check {
-            IdentityCheck::Foreign(Some(found)) if !awaits_recovery => Some(found),
-            _ => None,
-        };
+        let awaits_recovery = check.foreign_uid().is_some_and(|found| {
+            retired == Some(found)
+                || metadata
+                    .mux_stm
+                    .streams()
+                    .read(|inner| restores_from(inner, found))
+        });
+        self.unrestored_claim = check.foreign_uid().filter(|_| !awaits_recovery);
         let verified = matches!(check, IdentityCheck::Verified { .. });
         let delay = self.record(
             check,
@@ -414,7 +446,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             &self.layout,
             cluster_uid,
             claim,
-            !self.conditional_create_checked,
+            (!self.conditional_writes_checked).then_some(self.node),
         );
         compio::time::timeout(self.timeout, run)
             .await
@@ -443,12 +475,12 @@ impl<S: ObjectStore> IdentityChecker<S> {
             IdentityCheck::Foreign(_) => (Verdict::Foreign, Some(false), RECHECK_INTERVAL),
             // An outage leaves the check as it was.
             IdentityCheck::Unreachable(_) => (Verdict::Unreachable, None, RETRY_INTERVAL),
-            IdentityCheck::Refused(_) | IdentityCheck::NoConditionalCreate(_) => {
+            IdentityCheck::Refused(_) | IdentityCheck::NoConditionalWrites(_) => {
                 (Verdict::Refused, Some(false), RECHECK_INTERVAL)
             }
         };
         if verdict == Verdict::Verified {
-            self.conditional_create_checked = true;
+            self.conditional_writes_checked = true;
         }
         let was = self.last.replace(verdict);
         let was_verified = frontier.store_identity_verified();
@@ -514,14 +546,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
                 "the identity check failed in a way that only an operator can fix, so this node \
                  runs no uploads or object deletes"
             ),
-            IdentityCheck::NoConditionalCreate(error) => error!(
+            IdentityCheck::NoConditionalWrites(error) => error!(
                 root,
                 %error,
-                "the object store ignores conditional creates, which fresh objects, segment \
-                 uploads, the store identity and recovery records rely on, so this node runs no \
-                 uploads or object deletes. Point tiered_storage.backend and \
-                 tiered_storage.endpoint at a store that refuses a create over an existing \
-                 object: If-None-Match on s3, ifGenerationMatch=0 on gcs"
+                "the object store ignores conditional writes, which fresh objects, segment \
+                 uploads, partition manifests, the store identity and recovery records rely on, \
+                 so this node runs no uploads or object deletes. Point tiered_storage.backend \
+                 and tiered_storage.endpoint at a store that refuses a create over an existing \
+                 object and a replace of an object whose etag changed: If-None-Match and \
+                 If-Match on s3, ifGenerationMatch on gcs"
             ),
         }
         delay
@@ -530,14 +563,15 @@ impl<S: ObjectStore> IdentityChecker<S> {
 
 impl IdentityCheck {
     /// Claim the root for `cluster_uid` when `claim` allows it, then read the
-    /// identity back. When it names this cluster and `check_create` asks for
-    /// it, also check that the store refuses a conditional create over it.
+    /// identity back. When it names this cluster and `check_writes` names a
+    /// replica, also check that the store decides conditional puts, under
+    /// the probe key of that replica.
     async fn run<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
         cluster_uid: u128,
         claim: bool,
-        check_create: bool,
+        check_writes: Option<u8>,
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
         let claimed = if claim {
@@ -549,16 +583,17 @@ impl IdentityCheck {
             false
         };
         match StoreIdentity::read(store, layout).await {
-            Ok(IdentityRead::Found(found)) if found == identity && check_create => {
-                match identity.check_conditional_create(store, layout).await {
+            Ok(IdentityRead::Found(found)) if found == identity => match check_writes {
+                Some(replica_id) => match check_conditional_writes(store, layout, replica_id).await
+                {
                     Ok(()) => Self::Verified { claimed },
                     Err(error @ ObjectStoreError::Unsupported(_)) => {
-                        Self::NoConditionalCreate(error)
+                        Self::NoConditionalWrites(error)
                     }
                     Err(error) => Self::failed(error),
-                }
-            }
-            Ok(IdentityRead::Found(found)) if found == identity => Self::Verified { claimed },
+                },
+                None => Self::Verified { claimed },
+            },
             Ok(IdentityRead::Found(found)) => Self::Foreign(Some(found.cluster_uid)),
             Ok(IdentityRead::Invalid) => Self::Foreign(None),
             Ok(IdentityRead::Missing) => Self::Missing,
@@ -604,8 +639,12 @@ const fn may_claim(
 }
 
 impl TierHandlers {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor takes one handler per field of `TierHandlers`, so a params \
+                  struct would repeat the type field by field"
+    )]
+    pub(crate) fn new(
         uploader: Rc<dyn SegmentUploader>,
         deleter: Rc<dyn ObjectDeleter>,
         publisher: Rc<dyn ManifestPublisher>,
@@ -665,6 +704,12 @@ impl TierHandlers {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use std::future::{Future, pending, ready};
     use std::ops::Range;
@@ -678,9 +723,10 @@ mod tests {
     use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName, WireOptions};
     use iggy_object_store::{
         DeleteOutcome, FsStore, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta,
-        ObjectRange, PutBody, PutMode, PutOptions, RecordingStore, StoreCall,
+        ObjectRange, PutBody, PutMode, PutOptions, PutOutcome, RecordingStore, StoreCall,
     };
     use metadata::stm::shadow::{ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
+    use metadata::stm::snapshot::Snapshotable;
     use metadata::stm::{StateHandler, StateMachine as _};
     use partitions::{
         ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
@@ -688,7 +734,7 @@ mod tests {
         ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader,
     };
 
-    use super::test_stores::IgnoresCondition;
+    use super::test_stores::{IgnoresCondition, IgnoresIfMatch};
     use super::*;
     use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
 
@@ -745,7 +791,7 @@ mod tests {
             &layout(),
             cluster_uid,
             claim,
-            true,
+            Some(0),
         ))
     }
 
@@ -762,7 +808,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             ready(Err((self.0)()))
         }
 
@@ -802,7 +848,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             pending()
         }
 
@@ -1077,12 +1123,12 @@ mod tests {
         assert!(
             matches!(
                 &claimed,
-                IdentityCheck::NoConditionalCreate(ObjectStoreError::Unsupported(_))
+                IdentityCheck::NoConditionalWrites(ObjectStoreError::Unsupported(_))
             ),
             "{claimed:?}"
         );
         assert!(
-            matches!(&found, IdentityCheck::NoConditionalCreate(_)),
+            matches!(&found, IdentityCheck::NoConditionalWrites(_)),
             "{found:?}"
         );
         assert_eq!(
@@ -1091,8 +1137,34 @@ mod tests {
         );
     }
 
+    /// A store that decides `If-None-Match` and ignores `If-Match`, as some
+    /// S3-compatible stores do, fails the check as one that ignores both:
+    /// the manifests of tiered and geo partitions rely on `If-Match`.
     #[test]
-    fn given_no_conditional_create_when_recording_should_refuse_uploads_and_check_it_again() {
+    fn given_store_that_ignores_if_match_when_checking_should_refuse_it() {
+        let store = IgnoresIfMatch(MemoryStore::new());
+
+        let claimed = check(&store, OURS, true);
+        let found = check(&store, OURS, false);
+
+        for result in [&claimed, &found] {
+            assert!(
+                matches!(
+                    result,
+                    IdentityCheck::NoConditionalWrites(ObjectStoreError::Unsupported(reason))
+                        if reason.contains("If-Match")
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            block_on(StoreIdentity::read(&store, &layout())).unwrap(),
+            IdentityRead::Found(StoreIdentity { cluster_uid: OURS })
+        );
+    }
+
+    #[test]
+    fn given_no_conditional_writes_when_recording_should_refuse_uploads_and_check_them_again() {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
@@ -1111,7 +1183,7 @@ mod tests {
             &metrics,
         );
         let ignored = || {
-            IdentityCheck::NoConditionalCreate(ObjectStoreError::Unsupported(
+            IdentityCheck::NoConditionalWrites(ObjectStoreError::Unsupported(
                 "conditional creates".to_owned(),
             ))
         };
@@ -1129,14 +1201,14 @@ mod tests {
         assert_eq!(delay, RECHECK_INTERVAL);
         assert!(!frontier.store_identity_verified());
         assert!(!frontier.store_claimed_by_another());
-        assert!(!fresh.conditional_create_checked);
-        assert!(checker.conditional_create_checked);
+        assert!(!fresh.conditional_writes_checked);
+        assert!(checker.conditional_writes_checked);
     }
 
-    /// The check sends its conditional create until the store refuses one,
+    /// The check sends its conditional puts until the store decides them,
     /// and never again after that.
     #[compio::test]
-    async fn given_a_passed_check_when_checking_again_should_send_no_more_conditional_creates() {
+    async fn given_a_passed_check_when_checking_again_should_send_no_more_conditional_puts() {
         let store = RecordingStore::new(MemoryStore::new());
         let calls = store.calls();
         let mut checker =
@@ -1151,7 +1223,7 @@ mod tests {
                     matches!(
                         call,
                         StoreCall::Put {
-                            mode: PutMode::IfAbsent,
+                            mode: PutMode::IfAbsent | PutMode::IfMatch(_),
                             ..
                         }
                     )
@@ -1164,7 +1236,11 @@ mod tests {
             matches!(first, IdentityCheck::Verified { claimed: true }),
             "{first:?}"
         );
-        assert_eq!(puts(), 2, "the claim and the check");
+        assert_eq!(
+            puts(),
+            5,
+            "the claim, the two creates of the check and its two replaces"
+        );
         checker.record(first, OURS, false, &frontier, &metrics);
         let second = checker.check(OURS, false).await;
 
@@ -1172,7 +1248,7 @@ mod tests {
             matches!(second, IdentityCheck::Verified { claimed: false }),
             "{second:?}"
         );
-        assert_eq!(puts(), 2);
+        assert_eq!(puts(), 5);
     }
 
     /// Two nodes that each keep an `fs` directory at the same path look alike
@@ -1187,15 +1263,15 @@ mod tests {
         let shared = FsStore::new(first.path());
 
         assert!(matches!(
-            IdentityCheck::run(&replica_0, &layout(), OURS, true, true).await,
+            IdentityCheck::run(&replica_0, &layout(), OURS, true, Some(0)).await,
             IdentityCheck::Verified { claimed: true }
         ));
         assert!(matches!(
-            IdentityCheck::run(&replica_1, &layout(), OURS, false, true).await,
+            IdentityCheck::run(&replica_1, &layout(), OURS, false, Some(1)).await,
             IdentityCheck::Missing
         ));
         assert!(matches!(
-            IdentityCheck::run(&shared, &layout(), OURS, false, true).await,
+            IdentityCheck::run(&shared, &layout(), OURS, false, Some(1)).await,
             IdentityCheck::Verified { claimed: false }
         ));
     }
@@ -1211,6 +1287,23 @@ mod tests {
 
         assert!(restores_from(&inner, THEIRS));
         assert!(!restores_from(&inner, OURS));
+    }
+
+    #[test]
+    fn given_a_restored_topic_when_it_is_deleted_should_still_name_its_cluster_a_predecessor() {
+        let mut inner = StreamsInner::new();
+        let now = IggyTimestamp::now();
+        for request in restore_requests(THEIRS) {
+            assert_eq!(request.apply(&mut inner, now).code, 0);
+        }
+
+        // What a committed delete of the topic leaves.
+        inner.items.make_mut(0, 1).unwrap().topics.remove(0);
+
+        assert!(!restores_from(&inner, THEIRS));
+        assert_eq!(predecessors_of(&inner), [THEIRS]);
+        let restored = Streams::from_snapshot(Streams::from(inner).to_snapshot()).unwrap();
+        assert_eq!(restored.read(predecessors_of), [THEIRS]);
     }
 
     /// A node that found the claim before replica 0 restored the topics
@@ -1363,7 +1456,7 @@ pub mod test_stores {
 
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
-        ObjectStoreError, PutBody, PutMode, PutOptions,
+        ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
     };
 
     /// A store that takes every put as an overwrite, as a store does that
@@ -1376,7 +1469,49 @@ pub mod test_stores {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            let overwrite = PutOptions {
+                mode: PutMode::Overwrite,
+                ..options.clone()
+            };
+            self.0.put(key, body, &overwrite).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.0.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.0.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.0.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.0.list(request).await
+        }
+    }
+
+    /// A store that decides `If-None-Match` and takes every put of
+    /// `If-Match` as an overwrite, as some S3-compatible stores do.
+    pub struct IgnoresIfMatch(pub MemoryStore);
+
+    impl ObjectStore for IgnoresIfMatch {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            if !matches!(options.mode, PutMode::IfMatch(_)) {
+                return self.0.put(key, body, options).await;
+            }
             let overwrite = PutOptions {
                 mode: PutMode::Overwrite,
                 ..options.clone()

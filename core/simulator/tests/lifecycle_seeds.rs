@@ -25,6 +25,12 @@
 //! run also polls as consumers and as the group, and exits 3 when no served poll
 //! was compared with a committed prefix.
 
+#![expect(
+    clippy::panic,
+    unused_results,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 

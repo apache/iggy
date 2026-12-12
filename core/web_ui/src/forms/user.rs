@@ -18,7 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::api::{ApiClient, ApiError};
-use crate::components::{FormActions, Modal, api_client, focus_on_mount, use_session};
+use crate::components::{FormActions, Modal, focus_on_mount, use_api};
 use crate::models::{CreateUser, ROOT_USER_ID, UserInfo, UserStatus, UserUpdate};
 use crate::permissions::{Listed, PermissionsDraft};
 
@@ -30,7 +30,7 @@ const REPLACED_GRANTS: &str = "Some streams or topics were deleted or replaced a
 
 #[component]
 pub fn NewUserForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let status = use_signal(|| UserStatus::Active);
@@ -67,7 +67,7 @@ pub fn NewUserForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> 
             status: status(),
             permissions: picked.to_json(),
         };
-        let client = api_client(session);
+        let client = api.client();
         let request = async {
             let listed = listed_now(&client, &picked).await?;
             let mut checked = picked.clone();
@@ -76,7 +76,7 @@ pub fn NewUserForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> 
             }
             client.create_user(&user).await.map(|()| None)
         };
-        match run_request(session, busy, error, request).await {
+        match run_request(api.session(), busy, error, request).await {
             Ok(None) => on_created.call(()),
             Ok(Some(checked)) => {
                 draft.set(checked);
@@ -133,7 +133,7 @@ pub fn EditUserForm(
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let user_id = user.id;
     // Taken once at mount, so a refreshed `user` cannot make an untouched
     // field look edited and revert someone else's change.
@@ -165,7 +165,7 @@ pub fn EditUserForm(
             on_close.call(());
             return;
         }
-        let client = api_client(session);
+        let client = api.client();
         let request = async {
             match client.user(user_id).await {
                 Ok(current) if current.created_at == opened_created_at() => {}
@@ -174,7 +174,7 @@ pub fn EditUserForm(
             }
             client.update_user(user_id, &update).await.map(|()| true)
         };
-        match run_request(session, busy, error, request).await {
+        match run_request(api.session(), busy, error, request).await {
             Ok(true) => on_saved.call(()),
             Ok(false) => replaced.set(true),
             Err(_) => {}

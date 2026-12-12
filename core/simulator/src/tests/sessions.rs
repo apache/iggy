@@ -26,34 +26,11 @@ const RETIREMENT_STEPS: usize = 20_000;
 /// A 3-node shell cluster where each of `session_count` sessions holds a
 /// committed receipt in every one of [`RETIREMENT_PARTITIONS`] partitions,
 /// and every replica ended all of them at one metadata op.
-#[allow(clippy::too_many_lines)]
 fn ended_sessions_with_receipts(session_count: usize) -> (Simulator, SimClient) {
     const PARTITIONS: usize = RETIREMENT_PARTITIONS;
     const BASE_CLIENT: u128 = RETIREMENT_BASE_CLIENT;
     let (mut sim, client, _) = consumer_group_disconnect_cluster(3, session_count + 2);
-    for partition in 0..PARTITIONS {
-        let namespace = IggyNamespace::new(0, 0, partition);
-        if sim.replicas[0]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .is_none()
-        {
-            sim.init_partition(namespace);
-            sim.seed_stream_topic_partition(namespace);
-        }
-    }
-    for replica in &sim.replicas {
-        replica.shards[0]
-            .plane
-            .metadata()
-            .seed_applied_frontier_from_consensus();
-    }
-    sim.discover_partition_contexts(&client);
-    for partition in 0..PARTITIONS {
-        commit_sends_everywhere(&mut sim, &client, IggyNamespace::new(0, 0, partition), 1);
-    }
+    commit_a_send_in_each_partition(&mut sim, &client);
     let end_op = sim.metadata_consensus(0).unwrap().commit_min();
     sim.discover_partition_contexts(&client);
     for partition_id in 0..PARTITIONS {
@@ -74,22 +51,7 @@ fn ended_sessions_with_receipts(session_count: usize) -> (Simulator, SimClient) 
                 .unwrap()
                 .consensus()
                 .commit_min();
-            let request = client
-                .store_consumer_offset(
-                    namespace,
-                    ConsumerKind::Consumer.as_code(),
-                    0,
-                    0,
-                    AckLevel::Quorum,
-                )
-                .transmute_header(|old, header: &mut RoutedRequestHeader| {
-                    *header = old;
-                    header.client = client_id;
-                    header.session = end_op;
-                    header.request = 1;
-                    header.metadata_watermark = end_op;
-                    header.checksum = 0;
-                });
+            let request = session_offset_store(&client, namespace, client_id, end_op);
             let ticket = owner.partition_submit(namespace, request).unwrap();
             let (result_tx, result_rx) = shard::channel(1);
             sim.executor.spawn(async move {
@@ -143,6 +105,61 @@ fn ended_sessions_with_receipts(session_count: usize) -> (Simulator, SimClient) 
         }
     }
     (sim, client)
+}
+
+/// Builds each of the [`RETIREMENT_PARTITIONS`] partitions that the cluster
+/// lacks and commits one send in every one of them on every replica.
+fn commit_a_send_in_each_partition(sim: &mut Simulator, client: &SimClient) {
+    for partition in 0..RETIREMENT_PARTITIONS {
+        let namespace = IggyNamespace::new(0, 0, partition);
+        if sim.replicas[0]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .is_none()
+        {
+            sim.init_partition(namespace);
+            sim.seed_stream_topic_partition(namespace);
+        }
+    }
+    for replica in &sim.replicas {
+        replica.shards[0]
+            .plane
+            .metadata()
+            .seed_applied_frontier_from_consensus();
+    }
+    sim.discover_partition_contexts(client);
+    for partition in 0..RETIREMENT_PARTITIONS {
+        commit_sends_everywhere(sim, client, IggyNamespace::new(0, 0, partition), 1);
+    }
+}
+
+/// An offset store of consumer 0 in `namespace`, built by `client` and
+/// restamped as request 1 of client `client_id`, whose session and metadata
+/// watermark are both `end_op`.
+fn session_offset_store(
+    client: &SimClient,
+    namespace: IggyNamespace,
+    client_id: u128,
+    end_op: u64,
+) -> Message<RoutedRequestHeader> {
+    client
+        .store_consumer_offset(
+            namespace,
+            ConsumerKind::Consumer.as_code(),
+            0,
+            0,
+            AckLevel::Quorum,
+        )
+        .transmute_header(|old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.client = client_id;
+            header.session = end_op;
+            header.request = 1;
+            header.metadata_watermark = end_op;
+            header.checksum = 0;
+        })
 }
 
 /// Step up to `steps` times, with `between` run before each step, until no
@@ -380,101 +397,19 @@ fn given_stored_offsets_when_polling_next_should_start_after_each_committed_posi
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_consumer_handoff_when_each_replica_crashes_at_committed_boundaries_should_reassign() {
     const STEPS: usize = 10_000;
     const DOWN_STEPS: usize = 500;
-    fn setup() -> (Simulator, SimClient, SimClient, u64, u64) {
-        let (mut sim, original, replacement) = consumer_group_disconnect_fixture(3, 2);
-        sim.shell_login(&replacement);
-        let joined = submit_and_wait_for_reply(
-            &mut sim,
-            replacement.client_id(),
-            0,
-            replacement.join_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP),
-        );
-        assert_eq!(joined.header().status, 0);
-        for _ in 0..DISCONNECT_PROGRESS_STEPS {
-            sim.step();
-        }
-        let namespace = IggyNamespace::new(0, 0, 0);
-        let metadata_start = sim.metadata_consensus(0).unwrap().commit_min();
-        let partition_start = sim.replicas[0]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .unwrap()
-            .consensus()
-            .commit_min();
-        sim.submit_request(
-            original.client_id(),
-            0,
-            original
-                .leave_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP)
-                .into_generic(),
-        );
-        (sim, original, replacement, metadata_start, partition_start)
-    }
-    fn advance(sim: &mut Simulator, replacement: &SimClient, step: usize) {
-        if step.is_multiple_of(DISCONNECT_PROGRESS_STEPS) {
-            let target = sim.metadata_primary_index().unwrap_or(0);
-            sim.submit_request(
-                replacement.client_id(),
-                target,
-                replacement.get_stream(DISCONNECT_STREAM).into_generic(),
-            );
-        }
-        sim.step();
-    }
     let namespace = IggyNamespace::new(0, 0, 0);
-    let (mut baseline, _, replacement, metadata_start, partition_start) = setup();
-    let mut seen = BTreeSet::new();
-    let mut boundaries = Vec::new();
-    for step in 0..STEPS {
-        advance(&mut baseline, &replacement, step);
-        for replica in &baseline.replicas {
-            let metadata = replica.shards[0].plane.metadata();
-            for op in metadata_start + 1..=metadata.consensus.as_ref().unwrap().commit_min() {
-                let Some(header) = metadata
-                    .journal
-                    .as_ref()
-                    .unwrap()
-                    .header(usize::try_from(op).unwrap())
-                else {
-                    continue;
-                };
-                if matches!(
-                    header.operation,
-                    Operation::LeaveConsumerGroup | Operation::CompleteConsumerGroupRevocation
-                ) && seen.insert((METADATA_GROUP, op))
-                {
-                    boundaries.push((step, header.operation));
-                }
-            }
-            let partition = replica
-                .partition_shard(namespace)
-                .plane
-                .partitions()
-                .get_by_ns(&namespace)
-                .unwrap();
-            for (op, header) in partition
-                .log
-                .journal()
-                .inner
-                .repair_headers_in(partition_start + 1..=partition.consensus().commit_min())
-            {
-                if header.operation == Operation::InstallConsumerGroupOwner
-                    && seen.insert((namespace.inner(), op))
-                {
-                    boundaries.push((step, header.operation));
-                }
-            }
-        }
-        if disconnect_group_assignment(&baseline, replacement.client_id()) == Some(vec![0]) {
-            break;
-        }
-    }
+    let (mut baseline, _, replacement, metadata_start, partition_start) = start_consumer_handoff();
+    let boundaries = record_handoff_boundaries(
+        &mut baseline,
+        &replacement,
+        namespace,
+        metadata_start,
+        partition_start,
+        STEPS,
+    );
     assert!(
         boundaries
             .iter()
@@ -492,15 +427,8 @@ fn given_consumer_handoff_when_each_replica_crashes_at_committed_boundaries_shou
     );
     for (cut, operation) in boundaries {
         for victim in 0..3 {
-            let (mut sim, original, replacement, _, _) = setup();
-            for step in 0..=cut {
-                advance(&mut sim, &replacement, step);
-            }
-            sim.replica_crash(victim);
-            for step in 0..DOWN_STEPS {
-                advance(&mut sim, &replacement, step);
-            }
-            sim.replica_restart(victim);
+            let (mut sim, original, replacement, _, _) = start_consumer_handoff();
+            crash_after(&mut sim, &replacement, cut, victim, DOWN_STEPS);
             assert!(
                 (0..STEPS).any(|step| {
                     advance(&mut sim, &replacement, step);
@@ -549,6 +477,137 @@ fn given_consumer_handoff_when_each_replica_crashes_at_committed_boundaries_shou
             }
         }
     }
+}
+
+/// The handoff cluster once the replacement joined and the original's leave
+/// is submitted: the simulator, both clients, and the metadata and partition
+/// commit points from before the leave.
+fn start_consumer_handoff() -> (Simulator, SimClient, SimClient, u64, u64) {
+    let (mut sim, original, replacement) = consumer_group_disconnect_fixture(3, 2);
+    sim.shell_login(&replacement);
+    let joined = submit_and_wait_for_reply(
+        &mut sim,
+        replacement.client_id(),
+        0,
+        replacement.join_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP),
+    );
+    assert_eq!(joined.header().status, 0);
+    for _ in 0..DISCONNECT_PROGRESS_STEPS {
+        sim.step();
+    }
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let metadata_start = sim.metadata_consensus(0).unwrap().commit_min();
+    let partition_start = sim.replicas[0]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .commit_min();
+    sim.submit_request(
+        original.client_id(),
+        0,
+        original
+            .leave_consumer_group(DISCONNECT_STREAM, DISCONNECT_TOPIC, DISCONNECT_GROUP)
+            .into_generic(),
+    );
+    (sim, original, replacement, metadata_start, partition_start)
+}
+
+/// Advances `sim` until the replacement holds partition 0, for at most
+/// `steps`, and records each handoff boundary a replica committed above
+/// `metadata_start` or `partition_start`: the step it first showed, and its
+/// operation.
+fn record_handoff_boundaries(
+    sim: &mut Simulator,
+    replacement: &SimClient,
+    namespace: IggyNamespace,
+    metadata_start: u64,
+    partition_start: u64,
+    steps: usize,
+) -> Vec<(usize, Operation)> {
+    let mut seen = BTreeSet::new();
+    let mut boundaries = Vec::new();
+    for step in 0..steps {
+        advance(sim, replacement, step);
+        for replica in &sim.replicas {
+            let metadata = replica.shards[0].plane.metadata();
+            for op in metadata_start + 1..=metadata.consensus.as_ref().unwrap().commit_min() {
+                let Some(header) = metadata
+                    .journal
+                    .as_ref()
+                    .unwrap()
+                    .header(usize::try_from(op).unwrap())
+                else {
+                    continue;
+                };
+                if matches!(
+                    header.operation,
+                    Operation::LeaveConsumerGroup | Operation::CompleteConsumerGroupRevocation
+                ) && seen.insert((METADATA_GROUP, op))
+                {
+                    boundaries.push((step, header.operation));
+                }
+            }
+            let partition = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .get_by_ns(&namespace)
+                .unwrap();
+            for (op, header) in partition
+                .log
+                .journal()
+                .inner
+                .repair_headers_in(partition_start + 1..=partition.consensus().commit_min())
+            {
+                if header.operation == Operation::InstallConsumerGroupOwner
+                    && seen.insert((namespace.inner(), op))
+                {
+                    boundaries.push((step, header.operation));
+                }
+            }
+        }
+        if disconnect_group_assignment(sim, replacement.client_id()) == Some(vec![0]) {
+            break;
+        }
+    }
+    boundaries
+}
+
+/// Steps once. Every `DISCONNECT_PROGRESS_STEPS` steps it first sends a
+/// stream read of `replacement` to the metadata primary, or to replica 0
+/// while there is none.
+fn advance(sim: &mut Simulator, replacement: &SimClient, step: usize) {
+    if step.is_multiple_of(DISCONNECT_PROGRESS_STEPS) {
+        let target = sim.metadata_primary_index().unwrap_or(0);
+        sim.submit_request(
+            replacement.client_id(),
+            target,
+            replacement.get_stream(DISCONNECT_STREAM).into_generic(),
+        );
+    }
+    sim.step();
+}
+
+/// Advances through step `cut`, then crashes `victim`, advances `down_steps`
+/// more, and restarts it.
+fn crash_after(
+    sim: &mut Simulator,
+    replacement: &SimClient,
+    cut: usize,
+    victim: u8,
+    down_steps: usize,
+) {
+    for step in 0..=cut {
+        advance(sim, replacement, step);
+    }
+    sim.replica_crash(victim);
+    for step in 0..down_steps {
+        advance(sim, replacement, step);
+    }
+    sim.replica_restart(victim);
 }
 
 #[test]

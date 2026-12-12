@@ -130,11 +130,11 @@ fn sealed_body(
             return Err(IggyError::StreamEncryptionUnavailable);
         }
         let set = context.wrap_set(&key, origin)?;
-        options.insert(
+        let _: Option<OptionValue> = options.insert(
             HeaderKey::from(OptionKey::EncryptionKeyWrapped),
             OptionValue::explicit(HeaderValue::try_from(set.as_ref())?),
         );
-        options.insert(
+        let _: Option<OptionValue> = options.insert(
             HeaderKey::from(OptionKey::CriticalKeys),
             OptionValue::explicit(critical_keys_marker(&[OptionKey::EncryptionKeyWrapped])?),
         );
@@ -167,6 +167,10 @@ pub fn defers_stream_keys(streams: &StreamsInner, context: &ServerKeyContext) ->
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::request_message;

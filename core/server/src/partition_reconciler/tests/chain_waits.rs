@@ -19,9 +19,8 @@
 //! object store holds of them.
 
 use super::*;
-use crate::partition_reconciler::{
-    CHAIN_STORE_READS, ChainWait, RetirementTarget, copy_lost_here, start_chain_read, yield_now,
-};
+use crate::partition_reconciler::prior_life::{CHAIN_STORE_READS, ChainWait, start_chain_read};
+use crate::partition_reconciler::{RetirementTarget, copy_lost_here, yield_now};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -204,14 +203,16 @@ async fn prior_life(tmp: &TempDir) -> (Rc<TestShard>, Rc<ReconcilerCtx>, IggyNam
                 .await
                 .expect("storage dates"),
             shard.plane.partitions().config(),
-            ns,
-            Arc::new(PartitionStats::default()),
-            created_revision,
-            0,
-            0,
-            inputs.runtime.expect("the topic options are readable"),
-            CLUSTER_ID,
-            0,
+            FreshPartition {
+                namespace: ns,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: inputs.runtime.expect("the topic options are readable"),
+                cluster_id: CLUSTER_ID,
+                self_replica_id: 0,
+            },
             consensus::ReplicaSet::all(1),
             inputs.metadata.created_view,
             Rc::clone(&shard.bus),

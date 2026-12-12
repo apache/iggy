@@ -49,7 +49,7 @@ impl BenchmarkWarmup {
         self.end
     }
 
-    pub fn is_enabled(&self) -> bool {
+    pub const fn is_enabled(&self) -> bool {
         !self.duration.is_zero()
     }
 

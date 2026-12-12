@@ -20,7 +20,11 @@
 //! Included with `#[path]`, so its unit tests run once per including binary. They are pure
 //! functions over a synthetic range, so the repeat is free.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::collections::HashMap;
 use std::env;
@@ -34,8 +38,8 @@ use iggy::prelude::{AutoLogin, Client, Credentials, IggyClient, IggyClientBuilde
 use secrecy::SecretString;
 
 use iggy_gateway_kafka::bridge::{
-    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridgeConfig, IggyTls, KnownNodes,
-    ProduceSessionLimits, SignIns, TopicDefaults, TopicMapping,
+    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridgeConfig, IggyTls,
+    KnownNodes, ProduceSessionLimits, SignIns, TopicDefaults, TopicMapping,
 };
 
 /// Desired slot count - the actual count `port_band()` computes may be smaller if the machine's
@@ -402,6 +406,7 @@ impl TestServer {
                 .expect("valid mapping for this test's fixture data"),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: DEFAULT_FETCH_SLOTS,
+            record_waits: DEFAULT_RECORD_WAITS,
             tls: IggyTls::default(),
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: true,
@@ -448,6 +453,12 @@ pub async fn wait_for_listener(child: &mut Child, address: &str, label: &str) {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes no pointer, and `pid` is still this process's child: the first \
+              `try_wait` returns from this fn once the child is reaped, and the `&mut Child` keeps \
+              the other reaping calls out until the signal"
+)]
 pub fn graceful_kill(child: &mut Child) {
     // `wait_ready` calls `try_wait()` too (and panics on an early exit, unwinding into this via
     // `Drop`) - if it already reaped the child, `child.id()` is a PID the OS is free to hand to an
@@ -673,6 +684,7 @@ impl TestCluster {
                 .expect("valid mapping for this test's fixture data"),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: DEFAULT_FETCH_SLOTS,
+            record_waits: DEFAULT_RECORD_WAITS,
             tls: IggyTls::default(),
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: true,
