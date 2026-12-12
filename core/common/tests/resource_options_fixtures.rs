@@ -28,6 +28,7 @@
 #[path = "../examples/resource_options_fixtures/schema.rs"]
 mod schema;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
@@ -49,7 +50,6 @@ use iggy_common::{
     ResourceOptions, ServerKeyContext, StreamDetails, StreamEncryptionSource, TopicDetails,
     UserInfoDetails, public_options, stream_key_fingerprint,
 };
-use ring::digest::{SHA256, digest};
 use schema::{
     CANONICAL_PATH, CatalogRow, CommandCode, CreateStreamVector, CreateTopicVector,
     CreateUserVector, DescribedOption, ErrorExpectation, GENERATOR, HttpOutcome, KeyInput,

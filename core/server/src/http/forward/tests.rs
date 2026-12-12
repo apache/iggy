@@ -18,10 +18,7 @@
 #![expect(
     unused_results,
     clippy::shadow_unrelated,
-    clippy::let_underscore_must_use,
-    clippy::let_underscore_untyped,
-    reason = "test code discards the results that it does not assert on, reuses names for each \
-              step and drops the values that it does not check with `let _`"
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
 )]
 
 use super::*;
@@ -38,6 +35,7 @@ use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
 use iggy_common::{IggyDuration, ReplicaEndpoint};
+use message_bus::transports::tls::install_default_crypto_provider;
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use shard::{LifecycleFrame, ShardFrame, shard_channel};
@@ -475,7 +473,7 @@ async fn given_expired_partition_admission_when_answering_the_metadata_floor_sho
 
 #[compio::test]
 async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answer_it_as_no_403() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let (address, server) = answer_with(vec![
@@ -958,7 +956,7 @@ fn each_relay_kind_retries_only_its_proof_of_non_admission() {
 
 #[compio::test]
 async fn only_a_partition_read_retries_a_failure_after_its_send() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let kinds = [
@@ -1146,7 +1144,7 @@ async fn an_unread_forwarded_poll_expires_and_releases_upstream() {
 
 #[compio::test]
 async fn forwarded_poll_accepts_large_http_content_length() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
     let forward =
         build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("HTTP listener");

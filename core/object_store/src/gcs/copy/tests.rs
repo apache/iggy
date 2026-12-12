@@ -42,7 +42,7 @@ const ENCODED_FROM: &str = "dc-a%2Fx%20y%2Bz.log";
 const ENCODED_TO: &str = "dc-b%2Fpeers%2Fdc-a%2F00000000000000000009.log";
 
 fn store(endpoint: &str) -> GcsStore {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     GcsStore::new(GcsConfig {
         endpoint: endpoint.to_owned(),
         bucket: "dc-b".to_owned(),

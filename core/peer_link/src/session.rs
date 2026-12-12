@@ -18,7 +18,6 @@
 use crate::error::{LinkError, SettingsError};
 use iggy_binary_protocol::requests::system::bind_session::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
-use ring::rand::{SecureRandom, SystemRandom};
 
 /// Binds in a row that a node may refuse as behind the session before the
 /// link starts a new one. A node that lags catches up within its read
@@ -139,12 +138,10 @@ impl Session {
         if self.bound.is_none_or(|bound| bound.session != lost) {
             return Ok(());
         }
-        self.client_id = random_u128()?;
-        self.bind_secret = random_secret()?;
-        self.register_identifier = random_u128()?;
-        self.bound = None;
-        self.metadata_watermark = 0;
-        self.binds_behind = 0;
+        *self = Self {
+            next_request: self.next_request,
+            ..Self::new()?
+        };
         Ok(())
     }
 
@@ -164,12 +161,9 @@ impl Session {
 }
 
 fn random_u128() -> Result<u128, LinkError> {
-    let random = SystemRandom::new();
     loop {
         let mut bytes = [0_u8; 16];
-        random
-            .fill(&mut bytes)
-            .map_err(|_| SettingsError::RandomSource)?;
+        getrandom::fill(&mut bytes).map_err(|_| SettingsError::RandomSource)?;
         let value = u128::from_le_bytes(bytes);
         if value != 0 {
             return Ok(value);
@@ -179,8 +173,6 @@ fn random_u128() -> Result<u128, LinkError> {
 
 fn random_secret() -> Result<BindSecret, LinkError> {
     let mut secret = Box::new([0_u8; 32]);
-    SystemRandom::new()
-        .fill(secret.as_mut_slice())
-        .map_err(|_| SettingsError::RandomSource)?;
+    getrandom::fill(secret.as_mut_slice()).map_err(|_| SettingsError::RandomSource)?;
     Ok(BindSecret::new(secret))
 }

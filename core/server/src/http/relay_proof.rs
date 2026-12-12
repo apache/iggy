@@ -32,10 +32,10 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use aws_lc_rs::hmac;
 use axum::http::header::InvalidHeaderValue;
 use axum::http::{HeaderValue, Method};
 use iggy_common::{IggyDuration, IggyTimestamp};
-use ring::hmac;
 
 /// How long a relay proof stays valid, which is also the deadline of an
 /// immediate partition request. Each attempt signs anew, and the hop target

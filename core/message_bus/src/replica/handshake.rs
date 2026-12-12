@@ -78,6 +78,7 @@ use crate::replica::auth::{
 };
 use crate::replica::directory::{PeerDirectory, roster_slot_available};
 use crate::{GenericHeader, Message};
+use aws_lc_rs::digest::{SHA256, digest};
 use compio::io::{AsyncRead, AsyncWrite};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
 use iggy_common::{IggyError, StorageIncarnation};
@@ -255,10 +256,7 @@ impl ReplicaTlsCtx {
         peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
     ) -> Option<[u8; 32]> {
         let leaf = peer?.first()?;
-        ring::digest::digest(&ring::digest::SHA256, leaf.as_ref())
-            .as_ref()
-            .try_into()
-            .ok()
+        digest(&SHA256, leaf.as_ref()).as_ref().try_into().ok()
     }
 
     pub(crate) fn certificate_matches_slot(

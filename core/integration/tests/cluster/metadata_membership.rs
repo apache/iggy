@@ -24,6 +24,7 @@ use super::register_forwarding::connect_without_login;
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use super::storage_verification_gate::output_since;
 use crate::server::http_client::{HttpClient, node_url};
+use aws_lc_rs::digest::{SHA256, digest};
 use iggy::prelude::*;
 use iggy_binary_protocol::namespace::METADATA_GROUP;
 #[cfg(target_os = "linux")]
@@ -31,7 +32,6 @@ use integration::harness::TestServerConfig;
 use integration::harness::{ServerHandle, TestBinaryError, TestHarness, cargo_bin_path};
 use integration::iggy_harness;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use ring::digest::{SHA256, digest};
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;

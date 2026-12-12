@@ -616,10 +616,11 @@ fn warn_ignored_certificate_files(section: &str, cert_file: &str, key_file: &str
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+    use message_bus::transports::tls::install_default_crypto_provider;
 
     #[test]
     fn given_a_mapped_ipv6_peer_when_loading_tls_should_preserve_the_original_ip_family() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        install_default_crypto_provider();
         let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
         config.cluster.enabled = true;
         config.cluster.tls.enabled = true;

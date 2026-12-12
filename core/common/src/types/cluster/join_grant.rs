@@ -41,9 +41,8 @@ impl JoinGrantSecret {
     /// # Errors
     /// `InvalidConfiguration` when the system random source fails.
     pub fn generate() -> Result<Self, IggyError> {
-        let random = ring::rand::SystemRandom::new();
         let mut secret = Self(SecretBox::default());
-        ring::rand::SecureRandom::fill(&random, secret.0.expose_secret_mut())
+        getrandom::fill(secret.0.expose_secret_mut())
             .map_err(|_| IggyError::InvalidConfiguration)?;
         Ok(secret)
     }

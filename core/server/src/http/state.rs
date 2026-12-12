@@ -989,6 +989,7 @@ mod tests {
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, StorageIncarnation};
     use iggy_common::{HeaderKey, HeaderValue, OptionKey, OptionValue};
     use iggy_common::{IggyTimestamp, UserStatus};
+    use message_bus::transports::tls::install_default_crypto_provider;
     use metadata::MetadataSubmitError;
     use metadata::stm::cluster::{AdmissionRecord, AdmissionState, ClusterState};
     use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
@@ -999,7 +1000,7 @@ mod tests {
 
     #[compio::test]
     async fn given_cached_http_owners_when_a_slot_is_reused_should_route_only_to_the_replacement() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        install_default_crypto_provider();
         let forward = build_forward_state(&HttpTlsConfig::default(), 1024, None).unwrap();
         let mut owners = HttpOwners::default();
         let mut cluster = ClusterState::default();
