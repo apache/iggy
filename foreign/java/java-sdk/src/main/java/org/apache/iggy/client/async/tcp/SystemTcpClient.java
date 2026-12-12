@@ -107,16 +107,9 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting {} snapshot of {}", compression, snapshotTypes);
 
-        return AsyncTcpConnection.mapResponse(
-                connection().send(CommandCode.System.GET_SNAPSHOT.getValue(), payload), response -> {
-                    try {
-                        var data = new byte[response.readableBytes()];
-                        response.readBytes(data);
-                        return new Snapshot(data);
-                    } finally {
-                        response.release();
-                    }
-                });
+        return connection()
+                .exchangeForEntity(
+                        CommandCode.System.GET_SNAPSHOT, payload, response -> new Snapshot(response.nioBuffer()));
     }
 
     @Override

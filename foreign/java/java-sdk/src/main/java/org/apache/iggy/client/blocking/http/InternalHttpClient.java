@@ -32,6 +32,7 @@ import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.core5.http.ClassicHttpRequest;
 import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.HttpException;
 import org.apache.hc.core5.http.HttpRequest;
@@ -64,6 +65,7 @@ import org.apache.iggy.exception.IggyTlsException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.system.Snapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -109,6 +111,7 @@ final class InternalHttpClient implements Closeable {
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
+    private static final ContentType SNAPSHOT_TYPE = ContentType.create("application/zip");
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
     private static final Set<IggyErrorCode> SETTLED_REFUSALS = EnumSet.of(
             IggyErrorCode.HISTORY_UNAVAILABLE,
@@ -487,11 +490,11 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
-    byte[] executeSnapshot(ClassicHttpRequest request) {
+    Snapshot executeSnapshot(ClassicHttpRequest request) {
         return executeSnapshot(request, MAX_SNAPSHOT_BYTES);
     }
 
-    byte[] executeSnapshot(ClassicHttpRequest request, int maxBodyBytes) {
+    Snapshot executeSnapshot(ClassicHttpRequest request, int maxBodyBytes) {
         var context = HttpClientContext.create();
         context.setRequestConfig(snapshotRequestConfig);
         var snapshot = new SnapshotResponse(maxBodyBytes);
@@ -499,10 +502,10 @@ final class InternalHttpClient implements Closeable {
         try {
             // The snapshot POST is a read, even when an earlier attempt received a 503.
             return httpClient.execute(request, context, response -> {
-                if (!isSuccessful(response.getCode())) {
-                    throw errorResponse(response.getCode(), snapshot.body);
+                if (response.getCode() != HttpStatus.SC_OK) {
+                    throw errorResponse(response.getCode(), snapshot.errorBody);
                 }
-                return snapshot.body;
+                return snapshot.archive;
             });
         } catch (IOException e) {
             throw new IggyConnectionException("HTTP request failed", e);
@@ -517,46 +520,16 @@ final class InternalHttpClient implements Closeable {
         }
 
         // The retry and redirect handlers close intermediate responses before the final handler runs.
-        snapshot.body = null;
+        snapshot.errorBody = null;
         var response = chain.proceed(request, scope);
         try {
-            snapshot.body = readSnapshotBody(response.getEntity(), snapshot.maxBodyBytes);
+            snapshot.read(response);
             response.setEntity(null);
         } catch (IOException | RuntimeException unread) {
             ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
             throw unread;
         }
         return response;
-    }
-
-    private static byte[] readSnapshotBody(HttpEntity entity, int maxBodyBytes) throws IOException {
-        if (entity == null) {
-            return new byte[0];
-        }
-        long length = entity.getContentLength();
-        if (length > maxBodyBytes) {
-            throw oversizedSnapshot(maxBodyBytes);
-        }
-
-        InputStream content = entity.getContent();
-        byte[] body;
-        if (length >= 0) {
-            body = new byte[(int) length];
-            if (content.readNBytes(body, 0, body.length) != body.length) {
-                throw new IggyMalformedResponseException("Snapshot response is shorter than its declared length");
-            }
-        } else {
-            body = content.readNBytes(maxBodyBytes + 1);
-            if (body.length > maxBodyBytes) {
-                throw oversizedSnapshot(maxBodyBytes);
-            }
-        }
-        content.close();
-        return body;
-    }
-
-    private static IggyMalformedResponseException oversizedSnapshot(int maxBodyBytes) {
-        return new IggyMalformedResponseException("Snapshot response exceeds the limit of " + maxBodyBytes + " bytes");
     }
 
     private static CloseableHttpClient createDeferredHttpClient(
@@ -707,10 +680,48 @@ final class InternalHttpClient implements Closeable {
 
     private static final class SnapshotResponse {
         private final int maxBodyBytes;
-        private byte[] body;
+        private Snapshot archive;
+        private byte[] errorBody;
 
         SnapshotResponse(int maxBodyBytes) {
             this.maxBodyBytes = maxBodyBytes;
+        }
+
+        void read(ClassicHttpResponse response) throws IOException {
+            int status = response.getCode();
+            var entity = response.getEntity();
+            if (isSuccessful(status) && status != HttpStatus.SC_OK) {
+                throw new IggyMalformedResponseException("Expected HTTP 200 for a snapshot, got " + status);
+            }
+            if (entity == null) {
+                if (status == HttpStatus.SC_OK) {
+                    throw new IggyMalformedResponseException("Snapshot response is empty");
+                }
+                errorBody = new byte[0];
+                return;
+            }
+
+            var content = entity.getContent();
+            if (status == HttpStatus.SC_OK) {
+                if (!SNAPSHOT_TYPE.isSameMimeType(ContentType.parseLenient(entity.getContentType()))) {
+                    throw new IggyMalformedResponseException("Expected an application/zip snapshot response");
+                }
+                archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
+            } else {
+                if (entity.getContentLength() > maxBodyBytes) {
+                    throw oversized();
+                }
+                errorBody = content.readNBytes(maxBodyBytes + 1);
+                if (errorBody.length > maxBodyBytes) {
+                    throw oversized();
+                }
+            }
+            content.close();
+        }
+
+        private IggyMalformedResponseException oversized() {
+            return new IggyMalformedResponseException(
+                    "Snapshot response exceeds the limit of " + maxBodyBytes + " bytes");
         }
     }
 

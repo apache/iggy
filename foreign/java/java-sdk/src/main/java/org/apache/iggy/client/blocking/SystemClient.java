@@ -21,6 +21,7 @@ package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
@@ -62,9 +63,13 @@ public interface SystemClient {
      *
      * <p>The request requires root or the global {@code manageServers} permission.
      * When present, {@link SystemSnapshotType#All} must be the only entry.
-     * The HTTP client accepts archives of up to 64 MiB.
+     * The HTTP client accepts archives of up to 64 MiB. TCP reserves 256 bytes of that limit for the frame header.
+     *
+     * @throws IggyOperationNotSupportedException if the client does not support snapshots
      */
-    Snapshot snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes);
+    default Snapshot snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        throw new IggyOperationNotSupportedException("snapshot", getClass().getSimpleName());
+    }
 
     /**
      * Reads one page of the node's metadata change log, or of its current state.

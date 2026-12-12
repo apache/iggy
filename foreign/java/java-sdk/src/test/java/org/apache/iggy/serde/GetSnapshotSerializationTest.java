@@ -25,47 +25,36 @@ import org.apache.iggy.system.Snapshot;
 import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.SystemSnapshotType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class GetSnapshotSerializationTest {
 
-    @Test
-    void shouldEncodeCompressionThenCountThenTypeCodes() {
-        // when
-        var payload = BytesSerializer.toGetSnapshot(
-                SnapshotCompression.Deflated,
-                List.of(SystemSnapshotType.FilesystemOverview, SystemSnapshotType.ServerLogs));
-
-        // then the layout matches core/binary_protocol/src/requests/system/get_snapshot.rs
-        try {
-            assertThat(ByteBufUtil.getBytes(payload)).containsExactly(2, 2, 1, 5);
-        } finally {
-            payload.release();
-        }
+    static Stream<Arguments> snapshotRequests() {
+        return Stream.of(
+                Arguments.of(
+                        SnapshotCompression.Deflated,
+                        List.of(SystemSnapshotType.FilesystemOverview, SystemSnapshotType.ServerLogs),
+                        new byte[] {2, 2, 1, 5}),
+                Arguments.of(SnapshotCompression.Zstd, List.of(SystemSnapshotType.All), new byte[] {4, 1, 100}),
+                Arguments.of(SnapshotCompression.Stored, List.of(), new byte[] {1, 0}));
     }
 
-    @Test
-    void shouldEncodeAllAsCode100() {
-        var payload = BytesSerializer.toGetSnapshot(SnapshotCompression.Zstd, List.of(SystemSnapshotType.All));
-
+    @ParameterizedTest
+    @MethodSource("snapshotRequests")
+    void shouldEncodeCompressionThenCountThenTypeCodes(
+            SnapshotCompression compression, List<SystemSnapshotType> types, byte[] expected) {
+        var payload = BytesSerializer.toGetSnapshot(compression, types);
         try {
-            assertThat(ByteBufUtil.getBytes(payload)).containsExactly(4, 1, 100);
-        } finally {
-            payload.release();
-        }
-    }
-
-    @Test
-    void shouldEncodeAnEmptyTypeListAsCountZero() {
-        var payload = BytesSerializer.toGetSnapshot(SnapshotCompression.Stored, List.of());
-
-        try {
-            assertThat(ByteBufUtil.getBytes(payload)).containsExactly(1, 0);
+            assertThat(ByteBufUtil.getBytes(payload)).containsExactly(expected);
         } finally {
             payload.release();
         }

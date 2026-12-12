@@ -19,13 +19,38 @@
 
 package org.apache.iggy.system;
 
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
 import java.util.HashSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SnapshotTest {
+
+    @Test
+    void shouldCopyOnlyTheReadableBytesBeforeTheBufferIsReused() {
+        var buffer = ByteBuffer.allocateDirect(4).put(new byte[] {0, 1, 2, 3});
+        buffer.position(1).limit(3);
+
+        var snapshot = new Snapshot(buffer);
+        assertThat(buffer.position()).isEqualTo(1);
+        buffer.put(1, (byte) 0);
+
+        assertThat(snapshot.data()).containsExactly(1, 2);
+    }
+
+    @Test
+    void shouldRejectAnArchiveShorterThanItsDeclaredLength() {
+        var body = new ByteArrayInputStream(new byte[] {1, 2});
+
+        assertThatThrownBy(() -> new Snapshot(body, 3, 3))
+                .isInstanceOf(IggyMalformedResponseException.class)
+                .hasMessageContaining("shorter than its declared length");
+    }
 
     @Test
     void shouldKeepItsValueWhenCallerChangesArchiveBytes() {

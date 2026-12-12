@@ -27,6 +27,7 @@ import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyServerException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -41,6 +42,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SnapshotHttpResponseTest {
+
+    @ParameterizedTest
+    @CsvSource({
+        "204, application/zip, ''",
+        "206, application/zip, partial",
+        "200, application/zip, ''",
+        "200, text/html, error",
+        "200, , missing"
+    })
+    void shouldRejectAnIncompleteOrNonZipResponse(int status, String contentType, String body) throws IOException {
+        try (var peer = new SnapshotPeer(exchange -> {
+                    if (contentType != null) {
+                        exchange.getResponseHeaders().set("Content-Type", contentType);
+                    }
+                    if (body.isEmpty()) {
+                        exchange.sendResponseHeaders(status, -1);
+                    } else {
+                        respond(exchange, status, false, body);
+                    }
+                });
+                var client = peer.client()) {
+            var request = client.preparePostRequest("/snapshot", Map.of());
+
+            assertThatThrownBy(() -> client.executeSnapshot(request))
+                    .isInstanceOf(IggyMalformedResponseException.class);
+        }
+    }
 
     @Test
     void shouldPreserveTheAuthorizationErrorAfterRetryingA503() throws IOException {
@@ -70,8 +98,10 @@ class SnapshotHttpResponseTest {
     @ValueSource(booleans = {false, true})
     void shouldRejectABodyAboveTheLimitAndAcceptABodyAtTheLimit(boolean chunked) throws IOException {
         var attempts = new AtomicInteger();
-        try (var peer = new SnapshotPeer(exchange ->
-                        respond(exchange, 200, chunked, attempts.incrementAndGet() == 1 ? "12345" : "1234"));
+        try (var peer = new SnapshotPeer(exchange -> {
+                    exchange.getResponseHeaders().set("Content-Type", "Application/Zip; name=snapshot.zip");
+                    respond(exchange, 200, chunked, attempts.incrementAndGet() == 1 ? "12345" : "1234");
+                });
                 var client = peer.client()) {
             var oversized = client.preparePostRequest("/snapshot", Map.of());
             var fits = client.preparePostRequest("/snapshot", Map.of());
@@ -79,7 +109,7 @@ class SnapshotHttpResponseTest {
             assertThatThrownBy(() -> client.executeSnapshot(oversized, 4))
                     .isInstanceOf(IggyMalformedResponseException.class)
                     .hasMessageContaining("limit of 4 bytes");
-            assertThat(client.executeSnapshot(fits, 4)).containsExactly("1234".getBytes(StandardCharsets.UTF_8));
+            assertThat(client.executeSnapshot(fits, 4).data()).containsExactly("1234".getBytes(StandardCharsets.UTF_8));
         }
     }
 

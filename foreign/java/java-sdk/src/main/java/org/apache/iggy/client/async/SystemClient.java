@@ -21,6 +21,7 @@ package org.apache.iggy.client.async;
 
 import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
@@ -81,9 +82,13 @@ public interface SystemClient {
      *
      * @param compression how the server compresses the archive
      * @param snapshotTypes which kinds of data to include. {@link SystemSnapshotType#All} must be the only entry
-     * @return A CompletableFuture containing the snapshot archive bytes.
+     * @return A future with the archive or an {@link IggyOperationNotSupportedException} if the client lacks support.
      */
-    CompletableFuture<Snapshot> snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes);
+    default CompletableFuture<Snapshot> snapshot(
+            SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        return CompletableFuture.failedFuture(
+                new IggyOperationNotSupportedException("snapshot", getClass().getSimpleName()));
+    }
 
     /**
      * Reads one page of the node's metadata change log, or of its current state, asynchronously.

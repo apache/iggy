@@ -91,7 +91,7 @@ class SystemHttpClient implements SystemClient {
                 compression.name(),
                 validatedTypes.stream().map(SystemSnapshotType::name).toList());
         var request = httpClient.preparePostRequest(SNAPSHOT, body);
-        return new Snapshot(httpClient.executeSnapshot(request));
+        return httpClient.executeSnapshot(request);
     }
 
     @Override

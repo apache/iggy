@@ -65,7 +65,7 @@ final class SystemTcpClient implements SystemClient {
 
     @Override
     public Snapshot snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
-        return FutureUtil.resolve(delegate.snapshot(compression, snapshotTypes));
+        return FutureUtil.resolveInterruptibly(delegate.snapshot(compression, snapshotTypes));
     }
 
     @Override
