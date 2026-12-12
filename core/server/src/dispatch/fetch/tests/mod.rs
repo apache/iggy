@@ -50,6 +50,7 @@ use message_bus::installer::conn_info::ClientTransportKind;
 use partitions::Fragment;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
+use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
