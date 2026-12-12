@@ -1212,7 +1212,7 @@ impl ClientTable {
         token_id: u64,
         reply: Message<ReplyHeader>,
     ) -> Result<(), ClientTableWireError> {
-        if client_id == 0
+        if client_id == RESERVED_CLIENT_ID
             || client_id != reply.header().client
             || reply.header().commit == 0
             || token_id >= reply.header().commit
@@ -1412,7 +1412,7 @@ impl ClientTable {
         reply: Message<ReplyHeader>,
     ) -> Result<CachedReply, ClientTableWireError> {
         let header = *reply.header();
-        if header.client == 0
+        if header.client == RESERVED_CLIENT_ID
             || session == 0
             || header.commit == 0
             || !is_partition_receipt_operation(header.operation)
@@ -1477,7 +1477,7 @@ impl ClientTable {
             !self.mode.cache_replies(),
             "commit_request: a reply-caching table must use commit_reply"
         );
-        if client_id == 0 {
+        if client_id == RESERVED_CLIENT_ID {
             return Err(ClientTableWireError::InvalidWatermark { client_id });
         }
 
@@ -1553,7 +1553,10 @@ impl ClientTable {
                     max: capacity,
                 });
             }
-            if entry.client == 0 || entry.session == 0 || entry.committed_window & 1 == 0 {
+            if entry.client == RESERVED_CLIENT_ID
+                || entry.session == 0
+                || entry.committed_window & 1 == 0
+            {
                 return Err(ClientTableWireError::InvalidWatermark {
                     client_id: entry.client,
                 });
@@ -2096,7 +2099,7 @@ impl ClientEntry {
     }
 
     fn valid_metadata_protection(&self) -> bool {
-        if self.client_id == 0
+        if self.client_id == RESERVED_CLIENT_ID
             || self.epoch == 0
             || self.token_id >= self.epoch
             || self.latest_commit < self.epoch
