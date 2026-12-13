@@ -73,29 +73,31 @@ pub fn reopen(
 
 /// Cut the log that [`reopen`] fitted to what the WAL kept through a power
 /// loss, as boot discards the segment bytes that the durable WAL does not
-/// cover. A WAL that still holds the applied prefix leaves the log as it is. A
-/// WAL that holds none of it leaves an empty log, which is still a recovered
-/// one. The external group offsets stay, as their files do: the boot clamp
-/// removes only the consumer and group offsets of a partition that holds
-/// nothing.
+/// cover. A WAL that still holds the
+/// applied prefix leaves the log as it is. A WAL that holds none of it leaves
+/// an empty log, which is still a recovered one. The external group offsets
+/// stay, as their files do: the boot clamp removes only the consumer and group
+/// offsets of a partition that holds nothing.
 ///
-/// # Panics
-/// If the WAL kept only a part of the applied prefix. A cut inside it takes a
-/// replay of the WAL into an empty partition, which the harness does not do.
+/// A WAL that kept only part of the applied prefix leaves an empty log and an
+/// empty WAL as well. The derived state at an interior op takes a replay the
+/// harness does not do, so the copy loses more than a server would and
+/// recovers the rest from its peers.
 pub fn lose_unsynced(
     retained: &mut RetainedPartitionState,
-    persistence: &PartitionPersistence,
+    persistence: &Rc<PartitionPersistence>,
     segment_size: IggyByteSize,
 ) {
     let synced = persistence.head();
     if synced >= retained.applied_op {
         return;
     }
-    assert_eq!(
-        synced, 0,
-        "cannot cut a retained log inside its applied prefix (applied op {})",
-        retained.applied_op
-    );
+    if synced > 0 {
+        persistence.truncate_from(1);
+        if persistence.start() {
+            block_on(Rc::clone(persistence).run());
+        }
+    }
     let external_group_offsets = std::mem::take(&mut retained.external_group_offsets);
     *retained = RetainedPartitionState::empty(segment_size);
     retained.external_group_offsets = external_group_offsets;
@@ -115,7 +117,8 @@ pub fn remove(storage: &SimStorage, namespace: IggyNamespace, incarnation: u64) 
 fn fit_to_wal(retained: &mut RetainedPartitionState, persistence: &PartitionPersistence) -> u64 {
     let journal = &retained.log.journal().inner;
     let held = |op: u64| journal.repair_header(op).map(|header| header.checksum);
-    let first_divergent = (1..=retained.applied_op.min(persistence.head()))
+    let first_comparable = persistence.checkpoint_op().max(1);
+    let first_divergent = (first_comparable..=retained.applied_op.min(persistence.head()))
         .find(|&op| held(op).is_some_and(|checksum| persistence.checksum(op) != Some(checksum)));
     let mut kept = retained.applied_op;
     while kept < retained.head_op

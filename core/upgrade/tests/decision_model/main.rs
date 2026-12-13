@@ -1,0 +1,786 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A bounded model of the decision protocol that moves application
+//! authority from one cluster to an independent one. The search tries every
+//! order of the steps within the bounds, checks safety after every step and
+//! progress once faults stop, and each guard is disabled alone to show that
+//! the search finds the error it prevents.
+//!
+//! Assumptions: delivery is eventual but may be late, duplicated or absent
+//! until faults stop. Leadership is stable once faults stop, so an election
+//! is a fault while the incumbent primary serves. Capacity is reserved.
+//! Signers are honest and their signatures authentic. At most one of three
+//! frozen source voters is lost. Every destination participant attests its
+//! own installation, abstracted into one import receipt per group.
+
+// Safe Rust searches far too slow to interpret, so Miri skips the model.
+#![cfg(not(miri))]
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and discards the results that it does not assert on"
+)]
+
+mod actions;
+mod explore;
+mod invariants;
+mod spec;
+mod state;
+
+use actions::{Action, Model};
+use explore::{Explorer, Report, Situation, Stop};
+use invariants::{Prerequisite, Violation};
+use spec::{Guard, Spec};
+use state::{Decision, World};
+use strum::IntoEnumIterator;
+
+const STATES_MAX: &str = "IGGY_MIGRATION_MODEL_STATES_MAX";
+
+/// The data phase of the first attempt, scripted, so the deep decision search starts at the request.
+const PREPARED: [Action; 10] = [
+    Action::StartSealing,
+    Action::Seal {
+        generation: 1,
+        group: 0,
+    },
+    Action::Seal {
+        generation: 1,
+        group: 1,
+    },
+    Action::CommitManifest,
+    Action::AdmitImport {
+        generation: 1,
+        group: 0,
+    },
+    Action::CompleteImport {
+        deployment: 1,
+        group: 0,
+    },
+    Action::AdmitImport {
+        generation: 1,
+        group: 1,
+    },
+    Action::CompleteImport {
+        deployment: 1,
+        group: 1,
+    },
+    Action::CloseImports,
+    Action::Prepare,
+];
+
+#[test]
+fn given_two_attempts_with_a_lost_coordinator_and_a_restart_when_exploring_should_stay_safe_and_finish_both_routes()
+ {
+    let report = explore(&two_attempts(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[
+            Situation::SourceResumed,
+            Situation::DestinationServed,
+            Situation::RetryReserved,
+            Situation::OutboundReserved,
+            Situation::LateSealAfterCancellation,
+            Situation::LateImportAfterOpening,
+            Situation::CoordinatorReplaced,
+        ],
+    );
+}
+
+#[test]
+fn given_a_permanently_lost_voter_when_deciding_should_stay_safe_and_finish() {
+    let report = explore(&voter_loss(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[
+            Situation::OnlyObserverLost,
+            Situation::SurvivorLearnedDecision,
+            Situation::ArchivedWithoutLostVoter,
+        ],
+    );
+}
+
+#[test]
+fn given_a_crashed_voter_when_deciding_should_stay_safe_and_finish() {
+    let report = explore(&voter_crash(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(&report, &[Situation::SurvivorLearnedDecision]);
+}
+
+#[test]
+fn given_stop_dispatches_and_target_crashes_when_exploring_should_stay_safe_and_finish() {
+    let report = explore(&dispatch(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[Situation::StaleStopInFlight, Situation::CoordinatorReplaced],
+    );
+}
+
+#[test]
+fn given_group_restarts_and_a_restored_image_when_exploring_should_stay_safe_and_finish() {
+    let report = explore(&restarts_and_restores(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(&report, &[Situation::RestoredImageIsolated]);
+}
+
+#[test]
+fn given_a_shared_object_when_retiring_the_source_should_keep_it_while_referenced() {
+    let report = explore(&shared_object(), Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(&report, &[Situation::SharedObjectRetained]);
+}
+
+#[test]
+fn given_a_crashed_and_a_lost_voter_after_preparation_when_deciding_should_stay_safe_and_finish() {
+    let report = explore_prepared(&crash_and_loss());
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[
+            Situation::OnlyObserverLost,
+            Situation::SurvivorLearnedDecision,
+            Situation::ArchivedWithoutLostVoter,
+        ],
+    );
+}
+
+#[test]
+fn given_a_lost_voter_and_a_suspected_primary_after_preparation_when_deciding_should_stay_safe_and_finish()
+ {
+    let report = explore_prepared(&loss_and_suspicion());
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[
+            Situation::OnlyObserverLost,
+            Situation::SurvivorLearnedDecision,
+            Situation::ArchivedWithoutLostVoter,
+        ],
+    );
+}
+
+#[test]
+fn given_a_crashed_voter_and_a_suspected_primary_after_preparation_when_deciding_should_stay_safe_and_finish()
+ {
+    let report = explore_prepared(&crash_and_suspicion());
+
+    assert_finishes(&report);
+    assert_reached(&report, &[Situation::SurvivorLearnedDecision]);
+}
+
+#[test]
+fn given_a_durable_grant_known_only_to_a_lost_primary_when_survivors_elect_should_recover_and_finish()
+ {
+    let spec = deep_decision();
+    let root = observer_lost(&spec);
+
+    let report = explore_from(&spec, root, Stop::Never);
+
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[
+            Situation::OnlyObserverLost,
+            Situation::SurvivorLearnedDecision,
+        ],
+    );
+}
+
+#[test]
+fn given_a_state_cap_below_the_reachable_states_when_exploring_should_report_the_claim_incomplete()
+{
+    let mut spec = Spec::reference("capped");
+    spec.bounds.states_max = 100;
+
+    let report = Explorer::new(&spec, Stop::Never).run();
+
+    assert!(report.incomplete, "{}", report.render());
+    assert!(
+        report.frontier > 0 && report.bound_only > 0,
+        "{}",
+        report.render()
+    );
+}
+
+/// A new guard or a deleted negative control stops this test from compiling.
+#[test]
+fn given_each_guard_when_listing_negative_controls_should_cover_every_guard() {
+    macro_rules! control {
+        ($test:ident) => {{
+            let _: fn() = $test;
+            stringify!($test)
+        }};
+    }
+    for guard in Guard::iter() {
+        let name = match guard {
+            Guard::ManifestAfterEverySeal => {
+                control!(given_a_manifest_with_one_seal_when_granting_should_let_the_unsealed_group_serve)
+            }
+            Guard::ProgressAfterData => {
+                control!(given_progress_before_data_when_the_importer_restarts_should_open_without_the_data)
+            }
+            Guard::CancellationTombstone => {
+                control!(given_cancellation_without_tombstones_when_a_seal_arrives_late_should_seal_a_cancelled_group)
+            }
+            Guard::GrantFinal => {
+                control!(given_an_abort_applied_after_grant_when_archiving_should_contradict_the_source_history)
+            }
+            Guard::AbortNeedsProof => {
+                control!(given_an_abort_inferred_from_a_timeout_when_grant_is_durable_should_reclaim_the_granted_staging)
+            }
+            Guard::ImportClosure => {
+                control!(given_an_open_import_phase_when_an_import_arrives_after_opening_should_lose_the_acknowledged_write)
+            }
+            Guard::DispatchFenced => {
+                control!(given_an_unfenced_stop_when_it_arrives_again_should_stop_a_later_boot)
+            }
+            Guard::RestoreNeedsRecord => {
+                control!(given_a_restored_clone_without_the_external_record_when_it_starts_should_serve_beside_the_source)
+            }
+            Guard::EraseUnreferenced => {
+                control!(given_cleanup_that_ignores_references_when_the_source_retires_should_erase_the_shared_object)
+            }
+            Guard::SignAppliedDecision => {
+                control!(given_prepares_counted_as_signatures_when_views_change_should_archive_a_decision_the_source_reverses)
+            }
+            Guard::DistinctSigners => {
+                control!(
+                    given_one_voter_reused_across_boots_when_archiving_should_count_one_voter_twice
+                )
+            }
+            Guard::SignerQuorum => {
+                control!(given_every_signature_required_when_a_voter_is_lost_should_stall_without_a_safety_violation)
+            }
+            Guard::RecoverCommittedDecision => {
+                control!(given_no_recovery_of_a_durable_decision_when_its_only_observer_is_lost_should_stall)
+            }
+            Guard::DispositionWithFloor => {
+                control!(given_a_floor_without_the_sealed_disposition_when_a_granted_group_restarts_should_serve_again)
+            }
+            Guard::GenerationFloor => {
+                control!(given_no_generation_floor_when_a_late_seal_arrives_should_seal_a_cancelled_group)
+            }
+            Guard::AcceptAfterSelection => {
+                control!(given_acceptance_before_selection_when_a_proof_arrives_should_accept_without_the_record)
+            }
+            Guard::GrantReplayIdempotent => {
+                control!(given_a_repeated_grant_that_reinstalls_when_the_destination_wrote_should_lose_the_write)
+            }
+            Guard::RetireAfterVerification => {
+                control!(given_retirement_before_verification_when_the_target_is_only_selected_should_lose_the_recovery_copy)
+            }
+        };
+        println!("{guard} is covered by {name}");
+    }
+}
+
+#[test]
+fn given_a_manifest_with_one_seal_when_granting_should_let_the_unsealed_group_serve() {
+    let report = mutant(&Spec::reference("one seal"), Guard::ManifestAfterEverySeal);
+
+    assert_history(&report, 12, |violation| {
+        matches!(
+            violation,
+            Violation::SourceServesAfterGrant { group: 1, .. }
+        )
+    });
+}
+
+#[test]
+fn given_progress_before_data_when_the_importer_restarts_should_open_without_the_data() {
+    let report = mutant(&restarts_and_restores(), Guard::ProgressAfterData);
+
+    assert_history(&report, 24, |violation| {
+        matches!(violation, Violation::RecoveryCopyLost { .. })
+    });
+}
+
+#[test]
+fn given_cancellation_without_tombstones_when_a_seal_arrives_late_should_seal_a_cancelled_group() {
+    let report = mutant(
+        &Spec::reference("no tombstone"),
+        Guard::CancellationTombstone,
+    );
+
+    assert_history(&report, 13, |violation| {
+        matches!(violation, Violation::StaleSeal { generation: 1, .. })
+    });
+}
+
+#[test]
+fn given_an_abort_applied_after_grant_when_archiving_should_contradict_the_source_history() {
+    let report = mutant(&Spec::reference("abort after grant"), Guard::GrantFinal);
+
+    assert_history(&report, 22, |violation| {
+        matches!(violation, Violation::ArchiveContradictsHistory)
+    });
+}
+
+#[test]
+fn given_an_abort_inferred_from_a_timeout_when_grant_is_durable_should_reclaim_the_granted_staging()
+{
+    let report = mutant(&Spec::reference("timeout decides"), Guard::AbortNeedsProof);
+
+    assert_history(&report, 15, |violation| {
+        matches!(violation, Violation::StagingReclaimedAfterGrant)
+    });
+}
+
+#[test]
+fn given_an_open_import_phase_when_an_import_arrives_after_opening_should_lose_the_acknowledged_write()
+ {
+    let report = mutant(&Spec::reference("late import"), Guard::ImportClosure);
+
+    assert_history(&report, 28, |violation| {
+        matches!(
+            violation,
+            Violation::AcknowledgedWriteLost { generation: 1 }
+        )
+    });
+}
+
+#[test]
+fn given_an_unfenced_stop_when_it_arrives_again_should_stop_a_later_boot() {
+    let report = mutant(&dispatch(), Guard::DispatchFenced);
+
+    assert_history(&report, 13, |violation| {
+        matches!(
+            violation,
+            Violation::StaleDispatchStopped { term: 0, boot: 0 }
+        )
+    });
+}
+
+#[test]
+fn given_a_restored_clone_without_the_external_record_when_it_starts_should_serve_beside_the_source()
+ {
+    let report = mutant(&restarts_and_restores(), Guard::RestoreNeedsRecord);
+
+    assert_history(&report, 1, |violation| {
+        matches!(violation, Violation::ConflictingWritableOwners { .. })
+    });
+}
+
+#[test]
+fn given_cleanup_that_ignores_references_when_the_source_retires_should_erase_the_shared_object() {
+    let report = mutant(&shared_object(), Guard::EraseUnreferenced);
+
+    assert_history(&report, 29, |violation| {
+        matches!(violation, Violation::ReferencedObjectErased)
+    });
+}
+
+#[test]
+fn given_prepares_counted_as_signatures_when_views_change_should_archive_a_decision_the_source_reverses()
+ {
+    let mut spec = Spec::reference("prepares as signatures");
+    spec.bounds.views = 2;
+    spec.bounds.suspicions = 2;
+    let root = scripted(&spec, &PREPARED);
+
+    let report = mutant_from(
+        &spec,
+        root,
+        Guard::SignAppliedDecision,
+        Stop::AtHistoryViolation,
+    );
+
+    assert_promise(&report, 3, |violation| {
+        matches!(violation, Violation::SignedWithoutApplying { voter: 0 })
+    });
+    assert_history(&report, 11, |violation| {
+        matches!(violation, Violation::ArchiveContradictsHistory)
+    });
+}
+
+#[test]
+fn given_one_voter_reused_across_boots_when_archiving_should_count_one_voter_twice() {
+    let report = mutant_from(
+        &voter_crash(),
+        World::initial(&voter_crash()),
+        Guard::DistinctSigners,
+        Stop::AtAnyViolation,
+    );
+
+    assert_promise(&report, 10, |violation| {
+        matches!(violation, Violation::CertificateBelowQuorum { distinct: 1 })
+    });
+}
+
+#[test]
+fn given_every_signature_required_when_a_voter_is_lost_should_stall_without_a_safety_violation() {
+    let report = explore(&voter_loss().disabling(Guard::SignerQuorum), Stop::Never);
+
+    assert_stall(&report, 21, Prerequisite::SignaturesMissing);
+}
+
+#[test]
+fn given_no_recovery_of_a_durable_decision_when_its_only_observer_is_lost_should_stall() {
+    let spec = deep_decision().disabling(Guard::RecoverCommittedDecision);
+    let root = observer_lost(&spec);
+
+    let report = explore_from(&spec, root, Stop::Never);
+
+    assert_stall(&report, 2, Prerequisite::CommitUnknown);
+}
+
+#[test]
+fn given_a_floor_without_the_sealed_disposition_when_a_granted_group_restarts_should_serve_again() {
+    let report = mutant(&restarts_and_restores(), Guard::DispositionWithFloor);
+
+    assert_history(&report, 17, |violation| {
+        matches!(
+            violation,
+            Violation::SourceServesAfterGrant { group: 0, .. }
+        )
+    });
+}
+
+#[test]
+fn given_no_generation_floor_when_a_late_seal_arrives_should_seal_a_cancelled_group() {
+    let report = mutant(&Spec::reference("no floor"), Guard::GenerationFloor);
+
+    assert_history(&report, 13, |violation| {
+        matches!(violation, Violation::StaleSeal { generation: 1, .. })
+    });
+}
+
+#[test]
+fn given_acceptance_before_selection_when_a_proof_arrives_should_accept_without_the_record() {
+    let report = mutant(
+        &Spec::reference("accept unselected"),
+        Guard::AcceptAfterSelection,
+    );
+
+    assert_history(&report, 22, |violation| {
+        matches!(
+            violation,
+            Violation::AcceptedWithoutSelection { generation: 1 }
+        )
+    });
+}
+
+#[test]
+fn given_a_repeated_grant_that_reinstalls_when_the_destination_wrote_should_lose_the_write() {
+    let report = mutant(
+        &Spec::reference("grant replay"),
+        Guard::GrantReplayIdempotent,
+    );
+
+    assert_history(&report, 27, |violation| {
+        matches!(
+            violation,
+            Violation::AcknowledgedWriteLost { generation: 1 }
+        )
+    });
+}
+
+#[test]
+fn given_retirement_before_verification_when_the_target_is_only_selected_should_lose_the_recovery_copy()
+ {
+    let report = mutant(
+        &Spec::reference("early retire"),
+        Guard::RetireAfterVerification,
+    );
+
+    assert_history(&report, 23, |violation| {
+        matches!(violation, Violation::RecoveryCopyLost { group: 0 })
+    });
+}
+
+const fn two_attempts() -> Spec {
+    let mut spec = Spec::reference("two attempts, retry after abort and outbound after grant");
+    spec.generations = 2;
+    spec.bounds.coordinator_crashes = 1;
+    spec.bounds.group_restarts = 1;
+    spec
+}
+
+const fn voter_loss() -> Spec {
+    let mut spec = Spec::reference("one voter lost permanently");
+    spec.bounds.views = 2;
+    spec.bounds.voter_losses = 1;
+    spec
+}
+
+const fn voter_crash() -> Spec {
+    let mut spec = Spec::reference("one voter crash");
+    spec.bounds.views = 2;
+    spec.bounds.voter_crashes = 1;
+    spec
+}
+
+const fn dispatch() -> Spec {
+    let mut spec = Spec::reference("stop dispatches, target crash and coordinator loss");
+    spec.dispatch = true;
+    spec.bounds.coordinator_crashes = 1;
+    spec.bounds.target_crashes = 1;
+    spec
+}
+
+const fn restarts_and_restores() -> Spec {
+    let mut spec = Spec::reference("group restart and restored source image");
+    spec.bounds.group_restarts = 1;
+    spec.bounds.restores = 1;
+    spec
+}
+
+const fn shared_object() -> Spec {
+    let mut spec = Spec::reference("shared object cleanup");
+    spec.shared_object = true;
+    spec.bounds.group_restarts = 1;
+    spec
+}
+
+const fn crash_and_loss() -> Spec {
+    let mut spec = Spec::reference("one voter crash and one voter lost after preparation");
+    spec.bounds.views = 3;
+    spec.bounds.voter_crashes = 1;
+    spec.bounds.voter_losses = 1;
+    spec
+}
+
+const fn loss_and_suspicion() -> Spec {
+    let mut spec = Spec::reference("one voter lost and one suspected primary after preparation");
+    spec.bounds.views = 4;
+    spec.bounds.voter_losses = 1;
+    spec.bounds.suspicions = 1;
+    spec
+}
+
+const fn crash_and_suspicion() -> Spec {
+    let mut spec = Spec::reference("one voter crash and one suspected primary after preparation");
+    spec.bounds.views = 3;
+    spec.bounds.voter_crashes = 1;
+    spec.bounds.suspicions = 1;
+    spec
+}
+
+/// Every decision fault at once, affordable only from a root past the commit.
+const fn deep_decision() -> Spec {
+    let mut spec = Spec::reference("every decision fault after the only observer was lost");
+    spec.bounds.views = 6;
+    spec.bounds.voter_crashes = 1;
+    spec.bounds.voter_losses = 1;
+    spec.bounds.suspicions = 1;
+    spec.bounds.coordinator_crashes = 1;
+    spec
+}
+
+/// The prepared first attempt after its primary committed Grant and was lost
+/// before any commit message reached another voter.
+fn observer_lost(spec: &Spec) -> World {
+    let mut prefix = PREPARED.to_vec();
+    prefix.extend([
+        Action::RequestDecision {
+            decision: Decision::Grant,
+        },
+        Action::Propose {
+            voter: 0,
+            decision: Decision::Grant,
+        },
+        Action::Replicate {
+            voter: 1,
+            view: 0,
+            decision: Decision::Grant,
+        },
+        Action::Commit { voter: 0 },
+        Action::LoseVoter { voter: 0 },
+    ]);
+    let root = scripted(spec, &prefix);
+    assert_eq!(root.ledger.committed[0], Some(Decision::Grant));
+    root
+}
+
+fn explore_prepared(spec: &Spec) -> Report {
+    explore_from(spec, scripted(spec, &PREPARED), Stop::Never)
+}
+
+fn explore(spec: &Spec, stop: Stop) -> Report {
+    explore_from(spec, World::initial(spec), stop)
+}
+
+fn explore_from(spec: &Spec, root: World, stop: Stop) -> Report {
+    let mut spec = spec.clone();
+    if let Some(states_max) = std::env::var(STATES_MAX)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        spec.bounds.states_max = states_max;
+    }
+    let report = Explorer::from_root(&spec, root, stop).run();
+    println!("{}", report.render());
+    report
+}
+
+fn mutant(spec: &Spec, guard: Guard) -> Report {
+    mutant_from(spec, World::initial(spec), guard, Stop::AtHistoryViolation)
+}
+
+/// The guarded model must refuse the counterexample the mutant found.
+fn mutant_from(spec: &Spec, root: World, guard: Guard, stop: Stop) -> Report {
+    let report = explore_from(&spec.disabling(guard), root, stop);
+    for (_, trace) in report
+        .history_violation
+        .iter()
+        .chain(&report.promise_violation)
+    {
+        assert_guard_refuses_trace(spec, root, trace);
+    }
+    report
+}
+
+fn assert_guard_refuses_trace(spec: &Spec, root: World, trace: &[Action]) {
+    let model = Model { spec };
+    let mut world = root;
+    for action in trace {
+        let Some((_, next, _)) = model
+            .expand(&world)
+            .successors
+            .into_iter()
+            .find(|(candidate, _, _)| candidate == action)
+        else {
+            return;
+        };
+        world = next;
+    }
+    assert!(
+        model.violations(&world).is_empty(),
+        "the guarded model reproduced the mutant counterexample"
+    );
+}
+
+fn scripted(spec: &Spec, actions: &[Action]) -> World {
+    let model = Model { spec };
+    let root = actions.iter().fold(World::initial(spec), |world, action| {
+        let (_, next, _) = model
+            .expand(&world)
+            .successors
+            .into_iter()
+            .find(|(candidate, _, _)| candidate == action)
+            .unwrap_or_else(|| panic!("scripted {action} is enabled"));
+        assert!(
+            model.violations(&next).is_empty(),
+            "scripted {action}: {:?}",
+            model.violations(&next)
+        );
+        next
+    });
+    println!("scripted root after {} steps", actions.len());
+    explore::render_trace_to_stdout(actions);
+    root
+}
+
+fn assert_reached(report: &Report, situations: &[Situation]) {
+    for situation in situations {
+        assert!(
+            report.reached(*situation),
+            "{situation} not reached\n{}",
+            report.render()
+        );
+    }
+}
+
+fn assert_safe(report: &Report) {
+    assert!(
+        report.history_violation.is_none(),
+        "history violated\n{}",
+        report.render()
+    );
+    assert!(
+        report.promise_violation.is_none(),
+        "promise violated\n{}",
+        report.render()
+    );
+}
+
+/// Every state can still finish inside the bounds, also once faults stop,
+/// and no fair schedule avoids finishing.
+fn assert_finishes(report: &Report) {
+    assert!(
+        !report.incomplete,
+        "search hit the state limit\n{}",
+        report.render()
+    );
+    assert_safe(report);
+    assert!(report.liveness, "liveness not checked\n{}", report.render());
+    assert_eq!(report.dead_ends, 0, "dead end\n{}", report.render());
+    assert_eq!(
+        report.bound_only,
+        0,
+        "progress cut by a bound\n{}",
+        report.render()
+    );
+    assert_eq!(
+        report.stuck,
+        0,
+        "stuck once faults stop\n{}",
+        report.render()
+    );
+    assert_eq!(report.fair_traps, 0, "fair trap\n{}", report.render());
+    assert_reached(report, &[Situation::Finished]);
+}
+
+/// The shortest counterexample is pinned by length, so a model change that
+/// moves it shows up as a failing regression.
+fn assert_history(report: &Report, steps: usize, expected: impl Fn(&Violation) -> bool) {
+    let (violation, trace) = report
+        .history_violation
+        .as_ref()
+        .unwrap_or_else(|| panic!("no history violation\n{}", report.render()));
+    assert!(expected(violation), "unexpected violation {violation}");
+    assert_eq!(trace.len(), steps, "counterexample length moved");
+}
+
+fn assert_promise(report: &Report, steps: usize, expected: impl Fn(&Violation) -> bool) {
+    let (violation, trace) = report
+        .promise_violation
+        .as_ref()
+        .unwrap_or_else(|| panic!("no promise violation\n{}", report.render()));
+    assert!(expected(violation), "unexpected violation {violation}");
+    assert_eq!(trace.len(), steps, "counterexample length moved");
+}
+
+/// A stall is a progress failure inside the bounds with every safety property intact.
+fn assert_stall(report: &Report, steps: usize, missing: Prerequisite) {
+    assert!(
+        !report.incomplete,
+        "search hit the state limit\n{}",
+        report.render()
+    );
+    assert_safe(report);
+    let (found, trace) = report
+        .dead_end_trace
+        .as_ref()
+        .unwrap_or_else(|| panic!("no dead end\n{}", report.render()));
+    assert_eq!(*found, missing, "{}", report.render());
+    assert_eq!(trace.len(), steps, "stall witness length moved");
+}

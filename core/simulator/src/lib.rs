@@ -1184,8 +1184,15 @@ impl Simulator {
                                 shard.dispatch(stamp_metadata_watermark(shard, &packet.message));
                             }
                             ProcessId::Replica(sender) => {
-                                replica.shards[entry]
-                                    .dispatch_from_replica(sender, packet.message.deep_copy());
+                                let shard = &replica.shards[entry];
+                                if let Some(link) = shard.bus.authenticated_metadata_link(sender) {
+                                    shard.dispatch_from_replica_link(
+                                        link,
+                                        packet.message.deep_copy(),
+                                    );
+                                } else {
+                                    shard.dispatch_from_replica(sender, packet.message.deep_copy());
+                                }
                             }
                         }
                     }
@@ -1381,6 +1388,11 @@ impl Simulator {
                 continue;
             }
             for shard in &replica.shards {
+                // A pump awaiting a held metadata sync drains nothing until the
+                // sync completes, as a process blocked in fsync does.
+                if shard.id == 0 && replica.metadata_journal.syncs_held() {
+                    continue;
+                }
                 // First and unconditional. A fenced pump has exited, so its frames
                 // pile up exactly as a missed wake does and every lane assert below
                 // would misreport the cause -- and the pump's `FatalCommit` return
@@ -1794,6 +1806,9 @@ impl Simulator {
         // restart.
         self.replicas[replica_index as usize]
             .partition_storage
+            .crash(crash);
+        self.replicas[replica_index as usize]
+            .metadata_journal
             .crash(crash);
 
         // Block all network links to/from this process.
@@ -3254,3 +3269,12 @@ mod unsynced_power_loss_tests;
 
 #[cfg(test)]
 mod heartbeat_schedule_sim_tests;
+
+#[cfg(test)]
+mod upgrade_schedule;
+
+#[cfg(test)]
+mod power_cut_tests;
+
+#[cfg(test)]
+mod selector_volume_tests;

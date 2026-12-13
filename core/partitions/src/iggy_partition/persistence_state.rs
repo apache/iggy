@@ -654,6 +654,14 @@ where
         if self.has_io_dispatcher() {
             return match self.encode_retry_checkpoint(through_op) {
                 Ok(receipts) => {
+                    #[cfg(feature = "simulator")]
+                    if self.holds_log_in_memory()
+                        && (self.migration_seal().is_some() || self.import_fence().is_some())
+                    {
+                        persistence.checkpoint(through_op);
+                        self.start_persistence();
+                        return Some(self.settle_checkpoint_start(through_op));
+                    }
                     self.maintenance.checkpoint =
                         Some(PendingCheckpoint::Receipts(through_op, receipts));
                     self.notify_io();

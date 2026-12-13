@@ -30,6 +30,8 @@ use futures::channel::oneshot;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, GenericHeader,
 };
+#[cfg(test)]
+use iggy_common::StorageIncarnation;
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::ClientConnMeta;
@@ -162,6 +164,8 @@ pub struct SimOutbox {
     /// Replicas whose process is down, so no link to them is up.
     down_replicas: Cell<u32>,
     #[cfg(test)]
+    pub(crate) bound_links: Cell<bool>,
+    #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
 
@@ -202,6 +206,8 @@ impl SimOutbox {
             client_lost_fn: RefCell::new(None),
             retired_nodes: Cell::new(0),
             down_replicas: Cell::new(0),
+            #[cfg(test)]
+            bound_links: Cell::new(false),
             #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
@@ -394,6 +400,23 @@ impl Deref for SharedSimOutbox {
 }
 
 impl MessageBus for SharedSimOutbox {
+    #[cfg(test)]
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        self.0
+            .bound_links
+            .get()
+            .then(|| crate::disk_incarnation(self.0.self_id))
+    }
+
+    #[cfg(test)]
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        (self.0.bound_links.get() && self.replica_is_up(replica)).then_some(ReplicaLinkId {
+            replica,
+            link: 0,
+            epoch: 1,
+        })
+    }
+
     fn track_background(&self, handle: message_bus::JoinHandle<()>) {
         self.0.track_background(handle);
     }

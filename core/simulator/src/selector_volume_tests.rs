@@ -1,0 +1,578 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use futures::executor::block_on;
+use iggy_common::calculate_checksum;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use tempfile::TempDir;
+use upgrade::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
+use upgrade::selection::{
+    DiskSet, Reconciliation, RootIdentity, STORAGE_IDENTITY_FILE, Selection, SelectionEpoch,
+    SelectionError, SelectorIo, SlotSelection, check, reconcile, selector_path,
+};
+
+use crate::storage::{Crash, FaultMode, SimStorage, StorageOperation};
+
+const SLOTS: u8 = 3;
+const CLUSTER: u128 = 0x0C1C_0901;
+const IDENTITY_MAGIC: u32 = 0x5349_444E;
+const IDENTITY_VERSION: u16 = 1;
+const TEMPORARY_SUFFIX: &str = ".tmp";
+
+/// Each slot keeps its selector on its own volume. Every file operation of
+/// the update to a new selection fails in turn, before or after its effect,
+/// torn or silently torn where it writes, then every machine stops by a
+/// process crash or a power loss. A second failure hits the recovering
+/// reconciliation, and another stop follows it. A slot may start only on a
+/// whole selector, the old or the new one, and a final reconciliation
+/// brings every slot to the new selection.
+#[test]
+fn given_selectors_on_separate_volumes_when_any_update_operation_fails_and_machines_stop_should_start_only_whole_selectors()
+ {
+    let fixture = Fixture::new();
+    let traces = fixture.clean_update_traces();
+    let mut counts = SweepCounts::default();
+    for (volume, trace) in traces.iter().enumerate() {
+        for (cut, operation) in trace.iter().enumerate() {
+            for mode in modes_for(*operation) {
+                for crash in [Crash::Process, Crash::PowerLoss] {
+                    let first = Failure {
+                        volume,
+                        cut,
+                        operation: *operation,
+                        mode,
+                        crash,
+                    };
+                    fixture.sweep_first_failure(&first, &mut counts);
+                }
+            }
+        }
+    }
+
+    for operation in [
+        StorageOperation::Write,
+        StorageOperation::FileSync,
+        StorageOperation::Rename,
+        StorageOperation::DirectorySync,
+        StorageOperation::Unlink,
+    ] {
+        assert!(
+            counts
+                .failed
+                .get(&format!("{operation:?}"))
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "no failure hit a {operation:?}: {counts:?}"
+        );
+    }
+    assert!(counts.second_failures > 0, "{counts:?}");
+    assert!(counts.torn_selectors_refused > 0, "{counts:?}");
+}
+
+/// Without the directory sync the rename that publishes a selector is not
+/// durable, so a power loss after a reported success puts the old selector
+/// back, which the sweep's check reports.
+#[test]
+fn given_a_selector_update_without_its_directory_sync_when_power_is_lost_should_report_a_lost_selector()
+ {
+    let fixture = Fixture::new();
+    let volumes = fixture.reconciled_older();
+    let mut unsafe_volumes = Unguarded {
+        volumes: &volumes,
+        skip_directory_sync: true,
+        skip_file_sync: false,
+    };
+    reconcile(
+        Some(&fixture.newer),
+        &fixture.directories(),
+        &mut unsafe_volumes,
+    )
+    .expect("the update reports success");
+    volumes.crash(Crash::PowerLoss);
+
+    let lost = fixture.assert_whole_selectors(&volumes, [Expected::Newer; 3], None);
+
+    assert_eq!(
+        lost,
+        Err(SweepViolation::ReconciledSelectorLost { slot: NodeSlot(0) })
+    );
+}
+
+/// Without the file sync the selector's bytes stay in the cache under the
+/// durable rename, so a power loss leaves a selector that does not decode.
+#[test]
+fn given_a_selector_update_without_its_file_sync_when_power_is_lost_should_report_a_lost_selector()
+{
+    let fixture = Fixture::new();
+    let volumes = fixture.reconciled_older();
+    let mut unsafe_volumes = Unguarded {
+        volumes: &volumes,
+        skip_directory_sync: false,
+        skip_file_sync: true,
+    };
+    reconcile(
+        Some(&fixture.newer),
+        &fixture.directories(),
+        &mut unsafe_volumes,
+    )
+    .expect("the update reports success");
+    volumes.crash(Crash::PowerLoss);
+
+    let lost = fixture.assert_whole_selectors(&volumes, [Expected::Newer; 3], None);
+
+    assert_eq!(
+        lost,
+        Err(SweepViolation::ReconciledSelectorLost { slot: NodeSlot(0) })
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    volume: usize,
+    cut: usize,
+    operation: StorageOperation,
+    mode: FaultMode,
+    crash: Crash,
+}
+
+#[derive(Debug, Default)]
+struct SweepCounts {
+    failed: BTreeMap<String, usize>,
+    second_failures: usize,
+    torn_selectors_refused: usize,
+}
+
+/// What a slot must hold after a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    /// Its update completed.
+    Newer,
+    /// Its update never started.
+    Older,
+    /// Its update failed part way.
+    Either,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SweepViolation {
+    /// A slot whose update completed lost the new selector.
+    ReconciledSelectorLost { slot: NodeSlot },
+    /// A slot's selector is neither the old nor the new one, and no silent
+    /// tear explains it.
+    NoWholeSelector { slot: NodeSlot },
+    /// A slot after the failed one moved before its turn.
+    SkippedAhead { slot: NodeSlot },
+}
+
+struct Fixture {
+    _identities: TempDir,
+    root: PathBuf,
+    older: Selection,
+    newer: Selection,
+}
+
+/// One simulated disk per slot, holding the directory of its selector.
+struct Volumes {
+    storages: Vec<SimStorage>,
+    parents: Vec<PathBuf>,
+}
+
+/// The volumes with a durability step left out.
+struct Unguarded<'a> {
+    volumes: &'a Volumes,
+    skip_directory_sync: bool,
+    skip_file_sync: bool,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let identities = TempDir::new().expect("identity root");
+        let root = identities.path().to_path_buf();
+        for slot in 0..SLOTS {
+            let directory = data_directory(&root, slot);
+            fs::create_dir_all(&directory).expect("data directory");
+            fs::write(directory.join(STORAGE_IDENTITY_FILE), identity_bytes(slot))
+                .expect("identity");
+        }
+        let older = selection(&root, 1, b"source");
+        let newer = selection(&root, 2, b"target");
+        Self {
+            _identities: identities,
+            root,
+            older,
+            newer,
+        }
+    }
+
+    fn directories(&self) -> BTreeMap<NodeSlot, PathBuf> {
+        (0..SLOTS)
+            .map(|slot| (NodeSlot(slot), data_directory(&self.root, slot)))
+            .collect()
+    }
+
+    /// Fresh volumes holding the older selection, durably.
+    fn reconciled_older(&self) -> Volumes {
+        let mut volumes = Volumes::new(&self.root);
+        reconcile(Some(&self.older), &self.directories(), &mut volumes)
+            .expect("the older selection reconciles");
+        volumes.clear_traces();
+        volumes
+    }
+
+    fn clean_update_traces(&self) -> Vec<Vec<StorageOperation>> {
+        let mut volumes = self.reconciled_older();
+        reconcile(Some(&self.newer), &self.directories(), &mut volumes)
+            .expect("the clean update reconciles");
+        volumes.storages.iter().map(SimStorage::trace).collect()
+    }
+
+    fn sweep_first_failure(&self, first: &Failure, counts: &mut SweepCounts) {
+        *counts
+            .failed
+            .entry(format!("{:?}", first.operation))
+            .or_default() += 1;
+        let (volumes, torn, expected) = self.fail_update(first);
+        self.assert_whole_selectors(&volumes, expected, torn)
+            .unwrap_or_else(|violation| panic!("{first:?}: {violation:?}"));
+        if torn.is_some() {
+            counts.torn_selectors_refused += 1;
+        }
+
+        volumes.clear_traces();
+        let _: Result<Reconciliation, SelectionError> = reconcile(
+            Some(&self.newer),
+            &self.directories(),
+            &mut Volumes::view(&volumes),
+        );
+        let recovery = volumes.storages[first.volume].trace();
+        for (second_cut, second_operation) in recovery.iter().enumerate() {
+            for mode in [FaultMode::Before, FaultMode::TornWrite] {
+                let (volumes, torn, mut expected) = self.fail_update(first);
+                volumes.clear_traces();
+                volumes.storages[first.volume].fail_at(second_cut, mode);
+                let _: Result<Reconciliation, SelectionError> = reconcile(
+                    Some(&self.newer),
+                    &self.directories(),
+                    &mut Volumes::view(&volumes),
+                );
+                volumes.crash(Crash::PowerLoss);
+                expected[first.volume] = Expected::Either;
+                self.assert_whole_selectors(&volumes, expected, torn)
+                    .unwrap_or_else(|violation| {
+                        panic!(
+                            "{first:?}, second failure at {second_cut} {second_operation:?} {mode:?}: {violation:?}"
+                        )
+                    });
+                *counts
+                    .failed
+                    .entry(format!("{second_operation:?}"))
+                    .or_default() += 1;
+                counts.second_failures += 1;
+
+                let converged = reconcile(
+                    Some(&self.newer),
+                    &self.directories(),
+                    &mut Volumes::view(&volumes),
+                )
+                .unwrap_or_else(|error| panic!("{first:?}, second {second_cut}: {error}"));
+                assert_eq!(
+                    converged.rewritten.len() + converged.matched.len(),
+                    usize::from(SLOTS)
+                );
+                for slot in 0..SLOTS {
+                    check(
+                        Some(&self.newer),
+                        NodeSlot(slot),
+                        self.newer.build,
+                        &mut Volumes::view(&volumes),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{first:?}, second {second_cut}, slot {slot}: {error}")
+                    });
+                }
+                assert!(
+                    !volumes.holds_temporary_files(),
+                    "{first:?}, second {second_cut}: a temporary selector survived"
+                );
+            }
+        }
+    }
+
+    /// Run the update with `first` injected, then stop every machine. Returns
+    /// the volumes, the slot whose selector a silent tear published and what
+    /// each slot must hold.
+    fn fail_update(&self, first: &Failure) -> (Volumes, Option<NodeSlot>, [Expected; 3]) {
+        let volumes = self.reconciled_older();
+        volumes.storages[first.volume].fail_at(first.cut, first.mode);
+        let outcome = reconcile(
+            Some(&self.newer),
+            &self.directories(),
+            &mut Volumes::view(&volumes),
+        );
+        volumes.crash(first.crash);
+        let slot = NodeSlot(u8::try_from(first.volume).expect("slot fits"));
+        let torn = (first.mode == FaultMode::SilentTornWrite
+            && first.operation == StorageOperation::Write
+            && outcome.is_ok())
+        .then_some(slot);
+        let expected = std::array::from_fn(|index| match index.cmp(&first.volume) {
+            std::cmp::Ordering::Less => Expected::Newer,
+            std::cmp::Ordering::Equal => Expected::Either,
+            std::cmp::Ordering::Greater if outcome.is_ok() => Expected::Newer,
+            std::cmp::Ordering::Greater => Expected::Older,
+        });
+        (volumes, torn, expected)
+    }
+
+    /// Each slot holds what `expected` names, and a slot whose update failed
+    /// part way holds the old or the new selector whole. Only a silent tear
+    /// leaves it with neither.
+    fn assert_whole_selectors(
+        &self,
+        volumes: &Volumes,
+        expected: [Expected; 3],
+        torn: Option<NodeSlot>,
+    ) -> Result<(), SweepViolation> {
+        for (slot, expected) in (0..SLOTS).map(NodeSlot).zip(expected) {
+            let older = check(
+                Some(&self.older),
+                slot,
+                self.older.build,
+                &mut Volumes::view(volumes),
+            )
+            .is_ok();
+            let newer = check(
+                Some(&self.newer),
+                slot,
+                self.newer.build,
+                &mut Volumes::view(volumes),
+            )
+            .is_ok();
+            match expected {
+                Expected::Newer if !newer => {
+                    return Err(SweepViolation::ReconciledSelectorLost { slot });
+                }
+                Expected::Older if newer => return Err(SweepViolation::SkippedAhead { slot }),
+                Expected::Older if !older => return Err(SweepViolation::NoWholeSelector { slot }),
+                Expected::Either if !older && !newer && torn != Some(slot) => {
+                    return Err(SweepViolation::NoWholeSelector { slot });
+                }
+                Expected::Newer | Expected::Older | Expected::Either => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Volumes {
+    fn new(root: &Path) -> Self {
+        let parents: Vec<PathBuf> = (0..SLOTS)
+            .map(|slot| {
+                data_directory(root, slot)
+                    .parent()
+                    .expect("a data directory has a parent")
+                    .to_path_buf()
+            })
+            .collect();
+        let storages = parents
+            .iter()
+            .map(|parent| {
+                let storage = SimStorage::default();
+                block_on(async {
+                    storage.create_directories(parent).await?;
+                    let mut directory = PathBuf::from("/");
+                    storage.sync_directory(&directory).await?;
+                    for component in parent.components().skip(1) {
+                        directory.push(component);
+                        storage.sync_directory(&directory).await?;
+                    }
+                    io::Result::Ok(())
+                })
+                .expect("the volume holds the selector directory");
+                storage
+            })
+            .collect();
+        Self { storages, parents }
+    }
+
+    /// The same volumes, as the I/O of one reconciliation.
+    const fn view(volumes: &Self) -> Unguarded<'_> {
+        Unguarded {
+            volumes,
+            skip_directory_sync: false,
+            skip_file_sync: false,
+        }
+    }
+
+    fn storage(&self, path: &Path) -> &SimStorage {
+        let index = self
+            .parents
+            .iter()
+            .position(|parent| path.starts_with(parent))
+            .expect("every selector path lies on a volume");
+        &self.storages[index]
+    }
+
+    fn clear_traces(&self) {
+        for storage in &self.storages {
+            storage.clear_trace();
+        }
+    }
+
+    fn crash(&self, crash: Crash) {
+        for storage in &self.storages {
+            storage.crash(crash);
+        }
+    }
+
+    fn holds_temporary_files(&self) -> bool {
+        self.parents.iter().enumerate().any(|(slot, parent)| {
+            let selector = selector_path(&parent.join(format!("slot-{slot}")));
+            let mut name = selector.into_os_string();
+            name.push(TEMPORARY_SUFFIX);
+            block_on(self.storages[slot].exists(Path::new(&name))).unwrap_or(true)
+        })
+    }
+}
+
+impl SelectorIo for Volumes {
+    fn read(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        Self::view(self).read(path)
+    }
+
+    fn write_synced(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        Self::view(self).write_synced(path, bytes)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        Self::view(self).rename(from, to)
+    }
+
+    fn sync_directory(&mut self, directory: &Path) -> io::Result<()> {
+        Self::view(self).sync_directory(directory)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        Self::view(self).remove(path)
+    }
+}
+
+impl SelectorIo for Unguarded<'_> {
+    fn read(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let storage = self.volumes.storage(path);
+        block_on(async {
+            if !storage.exists(path).await? {
+                return Ok(None);
+            }
+            let file = storage.open(path, OpenMode::Read).await?;
+            let length = usize::try_from(file.length().await?).map_err(io::Error::other)?;
+            file.read(0, length).await.map(Some)
+        })
+    }
+
+    fn write_synced(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let storage = self.volumes.storage(path);
+        block_on(async {
+            let mut file = storage.open(path, OpenMode::Create).await?;
+            file.write(0, bytes.to_vec()).await?;
+            if self.skip_file_sync {
+                return Ok(());
+            }
+            file.sync().await
+        })
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        block_on(self.volumes.storage(to).rename(from, to))
+    }
+
+    fn sync_directory(&mut self, directory: &Path) -> io::Result<()> {
+        if self.skip_directory_sync {
+            return Ok(());
+        }
+        block_on(self.volumes.storage(directory).sync_directory(directory))
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        block_on(self.volumes.storage(path).remove_file(path))
+    }
+}
+
+/// Write and read fail in every mode that applies to them. Any other
+/// operation fails before or after its effect.
+fn modes_for(operation: StorageOperation) -> Vec<FaultMode> {
+    if operation == StorageOperation::Write {
+        vec![
+            FaultMode::Before,
+            FaultMode::After,
+            FaultMode::TornWrite,
+            FaultMode::SilentTornWrite,
+        ]
+    } else {
+        vec![FaultMode::Before, FaultMode::After]
+    }
+}
+
+fn data_directory(root: &Path, slot: u8) -> PathBuf {
+    root.join(format!("volume-{slot}"))
+        .join(format!("slot-{slot}"))
+}
+
+fn selection(root: &Path, epoch: u64, build: &[u8]) -> Selection {
+    Selection {
+        epoch: SelectionEpoch(epoch),
+        plan: PlanGeneration(epoch),
+        disks: DiskSet::Original,
+        build: Digest::of(build),
+        slots: (0..SLOTS)
+            .map(|slot| {
+                (
+                    NodeSlot(slot),
+                    SlotSelection {
+                        data_directory: data_directory(root, slot),
+                        root: RootIdentity {
+                            cluster: CLUSTER,
+                            node: slot,
+                            disk: DiskIncarnation(u128::from(slot) + 1),
+                        },
+                        configuration: Digest::of(b"configuration"),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The disk identity layout the selection reads: magic, version, cluster,
+/// node, storage incarnation and an XXH3 checksum, little endian.
+fn identity_bytes(slot: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&IDENTITY_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&IDENTITY_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&CLUSTER.to_le_bytes());
+    bytes.push(slot);
+    bytes.extend_from_slice(&(u128::from(slot) + 1).to_le_bytes());
+    let checksum = calculate_checksum(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}

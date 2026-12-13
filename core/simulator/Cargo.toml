@@ -58,6 +58,7 @@ tracing-subscriber = { workspace = true }
 # ships. See `partitions/Cargo.toml`.
 partitions = { workspace = true, features = ["fault-injection"] }
 twox-hash = { workspace = true }
+upgrade = { workspace = true }
 
 [lints]
 workspace = true

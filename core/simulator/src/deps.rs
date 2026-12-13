@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::executor::{TimerHandle, yield_once};
+use crate::storage::Crash;
 use clock::Clock;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyTimestamp, variadic};
@@ -131,6 +132,19 @@ pub struct SimJournal<S: Storage> {
     append_hold: Cell<bool>,
     #[cfg(test)]
     append_waiters: RefCell<Vec<Waker>>,
+    /// Entries written but not yet synced, as `(header, offset)`. Production
+    /// indexes an entry only after its fsync, so these stay out of `headers`
+    /// until then. A process restart finds them in the page cache, a power
+    /// loss takes them.
+    unsynced: RefCell<Vec<(PrepareHeader, usize)>>,
+    /// Entries power losses took from the unsynced tail, for fault counts.
+    #[cfg(test)]
+    lost_to_power: Cell<usize>,
+    /// Appends park between their write and their sync while set. See
+    /// [`SimJournal::hold_syncs`].
+    sync_hold: Cell<bool>,
+    #[cfg(test)]
+    sync_waiters: RefCell<Vec<Waker>>,
     /// Debug-only single-accessor tripwire. `entry` / `append` hold a
     /// [`JournalAccessGuard`] across their whole body, including the storage
     /// `.await`, so if a suspending storage tier ever let a second task touch
@@ -156,6 +170,12 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             append_hold: Cell::new(false),
             #[cfg(test)]
             append_waiters: RefCell::new(Vec::new()),
+            unsynced: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            lost_to_power: Cell::new(0),
+            sync_hold: Cell::new(false),
+            #[cfg(test)]
+            sync_waiters: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
             accessing: Cell::new(false),
         }
@@ -176,6 +196,22 @@ impl<S: Storage> std::fmt::Debug for SimJournal<S> {
             .field("offsets", &"<UnsafeCell>")
             .field("write_offset", &self.write_offset.get())
             .finish()
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; the insert holds no reference across an `.await` and every \
+              caller is done with any header reference before it changes the journal"
+)]
+impl<S: Storage> SimJournal<S> {
+    /// Make a synced entry visible, as production indexes an entry after its fsync.
+    fn index(&self, header: PrepareHeader, offset: usize) {
+        unsafe { &mut *self.headers.get() }.insert(header.op, header);
+        unsafe { &mut *self.offsets.get() }.insert(header.op, offset);
+        let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
+        self.last_op.set(Some(head));
     }
 }
 
@@ -366,23 +402,38 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
             }
         })
         .await;
-        // Held across the write `.await`; see `entry` for the single-accessor
-        // invariant this tripwire guards.
+        let header = *entry.header();
+        let offset = {
+            // Held across the write `.await`; see `entry` for the single-accessor
+            // invariant this tripwire guards.
+            #[cfg(debug_assertions)]
+            let _access = JournalAccessGuard::new(&self.accessing);
+            let message_bytes = entry.into_frozen();
+            let offset = self.write_offset.get();
+            let bytes_written = self
+                .storage
+                .write_at(offset, message_bytes.as_slice().to_vec())
+                .await?;
+            self.write_offset.set(offset + bytes_written);
+            offset
+        };
+        self.unsynced.borrow_mut().push((header, offset));
+        #[cfg(test)]
+        std::future::poll_fn(|context| {
+            if self.sync_hold.get() {
+                self.sync_waiters.borrow_mut().push(context.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        self.unsynced
+            .borrow_mut()
+            .retain(|(written, _)| written.op != header.op);
         #[cfg(debug_assertions)]
         let _access = JournalAccessGuard::new(&self.accessing);
-        let header = *entry.header();
-        let message_bytes = entry.into_frozen();
-        let offset = self.write_offset.get();
-
-        let bytes_written = self
-            .storage
-            .write_at(offset, message_bytes.as_slice().to_vec())
-            .await?;
-        unsafe { &mut *self.headers.get() }.insert(header.op, header);
-        unsafe { &mut *self.offsets.get() }.insert(header.op, offset);
-        self.write_offset.set(offset + bytes_written);
-        let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
-        self.last_op.set(Some(head));
+        self.index(header, offset);
         Ok(())
     }
 
@@ -444,6 +495,64 @@ impl JournalHandle for SimJournal<MemStorage> {
               `forget_body` aliases none"
 )]
 impl SimJournal<MemStorage> {
+    /// The stop of the process that drives this journal. Its unsynced entries
+    /// stay in the page cache through a process crash, so the restart's scan
+    /// indexes them, and are gone after a power loss. A torn tail entry is the
+    /// same loss, as recovery truncates it.
+    pub fn crash(&self, crash: Crash) {
+        let unsynced = std::mem::take(&mut *self.unsynced.borrow_mut());
+        match crash {
+            Crash::Process => {
+                for (header, offset) in unsynced {
+                    self.index(header, offset);
+                }
+            }
+            #[cfg(test)]
+            Crash::PowerLoss => self
+                .lost_to_power
+                .set(self.lost_to_power.get() + unsynced.len()),
+            #[cfg(not(test))]
+            Crash::PowerLoss => drop(unsynced),
+        }
+    }
+
+    /// Entries power losses took before their sync completed.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn entries_lost_to_power(&self) -> usize {
+        self.lost_to_power.get()
+    }
+
+    /// Park every append from now on between its write and its sync, until
+    /// [`Self::release_syncs`]: the entry is on its way to disk but not
+    /// acknowledged.
+    #[cfg(test)]
+    pub fn hold_syncs(&self) {
+        self.sync_hold.set(true);
+    }
+
+    #[cfg(test)]
+    pub fn release_syncs(&self) {
+        self.sync_hold.set(false);
+        for waiter in self.sync_waiters.borrow_mut().drain(..) {
+            waiter.wake();
+        }
+    }
+
+    /// Whether appends park before their sync, which parks the pump that
+    /// awaits them too.
+    #[must_use]
+    pub const fn syncs_held(&self) -> bool {
+        self.sync_hold.get()
+    }
+
+    /// Entries written whose sync has not completed.
+    #[cfg(test)]
+    #[must_use]
+    pub fn unsynced_entries(&self) -> usize {
+        self.unsynced.borrow().len()
+    }
+
     /// Highest op appended, `None` when empty. Survives a restart because the
     /// harness retains the whole journal behind an `Rc`.
     #[must_use]
