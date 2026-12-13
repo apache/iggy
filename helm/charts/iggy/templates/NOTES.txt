@@ -4,7 +4,7 @@ The StatefulSet requests zero Pods. Wait for every voter to exit.
 Verify the claims and run storage preflight before restarting.
 https://iggy.apache.org/docs/server/helm#stop-and-restart-all-voters
 {{- else if $statefulSet.enabled -}}
-Helm --wait and Pod readiness can succeed before quorum or storage recovery.
+Helm --wait and Pod readiness can succeed before quorum or partition recovery.
 Verify every voter and its disk before sending traffic or stopping another voter.
   kubectl -n {{ .Release.Namespace }} get statefulset {{ include "iggy.fullname" . }}
   kubectl -n {{ .Release.Namespace }} get pods,pvc -l app.kubernetes.io/instance={{ .Release.Name }}

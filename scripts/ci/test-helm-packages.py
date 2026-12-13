@@ -92,6 +92,11 @@ class ChartPackages(unittest.TestCase):
         source, pulled, work = self.server, self.pulled, self.work
         options = ["--kube-version", "1.32.0", "--set", "server.image.tag=local"]
         example = "cluster-statefulset.yaml"
+        probes = {
+            "startupProbe": "/ping",
+            "livenessProbe": "/ping",
+            "readinessProbe": "/ready",
+        }
 
         def render(*args):
             docs = self.compare_render(
@@ -130,10 +135,10 @@ class ChartPackages(unittest.TestCase):
         pod = custom["StatefulSet", "iggy"]["template"]["spec"]
         self.assertEqual(pod["terminationGracePeriodSeconds"], 120)
         self.assertEqual(pod["containers"][0]["startupProbe"]["failureThreshold"], 90)
-        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        for probe, path in probes.items():
             self.assertEqual(
                 pod["containers"][0][probe]["httpGet"],
-                {"path": "/ping", "port": "http", "scheme": "HTTPS"},
+                {"path": path, "port": "http", "scheme": "HTTPS"},
             )
         stopped = render("--set", "server.statefulSet.stopped=true")
         self.assertEqual(stopped["StatefulSet", "iggy"], dict(running, replicas=0))
@@ -219,9 +224,9 @@ class ChartPackages(unittest.TestCase):
                     "subPath": "data/root",
                 },
             )
-            for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+            for probe, path in probes.items():
                 self.assertEqual(
-                    container[probe]["httpGet"], {"path": "/ping", "port": "http"}
+                    container[probe]["httpGet"], {"path": path, "port": "http"}
                 )
                 self.assertEqual(container[probe].get("timeoutSeconds"), 5, probe)
             self.assertEqual(container["startupProbe"]["failureThreshold"], 30)

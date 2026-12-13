@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# New clusters only. Supply a pinned server image with replica DNS support.
+# New clusters only. Pin a server image with replica DNS and HTTP /ready support.
 ui:
   enabled: false
 

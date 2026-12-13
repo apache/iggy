@@ -170,7 +170,7 @@ a Pod outside the roster. Neither operation changes membership.
 ### Fixed StatefulSet
 
 Install on Kubernetes 1.32+ with IPv4 Pod networking, the shared Secret
-and a pinned server image containing [commit 9832a45bdd](https://github.com/apache/iggy/commit/9832a45bdd).
+and a pinned server image with replica DNS and HTTP `/ready` support.
 The default image predates replica DNS support. For a local test,
 [build and load the kind image](#dns-on-the-pod-network) first.
 
@@ -181,12 +181,16 @@ helm install iggy "$chart" -n antithesis \
   --set server.image.repository=iggy-local,server.image.tag=replica-dns,server.image.pullPolicy=IfNotPresent \
   --set-string 'server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=1' \
   --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false'
-kubectl -n antithesis wait --for=create pod/iggy-{0..2} --timeout=10m
+for pod in iggy-{0..2}; do
+  kubectl -n antithesis wait --for=create "pod/$pod" --timeout=10m
+done
 kubectl -n antithesis wait --for=condition=Ready pod/iggy-{0..2} --timeout=10m
 ```
 
 Choose `server.statefulSet.voters` (1 to 32, default 3) and
 `server.statefulSet.clusterDomain` at install. Keep `server.replicaCount=1`.
+Use a literal `server.cluster.name` such as `iggy-2026`. Avoid blank names,
+numbers, booleans and bracketed lists, even when quoted.
 Leave the roster empty and `selfReplicaId` at zero. Each Pod takes its ID from
 the Pod index label. Keep the StatefulSet name within 52 characters and
 all five ports distinct, including QUIC. The chart fixes one replica
@@ -204,13 +208,14 @@ in the DNS SANs for CA-backed replica TLS.
 
 The headless Service publishes Pod DNS records even before readiness so
 peers can reconnect during recovery. The client Service routes traffic
-only to ready Pods. HTTP `/ping` and Helm `--wait` can succeed while login
-still returns 503. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
+only to ready Pods. Startup and liveness use `/ping`. Readiness uses `/ready`
+to check local storage and metadata recovery. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
 on every voter before sending traffic or stopping another voter.
 
 Keep the controller, names, ports, cluster identity and disk mapping fixed.
 Connected Helm operations use `lookup` to check workloads and retained
-claims. A running upgrade requires the live replica count to match the
+claims. A running upgrade requires `spec.ordinals.start` to be zero or
+unset. The live replica count must match the
 last Helm request in `iggy.apache.org/desired-replicas`. An explicit stop
 remains available. [Check for external scaling](https://iggy.apache.org/docs/server/helm#check-for-external-scaling)
 even when the count matches. A Helm `--dry-run=server` can miss a field
@@ -221,7 +226,7 @@ Follow [retained claim recovery](https://iggy.apache.org/docs/server/helm#recove
 after an uninstall. A fresh install cannot adopt these claims.
 
 Updates use `OnDelete`. Follow the [replacement and recovery checks](https://iggy.apache.org/docs/server/helm#replace-one-voter)
-before deleting any Pod. The disruption budget counts HTTP-ready Pods.
+before deleting any Pod. The disruption budget counts Pods that pass `/ready`.
 For downtime use `server.statefulSet.stopped=true` to stop all voters
 without changing membership. Follow the [full restart procedure](https://iggy.apache.org/docs/server/helm#stop-and-restart-all-voters)
 before resuming. If a claim disappears, stop replacement writers and

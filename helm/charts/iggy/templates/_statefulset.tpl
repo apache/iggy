@@ -86,8 +86,13 @@ under the License.
   {{- if or (ne (toJson $server.enabled) "true") (ne (toJson $cluster.enabled) "true") }}
     {{- fail "Set server.enabled=true and server.cluster.enabled=true for a StatefulSet." }}
   {{- end }}
-  {{- if not (and (kindIs "string" $cluster.name) $cluster.name) }}
+  {{- if not (and (kindIs "string" $cluster.name) (trim $cluster.name)) }}
     {{- fail "Set server.cluster.name to a nonempty string before installing a StatefulSet." }}
+  {{- end }}
+  {{- /* Iggy infers the type of IGGY_CLUSTER_NAME even for quoted Helm strings. */}}
+  {{- $number := `(?i)^[+-]?(([0-9]+[.]?[0-9]*|[.][0-9]+)(e[+-]?[0-9]+)?|inf(inity)?|nan)$` }}
+  {{- if or (has (lower $cluster.name) (list "true" "false")) (regexMatch $number $cluster.name) (and (hasPrefix "[" $cluster.name) (hasSuffix "]" $cluster.name)) }}
+    {{- fail "Use a server.cluster.name such as iggy-2026. Iggy parses booleans, numbers and bracketed lists as non-string values." }}
   {{- end }}
   {{- if contains "$(" $cluster.name }}
     {{- fail "Use a literal server.cluster.name without variable references. All voters must share one cluster ID." }}
@@ -249,6 +254,10 @@ under the License.
   {{- $expectedReplicas := get $annotations "iggy.apache.org/desired-replicas" | default "unknown" }}
   {{- if and (not $server.statefulSet.stopped) (ne (toString $spec.replicas) $expectedReplicas) }}
     {{- fail (printf "StatefulSet %s has %v replicas. The last Helm count was %s. Check external scaling and voter disks before starting Pods. Use server.statefulSet.stopped=true for a coordinated stop." .installed.metadata.name $spec.replicas $expectedReplicas) }}
+  {{- end }}
+  {{- $ordinals := $spec.ordinals | default dict }}
+  {{- if and (not $server.statefulSet.stopped) (ne (int $ordinals.start) 0) }}
+    {{- fail "Restore spec.ordinals.start to 0 and verify the voter disks before starting Pods. Use server.statefulSet.stopped=true for a coordinated stop." }}
   {{- end }}
   {{- if ne $server.cluster.name $env.IGGY_CLUSTER_NAME }}
     {{- fail (printf "Restore server.cluster.name to %q. It identifies the cluster on disk." $env.IGGY_CLUSTER_NAME) }}

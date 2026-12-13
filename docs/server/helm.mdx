@@ -50,7 +50,7 @@ This example starts a fresh cluster in the `antithesis` namespace. It uses the D
 
 ### Choose the server image
 
-The chart's default server image, `0.10.0`, predates replica DNS and live admission. Build from [the replica DNS merge](https://github.com/apache/iggy/commit/9832a45bdd) or a later revision that includes it. Use the chart, server and CLI from the same checkout for the remaining cluster examples. For a local kind cluster, build and load the image once.
+The chart's default server image, `0.10.0`, predates replica DNS and live admission. Use the chart, server and CLI from the same checkout. Deployments using DNS require [replica DNS support](https://github.com/apache/iggy/commit/9832a45bdd). The StatefulSet also requires HTTP `/ready`. Older images without this endpoint leave Pods unready. For a local kind cluster, build and load the image once.
 
 ```bash
 docker build -f core/server/Dockerfile -t iggy-local:replica-dns .
@@ -144,13 +144,15 @@ server:
 
 For production, use `server.affinity.podAntiAffinity` to spread voters across nodes. Match the server's `app.kubernetes.io/instance` label and use `kubernetes.io/hostname` as the topology key. The chart allows co-location, so a single node failure can otherwise remove quorum. On shared nodes, size `resources` and the shard allocation for each Pod and avoid pinning multiple voters to the same CPUs.
 
-Keep the StatefulSet name within 52 characters to leave space for the Pod's revision label. Use a literal `server.cluster.name` without variable references so every voter derives the same cluster ID. Give the five listeners distinct ports, including QUIC. Set `server.statefulSet.clusterDomain` before installing if your DNS suffix differs from `cluster.local`. For offline renders pass the target version, for example `--kube-version 1.32.0`.
+Keep the StatefulSet name within 52 characters to leave space for the Pod's revision label. Choose a nonblank, literal `server.cluster.name` such as `iggy-2026`. Iggy interprets numbers, booleans and bracketed lists as non-string settings even when quoted in YAML. Avoid variable references so every voter derives the same cluster ID. Give the five listeners distinct ports, including QUIC. Set `server.statefulSet.clusterDomain` before installing if your DNS suffix differs from `cluster.local`. For offline renders pass the target version, for example `--kube-version 1.32.0`.
 
 ```bash
 chart=./helm/charts/iggy
 helm install iggy "$chart" -n antithesis \
   -f "$chart/examples/cluster-statefulset.yaml" -f stateful-image.yaml
-kubectl -n antithesis wait --for=create pod/iggy-{0..2} --timeout=10m
+for pod in iggy-{0..2}; do
+  kubectl -n antithesis wait --for=create "pod/$pod" --timeout=10m
+done
 kubectl -n antithesis wait --for=condition=Ready pod/iggy-{0..2} --timeout=10m
 kubectl -n antithesis get pods,pvc
 kubectl -n antithesis exec -it iggy-0 -- iggy -u iggy cluster members
@@ -164,9 +166,9 @@ Peers, HTTP relays and redirected clients must resolve and reach every Pod name.
 
 The headless Service sets `publishNotReadyAddresses: true` so peers can resolve [Pod DNS names](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods) during startup and recovery. The client Service routes traffic only to ready Pods. Redirected clients connect directly to Pod addresses and can reach a voter before it is ready.
 
-All three probes check `/ping` with a 5-second timeout and use HTTPS when `IGGY_HTTP_TLS_ENABLED=true`. Startup allows 30 probes at 10-second intervals. If local recovery takes longer, Kubernetes restarts the container and recovery starts over. Increase `server.statefulSet.startupProbeFailureThreshold` before restarting a voter with a large data directory.
+Startup and liveness check `/ping`. Startup allows 30 probes at 10-second intervals. If the HTTP listener takes longer to start, increase `server.statefulSet.startupProbeFailureThreshold` before restarting the voter. All three probes have a 5-second timeout and use HTTPS when `IGGY_HTTP_TLS_ENABLED=true`.
 
-Helm `--wait` can return before `OnDelete` Pods start. Even after Pod readiness succeeds, login can still return HTTP 503.
+Readiness checks `/ready`. A recovering voter returns 503 until its storage is verified and its local metadata view and recovery barrier are settled. The client Service and disruption budget use this readiness signal. Quorum and partition recovery still need separate checks. Helm `--wait` can return before `OnDelete` Pods start.
 
 Before sending traffic, resuming writes or stopping another voter, verify the expected roster on the metadata primary. Each member must be a reachable, ready, committed voter. Check each Pod directly so the client Service cannot send the request to a different voter. For example, forward voter 0's HTTP port in one terminal.
 
@@ -184,19 +186,25 @@ iggy_get() {
     curl -fsS --max-time 10 -H @- "http://127.0.0.1:13000/$1" "${@:2}"
 }
 iggy_get 'cluster/members?consistency=linearizable&limit=32' |
-  jq -e '.observation.observer_role == "primary" and
-    (.members.items | map(.node_id) == [0,1,2] and
-      all(.committed_role == "voter" and .observation.reachability == "reachable" and .observation.ready))'
+  jq -e 'select(.observation.observer_role == "primary") |
+    .members.items |
+    select(map(.node_id) == [0,1,2] and
+      all(.committed_role == "voter" and .observation.reachability == "reachable" and
+          .observation.ready and
+          (.storage_incarnation | test("^[0-9a-f]{32}$") and test("[1-9a-f]")))) |
+    .[] | {node_id, storage_incarnation}'
 iggy_get 'streams?limit=1' -D - -o /dev/null | grep -i '^iggy-applied-op:'
 iggy_get metrics | grep -E '^partitions_(awaiting_load|storage_recovering|untrusted_log)'
 unset token
 ```
 
+Compare each `storage_incarnation` from the linearizable read with the corresponding Pod’s startup log (`The disk of this node has storage incarnation ...`) and the [original disk inventory](#protect-the-installed-layout). Zero means unbound. On first startup, wait for the bindings to commit. For a previously bound voter, **pause recovery** if the binding is missing, zero or differs from either record. Preserve the disks and investigate before resuming writes or replacing another voter.
+
 Repeat the local stream and metrics checks for every voter. Require all three gauges to be zero on every shard. A value of `-1` means the inventory is unknown. A refused copy can be absent from these gauges. Check for `partition_refused` in the logs and follow the [storage and operation checks](/docs/server/upgrading#release-compatibility). On any failed request, missing evidence or lagging copy, keep maintenance open and leave the next Pod running.
 
 ### Protect the installed layout
 
-Voter 2 mounts `iggy-server-data-iggy-2` at `/app/local_data`, using `root` or `<subPath>/root` inside the volume. Kubernetes retains each claim on stop and uninstall. Record every ordinal, PVC UID, PV and disk incarnation at first startup. Read the incarnation from the server's startup log. Static voters can report zero in the membership response even after metadata records a binding.
+Voter 2 mounts `iggy-server-data-iggy-2` at `/app/local_data`, using `root` or `<subPath>/root` inside the volume. Kubernetes retains each claim on stop and uninstall. At first startup, record each ordinal, PVC UID, PV and disk incarnation after the [membership check](#verify-recovery) agrees with the local startup log. Keep this inventory outside the cluster.
 
 Keep the claim template annotations, storage class, access mode, size and subpath fixed. The chart sets `whenScaled` and `whenDeleted` to `Retain`. Verify both policies before a stop or uninstall. Helm uninstall skips template guards. If the driver supports expansion, expand each actual PVC and verify filesystem capacity. A replacement claim would use the original size.
 
@@ -208,12 +216,12 @@ Use `helm upgrade --dry-run=server` to exercise [Helm lookup](https://helm.sh/do
 
 ### Check for external scaling
 
-The StatefulSet annotation `iggy.apache.org/desired-replicas` records the last count Helm requested. A connected upgrade to a running cluster stops if the annotation is missing or differs from the live count. A coordinated stop remains available. This check runs only during Helm operations. Compare the count with the last successful release and check for autoscalers before an upgrade.
+The StatefulSet annotation `iggy.apache.org/desired-replicas` records the last count Helm requested. A connected upgrade that starts or keeps voters running fails if the annotation is missing, differs from the live count or `spec.ordinals.start` is nonzero. A shifted range maps Pods to the wrong voter roster. Restore the start to zero while stopped and verify the original disks. A coordinated stop remains available. This check runs only during Helm operations. Compare the count with the last successful release and check for autoscalers before an upgrade.
 
 ```bash
 kubectl -n antithesis get hpa
 kubectl -n antithesis get sts iggy --show-managed-fields -o json |
-  jq '{live: .spec.replicas, requested: .metadata.annotations["iggy.apache.org/desired-replicas"],
+  jq '{live: .spec.replicas, start: (.spec.ordinals.start // 0), requested: .metadata.annotations["iggy.apache.org/desired-replicas"],
        owners: [.metadata.managedFields[] | select(.fieldsV1."f:spec"."f:replicas" != null) |
          {manager, subresource}]}'
 ```
@@ -234,7 +242,7 @@ Use the target Kubernetes version. On a conflict, pause external scaling, verify
 
 The StatefulSet uses `OnDelete`. A template update leaves running Pods alone, but any unexpected replacement takes the staged template. Stage only [compatible changes](/docs/server/upgrading#release-compatibility) while running.
 
-The server disruption budget sets [`minAvailable`](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) to the founding count minus one for three or more voters and the full count otherwise. Scaling down does not lower this minimum. It counts HTTP readiness, so coordinate drains during recovery. Manual deletion and scaling bypass the budget.
+The server disruption budget sets [`minAvailable`](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) to the founding count minus one for three or more voters and the full count otherwise. Scaling down does not lower this minimum. It counts Pods that pass `/ready`. Coordinate drains until all partitions recover. Manual deletion and scaling bypass the budget.
 
 1. Verify the disk inventory. With `iggy.sim=debug` enabled, record the metadata primary's `iggy-applied-op` from an authenticated `GET /streams?limit=1` and each hosted partition primary's committed operation.
 2. Connect to the metadata primary and enter the root password when prompted. Check that the observer is the primary. If it changes, update `primary` and check again.

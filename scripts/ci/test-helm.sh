@@ -859,7 +859,7 @@ validate_stateful_set() {
   helm template iggy "$CHART_DIR" --set server.statefulSet=null --is-upgrade | cmp - "$HELM_RENDER_DIR/default.yaml"
   helm lint --strict "$CHART_DIR" "${options[@]}"
   helm "${install[@]}" > "$notes"
-  grep -Fq 'before quorum or storage recovery' "$notes"
+  grep -Fq 'before quorum or partition recovery' "$notes"
   grep -Fq 'Verify every voter and its disk' "$notes"
   grep -Fq 'kubectl -n example get statefulset iggy-test' "$notes"
   grep -Fq 'Never use kubectl scale' "$notes"
@@ -873,6 +873,10 @@ validate_stateful_set() {
   assert_helm_rejected "predates replica DNS support" "${render_args[@]}" --set server.image.tag=0.10.1-edge.3
   helm "${render_args[@]}" --set server.image.tag=0.10.1-edge.4 >/dev/null
   assert_helm_rejected "literal server.cluster.name" "${render_args[@]}" --set-string "server.cluster.name=iggy-\$(POD_INDEX)"
+  for value in '   ' 2026 true FaLsE -42 +1.5 .5 1e3 -Inf Infinity NaN '[voter]'; do
+    assert_helm_rejected "server.cluster.name" "${render_args[@]}" --set-string "server.cluster.name=$value"
+  done
+  helm "${render_args[@]}" --set-string server.cluster.name=iggy-2026 >/dev/null
   assert_helm_rejected "Unknown server.statefulSet.voter" "${render_args[@]}" --set server.statefulSet.voter=1
   assert_helm_rejected "Unknown server.statefulSet.enable" template iggy "$CHART_DIR" --set server.statefulSet.enable=true
   assert_helm_rejected "five distinct ports including QUIC" "${render_args[@]}" --set server.ports.quic=9191,server.ports.tcpReplica=9191
@@ -1312,7 +1316,7 @@ smoke_stateful_set_guards() {
   local release="${HELM_SMOKE_RELEASE}-fixed"
   local stopped=(-f "$CHART_DIR/examples/cluster-statefulset.yaml" --set 'server.statefulSet.stopped=true,server.image.tag=local')
   local upgrade=(upgrade "$release" "$CHART_DIR" --reuse-values)
-  local claim="iggy-server-data-$release" change volumes
+  local claim="iggy-server-data-$release" change volumes id
   local kube=(kubectl -n "$HELM_SMOKE_NAMESPACE")
 
   assert_layout_rejected "server.statefulSet.enabled=false" upgrade "$HELM_SMOKE_RELEASE" "$CHART_DIR" --reset-values "${stopped[@]}"
@@ -1344,13 +1348,20 @@ smoke_stateful_set_guards() {
   test -z "$volumes"
   "${kube[@]}" delete pvc "$claim-0"
   helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=false
-  "${kube[@]}" wait --for=create "pvc/$claim-0" "pvc/$claim-1" "pvc/$claim-2" --timeout=60s
+  for id in 0 1 2; do
+    "${kube[@]}" wait --for=create "pvc/$claim-$id" --timeout=60s
+  done
   "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Delete"}}}'
   assert_layout_rejected "persistentVolumeClaimRetentionPolicy" "${upgrade[@]}" --set server.statefulSet.stopped=true
   "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Retain"}}}'
   "${kube[@]}" scale "statefulset/$release" --replicas=0
   assert_layout_rejected 'has 0 replicas. The last Helm count was 3' "${upgrade[@]}"
   helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=true
+  "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"ordinals":{"start":1}}}'
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=true --dry-run=server >/dev/null
+  assert_layout_rejected "spec.ordinals.start" "${upgrade[@]}" --set server.statefulSet.stopped=false
+  "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"ordinals":{"start":0}}}'
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=false --dry-run=server >/dev/null
   volumes=$("${kube[@]}" get pvc "$claim-0" "$claim-1" "$claim-2" -o jsonpath='{.items[*].spec.volumeName}')
   test -z "$volumes"
   "${kube[@]}" delete pvc "$claim-0" "$claim-1"
@@ -1377,7 +1388,9 @@ smoke_stateful_set() {
     --set "server.image.repository=${image%:*},server.image.pullPolicy=Never" --set-string "server.image.tag=${image##*:}" \
     --set-string "server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=$HELM_SMOKE_SERVER_CPU_ALLOCATION" \
     --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false,server.env[2].name=IGGY_MEMORY_POOL_SIZE,server.env[2].value=512 MiB'
-  "${kube[@]}" wait --for=create "${pods[@]}" --timeout="$HELM_SMOKE_TIMEOUT"
+  for id in 0 1 2; do
+    "${kube[@]}" wait --for=create "${pods[id]}" --timeout="$HELM_SMOKE_TIMEOUT"
+  done
   "${kube[@]}" wait --for=condition=Ready "${pods[@]}" --timeout="$HELM_SMOKE_TIMEOUT"
 
   # A backup can report unknown reachability. Check all three voters on the primary.

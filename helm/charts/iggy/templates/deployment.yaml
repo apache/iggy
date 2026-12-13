@@ -331,6 +331,9 @@ spec:
             failureThreshold: 6
   {{- end }}
           readinessProbe:
+  {{- if $statefulSet.enabled }}
+    {{- $_ := set $probe.httpGet "path" "/ready" }}
+  {{- end }}
             {{- toYaml $probe | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
