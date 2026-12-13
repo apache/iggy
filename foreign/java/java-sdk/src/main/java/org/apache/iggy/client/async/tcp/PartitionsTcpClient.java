@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import org.apache.iggy.client.PartitionArguments;
 import org.apache.iggy.client.async.PartitionsClient;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -89,6 +90,24 @@ public class PartitionsTcpClient implements PartitionsClient {
             topologyChanged.run();
             return null;
         });
+    }
+
+    @Override
+    public CompletableFuture<Void> deleteSegments(
+            StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        PartitionArguments.validateSegments(partitionId, segmentsCount);
+        var payload = BytesSerializer.toBytes(streamId);
+        payload.writeBytes(BytesSerializer.toBytes(topicId));
+        payload.writeIntLE(partitionId.intValue());
+        payload.writeIntLE(segmentsCount.intValue());
+
+        log.debug(
+                "Deleting {} segments from partition: {} for stream: {}, topic: {}",
+                segmentsCount,
+                partitionId,
+                streamId,
+                topicId);
+        return connection().sendAndRelease(CommandCode.Segment.DELETE, payload);
     }
 
     @Override
