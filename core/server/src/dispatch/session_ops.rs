@@ -190,6 +190,20 @@ where
     SB: SuperblockStore + 'static,
 {
     let token_hash = PersonalAccessToken::hash_token(token);
+    verify_pat_hash_with_expiry(shard, &token_hash)
+}
+
+fn verify_pat_hash_with_expiry<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    token_hash: &str,
+) -> Result<(u32, CredentialProof, u64), LoginRegisterError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     // PAT expiry gates the login accept/reject, and that outcome folds into
     // the reply, so read the environment-injected bus clock (seed-derived
     // under the simulator), not the wall clock, or a replayed login diverges.
@@ -205,7 +219,7 @@ where
             ));
         }
         let Some((user_id, token_name, token_id)) =
-            users.personal_access_token_index.get(token_hash.as_str())
+            users.personal_access_token_index.get(token_hash)
         else {
             return Err(LoginRegisterError::InvalidToken);
         };
@@ -1303,14 +1317,13 @@ async fn register_with_password<B, MJ, S, SB>(
         Err(LoginRegisterError::UserNotFound)
             if ext_auth.forwards(ExternalAuthCredentialType::UsernamePassword) =>
         {
-            // Boxed to keep the ext-auth state machine out of the
-            // handle_client_request future, which every request pays.
-            Box::pin(external_auth_login(
+            external_auth_login(
                 shard,
                 sessions,
                 ext_auth,
                 origin,
                 header,
+                LocalLookup::Username(wire_request.username.as_str()),
                 Credentials::UsernamePassword {
                     username: wire_request.username.as_str(),
                     password: &wire_request.password,
@@ -1319,7 +1332,7 @@ async fn register_with_password<B, MJ, S, SB>(
                     client_version: &wire_request.version_info,
                     secret: &wire_request.bind_secret,
                 },
-            ))
+            )
             .await;
         }
         Err(error) => {
@@ -1346,15 +1359,16 @@ async fn register_with_pat<B, MJ, S, SB>(
     SB: SuperblockStore + 'static,
 {
     let transport_client_id = origin.id;
-    match verify_pat_credentials(shard, wire_request.token.expose_secret()) {
-        Ok(account) => {
+    let token_hash = PersonalAccessToken::hash_token(wire_request.token.expose_secret());
+    match verify_pat_hash_with_expiry(shard, &token_hash) {
+        Ok((user_id, credential, _)) => {
             if let Err(error) = complete_login_register(
                 shard,
                 sessions,
                 origin,
                 vsr_client_id,
                 header,
-                account,
+                (user_id, credential),
                 ClientRegistration {
                     client_version: &wire_request.version_info,
                     secret: &wire_request.bind_secret,
@@ -1377,12 +1391,13 @@ async fn register_with_pat<B, MJ, S, SB>(
             if !wire_request.token.expose_secret().is_empty()
                 && ext_auth.forwards(ExternalAuthCredentialType::PersonalAccessToken) =>
         {
-            Box::pin(external_auth_login(
+            external_auth_login(
                 shard,
                 sessions,
                 ext_auth,
                 origin,
                 header,
+                LocalLookup::PatHash(&token_hash),
                 Credentials::PersonalAccessToken {
                     token: &wire_request.token,
                 },
@@ -1390,7 +1405,7 @@ async fn register_with_pat<B, MJ, S, SB>(
                     client_version: &wire_request.version_info,
                     secret: &wire_request.bind_secret,
                 },
-            ))
+            )
             .await;
         }
         Err(error) => {
@@ -1404,14 +1419,34 @@ async fn register_with_pat<B, MJ, S, SB>(
     }
 }
 
-/// `true` when this node is the metadata primary and applied the log it
-/// inherited. On shard 0 the consensus instance is checked directly. On peer
-/// shards (`consensus: None`) the question is forwarded to shard 0 over the
-/// existing `MetadataSubmit` channel, because all shards on the same node
-/// share the same `LeftRight` user store and the only missing piece is the
-/// consensus role. A dropped channel (shard-0 inbox full / shutdown) answers
-/// `false` so the caller blocks the callout rather than leaking credentials.
-async fn node_is_applied_settled_primary<B, MJ, S, SB>(shard: &Rc<ShellShard<B, MJ, S, SB>>) -> bool
+/// Key for re-checking whether a credential became local while a peer shard
+/// waited on shard 0's role answer. Reuses the PAT digest computed on the
+/// initial lookup instead of hashing the token again.
+#[derive(Clone, Copy)]
+enum LocalLookup<'a> {
+    Username(&'a str),
+    PatHash(&'a str),
+}
+
+impl LocalLookup<'_> {
+    const fn credential_type(self) -> ExternalAuthCredentialType {
+        match self {
+            Self::Username(_) => ExternalAuthCredentialType::UsernamePassword,
+            Self::PatHash(_) => ExternalAuthCredentialType::PersonalAccessToken,
+        }
+    }
+}
+
+/// `Some(true)` when this node is the metadata primary and applied the log it
+/// inherited, `Some(false)` when it is not, and `None` when a peer shard's
+/// query was dropped by shard 0 (inbox full or shutdown). On shard 0 the
+/// consensus instance is checked directly. On peer shards (`consensus: None`)
+/// the question is forwarded to shard 0 over the existing `MetadataSubmit`
+/// channel, because all shards on the same node share the same `LeftRight`
+/// user store and the only missing piece is the consensus role.
+async fn node_is_applied_settled_primary<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+) -> Option<bool>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1421,20 +1456,19 @@ where
 {
     let metadata = shard.plane.metadata();
     if metadata.consensus.is_some() {
-        return metadata.is_applied_settled_primary();
+        return Some(metadata.is_applied_settled_primary());
     }
     // Non-metadata shard: ask shard 0 for the consensus role.
     let (reply, rx) = shard::channel::<bool>(1);
     shard.forward_metadata_submit(shard::MetadataSubmit::IsAppliedSettledPrimary { reply });
-    rx.recv().await.unwrap_or(false)
+    rx.recv().await.ok()
 }
 
-/// `true` when the local user store still has no valid match for
-/// `credentials`. An expired local token counts as no match, like the
-/// caller's lookup.
+/// `true` when the local user store still has no valid match for `lookup`. An
+/// expired local token counts as no match, like the caller's lookup.
 fn is_unknown_locally<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    credentials: &Credentials<'_>,
+    lookup: LocalLookup<'_>,
 ) -> bool
 where
     B: ShellBus,
@@ -1443,39 +1477,34 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    match credentials {
-        Credentials::UsernamePassword { username, .. } => shard
+    match lookup {
+        LocalLookup::Username(username) => shard
             .plane
             .metadata()
             .mux_stm
             .users()
             .read(|users| users.user_by_name(username).is_none()),
-        Credentials::PersonalAccessToken { token } => matches!(
-            verify_pat_credentials(shard, token.expose_secret()),
+        LocalLookup::PatHash(token_hash) => matches!(
+            verify_pat_hash_with_expiry(shard, token_hash),
             Err(LoginRegisterError::InvalidToken)
         ),
     }
 }
 
-/// Run the external auth callout for a credential with no local match and,
-/// on success, resolve the returned username to a pre-provisioned Iggy user
-/// and complete the login.
-///
-/// Only a primary that applied its inherited log does callouts. Backups and
-/// new primaries can miss an acknowledged user or token, and nodes in a view
-/// change cannot complete the Register proposal. All answer retryable: peer
-/// shards forward the check to shard 0 (the only shard that holds a consensus
-/// instance).
-///
-/// The SDK may replay a login after a transient failure, so the callout can
-/// fire more than once for a single logical login. The external service must
-/// be idempotent; one-time passwords will not work across replays.
+/// Gate and run the external auth callout for a credential with no local match.
+/// Refused logins answer retryable without boxing the HTTP callout state
+/// machine.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwarding the login context into the boxed callout helper keeps the refused path unboxed"
+)]
 async fn external_auth_login<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
     ext_auth: &configs::external_auth::ExternalAuthConfig,
     origin: ClientOrigin,
     header: &RoutedRequestHeader,
+    lookup: LocalLookup<'_>,
     credentials: Credentials<'_>,
     registration: ClientRegistration<'_>,
 ) where
@@ -1485,7 +1514,7 @@ async fn external_auth_login<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let Some(slot) = reserve_callout(shard, ext_auth, origin.id, &credentials).await else {
+    let Some(slot) = reserve_callout(shard, ext_auth, origin.id, lookup).await else {
         surface_login_failure(
             shard,
             origin,
@@ -1496,6 +1525,53 @@ async fn external_auth_login<B, MJ, S, SB>(
         return;
     };
 
+    // Boxed to keep the ext-auth HTTP state machine out of the
+    // handle_client_request future, which every request pays.
+    Box::pin(complete_external_auth_login(
+        shard,
+        sessions,
+        ext_auth,
+        origin,
+        header,
+        credentials,
+        registration,
+        slot,
+    ))
+    .await;
+}
+
+/// Run the admitted external auth callout and, on success, resolve the returned
+/// username to a pre-provisioned Iggy user and complete the login.
+///
+/// Only a primary that applied its inherited log does callouts. Backups and
+/// new primaries can miss an acknowledged user or token, and nodes in a view
+/// change cannot complete the Register proposal. All answer retryable: peer
+/// shards forward the check to shard 0 (the only shard that holds a consensus
+/// instance).
+///
+/// The SDK may replay a login after a transient failure, so the callout can
+/// fire more than once for a single logical login. The external service must
+/// be idempotent; one-time passwords will not work across replays.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the admitted callout slot alongside the borrowed login context"
+)]
+async fn complete_external_auth_login<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ext_auth: &configs::external_auth::ExternalAuthConfig,
+    origin: ClientOrigin,
+    header: &RoutedRequestHeader,
+    credentials: Credentials<'_>,
+    registration: ClientRegistration<'_>,
+    slot: CalloutGuard,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let transport_client_id = origin.id;
     let vsr_client_id = header.client;
     let rejection = credentials.rejection();
@@ -1561,7 +1637,12 @@ async fn external_auth_login<B, MJ, S, SB>(
                     }
                 }
                 Err(AccountRejection::CredentialChanged) => LoginRegisterError::CredentialChanged,
-                Err(_) => rejection,
+                Err(
+                    AccountRejection::NotFound
+                    | AccountRejection::Root
+                    | AccountRejection::Inactive
+                    | AccountRejection::CriticalOptions,
+                ) => rejection,
             }
         }
         ValidatedDecision::Deny { reason } => {
@@ -1576,13 +1657,13 @@ async fn external_auth_login<B, MJ, S, SB>(
     surface_login_failure(shard, origin, header, &login_error).await;
 }
 
-/// Take a callout slot when this node may call out for `credentials`.
+/// Take a callout slot when this node may call out for `lookup`.
 /// `None` means that the login must answer retryable. The reason is logged.
 async fn reserve_callout<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     ext_auth: &configs::external_auth::ExternalAuthConfig,
     transport_client_id: u128,
-    credentials: &Credentials<'_>,
+    lookup: LocalLookup<'_>,
 ) -> Option<CalloutGuard>
 where
     B: ShellBus,
@@ -1591,7 +1672,7 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let credential_type = credentials.credential_type();
+    let credential_type = lookup.credential_type();
 
     let slot = match CalloutGuard::acquire(credential_type, ext_auth.max_concurrent_callouts) {
         Ok(slot) => slot,
@@ -1601,19 +1682,30 @@ where
         }
     };
 
-    if !node_is_applied_settled_primary(shard).await {
-        log_callout_refusal(
-            CalloutRefusal::NotPrimary,
-            credential_type,
-            Some(transport_client_id),
-        );
-        return None;
+    match node_is_applied_settled_primary(shard).await {
+        Some(true) => {}
+        Some(false) => {
+            log_callout_refusal(
+                CalloutRefusal::NotPrimary,
+                credential_type,
+                Some(transport_client_id),
+            );
+            return None;
+        }
+        None => {
+            log_callout_refusal(
+                CalloutRefusal::RoleCheckDropped,
+                credential_type,
+                Some(transport_client_id),
+            );
+            return None;
+        }
     }
 
     // The caller's lookup ran before shard 0 answered a peer shard, so an op
     // applied in between can make the credential local. The replayed login
     // then finds it.
-    if !is_unknown_locally(shard, credentials) {
+    if !is_unknown_locally(shard, lookup) {
         debug!(
             transport_client_id,
             credential_type = %credential_type,
@@ -2571,7 +2663,7 @@ mod tests {
         let bus = SpyBus::default();
         // Replica 1 of 3 at view 0: primary_index(0) == 0, so this is a backup.
         let shard = Rc::new(test_shard(&bus, 1, 3, FIRST_BOOT));
-        assert!(!node_is_applied_settled_primary(&shard).await);
+        assert_eq!(node_is_applied_settled_primary(&shard).await, Some(false));
     }
 
     #[compio::test]
@@ -2579,7 +2671,7 @@ mod tests {
         let bus = SpyBus::default();
         // Replica 0 of 3 at view 0: primary_index(0) == 0, so this IS the primary.
         let shard = Rc::new(test_shard(&bus, 0, 3, FIRST_BOOT));
-        assert!(node_is_applied_settled_primary(&shard).await);
+        assert_eq!(node_is_applied_settled_primary(&shard).await, Some(true));
     }
 
     #[compio::test]
@@ -2587,7 +2679,7 @@ mod tests {
         let bus = SpyBus::default();
         // Solo replica: always primary.
         let shard = Rc::new(test_shard(&bus, 0, 1, FIRST_BOOT));
-        assert!(node_is_applied_settled_primary(&shard).await);
+        assert_eq!(node_is_applied_settled_primary(&shard).await, Some(true));
     }
 
     #[compio::test]
@@ -2599,13 +2691,14 @@ mod tests {
         consensus.set_recovery_barrier(1);
         consensus.advance_commit_max(1);
         assert!(consensus.is_normal() && consensus.is_primary());
-        assert!(
-            !node_is_applied_settled_primary(&shard).await,
+        assert_eq!(
+            node_is_applied_settled_primary(&shard).await,
+            Some(false),
             "the unapplied op can create the credential of the login"
         );
 
         consensus.advance_commit_min(1);
-        assert!(node_is_applied_settled_primary(&shard).await);
+        assert_eq!(node_is_applied_settled_primary(&shard).await, Some(true));
     }
 
     /// The caller found no token, then shard 0 applied its create op before the
@@ -2619,8 +2712,11 @@ mod tests {
         let mux_stm = &shard.plane.metadata().mux_stm;
         mux_stm.users().ensure_root_user("root", "hash");
         let token = SecretString::from(TOKEN.to_owned());
-        let credentials = || Credentials::PersonalAccessToken { token: &token };
-        assert!(is_unknown_locally(&shard, &credentials()));
+        let token_hash = PersonalAccessToken::hash_token(TOKEN);
+        assert!(is_unknown_locally(
+            &shard,
+            LocalLookup::PatHash(&token_hash)
+        ));
 
         mux_stm
             .update(prepare_message(
@@ -2631,10 +2727,7 @@ mod tests {
                     user_id: 0,
                     name: WireName::new("token").expect("name fits"),
                     expiry: 0,
-                    token_hash: PersonalAccessToken::hash_token(TOKEN)
-                        .as_bytes()
-                        .try_into()
-                        .expect("hash fits"),
+                    token_hash: token_hash.as_bytes().try_into().expect("hash fits"),
                 }
                 .to_bytes(),
             ))
@@ -2647,7 +2740,8 @@ mod tests {
             &configs::external_auth::ExternalAuthConfig::default(),
             ClientOrigin::capture(&bus, TRANSPORT),
             request.header(),
-            credentials(),
+            LocalLookup::PatHash(&token_hash),
+            Credentials::PersonalAccessToken { token: &token },
             ClientRegistration {
                 client_version: &ClientVersionInfo {
                     protocol_version: 0,
@@ -2658,17 +2752,31 @@ mod tests {
             },
         )
         .await;
+        let replies = bus.client_replies.borrow();
         assert_eq!(
-            bus.client_replies.borrow().len(),
+            replies.len(),
             1,
             "a token that became local must be refused before the callout"
+        );
+        let (client, frame) = &replies[0];
+        assert_eq!(*client, TRANSPORT);
+        let header: &ReplyHeader = bytemuck::checked::from_bytes(&frame[..HEADER_SIZE]);
+        assert_eq!(
+            header.command,
+            Command::Reply,
+            "refusal must be a retryable Reply, not a terminal Eviction"
+        );
+        assert_eq!(
+            iggy_binary_protocol::result_code(&frame[HEADER_SIZE..]),
+            Some(IggyError::TransientNotAccepted.as_code()),
+            "a token that became local must answer TransientNotAccepted"
         );
     }
 
     /// Build a peer shard (id=1, no consensus) with a shard-0 inbox for
     /// forwarded `IsAppliedSettledPrimary` queries, then run `node_is_applied_settled_primary`
-    /// and answer with `shard0_answer`.
-    async fn peer_shard_primary_check(shard0_answer: bool) -> bool {
+    /// and answer with `shard0_answer` (`None` drops the reply sender).
+    async fn peer_shard_primary_check(shard0_answer: Option<bool>) -> Option<bool> {
         let bus = SpyBus::default();
 
         let (senders, mut inboxes, _reply_inboxes) = shard::shard_mesh_channels(2, 16, 16);
@@ -2710,7 +2818,9 @@ mod tests {
             shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
                 shard::MetadataSubmit::IsAppliedSettledPrimary { reply },
             )) => {
-                let _ = reply.try_send(shard0_answer);
+                if let Some(answer) = shard0_answer {
+                    let _ = reply.try_send(answer);
+                }
             }
             shard::ShardFrame::Consensus { .. }
             | shard::ShardFrame::Replica { .. }
@@ -2723,22 +2833,35 @@ mod tests {
 
     /// A non-metadata shard (id > 0, consensus = None) forwards the check to
     /// shard 0. When shard 0's consensus says "backup", the peer shard must
-    /// get `false` back (not the primary).
+    /// get `Some(false)` back (not the primary).
     #[compio::test]
     async fn given_peer_shard_on_backup_node_when_checking_primary_should_return_false() {
-        assert!(
-            !peer_shard_primary_check(false).await,
+        assert_eq!(
+            peer_shard_primary_check(Some(false)).await,
+            Some(false),
             "peer shard on a backup node must not report primary"
         );
     }
 
     /// Same as above but shard 0 is the primary: the peer shard must get
-    /// `true` back.
+    /// `Some(true)` back.
     #[compio::test]
     async fn given_peer_shard_on_primary_node_when_checking_primary_should_return_true() {
-        assert!(
-            peer_shard_primary_check(true).await,
+        assert_eq!(
+            peer_shard_primary_check(Some(true)).await,
+            Some(true),
             "peer shard on the primary node must report primary"
+        );
+    }
+
+    /// When shard 0 drops the query without answering (inbox full or shutdown),
+    /// the peer shard must see `None` rather than misreporting `NotPrimary`.
+    #[compio::test]
+    async fn given_peer_shard_when_shard_0_drops_role_check_should_return_none() {
+        assert_eq!(
+            peer_shard_primary_check(None).await,
+            None,
+            "a dropped role check must be distinct from an explicit false"
         );
     }
 }

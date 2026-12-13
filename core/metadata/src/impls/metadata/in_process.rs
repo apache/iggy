@@ -733,13 +733,23 @@ where
     }
 
     /// `true` when this node is the settled primary of the metadata consensus
-    /// group and applied every op acknowledged before it took over. See
+    /// group, has not been removed as a metadata voter, and applied every op
+    /// acknowledged before it took over. See
     /// [`consensus::is_applied_settled_primary`].
     #[must_use]
     pub fn is_applied_settled_primary(&self) -> bool {
-        self.consensus
-            .as_ref()
-            .is_some_and(is_applied_settled_primary)
+        let Some(consensus) = self.consensus.as_ref() else {
+            return false;
+        };
+        if !is_applied_settled_primary(consensus) {
+            return false;
+        }
+        self.mux_stm.streams().read(|streams| {
+            streams
+                .cluster
+                .removed_metadata_voter(consensus.node_id())
+                .is_none()
+        })
     }
 
     /// Replicate initial root creation with a precomputed password hash.

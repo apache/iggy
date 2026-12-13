@@ -61,9 +61,10 @@ thread_local! {
     static IN_FLIGHT_PASSWORD_CALLOUTS: Cell<u32> = const { Cell::new(0) };
     static IN_FLIGHT_TOKEN_CALLOUTS: Cell<u32> = const { Cell::new(0) };
 
-    // A client that is not signed in reaches both refusals with random
+    // A client that is not signed in reaches these refusals with random
     // tokens, so an unthrottled warning lets it flood the log.
     static NOT_PRIMARY_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    static ROLE_CHECK_DROPPED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
     static OVERLOADED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
 }
 
@@ -71,6 +72,7 @@ thread_local! {
 #[derive(Debug, Clone, Copy)]
 pub enum CalloutRefusal {
     NotPrimary,
+    RoleCheckDropped,
     Overloaded(u32),
 }
 
@@ -78,6 +80,7 @@ impl CalloutRefusal {
     const fn throttle(self) -> &'static LocalKey<Cell<WarnThrottle>> {
         match self {
             Self::NotPrimary => &NOT_PRIMARY_WARN,
+            Self::RoleCheckDropped => &ROLE_CHECK_DROPPED_WARN,
             Self::Overloaded(_) => &OVERLOADED_WARN,
         }
     }
@@ -89,6 +92,7 @@ impl fmt::Display for CalloutRefusal {
             Self::NotPrimary => {
                 f.write_str("node is not a metadata primary that applied its inherited log")
             }
+            Self::RoleCheckDropped => f.write_str("shard 0 dropped the primary role check"),
             Self::Overloaded(in_flight) => write!(f, "{in_flight} callouts already in flight"),
         }
     }
@@ -454,8 +458,6 @@ pub async fn callout_external_auth(
     request: ExternalAuthRequest<'_>,
     _slot: CalloutGuard,
 ) -> Result<ValidatedDecision, ExternalAuthError> {
-    validate_credential_size(&request.credentials)?;
-
     let client = get_http_client()?;
     let timeout = config.timeout.get_duration();
 

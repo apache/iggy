@@ -30,7 +30,7 @@ use integration::harness::ext_auth_server::{
     EXT_AUTH_IGGY_USERNAME, EXT_AUTH_PASSWORD, EXT_AUTH_TOKEN, EXT_AUTH_USERNAME,
     EXT_DENIED_PASSWORD, EXT_DENIED_TOKEN, EXT_DENIED_USERNAME, ExtAuthServer,
 };
-use integration::harness::{TestHarness, TestServerConfig, USER_PASSWORD, create_user, login_root};
+use integration::harness::{TestHarness, TestServerConfig, USER_PASSWORD, create_user};
 use test_case::test_case;
 use tokio::time::Instant;
 
@@ -69,19 +69,8 @@ async fn start_harness_with_envs(envs: HashMap<String, String>) -> TestHarness {
     harness
 }
 
-async fn root_client(harness: &TestHarness) -> IggyClient {
-    let client = harness
-        .client_builder_for(TransportProtocol::Tcp)
-        .expect("tcp builder")
-        .connect()
-        .await
-        .expect("root connect");
-    login_root(&client).await.expect("root login");
-    client
-}
-
 async fn provision_mapped_user(harness: &TestHarness) {
-    let root_client = root_client(harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
     create_user(&root_client, EXT_AUTH_IGGY_USERNAME).await;
 }
 
@@ -117,14 +106,12 @@ async fn given_ext_auth_when_allow_login_should_authorize(transport: TransportPr
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
 
     create_user(&root_client, EXT_AUTH_IGGY_USERNAME).await;
 
     let ext_client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
+        .new_client_for(transport)
         .await
         .expect("ext connect");
     ext_client
@@ -150,12 +137,7 @@ async fn given_ext_auth_when_deny_login_should_reject(transport: TransportProtoc
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     let err = client
         .login_user(EXT_DENIED_USERNAME, EXT_DENIED_PASSWORD)
         .await
@@ -191,12 +173,7 @@ async fn given_ext_auth_when_allow_unknown_iggy_user_should_reject(transport: Tr
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     let result = client
         .login_user(EXT_AUTH_USERNAME, EXT_AUTH_PASSWORD)
         .await;
@@ -219,16 +196,11 @@ async fn given_ext_auth_when_local_user_wrong_password_should_reject_without_cal
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
 
     create_user(&root_client, "local-user").await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     let result = client
         .login_user("local-user", "wrong-password-here!!")
         .await;
@@ -256,16 +228,11 @@ async fn given_ext_auth_when_local_user_correct_password_should_succeed(
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
 
     create_user(&root_client, "local-user").await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     client
         .login_user("local-user", USER_PASSWORD)
         .await
@@ -285,9 +252,7 @@ async fn given_ext_auth_pat_when_allow_token_login_should_authorize(transport: T
     provision_mapped_user(&harness).await;
 
     let ext_client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
+        .new_client_for(transport)
         .await
         .expect("ext connect");
     ext_client
@@ -314,12 +279,7 @@ async fn given_ext_auth_pat_when_deny_token_login_should_reject(transport: Trans
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_pat_harness(&ext_server).await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     let err = client
         .login_with_personal_access_token(EXT_DENIED_TOKEN)
         .await
@@ -343,12 +303,7 @@ async fn given_ext_auth_without_pat_type_when_token_login_should_reject_without_
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_harness(&ext_server).await;
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     let err = client
         .login_with_personal_access_token(EXT_AUTH_TOKEN)
         .await
@@ -369,9 +324,7 @@ async fn given_ext_auth_pat_when_empty_token_login_should_reject_without_callout
     let harness = start_ext_auth_pat_harness(&ext_server).await;
 
     let client = harness
-        .client_builder_for(TransportProtocol::Http)
-        .expect("http builder")
-        .connect()
+        .new_client_for(TransportProtocol::Http)
         .await
         .expect("connect");
     let err = client
@@ -399,18 +352,13 @@ async fn given_ext_auth_pat_when_local_token_login_should_succeed_without_callou
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_pat_harness(&ext_server).await;
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
     let raw_pat = root_client
         .create_personal_access_token("local-pat", IggyExpiry::NeverExpire)
         .await
         .expect("create local PAT");
 
-    let client = harness
-        .client_builder_for(transport)
-        .expect("client builder")
-        .connect()
-        .await
-        .expect("connect");
+    let client = harness.new_client_for(transport).await.expect("connect");
     client
         .login_with_personal_access_token(&raw_pat.token)
         .await
@@ -429,7 +377,7 @@ async fn given_ext_auth_pat_when_local_token_expired_should_call_out() {
     let ext_server = ExtAuthServer::start().await;
     let harness = start_ext_auth_pat_harness(&ext_server).await;
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
     let raw_pat = root_client
         .create_personal_access_token(
             "expiring-pat",
@@ -443,9 +391,7 @@ async fn given_ext_auth_pat_when_local_token_expired_should_call_out() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let err = loop {
         let client = harness
-            .client_builder_for(TransportProtocol::Tcp)
-            .expect("tcp builder")
-            .connect()
+            .new_client_for(TransportProtocol::Tcp)
             .await
             .expect("connect");
         match client
@@ -475,9 +421,7 @@ async fn given_ext_auth_when_server_fails_should_deny_login() {
     let harness = start_ext_auth_harness(&ext_server).await;
 
     let client = harness
-        .client_builder_for(TransportProtocol::Tcp)
-        .expect("tcp builder")
-        .connect()
+        .new_client_for(TransportProtocol::Tcp)
         .await
         .expect("connect");
     let err = client
@@ -510,9 +454,7 @@ async fn given_ext_auth_when_server_timeout_should_deny_login() {
     harness.start().await.expect("start server");
 
     let client = harness
-        .client_builder_for(TransportProtocol::Tcp)
-        .expect("tcp builder")
-        .connect()
+        .new_client_for(TransportProtocol::Tcp)
         .await
         .expect("connect");
     let err = client
@@ -547,7 +489,7 @@ async fn given_ext_auth_multi_shard_when_logins_spread_should_callout_on_every_s
         .expect("build harness");
     harness.start().await.expect("start server");
 
-    let root_client = root_client(&harness).await;
+    let root_client = harness.tcp_root_client().await.expect("tcp root client");
 
     create_user(&root_client, EXT_AUTH_IGGY_USERNAME).await;
 
@@ -556,9 +498,7 @@ async fn given_ext_auth_multi_shard_when_logins_spread_should_callout_on_every_s
     let login_count = 4u32;
     for i in 0..login_count {
         let client = harness
-            .client_builder_for(TransportProtocol::Tcp)
-            .expect("tcp builder")
-            .connect()
+            .new_client_for(TransportProtocol::Tcp)
             .await
             .unwrap_or_else(|e| panic!("connect {i}: {e}"));
         client
@@ -603,9 +543,7 @@ mod serialized {
 
         for _ in 0..2 {
             let client = harness
-                .client_builder_for(TransportProtocol::Tcp)
-                .expect("tcp builder")
-                .connect()
+                .new_client_for(TransportProtocol::Tcp)
                 .await
                 .expect("connect");
             drop(tokio::spawn(async move {
@@ -625,9 +563,7 @@ mod serialized {
         );
 
         let overflow_client = harness
-            .client_builder_for(TransportProtocol::Tcp)
-            .expect("tcp builder")
-            .connect()
+            .new_client_for(TransportProtocol::Tcp)
             .await
             .expect("connect for overflow");
         let result = overflow_client

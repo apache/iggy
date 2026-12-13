@@ -1026,3 +1026,46 @@ fn given_create_past_partitions_cap_when_validating_should_deny() {
         Err(IggyError::PartitionsLimitReached)
     ));
 }
+
+#[test]
+fn given_removed_metadata_voter_when_checking_applied_settled_primary_should_return_false() {
+    let mut metadata = placement_metadata();
+    assert!(metadata.is_applied_settled_primary());
+
+    let mut streams = StreamsInner::new();
+    let _: Option<MetadataTransitionRecord> = streams.cluster.metadata_transitions.insert(
+        21,
+        MetadataTransitionRecord {
+            operation_id: 21,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![1, 2, 3],
+                incarnations: Vec::new(),
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 21,
+                target_view: 1,
+                confirm_op: 22,
+            },
+            created_at_us: 0,
+            updated_op: 0,
+        },
+    );
+    metadata.mux_stm = Rc::new(TestMux::new((
+        UsersInner::new().into(),
+        (streams.into(), ()),
+    )));
+
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "a removed metadata voter must not report applied settled primary"
+    );
+}

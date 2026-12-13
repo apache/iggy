@@ -53,6 +53,7 @@ pub const EXT_DENIED_PASSWORD: &str = "ext-denied-pass";
 /// Personal access token the ext-auth service maps to `EXT_AUTH_IGGY_USERNAME`.
 /// No local PAT matches it, so the token login enters the callout path.
 pub const EXT_AUTH_TOKEN: &str = "ext-token-alice";
+/// Personal access token the ext-auth service denies by policy.
 pub const EXT_DENIED_TOKEN: &str = "ext-token-denied";
 
 fn allow_response(iggy_username: &str) -> String {

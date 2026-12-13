@@ -2709,14 +2709,14 @@ async fn external_auth_http_login(
 
     if !state.shard.plane.metadata().is_applied_settled_primary() {
         log_callout_refusal(CalloutRefusal::NotPrimary, credential_type, None);
-        return Err(IggyError::TransientNotAccepted.into());
+        return Err(CustomError::SilentTransientNotAccepted);
     }
 
     let ext_config = &state.server_config.external_auth;
     let slot = CalloutGuard::acquire(credential_type, ext_config.max_concurrent_callouts).map_err(
         |refusal| {
             log_callout_refusal(refusal, credential_type, None);
-            IggyError::TransientNotAccepted
+            CustomError::SilentTransientNotAccepted
         },
     )?;
     let client_address = client_addr.addr.to_string();
