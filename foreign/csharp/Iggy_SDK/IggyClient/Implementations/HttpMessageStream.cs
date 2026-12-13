@@ -313,6 +313,14 @@ public partial class HttpMessageStream : IIggyClient
                     refreshAvailable = false;
                     continue;
                 }
+                catch (IggyInvalidStatusCodeException error) when (
+                    response.StatusCode == HttpStatusCode.InsufficientStorage
+                    && error.StatusCode != VsrError.FREE_SPACE_RESERVE_REACHED)
+                {
+                    // Only the server's 4109 proves that a 507 stored nothing. A proxy can answer 507 after the
+                    // server stored the send.
+                    throw new VsrRequestOutcomeUnknownException(error);
+                }
             }
 
             return await response.Content.ReadFromJsonAsync<SendMessagesResponse>(_jsonSerializerOptions, token)

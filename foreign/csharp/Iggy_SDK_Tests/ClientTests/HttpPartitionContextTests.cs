@@ -23,6 +23,7 @@ using Apache.Iggy.IggyClient;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Messages;
+using Apache.Iggy.Vsr;
 
 namespace Apache.Iggy.Tests.ClientTests;
 
@@ -62,6 +63,35 @@ public sealed class HttpPartitionContextTests
         Assert.Equal(2, handler.TopicReads);
         Assert.Equal(2, handler.SendBodies.Count);
         Assert.Contains(ContextJson(Recreated), handler.SendBodies[1]);
+    }
+
+    /// <summary>A proxy can answer 507 after the server stored the send, so only error 4109 proves it stored nothing.</summary>
+    [Theory]
+    [InlineData("<html><body>507 Insufficient Storage</body></html>")]
+    [InlineData("")]
+    [InlineData("""{"id":58,"code":"transient_not_accepted","reason":"The request was not accepted"}""")]
+    public async Task given_a_507_without_error_4109_when_sending_should_report_an_unknown_outcome(string body)
+    {
+        var handler = new TopicHandler(Original) { SendRefusal = body };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
+    [Fact]
+    public async Task given_a_507_with_error_4109_when_sending_should_report_the_refusal()
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = """{"id":4109,"code":"free_space_reserve_reached","reason":"reserve"}"""
+        };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
+        Assert.Equal(VsrError.FREE_SPACE_RESERVE_REACHED, refusal.StatusCode);
     }
 
     [Fact]
@@ -213,6 +243,9 @@ public sealed class HttpPartitionContextTests
 
         internal Queue<HttpStatusCode> SendStatuses { get; } = new();
 
+        /// <summary>The body that answers a send together with each status from <see cref="SendStatuses" />.</summary>
+        internal string SendRefusal { get; init; } = """{"id":87,"code":"history_unavailable","reason":"replaced"}""";
+
         internal List<string> SendBodies { get; } = [];
 
         internal int TopicReads { get; private set; }
@@ -234,7 +267,7 @@ public sealed class HttpPartitionContextTests
             {
                 SendBodies.Add(await request.Content!.ReadAsStringAsync(ct));
                 return SendStatuses.TryDequeue(out var status)
-                    ? Json(request, status, """{"id":87,"code":"history_unavailable","reason":"replaced"}""")
+                    ? Json(request, status, SendRefusal)
                     : Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");
             }
 

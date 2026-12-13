@@ -16,15 +16,19 @@
 // under the License.
 
 using System.Net;
+using System.Text.Json;
 using System.Web;
+using Apache.Iggy.Vsr;
 
 namespace Apache.Iggy.IggyClient.Implementations;
 
 /// <summary>
 ///     Replays requests the server answered with a retryable status: 503 (no caught-up primary, full
-///     pipeline, view-change cancel, shard write budget), 429 (session write cap) and 507 (a send refused below
-///     the free-space reserve of the partition primary, which stored nothing). The server signals all three as
-///     transient with a Retry-After. The binary transports absorb the equivalent frames in their
+///     pipeline, view-change cancel, shard write budget), 429 (session write cap) and 507 with error 4109 (a send
+///     refused below the free-space reserve of the partition primary, which stored nothing). The server signals all
+///     three as transient with a Retry-After. A 507 without that error is not the server's, and a proxy can send it
+///     after the server stored the write, so it stays terminal. The binary transports absorb the equivalent frames in
+///     their
 ///     in-client replay loop, so HTTP replays here for transport parity. A write 504 stays terminal: the
 ///     request may still commit, so its outcome is unknown and must surface to the caller. A poll with auto commit
 ///     is a GET that writes, because the server stores its offset before it answers.
@@ -65,7 +69,8 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         {
             HttpResponseMessage response = await base.SendAsync(CloneRequest(request, bufferedContent),
                 cancellationToken);
-            if (!IsRetryable(request, response.StatusCode) || Environment.TickCount64 >= deadline)
+            if (!await IsRetryableAsync(request, response, cancellationToken)
+                || Environment.TickCount64 >= deadline)
             {
                 return response;
             }
@@ -76,12 +81,18 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         }
     }
 
-    private static bool IsRetryable(HttpRequestMessage request, HttpStatusCode statusCode)
+    private static async Task<bool> IsRetryableAsync(HttpRequestMessage request, HttpResponseMessage response,
+        CancellationToken cancellationToken)
     {
-        if (statusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests
-            or HttpStatusCode.InsufficientStorage)
+        var statusCode = response.StatusCode;
+        if (statusCode is HttpStatusCode.ServiceUnavailable or HttpStatusCode.TooManyRequests)
         {
             return true;
+        }
+
+        if (statusCode == HttpStatusCode.InsufficientStorage)
+        {
+            return await ErrorIdAsync(response, cancellationToken) == VsrError.FREE_SPACE_RESERVE_REACHED;
         }
 
         // A read that timed out in the partition plane (e.g. a poll racing the reconciler that has not yet
@@ -89,6 +100,28 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         // unknown outcome and stays terminal.
         return statusCode == HttpStatusCode.GatewayTimeout && request.Method == HttpMethod.Get
                                                            && !AutoCommits(request.RequestUri);
+    }
+
+    /// <summary>
+    ///     The error id of the server's JSON body, or null for a body that is not one. The body stays buffered, so the
+    ///     caller can still read it.
+    /// </summary>
+    private static async Task<int?> ErrorIdAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+        try
+        {
+            using var body = JsonDocument.Parse(bytes);
+            return body.RootElement.ValueKind == JsonValueKind.Object
+                   && body.RootElement.TryGetProperty("id", out var id)
+                   && id.TryGetInt32(out var value)
+                ? value
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static bool AutoCommits(Uri? uri)
