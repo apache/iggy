@@ -39,6 +39,11 @@ func ServerAddress() string {
 	return required("IGGY_TCP_ADDRESS")
 }
 
+// LeaderAddress returns the address of the cluster leader.
+func LeaderAddress() string {
+	return required("IGGY_TCP_ADDRESS_LEADER")
+}
+
 // RootCredentials returns the root username and password.
 func RootCredentials() (string, string) {
 	return required("IGGY_ROOT_USERNAME"), required("IGGY_ROOT_PASSWORD")

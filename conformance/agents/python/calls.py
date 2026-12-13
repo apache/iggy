@@ -25,6 +25,7 @@ from apache_iggy import PollOptions, StreamOptions, TopicOptions
 
 import args
 import canonical
+import cluster
 import metadata
 from replies import Failure, SdkObject, Unsupported, sdk_call
 
@@ -47,6 +48,8 @@ async def call(
     if method == "build_consumer":
         agent.consumers[save_as] = SdkObject(await build_consumer(client, **arguments))
         return None
+    if method in cluster.MUTATIONS:
+        return await cluster.mutate(client, method, **arguments)
     if method not in METHODS:
         raise Unsupported(f"the method {method}")
     return await METHODS[method](client, **arguments)
@@ -377,5 +380,9 @@ METHODS = {
         update_user,
         delete_user,
         get_metadata_changes,
+        cluster.get_cluster_metadata,
+        cluster.get_cluster_identity,
+        cluster.get_cluster_members_page,
+        cluster.get_cluster_operation,
     )
 }

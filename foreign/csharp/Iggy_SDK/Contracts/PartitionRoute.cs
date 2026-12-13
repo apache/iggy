@@ -18,9 +18,12 @@
 namespace Apache.Iggy.Contracts;
 
 internal readonly record struct PartitionRoute(ulong Incarnation, ulong MetadataOp, uint View,
-    uint PartitionsCount, byte PrimaryReplica)
+    uint PartitionsCount, byte PrimaryReplica, ulong ConfigurationEpoch = 0)
 {
     internal const int ENCODED_SIZE = 25;
+    internal const int EPOCH_ENCODED_SIZE = ENCODED_SIZE + sizeof(ulong);
+
+    internal (ulong Epoch, uint View) Version => (ConfigurationEpoch, View);
 
     internal PartitionContext Context => new(Incarnation, 0, MetadataOp);
 }

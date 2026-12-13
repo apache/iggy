@@ -19,4 +19,12 @@
 
 rootProject.name = "iggy-bdd-java"
 
+dependencyResolutionManagement {
+    versionCatalogs {
+        create("libs") {
+            from(files("../../foreign/java/gradle/libs.versions.toml"))
+        }
+    }
+}
+
 includeBuild("../../foreign/java")

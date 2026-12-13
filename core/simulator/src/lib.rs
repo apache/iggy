@@ -2661,11 +2661,7 @@ fn release_moved_copies(replica: &SimReplica, node: u8, moves: &[MoveRecord], no
         if transition_report_due(replica, record.operation_id, now) {
             replica.shards[0].forward_metadata_submit(
                 shard::MetadataSubmit::ReportClusterTransition(
-                    ReportClusterTransitionRequest::Released {
-                        operation_id: record.operation_id,
-                        node,
-                        incarnation: disk_incarnation(node).into(),
-                    },
+                    record.release_report(node, disk_incarnation(node).into()),
                 ),
             );
         }
@@ -2748,6 +2744,7 @@ fn materialise_partition(
         superblock,
         recovered_state,
         materialisation,
+        group,
     }) = prepare_partition(replica, namespace, consumer_offsets_max)
     else {
         return false;
@@ -2789,6 +2786,12 @@ fn materialise_partition(
                 owner_shard.plane.partitions().config().segment_size,
             );
         }
+        let materialisation = if let Some((placement, resolved)) = group {
+            let group = placement.recover_group(resolved, &persistence);
+            materialisation.with_group(group.configuration, group.view_floor, group.learners)
+        } else {
+            materialisation
+        };
         owner_shard.init_partition(
             namespace,
             Some(superblock),
@@ -2829,6 +2832,7 @@ struct PartitionBoot {
     superblock: Rc<SimSuperblock>,
     recovered_state: Option<VsrState>,
     materialisation: PartitionMaterialisation,
+    group: Option<(server::GroupPlacement, server::ResolvedGroup)>,
 }
 
 fn prepare_partition(
@@ -2912,14 +2916,8 @@ fn prepare_partition(
         lost_record,
         superblock,
         recovered_state,
-        materialisation: match resolved {
-            Some(resolved) => materialisation.with_group(
-                resolved.configuration,
-                resolved.view_floor,
-                resolved.learners,
-            ),
-            None => materialisation,
-        },
+        materialisation,
+        group: resolved.map(|group| (placement, group)),
     })
 }
 

@@ -61,6 +61,8 @@ pub fn incoming_copy(record: &MoveRecord, node: u8) -> bool {
 /// Whether a move left this copy behind: a learner past its staging, or a
 /// voter of the committed configuration at an epoch below it, with or
 /// without the move that passed it.
+///
+/// Keep the source-epoch learner through a committed singleton cut. It holds the only target copy until the new voter confirms.
 #[must_use]
 pub fn left_behind_copy(
     record: Option<&MoveRecord>,
@@ -69,7 +71,12 @@ pub fn left_behind_copy(
     committed_voter_epoch: Option<u64>,
 ) -> bool {
     if learner {
-        return record.is_none_or(|record| record.phase != MovePhase::Staging);
+        return record.is_none_or(|record| {
+            record.phase != MovePhase::Staging
+                && !(matches!(record.phase, MovePhase::CutCommitted { .. })
+                    && record.target.members.len() == 1
+                    && epoch == record.source.epoch)
+        });
     }
     committed_voter_epoch.is_some_and(|committed| epoch < committed)
 }

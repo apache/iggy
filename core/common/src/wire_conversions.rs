@@ -23,7 +23,7 @@
 
 use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
-    ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission,
+    ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterOperation,
     ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
@@ -958,8 +958,8 @@ impl TryFrom<&AdmitClusterNode> for ManageClusterRequest {
     }
 }
 
-impl From<&CancelClusterAdmission> for ManageClusterRequest {
-    fn from(cancel: &CancelClusterAdmission) -> Self {
+impl From<&CancelClusterOperation> for ManageClusterRequest {
+    fn from(cancel: &CancelClusterOperation) -> Self {
         Self {
             request_id: cancel.request_id.into(),
             expected_revision: cancel.expected_revision,

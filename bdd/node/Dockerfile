@@ -19,6 +19,7 @@ FROM node:26-slim
 
 COPY ./foreign/node .
 COPY ./bdd/scenarios/deferred_polling.feature ./bdd/
+COPY ./bdd/scenarios/cluster_scaling.feature ./bdd/
 
 RUN npm ci
 

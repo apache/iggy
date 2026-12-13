@@ -24,7 +24,7 @@ usage(){
   log "Usage: $0 [--coverage] <sdk> [feature]"
   log ""
   log "  sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean (default: all)"
-  log "  feature: deferred_polling | all  (default: all)"
+  log "  feature: deferred_polling | cluster_scaling | all  (default: all)"
   log ""
   log "  Every suite runs against iggy-server, taken from IGGY_SERVER_PATH"
   log "  (default: target/debug/iggy-server) with an iggy CLI at IGGY_CLI_PATH."
@@ -58,7 +58,7 @@ case "$SDK" in
 esac
 
 case "$FEATURE" in
-  deferred_polling|all) ;;
+  deferred_polling|cluster_scaling|all) ;;
   *)
     log "Unknown feature: ${FEATURE}"
     usage
@@ -72,10 +72,15 @@ cd "$(dirname "$0")/../bdd"
 ALL_COMPOSE_FILES=(
   -f docker-compose.yml
   -f docker-compose.server.yml
+  -f docker-compose.cluster.yml
   -f docker-compose.coverage.yml
 )
 
 COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.server.yml)
+case "$FEATURE" in
+  cluster_scaling|all)
+    COMPOSE_FILES+=(-f docker-compose.cluster.yml) ;;
+esac
 if [ "$COVERAGE" = "1" ]; then
   COMPOSE_FILES+=(-f docker-compose.coverage.yml)
   mkdir -p ../reports ../target

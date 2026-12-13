@@ -64,6 +64,9 @@ func number<Value: FixedWidthInteger>(_ text: String, as type: Value.Type = Valu
 /// The state one scenario's steps share. Steps run one after another, so
 /// nothing touches it concurrently.
 final class World: @unchecked Sendable {
+    var clusterPages: [ClusterMembers] = []
+    var maintenanceRequest = UInt128Value.random()
+    var maintenance: ClusterMutation?
     var serverAddress: String?
     var client: IggyClient?
 
