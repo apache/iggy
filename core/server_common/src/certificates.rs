@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Generates a self-signed certificate for the given domain.
@@ -27,10 +28,29 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub fn generate_self_signed_certificate(
     domain: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error>> {
-    let cert = rcgen::generate_simple_self_signed(vec![domain.to_string()])?;
-    let cert_der = cert.cert.der();
-    let key_der = cert.signing_key.serialize_der();
-    let key = PrivateKeyDer::try_from(key_der)?;
+    // Older QUIC clients only advertise P-256. rcgen's default changed to P-384.
+    let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let cert = CertificateParams::new(vec![domain.to_string()])?.self_signed(&signing_key)?;
+    let key = PrivateKeyDer::try_from(signing_key.serialize_der())?;
 
-    Ok((vec![cert_der.clone()], key))
+    Ok((vec![cert.into()], key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_self_signed_certificate;
+    use rustls::SignatureScheme;
+    use rustls::crypto::aws_lc_rs::sign::any_supported_type;
+
+    #[test]
+    fn given_a_self_signed_server_when_a_client_offers_only_p256_should_find_a_signer() {
+        let (_, key) = generate_self_signed_certificate("localhost").expect("server credentials");
+        let signing_key = any_supported_type(&key).expect("rustls signing key");
+        assert!(
+            signing_key
+                .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+                .is_some(),
+            "older QUIC clients only offer P-256"
+        );
+    }
 }
