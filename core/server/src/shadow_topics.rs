@@ -1914,6 +1914,7 @@ fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAss
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 0,
     })
 }
 

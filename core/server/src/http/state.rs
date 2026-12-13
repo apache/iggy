@@ -66,10 +66,9 @@ use crate::store_identity::own_cluster_uid;
 
 /// Response header carrying the current VSR view number. Stamped by
 /// `insert_view_header` on success and redirect responses only (never on
-/// errors, and the router suppresses it on `/ping`) while this node has live
-/// consensus. Fill-if-absent: a response relayed from the primary already
-/// carries the SERVING node's view, which must win over the relaying
-/// follower's possibly-stale one.
+/// errors or public probes) while this node has live consensus.
+/// A response relayed from the primary already carries the serving node's
+/// view, which must win over the relaying follower's possibly stale one.
 pub(in crate::http) const VIEW_HEADER: HeaderName = HeaderName::from_static("iggy-view");
 
 /// Response header carrying the SERVING node's applied metadata op, stamped by

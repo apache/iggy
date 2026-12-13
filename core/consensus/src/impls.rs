@@ -30,8 +30,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::IggyTimestamp;
 use iggy_common::calculate_checksum;
-use message_bus::IggyMessageBus;
-use message_bus::MessageBus;
+use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 
 use server_common::Message;
 
@@ -565,10 +564,9 @@ where
         }
         let pending: HashSet<_> = pipeline
             .pending_client_ids()
-            .filter(|candidate| {
-                *candidate != 0
-                    && !message_bus::is_auto_commit_client(*candidate)
-                    && !table.contains(*candidate)
+            .filter(|candidate| match ClientKind::of(*candidate) {
+                ClientKind::Reserved | ClientKind::Shared => false,
+                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
             })
             .collect();
         pending.contains(&client) || table.count() + pending.len() < capacity

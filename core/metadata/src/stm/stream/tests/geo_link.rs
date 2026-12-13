@@ -85,6 +85,7 @@ fn adopted(inner: &mut StreamsInner, mode: GeoMode) -> u32 {
             },
             derived_options: WireOptions::empty(),
             partitions: assignments(2),
+            initial_segments_count: 1,
         }),
         retention: PEER_RETENTION,
         geo_mode: mode,
@@ -188,6 +189,7 @@ fn link_origin_topics(groups: &[&str]) -> StreamsInner {
             },
             derived_options: WireOptions::empty(),
             partitions: assignments(1),
+            initial_segments_count: 1,
         };
         assert_eq!(apply_at(&mut inner, 2, &create), 0);
     }

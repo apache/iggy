@@ -186,6 +186,14 @@ jobs:
     with:
       matrix: ${{ needs.detect.outputs.swift_matrix }}
 
+  test-helm-smoke:
+    name: Helm
+    needs: [detect, runtime]
+    if: ${{ !cancelled() && !failure() && fromJson(needs.detect.outputs.helm_smoke_matrix).include[0].component != 'noop' }}
+    uses: ./.github/workflows/_test.yml
+    with:
+      matrix: ${{ needs.detect.outputs.helm_smoke_matrix }}
+
   # Other components
   test-other:
     name: Other
@@ -226,7 +234,7 @@ jobs:
   finalize_pr:
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-conformance, test-examples, test-docs, test-other]
+    needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-conformance, test-examples, test-docs, test-helm-smoke, test-other]
     if: ${{ !cancelled() }}
     steps:
       # The durations only fill the summary table. A GitHub API error here
@@ -251,7 +259,7 @@ jobs:
             const groups = {
               rust: 'Rust', rust_tests: 'Rust tests', python: 'Python', php: 'PHP', node: 'Node',
               go: 'Go', java: 'Java', csharp: 'C#', cpp: 'C++', swift: 'Swift',
-              conformance: 'Conformance', examples: 'Examples', docs: 'Docs', other: 'Other',
+              conformance: 'Conformance', examples: 'Examples', docs: 'Docs', helm: 'Helm', other: 'Other',
               common: 'Common checks', detect: 'Detect changes', runtime: 'Runtime binaries',
               rust_test_build: 'Rust test artifacts', rust_runtime_checks: 'Rust runtime checks',
             };
@@ -363,6 +371,7 @@ jobs:
           conformance_status=$(format_status "${{ needs.test-conformance.result }}" "${{ steps.times.outputs.conformance_time }}")
           examples_status=$(format_status "${{ needs.test-examples.result }}" "${{ steps.times.outputs.examples_time }}")
           docs_status=$(format_status "${{ needs.test-docs.result }}" "${{ steps.times.outputs.docs_time }}")
+          helm_status=$(format_status "${{ needs.test-helm-smoke.result }}" "${{ steps.times.outputs.helm_time }}")
           other_status=$(format_status "${{ needs.test-other.result }}" "${{ steps.times.outputs.other_time }}")
 
           echo "| 🦀 Rust | $rust_status | ${{ steps.times.outputs.rust_time }} |" >> "$GITHUB_STEP_SUMMARY"
@@ -379,6 +388,7 @@ jobs:
           echo "| 🧪 Conformance | $conformance_status | ${{ steps.times.outputs.conformance_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📚 Examples | $examples_status | ${{ steps.times.outputs.examples_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📖 Docs | $docs_status | ${{ steps.times.outputs.docs_time }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Helm smoke | $helm_status | ${{ steps.times.outputs.helm_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📦 Other | $other_status | ${{ steps.times.outputs.other_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Total workflow time:** ${{ steps.times.outputs.total_time }}" >> "$GITHUB_STEP_SUMMARY"

@@ -71,7 +71,9 @@ Both name `primary_node`, the voter that leads the new configuration first, and 
 
 A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`.
 
-The first change also fails with `ClusterNodeStorageUnknown` until every static roster node has started this release and recorded its disk, because those disks fix the roster size the cluster formed with. A static node whose disk is lost records a fresh disk when it starts on a new one.
+The first change also fails with `ClusterNodeStorageUnknown` until every static roster node has started this release and recorded its disk, because those disks fix the roster size the cluster formed with.
+
+If a static voter loses its disk, stop replacement writers and preserve all copies. A new disk can recover data and appear ready while metadata still binds the slot to the original disk. Recover the verified original or restore a consistent backup. See [Storage identity and revision](/docs/server/storage-engine#storage-identity-and-revision).
 
 `get_cluster_operation` reports each change with kind `metadata_membership`. A client on binary protocol 0.12.3 reads only admissions and gets `ReplyNeedsNewerProtocol` (99) for a metadata voter change.
 
