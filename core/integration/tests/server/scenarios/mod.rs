@@ -86,6 +86,8 @@ const USERNAME_2: &str = "user2";
 const USERNAME_3: &str = "user3";
 const CONSUMER_KIND: ConsumerKind = ConsumerKind::Consumer;
 const MESSAGES_COUNT: u32 = 1337;
+// Cross the 8-bit offset boundary and leave an uneven number of keys for three partitions.
+const GROUP_POLL_MESSAGES: u32 = 257;
 
 const MESSAGE_PAYLOAD_SIZE_BYTES: u64 = 57;
 // The server accounts the actual on-disk batch framing: one 256-byte
