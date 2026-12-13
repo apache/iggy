@@ -15,14 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 
 use gloo_timers::future::TimeoutFuture;
 
 use crate::Route;
 use crate::api::{self, ApiClient};
-use crate::components::{CurrentUser, Logo, OpenModals, RefreshTick, use_session, use_settings};
+use crate::components::{
+    CurrentUser, Logo, OpenModals, RefreshTick, sign_out, use_session, use_settings,
+};
 
 use super::topic::UnconfirmedPartitions;
 
@@ -31,7 +32,7 @@ const WAIT_POLL_MS: u32 = 50;
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
 pub fn DashboardLayout() -> Element {
-    let mut session = use_session();
+    let session = use_session();
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
@@ -92,20 +93,6 @@ pub fn DashboardLayout() -> Element {
     });
     let current_user = use_context_provider(|| CurrentUser(user));
 
-    let sign_out = move |_| {
-        let client = ApiClient::new(session.peek().as_ref());
-        let signed_out = session.write().take();
-        if let Some(signed_out) = signed_out {
-            signed_out.forget();
-        }
-        // Logout does not revoke the bearer, so the token stays valid on the
-        // server until `expiry` whether or not this call succeeds. The layout
-        // unmounts once the session is gone, so the task must outlive it.
-        let _: Task = spawn_forever(async move {
-            let _: Option<()> = client.logout().await.ok();
-        });
-    };
-
     if session.read().is_none() {
         return rsx! {};
     }
@@ -140,7 +127,7 @@ pub fn DashboardLayout() -> Element {
                         "Refresh"
                     }
                     span { class: "muted", "{username}" }
-                    button { class: "secondary", onclick: sign_out, "Sign out" }
+                    button { class: "secondary", onclick: move |_| sign_out(session), "Sign out" }
                 }
             }
             main { class: "content", Outlet::<Route> {} }

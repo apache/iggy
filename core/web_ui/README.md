@@ -43,9 +43,10 @@ Open <http://localhost:8080/ui/> and sign in as `iggy` / `iggy`.
 The UI reads `config.json` from the bundle root before its first API call,
 and `api_url` prefixes every request. The committed file leaves it empty, so
 requests go to the origin that served the UI, or to `IGGY_WEB_UI_API_URL`
-when the build set it. A test keeps the committed file empty. The server's
-default CORS settings allow any origin, so the dev server on another port
-can reach it.
+when the build set it. A missing file means the serving origin too. Any
+other failure stops start-up and shows the error with a Retry button. A
+test keeps the committed file empty. The server's default CORS settings
+allow any origin, so the dev server on another port can reach it.
 
 ## Standalone image
 

@@ -21,7 +21,6 @@
 //! `iggy-server` embeds calls its own origin. The standalone image serves a
 //! copy written from `PUBLIC_IGGY_API_URL` when the container starts.
 
-use dioxus::logger::tracing;
 use gloo_net::http::Request;
 use serde::Deserialize;
 
@@ -36,30 +35,38 @@ pub struct RuntimeConfig {
     api_url: String,
 }
 
+/// Any failure other than a missing file. Falling back to the serving origin
+/// then would send API calls to a host that may only serve the UI.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{url} answered {status}")]
+    Status { url: String, status: u16 },
+    #[error("could not read {url}: {reason}")]
+    Network { url: String, reason: String },
+    #[error("{url} is not valid: {reason}")]
+    Invalid { url: String, reason: String },
+}
+
 impl RuntimeConfig {
     /// A missing file falls back to the server's own origin, so a hand-built
     /// bundle still works when served by `iggy-server`.
-    pub async fn load() -> Self {
+    pub async fn load() -> Result<Self, ConfigError> {
         let url = config_url(dioxus::cli_config::base_path().as_deref());
-        let response = match Request::get(&url).send().await {
-            Ok(response) if response.ok() => response,
-            Ok(response) if response.status() == 404 => return Self::default(),
-            Ok(response) => {
-                tracing::warn!(
-                    "{url} answered {}, so the API is the serving origin",
-                    response.status()
-                );
-                return Self::default();
-            }
-            Err(error) => {
-                tracing::warn!("could not read {url}, so the API is the serving origin: {error}");
-                return Self::default();
-            }
-        };
-        response.json().await.unwrap_or_else(|error| {
-            tracing::warn!("{url} is not valid, so the API is the serving origin: {error}");
-            Self::default()
-        })
+        let response = Request::get(&url)
+            .send()
+            .await
+            .map_err(|error| ConfigError::Network {
+                url: url.clone(),
+                reason: error.to_string(),
+            })?;
+        match response.status() {
+            404 => Ok(Self::default()),
+            _ if response.ok() => response.json().await.map_err(|error| ConfigError::Invalid {
+                url,
+                reason: error.to_string(),
+            }),
+            status => Err(ConfigError::Status { url, status }),
+        }
     }
 
     /// Empty means the origin that served the UI.
