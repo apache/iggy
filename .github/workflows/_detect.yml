@@ -130,7 +130,6 @@ jobs:
               - 'scripts/ci/third-party-licenses.sh'
               - 'core/server/Dockerfile'
               - '.dockerignore'
-              - 'scripts/ci/render-node-licenses.mjs'
               - '.github/actions/utils/validate-third-party-licenses/**'
               - '.github/actions/utils/setup-rust/**'
               - '.github/workflows/_detect.yml'

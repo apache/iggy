@@ -204,7 +204,7 @@ for target preparation and client-specific agent tools. Run
 | Miri                                          | CI `miri` (`binary_protocol` + `consensus`) |
 | `taplo`, `markdownlint-cli`, `shellcheck`     | pre-commit + CI                             |
 | `typos`                                       | pre-commit                                  |
-| `cargo about` + `license-checker-rseidelsohn` | `scripts/ci/third-party-licenses.sh`        |
+| `cargo about`                                 | `scripts/ci/third-party-licenses.sh`        |
 | HawkEye / `license-headers.sh`                | pre-commit + CI                             |
 | `uv`, `ruff`                                  | pre-commit (Python)                         |
 | `golangci-lint`                               | pre-push (Go)                               |

@@ -27,13 +27,23 @@ ARG LICENSE_STAGE=license-gen
 # ── web UI bundle ────────────────────────────────────────────────────────────
 # The server embeds the web UI. The bundle is WebAssembly, the same on every
 # platform, and dx only ships glibc Linux builds, so it is built once on a
-# Debian stage and copied into the Alpine builder.
+# Debian stage and copied into the Alpine builder. The tools are installed
+# before the source is copied, so a source change does not download them
+# again. The paths and cache ids match core/web_ui/Dockerfile, so both
+# images share one warm cache. build-web-ui.sh clears the dx staging
+# directory in that cache, so the target mount is locked.
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-trixie AS web-ui
-WORKDIR /app
+WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+COPY Cargo.lock ./
+COPY scripts/ci/install-dx.sh scripts/ci/
+RUN ./scripts/ci/install-dx.sh /usr/local/bin
 COPY . .
-RUN ./scripts/ci/install-dx.sh /usr/local/bin && NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=web-ui-cargo-git \
+    --mount=type=cache,target=/build/target,id=web-ui-cargo-target,sharing=locked \
+    NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
 
 # ── from-source path ─────────────────────────────────────────────────────────
 FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
@@ -87,7 +97,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 
 COPY . .
 
-COPY --from=web-ui /app/core/web_ui/dist core/web_ui/dist
+COPY --from=web-ui /build/core/web_ui/dist core/web_ui/dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \

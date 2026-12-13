@@ -181,6 +181,7 @@ jobs:
           parts: 3
           token: ${{ secrets.CODECOV_TOKEN }}
 
+      # Helm chart testing
       - name: Setup Helm test tools
         if: matrix.component == 'helm' && (matrix.task == 'validate' || matrix.task == 'smoke')
         uses: ./.github/actions/utils/setup-helm-tools

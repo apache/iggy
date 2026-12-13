@@ -50,3 +50,9 @@ rm -rf "${TARGET_DIR}/dx/iggy-web-ui" "${CRATE_DIR}/dist"
 
 rustup target add wasm32-unknown-unknown
 dx bundle --platform web --release --out-dir dist
+
+# The server and the nginx image send these to browsers that accept gzip.
+for compressed in dist/public/assets/*.br; do
+    asset="${compressed%.br}"
+    gzip -9 -n -c "${asset}" > "${asset}.gz"
+done

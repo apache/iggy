@@ -23,3 +23,8 @@ default_platform = "web"
 title = "Apache Iggy"
 # The server embeds the bundle and serves it under /ui.
 base_path = "ui"
+
+[web]
+# Writes a brotli copy next to each asset. build-web-ui.sh adds gzip copies,
+# because browsers ask for brotli only over HTTPS.
+pre_compress = true

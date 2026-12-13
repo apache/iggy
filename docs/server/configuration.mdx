@@ -118,7 +118,7 @@ The tables below list every section with its shipped defaults. In cluster mode, 
 | `enabled` | `true` | Serve the HTTP REST API. |
 | `address` | `"127.0.0.1:3000"` | Bind address and port. |
 | `max_request_size` | `"2 MB"` | Maximum request body size, at most `"256 MiB"`. Keep it at or below `message_bus.max_message_size` for multi-replica topics so an admitted batch fits replica frames. |
-| `web_ui` | `false` | Serve the embedded Web UI at `/ui`. Requires the `iggy-web` feature and static assets built with `npm --prefix web ci` and `npm --prefix web run build:static` before compiling the server. Without the feature, `true` logs a warning. Missing assets return 404. |
+| `web_ui` | `false` | Serve the embedded Web UI at `/ui`. Requires the `iggy-web` feature and static assets built before compiling the server: with `npm --prefix web ci` and `npm --prefix web run build:static` for 0.10.0, or with `./scripts/build-web-ui.sh` on master (edge builds). Without the feature, `true` logs a warning. Missing assets return 404. |
 
 HTTP sessions hold live server-side session state (they count against `metadata.clients_table_max`). Consumer group management (create, get, delete) is available over HTTP. Group membership (join, leave) is not and needs a stateful transport.
 

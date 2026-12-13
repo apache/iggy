@@ -18,10 +18,14 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Path;
-use axum::http::{Response, StatusCode, header};
+use axum::http::{HeaderMap, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use rust_embed::{Embed, EmbeddedFile};
+
+/// Precompressed copies that the bundle ships next to its assets, as the
+/// content coding and the file suffix, most preferred first.
+const PRECOMPRESSED: [(&str, &str); 2] = [("br", ".br"), ("gzip", ".gz")];
 
 #[derive(Embed)]
 #[folder = "../web_ui/dist/public/"]
@@ -42,16 +46,20 @@ pub fn router() -> Router {
 }
 
 async fn serve_index() -> impl IntoResponse {
-    serve_file("index.html")
+    serve_file("index.html", "")
 }
 
-async fn serve_web_asset(Path(wildcard): Path<String>) -> impl IntoResponse {
-    if let Some(response) = try_serve_file(&wildcard) {
+async fn serve_web_asset(Path(wildcard): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    let accept_encoding = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if let Some(response) = try_serve_file(&wildcard, accept_encoding) {
         return response;
     }
 
     if !wildcard.contains('.') {
-        return serve_file("index.html");
+        return serve_file("index.html", "");
     }
 
     not_found()
@@ -59,21 +67,53 @@ async fn serve_web_asset(Path(wildcard): Path<String>) -> impl IntoResponse {
 
 #[expect(
     clippy::unwrap_used,
-    reason = "the status is a constant and `mime_guess` names a type of its static table or \
-              `application/octet-stream`, all visible ASCII, so the `Content-Type` value is valid"
+    reason = "the status and the other header values are constants, and `mime_guess` names a \
+              type of its static table or `application/octet-stream`, all visible ASCII, so \
+              every header value is valid"
 )]
-fn try_serve_file(path: &str) -> Option<Response<Body>> {
+fn try_serve_file(path: &str, accept_encoding: &str) -> Option<Response<Body>> {
     let asset = WebAssets::get_file(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CACHE_CONTROL, cache_control(path));
 
-    Some(
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime.as_ref())
-            .header(header::CACHE_CONTROL, cache_control(path))
-            .body(Body::from(asset.data.into_owned()))
-            .unwrap(),
-    )
+    let mut variants = PRECOMPRESSED
+        .iter()
+        .filter_map(|(coding, suffix)| {
+            WebAssets::get_file(&format!("{path}{suffix}")).map(|file| (*coding, file))
+        })
+        .peekable();
+    if variants.peek().is_some() {
+        response = response.header(header::VARY, "accept-encoding");
+    }
+    let body = match variants.find(|(coding, _)| accepts(accept_encoding, coding)) {
+        Some((coding, file)) => {
+            response = response.header(header::CONTENT_ENCODING, coding);
+            file.data
+        }
+        None => asset.data,
+    };
+
+    Some(response.body(Body::from(body)).unwrap())
+}
+
+/// Whether an `Accept-Encoding` value allows `coding`, which it refuses with
+/// `q=0`.
+fn accepts(accept_encoding: &str, coding: &str) -> bool {
+    accept_encoding.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(coding))
+            && parts.all(|param| {
+                param
+                    .strip_prefix("q=")
+                    .and_then(|weight| weight.parse::<f32>().ok())
+                    .is_none_or(|weight| weight > 0.0)
+            })
+    })
 }
 
 /// File names under `assets/` carry a content hash, so a cached copy never
@@ -86,8 +126,8 @@ fn cache_control(path: &str) -> &'static str {
     }
 }
 
-fn serve_file(path: &str) -> Response<Body> {
-    try_serve_file(path).unwrap_or_else(not_found)
+fn serve_file(path: &str, accept_encoding: &str) -> Response<Body> {
+    try_serve_file(path, accept_encoding).unwrap_or_else(not_found)
 }
 
 fn not_found() -> Response<Body> {
@@ -101,7 +141,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn given_hashed_asset_should_be_cached_as_immutable() {
+    fn given_hashed_asset_path_when_choosing_cache_control_should_be_immutable() {
         assert_eq!(
             cache_control("assets/iggy-web-ui_bg-dxh8db675f38535abb6.wasm"),
             "public, max-age=31536000, immutable"
@@ -109,8 +149,18 @@ mod tests {
     }
 
     #[test]
-    fn given_app_shell_or_config_should_be_revalidated() {
+    fn given_app_shell_or_config_when_choosing_cache_control_should_revalidate() {
         assert_eq!(cache_control("index.html"), "no-cache");
         assert_eq!(cache_control("config.json"), "no-cache");
+    }
+
+    #[test]
+    fn given_accept_encoding_when_checking_a_coding_should_honor_names_and_zero_weights() {
+        assert!(accepts("gzip, deflate, br, zstd", "br"));
+        assert!(accepts("GZIP;q=0.5", "gzip"));
+        assert!(!accepts("gzip, deflate", "br"));
+        assert!(!accepts("br;q=0, gzip", "br"));
+        assert!(!accepts("brotli", "br"));
+        assert!(!accepts("", "gzip"));
     }
 }
