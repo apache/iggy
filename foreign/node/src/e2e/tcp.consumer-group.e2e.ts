@@ -159,6 +159,18 @@ describe('e2e -> consumer-group', async () => {
     assert.equal(await c.group.get({ streamId: streamName, topicId: topicName, groupId: 'e2e-cg-missing' }), null);
   });
 
+  it('e2e -> consumerGroup creates a missing group by default and joins it', async () => {
+    const name = 'e2e-cg-created';
+    const consumer = await c.consumerGroup({ name, streamId: streamName, topicId: topicName });
+    try {
+      const group = await c.group.get({ streamId: streamName, topicId: topicName, groupId: name });
+      assert.equal(group?.name, name);
+      assert.equal(group?.membersCount, 1);
+    } finally {
+      await consumer.shutdown();
+    }
+  });
+
   after(async () => {
     assert.ok(await c.stream.delete({ streamId: streamName }));
     assert.ok(await c.session.logout());

@@ -867,7 +867,7 @@ npm run build
 ### test
 
 note: use env var `IGGY_TCP_ADDRESS="host:port"` to set the server
-address for e2e tests. bdd tests need more variables, see below.
+address for e2e tests.
 
 #### unit tests
 
@@ -885,23 +885,9 @@ The resource options tests also expect the server to run with encryption enabled
 npm run test:e2e
 ```
 
-#### bdd tests
-
-the bdd suite has no defaults and fails when `IGGY_TCP_ADDRESS`,
-`IGGY_ROOT_USERNAME` or `IGGY_ROOT_PASSWORD` is missing. from the repository
-root run
-
-```bash
-./scripts/run-bdd-tests.sh node
-```
-
-the script starts the server and sets every variable, so none of them have to be
-exported by hand. to iterate against a server you started yourself, see
-[src/bdd/README.md](./src/bdd/README.md).
-
 #### run all test
 
-`npm run test` runs unit, bdd and e2e tests suite against an iggy-server at
+`npm run test` runs the unit and e2e test suites against an iggy-server at
 tcp://127.0.0.1:8090, started with the same root credentials
 
 ```bash

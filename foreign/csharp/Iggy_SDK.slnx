@@ -26,7 +26,6 @@ under the License.
     <File Path="README.md" />
   </Folder>
   <Project Path="Benchmarks/Benchmarks.csproj" />
-  <Project Path="Iggy_SDK.Tests.BDD/Iggy_SDK.Tests.BDD.csproj" />
   <Project Path="Iggy_SDK.Tests.Integration/Iggy_SDK.Tests.Integration.csproj" />
   <Project Path="Iggy_SDK/Iggy_SDK.csproj" />
   <Project Path="Iggy_SDK_Tests/Iggy_SDK_Tests.csproj" />

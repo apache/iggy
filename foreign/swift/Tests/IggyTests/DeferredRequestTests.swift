@@ -1286,9 +1286,11 @@ struct DeferredRequestTests {
         let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
         defer { Task { await cluster.stop() } }
         let primary = cluster.primaries.first ?? cluster.coordinator
+        let refusedStore = Locked(false)
         await cluster.respond(on: primary) { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .pollMessagesDeferred: .stall
+            case .storeConsumerOffset where !clustered && refusedStore.exchange(true): .stall
             case .storeConsumerOffset: .status(IggyErrorCode.transientNotAccepted.rawValue)
             default: FakeVSRServer.defaultReply(request, address: primary.address)
             }
@@ -1300,15 +1302,15 @@ struct DeferredRequestTests {
         }
         let reading = Task { try await poll(false) }
         let committing = Task { try await poll(true) }
-        let storing = Task { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 4) }
         #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 2 })
-        #expect(await eventually { await !requests(primary, .storeConsumerOffset).isEmpty })
+        let storing = Task { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 4) }
+        #expect(await eventually { await requests(primary, .storeConsumerOffset).count >= 2 })
 
         await client.shutdown()
 
         await expectPromptEnd(of: reading, .clientShutdown)
         await expectPromptEnd(of: committing, .fetchProgressUncertain)
-        await expectPromptEnd(of: storing, .clientShutdown)
+        await expectPromptEnd(of: storing, clustered ? .clientShutdown : .transientNotCommitted)
         #expect(await eventually { await primary.openConnectionCount == 0 })
     }
 

@@ -82,7 +82,6 @@ runs:
         }
 
         download_if_exists "foreign/go"
-        download_if_exists "bdd/go"
         download_if_exists "examples/go"
 
         echo "✅ Go dependencies downloaded"

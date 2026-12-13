@@ -321,6 +321,55 @@ TEST_F(E2E_PartitionReader, CancelledPollThatCommitsOnReadStoresNoOffset) {
     EXPECT_THROW((void)client.GetConsumerOffset(consumer, stream, topic, 0), iggy::IggyException);
 }
 
+TEST_F(E2E_PartitionReader, CommittingPollLostByADisconnectBlocksItsPartitionUntilAbandoned) {
+    RecordProperty("description",
+                   "A disconnect while a poll with the on read policy waits fails it with fetch_progress_uncertain "
+                   "(14010). After Connect signs in again, a committing poll of the partition fails with "
+                   "partition_lane_blocked (14009), naming the partition and the operation, until AbandonOperation.");
+    constexpr std::uint32_t fetch_progress_uncertain_code = 14010;
+    constexpr std::uint32_t partition_lane_blocked_code   = 14009;
+    auto client = iggy::IggyBlockingClient::Builder().WithAutoLogin("iggy", "iggy").Build();
+    client.Connect();
+    const auto consumer = iggy::Consumer::Single(iggy::Identifier::Numeric(10));
+    const auto stream   = CreateTopicWithMessages(0);
+    const auto topic    = iggy::Identifier::Numeric(0);
+    const auto on_read  = iggy::PollOptions().SetCount(1).SetCommit(iggy::CommitPolicy::OnRead);
+
+    // A read that waits for nothing routes the partition, so the committing poll leaves at once.
+    (void)client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Offset(0), iggy::PollOptions());
+    auto poll = client.StartPollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(),
+                                         iggy::PollOptions(on_read).SetMaxWait(kReadTimeout));
+    ASSERT_FALSE(poll.Wait(kIdleReadTimeout).has_value()) << "the poll must wait on the server";
+    client.Disconnect();
+
+    std::optional<std::uint64_t> lost;
+    try {
+        (void)poll.Wait(kReadTimeout);
+        FAIL() << "the poll must fail as uncertain";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), fetch_progress_uncertain_code) << error.what();
+        EXPECT_EQ(error.Kind(), "fetch_progress_uncertain");
+        lost = error.OperationId();
+    }
+    ASSERT_TRUE(lost.has_value());
+
+    client.Connect();
+    try {
+        (void)client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(), on_read);
+        FAIL() << "the partition must refuse a committing poll until the abandon";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), partition_lane_blocked_code) << error.what();
+        EXPECT_EQ(error.Kind(), "partition_lane_blocked");
+        EXPECT_EQ(error.BlockedPartitionId(), 0u);
+        EXPECT_EQ(error.OperationId(), lost);
+    }
+
+    client.AbandonOperation(*lost);
+    SendMessages(1);
+    const auto after = client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(), on_read);
+    EXPECT_EQ(offsets_of(after), (std::vector<std::uint64_t>{0}));
+}
+
 TEST_F(E2E_PartitionReader, StandaloneConsumerHandsOverEveryMessageAndStoresTheLastOneOnClose) {
     RecordProperty("description",
                    "A standalone consumer under auto commit after processing hands over every message and Close "

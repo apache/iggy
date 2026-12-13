@@ -17,7 +17,6 @@
 
 [workspace]
 members = [
-    "bdd/rust",
     "core/ai/mcp",
     "core/bench",
     "core/bench/dashboard/frontend",
@@ -165,7 +164,6 @@ crossbeam = "0.8.5"
 crossfire = "3.1.22"
 ctor = "1.0.13"
 ctrlc = { version = "3.5", features = ["termination"] }
-cucumber = "0.23"
 cyper = { version = "0.9.0", features = ["rustls", "stream"], default-features = false }
 cyper-axum = { version = "0.9.0" }
 cyper-core = { version = "0.9.0", default-features = false }

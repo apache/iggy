@@ -30,7 +30,6 @@ under the License.
         <PackageVersion Include="Microsoft.Testing.Extensions.Retry" Version="2.5.3" />
         <PackageVersion Include="Microsoft.Testing.Extensions.TrxReport" Version="2.5.3" />
         <PackageVersion Include="Moq" Version="4.21.0" />
-        <PackageVersion Include="Reqnroll.xunit.v3" Version="3.3.4" />
         <PackageVersion Include="Shouldly" Version="4.3.0" />
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
         <PackageVersion Include="System.Text.Json" Version="10.0.16" />

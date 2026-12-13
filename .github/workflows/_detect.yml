@@ -62,9 +62,9 @@ on:
       swift_matrix:
         description: "Matrix for Swift SDK"
         value: ${{ jobs.detect.outputs.swift_matrix }}
-      bdd_matrix:
-        description: "Matrix for BDD tests"
-        value: ${{ jobs.detect.outputs.bdd_matrix }}
+      conformance_matrix:
+        description: "Matrix for the conformance agents"
+        value: ${{ jobs.detect.outputs.conformance_matrix }}
       examples_matrix:
         description: "Matrix for examples tests"
         value: ${{ jobs.detect.outputs.examples_matrix }}
@@ -97,7 +97,7 @@ jobs:
       csharp_matrix: ${{ steps.mk.outputs.csharp_matrix }}
       cpp_matrix: ${{ steps.mk.outputs.cpp_matrix }}
       swift_matrix: ${{ steps.mk.outputs.swift_matrix }}
-      bdd_matrix: ${{ steps.mk.outputs.bdd_matrix }}
+      conformance_matrix: ${{ steps.mk.outputs.conformance_matrix }}
       examples_matrix: ${{ steps.mk.outputs.examples_matrix }}
       docs: ${{ steps.mk.outputs.docs }}
       other_matrix: ${{ steps.mk.outputs.other_matrix }}
@@ -322,7 +322,7 @@ jobs:
               console.log(`Total files changed: ${files.length}`);
             }
 
-            const groups = { rust:[], python:[], php:[], node:[], go:[], java:[], csharp:[], cpp:[], swift:[], bdd:[], examples:[], docs:[], other:[] };
+            const groups = { rust:[], python:[], php:[], node:[], go:[], java:[], csharp:[], cpp:[], swift:[], conformance:[], examples:[], docs:[], other:[] };
 
             // Process affected components and generate tasks
             console.log('');
@@ -352,10 +352,7 @@ jobs:
               else if (name === 'sdk-csharp') groups.csharp.push(...entries);
               else if (name === 'sdk-cpp') groups.cpp.push(...entries);
               else if (name === 'sdk-swift') groups.swift.push(...entries);
-              else if (name.startsWith('bdd-') || name.startsWith('conformance-')) {
-                // Individual BDD tests should run separately with proper Docker setup
-                groups.bdd.push(...entries);
-              }
+              else if (name.startsWith('conformance-')) groups.conformance.push(...entries);
               else if (name.startsWith('examples-')) {
                 groups.examples.push(...entries);
               }
@@ -435,7 +432,7 @@ jobs:
               { name: 'C# SDK', tasks: groups.csharp },
               { name: 'C++ SDK', tasks: groups.cpp },
               { name: 'Swift SDK', tasks: groups.swift },
-              { name: 'BDD Tests', tasks: groups.bdd },
+              { name: 'Conformance', tasks: groups.conformance },
               { name: 'Examples', tasks: groups.examples },
               { name: 'Docs', tasks: groups.docs },
               { name: 'Other', tasks: groups.other }
@@ -464,14 +461,12 @@ jobs:
             const rustRuntime = groups.rust.filter(({task}) => task === 'test' || task === 'test-storage-compat');
             const rustChecks = groups.rust.filter(entry => !rustRuntime.includes(entry));
             const needsRuntime = rustRuntime.length > 0 ||
-              groups.bdd.length > 0 || groups.examples.length > 0 ||
+              groups.conformance.length > 0 || groups.examples.length > 0 ||
               ['python', 'php', 'java', 'cpp'].some(group => groups[group].some(({task}) => task === 'test')) ||
               ['node', 'go', 'csharp', 'swift'].some(group => groups[group].some(({task}) => task.startsWith('e2e')));
             setOutput('runtime', String(needsRuntime));
-            setOutput('conformance', String(groups.bdd.some(({task}) => task.startsWith('conformance-'))));
-            for (const group of ['bdd', 'examples']) {
-              groups[group] = groups[group].map(entry => ({...entry, name: entry.task.startsWith(`${group}-`) ? entry.task.slice(group.length + 1) : entry.task}));
-            }
+            setOutput('conformance', String(groups.conformance.length > 0));
+            groups.examples = groups.examples.map(entry => ({...entry, name: entry.task.startsWith('examples-') ? entry.task.slice('examples-'.length) : entry.task}));
             groups.other = groups.other.map(entry => ({...entry, name: `${entry.component}/${entry.task}`}));
 
             setOutput('rust_plan', rustChecks.length ? JSON.stringify({checks: rustChecks}) : '');
@@ -488,7 +483,7 @@ jobs:
             setOutput('csharp_matrix', JSON.stringify(matrix(groups.csharp)));
             setOutput('cpp_matrix', JSON.stringify(matrix(groups.cpp)));
             setOutput('swift_matrix', JSON.stringify(matrix(groups.swift)));
-            setOutput('bdd_matrix', JSON.stringify(matrix(groups.bdd)));
+            setOutput('conformance_matrix', JSON.stringify(matrix(groups.conformance)));
             setOutput('examples_matrix', JSON.stringify(matrix(groups.examples)));
             setOutput('docs', String(groups.docs.length > 0));
             setOutput('other_matrix', JSON.stringify(matrix(groups.other)));
