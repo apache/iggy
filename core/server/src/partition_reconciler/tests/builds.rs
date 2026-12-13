@@ -263,6 +263,7 @@ async fn given_a_tiered_topic_when_its_partition_is_built_should_ask_it_to_start
         },
         derived_options: WireOptions::empty(),
         partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         2,
@@ -313,6 +314,7 @@ async fn given_topic_with_unknown_critical_option_when_reconciling_should_not_bu
         derived_options: resource_options_to_wire(&unreadable, OptionsProvenance::All)
             .expect("options encode"),
         partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         2,
@@ -1140,6 +1142,7 @@ async fn given_a_live_geo_partition_when_its_topic_switches_mode_should_write_th
         },
         derived_options: WireOptions::empty(),
         partitions: vec![assignment(0, 1)],
+        initial_segments_count: 1,
     };
     mux.update(build_prepare(
         2,

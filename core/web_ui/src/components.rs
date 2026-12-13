@@ -370,6 +370,21 @@ fn focused_element() -> Option<HtmlElement> {
         .ok()
 }
 
+/// Signs the user out here and on the server.
+pub fn sign_out(session: Signal<Option<Session>>) {
+    if session.peek().is_none() {
+        return;
+    }
+    let client = ApiClient::new(session.peek().as_ref());
+    end_session(session);
+    // Logout does not revoke the bearer, so the token stays valid on the
+    // server until `expiry` whether or not this call succeeds. The caller
+    // unmounts once the session is gone, so the task must outlive it.
+    let _: Task = spawn_forever(async move {
+        let _: Option<()> = client.logout().await.ok();
+    });
+}
+
 /// Drops a session the server no longer accepts. The dashboard layout then
 /// redirects to sign-in.
 pub fn end_session(mut session: Signal<Option<Session>>) {

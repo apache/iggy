@@ -82,7 +82,7 @@ use crate::http::handlers::{
     get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats, get_stream,
     get_streams, get_topic, get_topics, get_user, get_users, login_user,
     login_with_personal_access_token, logout_user, manage_cluster_with, ping, poll_messages,
-    poll_messages_committing, poll_messages_deferred, refresh_token, retire_geo_origin,
+    poll_messages_committing, poll_messages_deferred, ready, refresh_token, retire_geo_origin,
     send_messages, store_consumer_offset, update_permissions, update_stream, update_topic,
     update_user,
 };
@@ -368,10 +368,8 @@ impl cyper_axum::Listener for CappedListener {
     }
 }
 
-/// Health-probe path. Public and pre-auth, and the one success route reached
-/// without proving a credential, so the `Iggy-View` layer withholds the
-/// cluster-internal view number here (see the response layer below).
 const PING_PATH: &str = "/ping";
+const READY_PATH: &str = "/ready";
 
 /// Assemble the shard-0 router: unauthenticated health + login routes plus the
 /// authenticated REST surface.
@@ -423,6 +421,7 @@ fn router(
     let partitions = partition_routes(state.clone());
     let local = Router::new()
         .route(PING_PATH, get(ping))
+        .route(READY_PATH, get(ready))
         .route("/users/login", post(login_user))
         .route("/users/refresh-token", post(refresh_token))
         .route(
@@ -453,13 +452,8 @@ fn router(
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
             let view_source = view_source.clone();
-            // `/ping` is the one success route reached without proving a
-            // credential, so it must not leak the cluster-internal view number
-            // (the anon-leak gate). Every other route - the metrics scrape
-            // included - authenticates before its handler, so a success or
-            // redirect there is an authed flow that may carry the header; the
-            // login routes prove credentials on success.
-            let suppress_view = request.uri().path() == PING_PATH;
+            // Public probes must not expose the metadata view or applied op.
+            let suppress_view = matches!(request.uri().path(), PING_PATH | READY_PATH);
             async move {
                 let response = next.run(request).await;
                 if suppress_view {
@@ -664,7 +658,7 @@ fn close_connection(version: Version, mut response: Response) -> Response {
 /// The caller merges this outermost - after `with_state`, the body limit, the
 /// view-header layer, and CORS - mirroring the legacy server. Staying past the
 /// view-header layer also keeps the cluster-internal view number off these
-/// unauthenticated responses, the same anon-leak gate `/ping` gets above.
+/// unauthenticated responses, just like the public probes above.
 ///
 /// Without the `iggy-web` feature the assets are not compiled in, so an enabled
 /// flag only warns instead of serving.

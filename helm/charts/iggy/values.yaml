@@ -23,10 +23,23 @@ server:
   # Service DNS name. Ignored in cluster mode, where the address comes from the
   # node's roster entry, so setting both is refused there too.
   advertisedAddress: ""
-  # -- Enable the Iggy server deployment
+  # -- Enable the Iggy server
   enabled: true
-  # -- Number of server replicas
+  # -- Deployment only. Set to 0 to stop this member or 1 to run it.
   replicaCount: 1
+  statefulSet:
+    # -- Run a new, fixed cluster in one release. Requires Kubernetes 1.32+, cluster auth and persistence.
+    enabled: false
+    # -- Founding voters (1 to 32). Fixed at install, including while stopped.
+    voters: 3
+    # -- Stop all Pods without changing the roster or deleting their claims.
+    stopped: false
+    # -- Kubernetes DNS suffix used in every voter hostname. Fixed at install.
+    clusterDomain: cluster.local
+    # -- Startup attempts at 10-second intervals. Allow enough time for local recovery.
+    startupProbeFailureThreshold: 30
+    # -- Allow time for primary handoff and shard shutdown before Kubernetes kills a voter.
+    terminationGracePeriodSeconds: 60
   image:
     # -- Server image repository
     repository: apache/iggy
@@ -41,6 +54,8 @@ server:
     quic: 8080
     # -- TCP protocol port
     tcp: 8090
+    # -- Replica port for StatefulSet voters. Deployment members use the roster or join endpoint.
+    tcpReplica: 9090
     # -- WebSocket protocol port
     websocket: 8092
 
@@ -102,6 +117,8 @@ server:
     accessMode: ReadWriteOnce
     # -- PVC storage size
     size: 8Gi
+    # -- Optional directory prefix inside the volume. The server mounts `root` or `<subPath>/root`.
+    subPath: ""
 
   # -- Server-side encryption of message data at rest, using AES-256-GCM.
   # Server builds from 0.9.1-edge.2 give every encrypted stream its own key,
@@ -154,8 +171,8 @@ server:
       decodingSecretKey: jwtDecodingSecret
 
   cluster:
-    # -- Enable cluster (VSR consensus) mode with one release per node. Initial
-    # voters share the same `nodes` roster and override only `selfReplicaId`.
+    # -- Enable cluster (VSR consensus) mode. Deployment voters share a
+    # `nodes` roster and override only `selfReplicaId`. StatefulSet voters derive both.
     # See the Cluster Mode section of the chart README.
     enabled: false
     # -- Cluster name, byte-identical on every node. Hashed into the on-disk
