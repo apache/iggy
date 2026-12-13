@@ -48,10 +48,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
 
-/// The first pause before a request refused with [`IggyError::LifecycleBusy`] is sent again.
+/// The first pause before a request refused with [`IggyError::LifecycleBusy`] or
+/// [`IggyError::FreeSpaceReserveReached`] is sent again.
 const LIFECYCLE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-/// No retry of a [`IggyError::LifecycleBusy`] refusal starts past this budget, which matches
-/// the time the binary transports wait for one reply.
+/// No retry of a [`IggyError::LifecycleBusy`] or [`IggyError::FreeSpaceReserveReached`]
+/// refusal starts past this budget, which matches the time the binary transports wait for one
+/// reply.
 const LIFECYCLE_RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The query key of [`iggy_common::PollMessages::auto_commit`].
@@ -620,10 +622,12 @@ impl HttpClient {
         Ok(identity_info)
     }
 
-    /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal commits, so the request is
+    /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal, and each 507 that carries
+    /// [`IggyError::FreeSpaceReserveReached`], proves that nothing was applied, so the request is
     /// sent again as a new one after a pause that doubles up to [`LIFECYCLE_RETRY_MAX_INTERVAL`],
     /// until a retry would start past [`LIFECYCLE_RETRY_DEADLINE`]. A write whose outcome is
-    /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`]. The
+    /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`], and so
+    /// does a write answered with a 507 that is not the server's, as a proxy can send. The
     /// caller marks a write with `may_commit`, because a poll with `auto_commit` is a GET that
     /// writes.
     async fn execute<F>(
@@ -689,19 +693,31 @@ impl HttpClient {
                 return Err(IggyError::TransientNotCommitted);
             }
             let response = response.map_err(|_| IggyError::InvalidHttpRequest)?;
-            match handle(response).await {
+            let status = response.status();
+            let error = match handle(response).await {
                 Ok(response) => return Ok(response),
-                Err(IggyError::LifecycleBusy) if Instant::now() + pause < deadline => {
-                    sleep(pause).await;
-                    pause = (pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
+                Err(error) => error,
+            };
+            let retryable = match (status, &error) {
+                (StatusCode::INSUFFICIENT_STORAGE, IggyError::FreeSpaceReserveReached) => true,
+                // Only the server's refusal proves that a 507 stored nothing.
+                (StatusCode::INSUFFICIENT_STORAGE, _) if may_commit => {
+                    return Err(IggyError::TransientNotCommitted);
                 }
-                Err(error) => return Err(error),
+                (_, IggyError::LifecycleBusy) => true,
+                _ => false,
+            };
+            if !retryable || Instant::now() + pause >= deadline {
+                return Err(error);
             }
+            sleep(pause).await;
+            pause = (pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
         }
     }
 
     /// The retry middleware resends transient failures. It stops at an attempt of a write whose
-    /// outcome is unknown and reports it to `outcome_unknown`.
+    /// outcome is unknown and reports it to `outcome_unknown`, and at a 507 of a write, which
+    /// [`Self::execute_with`] tells apart by its body.
     fn retrying_client(
         &self,
         may_commit: bool,
@@ -895,7 +911,18 @@ struct SafeResends {
 
 impl RetryableStrategy for SafeResends {
     fn handle(&self, result: &Result<Response, reqwest_middleware::Error>) -> Option<Retryable> {
-        if self.may_commit && may_have_committed(result) {
+        if !self.may_commit {
+            return DefaultRetryableStrategy.handle(result);
+        }
+        // The strategy sees no body, and only the body tells the server's refusal of a send
+        // from a proxy's 507, which can come after the server stored the write.
+        if result
+            .as_ref()
+            .is_ok_and(|response| response.status() == StatusCode::INSUFFICIENT_STORAGE)
+        {
+            return Some(Retryable::Fatal);
+        }
+        if may_have_committed(result) {
             self.outcome_unknown.store(true, Ordering::Relaxed);
             return Some(Retryable::Fatal);
         }
@@ -904,16 +931,13 @@ impl RetryableStrategy for SafeResends {
 }
 
 /// HTTP has no request dedup, so a resend is a new request that can apply a write twice. A 503
-/// refuses a request before the server takes it, a 507 refuses a send before the server stores
-/// it, and a request that was never built or never connected was never sent.
+/// refuses a request before the server takes it, and a request that was never built or never
+/// connected was never sent.
 fn may_have_committed(result: &Result<Response, reqwest_middleware::Error>) -> bool {
     match result {
         Ok(response) => {
             response.status().is_server_error()
-                && !matches!(
-                    response.status(),
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
-                )
+                && response.status() != StatusCode::SERVICE_UNAVAILABLE
         }
         Err(reqwest_middleware::Error::Reqwest(error)) => {
             !error.is_builder() && !error.is_connect()
