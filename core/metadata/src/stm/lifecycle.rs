@@ -1919,6 +1919,7 @@ mod tests {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
         for stream_wide in [false, true] {
             let streams = streams();

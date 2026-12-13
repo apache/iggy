@@ -232,6 +232,32 @@ TEST_F(E2E_Client, GetConnectionInfoOverHttpReportsTheApiUrl) {
     EXPECT_EQ(info.ServerAddress(), "http://127.0.0.1:3000/");
 }
 
+TEST_F(E2E_Client, BuilderWithServerAddressAndAutoLoginSignsInAtEveryConnect) {
+    RecordProperty("description",
+                   "A client built with a server address and an automatic login is signed in after Connect, and "
+                   "again after Disconnect and Connect.");
+    constexpr std::uint32_t root_user_id = 0;
+    auto client =
+        iggy::IggyBlockingClient::Builder().WithServerAddress("127.0.0.1:8090").WithAutoLogin("iggy", "iggy").Build();
+
+    ASSERT_NO_THROW(client.Connect());
+    EXPECT_EQ(client.GetMe().UserId(), root_user_id);
+
+    ASSERT_NO_THROW(client.Disconnect());
+    ASSERT_NO_THROW(client.Connect());
+    EXPECT_EQ(client.GetMe().UserId(), root_user_id);
+}
+
+TEST_F(E2E_Client, BuilderDialsTheServerAddressThatItWasGiven) {
+    RecordProperty("description",
+                   "A client built with the address of a port where nothing listens fails to connect, so the builder "
+                   "does not fall back to the default endpoint of the test server.");
+    auto client =
+        iggy::IggyBlockingClient::Builder().WithServerAddress("127.0.0.1:1").WithReconnectionMaxRetries(0).Build();
+
+    EXPECT_THROW(client.Connect(), iggy::IggyException);
+}
+
 TEST_F(E2E_Client, ReadsAfterLogoutReportUnauthenticatedCode) {
     RecordProperty("description", "Reports unauthenticated (40) with its code and kind on reads after logout.");
     auto client = GetLoggedInHighLevelClient();

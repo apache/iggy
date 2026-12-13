@@ -236,7 +236,11 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// Applying an admission stores a canonical IP or lowercase hostname in `ip`.
 ///
 /// Revision 16 adds transition kind 29 for a source release that checks the bound admission before the static disk at epoch zero. Kind 4 keeps the original disk lookup on replay. The primary excludes conflicting promotions and departures at admission and defers settlement while the leaving node is being promoted.
-pub const REPLICA_WIRE_REVISION: u32 = 16;
+///
+/// Revision 17 records the initial segment count in `CreateTopicWithAssignments`
+/// so journal replay reproduces the original reply. Older entries omit the count
+/// and replay with zero. Older builds reject the new section as an empty member list.
+pub const REPLICA_WIRE_REVISION: u32 = 17;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

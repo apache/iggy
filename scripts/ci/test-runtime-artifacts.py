@@ -958,10 +958,10 @@ else:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
         script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
         cases = [
-            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
-            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
-            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
-            (["rust"], ["rust-bdd"], ["rust"]),
+            (["rust", "node"], [], ["rust", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "node-e2e"]),
+            (["rust"], ["rust"], ["kafka"]),
+            (["rust"], ["node"], ["rust"]),
             (["node", "java"], ["node", "node-e2e", "java"], []),
         ]
         for gates, uploaded, expected in cases:
@@ -1011,12 +1011,12 @@ else:
         report = self.root / "codecov.json"
         report.write_text("coverage")
         bundle = self.root / "bundle"
-        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust", "1", "true",
                      f"{report},{self.root / 'missing.lcov'}", env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing.lcov is missing", result.stdout)
         self.assertEqual((bundle / "manifest").read_text(),
-                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+                         f"flag=rust\ntree={self.tree}\nparts=1\ncomplete=false\n")
         self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
 
     def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):

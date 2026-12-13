@@ -192,7 +192,11 @@ See [Joining a running cluster](/docs/clustering/configuration#joining-a-running
 
 ## Upgrade a cluster to replica wire revision 16
 
-[Revisions 15 and 16](/docs/server/upgrading#upgrade-from-replica-wire-revision-15-to-16) refuse each other's replica links. Stop all voters and learners before starting any revision 16 Pod. Plan downtime. Each Helm release controls one replica. Its `Recreate` strategy cannot coordinate the other releases.
+[Revisions 15 and 16](/docs/server/upgrading#upgrade-from-replica-wire-revision-15-to-16) refuse each other's replica links. Follow the coordinated restart below with the revision 16 image.
+
+## Upgrade a cluster to replica wire revision 17
+
+[Revisions 16 and 17](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17) refuse each other's replica links. Stop all voters and learners before starting any revision 17 Pod. Plan downtime. Each Helm release controls one replica. Its `Recreate` strategy cannot coordinate the other releases.
 
 Before stopping anything, confirm that **every** member has persistent storage. Replacing a Pod with an `emptyDir` destroys its data. Finish membership operations, stop client writes, and save the values for each release. Keep the existing IDs, roster, paths, PVCs and Secret references. Set the same pinned image for the target revision in each updated values file.
 

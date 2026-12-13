@@ -45,8 +45,8 @@ use compio::BufResult;
 use compio::io::AsyncWriteAtExt;
 use consensus::{
     CLIENTS_TABLE_MAX, ClientTable, ClientTableSnapshot, CommitReply, FatalReason, Pipeline,
-    PipelineEntry, PrepareRollback, RESERVED_CLIENT_ID, Sequencer, VsrConsensus,
-    build_reply_message, build_reply_message_with, build_result_rejection_reply, fatal,
+    PipelineEntry, PrepareRollback, Sequencer, VsrConsensus, build_reply_message,
+    build_reply_message_with, build_result_rejection_reply, fatal,
 };
 use futures::channel::oneshot;
 use futures::lock::Mutex;
@@ -86,7 +86,7 @@ use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
 };
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::Frozen;
@@ -1826,14 +1826,7 @@ where
     let reply = build_reply_message_with(&header, apply.reply_body_len(), |dst| {
         apply.write_reply_body(dst);
     });
-    if table_mutations_allowed
-        && header.client != RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    if table_mutations_allowed && caches_commit_reply(header.client, header.operation) {
         let outcome =
             client_table
                 .borrow_mut()
@@ -3732,6 +3725,16 @@ fn log_commit_reply_outcome(outcome: CommitReply, client_id: u128, op: u64) {
     }
 }
 
+pub(crate) const fn caches_commit_reply(client_id: u128, operation: Operation) -> bool {
+    match ClientKind::of(client_id) {
+        ClientKind::Reserved | ClientKind::Shared => false,
+        ClientKind::Completion | ClientKind::External => !matches!(
+            operation,
+            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
+        ),
+    }
+}
+
 /// Refusal reply for a replayed request whose committed answer carried a
 /// secret the cache cannot reproduce; `None` when the cached reply is safe to
 /// replay verbatim.
@@ -3830,6 +3833,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
             | IggyError::InvalidReplicationFactor
             | IggyError::FeatureUnavailable
             | IggyError::InvalidConfiguration
+            | IggyError::TooBigMessagePayload
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )

@@ -69,14 +69,16 @@ pub const CONFIG_SOURCE_DEFAULT: i8 = 5;
 pub const ONLY_TOPIC_RESOURCES: &str = "only topic resources are supported";
 
 /// Distinct topic names one `CreateTopics`, `CreatePartitions`, `DescribeConfigs`, `AlterConfigs`
-/// or `IncrementalAlterConfigs` request may address through the bridge.
+/// or `IncrementalAlterConfigs` request can address through the bridge, and names one
+/// `DeleteTopics` request can list, unless `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets
+/// `GatewayState::max_topics_per_admin_request` to another number.
 ///
 /// `bounds_guard`'s element ceiling is a pre-decode limit. `CreateTopics` can spend several
 /// lockstep Iggy calls per name on the shared client (`ensure_stream`, `create_topic`, and a
 /// possible race-retry read). 100 keeps that worst case small and is shared with the config
 /// APIs. Duplicate names count once toward the cap and are rejected on their own. A larger
 /// batch is `POLICY_VIOLATION` on every resource.
-pub const MAX_CONFIG_TOPICS: usize = 100;
+pub const DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST: usize = 100;
 
 const NOT_AUTHORIZED_TO_ALTER: &str =
     "the authenticated principal is not authorized to alter topic configuration";
@@ -215,58 +217,54 @@ impl RequestFault {
     }
 }
 
-/// Whether `names` contains more than [`MAX_CONFIG_TOPICS`] distinct strings.
+/// Client-facing text for a request over `cap` distinct topics.
 #[must_use]
-pub fn exceeds_topic_cap<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
-    names.into_iter().collect::<HashSet<_>>().len() > MAX_CONFIG_TOPICS
+pub fn topic_cap_message(api_name: &str, cap: usize) -> String {
+    format!("this gateway addresses at most {cap} distinct topics per {api_name} request")
 }
 
-/// Client-facing text for a request over [`MAX_CONFIG_TOPICS`].
-#[must_use]
-pub fn topic_cap_message(api_name: &str) -> String {
-    format!(
-        "this gateway addresses at most {MAX_CONFIG_TOPICS} distinct topics per {api_name} request"
-    )
-}
-
-/// Names in `names` that occur more than once.
+/// The names of one request, counted in one pass: how many differ, for the topic cap, and which
+/// occur more than once.
 ///
 /// Real Kafka refuses a duplicate resource name with `INVALID_REQUEST` (42) rather than
-/// silently picking a winner. Shared by `CreateTopics`, `CreatePartitions`, `DescribeConfigs`
-/// and `AlterConfigs`. `CreatePartitions` answers once per repeated name, as Kafka's
+/// silently picking a winner. Shared by `CreateTopics`, `CreatePartitions`, `AlterConfigs` and
+/// `IncrementalAlterConfigs`. `CreatePartitions` answers once per repeated name, as Kafka's
 /// `ControllerApis.createPartitions` does, the others once per occurrence.
-#[must_use]
-pub fn find_duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<&'a str> {
-    let mut seen = HashSet::new();
-    let mut duplicates = HashSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            let _: bool = duplicates.insert(name);
-        }
-    }
-    duplicates
+#[derive(Debug, Default)]
+pub struct RequestedNames<'a> {
+    /// How many different names the request holds.
+    pub distinct: usize,
+    /// The names that occur more than once.
+    pub duplicates: HashSet<&'a str>,
 }
 
-/// A resource `DescribeConfigs` or `AlterConfigs` can filter down to the ones naming a topic,
-/// and check for the cap and for a duplicate name. The two APIs' generated request resource
-/// types have no shared trait of their own, so this is the smallest common surface letting
-/// [`topic_cap_and_duplicates`] serve both without either handler re-walking its resource list.
+impl<'a> FromIterator<&'a str> for RequestedNames<'a> {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(names: I) -> Self {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for name in names {
+            if !seen.insert(name) {
+                let _: bool = duplicates.insert(name);
+            }
+        }
+        Self {
+            distinct: seen.len(),
+            duplicates,
+        }
+    }
+}
+
+/// A resource `AlterConfigs` or `IncrementalAlterConfigs` can filter down to the ones naming a
+/// topic, and check for the cap and for a duplicate name. The two APIs' generated request
+/// resource types have no shared trait of their own, so this is the smallest common surface
+/// letting [`topic_cap_and_duplicates`] serve both without either handler re-walking its
+/// resource list.
 pub trait TopicResource {
     fn kafka_resource_type(&self) -> i8;
     fn kafka_resource_name(&self) -> &str;
 }
 
 impl TopicResource for AlterConfigsResource {
-    fn kafka_resource_type(&self) -> i8 {
-        self.resource_type
-    }
-
-    fn kafka_resource_name(&self) -> &str {
-        self.resource_name.as_str()
-    }
-}
-
-impl TopicResource for DescribeConfigsResource {
     fn kafka_resource_type(&self) -> i8 {
         self.resource_type
     }
@@ -286,47 +284,74 @@ impl TopicResource for IncrementalAlterConfigsResource {
     }
 }
 
-/// The cap/duplicate verdict shared by `DescribeConfigs` and `AlterConfigs`: both filter
-/// resources down to [`RESOURCE_TYPE_TOPIC`] before deciding whether the request exceeds
-/// [`MAX_CONFIG_TOPICS`] or repeats a name, and the business decision is identical even
-/// though the two APIs render it into different response types.
+/// The cap/duplicate verdict shared by `AlterConfigs` and `IncrementalAlterConfigs`: both filter
+/// resources down to [`RESOURCE_TYPE_TOPIC`] before deciding whether the request names more than
+/// `cap` distinct topics or repeats a name, and the business decision is identical even though
+/// the two APIs render it into different response types.
 #[must_use]
-pub fn topic_cap_and_duplicates<R: TopicResource>(resources: &[R]) -> (bool, HashSet<&str>) {
-    let names: Vec<&str> = resources
+pub fn topic_cap_and_duplicates<R: TopicResource>(
+    resources: &[R],
+    cap: usize,
+) -> (bool, HashSet<&str>) {
+    let names: RequestedNames = resources
         .iter()
         .filter(|resource| resource.kafka_resource_type() == RESOURCE_TYPE_TOPIC)
         .map(TopicResource::kafka_resource_name)
         .collect();
-    (
-        exceeds_topic_cap(names.iter().copied()),
-        find_duplicate_names(names.iter().copied()),
-    )
+    (names.distinct > cap, names.duplicates)
 }
 
-/// Whether a `DescribeConfigs` request asks for more than [`MAX_CONFIG_TOPICS`] answers: one for
-/// each distinct topic, and one for each BROKER resource. The gateway builds each broker answer
-/// itself, so a repeated BROKER resource counts each time, and a request of only BROKER resources
-/// cannot grow the response without bound.
-#[must_use]
-pub fn exceeds_describe_cap(resources: &[DescribeConfigsResource]) -> bool {
-    let topics: HashSet<&str> = resources
-        .iter()
-        .filter(|resource| resource.resource_type == RESOURCE_TYPE_TOPIC)
-        .map(|resource| resource.resource_name.as_str())
-        .collect();
-    let brokers = resources
-        .iter()
-        .filter(|resource| resource.resource_type == RESOURCE_TYPE_BROKER)
-        .count();
-    topics.len().saturating_add(brokers) > MAX_CONFIG_TOPICS
+/// The resources of one `DescribeConfigs` request, counted in one pass: its distinct topics, the
+/// topic names it repeats, and its BROKER resources.
+#[derive(Debug)]
+pub struct DescribedResources<'a> {
+    pub distinct_topics: usize,
+    pub duplicate_names: HashSet<&'a str>,
+    pub brokers: usize,
 }
 
-/// Client-facing text for a `DescribeConfigs` request over [`exceeds_describe_cap`].
+impl DescribedResources<'_> {
+    /// The answers that the topic cap counts: one for each distinct topic, and one for each
+    /// BROKER resource. The gateway builds each broker answer itself, so a repeated BROKER
+    /// resource counts each time, and a request of only BROKER resources cannot grow the response
+    /// without bound.
+    #[must_use]
+    pub const fn answers(&self) -> usize {
+        self.distinct_topics.saturating_add(self.brokers)
+    }
+}
+
+impl<'a> From<&'a [DescribeConfigsResource]> for DescribedResources<'a> {
+    fn from(resources: &'a [DescribeConfigsResource]) -> Self {
+        let mut topics = HashSet::new();
+        let mut duplicate_names = HashSet::new();
+        let mut brokers = 0_usize;
+        for resource in resources {
+            match resource.resource_type {
+                RESOURCE_TYPE_TOPIC => {
+                    let name = resource.resource_name.as_str();
+                    if !topics.insert(name) {
+                        let _: bool = duplicate_names.insert(name);
+                    }
+                }
+                RESOURCE_TYPE_BROKER => brokers += 1,
+                _ => {}
+            }
+        }
+        Self {
+            distinct_topics: topics.len(),
+            duplicate_names,
+            brokers,
+        }
+    }
+}
+
+/// Client-facing text for a `DescribeConfigs` request whose [`DescribedResources::answers`]
+/// exceed the cap.
 #[must_use]
-pub fn describe_cap_message() -> String {
+pub fn describe_cap_message(cap: usize) -> String {
     format!(
-        "this gateway answers at most {MAX_CONFIG_TOPICS} topic and broker resources per \
-         DescribeConfigs request"
+        "this gateway answers at most {cap} topic and broker resources per DescribeConfigs request"
     )
 }
 
@@ -2121,25 +2146,36 @@ mod tests {
                 .with_resource_type(resource_type)
                 .with_resource_name(StrBytes::from(name))
         };
-        let brokers: Vec<DescribeConfigsResource> = (0..=MAX_CONFIG_TOPICS)
+        let cap = DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
+        let brokers: Vec<DescribeConfigsResource> = (0..=cap)
             .map(|_| resource(RESOURCE_TYPE_BROKER, "1".to_string()))
             .collect();
-        assert!(
-            exceeds_describe_cap(&brokers),
+        assert_eq!(
+            DescribedResources::from(brokers.as_slice()).answers(),
+            cap + 1,
             "a repeated broker counts each time"
         );
-        assert!(!exceeds_describe_cap(&brokers[1..]));
-        let topics: Vec<DescribeConfigsResource> = (0..MAX_CONFIG_TOPICS)
+        let topics: Vec<DescribeConfigsResource> = (0..cap)
             .map(|topic| resource(RESOURCE_TYPE_TOPIC, format!("topic-{topic}")))
             .chain([resource(RESOURCE_TYPE_TOPIC, "topic-0".to_string())])
             .collect();
-        assert!(
-            !exceeds_describe_cap(&topics),
-            "a repeated topic counts once"
-        );
+        let described = DescribedResources::from(topics.as_slice());
+        assert_eq!(described.answers(), cap, "a repeated topic counts once");
+        assert_eq!(described.duplicate_names, HashSet::from(["topic-0"]));
+
         let mut mixed = topics;
         mixed.push(resource(RESOURCE_TYPE_BROKER, "1".to_string()));
-        assert!(exceeds_describe_cap(&mixed));
+        mixed.push(resource(7, "a-group".to_string()));
+        let described = DescribedResources::from(mixed.as_slice());
+        assert_eq!(
+            (
+                described.distinct_topics,
+                described.brokers,
+                described.answers()
+            ),
+            (cap, 1, cap + 1),
+            "another resource type counts toward nothing"
+        );
     }
 
     fn no_replan(_: &TopicConfigSnapshot) -> Result<TopicConfigUpdate, ConfigFault> {
@@ -2223,14 +2259,17 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicate_names_finds_a_name_repeated_across_two_resources() {
-        let duplicates = find_duplicate_names(["orders", "payments", "orders"]);
-        assert_eq!(duplicates, HashSet::from(["orders"]));
+    fn requested_names_count_a_name_repeated_across_two_resources_once() {
+        let names: RequestedNames = ["orders", "payments", "orders"].into_iter().collect();
+        assert_eq!(names.distinct, 2);
+        assert_eq!(names.duplicates, HashSet::from(["orders"]));
     }
 
     #[test]
-    fn find_duplicate_names_is_empty_when_every_name_is_unique() {
-        assert!(find_duplicate_names(["orders", "payments"]).is_empty());
+    fn requested_names_hold_no_duplicate_when_every_name_is_unique() {
+        let names: RequestedNames = ["orders", "payments"].into_iter().collect();
+        assert_eq!(names.distinct, 2);
+        assert!(names.duplicates.is_empty());
     }
 
     #[test]
