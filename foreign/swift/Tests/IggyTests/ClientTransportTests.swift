@@ -904,8 +904,8 @@ struct ClientTransportTests {
     }
 
     /// A primary below its free-space reserve stored nothing and is still the
-    /// primary, so the send goes out again on the same connection, stamped
-    /// afresh, until the primary has room again.
+    /// primary, so the send goes out again on the same connection, with a new
+    /// request id and the same body, until the primary has room again.
     @Test func aSendBelowTheFreeSpaceReserveIsSentAgainUntilThereIsRoom() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -930,6 +930,8 @@ struct ClientTransportTests {
         #expect(sends.count == 3)
         let first = try #require(sends.first)
         #expect(sends.allSatisfy { $0.payload == first.payload })
+        let ids = sends.map(\.requestID)
+        #expect(ids == ids.sorted() && Set(ids).count == ids.count)
         #expect(await server.connectionCount == 1)
         await client.shutdown()
     }

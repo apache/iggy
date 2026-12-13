@@ -824,11 +824,13 @@ actor ClientCore {
                     // The primary has no room on its data disk and stored
                     // nothing. It is still the primary, so the request goes
                     // out again without a failover. The pause runs outside the
-                    // exchange lock, so other calls of the client go on, and
-                    // the request is stamped afresh, as a queued caller may
-                    // have spent a later id meanwhile.
+                    // exchange lock, so other calls of the client go on. The
+                    // frame takes new ids under the lock before it goes out
+                    // again, as a queued caller may have spent a later id
+                    // meanwhile. The mark stays on the frame, so a reconnect
+                    // that resends it also stamps it afresh.
                     refused = error
-                    request = nil
+                    request?.needsRestamp = true
                     try await reserveBackoff.pause(after: error, before: deadline)
                     continue
                 }
@@ -985,7 +987,8 @@ actor ClientCore {
     /// `replaysUncommitted` is set. Once the outcome is unknown, any other
     /// answer ends the replay, as in the Rust SDK: the same request id gets
     /// the same answer again. Nothing is written once the caller signed in or
-    /// out after `lineage`.
+    /// out after `lineage`. A request marked with `needsRestamp` gets new ids
+    /// and keeps its encoded body.
     private func exchangeLocked(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
@@ -1005,17 +1008,20 @@ actor ClientCore {
             request = nil
         }
         let stamped: VSRFrame.EncodedRequest
-        if let request {
-            stamped = request
-        } else {
-            do {
-                stamped = try stamp(code: code, payload: payload, context: context)
-            } catch let error as IggyError {
-                return .failure(error)
-            } catch {
-                return .failure(IggyError(.invalidConfiguration, context: "\(error)"))
+        do {
+            if request?.needsRestamp == true {
+                try request?.restamp(session: &session)
             }
-            request = stamped
+            if let request {
+                stamped = request
+            } else {
+                stamped = try stamp(code: code, payload: payload, context: context)
+                request = stamped
+            }
+        } catch let error as IggyError {
+            return .failure(error)
+        } catch {
+            return .failure(IggyError(.invalidConfiguration, context: "\(error)"))
         }
         let clock = ContinuousClock()
         // The answer to the last attempt. At the deadline it is the error, as
