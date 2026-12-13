@@ -407,6 +407,11 @@ where
         self.offset_space.committed_seeded
     }
 
+    /// Whether any idempotent producer state is committed.
+    pub(crate) fn holds_producers(&self) -> bool {
+        self.producers.entries().next().is_some()
+    }
+
     /// Whether this partition ever stamped an offset, i.e. whether its offset
     /// counters describe a real offset space rather than an untouched zero. The
     /// one bit separating a partition holding one message at offset 0 from one
@@ -933,7 +938,16 @@ where
         let body = message
             .as_slice()
             .get(std::mem::size_of::<RoutedRequestHeader>()..message.header().size as usize)?;
-        let count = stored_header(body).ok()?.message_count;
+        let stored = stored_header(body).ok()?;
+        let count = stored.message_count;
+        // An imported batch keeps the source's offsets, which can start above the frontier.
+        if iggy_binary_protocol::linked::linked_start(body).is_some() {
+            return Some(
+                stored
+                    .base_offset
+                    .saturating_add(u64::from(count).saturating_sub(1)),
+            );
+        }
         // The batch's LAST offset, not one past it: the claim adds the exclusive
         // successor and the lease itself, so a ceiling one too high wastes an
         // offset on every claim and overstates what a crash can lose.
@@ -944,7 +958,12 @@ where
         // saturated ceiling reaches the fence instead and comes back as a
         // retryable transient.
         let last = u64::from(count).saturating_sub(1);
-        Some(self.mint_frontier().saturating_add(last))
+        let mint = self.mint_frontier();
+        Some(
+            self.import_fence_resumes_at(mint)
+                .unwrap_or(mint)
+                .saturating_add(last),
+        )
     }
 
     /// Reserve a single-replica offset range before CREATE publishes the partition.

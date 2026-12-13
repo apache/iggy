@@ -28,6 +28,7 @@
 //! so no variant may encode a carrier assumption (no index, no framing).
 
 use crate::change_log::AppliedChange;
+use crate::stm::migration::{MigrationClass, migration_class};
 use bytes::Bytes;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::consensus::{
@@ -457,7 +458,9 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
     // so accept its code globally rather than per-op enum.
     if code == UNAUTHORIZED_CODE
         || (code == LIFECYCLE_BUSY_CODE && lifecycle_gated(operation))
-        || (code == CLUSTER_OPERATION_ACTIVE_CODE && super::activation::freezes_catalog(operation))
+        || (code == CLUSTER_OPERATION_ACTIVE_CODE
+            && (super::activation::freezes_catalog(operation)
+                || !matches!(migration_class(operation), MigrationClass::Control)))
         || (code == INVALID_COMMAND_CODE && begins_lifecycle(operation))
     {
         return true;

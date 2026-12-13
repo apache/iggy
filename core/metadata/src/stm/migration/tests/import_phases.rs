@@ -1,0 +1,474 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+const TARGET_ROOT: MigrationDigest = [8; MIGRATION_DIGEST_SIZE];
+const EVIDENCE: MigrationDigest = [9; MIGRATION_DIGEST_SIZE];
+const NEXT_OFFSET: u64 = 12;
+
+#[test]
+fn given_a_fenced_import_when_opening_with_unverified_evidence_should_remain_closed() {
+    let (mut inner, op, import) = closed_import();
+    let op = prepare_and_fence(&mut inner, import, op);
+    let statement = opening(import, EVIDENCE);
+    for signature in [
+        statement.sign(&[99; 32]),
+        MigrationOpening {
+            manifest: [7; 32].into(),
+            ..statement
+        }
+        .sign(&SIGNING_SEED),
+        MigrationOpening {
+            target_root: [7; 32].into(),
+            ..statement
+        }
+        .sign(&SIGNING_SEED),
+        MigrationOpening {
+            evidence: [7; 32].into(),
+            ..statement
+        }
+        .sign(&SIGNING_SEED),
+    ] {
+        let request = resolved_request(
+            3,
+            inner.cluster.revision,
+            WireClusterAction::OpenImport {
+                operation_id: import,
+                evidence: EVIDENCE,
+                signature: signature.expect("signature").into(),
+            },
+        );
+        assert_refused(
+            &apply_at(&mut inner, &request, client(op)),
+            ManageClusterResult::InvalidCommand,
+        );
+    }
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::ImportClosed);
+}
+
+#[test]
+fn given_an_opened_import_when_recovering_should_reject_an_altered_authorization() {
+    let (mut inner, op, import) = closed_import();
+    let op = prepare_and_fence(&mut inner, import, op);
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    let streams: Streams = inner.into();
+    let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    let mut decoded =
+        MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
+    let migration = &mut decoded.streams.as_mut().expect("streams").cluster.migration;
+    assert_eq!(migration.gate(), MigrationGate::Open);
+    let operation = migration.operations.get_mut(&import).expect("import");
+    let MigrationRole::Import(record) = &mut operation.role else {
+        panic!("expected import")
+    };
+    record.opened.as_mut().expect("authorization").2 = [42; 64].into();
+    assert!(matches!(
+        MetadataSnapshot::decode(&decoded.encode().expect("encode")),
+        Err(SnapshotError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn given_a_closed_import_when_root_creates_a_stream_outside_import_catalog_should_refuse_it() {
+    let (inner, op, _) = closed_import();
+    let users = Users::default();
+    users.ensure_root_user("iggy", "hash");
+    let streams: Streams = inner.into();
+    let mux = MuxStateMachine::new(variadic!(users, streams));
+    let body = CreateStreamRequest {
+        name: WireName::new("outside-import").expect("name"),
+        options: WireOptions::empty(),
+    }
+    .to_bytes();
+    let refused = mux
+        .gated_update(prepare(op + 1, Operation::CreateStream, &body))
+        .expect("apply an ordinary create");
+    assert_eq!(refused.code, IggyError::ClusterOperationActive.as_code());
+}
+
+#[test]
+fn given_a_pruned_export_when_replaying_its_generation_or_requests_should_refuse_every_replay() {
+    let (mut inner, mut op) = activated();
+    let first_revision = inner.cluster.revision;
+    let first = begin(&mut inner, 100, 1, op);
+    op = abort_and_unseal(&mut inner, first, 101, op + 1);
+    for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+        let request_id = u128::from(generation) * 100;
+        let export = begin(&mut inner, request_id, generation, op);
+        op = abort_and_unseal(&mut inner, export, request_id + 1, op + 1);
+    }
+    assert!(inner.cluster.migration.operation(first).is_none());
+    assert_eq!(
+        inner.cluster.migration.generation_floor(),
+        MIGRATION_HISTORY as u64 + 1
+    );
+
+    let before = inner.cluster.migration.clone();
+    let original = resolved_request(100, first_revision, begin_action(1));
+    assert_refused(
+        &apply_at(&mut inner, &original, client(op)),
+        ManageClusterResult::RevisionChanged,
+    );
+    for request_id in [100, 0x900] {
+        let replay = resolved_request(request_id, inner.cluster.revision, begin_action(1));
+        assert_refused(
+            &apply_at(&mut inner, &replay, client(op)),
+            ManageClusterResult::OperationFinished,
+        );
+    }
+    let grant_pruned = decide_request(0x901, &inner, first, grant([3; MIGRATION_DIGEST_SIZE]));
+    assert_refused(
+        &apply_at(&mut inner, &grant_pruned, checksummed(op)),
+        ManageClusterResult::OperationNotFound,
+    );
+    assert_eq!(inner.cluster.migration, before);
+
+    let streams: Streams = inner.clone().into();
+    let snapshot = IggySnapshot::create(&streams, op, 0).expect("snapshot");
+    let decoded = MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
+    let restored = &decoded.streams.as_ref().expect("streams").cluster.migration;
+    assert_eq!(restored, &before);
+    assert!(restored.operation(first).is_none());
+}
+
+#[test]
+fn given_an_import_when_beginning_again_or_retrying_with_another_manifest_should_refuse_both() {
+    let (mut inner, op) = activated();
+    let catalog = std::mem::take(&mut inner.items);
+    let revision = inner.cluster.revision;
+    let begin = resolved_request(1, revision, import_action());
+    let import = reply(&apply_at(&mut inner, &begin, client(op))).operation_id;
+    inner.items = catalog;
+    let before = inner.cluster.migration.clone();
+
+    let same = resolved_request(1, revision, import_action());
+    let receipt = reply(&apply_at(&mut inner, &same, client(op)));
+    assert!(receipt.existing);
+    assert_eq!(receipt.operation_id, import);
+    let other_manifest = resolved_request(
+        1,
+        revision,
+        WireClusterAction::BeginImport {
+            migration_id: MIGRATION_ID,
+            generation: 1,
+            source_cluster: TARGET_CLUSTER,
+            manifest: [5; MIGRATION_DIGEST_SIZE],
+            verification_key: MigrationOpening::verification_key(&SIGNING_SEED)
+                .expect("key")
+                .into(),
+        },
+    );
+    assert_refused(
+        &apply_at(&mut inner, &other_manifest, client(op)),
+        ManageClusterResult::RequestMismatch,
+    );
+    let second = resolved_request(2, inner.cluster.revision, import_action());
+    assert_refused(
+        &apply_at(&mut inner, &second, client(op)),
+        ManageClusterResult::OperationActive,
+    );
+    assert_eq!(inner.cluster.migration, before);
+}
+
+#[test]
+fn given_an_import_when_preparing_or_opening_out_of_order_should_refuse_without_change() {
+    let (mut inner, mut op, import) = closed_import();
+    let open_early = open_request(&inner, 2, import, EVIDENCE);
+    assert_refused(
+        &apply_at(&mut inner, &open_early, client(op)),
+        ManageClusterResult::OperationActive,
+    );
+    let empty_root = prepare_request(&inner, 3, import, [0; MIGRATION_DIGEST_SIZE]);
+    assert_refused(
+        &apply_at(&mut inner, &empty_root, client(op)),
+        ManageClusterResult::InvalidCommand,
+    );
+    assert_eq!(import_phase(&inner, import), ImportPhase::Closed);
+
+    op += 1;
+    let prepare = prepare_request(&inner, 4, import, TARGET_ROOT);
+    committed(&apply_at(&mut inner, &prepare, client(op)));
+    assert_eq!(import_phase(&inner, import), ImportPhase::Prepared);
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::ImportClosed);
+    let prepare_again = prepare_request(&inner, 5, import, TARGET_ROOT);
+    assert_refused(
+        &apply_at(&mut inner, &prepare_again, client(op + 1)),
+        ManageClusterResult::OperationActive,
+    );
+    let empty_evidence = open_request(&inner, 6, import, [0; MIGRATION_DIGEST_SIZE]);
+    assert_refused(
+        &apply_at(&mut inner, &empty_evidence, client(op + 1)),
+        ManageClusterResult::InvalidCommand,
+    );
+    assert_eq!(import_phase(&inner, import), ImportPhase::Prepared);
+}
+
+#[test]
+fn given_an_opened_import_when_opening_again_or_retrying_with_other_evidence_should_refuse_both() {
+    let (mut inner, mut op, import) = closed_import();
+    op = prepare_and_fence(&mut inner, import, op);
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    assert_eq!(import_phase(&inner, import), ImportPhase::Opened);
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::Open);
+    let before = inner.cluster.migration.clone();
+
+    op += 1;
+    let retry = reply(&apply_at(&mut inner, &open, client(op)));
+    assert!(retry.existing);
+    let other_evidence = resolved_request(
+        3,
+        inner.cluster.revision,
+        WireClusterAction::OpenImport {
+            operation_id: import,
+            evidence: [7; MIGRATION_DIGEST_SIZE],
+            signature: signed_opening(import, EVIDENCE),
+        },
+    );
+    assert_refused(
+        &apply_at(&mut inner, &other_evidence, client(op)),
+        ManageClusterResult::RequestMismatch,
+    );
+    let open_again = open_request(&inner, 4, import, EVIDENCE);
+    assert_refused(
+        &apply_at(&mut inner, &open_again, client(op)),
+        ManageClusterResult::OperationActive,
+    );
+    let prepare_after_open = prepare_request(&inner, 5, import, TARGET_ROOT);
+    assert_refused(
+        &apply_at(&mut inner, &prepare_after_open, client(op)),
+        ManageClusterResult::OperationActive,
+    );
+    assert_eq!(inner.cluster.migration, before);
+}
+
+#[test]
+fn given_a_prepared_import_when_opening_before_every_partition_fenced_should_refuse_until_the_last_receipt()
+ {
+    let (mut inner, mut op, import) = closed_import();
+    op += 1;
+    let prepare = prepare_request(&inner, 2, import, TARGET_ROOT);
+    committed(&apply_at(&mut inner, &prepare, client(op)));
+    let groups = import_groups(&inner, import);
+    assert!(!groups.is_empty());
+    let receipts = groups
+        .iter()
+        .flat_map(|(key, group)| {
+            group.participants.iter().map(move |member| {
+                fenced(
+                    import,
+                    *key,
+                    member.slot,
+                    u128::from(member.disk),
+                    NEXT_OFFSET,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let (last, every_other) = receipts.split_last().expect("a receipt");
+    for receipt in every_other {
+        op += 1;
+        assert_eq!(report(&mut inner, *receipt, op).code, 0);
+    }
+    op += 1;
+    let open_unfenced = open_request(&inner, 3, import, EVIDENCE);
+    assert_refused(
+        &apply_at(&mut inner, &open_unfenced, client(op)),
+        ManageClusterResult::OperationActive,
+    );
+    assert_eq!(import_phase(&inner, import), ImportPhase::Prepared);
+
+    op += 1;
+    assert_eq!(report(&mut inner, *last, op).code, 0);
+    op += 1;
+    let open = open_request(&inner, 4, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    assert_eq!(import_phase(&inner, import), ImportPhase::Opened);
+    assert!(inner.cluster.validate().is_ok());
+}
+
+#[test]
+fn given_a_fence_receipt_when_the_import_is_closed_or_the_receipt_diverges_should_refuse_it() {
+    let (mut inner, mut op, import) = closed_import();
+    let unfrozen = ActivationGroupKey {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 1,
+    };
+    op += 1;
+    assert_eq!(
+        report(&mut inner, fenced(import, unfrozen, 0, 1, NEXT_OFFSET), op).code,
+        u32::from(ReportClusterTransitionResult::TransitionOutOfOrder)
+    );
+
+    op += 1;
+    let prepare = prepare_request(&inner, 2, import, TARGET_ROOT);
+    committed(&apply_at(&mut inner, &prepare, client(op)));
+    let (key, group) = import_groups(&inner, import)
+        .into_iter()
+        .next()
+        .expect("a group");
+    let member = group.participants[0];
+    op += 1;
+    assert_eq!(
+        report(
+            &mut inner,
+            fenced(import, key, member.slot, 0xdead, NEXT_OFFSET),
+            op
+        )
+        .code,
+        u32::from(ReportClusterTransitionResult::TransitionMismatch)
+    );
+    let disk = u128::from(member.disk);
+    assert_eq!(
+        report(
+            &mut inner,
+            fenced(import, key, member.slot, disk, NEXT_OFFSET),
+            op
+        )
+        .code,
+        0
+    );
+    let other = group.participants[1];
+    let diverging = fenced(
+        import,
+        key,
+        other.slot,
+        u128::from(other.disk),
+        NEXT_OFFSET + 1,
+    );
+    op += 1;
+    assert_eq!(
+        report(&mut inner, diverging, op).code,
+        u32::from(ReportClusterTransitionResult::TransitionMismatch)
+    );
+}
+
+fn closed_import() -> (StreamsInner, u64, u64) {
+    let (mut inner, op) = activated();
+    let catalog = std::mem::take(&mut inner.items);
+    let request = resolved_request(1, inner.cluster.revision, import_action());
+    let import = reply(&apply_at(&mut inner, &request, client(op))).operation_id;
+    inner.items = catalog;
+    (inner, op, import)
+}
+
+fn abort_and_unseal(inner: &mut StreamsInner, export: u64, request_id: u128, mut op: u64) -> u64 {
+    let abort = decide_request(request_id, inner, export, WireMigrationDecision::Abort);
+    committed(&apply_at(inner, &abort, checksummed(op)));
+    for key in frozen_groups(inner, export) {
+        op += 1;
+        assert_eq!(report(inner, unseal(export, key, op), op).code, 0);
+    }
+    op + 1
+}
+
+fn prepare_and_fence(inner: &mut StreamsInner, import: u64, mut op: u64) -> u64 {
+    op += 1;
+    let prepare = prepare_request(inner, 2, import, TARGET_ROOT);
+    committed(&apply_at(inner, &prepare, client(op)));
+    for (key, group) in import_groups(inner, import) {
+        for member in group.participants {
+            op += 1;
+            let receipt = fenced(
+                import,
+                key,
+                member.slot,
+                u128::from(member.disk),
+                NEXT_OFFSET,
+            );
+            assert_eq!(report(inner, receipt, op).code, 0);
+        }
+    }
+    op + 1
+}
+
+fn prepare_request(
+    inner: &StreamsInner,
+    request_id: u128,
+    import: u64,
+    target_root: MigrationDigest,
+) -> ManageClusterResolvedRequest {
+    resolved_request(
+        request_id,
+        inner.cluster.revision,
+        WireClusterAction::PrepareImport {
+            operation_id: import,
+            target_root,
+        },
+    )
+}
+
+fn open_request(
+    inner: &StreamsInner,
+    request_id: u128,
+    import: u64,
+    evidence: MigrationDigest,
+) -> ManageClusterResolvedRequest {
+    resolved_request(
+        request_id,
+        inner.cluster.revision,
+        WireClusterAction::OpenImport {
+            operation_id: import,
+            evidence,
+            signature: signed_opening(import, evidence),
+        },
+    )
+}
+
+const fn fenced(
+    import: u64,
+    key: ActivationGroupKey,
+    node: u8,
+    disk: u128,
+    end_offset: u64,
+) -> ReportClusterTransitionRequest {
+    ReportClusterTransitionRequest::MigrationSealed {
+        operation_id: import,
+        namespace: key.namespace,
+        incarnation: key.incarnation,
+        configuration_epoch: key.configuration_epoch,
+        node,
+        disk,
+        seal_op: 9,
+        seal_checksum: SEAL_CHECKSUM,
+        end_offset,
+    }
+}
+
+fn import_phase(inner: &StreamsInner, import: u64) -> ImportPhase {
+    inner
+        .cluster
+        .migration
+        .operation(import)
+        .and_then(MigrationOperation::import)
+        .expect("import")
+        .phase
+}
+
+fn import_groups(inner: &StreamsInner, import: u64) -> BTreeMap<ActivationGroupKey, FrozenGroup> {
+    inner
+        .cluster
+        .migration
+        .operation(import)
+        .and_then(MigrationOperation::import)
+        .expect("import")
+        .groups
+        .clone()
+}

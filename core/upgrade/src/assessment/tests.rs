@@ -458,6 +458,7 @@ fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
             min_readable: 21,
             written: 25,
             activated: 26,
+            migration: 0,
         },
         client_table_magic: "ICT6".to_owned(),
         state_manifest_magic: "ISM1".to_owned(),

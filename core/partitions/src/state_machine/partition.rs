@@ -36,6 +36,8 @@ use crate::IggyPartition;
 use crate::geo_positions::GeoPositions;
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
+use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
+use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::release_activation::{
     RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
@@ -50,7 +52,9 @@ impl StateMachines {
         self.register(Box::new(PeerManifests::default()))?;
         self.register(Box::new(GeoPositions::default()))?;
         self.register(Box::new(Handover::default()))?;
-        self.register(Box::new(ReleaseActivation::default()))
+        self.register(Box::new(ReleaseActivation::default()))?;
+        self.register(Box::new(MigrationSeal::default()))?;
+        self.register(Box::new(ImportFence::default()))
     }
 }
 impl<B, SB> IggyPartition<B, SB>
@@ -195,6 +199,16 @@ where
                 ));
             }
         }
+        if (command.kind == MIGRATION_SEAL || command.kind == MIGRATION_UNSEAL)
+            && let Some(refusal) = self.migration_seal_command_refusal(command)
+        {
+            return Some((IggyError::InvalidCommand, refusal));
+        }
+        if command.kind == MIGRATION_IMPORT_FENCE
+            && let Some(refusal) = self.import_fence_command_refusal(command)
+        {
+            return Some((IggyError::InvalidCommand, refusal));
+        }
         if !self.state_machines_current() {
             return Some((
                 IggyError::TransientNotAccepted,
@@ -289,6 +303,18 @@ where
             self.state_machines.advance_applied(header.op);
             return true;
         }
+        if header.op > self.state_machines.applied_op()
+            && ((command.kind == MIGRATION_SEAL && !self.migration_seal_checkpoint_fits())
+                || (command.kind == MIGRATION_IMPORT_FENCE && !self.import_fence_checkpoint_fits()))
+        {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                "committed migration barrier does not fit the partition checkpoint"
+            );
+            self.state_machines.advance_applied(header.op);
+            return true;
+        }
         match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
                 if let Some(advance) = advance {
@@ -303,6 +329,12 @@ where
                 }
                 if command.kind == RELEASE_ACTIVATION {
                     self.request_release_activation_checkpoint();
+                }
+                if command.kind == MIGRATION_SEAL {
+                    self.request_migration_seal_checkpoint();
+                }
+                if command.kind == MIGRATION_IMPORT_FENCE {
+                    self.request_import_fence_checkpoint();
                 }
                 true
             }

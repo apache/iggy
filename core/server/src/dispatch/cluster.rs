@@ -17,6 +17,7 @@
 
 use crate::cluster_meta::ClusterRoster;
 use crate::dispatch::authz::authorize_uid;
+use crate::dispatch::migration::migration_operation;
 use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::{Consensus, GroupRole, MetadataHandle};
@@ -53,6 +54,7 @@ use metadata::stm::cluster::{
     AdmissionRecord, AdmissionState, ClusterState, MetadataTransitionRecord, MovePhase, MoveRecord,
     node_mask,
 };
+use metadata::stm::migration::MigrationOperation;
 use metadata::stm::partition_directory::{PartitionDirectory, ReportProgress};
 use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use metadata::stm::stream::StreamsInner;
@@ -449,6 +451,7 @@ enum SelectedOperation<'a> {
     Placement(&'a PlacementRecord),
     Metadata(&'a MetadataTransitionRecord),
     Activation(&'a ActivationOperation),
+    Migration(&'a MigrationOperation),
 }
 
 impl SelectedOperation<'_> {
@@ -459,6 +462,7 @@ impl SelectedOperation<'_> {
             Self::Placement(record) => record.operation_id,
             Self::Metadata(record) => record.operation_id,
             Self::Activation(record) => record.generation,
+            Self::Migration(record) => record.operation_id,
         }
     }
 }
@@ -552,6 +556,9 @@ fn operation_response(
             groups,
             evidence.activation_readiness_blocker,
         ),
+        SelectedOperation::Migration(record) => {
+            migration_operation(record, cluster.revision, observation, groups)
+        }
     })
 }
 
@@ -781,7 +788,7 @@ fn operation_groups(
                 .collect();
             (groups, next)
         }
-        SelectedOperation::Metadata(_) => (Vec::new(), None),
+        SelectedOperation::Metadata(_) | SelectedOperation::Migration(_) => (Vec::new(), None),
         SelectedOperation::Activation(record) => {
             let mut candidates = record
                 .groups
@@ -826,6 +833,12 @@ fn select_operation(
             .map(SelectedOperation::Activation)
             .or_else(|| {
                 cluster
+                    .migration
+                    .operation(operation_id)
+                    .map(SelectedOperation::Migration)
+            })
+            .or_else(|| {
+                cluster
                     .admission(operation_id)
                     .map(SelectedOperation::Admission)
             })
@@ -848,9 +861,15 @@ fn select_operation(
     };
     match selector {
         WireClusterOperationSelector::Active => cluster
-            .activation
+            .migration
             .active()
-            .map(SelectedOperation::Activation)
+            .map(SelectedOperation::Migration)
+            .or_else(|| {
+                cluster
+                    .activation
+                    .active()
+                    .map(SelectedOperation::Activation)
+            })
             .or_else(|| {
                 cluster
                     .active_operation(now_us)
@@ -879,6 +898,12 @@ fn select_operation(
             .activation
             .operation_of_request(request_id)
             .map(SelectedOperation::Activation)
+            .or_else(|| {
+                cluster
+                    .migration
+                    .operation_of_request(request_id)
+                    .map(SelectedOperation::Migration)
+            })
             .or_else(|| {
                 cluster
                     .requests
@@ -1061,13 +1086,18 @@ fn micros(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};
-    use iggy_binary_protocol::primitives::cluster::WireGroupMovePhase;
+    use iggy_binary_protocol::primitives::cluster::{WireGroupMovePhase, WireMigrationPhase};
     use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
     use iggy_binary_protocol::requests::cluster::{
         ManageClusterRequest, ManageClusterResolvedRequest, WireAdmitNode, WireClusterAction,
     };
-    use iggy_binary_protocol::responses::cluster::WireMetadataTransitionStatus;
-    use iggy_binary_protocol::version::{IGGY_PROTOCOL_VERSION, pack_protocol_version};
+    use iggy_binary_protocol::responses::cluster::{
+        WireMetadataTransitionStatus, WireMigrationStatus,
+    };
+    use iggy_binary_protocol::version::{
+        IGGY_PROTOCOL_VERSION, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL,
+        ROUTES_BY_EPOCH, pack_protocol_version,
+    };
     use iggy_common::{Durability, IggyTimestamp, JoinGrantSecret};
     use metadata::stm::ApplyContext;
     use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
@@ -1568,6 +1598,75 @@ mod tests {
             Err(IggyError::ReplyNeedsNewerProtocol)
         ));
         assert!(operation_reply(&voter_change, IGGY_PROTOCOL_VERSION).is_ok());
+    }
+
+    #[test]
+    fn given_a_client_below_0_12_6_when_reading_a_migration_should_refuse_as_needing_a_newer_protocol()
+     {
+        let mut inner = StreamsInner::new();
+        inner.cluster = admitted_cluster();
+        let directory = PartitionDirectory::default();
+        let now = Instant::now();
+        let backup = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Backup, &[], now);
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Operation(30),
+            page: WirePageQuery::default(),
+        };
+        let admission = operation_response(&inner, &backup, &directory, &request, (NOW_US, now))
+            .expect("pending admission");
+        let status = WireMigrationStatus {
+            migration_id: 7,
+            generation: 1,
+            peer_cluster: 9,
+            phase: WireMigrationPhase::Capturing,
+            catalog_revision: 3,
+            groups_total: 1,
+            groups_sealed: 0,
+            groups_unsealed: 0,
+            receipts_total: 3,
+            receipts_present: 0,
+            manifest: [0; 32],
+            target_root: [0; 32],
+            evidence: [0; 32],
+            decision: None,
+            blocker: None,
+        };
+        for (kind, phase) in [
+            (
+                WireClusterOperationKind::MigrationExport,
+                WireMigrationPhase::Capturing,
+            ),
+            (
+                WireClusterOperationKind::MigrationImport,
+                WireMigrationPhase::Closed,
+            ),
+        ] {
+            let migration = ClusterOperationResponse {
+                kind,
+                state: WireClusterOperationState::InProgress,
+                blocker: WireClusterBlocker::None,
+                migration: Some(WireMigrationStatus { phase, ..status }),
+                ..admission.clone()
+            };
+
+            for older in [
+                pack_protocol_version(0, 12, 3),
+                PLACEMENT_STATUS_PROTOCOL | ROUTES_BY_EPOCH,
+                RELEASE_ACTIVATION_PROTOCOL | ROUTES_BY_EPOCH,
+            ] {
+                assert!(matches!(
+                    operation_reply(&migration, older),
+                    Err(IggyError::ReplyNeedsNewerProtocol)
+                ));
+            }
+            let current = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+            let reply = operation_reply(&migration, current).expect("0.12.6 reply");
+            assert_eq!(
+                ClusterOperationResponse::decode_for_protocol(&reply, current)
+                    .expect("0.12.6 decode"),
+                migration
+            );
+        }
     }
 
     #[test]

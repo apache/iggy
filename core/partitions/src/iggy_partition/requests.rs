@@ -20,6 +20,7 @@ use super::{
     committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use consensus::{
     Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
     RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
@@ -505,7 +506,7 @@ where
             Some("send does not carry what the partition's segments hold")
         } else if self.peer_log.is_some() && sends {
             Some("send to a partition that follows another cluster's log")
-        } else if sends && linked != self.linked {
+        } else if sends && !self.holds_batches_from(linked) {
             Some("send does not come from where the partition's log does")
         } else {
             None
@@ -521,11 +522,18 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        if let Some(refusal) = self.handover_refusal(message) {
+        let coordination_refusal = self
+            .handover_refusal(message)
+            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
+            .or_else(|| {
+                self.migration_seal_refusal(message)
+                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
+            });
+        if let Some((error, refusal)) = coordination_refusal {
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
+                error.as_code(),
                 refusal,
                 reply.take(),
             )
@@ -1296,6 +1304,22 @@ where
         ControlFlow::Continue(message)
     }
 
+    fn offset_request_range_error(
+        &self,
+        header: &RoutedRequestHeader,
+        kind: ConsumerKind,
+        offset: u64,
+    ) -> Option<IggyError> {
+        if header.owner_generation == IMPORTED_OFFSET_GENERATION
+            && is_auto_commit_client(header.client)
+            && self.takes_imports()
+            && self.mint_frontier() == 0
+        {
+            return None;
+        }
+        self.store_offset_range_error(kind, offset)
+    }
+
     /// Deny a delete of a missing consumer offset and a store of an offset out
     /// of range.
     async fn refuse_invalid_offset_change(
@@ -1348,7 +1372,8 @@ where
         if matches!(message.header().operation, Operation::StoreConsumerOffset)
             && !offset_blocked
             && let Some((kind, _, Some(requested_offset), _)) = consumer_offset
-            && let Some(error) = self.store_offset_range_error(kind, requested_offset)
+            && let Some(error) =
+                self.offset_request_range_error(message.header(), kind, requested_offset)
         {
             emit_partition_diag(
                 tracing::Level::WARN,
@@ -1800,7 +1825,7 @@ where
         let validation = offset.map_or_else(
             || self.ensure_consumer_offset_exists(kind, consumer_id),
             |offset| {
-                self.store_offset_range_error(kind, offset)
+                self.offset_request_range_error(header, kind, offset)
                     .map_or(Ok(()), Err)
             },
         );

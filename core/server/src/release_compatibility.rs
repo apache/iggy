@@ -73,7 +73,7 @@ mod tests {
         storage_marker: crate::STORAGE_FORMAT,
         min_readable_snapshot_version:
             metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-        snapshot_version: metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+        snapshot_version: metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
     };
@@ -275,11 +275,11 @@ mod tests {
             (
                 iggy_binary_protocol::REPLICA_WIRE_REVISION,
                 metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-                metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+                metadata::stm::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION,
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (17, 21, 26, *b"ICT6", *b"ISM1")
+            (18, 21, 27, *b"ICT6", *b"ISM1")
         );
         assert_eq!(
             (

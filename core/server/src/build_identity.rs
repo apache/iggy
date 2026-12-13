@@ -22,8 +22,8 @@ use iggy_binary_protocol::version::{
 };
 use metadata::stm::activation::TARGET_RELEASE_LEVEL;
 use metadata::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIGRATION_SNAPSHOT_FORMAT_VERSION,
+    MIN_READABLE_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use serde::Serialize;
 use std::fmt;
@@ -49,12 +49,16 @@ pub struct BuildIdentity {
     pub snapshot_written: u32,
     /// Metadata snapshot format written after activation.
     pub snapshot_activated: u32,
+    /// Metadata snapshot format written while a migration record is held.
+    pub snapshot_migration: u32,
     /// Highest release level this build can activate.
     pub activation_level: u32,
     /// Magic of the persisted client table.
     pub client_table_magic: String,
     /// Magic of the persisted state manifest.
     pub state_manifest_magic: String,
+    /// Whether this build exports and imports online transfers.
+    pub transfer: bool,
 }
 
 impl BuildIdentity {
@@ -73,9 +77,11 @@ impl BuildIdentity {
             snapshot_min_readable: MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
             snapshot_written: SNAPSHOT_FORMAT_VERSION,
             snapshot_activated: ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+            snapshot_migration: MIGRATION_SNAPSHOT_FORMAT_VERSION,
             activation_level: TARGET_RELEASE_LEVEL,
             client_table_magic: String::from_utf8_lossy(&CLIENT_TABLE_MAGIC).into_owned(),
             state_manifest_magic: String::from_utf8_lossy(&STATE_MANIFEST_MAGIC).into_owned(),
+            transfer: true,
         }
     }
 }
@@ -100,6 +106,11 @@ mod tests {
         assert_eq!(identity.storage_marker, "IGGY-METADATA-SEGMENTS-1");
         assert_eq!(identity.client_table_magic, "ICT6");
         assert_eq!(identity.state_manifest_magic, "ISM1");
+        assert_eq!(
+            identity.snapshot_migration,
+            MIGRATION_SNAPSHOT_FORMAT_VERSION
+        );
+        assert!(identity.transfer);
         assert!(identity.to_string().contains("\"replica_wire_revision\""));
     }
 }

@@ -336,19 +336,23 @@ pub enum FixedTopic {
         created_revision: u64,
         retired_cluster_uid: u128,
     },
+    /// A topic a migration imports: at the source cluster's topic id.
+    Imported { topic_id: usize },
 }
 
 impl FixedTopic {
     const fn topic_id(self) -> usize {
         match self {
-            Self::Shadow { topic_id, .. } | Self::Restored { topic_id, .. } => topic_id,
+            Self::Shadow { topic_id, .. }
+            | Self::Restored { topic_id, .. }
+            | Self::Imported { topic_id } => topic_id,
         }
     }
 
     const fn shadow(self) -> Option<ShadowTopic> {
         match self {
             Self::Shadow { shadow, .. } => Some(shadow),
-            Self::Restored { .. } => None,
+            Self::Restored { .. } | Self::Imported { .. } => None,
         }
     }
 
@@ -358,7 +362,7 @@ impl FixedTopic {
                 retired_cluster_uid,
                 ..
             } => Some(retired_cluster_uid),
-            Self::Shadow { .. } => None,
+            Self::Shadow { .. } | Self::Imported { .. } => None,
         }
     }
 }

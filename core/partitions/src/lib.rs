@@ -57,6 +57,9 @@ pub use linked_append::{
 };
 mod log;
 mod messages_writer;
+/// Stored batches rebuilt from another cluster's messages, and the checks of an import request.
+pub mod migration_import;
+pub mod migration_seal;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;

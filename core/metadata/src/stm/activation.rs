@@ -956,7 +956,7 @@ impl ClusterState {
         Ok((key, new_group(participants)))
     }
 
-    fn activation_bindings(
+    pub(crate) fn activation_bindings(
         &self,
         members: &[u8],
         incarnations: &[StorageIncarnation],
@@ -1098,7 +1098,7 @@ fn slot_bit(slot: u8) -> Option<u32> {
     1u32.checked_shl(u32::from(slot))
 }
 
-fn static_members(roster: u32) -> Vec<u8> {
+pub(crate) fn static_members(roster: u32) -> Vec<u8> {
     (0..CLUSTER_NODE_SLOTS)
         .filter(|&node| slot_bit(node).is_some_and(|bit| roster & bit != 0))
         .collect()

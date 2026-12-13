@@ -32,17 +32,18 @@ use bytes::{Bytes, BytesMut};
 use chrono::Local;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
-    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
-    POLL_MESSAGES_CODE,
+    ATTEST_MIGRATION_CODE, DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE,
+    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE,
+    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
+    GET_USERS_CODE, POLL_MESSAGES_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::cluster::{
-    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+    AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
+    ManageClusterRequest,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
@@ -110,15 +111,15 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
-    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
-    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
-    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
-    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
-    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
-    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
-    descriptors_for, erase_buffer,
+    AdmitClusterNode, AttestMigration, CancelClusterOperation, ClientInfo, ClientInfoDetails,
+    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
+    ClusterOperationSelector, ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails,
+    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError,
+    MetadataChanges, MetadataChangesQuery, MigrationAttestation, NamedPageQuery, OptionSpec,
+    OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning, PersonalAccessTokenInfo,
+    PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
+    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
+    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
@@ -143,6 +144,7 @@ use crate::dispatch::cluster::{
 };
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     ConsumerOffsetTarget, fence_poll_context, resolve_consumer_offset_request,
     resolve_poll_request, resolve_primary_consumer_offset_request,
@@ -926,6 +928,34 @@ pub(in crate::http) async fn get_cluster_identity(
     Json(state.build_cluster_identity())
 }
 
+/// `POST /cluster/migrations/attest`: this node's keyed attestation of the
+/// export decision it applied. Answered locally, never forwarded, because the
+/// verifier needs one answer from each voter.
+pub(in crate::http) async fn attest_cluster_migration(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(query): Query<ConsistencyQuery>,
+    Json(request): Json<AttestMigration>,
+) -> Result<Json<MigrationAttestation>, ReadError> {
+    SendWrapper::new(gate_local_read(
+        &state,
+        &identity,
+        query.consistency,
+        ATTEST_MIGRATION_CODE,
+        Permissioner::manage_cluster,
+    ))
+    .await?;
+    SendWrapper::new(attest_migration_on_owner(
+        &state.shard,
+        identity.user_id,
+        AttestMigrationRequest::from(&request),
+    ))
+    .await
+    .and_then(MigrationAttestation::try_from)
+    .map(Json)
+    .map_err(ReadError::Rejected)
+}
+
 /// `GET /clients`: list every connected client across all shards as the same
 /// `Vec<ClientInfo>` JSON the legacy server returns.
 ///
@@ -1556,9 +1586,11 @@ fn resolve_http_poll(
         // collapsing it into the generic 404 body told an SDK "no such
         // stream/topic" for a request whose stream and topic both
         // resolved. TCP parity: the dispatch denies typed here.
-        Err(error @ (IggyError::PartitionNotFound(..) | IggyError::FeatureUnavailable)) => {
-            Err(ReadError::Rejected(error))
-        }
+        Err(
+            error @ (IggyError::PartitionNotFound(..)
+            | IggyError::FeatureUnavailable
+            | IggyError::ClusterOperationActive),
+        ) => Err(ReadError::Rejected(error)),
         // The remaining resolver failures are STM lookups that came up
         // empty (unknown stream, topic, or consumer group), so they render
         // as the legacy 404 body.

@@ -1187,7 +1187,7 @@ async fn activation_cluster(filter: impl Fn(&[u8]) -> bool + Send + Sync + 'stat
     harness
 }
 
-fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {
+pub(super) fn registered_disks(server: &ServerHandle, revision: u64) -> BTreeSet<u8> {
     let data = fs::read(server.data_path().join("metadata/journal.wal"))
         .expect("read the new cluster's metadata journal");
     let size_offset = std::mem::offset_of!(GenericHeader, size);
@@ -1244,7 +1244,7 @@ fn prepare_group(frame: &[u8]) -> Option<u64> {
     ))
 }
 
-async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMutation) {
+pub(super) async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMutation) {
     let request_id = ClusterRequestId::generate().expect("activation id");
     let deadline = Instant::now() + MOVE_BUDGET;
     loop {
@@ -1272,7 +1272,7 @@ async fn submit_activation(client: &impl Client) -> (ActivateRelease, ClusterMut
     }
 }
 
-async fn await_operation(
+pub(super) async fn await_operation(
     client: &IggyClient,
     operation_id: u64,
     ready: impl Fn(&ClusterOperation) -> bool,

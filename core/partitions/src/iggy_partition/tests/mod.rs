@@ -2194,6 +2194,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;

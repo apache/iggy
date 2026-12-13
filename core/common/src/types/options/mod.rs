@@ -1719,6 +1719,12 @@ pub struct TopicRuntimeOptions {
     /// because the stored options of a shadow topic are those of a normal
     /// topic.
     pub geo_link_shadow: bool,
+    /// Whether the topic was created while a migration import was closed:
+    /// each partition holds the imported batches of another cluster at that
+    /// cluster's offsets, below the sends of this cluster's clients. Only a
+    /// partition build sets it, from the committed import record, because
+    /// the stored options of an imported topic are those of the source.
+    pub migration_import: bool,
 }
 
 impl TopicRuntimeOptions {
@@ -1792,6 +1798,7 @@ impl From<&TopicCreateOptions> for TopicRuntimeOptions {
             geo_topic: parsed.is_geo(),
             geo_link_origin: parsed.resolved_geo_mode().is_some_and(GeoMode::is_link),
             geo_link_shadow: false,
+            migration_import: false,
         }
     }
 }

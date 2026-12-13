@@ -38,6 +38,7 @@ pub const CANDIDATE_SNAPSHOTS: SnapshotFormats = SnapshotFormats {
     min_readable: 21,
     written: 25,
     activated: 26,
+    migration: 27,
 };
 /// The release level this build activates.
 pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
@@ -74,8 +75,8 @@ pub fn candidate_identity() -> Result<ReleaseIdentity, semver::Error> {
         client_table_magic: "ICT6".to_owned(),
         state_manifest_magic: "ISM1".to_owned(),
         activation_level: CANDIDATE_ACTIVATION_LEVEL,
-        exporter: false,
-        importer: false,
+        exporter: true,
+        importer: true,
     })
 }
 
@@ -99,6 +100,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
                 min_readable: 21,
                 written,
                 activated,
+                migration: 0,
             },
             client_table_magic: "ICT6".to_owned(),
             state_manifest_magic: "ISM1".to_owned(),

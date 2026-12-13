@@ -29,6 +29,7 @@
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::cluster::evidence_on_shard_zero;
+use crate::dispatch::migration::attest_on_shard_zero;
 use crate::dispatch::session_ops::{
     answer_forwarded_logout, answer_forwarded_register, submit_logout_local_or_forward,
     submit_register_local_or_forward,
@@ -280,6 +281,12 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                 answer_submit(
                     &reply,
                     evidence_on_shard_zero(&shard, user_id, rule, with_placement),
+                );
+            }
+            shard::MetadataSubmit::AttestMigration(frame) => {
+                answer_submit(
+                    &frame.reply,
+                    attest_on_shard_zero(&shard, frame.user_id, &frame.request),
                 );
             }
         }
@@ -940,7 +947,9 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         | ReportClusterTransitionRequest::Released { node, .. }
         | ReportClusterTransitionRequest::BoundSourceReleased { node, .. }
         | ReportClusterTransitionRequest::MetadataStaged { node, .. }
-        | ReportClusterTransitionRequest::ActivationCrossed { node, .. } => node == reporter,
+        | ReportClusterTransitionRequest::ActivationCrossed { node, .. }
+        | ReportClusterTransitionRequest::MigrationSealed { node, .. }
+        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
             1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
         }

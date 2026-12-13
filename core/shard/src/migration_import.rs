@@ -1,0 +1,430 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::migration_frame::PartitionImport;
+use crate::shards_table::ShardsTable;
+use crate::{
+    IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame, bus_timeout, channel,
+};
+use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
+use iggy_common::{ConsumerKind, IggyError};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
+use partitions::migration_import::{
+    ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, place_import,
+    stored_batches,
+};
+use partitions::{IggyPartition, LinkedGap, linked_request};
+use server_common::Message;
+use server_common::sharding::IggyNamespace;
+use std::time::Duration;
+
+/// How long a caller waits for the owner of the partition to commit a step.
+pub const MIGRATION_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One step of a migration import that the shard owning the partition runs
+/// on its primary replica.
+#[derive(Debug)]
+pub enum MigrationImportStep {
+    /// Append messages at their source offsets, ascending and contiguous.
+    Messages(Vec<ImportedMessage>),
+    /// Store the offsets of consumers and groups, consumers first.
+    Offsets(StoredOffsets),
+    /// Read every stored offset.
+    ReadOffsets,
+    /// Read the committed end.
+    ReadEnd,
+    /// End import writes to this partition.
+    Fence {
+        /// The prepared import operation.
+        operation_id: u64,
+        /// The first client offset after handover.
+        next_offset: u64,
+    },
+}
+
+/// What the owner of the partition answers to a [`MigrationImportStep`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MigrationImportReply {
+    /// The first `appended` messages committed and the log continues at
+    /// `next_offset`. Fewer than the step carried when the pipeline filled.
+    Appended {
+        /// The offset after the last committed message.
+        next_offset: u64,
+        /// How many messages of the step committed.
+        appended: u32,
+    },
+    /// The log holds offsets below `next_offset` that the step repeats. The
+    /// caller compares them with what the log holds before it goes on.
+    Resent {
+        /// The offset after the last message of the log.
+        next_offset: u64,
+    },
+    /// The first `stored` offsets of the step committed.
+    Installed {
+        /// How many offsets committed.
+        stored: u32,
+    },
+    /// Every stored offset of the partition.
+    Offsets(StoredOffsets),
+    /// The committed end.
+    End {
+        /// The offset of the next message.
+        next_offset: u64,
+    },
+    /// The step did nothing.
+    Rejected(IggyError),
+}
+
+/// A prepare the owner proposed, with what its commit stands for.
+struct Proposed {
+    /// The offset after the batch, or the count of offsets stored with it.
+    progress: u64,
+    /// How many messages or offsets the prepare carries.
+    count: u32,
+    reply: consensus::Receiver<Message<ReplyHeader>>,
+}
+
+/// How a step ended on the owner before its commits.
+enum Started {
+    Done(MigrationImportReply),
+    Proposed {
+        offsets: bool,
+        proposed: Vec<Proposed>,
+    },
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    SB: SuperblockStore,
+    MJ: JournalHandle,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+{
+    /// Run `step` on the shard that owns `namespace` and wait for its commits.
+    pub async fn migration_import(
+        &self,
+        namespace: IggyNamespace,
+        step: MigrationImportStep,
+    ) -> MigrationImportReply {
+        let Some(sender) = self
+            .shards_table
+            .shard_for(namespace)
+            .and_then(|target| self.senders.get(usize::from(target)))
+        else {
+            return MigrationImportReply::Rejected(IggyError::TransientNotAccepted);
+        };
+        let (reply, answer) = channel::<MigrationImportReply>(1);
+        let frame = ShardFrame::lifecycle(LifecycleFrame::MigrationImport(PartitionImport {
+            namespace,
+            step,
+            reply,
+        }));
+        if sender.try_send(frame).is_err() {
+            return MigrationImportReply::Rejected(IggyError::TransientNotAccepted);
+        }
+        match bus_timeout(&self.bus, MIGRATION_IMPORT_TIMEOUT, answer.recv()).await {
+            Some(Ok(answered)) => answered,
+            Some(Err(_)) | None => MigrationImportReply::Rejected(IggyError::TransientNotAccepted),
+        }
+    }
+
+    /// Propose `step` on the primary of `namespace` and answer `reply` once
+    /// its prepares committed, off the pump.
+    pub(crate) async fn on_migration_import(
+        &self,
+        namespace: IggyNamespace,
+        step: MigrationImportStep,
+        reply: Sender<MigrationImportReply>,
+    ) {
+        match self.start_migration_import(namespace, step).await {
+            Started::Done(answer) => {
+                let _: Option<()> = reply.try_send(answer).ok();
+            }
+            Started::Proposed { offsets, proposed } => {
+                self.bus.spawn(async move {
+                    let answer = committed(offsets, proposed).await;
+                    let _: Option<()> = reply.try_send(answer).ok();
+                });
+            }
+        }
+    }
+
+    async fn start_migration_import(
+        &self,
+        namespace: IggyNamespace,
+        step: MigrationImportStep,
+    ) -> Started {
+        let created_revision = {
+            let partitions = self.plane.partitions();
+            let Some(partition) = partitions.get_by_ns(&namespace) else {
+                return Started::Done(MigrationImportReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ));
+            };
+            if !partition.consensus().is_primary() {
+                return Started::Done(MigrationImportReply::Rejected(IggyError::NotPrimary));
+            }
+            if matches!(step, MigrationImportStep::ReadOffsets) {
+                return Started::Done(MigrationImportReply::Offsets(partition.stored_offsets()));
+            }
+            if matches!(step, MigrationImportStep::ReadEnd) {
+                let next_offset = partition.import_fence().map_or_else(
+                    || partition.offset_frontier(),
+                    |fence| partition.offset_frontier().max(fence.target.next_offset),
+                );
+                return Started::Done(MigrationImportReply::End { next_offset });
+            }
+            if let MigrationImportStep::Fence {
+                operation_id,
+                next_offset,
+            } = step
+            {
+                let target = ImportFenceTarget {
+                    operation_id,
+                    namespace: namespace.inner(),
+                    incarnation: partition.created_revision(),
+                    configuration_epoch: partition.consensus().configuration_epoch(),
+                    next_offset,
+                };
+                if partition
+                    .import_fence()
+                    .is_some_and(|record| record.target != target)
+                {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::ClusterRequestMismatch,
+                    ));
+                }
+                let request = partition.import_fence_request(target, operation_id);
+                if let Some(request) = request {
+                    self.plane
+                        .partitions()
+                        .on_request_with_reply(request, None)
+                        .await;
+                }
+                return Started::Done(MigrationImportReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ));
+            }
+            if !partition.takes_imports() {
+                return Started::Done(MigrationImportReply::Rejected(
+                    IggyError::FeatureUnavailable,
+                ));
+            }
+            partition.created_revision()
+        };
+        match step {
+            MigrationImportStep::Messages(messages) => {
+                self.propose_messages(namespace, created_revision, &messages)
+                    .await
+            }
+            MigrationImportStep::Offsets(offsets) => {
+                self.propose_offsets(namespace, &offsets).await
+            }
+            MigrationImportStep::ReadOffsets
+            | MigrationImportStep::ReadEnd
+            | MigrationImportStep::Fence { .. } => {
+                Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand))
+            }
+        }
+    }
+
+    async fn propose_messages(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        messages: &[ImportedMessage],
+    ) -> Started {
+        let Some(first) = messages.first() else {
+            return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
+        };
+        let next_offset = {
+            let partitions = self.plane.partitions();
+            let Some(partition) = partitions.get_by_ns(&namespace) else {
+                return Started::Done(MigrationImportReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ));
+            };
+            // Prepares of an earlier step still in flight: their result decides
+            // where this one goes.
+            if partition.linked_next_offset() != partition.offset_frontier() {
+                return Started::Done(MigrationImportReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ));
+            }
+            partition.linked_next_offset()
+        };
+        let gap = match place_import(first.offset, next_offset) {
+            Ok(ImportPlacement::Append(gap)) => gap,
+            Ok(ImportPlacement::Resent) => {
+                return Started::Done(MigrationImportReply::Resent { next_offset });
+            }
+            Err(_) => {
+                return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidOffset(
+                    first.offset,
+                )));
+            }
+        };
+        let Ok(batches) = stored_batches(namespace, messages) else {
+            return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
+        };
+        let metadata_op = self.plane.metadata().applied_frontier().get();
+        let mut proposed = Vec::with_capacity(batches.len());
+        let mut start = 0usize;
+        for (index, batch) in batches.iter().enumerate() {
+            let takes = self
+                .plane
+                .partitions()
+                .get_by_ns(&namespace)
+                .is_some_and(IggyPartition::takes_imported_batches);
+            if !takes {
+                break;
+            }
+            let Some(count) = batch_message_count(batch) else {
+                break;
+            };
+            let Ok(request) = linked_request(namespace, created_revision, metadata_op, batch)
+            else {
+                break;
+            };
+            let (sender, reply) = consensus::oneshot_channel();
+            let batch_gap = if index == 0 { gap } else { LinkedGap::Refuse };
+            if self
+                .plane
+                .partitions()
+                .on_linked_request_with_reply(request, batch_gap, Some(sender))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            start += count as usize;
+            proposed.push(Proposed {
+                progress: messages
+                    .get(start - 1)
+                    .map_or(next_offset, |last| last.offset + 1),
+                count,
+                reply,
+            });
+        }
+        if proposed.is_empty() {
+            return Started::Done(MigrationImportReply::Rejected(
+                IggyError::TransientNotAccepted,
+            ));
+        }
+        Started::Proposed {
+            offsets: false,
+            proposed,
+        }
+    }
+
+    async fn propose_offsets(&self, namespace: IggyNamespace, offsets: &StoredOffsets) -> Started {
+        let entries = offsets
+            .consumers
+            .iter()
+            .map(|&(id, offset)| (ConsumerKind::Consumer, id, offset))
+            .chain(
+                offsets
+                    .groups
+                    .iter()
+                    .map(|&(id, offset)| (ConsumerKind::ConsumerGroup, id, offset)),
+            );
+        let mut proposed = Vec::new();
+        for (kind, id, offset) in entries {
+            let request = {
+                let partitions = self.plane.partitions();
+                let Some(partition) = partitions
+                    .get_by_ns(&namespace)
+                    .filter(|partition| partition.takes_imported_batches())
+                else {
+                    break;
+                };
+                match partition.imported_offset_request(kind, id, offset) {
+                    Ok(request) => request,
+                    Err(error) if proposed.is_empty() => {
+                        return Started::Done(MigrationImportReply::Rejected(error));
+                    }
+                    Err(_) => break,
+                }
+            };
+            let (sender, reply) = consensus::oneshot_channel();
+            self.plane
+                .partitions()
+                .on_request_with_reply(request, Some(sender))
+                .await;
+            proposed.push(Proposed {
+                progress: proposed.len() as u64 + 1,
+                count: 1,
+                reply,
+            });
+        }
+        if proposed.is_empty() {
+            return Started::Done(
+                if offsets.consumers.is_empty() && offsets.groups.is_empty() {
+                    MigrationImportReply::Installed { stored: 0 }
+                } else {
+                    MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
+                },
+            );
+        }
+        Started::Proposed {
+            offsets: true,
+            proposed,
+        }
+    }
+}
+
+/// The answer to proposed prepares, from the leading ones that committed.
+async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportReply {
+    let mut progress = None;
+    let mut count = 0u32;
+    for prepare in proposed {
+        let status = prepare
+            .reply
+            .await
+            .map_or(IggyError::TransientNotAccepted.as_code(), |reply| {
+                reply.header().status
+            });
+        if status != 0 {
+            if progress.is_none() {
+                return MigrationImportReply::Rejected(IggyError::from_code(status));
+            }
+            break;
+        }
+        progress = Some(prepare.progress);
+        count += prepare.count;
+    }
+    match (offsets, progress) {
+        (true, _) => MigrationImportReply::Installed { stored: count },
+        (false, Some(next_offset)) => MigrationImportReply::Appended {
+            next_offset,
+            appended: count,
+        },
+        (false, None) => MigrationImportReply::Rejected(IggyError::TransientNotAccepted),
+    }
+}
+
+fn batch_message_count(batch: &[u8]) -> Option<u32> {
+    BatchHeader::decode(batch)
+        .ok()
+        .map(|header| header.message_count)
+}

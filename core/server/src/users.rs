@@ -41,6 +41,9 @@ use crate::wire::{request_body, rewrite_request_body};
 use bytes::Bytes;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+};
 use iggy_binary_protocol::requests::users::{
     ChangePasswordRequest as WireChangePasswordRequest, CreateUserRequest,
 };
@@ -55,7 +58,8 @@ use std::rc::Rc;
 
 /// Rewrite a raw wire password request before replication.
 ///
-/// `CreateUser` hashes the new password. `ChangePassword` strips the current
+/// `CreateUser` and the users step of a migration import hash each new
+/// password. `ChangePassword` strips the current
 /// password unconditionally (so no plaintext enters consensus) and verifies it
 /// against the target's stored hash. A mismatch or an unresolved target is
 /// signalled to the replicated apply as a committed rejection (see
@@ -87,6 +91,10 @@ where
             wire.password = crypto::hash_password(&wire.password);
             wire.to_bytes()
         }
+        Operation::ManageCluster => match imported_users_hashed(body) {
+            Some(rewritten) => rewritten,
+            None => return Ok(request),
+        },
         Operation::ChangePassword => {
             let wire = WireChangePasswordRequest::decode_from(body)
                 .map_err(|_| IggyError::InvalidCommand)?;
@@ -110,6 +118,24 @@ where
     };
 
     rewrite_request_body(&request, &rewritten)
+}
+
+/// The users step of a migration import with each password hashed, as
+/// `CreateUser` hashes it. `None` for any other cluster request, which the
+/// static bounds check after this.
+fn imported_users_hashed(body: &[u8]) -> Option<Bytes> {
+    let mut manage = ManageClusterRequest::decode_from(body).ok()?;
+    let WireClusterAction::ImportCatalog(WireImportCatalog {
+        step: WireImportStep::Users(users),
+        ..
+    }) = &mut manage.action
+    else {
+        return None;
+    };
+    for imported in &mut users.users {
+        imported.user.password = crypto::hash_password(&imported.user.password);
+    }
+    Some(manage.to_bytes())
 }
 
 /// Drop the current password and encode the replicated change.

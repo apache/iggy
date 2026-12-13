@@ -1,0 +1,304 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::linked_append::{hand_over, origin_batch};
+use super::peer_log::polled;
+use super::*;
+use crate::migration_import::{ImportFenceTarget, StoredOffsets};
+use crate::{LinkedAppendError, LinkedGap};
+use iggy_common::PollingStrategy;
+
+#[compio::test]
+async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_its_position() {
+    let mut partition = import_partition(test_partition());
+    partition
+        .register_builtin_state_machines()
+        .expect("register fence");
+    let offset = partition
+        .imported_offset_request(ConsumerKind::Consumer, 3, 37)
+        .expect("stored offset");
+    let (sender, answer) = consensus::oneshot_channel();
+    partition.on_request(offset, Some(sender)).await;
+    commit_all(&mut partition).await;
+    assert_eq!(answer.await.expect("offset reply").header().status, 0);
+    assert_eq!(partition.stored_offsets().consumers, vec![(3, 37)]);
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        next_offset: 37,
+    };
+    let invalid = partition
+        .import_fence_request(target, 17)
+        .expect("fence request");
+    let (sender, answer) = consensus::oneshot_channel();
+    partition.on_request(invalid, Some(sender)).await;
+    assert_ne!(
+        answer.await.expect("invalid fence reply").header().status,
+        0
+    );
+    let valid = partition
+        .import_fence_request(
+            ImportFenceTarget {
+                next_offset: 41,
+                ..target
+            },
+            18,
+        )
+        .expect("valid fence");
+    partition.on_request(valid, None).await;
+    commit_all(&mut partition).await;
+    assert_eq!(
+        partition.import_fence().expect("fenced").target.next_offset,
+        41
+    );
+    assert_eq!(partition.stored_offsets().consumers, vec![(3, 37)]);
+}
+
+#[compio::test]
+async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_and_refuse_late_imports()
+ {
+    let mut partition = import_partition(test_partition());
+    partition
+        .register_builtin_state_machines()
+        .expect("register fence");
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        next_offset: 41,
+    };
+    let request = partition
+        .import_fence_request(target, 17)
+        .expect("fence request");
+    partition.on_request(request, None).await;
+    assert!(!partition.takes_imports());
+    commit_all(&mut partition).await;
+    assert_eq!(
+        partition.import_fence().expect("applied fence").target,
+        target
+    );
+    assert!(!partition.takes_imports());
+    assert_eq!(
+        hand_over(&mut partition, &origin_batch(0, 1), LinkedGap::Refuse).await,
+        Err(LinkedAppendError::NotLinked)
+    );
+    let (sender, refused) = consensus::oneshot_channel();
+    let late = partition
+        .imported_offset_request(ConsumerKind::Consumer, 3, 0)
+        .expect("offset request");
+    partition.on_request(late, Some(sender)).await;
+    assert_ne!(refused.await.expect("late reply").header().status, 0);
+    for expected in [41, 42] {
+        let request = client_send(partition.namespace()).transmute_header(
+            |mut original, header: &mut RoutedRequestHeader| {
+                original.request = expected - 40;
+                *header = original;
+            },
+        );
+        partition.on_request(request, None).await;
+        commit_all(&mut partition).await;
+        assert_eq!(partition.offsets().commit_offset, expected);
+    }
+    let (last, count, _) = polled(&mut partition, PollingStrategy::first(), 100).await;
+    let mut restarted = test_partition();
+    restarted
+        .register_builtin_state_machines()
+        .expect("register fence after restart");
+    let checkpoint = partition
+        .machines_snapshot_at(3)
+        .expect("checkpoint the fence");
+    restarted
+        .restore_machines(checkpoint.as_ref(), 3)
+        .expect("restore the fence after metadata history pruning");
+    assert_eq!(restarted.import_fence(), partition.import_fence());
+    assert!(
+        restarted
+            .decode_received_batch(&retained_prepare(&partition, 2))
+            .is_ok()
+    );
+    assert_eq!((last, count), (Some(42), 2));
+}
+
+#[compio::test]
+async fn given_an_import_partition_when_a_client_sends_after_the_imported_batches_should_store_both_in_offset_order()
+ {
+    let mut partition = import_partition(test_partition());
+    let imported = [origin_batch(100, 2), origin_batch(102, 1)];
+    assert_eq!(
+        hand_over(&mut partition, &imported[0], LinkedGap::Continue).await,
+        Ok(())
+    );
+    assert_eq!(
+        hand_over(&mut partition, &imported[1], LinkedGap::Refuse).await,
+        Ok(())
+    );
+
+    let (sender, sent) = consensus::oneshot_channel();
+    partition
+        .on_request(client_send(partition.namespace()), Some(sender))
+        .await;
+    commit_all(&mut partition).await;
+
+    assert_eq!(sent.await.unwrap().header().status, 0);
+    assert_eq!(partition.offsets().commit_offset, 103);
+    let (last, count, bytes) = polled(&mut partition, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(103), 4));
+    assert_eq!(&bytes[..imported.concat().len()], imported.concat());
+}
+
+#[compio::test]
+async fn given_an_import_partition_when_the_log_holds_messages_should_refuse_a_linked_batch_that_skips_offsets()
+ {
+    let mut partition = import_partition(test_partition());
+    assert_eq!(
+        hand_over(&mut partition, &origin_batch(0, 2), LinkedGap::Refuse).await,
+        Ok(())
+    );
+
+    assert_eq!(
+        hand_over(&mut partition, &origin_batch(5, 1), LinkedGap::Refuse).await,
+        Err(LinkedAppendError::SkipsOffsets {
+            base_offset: 5,
+            next_offset: 2
+        })
+    );
+}
+
+#[compio::test]
+async fn given_an_import_partition_when_a_backup_takes_imported_and_client_prepares_should_journal_both()
+ {
+    let (primary, _) = recording_partition_at(0, 3);
+    let mut primary = import_partition(primary);
+    assert_eq!(
+        hand_over(&mut primary, &origin_batch(40, 2), LinkedGap::Continue).await,
+        Ok(())
+    );
+    primary
+        .on_request(client_send(primary.namespace()), None)
+        .await;
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 2);
+
+    let (backup, _) = recording_partition_at(1, 3);
+    let mut backup = import_partition(backup);
+    backup.on_replicate(retained_prepare(&primary, 1)).await;
+    backup.on_replicate(retained_prepare(&primary, 2)).await;
+
+    assert_eq!(backup.consensus.sequencer().current_sequence(), 2);
+    assert!(backup.log.journal().inner.repair_entry(2).is_some());
+}
+
+#[compio::test]
+async fn given_a_geo_link_shadow_when_a_client_prepare_arrives_should_still_refuse_it() {
+    let (backup, _) = recording_partition_at(1, 3);
+    let mut backup = import_partition(backup);
+    backup.set_linked(true);
+
+    backup
+        .on_replicate(stamped_segment_prepare(1, 0, 0, b"client", 1_000))
+        .await;
+
+    assert_eq!(backup.consensus.sequencer().current_sequence(), 0);
+}
+
+#[compio::test]
+async fn given_an_import_partition_when_the_import_stores_offsets_without_an_owner_should_store_them()
+ {
+    let mut partition = import_partition(test_partition());
+    assert_eq!(
+        hand_over(&mut partition, &origin_batch(0, 5), LinkedGap::Refuse).await,
+        Ok(())
+    );
+    commit_all(&mut partition).await;
+
+    for (kind, id, offset) in [
+        (ConsumerKind::ConsumerGroup, 7, 3),
+        (ConsumerKind::Consumer, 2, 4),
+    ] {
+        let request = partition.imported_offset_request(kind, id, offset).unwrap();
+        let (sender, stored) = consensus::oneshot_channel();
+        partition.on_request(request, Some(sender)).await;
+        commit_all(&mut partition).await;
+        assert_eq!(stored.await.unwrap().header().status, 0, "{kind:?} {id}");
+    }
+
+    assert_eq!(
+        partition.stored_offsets(),
+        StoredOffsets {
+            consumers: vec![(2, 4)],
+            groups: vec![(7, 3)],
+        }
+    );
+}
+
+#[compio::test]
+async fn given_a_partition_without_an_import_when_the_import_stores_an_offset_should_refuse_it() {
+    let mut partition = test_partition();
+    partition
+        .on_request(client_send(partition.namespace()), None)
+        .await;
+    commit_all(&mut partition).await;
+
+    for kind in [ConsumerKind::ConsumerGroup, ConsumerKind::Consumer] {
+        let request = partition.imported_offset_request(kind, 7, 0).unwrap();
+        let (sender, refused) = consensus::oneshot_channel();
+        partition.on_request(request, Some(sender)).await;
+
+        assert_eq!(
+            refused.await.unwrap().header().status,
+            IggyError::ConsumerGroupPartitionNotOwned(AUTO_COMMIT_CLIENT_ID, 0).as_code(),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(partition.stored_offsets(), StoredOffsets::default());
+}
+
+fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyPartition<B> {
+    partition.set_runtime_options(TopicRuntimeOptions {
+        migration_import: true,
+        ..partition.runtime_options()
+    });
+    partition
+}
+
+fn client_send(namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
+    let mut send = checksumless_send_request(namespace, 1);
+    send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(namespace, 0));
+    send
+}
+
+/// Commit every prepare. The batches stay in the journal, where a poll reads
+/// them: a partition without files has nowhere else to read them from.
+async fn commit_all(partition: &mut IggyPartition<IggyMessageBus>) {
+    let config = PartitionsConfig {
+        messages_required_to_save: 10_000,
+        ..repair_config()
+    };
+    let head = partition.consensus.sequencer().current_sequence();
+    partition.consensus.advance_commit_max(head);
+    for _ in 0..=head {
+        if partition.consensus.commit_min() == head || partition.fatal().is_some() {
+            break;
+        }
+        partition.commit_journal(&config).await;
+    }
+    assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
+    assert_eq!(partition.consensus.commit_min(), head);
+}

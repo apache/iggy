@@ -29,6 +29,7 @@ use server::boot::{
     raise_open_file_limit, storage_preflight,
 };
 use server::build_identity::BuildIdentity;
+use server::init_attestation_key;
 use server::join::{JoinRecord, join_cluster};
 use server::server_error::ServerError;
 use server_common::fatal::{FatalReason, descriptors_exhausted, fatal_with_log_flush};
@@ -137,6 +138,7 @@ fn run() -> Result<(), Box<ServerError>> {
         });
     let (config, admission) = bootstrap_result?;
     drop(bootstrap_runtime);
+    init_attestation_key(&config.cluster.migration).map_err(ServerError::from)?;
 
     let shards = bootstrap(
         config,

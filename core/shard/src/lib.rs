@@ -70,6 +70,11 @@ pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
 
+/// Requests sent between the shards during a migration.
+pub mod migration_frame;
+/// Migration import steps that the shard owning a partition runs.
+pub mod migration_import;
+mod migration_seal;
 mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
@@ -661,6 +666,9 @@ pub enum MetadataSubmit {
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },
+    /// A home shard asks shard 0, which holds the metadata consensus, for
+    /// this node's migration attestation. Shard 0 checks `user_id` again.
+    AttestMigration(migration_frame::Attestation),
 }
 
 /// One connected client's identity, as seen by the shard that homes it.
@@ -1854,6 +1862,9 @@ pub enum LifecycleFrame {
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// A migration import step for a partition this shard owns, see
+    /// [`IggyShard::migration_import`].
+    MigrationImport(migration_frame::PartitionImport),
     /// The pull of a linked shadow partition parked batches for the pump
     /// under `ticket`, see `link_pulls::LinkHandovers`. The pump proposes
     /// them while this replica leads the partition's log.
@@ -3068,6 +3079,7 @@ where
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
+    migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.

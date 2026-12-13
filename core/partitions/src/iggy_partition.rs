@@ -1367,6 +1367,14 @@ fn prepare_is_placed(message: &Message<PrepareHeader>) -> bool {
         .is_some_and(iggy_binary_protocol::placement::is_placed)
 }
 
+fn prepare_is_linked(message: &Message<PrepareHeader>) -> bool {
+    message
+        .as_slice()
+        .get(std::mem::size_of::<PrepareHeader>()..)
+        .and_then(iggy_binary_protocol::linked::linked_start)
+        .is_some()
+}
+
 /// Bytes of a message prepare that its segment holds: the whole batch, or the
 /// placed batch that stands in for it.
 fn prepare_body_length(message: &Message<PrepareHeader>) -> u64 {

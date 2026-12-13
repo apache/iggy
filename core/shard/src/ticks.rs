@@ -83,6 +83,7 @@ where
         M: crate::RestorableMetadataStm,
     {
         self.tick_release_activation_partitions().await;
+        self.tick_migration_seal_partitions().await;
         let fatal = self.tick_partition_groups(namespace_scratch).await;
         // One batch per peer node for this shard tick, with the Commits of
         // both planes.

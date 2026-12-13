@@ -37,7 +37,9 @@ use crate::dispatch::failure::{
     send_non_replicated_deny,
 };
 use crate::dispatch::fetch::fetch_messages;
+use crate::dispatch::import::{import_read_refusal, serve_import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
+use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
@@ -69,6 +71,7 @@ use iggy_binary_protocol::codes::{
     SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
+use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, GetPartitionRouteRequest,
@@ -470,6 +473,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         .await;
         return;
     }
+    if let Some(error) = import_read_refusal(shard, code, user_id) {
+        send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+        return;
+    }
     let read = ClientRead {
         origin,
         request: &request,
@@ -503,14 +510,11 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
-        ATTEST_MIGRATION_CODE | IMPORT_PARTITION_CODE => {
-            send_non_replicated_deny(
-                shard,
-                &request,
-                origin,
-                IggyError::FeatureUnavailable.as_code(),
-            )
-            .await;
+        ATTEST_MIGRATION_CODE => {
+            serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        IMPORT_PARTITION_CODE => {
+            serve_import_partition(shard, origin, &request, user_id, attachment).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
@@ -998,6 +1002,58 @@ async fn serve_cluster_read<B, MJ, S, SB>(
                 bytes,
                 FrameChannel::Reply,
                 "cluster_read",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Attest the export decision this node applied, answered by this node and
+/// never forwarded, so a verifier hears from each node it asks.
+async fn serve_attest_migration<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::manage_cluster);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => match (
+            user_id,
+            AttestMigrationRequest::decode_from(request_body(request)),
+        ) {
+            (Some(user_id), Ok(attest)) => attest_migration_on_owner(shard, user_id, attest)
+                .await
+                .map(|attestation| attestation.to_bytes()),
+            (None, _) => Err(IggyError::Unauthenticated),
+            (Some(_), Err(_)) => Err(IggyError::InvalidCommand),
+        },
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "attest_migration",
             )
             .await;
         }

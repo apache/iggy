@@ -116,6 +116,8 @@ pub struct SnapshotFormats {
     pub written: u32,
     /// The format the build writes once a release level is activated.
     pub activated: u32,
+    /// The format the build writes while it holds a migration record, zero without one.
+    pub migration: u32,
 }
 
 impl SnapshotFormats {
@@ -131,6 +133,9 @@ impl SnapshotFormats {
         let mut newest = self.written;
         if self.activated > newest {
             newest = self.activated;
+        }
+        if self.migration > newest {
+            newest = self.migration;
         }
         newest
     }
@@ -271,12 +276,18 @@ pub struct ReportedIdentity {
     pub snapshot_written: u32,
     /// Snapshot format after activation.
     pub snapshot_activated: u32,
+    /// Snapshot format while a migration record is held. Older builds omit it.
+    #[serde(default)]
+    pub snapshot_migration: u32,
     /// Highest activatable release level.
     pub activation_level: u32,
     /// Client table magic.
     pub client_table_magic: String,
     /// State manifest magic.
     pub state_manifest_magic: String,
+    /// Whether the build exports and imports online transfers. Older builds omit it.
+    #[serde(default)]
+    pub transfer: bool,
 }
 
 /// Why a server's build identity cannot be used.
@@ -329,12 +340,13 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
                 min_readable: reported.snapshot_min_readable,
                 written: reported.snapshot_written,
                 activated: reported.snapshot_activated,
+                migration: reported.snapshot_migration,
             },
             client_table_magic: reported.client_table_magic,
             state_manifest_magic: reported.state_manifest_magic,
             activation_level: ActivationLevel(reported.activation_level),
-            exporter: false,
-            importer: false,
+            exporter: reported.transfer,
+            importer: reported.transfer,
         })
     }
 }
@@ -369,6 +381,7 @@ mod tests {
                     min_readable: 21,
                     written: 25,
                     activated: 26,
+                    migration: 0,
                 },
                 client_table_magic: "ICT6".to_owned(),
                 state_manifest_magic: "ISM1".to_owned(),
@@ -377,6 +390,25 @@ mod tests {
                 importer: false,
             }
         );
+    }
+
+    #[test]
+    fn given_a_build_that_writes_migration_records_when_checking_reads_should_need_that_format() {
+        let previous = SnapshotFormats {
+            min_readable: 21,
+            written: 25,
+            activated: 26,
+            migration: 0,
+        };
+        let migrating = SnapshotFormats {
+            migration: 27,
+            ..previous
+        };
+
+        assert_eq!(previous.newest(), 26);
+        assert_eq!(migrating.newest(), 27);
+        assert!(migrating.reads(27));
+        assert!(!previous.reads(27));
     }
 
     #[test]
@@ -454,6 +486,7 @@ mod tests {
                 min_readable: 21,
                 written: 25,
                 activated: 26,
+                migration: 0,
             },
             client_table_magic: "ICT6".to_owned(),
             state_manifest_magic: "ISM1".to_owned(),
@@ -475,9 +508,11 @@ mod tests {
             snapshot_min_readable: 0,
             snapshot_written: 0,
             snapshot_activated: 0,
+            snapshot_migration: 0,
             activation_level: 0,
             client_table_magic: String::new(),
             state_manifest_magic: String::new(),
+            transfer: false,
         };
 
         assert!(ReleaseIdentity::try_from(reported).is_err());

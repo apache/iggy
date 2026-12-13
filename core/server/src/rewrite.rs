@@ -153,12 +153,14 @@ where
     // hash directly. A wrong current password is not denied here: it rides
     // consensus and applies as a committed InvalidCredentials no-op, so the only
     // Err returned is a malformed body.
-    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, true)
-        .map_err(|error| RewriteDeny {
-            stage: RewriteStage::UserPassword,
-            error,
-        })?;
     let user_id = sessions.borrow().get_user_id(transport_client_id);
+    let password_rewritten =
+        maybe_rewrite_user_password_request(shard, pat_rewritten, true, user_id).map_err(
+            |error| RewriteDeny {
+                stage: RewriteStage::UserPassword,
+                error,
+            },
+        )?;
     let bounded = static_bounds(shard, user_id, cluster, password_rewritten).map_err(|error| {
         RewriteDeny {
             stage: RewriteStage::StaticBounds,
@@ -209,7 +211,8 @@ where
     SB: SuperblockStore + 'static,
 {
     let (pat_rewritten, raw_token) = rewrite_pat_request_for_user(user_id, client_request)?;
-    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, false)?;
+    let password_rewritten =
+        maybe_rewrite_user_password_request(shard, pat_rewritten, false, Some(user_id))?;
     let bounded = static_bounds(shard, Some(user_id), cluster, password_rewritten)?;
     let key_context = shard.plane.partitions().key_context();
     let request = maybe_rewrite_secret_options_request(&key_context, bounded, || {
@@ -623,10 +626,9 @@ where
     if manage.request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
-    if manage.action.is_migration() {
-        return Err(IggyError::FeatureUnavailable);
-    }
-    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
+    if matches!(manage.action, WireClusterAction::ActivateRelease { .. })
+        || manage.action.is_migration()
+    {
         let users = shard.plane.metadata().mux_stm.users();
         if !user_id.is_some_and(|user_id| {
             users
@@ -640,6 +642,21 @@ where
         }
         if !cluster.auth.enabled {
             return Err(IggyError::ClusterActivationRequiresAuth);
+        }
+        // A replicated transition cannot consult node-local partition state.
+        // Screen new proposals here, and keep the durable receipt check for a racing commit.
+        if matches!(
+            manage.action,
+            WireClusterAction::BeginMigration { .. } | WireClusterAction::SealMigration { .. }
+        ) && shard.plane.metadata().mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .operation_of_request(manage.request_id)
+                .is_none()
+                && state.stats_registry.has_producers()
+        }) {
+            return Err(IggyError::ClusterMigrationProducerState);
         }
         return Ok(());
     }
@@ -940,9 +957,7 @@ mod tests {
     use bytes::Bytes;
     use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::cluster::{
-        WireAdmitNode, WireImportCatalog, WireImportStep, WireImportUsers, WireMigrationDecision,
-    };
+    use iggy_binary_protocol::requests::cluster::WireAdmitNode;
     use iggy_binary_protocol::requests::system::WireResetKeys;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicWithAssignmentsRequest, UpdateTopicResolvedRequest,
@@ -1040,54 +1055,6 @@ mod tests {
             request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
         )?;
         Ok(ManageClusterRequest::decode_from(request_body(&bounded)).unwrap())
-    }
-
-    #[test]
-    fn given_a_migration_action_when_bounding_should_refuse_before_replication() {
-        let cluster = joining_cluster(true);
-        for action in [
-            WireClusterAction::BeginMigration {
-                migration_id: 1,
-                generation: 1,
-                target_cluster: 2,
-            },
-            WireClusterAction::BeginImport {
-                migration_id: 1,
-                generation: 1,
-                source_cluster: 3,
-                manifest: [1; 32],
-                verification_key: [2; 32],
-            },
-            WireClusterAction::SealMigration { operation_id: 1 },
-            WireClusterAction::DecideMigration {
-                operation_id: 1,
-                decision: WireMigrationDecision::Abort,
-            },
-            WireClusterAction::PrepareImport {
-                operation_id: 1,
-                target_root: [1; 32],
-            },
-            WireClusterAction::OpenImport {
-                operation_id: 1,
-                evidence: [1; 32],
-                signature: [1; 64],
-            },
-            WireClusterAction::ImportCatalog(WireImportCatalog {
-                operation_id: 1,
-                generation: 1,
-                step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
-            }),
-        ] {
-            let request = ManageClusterRequest {
-                request_id: 10,
-                expected_revision: 0,
-                action,
-            };
-            assert_eq!(
-                bound(DEFAULT_ROOT_USER_ID, &cluster, &request),
-                Err(IggyError::FeatureUnavailable)
-            );
-        }
     }
 
     #[test]

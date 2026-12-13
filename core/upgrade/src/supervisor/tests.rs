@@ -292,9 +292,11 @@ fn reported_candidate() -> ReportedIdentity {
         snapshot_min_readable: candidate.snapshots.min_readable,
         snapshot_written: candidate.snapshots.written,
         snapshot_activated: candidate.snapshots.activated,
+        snapshot_migration: candidate.snapshots.migration,
         activation_level: candidate.activation_level.0,
         client_table_magic: candidate.client_table_magic,
         state_manifest_magic: candidate.state_manifest_magic,
+        transfer: candidate.exporter && candidate.importer,
     }
 }
 

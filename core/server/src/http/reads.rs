@@ -21,6 +21,7 @@
 //! entry, and the wire/domain identifier resolvers the read and data-plane
 //! routes ground their scopes through.
 
+use crate::dispatch::import::import_read_refusal;
 use crate::dispatch::offset_names_link_group;
 use crate::dispatch::reads::{
     FrontierUnreached, FrontierWait, hold_for_frontier, read_needs_metadata_frontier,
@@ -250,6 +251,9 @@ pub(in crate::http) async fn gate_local_read(
         && await_metadata_read_frontier(state, identity).await? == FrontierWait::CaughtUp
     {
         authorize_read(state, identity, consistency, &rule)?;
+    }
+    if let Some(error) = import_read_refusal(&state.shard, code, Some(identity.user_id)) {
+        return Err(ReadError::Rejected(error));
     }
     Ok(())
 }

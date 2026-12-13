@@ -847,7 +847,7 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
                         owned.push(OwnedCopy {
                             namespace: IggyNamespace::new(stream.id, topic_id, partition.id),
                             metadata: partition.clone(),
-                            runtime: topic.resolved.runtime,
+                            runtime: inner.partition_runtime(topic),
                             linked: topic.shadow.is_some_and(|shadow| shadow.is_linked()),
                             movement: partition
                                 .transition

@@ -43,6 +43,10 @@ use std::borrow::Cow;
 ///   Settle: empty
 ///   Move:   [namespace:8][partition_incarnation:8][from:1][to:1][primary:1]
 ///   MetadataVoters: [primary:1]
+/// MigrationSealed:   [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
+///                    [node:1][disk:16][seal_op:8][seal_checksum:16][end_offset:8]
+/// MigrationUnsealed: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
+///                    [node:1][unseal_op:8]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -215,6 +219,42 @@ pub enum ReportClusterTransitionRequest {
         /// Metadata op that created the activation.
         generation: u64,
     },
+    /// A participant persisted its migration seal of a frozen partition.
+    MigrationSealed {
+        /// Id of the export operation.
+        operation_id: u64,
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Group creation revision.
+        incarnation: u64,
+        /// Configuration under which the seal was ordered.
+        configuration_epoch: u64,
+        /// Node reporting its own durable seal.
+        node: u8,
+        /// Storage incarnation that persisted the seal.
+        disk: u128,
+        /// Committed operation of the seal.
+        seal_op: u64,
+        /// Checksum of the seal prepare.
+        seal_checksum: u128,
+        /// Next offset the partition would have assigned at the seal.
+        end_offset: u64,
+    },
+    /// A frozen partition committed its migration unseal after an abort.
+    MigrationUnsealed {
+        /// Id of the export operation.
+        operation_id: u64,
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Group creation revision.
+        incarnation: u64,
+        /// Configuration under which the unseal was ordered.
+        configuration_epoch: u64,
+        /// Primary that committed the unseal.
+        node: u8,
+        /// Committed operation of the unseal.
+        unseal_op: u64,
+    },
 }
 
 /// How a store duty of a node changed.
@@ -303,6 +343,8 @@ const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
 const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
 const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
 const FINISH_ACTIVATION_SIZE: usize = 8;
+const MIGRATION_SEALED_SIZE: usize = 8 * 6 + 1 + 16 * 2;
+const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -327,6 +369,8 @@ impl ReportClusterTransitionRequest {
             Self::OrderMetadataActivationBarrier { .. } => {
                 WireClusterTransitionKind::OrderMetadataActivationBarrier
             }
+            Self::MigrationSealed { .. } => WireClusterTransitionKind::MigrationSealed,
+            Self::MigrationUnsealed { .. } => WireClusterTransitionKind::MigrationUnsealed,
         }
     }
 
@@ -347,6 +391,8 @@ impl ReportClusterTransitionRequest {
                     | PARTITION_STORE_CHECKED_SIZE
                     | STORE_DUTY_SIZE
                     | ACTIVATION_CROSSED_SIZE
+                    | MIGRATION_SEALED_SIZE
+                    | MIGRATION_UNSEALED_SIZE
             )
         )
     }
@@ -386,6 +432,8 @@ impl ReportClusterTransitionRequest {
             | Self::ActivationCrossed { .. }
             | Self::FinishActivation { .. }
             | Self::OrderMetadataActivationBarrier { .. }
+            | Self::MigrationSealed { .. }
+            | Self::MigrationUnsealed { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -423,6 +471,8 @@ impl ReportClusterTransitionRequest {
             Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
                 FINISH_ACTIVATION_SIZE
             }
+            Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
+            Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
         }
     }
 }
@@ -610,6 +660,42 @@ impl WireEncode for ReportClusterTransitionRequest {
             | Self::OrderMetadataActivationBarrier { generation } => {
                 buf.put_u64_le(generation);
             }
+            Self::MigrationSealed {
+                operation_id,
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                disk,
+                seal_op,
+                seal_checksum,
+                end_offset,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(namespace);
+                buf.put_u64_le(incarnation);
+                buf.put_u64_le(configuration_epoch);
+                buf.put_u8(node);
+                buf.put_u128_le(disk);
+                buf.put_u64_le(seal_op);
+                buf.put_u128_le(seal_checksum);
+                buf.put_u64_le(end_offset);
+            }
+            Self::MigrationUnsealed {
+                operation_id,
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                unseal_op,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(namespace);
+                buf.put_u64_le(incarnation);
+                buf.put_u64_le(configuration_epoch);
+                buf.put_u8(node);
+                buf.put_u64_le(unseal_op);
+            }
         }
     }
 }
@@ -771,6 +857,25 @@ impl WireDecode for ReportClusterTransitionRequest {
                     generation: read_u64_le(buf, at)?,
                 }
             }
+            WireClusterTransitionKind::MigrationSealed => Self::MigrationSealed {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                incarnation: read_u64_le(buf, at + 16)?,
+                configuration_epoch: read_u64_le(buf, at + 24)?,
+                node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
+                disk: read_u128_le(buf, at + 33)?,
+                seal_op: read_u64_le(buf, at + 49)?,
+                seal_checksum: read_u128_le(buf, at + 57)?,
+                end_offset: read_u64_le(buf, at + 73)?,
+            },
+            WireClusterTransitionKind::MigrationUnsealed => Self::MigrationUnsealed {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                incarnation: read_u64_le(buf, at + 16)?,
+                configuration_epoch: read_u64_le(buf, at + 24)?,
+                node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
+                unseal_op: read_u64_le(buf, at + 33)?,
+            },
         };
         let end = KIND_SIZE + report.step_size();
         if buf.len() != end {
@@ -903,6 +1008,61 @@ mod tests {
         ]
     }
 
+    fn migration_reports() -> [ReportClusterTransitionRequest; 2] {
+        [
+            ReportClusterTransitionRequest::MigrationSealed {
+                operation_id: 0x0102,
+                namespace: 0x0304,
+                incarnation: 6,
+                configuration_epoch: 7,
+                node: 31,
+                disk: u128::MAX - 1,
+                seal_op: 8,
+                seal_checksum: u128::MAX - 2,
+                end_offset: 9,
+            },
+            ReportClusterTransitionRequest::MigrationUnsealed {
+                operation_id: 0x0102,
+                namespace: 0x0304,
+                incarnation: 6,
+                configuration_epoch: 7,
+                node: 2,
+                unseal_op: 10,
+            },
+        ]
+    }
+
+    #[test]
+    fn given_migration_reports_when_encoding_should_pin_the_seal_identity() {
+        let [sealed, unsealed] = migration_reports();
+        let mut seal = sealed.to_bytes().to_vec();
+        assert_eq!(seal.len(), 82);
+        assert_eq!(seal[0], 30);
+        assert_eq!(&seal[1..9], &[2, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&seal[9..17], &[4, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&seal[17..25], &6u64.to_le_bytes());
+        assert_eq!(&seal[25..33], &7u64.to_le_bytes());
+        assert_eq!(seal[33], 31);
+        assert_eq!(&seal[34..50], &(u128::MAX - 1).to_le_bytes());
+        assert_eq!(&seal[50..58], &8u64.to_le_bytes());
+        assert_eq!(&seal[58..74], &(u128::MAX - 2).to_le_bytes());
+        assert_eq!(&seal[74..82], &9u64.to_le_bytes());
+        assert!(ReportClusterTransitionRequest::is_encoded_size(seal.len()));
+        seal[33] = 32;
+        assert!(ReportClusterTransitionRequest::decode_from(&seal).is_err());
+
+        let unseal = unsealed.to_bytes();
+        let mut expected = vec![31, 2, 1, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0, 0, 0, 0, 0];
+        expected.extend_from_slice(&6u64.to_le_bytes());
+        expected.extend_from_slice(&7u64.to_le_bytes());
+        expected.push(2);
+        expected.extend_from_slice(&10u64.to_le_bytes());
+        assert_eq!(&unseal[..], &expected[..]);
+        assert!(ReportClusterTransitionRequest::is_encoded_size(
+            unseal.len()
+        ));
+    }
+
     #[test]
     fn given_release_activation_reports_when_encoding_should_pin_the_barrier_identity() {
         let reports = activation_reports();
@@ -1008,7 +1168,11 @@ mod tests {
 
     #[test]
     fn given_each_report_when_round_tripping_should_keep_it() {
-        for report in reports().into_iter().chain(activation_reports()) {
+        for report in reports()
+            .into_iter()
+            .chain(activation_reports())
+            .chain(migration_reports())
+        {
             let bytes = report.to_bytes();
             assert_eq!(bytes.len(), report.encoded_size());
             assert_eq!(
@@ -1020,7 +1184,11 @@ mod tests {
 
     #[test]
     fn given_a_truncated_or_padded_report_when_decoding_should_refuse() {
-        for report in reports().into_iter().chain(activation_reports()) {
+        for report in reports()
+            .into_iter()
+            .chain(activation_reports())
+            .chain(migration_reports())
+        {
             let mut bytes = report.to_bytes().to_vec();
             for length in 0..bytes.len() {
                 assert!(

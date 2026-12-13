@@ -733,6 +733,15 @@ endpoint = ""
 # on disk.
 secret = ""
 
+# Migration of this cluster's state to an independent cluster.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.migration]
+# Path of the file holding this node's 32-byte attestation key, read once at
+# boot. The node signs the export decision it applied with it when a verifier
+# asks. Empty (default) leaves the node unable to attest.
+attestation_key = ""
+
 # Shard-0 coordinator placement.
 [cluster.coordinator]
 # Keep replica links off shard 0 while the shard range of link 0 has another

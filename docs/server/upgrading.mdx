@@ -64,7 +64,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.5 and the protocol-only 0.10.1-edge.6 build use revision 17.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.5 and the protocol-only 0.10.1-edge.6 build use revision 17. Server 0.10.1-edge.6 with migration support uses revision 18. Check the build identity to distinguish the two builds.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
@@ -200,9 +200,21 @@ To roll back, stop all replicas and restore those copies together before you sta
 
 ## Restart from client protocol 0.12.5 to 0.12.6
 
-Server 0.10.1-edge.5 and 0.10.1-edge.6 use replica wire revision 17. They advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. Pause clients, stop all replicas, back up the stopped set and run storage preflight on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. Existing clients can keep using the commands supported by their negotiated version.
+The revision 17 builds before and after the migration protocol change advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. Pause clients, stop all replicas, back up the stopped set and run storage preflight on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. Existing clients can keep using the commands supported by their negotiated version.
 
 To roll back, stop every replica and restore the coordinated backup before starting 0.10.1-edge.5.
+
+## Upgrade from replica wire revision 17 to 18
+
+Check the [storage preflight scope](#storage-preflight) for the target release.
+
+Revision 18 adds the replicated records that move a cluster's data to an independent cluster. These include new `ManageCluster` actions, cluster transitions, a partition seal command and the node-local `AttestMigration` read. It keeps the maximum client protocol at 0.12.6 and still accepts clients from 0.12.3. A client that negotiated an older protocol cannot read a migration operation.
+
+Revision 18 writes metadata snapshot format 27 once the cluster holds a migration record and keeps writing formats 25 and 26 until then. Revision 17 reads formats 21 through 26. See [Import a cluster](/docs/sdk/cluster-membership#import-a-cluster) for the destination steps, required credentials, signed handover and recovery limits.
+
+Revisions 17 and 18 refuse each other's replica links. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together. Run `iggy-server --storage-preflight` from the revision 18 build on each stopped replica and resolve every refusal. Restart all replicas with the same revision 18 build and verify reads and writes before resuming traffic. `iggy-upgrade restart` runs these steps for a deployment it supervises, see [Plan and run upgrades with iggy-upgrade](#plan-and-run-upgrades-with-iggy-upgrade). For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-18).
+
+To roll back, stop all replicas and restore those copies together before you start revision 17. You lose writes after the backup.
 
 ## Plan and run upgrades with iggy-upgrade
 

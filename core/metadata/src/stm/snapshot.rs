@@ -120,6 +120,10 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
 /// Metadata format after the ordered activation barrier.
 pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 26;
+/// Metadata format once the cluster holds migration state: `ClusterState`
+/// gained `migration` as a trailing field after `activation`, which a
+/// migration requires to be present.
+pub const MIGRATION_SNAPSHOT_FORMAT_VERSION: u32 = 27;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -462,7 +466,7 @@ impl MetadataSnapshot {
     ///
     /// # Errors
     /// [`SnapshotError::UnsupportedFormatVersion`] when the stamped version is
-    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`ACTIVATED_SNAPSHOT_FORMAT_VERSION`],
+    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`MIGRATION_SNAPSHOT_FORMAT_VERSION`],
     /// or [`SnapshotError::Deserialize`] if `MessagePack` deserialization fails.
     /// [`SnapshotError::InvalidState`] for a root that lists segment files and
     /// for state that does not restore.
@@ -532,9 +536,18 @@ impl MetadataSnapshot {
             .streams
             .as_ref()
             .is_some_and(|streams| streams.cluster.activation.requires_activated_snapshot());
-        if activated != (self.version == ACTIVATED_SNAPSHOT_FORMAT_VERSION) {
+        let migrated = self
+            .streams
+            .as_ref()
+            .is_some_and(|streams| !streams.cluster.migration.is_empty());
+        if activated != (self.version >= ACTIVATED_SNAPSHOT_FORMAT_VERSION) {
             return Err(SnapshotError::InvalidState(
                 "snapshot reader version disagrees with the metadata activation barrier",
+            ));
+        }
+        if migrated != (self.version == MIGRATION_SNAPSHOT_FORMAT_VERSION) {
+            return Err(SnapshotError::InvalidState(
+                "snapshot reader version disagrees with the migration state",
             ));
         }
         if let Some(streams) = &self.streams {
@@ -561,6 +574,16 @@ impl MetadataSnapshot {
                     "release activation history extends past the checkpoint",
                 ));
             }
+            if streams
+                .cluster
+                .migration
+                .operations()
+                .any(|operation| operation.updated_op > self.sequence_number)
+            {
+                return Err(SnapshotError::InvalidState(
+                    "migration history extends past the checkpoint",
+                ));
+            }
             streams.validate_partition_moves()?;
             streams.validate_activation_inventory()?;
         }
@@ -568,12 +591,12 @@ impl MetadataSnapshot {
     }
 
     pub(crate) fn stamp_activation_floor(&mut self) {
-        if self
-            .streams
-            .as_ref()
-            .is_some_and(|streams| streams.cluster.activation.requires_activated_snapshot())
-        {
-            self.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        if let Some(streams) = &self.streams {
+            if !streams.cluster.migration.is_empty() {
+                self.version = MIGRATION_SNAPSHOT_FORMAT_VERSION;
+            } else if streams.cluster.activation.requires_activated_snapshot() {
+                self.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+            }
         }
     }
 }
@@ -942,13 +965,13 @@ pub fn peek_sequence_number(encoded: &[u8]) -> Result<u64, SnapshotError> {
 }
 
 fn ensure_readable_format_version(version: u32) -> Result<(), SnapshotError> {
-    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=ACTIVATED_SNAPSHOT_FORMAT_VERSION).contains(&version)
+    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=MIGRATION_SNAPSHOT_FORMAT_VERSION).contains(&version)
     {
         Ok(())
     } else {
         Err(SnapshotError::UnsupportedFormatVersion {
             found: version,
-            expected: ACTIVATED_SNAPSHOT_FORMAT_VERSION,
+            expected: MIGRATION_SNAPSHOT_FORMAT_VERSION,
         })
     }
 }
@@ -1895,11 +1918,11 @@ pub(crate) mod tests {
     #[test]
     fn given_unreadable_layout_when_peeking_sequence_number_should_refuse_it() {
         let mut foreign = MetadataSnapshot::new(3);
-        foreign.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
+        foreign.version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
         assert!(matches!(
             peek_sequence_number(&foreign.encode().unwrap()),
             Err(SnapshotError::UnsupportedFormatVersion { found, .. })
-                if found == ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1
+                if found == MIGRATION_SNAPSHOT_FORMAT_VERSION + 1
         ));
 
         // Two elements, then a value that a reader ignoring the length would take
@@ -1982,7 +2005,7 @@ pub(crate) mod tests {
         assert!(matches!(
             MetadataSnapshot::decode(&encoded),
             Err(SnapshotError::UnsupportedFormatVersion { found, expected })
-                if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == MIGRATION_SNAPSHOT_FORMAT_VERSION
         ));
     }
 
@@ -2630,9 +2653,9 @@ pub(crate) mod tests {
     fn decode_refuses_any_format_version_outside_the_readable_window() {
         // The stamps that this build reads, as literals: a change of either
         // bound must be a decision, not a side effect.
-        const READABLE: std::ops::RangeInclusive<u32> = 21..=26;
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=27;
         // Version 0 is what a zeroed or absent stamp reads as.
-        for stamp in [0, 20, 21, 22, 23, 24, 25, 27] {
+        for stamp in [0, 20, 21, 22, 23, 24, 25, 28] {
             let mut snapshot = MetadataSnapshot::new(9);
             snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();
@@ -2648,7 +2671,7 @@ pub(crate) mod tests {
                         "refused a snapshot stamped {stamp}"
                     );
                     assert_eq!(found, stamp);
-                    assert_eq!(expected, ACTIVATED_SNAPSHOT_FORMAT_VERSION);
+                    assert_eq!(expected, MIGRATION_SNAPSHOT_FORMAT_VERSION);
                 }
                 other => panic!("stamped {stamp}: {other:?}"),
             }
@@ -2663,7 +2686,7 @@ pub(crate) mod tests {
         // misparse. Emulated by appending an element, which is what a field append
         // looks like on the wire.
         let mut snapshot = MetadataSnapshot::new(4);
-        snapshot.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
+        snapshot.version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
         let current = snapshot.encode().unwrap();
         assert_eq!(current[0] & 0xf0, 0x90, "expected a msgpack fixarray");
         let mut future = vec![0x90 | ((current[0] & 0x0f) + 1)];
@@ -2672,7 +2695,7 @@ pub(crate) mod tests {
 
         match MetadataSnapshot::decode(&future) {
             Err(SnapshotError::UnsupportedFormatVersion { found, .. }) => {
-                assert_eq!(found, ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1);
+                assert_eq!(found, MIGRATION_SNAPSHOT_FORMAT_VERSION + 1);
             }
             other => panic!("expected an unsupported-version refusal, got {other:?}"),
         }

@@ -33,9 +33,9 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot, MetadataCapture,
-    MetadataSnapshot, PersistStage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError,
-    peek_sequence_number,
+    ACTIVATED_SNAPSHOT_FORMAT_VERSION, CaptureEncoder, FillSnapshot,
+    MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -1360,7 +1360,9 @@ impl<M> SnapshotCoordinator<M> {
             && !self.listed_segment_unreadable.get()
             && matches!(
                 self.checkpoint_format_version.get(),
-                SNAPSHOT_FORMAT_VERSION | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                SNAPSHOT_FORMAT_VERSION
+                    | ACTIVATED_SNAPSHOT_FORMAT_VERSION
+                    | MIGRATION_SNAPSHOT_FORMAT_VERSION
             ))
         .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;

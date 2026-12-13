@@ -201,6 +201,9 @@ pub enum ServerError {
         #[source]
         source: Box<iggy_common::IggyError>,
     },
+    /// The migration attestation key could not be loaded.
+    #[error(transparent)]
+    AttestationKey(#[from] crate::dispatch::migration::AttestationKeyError),
     /// A partition load could not register the state machines of the partition.
     #[error("cannot register the partition state machines")]
     PartitionStateMachines(#[source] partitions::state_machine::RegistrationError),

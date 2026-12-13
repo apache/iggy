@@ -321,7 +321,7 @@ where
         gap: LinkedGap,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) -> Result<(), LinkedAppendError> {
-        if !self.linked {
+        if !self.linked && !self.takes_imports() {
             return Err(LinkedAppendError::NotLinked);
         }
         let batch = self

@@ -32,6 +32,7 @@ use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_deny_reply, send_host_frame, send_non_replicated_bytes,
     send_non_replicated_deny, send_result_rejection,
 };
+use crate::dispatch::migration::migration_refusal;
 use crate::dispatch::submit::submit_client_request_on_owner;
 use crate::dispatch::{ClientDrain, ConsumerProgress, InFlight, ProgressKeys};
 use crate::namespace::{resolve_partition_namespace, resolve_partition_request_namespace};
@@ -351,8 +352,8 @@ async fn deny_unresolved_namespace<B, MJ, S, SB>(
     send_deny_reply(shard, origin, header, error.as_code()).await;
 }
 
-/// Deny a partition request that the acting user may not send. `true`
-/// when it denied the request.
+/// Deny a partition request that the acting user may not send or that a
+/// migration holds. `true` when it denied the request.
 async fn deny_unauthorized<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -384,6 +385,15 @@ where
             "partition request denied by authorization; replying with status"
         );
         send_deny_reply(shard, origin, header, status).await;
+        return true;
+    }
+    if let Some(error) = migration_refusal(shard, header.operation, body) {
+        debug!(
+            transport_client_id,
+            operation = ?header.operation,
+            "partition request refused while a migration holds the partition"
+        );
+        send_deny_reply(shard, origin, header, error.as_code()).await;
         return true;
     }
     false
@@ -1086,6 +1096,11 @@ where
     if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         return Err(IggyError::FeatureUnavailable);
     }
+    if wire.auto_commit
+        && let Some(error) = migration_refusal(shard, Operation::StoreConsumerOffset, &[])
+    {
+        return Err(error);
+    }
     let strategy = polling_strategy_from_wire(&wire.strategy)?;
     let args = PollingArgs::new(strategy, wire.count, wire.auto_commit);
     let group = (wire.consumer.kind == KIND_CONSUMER_GROUP).then_some(&wire.consumer.id);
@@ -1731,6 +1746,11 @@ where
     // An external group only holds offsets. Nothing in Iggy may poll with it.
     if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         return Err(IggyError::FeatureUnavailable);
+    }
+    if wire.auto_commit
+        && let Some(error) = migration_refusal(shard, Operation::StoreConsumerOffset, &[])
+    {
+        return Err(error);
     }
     let strategy = polling_strategy_from_wire(&wire.strategy)?;
     let args = PollingArgs::new(strategy, wire.count, wire.auto_commit);

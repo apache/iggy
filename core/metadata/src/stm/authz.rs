@@ -41,6 +41,7 @@ use crate::stm::consumer_group::{JoinConsumerGroupRequest, LeaveConsumerGroupReq
 use crate::stm::result::{ApplyReply, CreateUserResult, UpdatePermissionsResult};
 use crate::stm::stream::{Streams, TruncatePartitionRequest};
 use crate::stm::user::{ChangePasswordRequest, IndexReadGrantsRequest, Users, UsersCommand};
+use crate::stm::user_import::apply_user_import;
 use crate::stm::{ApplyContext, StateMachine};
 use consensus::ClientTable;
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
@@ -96,6 +97,15 @@ where
             .read(|state| state.cluster.activation.active().is_some())
     {
         return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
+    }
+    if mux
+        .streams()
+        .read(|state| state.cluster.migration.refuses(prepare.header().operation))
+    {
+        return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
+    }
+    if let Some(result) = apply_user_import(&prepare, mux.users(), mux.streams()) {
+        return result;
     }
     if let Some(result) = apply_scoped_grants(&prepare, mux.users(), mux.streams()) {
         return result;
@@ -659,6 +669,7 @@ fn apply_scoped_grants(
         | UsersCommand::DeletePersonalAccessToken(..)
         | UsersCommand::RemoveGrants(..)
         | UsersCommand::IndexReadGrants(..)
+        | UsersCommand::ImportUsers(..)
         | UsersCommand::RestoreSnapshot(..) => unreachable!(),
     };
     if permissions.streams.is_empty() {

@@ -26,7 +26,7 @@ use super::*;
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::snapshot::{ACTIVATED_SNAPSHOT_FORMAT_VERSION, Snapshotable};
+use crate::stm::snapshot::{MIGRATION_SNAPSHOT_FORMAT_VERSION, Snapshotable};
 use crate::stm::stream::{Streams, StreamsSnapshot};
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -2543,7 +2543,7 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
     // version.
     const CHECKPOINT_OP: u64 = 42;
     let mut snapshot = protected_snapshot(CHECKPOINT_OP);
-    snapshot.snapshot_mut().version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
+    snapshot.snapshot_mut().version = MIGRATION_SNAPSHOT_FORMAT_VERSION + 1;
     let foreign = snapshot.encode().unwrap();
 
     let dir = tempdir().unwrap();
@@ -2572,8 +2572,8 @@ async fn recover_refuses_a_snapshot_from_another_format_version() {
             found,
             expected,
         })) => {
-            assert_eq!(found, ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1);
-            assert_eq!(expected, ACTIVATED_SNAPSHOT_FORMAT_VERSION);
+            assert_eq!(found, MIGRATION_SNAPSHOT_FORMAT_VERSION + 1);
+            assert_eq!(expected, MIGRATION_SNAPSHOT_FORMAT_VERSION);
         }
         Err(other) => panic!("expected a format-version refusal, got {other}"),
         Ok(_) => panic!("expected a foreign format version to refuse boot"),

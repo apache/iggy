@@ -466,6 +466,10 @@ iggy_cluster members
 
 Check reachability on the metadata primary and verify that a test write and read succeed. A successful `/ping` proves only that HTTP is up. To roll back, stop every replica and restore the whole backup before starting the old binaries. A Helm rollback alone leaves the newer records on disk.
 
+## Upgrade a cluster to replica wire revision 18
+
+[Revisions 17 and 18](/docs/server/upgrading#upgrade-from-replica-wire-revision-17-to-18) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 18 image.
+
 ## Kafka gateway
 
 The [Kafka gateway](/docs/gateways/kafka) chart requires Kubernetes 1.27 or newer. Create an Iggy bridge user and a Secret named `kafka-credentials` with its `username` and `password` in the same namespace. Multiple brokers require `manage_servers`. Use one gateway release per Iggy stream. Set `cluster_domain` to your Kubernetes cluster domain so the Iggy address and the broker addresses advertised to Kafka clients use the same suffix.

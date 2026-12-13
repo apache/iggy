@@ -1523,6 +1523,10 @@ where
             LifecycleFrame::LinkedHandover { ticket } => {
                 self.on_linked_handover(ticket).await;
             }
+            LifecycleFrame::MigrationImport(frame) => {
+                self.on_migration_import(frame.namespace, frame.step, frame.reply)
+                    .await;
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }

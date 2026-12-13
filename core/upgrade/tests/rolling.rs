@@ -581,9 +581,11 @@ fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
         snapshot_min_readable: identity.snapshots.min_readable,
         snapshot_written: identity.snapshots.written,
         snapshot_activated: identity.snapshots.activated,
+        snapshot_migration: identity.snapshots.migration,
         activation_level: identity.activation_level.0,
         client_table_magic: identity.client_table_magic.clone(),
         state_manifest_magic: identity.state_manifest_magic.clone(),
+        transfer: identity.exporter && identity.importer,
     };
     let line = serde_json::to_string(&reported).expect("identity");
     let path = directory.join("historical-server");

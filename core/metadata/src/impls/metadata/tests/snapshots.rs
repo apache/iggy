@@ -1108,7 +1108,9 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 change_log,
             )
             .unwrap();
-        let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
+        let (checksum, sizes) = Box::pin(coordinator.persist_capture(capture, false))
+            .await
+            .unwrap();
 
         let path = coordinator.snapshot_path();
         let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();

@@ -21,6 +21,10 @@ use super::{
     resolve_update_resource,
 };
 use crate::stm::cluster::AdmissionState;
+use crate::stm::import::{
+    IMPORT_REPLICATION_FACTOR, import_partitions_to_assign, imported_consensus_group_ceiling,
+    set_import_assignments,
+};
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::{StateMachine, partitions_per_prepare};
 use consensus::{
@@ -226,7 +230,17 @@ where
             .static_roster
             .get()
             .unwrap_or_else(|| consensus.replica_count());
-        let resolved = resolve_manage_cluster(request, roster);
+        let mut resolved = resolve_manage_cluster(request, roster);
+        if let Some(partitions_count) =
+            import_partitions_to_assign(&resolved, consensus.message_bus().max_message_size())?
+        {
+            let partitions = self.assign_partitions(
+                consensus.view(),
+                partitions_count,
+                Some(IMPORT_REPLICATION_FACTOR),
+            )?;
+            set_import_assignments(&mut resolved, partitions);
+        }
         if let WireClusterAction::MovePartition(movement) = &resolved.request.action {
             self.check_pending_placement_changes()?;
             self.mux_stm
@@ -646,6 +660,11 @@ where
                     .map(|partition| partition.consensus_group_id)
                     .max()
                 {
+                    self.allocator.observe(highest_consensus_group_id);
+                }
+            }
+            Operation::ManageClusterResolved => {
+                if let Some(highest_consensus_group_id) = imported_consensus_group_ceiling(body) {
                     self.allocator.observe(highest_consensus_group_id);
                 }
             }

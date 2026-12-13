@@ -2635,8 +2635,10 @@ fn fetch_partition_build_inputs(
                 topic.stats.clone(),
             ),
             // The resolved view, not the stored options alone: only the
-            // shadow record says that a shadow topic is a linked one.
-            runtime: check_critical_options(&topic.options).map(|()| topic.resolved.runtime),
+            // shadow record says that a shadow topic is a linked one, and
+            // only the import record that a topic holds imported batches.
+            runtime: check_critical_options(&topic.options)
+                .map(|()| inner.partition_runtime(topic)),
             stream_key: StreamKeyIdentity {
                 stream_id: stream.id,
                 created_op: stream.created_op,

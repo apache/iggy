@@ -742,7 +742,7 @@ where
         error.into()
     }
 
-    pub(super) fn build_poll_auto_commit_request(
+    pub(crate) fn build_poll_auto_commit_request(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,

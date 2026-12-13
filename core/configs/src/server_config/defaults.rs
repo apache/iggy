@@ -25,7 +25,7 @@
 
 use super::cluster::{
     ClusterAuthConfig, ClusterConfig, ClusterCoordinatorConfig, ClusterJoinConfig,
-    ClusterNodeConfig, ClusterTlsConfig, TransportPorts,
+    ClusterMigrationConfig, ClusterNodeConfig, ClusterTlsConfig, TransportPorts,
 };
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
@@ -165,6 +165,7 @@ impl Default for ClusterConfig {
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
             join: ClusterJoinConfig::default(),
+            migration: ClusterMigrationConfig::default(),
         }
     }
 }

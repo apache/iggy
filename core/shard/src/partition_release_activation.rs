@@ -24,7 +24,10 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{
     ActivationGroupKey, ActivationOperation, ActivationPhase, ActivationState,
 };
+use metadata::stm::migration::MigrationOperation;
 use partitions::IggyPartition;
+use partitions::migration_import::{ImportFenceTarget, MIGRATION_IMPORT_FENCE};
+use partitions::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL};
 use partitions::release_activation::{
     DurableReleaseActivationBarrier, InitializedReleaseFloor, PartitionReleaseFloor,
     RELEASE_ACTIVATION, ReleaseActivationBarrier,
@@ -134,6 +137,8 @@ where
             )
     }
 
+    /// Whether committed metadata authorizes a release activation or
+    /// migration seal command for this partition generation.
     pub(crate) fn admits_partition_activation(
         &self,
         operation: Operation,
@@ -148,6 +153,34 @@ where
         let Ok(command) = MachineCommand::decode(body) else {
             return true;
         };
+        if command.kind == MIGRATION_SEAL || command.kind == MIGRATION_UNSEAL {
+            return self.admits_migration_seal(command, namespace, incarnation, epoch);
+        }
+        if command.kind == MIGRATION_IMPORT_FENCE {
+            return ImportFenceTarget::from_command(command).is_some_and(|target| {
+                let key = ActivationGroupKey {
+                    namespace,
+                    incarnation,
+                    configuration_epoch: target.configuration_epoch,
+                };
+                target.namespace == namespace
+                    && target.incarnation == incarnation
+                    && epoch.is_none_or(|epoch| target.configuration_epoch == epoch)
+                    && self.plane.metadata().mux_stm.streams().read(|state| {
+                        state
+                            .cluster
+                            .migration
+                            .operation(target.operation_id)
+                            .and_then(MigrationOperation::import)
+                            .and_then(|import| import.groups.get(&key))
+                            .is_some_and(|group| {
+                                group
+                                    .seal
+                                    .is_none_or(|seal| seal.end_offset == target.next_offset)
+                            })
+                    })
+            });
+        }
         command.kind != RELEASE_ACTIVATION
             || ReleaseActivationBarrier::from_command(command).is_some_and(|barrier| {
                 barrier.namespace == namespace
