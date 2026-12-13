@@ -480,10 +480,29 @@ class RuntimeSelection(unittest.TestCase):
             "core/integration/tests/server/raw_tcp.rs",
             "core/sdk/src/session_owner.rs",
             "core/object_store/src/lib.rs",
+            "core/upgrade/src/catalog.rs",
+            "core/upgrade/tests/build_identity.rs",
+            "core/integration/tests/cluster/release_chain.rs",
+            "core/integration/tests/cluster/release_chain/ledger.rs",
         ):
             with self.subTest(path=path):
                 plan = json.loads(self.select([path])["rust_plan"])
                 self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+
+    def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
+        outputs = self.select(["core/upgrade/src/lib.rs"])
+        self.assertEqual(outputs["runtime"], "true")
+        runtime_plan = json.loads(outputs["rust_runtime_plan"])
+        self.assertTrue(runtime_plan["tests"])
+        self.assertEqual(runtime_plan["checks"], [])
+        tasks = {entry["task"] for entry in json.loads(outputs["rust_plan"])["checks"]}
+        self.assertLessEqual({"check", "fmt", "clippy", "sort", "doctest", "machete"}, tasks)
+
+    def test_simulator_change_selects_rust_tests_without_scaling_compatibility(self):
+        outputs = self.select(["core/simulator/src/lib.rs"])
+        self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
+        plan = json.loads(outputs["rust_plan"])
+        self.assertNotIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")

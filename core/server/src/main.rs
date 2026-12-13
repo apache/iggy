@@ -28,6 +28,7 @@ use server::boot::{
     apply_default_root_credentials, bootstrap, load_boot_config, prepare_runtime_dirs,
     raise_open_file_limit, storage_preflight,
 };
+use server::build_identity::BuildIdentity;
 use server::join::{JoinRecord, join_cluster};
 use server::server_error::ServerError;
 use server_common::fatal::{FatalReason, descriptors_exhausted, fatal_with_log_flush};
@@ -66,12 +67,8 @@ fn run() -> Result<(), Box<ServerError>> {
     // visible. `create_shard_executor` also reads its capacity knob from the
     // environment, which is why the `.env` load has to precede it.
     let args = Args::parse();
-    if args.list_config_env_vars {
-        print_config_env_vars().map_err(ServerError::ListConfigEnvVars)?;
+    if run_report(&args)? {
         return Ok(());
-    }
-    if args.storage_preflight {
-        return run_preflight(args.replica_id);
     }
     banner::print(server::VERSION);
     // `logging` owns the tracing appender worker guards; it must outlive the
@@ -178,6 +175,23 @@ fn run() -> Result<(), Box<ServerError>> {
     joined?;
     info!("server shutdown complete");
     Ok(())
+}
+
+/// Prints what a reporting flag asks for and returns whether the process should exit.
+fn run_report(args: &Args) -> Result<bool, Box<ServerError>> {
+    if args.list_config_env_vars {
+        print_config_env_vars().map_err(ServerError::ListConfigEnvVars)?;
+        return Ok(true);
+    }
+    if args.build_identity {
+        println!("{}", BuildIdentity::current());
+        return Ok(true);
+    }
+    if args.storage_preflight {
+        run_preflight(args.replica_id)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn load_environment() {

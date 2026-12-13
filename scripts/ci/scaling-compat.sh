@@ -25,9 +25,17 @@ revision_12=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^{commit}')
 revision_13=$(git -C "$repo" rev-parse --verify ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest')
 revision_14=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]!: activate release levels after a coordinated restart')
 revision_15=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: support DNS names for replica traffic')
+revision_16=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: manage membership and placement from every SDK')
+revision_17=$(git -C "$repo" rev-parse --verify ':/^fix[(]metadata[)]: report one segment per partition in create topic reply')
+# A later commit with the same subject would move the selector off the stopped-chain baseline.
+if [[ "$revision_16" != 970b9de1b45312860afe7a09b432ddedcccc7a48 ]]; then
+  echo "Revision 16 resolved to $revision_16, not 970b9de1b45312860afe7a09b432ddedcccc7a48" >&2
+  exit 1
+fi
 cache_key="$(
   {
-    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13" "$revision_14" "$revision_15"
+    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13" "$revision_14" "$revision_15" \
+      "$revision_16" "$revision_17"
     rustc -vV
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1
@@ -94,6 +102,8 @@ first_geo=server::geo_grow_partitions_fs::audit_old_shadow_first_adopts_after_gr
 existing_geo=server::geo_grow_partitions_fs::given_an_existing_revision_eight_shadow_when_its_origin_grows_should_keep_its_original_partitions
 growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition
 activation=cluster::release_activation
+stopped_voters=cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks
+chain=cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record
 
 build_server() (
   cd "$1"
@@ -109,6 +119,7 @@ build_tests() (
     jq -er 'select(.reason == "compiler-artifact" and .target.name == "mod" and .executable) | .executable')"
   cp "$executable" "$3"
 )
+
 
 build_historical() {
   local revision="$1" ref="$2" tree="$scratch/$1"
@@ -159,12 +170,14 @@ settle_source_segments() {
 
 passed_cases=0
 refused_cases=0
+evidence_cases=0
+pending_kinds=()
 
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
   local log="$scratch/case-$BASHPID.log" status=0 start=$SECONDS
-  local expected_refusal="${5:-}" test_mode="${6:-ignored}"
-  local executable="$target/iggy-server"
+  local expected_refusal="${5:-}" test_mode="${6:-ignored}" test_binary="${7:-integration}"
+  local executable="$target/iggy-server" crate=core/integration
   local test_env=()
   local test_options=(--exact --nocapture)
   if [[ "$test_mode" == ignored ]]; then
@@ -177,9 +190,9 @@ run_case() {
     test_env+=("IGGY_SHARDING_CPU_ALLOCATION=1")
   fi
   (
-    cd "$tree/core/integration" || exit 1
+    cd "$tree/$crate" || exit 1
     env "CARGO_MANIFEST_DIR=$PWD" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
-      "$target/integration" "$selector" "${test_options[@]}"
+      "$target/$test_binary" "$selector" "${test_options[@]}"
   ) >"$log" 2>&1 || status=$?
 
   local expected_status=0 expected_result='test result: ok. 1 passed; 0 failed; 0 ignored;'
@@ -204,12 +217,52 @@ run_case() {
       if [[ "$observation" == "revision slots "* ]]; then
         link_endpoints=$((link_endpoints + 1))
       fi
-    done < <(sed -nE 's/^test [^[:space:]]+ \.\.\. //; /^(revision slots|three entry nodes|reopened cluster|voters and learner)/p' "$log")
+    done < <(sed -nE 's/^test [^[:space:]]+ \.\.\. //; /^(revision slots|three entry nodes|reopened cluster|voters and learner|chain )/p' "$log")
     if [[ "$selector" == "$links" && $link_endpoints != 8 ]]; then
       echo "$description reported $link_endpoints of 8 replica-link endpoints" >&2
       exit 1
     fi
+    if [[ "$selector" == "$stopped_voters" ]]; then
+      require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
+      require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
+    fi
+    if [[ "$selector" == "$chain" ]]; then
+      check_chain_evidence "$description" "$log"
+    fi
   fi
+}
+
+require_lines() {
+  local description="$1" log="$2" expected="$3" line="$4" found
+  found="$(grep -Fc -- "$line" "$log" || true)"
+  if [[ "$found" != "$expected" ]]; then
+    cat "$log" >&2
+    echo "$description printed '$line' $found times, expected $expected" >&2
+    exit 1
+  fi
+}
+
+# Each boot line names the executable and configuration every slot ran, so a pass from other builds fails.
+check_chain_evidence() {
+  local description="$1" log="$2" boot=0 release label wire slot server config
+  for release in 14 15 16 17 CANDIDATE CANDIDATE 15; do
+    server="AUDIT_CHAIN_${release}_SERVER"
+    config="AUDIT_CHAIN_${release}_CONFIG"
+    label="revision $release"
+    wire="$release"
+    if [[ "$release" == CANDIDATE ]]; then
+      label=candidate
+      wire="$candidate_wire"
+    fi
+    for slot in 0 1 2; do
+      require_lines "$description" "$log" 1 \
+        "chain boot $boot on $label: slot $slot ran ${!server} with ${!config}, replica wire revision $wire, cluster uid "
+    done
+    boot=$((boot + 1))
+  done
+  require_lines "$description" "$log" 6 'refused the target-only roster by the superblock replica count check and passed on every slot'
+  require_lines "$description" "$log" 4 'chain wrong launch: '
+  require_lines "$description" "$log" 1 'chain divergence: the restored branch wrote offsets '
 }
 
 serial_case() {
@@ -225,8 +278,13 @@ wait_for_case() {
   if ! wait "${pending[0]}"; then
     exit 1
   fi
+  if [[ "${pending_kinds[0]}" == evidence ]]; then
+    evidence_cases=$((evidence_cases + 1))
+  else
+    passed_cases=$((passed_cases + 1))
+  fi
   pending=("${pending[@]:1}")
-  passed_cases=$((passed_cases + 1))
+  pending_kinds=("${pending_kinds[@]:1}")
 }
 
 wait_for_cases() {
@@ -240,8 +298,9 @@ candidate_case() {
     wait_for_case
   fi
   set -m
-  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
+  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" "${5:-integration}") &
   pending+=("$!")
+  pending_kinds+=("${4:-matrix}")
   set +m
 }
 
@@ -250,6 +309,8 @@ build_historical 12 "$revision_12"
 build_historical 13 "$revision_13"
 build_historical 14 "$revision_14"
 build_historical 15 "$revision_15"
+build_historical 16 "$revision_16"
+build_historical 17 "$revision_17"
 use_baseline 10 seed-10
 serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
 test -s "$COMPAT_BASELINE_DATA.json"
@@ -274,6 +335,8 @@ candidate_target="$scratch/candidate"
 mkdir "$candidate_target"
 build_server "$repo" "$candidate_build"
 cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
+# A second path lets the candidate restart onto itself past the distinct-executable check.
+cp "$candidate_target/iggy-server" "$candidate_target/iggy-server-copy"
 build_tests "$repo" "$candidate_build" "$candidate_target/integration"
 candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
@@ -306,6 +369,13 @@ select_build() {
 use_pair() {
   select_build OLD "$1"
   select_build NEW "$2"
+}
+
+use_chain() {
+  local build
+  for build in 14 15 16 17 candidate; do
+    select_build "CHAIN_${build^^}" "$build"
+  done
 }
 
 use_pair 10 12
@@ -386,3 +456,24 @@ if [[ $passed_cases != 39 || $refused_cases != 1 ]]; then
   exit 1
 fi
 report 'Scaling compatibility matrix passed (40 exact test executions, including one expected refusal and twenty replica-link assignments).'
+
+use_chain
+candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
+use_pair 14 15
+candidate_case 'Revision 15 preflight and restart of stopped revision 14 voters' "$stopped_voters" ignored evidence
+use_pair 15 16
+candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
+use_pair 16 17
+candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
+use_pair 17 candidate
+candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
+use_pair candidate candidate-copy
+candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
+
+wait_for_cases
+
+if [[ $evidence_cases != 6 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 6 cases passed" >&2
+  exit 1
+fi
+report 'Upgrade evidence passed (6 exact test executions: one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts and one candidate restart onto itself).'

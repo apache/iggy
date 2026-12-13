@@ -1,0 +1,481 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::catalog::{compiled_matrix, historical_identities};
+use crate::matrix::{
+    Interruption, MigrationStep, Qualification, Rollback, RouteRefusal, StepConditions,
+};
+use crate::release::{
+    ActivationLevel, ProtocolRange, ReleaseIdentity, SnapshotFormats, StorageMarker, WireRevision,
+};
+use iggy_binary_protocol::version::pack_protocol_version;
+
+#[test]
+fn given_stopped_revision_15_when_assessing_revision_16_should_choose_a_coordinated_restart() {
+    let matrix = compiled_matrix().expect("catalog");
+    let request = request(
+        wire_key(16),
+        &[StepMode::Rolling, StepMode::CoordinatedRestart],
+    );
+
+    let assessment = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+
+    let selected = assessment.selected.as_ref().expect("a route");
+    assert_eq!(selected.steps.len(), 1);
+    assert_eq!(selected.steps[0].mode, StepMode::CoordinatedRestart);
+    assert_eq!(selected.steps[0].from, wire_key(15));
+    assert!(assessment.blockers.is_empty(), "{}", assessment.explain());
+    assert!(assessment.is_executable());
+}
+
+#[test]
+fn given_a_claimed_rolling_step_between_wire_revisions_when_assessing_should_refuse_mixed_service()
+{
+    let historical = historical_identities().expect("catalog");
+    let mut steps = compiled_matrix().expect("catalog").steps().to_vec();
+    steps.push(step(wire_key(15), wire_key(16), StepMode::Rolling, true));
+    let matrix = SupportMatrix::new(steps, historical, BTreeMap::new());
+    let request = request(wire_key(16), &[StepMode::Rolling]);
+
+    let assessment = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+
+    assert!(assessment.selected.is_none());
+    assert!(
+        assessment
+            .routes
+            .refused
+            .iter()
+            .any(|refused| refused.reason
+                == RouteRefusal::MixedServiceRefused {
+                    refusal: "wire_revision".to_owned()
+                })
+    );
+    assert_eq!(assessment.blockers[0].kind, BlockerKind::NoRoute);
+}
+
+#[test]
+fn given_adjacent_qualified_steps_when_assessing_a_skip_should_offer_the_chain_and_refuse_the_skip()
+{
+    let matrix = illustrative_matrix(true);
+    let request = request(illustrative_key(1), &[StepMode::CoordinatedRestart]);
+    let request = AssessmentRequest {
+        target: illustrative_key(3),
+        ..request
+    };
+    let observation = DeploymentObservation {
+        slots: slots(&illustrative_key(1)),
+        ..observation(15)
+    };
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    let selected = assessment.selected.as_ref().expect("the chain");
+    let hops: Vec<(ReleaseKey, ReleaseKey)> = selected
+        .steps
+        .iter()
+        .map(|step| (step.from.clone(), step.to.clone()))
+        .collect();
+    assert_eq!(
+        hops,
+        vec![
+            (illustrative_key(1), illustrative_key(2)),
+            (illustrative_key(2), illustrative_key(3))
+        ]
+    );
+    assert!(assessment.routes.refused.iter().any(|refused| {
+        refused.steps
+            == vec![(
+                illustrative_key(1),
+                illustrative_key(3),
+                StepMode::CoordinatedRestart,
+            )]
+            && refused.reason == RouteRefusal::UnqualifiedStep
+    }));
+}
+
+#[test]
+fn given_a_chain_through_an_unknown_build_when_assessing_should_refuse_the_missing_dependency() {
+    let complete = illustrative_matrix(true);
+    let identities: Vec<ReleaseIdentity> = [1, 3]
+        .into_iter()
+        .filter_map(|release| complete.identity(&illustrative_key(release)).cloned())
+        .collect();
+    let matrix = SupportMatrix::new(complete.steps().to_vec(), identities, BTreeMap::new());
+    let request = AssessmentRequest {
+        target: illustrative_key(3),
+        ..request(illustrative_key(3), &[StepMode::CoordinatedRestart])
+    };
+    let observation = DeploymentObservation {
+        slots: slots(&illustrative_key(1)),
+        ..observation(15)
+    };
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    assert!(assessment.selected.is_none());
+    assert!(assessment.routes.refused.iter().any(|refused| {
+        refused.steps
+            == vec![(
+                illustrative_key(1),
+                illustrative_key(2),
+                StepMode::CoordinatedRestart,
+            )]
+            && refused.reason == RouteRefusal::UnknownIdentity(illustrative_key(2))
+    }));
+}
+
+#[test]
+fn given_a_shorter_pause_with_a_weaker_way_back_when_assessing_should_let_the_operator_choose() {
+    let mut steps = illustrative_matrix(true).steps().to_vec();
+    for step in &mut steps {
+        if step.mode == StepMode::OnlineTransfer {
+            step.conditions.interruption = Interruption::FinalPause;
+            step.conditions.rollback = Rollback::ForwardOnly;
+        }
+    }
+    let identities: Vec<ReleaseIdentity> = (1..=3)
+        .filter_map(|release| {
+            illustrative_matrix(true)
+                .identity(&illustrative_key(release))
+                .cloned()
+        })
+        .collect();
+    let matrix = SupportMatrix::new(steps, identities, BTreeMap::new());
+    let both = AssessmentRequest {
+        target: illustrative_key(2),
+        ..request(
+            illustrative_key(2),
+            &[StepMode::CoordinatedRestart, StepMode::OnlineTransfer],
+        )
+    };
+    let observation = DeploymentObservation {
+        slots: slots(&illustrative_key(1)),
+        ..observation(15)
+    };
+
+    let open = assess(&matrix, &both, &observation, &exclusive()).expect("assess");
+    let narrowed = AssessmentRequest {
+        target: illustrative_key(2),
+        ..request(illustrative_key(2), &[StepMode::OnlineTransfer])
+    };
+    let chosen = assess(&matrix, &narrowed, &observation, &exclusive()).expect("assess");
+
+    assert_eq!(open.routes.feasible.len(), 2);
+    assert!(open.selected.is_none());
+    assert_eq!(open.blockers[0].kind, BlockerKind::RouteChoiceRequired);
+    assert_eq!(open.blockers[0].next_action, NextAction::NarrowModes);
+    let selected = chosen.selected.as_ref().expect("the narrowed route");
+    assert_eq!(selected.steps[0].mode, StepMode::OnlineTransfer);
+}
+
+#[test]
+fn given_a_source_without_an_exporter_when_assessing_an_online_transfer_should_refuse_it() {
+    let matrix = illustrative_matrix(false);
+    let request = AssessmentRequest {
+        target: illustrative_key(2),
+        ..request(illustrative_key(2), &[StepMode::OnlineTransfer])
+    };
+    let observation = DeploymentObservation {
+        slots: slots(&illustrative_key(1)),
+        ..observation(15)
+    };
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    assert!(assessment.selected.is_none());
+    assert!(assessment.routes.refused.iter().any(|refused| {
+        refused.steps
+            == vec![(
+                illustrative_key(1),
+                illustrative_key(2),
+                StepMode::OnlineTransfer,
+            )]
+            && refused.reason == RouteRefusal::TransferUnsupported
+    }));
+}
+
+#[test]
+fn given_an_eligible_pair_on_an_unsafe_deployment_when_assessing_should_block_with_owners() {
+    let matrix = compiled_matrix().expect("catalog");
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut observation = observation(15);
+    observation.recovery_point = None;
+    observation.slots[1].health = SlotHealth::Unreachable;
+    observation.pending_operations = vec!["maintenance of node 2".to_owned()];
+    observation.volumes[0].available = 10;
+
+    let assessment = assess(&matrix, &request, &observation, &shared()).expect("assess");
+
+    assert!(assessment.selected.is_some());
+    let kinds: BTreeSet<BlockerKind> = assessment
+        .blockers
+        .iter()
+        .map(|blocker| blocker.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([
+            BlockerKind::UnhealthySlot,
+            BlockerKind::PendingOperation,
+            BlockerKind::NoRecoveryPoint,
+            BlockerKind::NoExclusiveControl,
+            BlockerKind::InsufficientCapacity,
+        ])
+    );
+    assert!(!assessment.is_executable());
+    assert!(assessment.explain().contains("next restore_health"));
+}
+
+#[test]
+fn given_shuffled_pages_and_new_health_samples_when_reassessing_should_keep_the_digest() {
+    let matrix = compiled_matrix().expect("catalog");
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let original = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+    let mut shuffled = observation(15);
+    shuffled.slots.reverse();
+    shuffled.groups.reverse();
+    shuffled.slots[0].health = SlotHealth::Recovering;
+    shuffled.groups[0].eligible.clear();
+    shuffled.volumes[0].available += 1;
+
+    let replayed = assess(&matrix, &request, &shuffled, &exclusive()).expect("assess");
+
+    assert_eq!(replayed.digest, original.digest);
+    assert!(original.verify_unchanged(&replayed).is_ok());
+}
+
+#[test]
+fn given_configuration_drift_when_reassessing_should_refuse_the_earlier_plan() {
+    let matrix = compiled_matrix().expect("catalog");
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let original = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+    let mut drifted = observation(15);
+    drifted.slots[2].configuration = Digest::of(b"another configuration");
+
+    let replayed = assess(&matrix, &request, &drifted, &exclusive()).expect("assess");
+
+    assert_eq!(
+        original.verify_unchanged(&replayed),
+        Err(AssessmentDrift {
+            planned: original.digest,
+            current: replayed.digest
+        })
+    );
+}
+
+#[test]
+fn given_slots_on_different_builds_when_assessing_should_block_before_any_route() {
+    let matrix = compiled_matrix().expect("catalog");
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut observation = observation(15);
+    observation.slots[0].release = wire_key(14);
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    assert_eq!(assessment.source, None);
+    assert_eq!(assessment.blockers[0].kind, BlockerKind::MixedSource);
+    assert_eq!(assessment.routes.feasible, Vec::<Route>::new());
+}
+
+#[test]
+fn given_an_activated_deployment_when_assessing_a_step_from_an_unactivated_build_should_refuse_it()
+{
+    let matrix = compiled_matrix().expect("catalog");
+    let mut request = request(wire_key(13), &[StepMode::CoordinatedRestart]);
+    request.profile.activation_level = ActivationLevel(2);
+    let observation = DeploymentObservation {
+        slots: slots(&wire_key(12)),
+        ..observation(15)
+    };
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    assert!(
+        assessment
+            .routes
+            .refused
+            .iter()
+            .any(|refused| matches!(refused.reason, RouteRefusal::ActivationLevelTooHigh { .. }))
+    );
+}
+
+fn request(target: ReleaseKey, modes: &[StepMode]) -> AssessmentRequest {
+    AssessmentRequest {
+        target,
+        profile: DeploymentProfile {
+            replica_auth: true,
+            activation_level: ActivationLevel(1),
+            installed_client_protocols: BTreeSet::from([pack_protocol_version(0, 12, 5)]),
+            accepted_modes: modes.iter().copied().collect(),
+        },
+    }
+}
+
+fn observation(wire: u32) -> DeploymentObservation {
+    DeploymentObservation {
+        lifetime: ClusterLifetime(7),
+        slots: slots(&wire_key(wire)),
+        groups: vec![
+            group(0, &[0, 1, 2], &[0, 1, 2]),
+            group(9, &[0, 1, 2], &[0, 1, 2]),
+        ],
+        pending_operations: Vec::new(),
+        volumes: vec![VolumeCapacity {
+            volume: "/var/lib/iggy".to_owned(),
+            available: 1_000,
+            required: 400,
+            reserve: 100,
+        }],
+        recovery_point: Some(RecoveryPoint {
+            label: "before-upgrade".to_owned(),
+            metadata: MetadataPosition(42),
+            slots: BTreeSet::from([NodeSlot(0), NodeSlot(1), NodeSlot(2)]),
+        }),
+    }
+}
+
+fn slots(release: &ReleaseKey) -> Vec<SlotObservation> {
+    (0..3)
+        .map(|slot| SlotObservation {
+            slot: NodeSlot(slot),
+            disk: DiskIncarnation(u128::from(slot) + 100),
+            release: release.clone(),
+            executable: Digest::of(release.to_string().as_bytes()),
+            configuration: Digest::of(b"configuration"),
+            role: SlotRole::Voter,
+            rack: Some(0),
+            health: SlotHealth::Ready,
+        })
+        .collect()
+}
+
+fn group(namespace: u64, voters: &[u8], eligible: &[u8]) -> GroupEvidence {
+    GroupEvidence {
+        namespace: GroupNamespace(namespace),
+        voters: voters.iter().copied().map(NodeSlot).collect(),
+        eligible: eligible.iter().copied().map(NodeSlot).collect(),
+        busy: None,
+    }
+}
+
+fn exclusive() -> ControlProof {
+    ControlProof {
+        supervision: Supervision::ExclusiveLocal,
+        restart_policies_disabled: true,
+    }
+}
+
+fn shared() -> ControlProof {
+    ControlProof {
+        supervision: Supervision::External,
+        restart_policies_disabled: false,
+    }
+}
+
+fn wire_key(wire: u32) -> ReleaseKey {
+    historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .find(|identity| identity.key.wire == WireRevision(wire))
+        .map(|identity| identity.key)
+        .expect("a historical wire revision")
+}
+
+fn illustrative_key(release: u64) -> ReleaseKey {
+    ReleaseKey {
+        server: semver::Version::new(release, 0, 0),
+        wire: WireRevision(u32::try_from(release).expect("small release") + 100),
+    }
+}
+
+/// Releases 1, 2 and 3 with qualified adjacent steps and an unqualified skip.
+fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
+    let identity = |release: u64, exporter: bool| ReleaseIdentity {
+        key: illustrative_key(release),
+        protocol: ProtocolRange {
+            minimum: pack_protocol_version(0, 12, 3),
+            maximum: pack_protocol_version(0, 12, 5),
+        },
+        storage_marker: StorageMarker("IGGY-METADATA-SEGMENTS-1".to_owned()),
+        snapshots: SnapshotFormats {
+            min_readable: 21,
+            written: 25,
+            activated: 26,
+        },
+        client_table_magic: "ICT6".to_owned(),
+        state_manifest_magic: "ISM1".to_owned(),
+        activation_level: ActivationLevel(2),
+        exporter,
+        importer: true,
+    };
+    SupportMatrix::new(
+        vec![
+            step(
+                illustrative_key(1),
+                illustrative_key(2),
+                StepMode::CoordinatedRestart,
+                true,
+            ),
+            step(
+                illustrative_key(2),
+                illustrative_key(3),
+                StepMode::CoordinatedRestart,
+                true,
+            ),
+            step(
+                illustrative_key(1),
+                illustrative_key(3),
+                StepMode::CoordinatedRestart,
+                false,
+            ),
+            step(
+                illustrative_key(1),
+                illustrative_key(2),
+                StepMode::OnlineTransfer,
+                true,
+            ),
+        ],
+        [
+            identity(1, first_exports),
+            identity(2, true),
+            identity(3, true),
+        ],
+        BTreeMap::new(),
+    )
+}
+
+fn step(from: ReleaseKey, to: ReleaseKey, mode: StepMode, qualified: bool) -> MigrationStep {
+    MigrationStep {
+        from,
+        to,
+        mode,
+        conditions: StepConditions {
+            requires_replica_auth: false,
+            max_source_level: ActivationLevel(2),
+            interruption: Interruption::FullStop,
+            rollback: Rollback::CoordinatedRestore,
+        },
+        qualification: if qualified {
+            Qualification::Qualified {
+                evidence: vec!["fixture".to_owned()],
+            }
+        } else {
+            Qualification::Unqualified
+        },
+    }
+}

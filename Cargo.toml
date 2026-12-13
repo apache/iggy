@@ -49,6 +49,7 @@ members = [
     "core/simulator",
     "core/system_stats",
     "core/tools",
+    "core/upgrade",
     "core/web_ui",
     "examples/rust",
     "gateways/kafka",

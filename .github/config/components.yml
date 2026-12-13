@@ -195,6 +195,7 @@ components:
       - "rust-storage-compat"
       - "rust-sdk"
       - "rust-object-store"
+      - "rust-upgrade" # the catalog names the evidence this matrix runs
     paths:
       - "core/message_bus/**"
       - "core/integration/tests/cluster/**"
@@ -232,6 +233,16 @@ components:
     paths:
       - "core/object_store/**"
 
+  # Upgrade planner and supervisor. Listed on its own so a change confined to
+  # the crate still starts the Rust jobs.
+  rust-upgrade:
+    depends_on:
+      - "rust-workspace"
+      - "rust-binary-protocol"
+      - "rust-sdk"
+    paths:
+      - "core/upgrade/**"
+
   # Main Rust workspace testing
   rust:
     depends_on:
@@ -245,6 +256,7 @@ components:
       - "rust-simulator"
       - "rust-kafka-wire"
       - "rust-object-store"
+      - "rust-upgrade"
       - "rust-tools"
       - "rust-conformance"
       - "rust-cli"

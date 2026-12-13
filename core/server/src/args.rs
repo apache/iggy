@@ -126,6 +126,13 @@ Example:
     )]
     pub storage_preflight: bool,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars", "storage_preflight"],
+        help = "Print the formats and revisions of this build as JSON and exit"
+    )]
+    pub build_identity: bool,
+
     /// Remove the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
     ///
     /// Deletes the configured system data directory ('local_data' by default,

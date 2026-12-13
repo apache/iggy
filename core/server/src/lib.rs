@@ -56,6 +56,8 @@ pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-METADATA-SEGMENTS-1\n";
 
 // boot: process entry, shard threads, recovery orchestration.
 pub mod boot;
+/// The formats and revisions of this build, for upgrade planning.
+pub mod build_identity;
 pub(crate) mod config_writer;
 pub(crate) mod release_compatibility;
 pub(crate) mod replica_credentials;
