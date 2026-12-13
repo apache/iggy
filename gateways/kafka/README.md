@@ -771,7 +771,7 @@ One partition, one Iggy send. Each partition answers for itself.
 | 35 | Transactional or control batch | Fails. |
 | 6 | Request budget ran out. Or the send did not reach Iggy by the deadline, or Iggy refused it: no primary, partition busy or recreated, client shut down. Nothing written. | Retries. |
 | 7 | Deadline passed: after the send went out, waiting for decode memory, or behind the producer's own earlier send. Or connection lost mid-send. Possibly written. | Retries. Can duplicate. |
-| 56 | The data disk of the partition primary stayed below `node.free_space_reserve` until the deadline. Nothing written. Produce v3 gets 6 instead, because it predates 56. | Retries. |
+| 56 | Until the deadline, the batch would take the free space on the data disk of the partition primary below `node.free_space_reserve`. Nothing written. Produce v3 gets 6 instead, because it predates 56. | Retries. |
 
 Partition cap: `max_frame_size` decompressed bytes, `max_frame_size / 64` record slots, 3 headers
 per slot. Past it: 10.
