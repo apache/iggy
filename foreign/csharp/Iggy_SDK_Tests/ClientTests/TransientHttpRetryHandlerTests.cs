@@ -23,47 +23,76 @@ using Apache.Iggy.IggyClient.Implementations;
 namespace Apache.Iggy.Tests.ClientTests;
 
 /// <summary>
-///     A primary below its free-space reserve refuses a send with 507 and stores nothing, so the handler sends it
-///     again, as it does after a 503.
+///     A primary below its free-space reserve refuses a send with 507 and error 4109 and stores nothing, so the handler
+///     sends it again, as it does after a 503. A proxy can answer 507 after the server stored the send, so a 507
+///     without that error is not sent again.
 /// </summary>
 public sealed class TransientHttpRetryHandlerTests
 {
     private const string SendUri = "http://localhost/streams/1/topics/2/messages";
     private const string SendBody = """{"messages":[]}""";
+    private const string ProxyPage = "<html><body>507 Insufficient Storage</body></html>";
 
     private const string FreeSpaceReserveReached =
-        """{"id":4109,"code":"free_space_reserve_reached","reason":"Free space on the data disk is below [node] free_space_reserve; retry after backoff on the same replica","field":null}""";
+        """{"id":4109,"code":"free_space_reserve_reached","reason":"Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica","field":null}""";
+
+    private const string TransientNotAccepted =
+        """{"id":58,"code":"transient_not_accepted","reason":"The request was not accepted","field":null}""";
 
     [Fact]
     public async Task given_a_send_refused_below_the_free_space_reserve_when_space_returns_should_send_it_again()
     {
-        var server = new RecordingHandler(HttpStatusCode.InsufficientStorage, HttpStatusCode.InsufficientStorage,
-            HttpStatusCode.Created);
+        var server = new RecordingHandler(
+            (HttpStatusCode.InsufficientStorage, FreeSpaceReserveReached),
+            (HttpStatusCode.InsufficientStorage, FreeSpaceReserveReached),
+            (HttpStatusCode.Created, null));
         using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
 
-        using var response = await client.SendAsync(
-            new HttpRequestMessage(HttpMethod.Post, SendUri)
-            {
-                Content = new StringContent(SendBody, Encoding.UTF8, "application/json")
-            }, TestContext.Current.CancellationToken);
+        using var response = await client.SendAsync(Send(), TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         Assert.Equal([SendBody, SendBody, SendBody], server.Bodies);
     }
 
-    /// <summary>Answers each request with the next scripted status and records the body it got.</summary>
-    private sealed class RecordingHandler(params HttpStatusCode[] statuses) : HttpMessageHandler
+    [Theory]
+    [InlineData(ProxyPage)]
+    [InlineData("")]
+    [InlineData(TransientNotAccepted)]
+    public async Task given_a_send_answered_with_a_507_that_is_not_the_servers_should_not_send_it_again(string body)
+    {
+        var server = new RecordingHandler(
+            (HttpStatusCode.InsufficientStorage, body),
+            (HttpStatusCode.Created, null));
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+
+        using var response = await client.SendAsync(Send(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InsufficientStorage, response.StatusCode);
+        Assert.Equal(body, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal([SendBody], server.Bodies);
+    }
+
+    private static HttpRequestMessage Send()
+    {
+        return new HttpRequestMessage(HttpMethod.Post, SendUri)
+        {
+            Content = new StringContent(SendBody, Encoding.UTF8, "application/json")
+        };
+    }
+
+    /// <summary>Answers each request with the next scripted status and body, and records the body it got.</summary>
+    private sealed class RecordingHandler(params (HttpStatusCode Status, string? Body)[] answers) : HttpMessageHandler
     {
         internal List<string> Bodies { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Bodies.Add(await request.Content!.ReadAsStringAsync(ct));
-            var status = statuses[Bodies.Count - 1];
+            var (status, body) = answers[Bodies.Count - 1];
             var response = new HttpResponseMessage(status) { RequestMessage = request };
-            if (status == HttpStatusCode.InsufficientStorage)
+            if (body is not null)
             {
-                response.Content = new StringContent(FreeSpaceReserveReached, Encoding.UTF8, "application/json");
+                response.Content = new StringContent(body, Encoding.UTF8, "application/json");
                 response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
             }
 
