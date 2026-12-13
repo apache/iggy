@@ -476,7 +476,7 @@ public class AsyncTcpConnection {
             } else {
                 try {
                     result.complete(decode.apply(response));
-                } catch (RuntimeException decodeError) {
+                } catch (RuntimeException | Error decodeError) {
                     result.completeExceptionally(decodeError);
                 }
             }

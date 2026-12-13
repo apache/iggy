@@ -53,10 +53,8 @@ class ProtocolParityTest {
     // A unit, tuple or struct variant at the indent of the enum body, up to its explicit discriminant.
     private static final Pattern RUST_ERROR_VARIANT =
             Pattern.compile("(?ms)^ {4}([A-Z][A-Za-z0-9]*)(?:\\([^\\n]*\\)| \\{.*?^ {4}\\})? = ([0-9_]+),$");
-    // The SDK has no snapshot, segment, geo positions, shadow partition or cluster membership API, so it never
-    // sends these.
+    // The SDK has no segment, geo positions, shadow partition or cluster membership API.
     private static final Set<String> UNSENT_COMMAND_CODES = Set.of(
-            "GET_SNAPSHOT_FILE_CODE",
             "GET_GEO_POSITIONS_CODE",
             "GET_SHADOW_PARTITION_CODE",
             "DELETE_SEGMENTS_CODE",
@@ -67,6 +65,7 @@ class ProtocolParityTest {
     private static final Map<CommandCode, String> RUST_COMMAND_NAMES = Map.ofEntries(
             Map.entry(CommandCode.System.PING, "PING_CODE"),
             Map.entry(CommandCode.System.GET_STATS, "GET_STATS_CODE"),
+            Map.entry(CommandCode.System.GET_SNAPSHOT, "GET_SNAPSHOT_FILE_CODE"),
             Map.entry(CommandCode.System.GET_CLUSTER_METADATA, "GET_CLUSTER_METADATA_CODE"),
             Map.entry(CommandCode.System.DESCRIBE_OPTIONS, "DESCRIBE_OPTIONS_CODE"),
             Map.entry(CommandCode.System.BIND_SESSION, "BIND_SESSION_CODE"),
