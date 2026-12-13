@@ -1731,7 +1731,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        if kind != INLINE_RECORD && kind != SEGMENT_RECORD {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -1747,6 +1747,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("partition WAL prepare identity mismatch"));
         }
         let reference = if kind == SEGMENT_RECORD {
+            // The surviving frontier can predate the first reference in the tail.
+            if position < self.state.length && !self.state.segment_references {
+                return Err(invalid(
+                    "partition WAL frontier forbids segment references in the published prefix",
+                ));
+            }
             if frame_length != REFERENCED_PREPARE_BYTES {
                 return Err(invalid("invalid segment reference record size"));
             }
