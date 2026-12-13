@@ -353,7 +353,7 @@ pub struct ClusterEndpoint {
 pub struct Credentials {
     /// The user name.
     pub username: String,
-    password: String,
+    pub(crate) password: String,
 }
 
 /// The [`ClusterControl`] of a real cluster through the Rust SDK.

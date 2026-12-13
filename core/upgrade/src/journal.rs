@@ -19,6 +19,7 @@ use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
+use crate::migrate::{MigrationIntent, MigrationOutcome, MigrationRefusal, MigrationStepState};
 use crate::supervisor::ProcessIdentity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,19 @@ pub enum JournalEntry<P: PlanPayload> {
     Assessed {
         /// The digest.
         digest: Digest,
+    },
+    #[doc(hidden)]
+    MigrationGuard(Digest),
+    /// The intent of a migration step, written and synchronized before its effect.
+    MigrationIntended(MigrationIntent),
+    /// The observed result of the outstanding migration step.
+    MigrationFinished {
+        /// The plan generation.
+        generation: PlanGeneration,
+        /// The step the result belongs to.
+        step: StepNumber,
+        /// What was observed.
+        outcome: MigrationOutcome,
     },
 }
 
@@ -459,6 +473,9 @@ pub struct JournalState<P: PlanPayload> {
     /// The digest of the newest recorded operator assessment.
     #[serde(default)]
     pub assessment: Option<Digest>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_guard: Option<Digest>,
 }
 
 /// One plan and its steps.
@@ -479,6 +496,9 @@ pub struct PlanState<P: PlanPayload> {
     pub recovery: Option<RecoveryRequired>,
     /// How the plan ended.
     pub terminal: Option<Terminal>,
+    /// The migration steps in order, empty for every other plan kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migration: Vec<MigrationStepState>,
 }
 
 /// One step: its intent and, once observed, its outcome.
@@ -689,6 +709,9 @@ pub enum Conflict {
         /// The plan the selection names.
         found: u64,
     },
+    /// A migration step contradicts the steps before it.
+    #[error("{0}")]
+    Migration(#[from] MigrationRefusal),
 }
 
 /// The single exclusively locked control journal of one deployment.
@@ -976,6 +999,7 @@ impl<P: PlanPayload> JournalState<P> {
             ended_boots: BTreeSet::new(),
             selection: None,
             assessment: None,
+            migration_guard: None,
         }
     }
 
@@ -1117,33 +1141,53 @@ impl<P: PlanPayload> JournalState<P> {
             JournalEntry::Selected {
                 generation,
                 selection,
-            } => {
-                let _: &mut PlanState<P> = self.open_plan_mut(*generation)?;
-                let (owner, epoch) = selection.version();
-                if owner != *generation {
-                    return Err(Conflict::SelectionPlan {
-                        generation: generation.0,
-                        found: owner.0,
-                    });
-                }
-                let current = self
-                    .selection
-                    .as_ref()
-                    .map_or(0, |current| current.version().1);
-                if epoch <= current {
-                    return Err(Conflict::SelectionEpoch {
-                        current,
-                        found: epoch,
-                    });
-                }
-                self.selection = Some(selection.clone());
-                Ok(())
-            }
+            } => self.select(*generation, selection),
             JournalEntry::Assessed { digest } => {
                 self.assessment = Some(*digest);
                 Ok(())
             }
+            JournalEntry::MigrationGuard(digest) => {
+                self.migration_guard = Some(*digest);
+                Ok(())
+            }
+            JournalEntry::MigrationIntended(intent) => self
+                .open_plan_mut(intent.generation)?
+                .intend_migration(intent),
+            JournalEntry::MigrationFinished {
+                generation,
+                step,
+                outcome,
+            } => self
+                .open_plan_mut(*generation)?
+                .finish_migration(*step, outcome),
         }
+    }
+
+    fn select(
+        &mut self,
+        generation: PlanGeneration,
+        selection: &P::Selection,
+    ) -> Result<(), Conflict> {
+        let _: &mut PlanState<P> = self.open_plan_mut(generation)?;
+        let (owner, epoch) = selection.version();
+        if owner != generation {
+            return Err(Conflict::SelectionPlan {
+                generation: generation.0,
+                found: owner.0,
+            });
+        }
+        let current = self
+            .selection
+            .as_ref()
+            .map_or(0, |current| current.version().1);
+        if epoch <= current {
+            return Err(Conflict::SelectionEpoch {
+                current,
+                found: epoch,
+            });
+        }
+        self.selection = Some(selection.clone());
+        Ok(())
     }
 
     fn accept(
@@ -1173,6 +1217,7 @@ impl<P: PlanPayload> JournalState<P> {
             cancel_requested: false,
             recovery: None,
             terminal: None,
+            migration: Vec::new(),
         });
         Ok(())
     }
@@ -1257,6 +1302,12 @@ impl<P: PlanPayload> PlanState<P> {
         if let Some(outstanding) = self.outstanding() {
             return Err(Conflict::StepOutstanding(outstanding.step.0));
         }
+        if let Some(outstanding) = self.outstanding_migration() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        if !self.migration.is_empty() {
+            return Err(MigrationRefusal.into());
+        }
         let expected = self.next_step();
         if intent.step != expected {
             return Err(Conflict::StepOrder {
@@ -1337,6 +1388,105 @@ impl<P: PlanPayload> PlanState<P> {
         if let Some(outstanding) = self.outstanding() {
             return Err(Conflict::StepOutstanding(outstanding.step.0));
         }
+        if let Some(outstanding) = self.outstanding_migration() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        if let Some(step) = self.migration.last()
+            && !matches!(
+                (&step.outcome, self.cancel_requested),
+                (
+                    Some(MigrationOutcome::Verified(_) | MigrationOutcome::Retired),
+                    false
+                ) | (
+                    Some(
+                        MigrationOutcome::Source
+                            | MigrationOutcome::NotStarted
+                            | MigrationOutcome::Reserved
+                    ),
+                    true
+                )
+            )
+        {
+            return Err(MigrationRefusal.into());
+        }
+        Ok(())
+    }
+
+    /// The migration step whose outcome is still unknown.
+    #[must_use]
+    pub fn outstanding_migration(&self) -> Option<&MigrationIntent> {
+        self.migration
+            .last()
+            .filter(|step| step.outcome.is_none())
+            .map(|step| &step.intent)
+    }
+
+    /// The number the next migration step takes.
+    #[must_use]
+    pub fn next_migration_step(&self) -> StepNumber {
+        StepNumber(
+            self.migration
+                .last()
+                .map_or(1, |step| step.intent.step.0.saturating_add(1)),
+        )
+    }
+
+    fn intend_migration(&mut self, intent: &MigrationIntent) -> Result<(), Conflict> {
+        if self.recovery.is_some() {
+            return Err(Conflict::RecoveryPending(self.generation.0));
+        }
+        if let Some(outstanding) = self.outstanding_migration() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        if let Some(outstanding) = self.outstanding() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        if !self.steps.is_empty() {
+            return Err(MigrationRefusal.into());
+        }
+        let expected = self.next_migration_step();
+        if intent.step != expected {
+            return Err(Conflict::StepOrder {
+                last: expected.0.saturating_sub(1),
+                found: intent.step.0,
+            });
+        }
+        if self
+            .migration
+            .iter()
+            .any(|step| step.intent.request == intent.request)
+        {
+            return Err(Conflict::RequestReused(intent.request));
+        }
+        if self.cancel_requested && intent.effect.is_disruptive() {
+            return Err(Conflict::DispatchAfterCancel);
+        }
+        intent.effect.admit(&self.migration)?;
+        self.migration.push(MigrationStepState {
+            intent: intent.clone(),
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    fn finish_migration(
+        &mut self,
+        step: StepNumber,
+        outcome: &MigrationOutcome,
+    ) -> Result<(), Conflict> {
+        outcome.validate_certificate(&self.migration)?;
+        let last = self
+            .migration
+            .last_mut()
+            .filter(|last| last.intent.step == step && last.outcome.is_none())
+            .ok_or(Conflict::NoOutstandingStep(step.0))?;
+        if !outcome.answers(last.intent.effect) {
+            return Err(Conflict::OutcomeMismatch {
+                effect: (&last.intent.effect).into(),
+                outcome: outcome.into(),
+            });
+        }
+        last.outcome = Some(outcome.clone());
         Ok(())
     }
 }

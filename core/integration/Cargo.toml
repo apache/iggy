@@ -102,6 +102,7 @@ sysinfo = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 twox-hash = { workspace = true }
+upgrade = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]

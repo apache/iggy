@@ -344,6 +344,7 @@ trait-variant = "0.1.3"
 tungstenite = "0.30.0"
 twox-hash = { version = "2.1.5", features = ["xxhash32"] }
 ulid = "3.0.0"
+upgrade = { path = "core/upgrade" }
 url = "2.5.8"
 uuid = { version = "1.29.0", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
 vergen-git2 = { version = "10.0.1", features = ["build", "cargo", "rustc", "si"] }

@@ -1,0 +1,687 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::ids::{Digest, MessageOffset, PlanGeneration};
+use crate::migration::records::{
+    Catalog, ChunkMessage, ConsumerGroupEntry, ConsumerGroupId, ConsumerId, ConsumerOffset,
+    GroupOffset, HeaderBytes, Manifest, MessageChunk, OffsetInterval, OffsetsRecord, OptionEntry,
+    PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange, StreamEntry,
+    StreamId, TopicEntry, TopicId, TransferIdentity, UserEntry, UserId, genesis,
+};
+use crate::migration::roots::{RootBuilder, RootError};
+use iggy::prelude::{
+    ClusterClient, Consumer, ConsumerGroupClient, DEFAULT_ROOT_USER_ID, Identifier, IggyClient,
+    IggyError, IggyMessage, MessageClient, PollOptions, PollingStrategy, ResourceOptions,
+    StreamClient, TopicClient, UserClient, UserStatus,
+};
+use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
+use iggy_binary_protocol::requests::cluster::{
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireStoredOffsets,
+};
+use iggy_binary_protocol::{WireDecode, WireEncode};
+use iggy_common::wire_conversions::permissions_to_wire;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::sleep;
+
+/// The most messages one poll of a partition reads.
+pub const PAGE_MESSAGES: u32 = 1_000;
+/// The most bytes one poll of a partition reads, a larger first message
+/// comes alone.
+pub const PAGE_BYTES: u32 = 1024 * 1024;
+const PARTITION_REQUEST_ROUNDS: u32 = 300;
+const PARTITION_REQUEST_PAUSE: Duration = Duration::from_millis(100);
+/// The consumer the transfer polls with. It never stores an offset.
+const TRANSFER_CONSUMER: u32 = u32::MAX;
+
+/// Why a transfer step failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    /// The catalog or logical root differs from its manifest.
+    #[error("the transfer differs from its final manifest")]
+    ManifestMismatch,
+    /// The cluster refused a request.
+    #[error("the cluster refused a request: {0}")]
+    Client(#[from] IggyError),
+    /// A record is refused.
+    #[error("a record is refused: {0}")]
+    Record(#[from] RecordError),
+    /// The reads do not make a logical root.
+    #[error("the reads do not make a root: {0}")]
+    Root(#[from] RootError),
+    /// A partition request answered something it cannot answer.
+    #[error("{key} answered a partition request with another kind of reply")]
+    UnexpectedReply {
+        /// The partition.
+        key: PartitionKey,
+    },
+    /// A source user without a target identity in the mapping.
+    #[error("source user {username} has no target in the mapping")]
+    UnmappedUser {
+        /// The source username.
+        username: String,
+    },
+    /// A target user without a password in the mapping.
+    #[error("target user {id} has no password in the mapping")]
+    MissingPassword {
+        /// The target id.
+        id: u32,
+    },
+    /// A stored name or permission set the wire refuses.
+    #[error("{field} does not encode")]
+    Encoding {
+        /// What did not encode.
+        field: &'static str,
+    },
+    /// A partition held fewer messages than its descriptor states.
+    #[error("{key} returned no message at offset {offset}")]
+    MissingMessages {
+        /// The partition.
+        key: PartitionKey,
+        /// The first offset not returned.
+        offset: u64,
+    },
+    /// An import request appended nothing.
+    #[error("{key} appended nothing at offset {offset}")]
+    Stalled {
+        /// The partition.
+        key: PartitionKey,
+        /// The offset the request started at.
+        offset: u64,
+    },
+    /// The target stores other offsets than the record states.
+    #[error("{key} stores other offsets than its record")]
+    OffsetsDiffer {
+        /// The partition.
+        key: PartitionKey,
+    },
+    /// A record of another manifest or of a partition it does not list.
+    #[error("{key} is not a partition of the manifest")]
+    ForeignRecord {
+        /// The partition.
+        key: PartitionKey,
+    },
+    /// The progress file cannot be read or written.
+    #[error("progress file {path}: {source}")]
+    Progress {
+        /// The file.
+        path: PathBuf,
+        /// What failed.
+        source: io::Error,
+    },
+    /// The progress file does not decode.
+    #[error("progress file {path} does not decode: {source}")]
+    ProgressFormat {
+        /// The file.
+        path: PathBuf,
+        /// What failed.
+        source: serde_json::Error,
+    },
+    /// The progress file belongs to another manifest.
+    #[error("progress file {path} belongs to another manifest")]
+    ForeignProgress {
+        /// The file.
+        path: PathBuf,
+    },
+}
+
+/// The migration operation that private partition requests are bound to:
+/// the export on the source, the import on the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationBinding {
+    /// The operation id.
+    pub operation_id: u64,
+    /// The generation of the migration.
+    pub generation: PlanGeneration,
+}
+
+/// The identity a source user takes on the target. Credentials never leave
+/// the source, so the operator provisions each password here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetUser {
+    /// The id on the target, never the bootstrap root slot.
+    pub id: u32,
+    /// The username on the target.
+    pub username: String,
+    /// The password on the target, hashed by the node that takes it.
+    pub password: String,
+}
+
+/// Every source user by its source username. The source root needs an
+/// entry like any other user.
+pub type UserMapping = BTreeMap<String, TargetUser>;
+
+/// Which cluster a catalog is read from.
+#[derive(Debug, Clone, Copy)]
+pub enum CatalogSide<'m> {
+    /// The source, whose users take their identity from the mapping.
+    Source(&'m UserMapping),
+    /// The target, whose users are read at their ids, without its
+    /// bootstrap root.
+    Target,
+}
+
+/// One root client of a cluster and the replicas it reaches.
+#[derive(Debug)]
+pub struct ClusterLink<'c> {
+    client: &'c IggyClient,
+    replicas: Vec<u8>,
+    binding: MigrationBinding,
+}
+
+/// The messages of one partition in chunks, one poll page each.
+#[derive(Debug)]
+pub struct PartitionExport<'l, 'c> {
+    link: &'l ClusterLink<'c>,
+    manifest: Digest,
+    key: PartitionKey,
+    next_offset: u64,
+    end_offset: u64,
+    ordinal: u64,
+    previous: Digest,
+}
+
+impl<'c> ClusterLink<'c> {
+    /// A link over `client`, which is logged in as root, bound to `binding`.
+    ///
+    /// # Errors
+    /// [`TransferError::Client`] when the cluster metadata cannot be read.
+    pub async fn new(
+        client: &'c IggyClient,
+        binding: MigrationBinding,
+    ) -> Result<Self, TransferError> {
+        let replicas = client
+            .get_cluster_metadata()
+            .await?
+            .nodes
+            .iter()
+            .map(|node| node.replica_id)
+            .collect();
+        Ok(Self {
+            client,
+            replicas,
+            binding,
+        })
+    }
+
+    /// The client of the link.
+    #[must_use]
+    pub const fn client(&self) -> &'c IggyClient {
+        self.client
+    }
+
+    /// The migration operation the link's partition requests are bound to.
+    #[must_use]
+    pub const fn binding(&self) -> MigrationBinding {
+        self.binding
+    }
+
+    /// Send `step` for `key` to the replica that leads it.
+    ///
+    /// # Errors
+    /// [`TransferError::Client`] with the refusal, or with the last one once
+    /// no replica led the partition within the retry budget.
+    pub async fn partition_request(
+        &self,
+        key: PartitionKey,
+        step: WireImportPartitionStep,
+    ) -> Result<ImportPartitionResponse, TransferError> {
+        let payload = ImportPartitionRequest {
+            operation_id: self.binding.operation_id,
+            generation: self.binding.generation.0,
+            stream_id: key.stream.0,
+            topic_id: key.topic.0,
+            partition_id: key.partition.0,
+            step,
+        }
+        .to_bytes();
+        let mut last = IggyError::NotPrimary;
+        for _ in 0..PARTITION_REQUEST_ROUNDS {
+            for &replica in &self.replicas {
+                match self
+                    .client
+                    .send_binary_request_to_replica(IMPORT_PARTITION_CODE, payload.clone(), replica)
+                    .await
+                {
+                    Ok(reply) => {
+                        return ImportPartitionResponse::decode_from(&reply)
+                            .map_err(|_| TransferError::UnexpectedReply { key });
+                    }
+                    Err(error) if retries(&error) => last = error,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            sleep(PARTITION_REQUEST_PAUSE).await;
+        }
+        Err(last.into())
+    }
+
+    /// Every stored offset of `key`, each table ascending.
+    ///
+    /// # Errors
+    /// What [`Self::partition_request`] returns.
+    pub async fn stored_offsets(
+        &self,
+        key: PartitionKey,
+    ) -> Result<WireStoredOffsets, TransferError> {
+        match self
+            .partition_request(key, WireImportPartitionStep::ReadOffsets)
+            .await?
+        {
+            ImportPartitionResponse::Offsets(mut offsets) => {
+                offsets.consumers.sort_unstable();
+                offsets.groups.sort_unstable();
+                Ok(offsets)
+            }
+            ImportPartitionResponse::Appended { .. }
+            | ImportPartitionResponse::Installed { .. }
+            | ImportPartitionResponse::End { .. }
+            | ImportPartitionResponse::GroupCounter { .. } => {
+                Err(TransferError::UnexpectedReply { key })
+            }
+        }
+    }
+
+    /// Up to `count` messages of `key` from `strategy` on.
+    ///
+    /// # Errors
+    /// [`TransferError::Client`] when the poll is refused.
+    pub async fn poll(
+        &self,
+        key: PartitionKey,
+        strategy: PollingStrategy,
+        count: u32,
+    ) -> Result<Vec<ChunkMessage>, TransferError> {
+        let polled = self
+            .client
+            .poll_messages(
+                &Identifier::numeric(key.stream.0)?,
+                &Identifier::numeric(key.topic.0)?,
+                key.partition.0,
+                &Consumer::new(Identifier::numeric(TRANSFER_CONSUMER)?),
+                &strategy,
+                PollOptions {
+                    count,
+                    max_bytes: PAGE_BYTES,
+                    ..PollOptions::default()
+                },
+            )
+            .await?;
+        Ok(polled
+            .messages
+            .into_iter()
+            .map(ChunkMessage::from)
+            .collect())
+    }
+
+    async fn group_counter(&self, key: PartitionKey) -> Result<u64, TransferError> {
+        match self
+            .partition_request(key, WireImportPartitionStep::ReadGroupCounter)
+            .await?
+        {
+            ImportPartitionResponse::GroupCounter {
+                next_consumer_group_id,
+            } => Ok(next_consumer_group_id),
+            ImportPartitionResponse::Appended { .. }
+            | ImportPartitionResponse::Installed { .. }
+            | ImportPartitionResponse::End { .. }
+            | ImportPartitionResponse::Offsets(_) => Err(TransferError::UnexpectedReply { key }),
+        }
+    }
+}
+
+impl<'l, 'c> PartitionExport<'l, 'c> {
+    /// The export of `key`, a partition `manifest` describes.
+    ///
+    /// # Errors
+    /// What [`Manifest::descriptor`] refuses.
+    pub fn new(
+        link: &'l ClusterLink<'c>,
+        manifest: &Manifest,
+        key: PartitionKey,
+    ) -> Result<Self, TransferError> {
+        let retained = manifest.descriptor(key)?.retained;
+        let next_offset = retained.chain_start()?.0;
+        let end_offset = retained.next_offset()?.0;
+        Ok(Self {
+            link,
+            manifest: manifest.digest,
+            key,
+            next_offset,
+            end_offset,
+            ordinal: 0,
+            previous: genesis(manifest.digest, key),
+        })
+    }
+
+    pub(super) fn extend_to(&mut self, retained: RetainedRange) -> Result<(), TransferError> {
+        let end = retained.next_offset()?.0;
+        if self.next_offset != self.end_offset || end < self.end_offset {
+            return Err(RecordError::FinalMismatch { key: self.key }.into());
+        }
+        self.end_offset = end;
+        Ok(())
+    }
+
+    /// The next chunk, `None` once the retained range is read.
+    ///
+    /// # Errors
+    /// [`TransferError::MissingMessages`] when the partition returns less
+    /// than its descriptor states, and what a poll or a chunk refuses.
+    pub async fn next_chunk(&mut self) -> Result<Option<MessageChunk>, TransferError> {
+        if self.next_offset >= self.end_offset {
+            return Ok(None);
+        }
+        let count = u32::try_from(self.end_offset - self.next_offset)
+            .unwrap_or(u32::MAX)
+            .min(PAGE_MESSAGES);
+        let mut messages = self
+            .link
+            .poll(self.key, PollingStrategy::offset(self.next_offset), count)
+            .await?;
+        messages.retain(|message| message.offset.0 < self.end_offset);
+        let starts_here = messages
+            .first()
+            .is_some_and(|message| message.offset.0 == self.next_offset);
+        if !starts_here {
+            return Err(TransferError::MissingMessages {
+                key: self.key,
+                offset: self.next_offset,
+            });
+        }
+        let chunk = MessageChunk::new(
+            self.manifest,
+            self.key,
+            self.ordinal,
+            self.previous,
+            messages,
+        )?;
+        self.next_offset = chunk.interval.next()?.0;
+        self.ordinal += 1;
+        self.previous = chunk.digest();
+        Ok(Some(chunk))
+    }
+}
+
+/// The manifest of the frozen source under `identity`.
+///
+/// # Errors
+/// What [`read_catalog`] and [`Manifest::new`] refuse.
+pub async fn export_manifest(
+    link: &ClusterLink<'_>,
+    identity: TransferIdentity,
+    mapping: &UserMapping,
+) -> Result<Manifest, TransferError> {
+    let catalog = read_catalog(link, CatalogSide::Source(mapping)).await?;
+    let mut partitions = Vec::new();
+    for key in catalog.partitions() {
+        let ImportPartitionResponse::End { next_offset } = link
+            .partition_request(key, WireImportPartitionStep::ReadEnd)
+            .await?
+        else {
+            return Err(TransferError::UnexpectedReply { key });
+        };
+        let retained = if next_offset == 0 {
+            RetainedRange::NeverWritten
+        } else {
+            let first = link.poll(key, PollingStrategy::first(), 1).await?;
+            match first.first() {
+                Some(message) => RetainedRange::Messages(OffsetInterval::new(
+                    message.offset,
+                    MessageOffset(next_offset - 1),
+                )?),
+                None => RetainedRange::Emptied {
+                    next_offset: MessageOffset(next_offset),
+                },
+            }
+        };
+        partitions.push(PartitionDescriptor { key, retained });
+    }
+    Ok(Manifest::new(identity, catalog, partitions)?)
+}
+
+/// The offsets record of `key` under `manifest`, empty tables included.
+///
+/// # Errors
+/// What [`ClusterLink::stored_offsets`] and [`OffsetsRecord::validate`]
+/// refuse.
+pub async fn export_offsets(
+    link: &ClusterLink<'_>,
+    manifest: &Manifest,
+    key: PartitionKey,
+) -> Result<OffsetsRecord, TransferError> {
+    let offsets = link.stored_offsets(key).await?;
+    let record = OffsetsRecord {
+        manifest: manifest.digest,
+        key,
+        consumers: offsets
+            .consumers
+            .iter()
+            .map(|entry| ConsumerOffset {
+                consumer: ConsumerId(entry.id),
+                offset: MessageOffset(entry.offset),
+            })
+            .collect(),
+        groups: offsets
+            .groups
+            .iter()
+            .map(|entry| GroupOffset {
+                group: ConsumerGroupId(entry.id),
+                offset: MessageOffset(entry.offset),
+            })
+            .collect(),
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+/// The catalog a cluster serves, as `side` reads it.
+///
+/// # Errors
+/// [`TransferError::UnmappedUser`] for a source user the mapping does not
+/// name, and what a read or [`Catalog::validate`] refuses.
+pub async fn read_catalog(
+    link: &ClusterLink<'_>,
+    side: CatalogSide<'_>,
+) -> Result<Catalog, TransferError> {
+    let client = link.client;
+    let mut streams = client.get_streams().await?;
+    streams.sort_unstable_by_key(|stream| stream.id);
+    let mut catalog = Catalog::default();
+    for stream in streams {
+        let stream_id = Identifier::numeric(stream.id)?;
+        let mut topics = client.get_topics(&stream_id).await?;
+        topics.sort_unstable_by_key(|topic| topic.id);
+        let mut entries = Vec::with_capacity(topics.len());
+        for topic in topics {
+            let topic_id = Identifier::numeric(topic.id)?;
+            let mut groups = client.get_consumer_groups(&stream_id, &topic_id).await?;
+            groups.sort_unstable_by_key(|group| group.id);
+            let counter_key = PartitionKey {
+                stream: StreamId(stream.id),
+                topic: TopicId(topic.id),
+                partition: PartitionId(0),
+            };
+            entries.push(TopicEntry {
+                id: TopicId(topic.id),
+                name: topic.name,
+                created_at_us: topic.created_at.as_micros(),
+                options: option_entries(&topic.options),
+                partitions_count: topic.partitions_count,
+                consumer_groups: groups
+                    .into_iter()
+                    .map(|group| ConsumerGroupEntry {
+                        id: ConsumerGroupId(group.id),
+                        name: group.name,
+                    })
+                    .collect(),
+                next_consumer_group_id: link.group_counter(counter_key).await?,
+            });
+        }
+        catalog.streams.push(StreamEntry {
+            id: StreamId(stream.id),
+            name: stream.name,
+            created_at_us: stream.created_at.as_micros(),
+            options: option_entries(&stream.options),
+            topics: entries,
+        });
+    }
+    catalog.users = read_users(client, side).await?;
+    catalog.validate()?;
+    Ok(catalog)
+}
+
+/// The logical root of what the cluster of `link` serves under `catalog`,
+/// from its own reads.
+///
+/// # Errors
+/// What a read or the [`RootBuilder`] refuses.
+pub async fn logical_root(
+    link: &ClusterLink<'_>,
+    catalog: &Catalog,
+) -> Result<Digest, TransferError> {
+    readback(link, catalog).await.map(|(root, _)| root)
+}
+
+pub(super) async fn readback(
+    link: &ClusterLink<'_>,
+    catalog: &Catalog,
+) -> Result<(Digest, u64), TransferError> {
+    let mut payload_bytes = 0u64;
+    let mut builder = RootBuilder::new(catalog)?;
+    for key in catalog.partitions() {
+        builder.begin_partition(key)?;
+        let mut strategy = PollingStrategy::first();
+        loop {
+            let messages = link.poll(key, strategy, PAGE_MESSAGES).await?;
+            let Some(last) = messages.last().map(|message| message.offset.0) else {
+                break;
+            };
+            for message in &messages {
+                builder.message(message)?;
+                payload_bytes = payload_bytes.saturating_add(message.payload.len() as u64);
+            }
+            strategy = PollingStrategy::offset(last + 1);
+        }
+        let offsets = link.stored_offsets(key).await?;
+        let consumers = offsets
+            .consumers
+            .iter()
+            .map(|entry| ConsumerOffset {
+                consumer: ConsumerId(entry.id),
+                offset: MessageOffset(entry.offset),
+            })
+            .collect::<Vec<_>>();
+        let groups = offsets
+            .groups
+            .iter()
+            .map(|entry| GroupOffset {
+                group: ConsumerGroupId(entry.id),
+                offset: MessageOffset(entry.offset),
+            })
+            .collect::<Vec<_>>();
+        let _: RetainedRange = builder.end_partition(&consumers, &groups)?;
+    }
+    Ok((builder.finish()?, payload_bytes))
+}
+
+impl From<IggyMessage> for ChunkMessage {
+    fn from(message: IggyMessage) -> Self {
+        Self {
+            offset: MessageOffset(message.header.offset),
+            id: message.header.id,
+            timestamp: message.header.timestamp,
+            origin_timestamp: message.header.origin_timestamp,
+            user_headers: message
+                .user_headers
+                .map_or_else(Vec::new, |headers| headers.to_vec()),
+            payload: message.payload.to_vec(),
+        }
+    }
+}
+
+async fn read_users(
+    client: &IggyClient,
+    side: CatalogSide<'_>,
+) -> Result<Vec<UserEntry>, TransferError> {
+    let mut users = client.get_users().await?;
+    users.sort_unstable_by_key(|user| user.id);
+    let mut entries = Vec::with_capacity(users.len());
+    for user in users {
+        if matches!(side, CatalogSide::Target) && user.id == DEFAULT_ROOT_USER_ID {
+            continue;
+        }
+        let details = client
+            .get_user(&Identifier::numeric(user.id)?)
+            .await?
+            .ok_or(IggyError::ResourceNotFound(user.username.clone()))?;
+        let (target_id, username) = match side {
+            CatalogSide::Source(mapping) => {
+                let target =
+                    mapping
+                        .get(&user.username)
+                        .ok_or_else(|| TransferError::UnmappedUser {
+                            username: user.username.clone(),
+                        })?;
+                (target.id, target.username.clone())
+            }
+            CatalogSide::Target => (user.id, user.username.clone()),
+        };
+        entries.push(UserEntry {
+            source_id: UserId(user.id),
+            target_id: UserId(target_id),
+            username,
+            active: details.status == UserStatus::Active,
+            permissions: details
+                .permissions
+                .map(|permissions| permissions_to_wire(&permissions).to_bytes().to_vec()),
+        });
+    }
+    entries.sort_unstable_by_key(|entry| entry.target_id);
+    Ok(entries)
+}
+
+fn option_entries(options: &ResourceOptions) -> Vec<OptionEntry> {
+    let mut entries = options
+        .iter()
+        .map(|(key, option)| OptionEntry {
+            key: HeaderBytes {
+                kind: key.kind().as_code(),
+                bytes: key.as_bytes().to_vec(),
+            },
+            value: HeaderBytes {
+                kind: option.value.kind().as_code(),
+                bytes: option.value.as_bytes().to_vec(),
+            },
+            explicit: option.explicit,
+        })
+        .collect::<Vec<_>>();
+    entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    entries
+}
+
+const fn retries(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::NotPrimary
+            | IggyError::TransientNotAccepted
+            | IggyError::TransientNotCommitted
+            | IggyError::ShardCommunicationError
+    )
+}

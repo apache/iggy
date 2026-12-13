@@ -489,7 +489,7 @@ const fn default_call_timeout_ms() -> u64 {
 
 /// Whether one path lies inside the other once links and dot segments are
 /// resolved, or reaches the other's directory through another mount of it.
-fn shares_tree(journal: &Path, volume: &Path) -> bool {
+pub(crate) fn shares_tree(journal: &Path, volume: &Path) -> bool {
     let (journal, volume) = (resolve(journal), resolve(volume));
     journal.starts_with(&volume)
         || volume.starts_with(&journal)

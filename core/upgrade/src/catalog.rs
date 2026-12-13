@@ -58,6 +58,9 @@ pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters
 pub const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify";
 /// The test that restarts revision 15 voters onto 16 together and restores the 15 backup.
 pub const COORDINATED_RESTORE_EVIDENCE: &str = "upgrade::restart::given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup";
+/// The test that hands one cluster's application state to an independent cluster.
+pub const ONLINE_TRANSFER_EVIDENCE: &str =
+    "cluster::migration::given_two_clusters_when_handing_over_should_open_the_destination_once";
 
 /// The candidate build as this source tree defines it.
 ///
@@ -200,7 +203,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     ));
     steps.push(MigrationStep {
         from: candidate_key.clone(),
-        to: candidate_key,
+        to: candidate_key.clone(),
         mode: StepMode::Rolling,
         conditions: StepConditions {
             requires_replica_auth: false,
@@ -210,6 +213,20 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         },
         qualification: Qualification::Qualified {
             evidence: vec![SAME_BUILD_ROLL_EVIDENCE.to_owned()],
+        },
+    });
+    steps.push(MigrationStep {
+        from: candidate_key.clone(),
+        to: candidate_key,
+        mode: StepMode::OnlineTransfer,
+        conditions: StepConditions {
+            requires_replica_auth: true,
+            max_source_level: CANDIDATE_ACTIVATION_LEVEL,
+            interruption: Interruption::FinalPause,
+            rollback: Rollback::ForwardOnly,
+        },
+        qualification: Qualification::Qualified {
+            evidence: vec![ONLINE_TRANSFER_EVIDENCE.to_owned()],
         },
     });
     let mut identities = historical;

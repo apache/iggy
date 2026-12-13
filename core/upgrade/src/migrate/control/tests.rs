@@ -1,0 +1,511 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::migrate::{MigrationEffect as Effect, MigrationOutcome as Outcome};
+use iggy::prelude::{
+    ClusterMigrationDecision, ClusterNodeId, MigrationAttestation, MigrationDigest,
+    StorageIncarnation,
+};
+use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
+use tempfile::tempdir;
+use tokio::task::yield_now;
+
+#[tokio::test]
+async fn given_a_lost_grant_reply_when_resuming_should_reuse_the_request_and_open_once() {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Grant),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let outstanding = journal
+        .state()
+        .open_plan()
+        .expect("plan")
+        .outstanding_migration()
+        .expect("grant")
+        .request;
+    drop(journal);
+    let (mut reopened, _) = Journal::open(directory.path()).expect("reopen");
+    assert!(matches!(
+        drive(&mut reopened, &mut world, true).await,
+        Err(MigrationError::Order(_))
+    ));
+    drive(&mut reopened, &mut world, false)
+        .await
+        .expect("finish");
+    assert_eq!(world.grants, vec![outstanding, outstanding]);
+    assert_eq!(world.opens, 1);
+    let state = Journal::inspect(directory.path()).expect("archived proof");
+    let plan = state.latest_plan().expect("plan");
+    assert!(plan.verified().is_some());
+    let proof = world.proof.expect("proof");
+    let decision = world.decision.expect("decision");
+    plan.verify_signature(NodeSlot(0), &[1; 32], decision, proof.challenge, &proof)
+        .expect("signature");
+    for (slot, key, challenge) in [(0, 2, 7), (1, 1, 7), (0, 1, 8)] {
+        assert!(
+            plan.verify_signature(
+                NodeSlot(slot),
+                &[key; 32],
+                decision,
+                [challenge; 32].into(),
+                &proof
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_an_unfinished_copy_when_aborting_should_reconcile_source_only() {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Copy),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    assert_eq!(world.grants, Vec::<RequestKey>::new());
+    assert_eq!(world.opens, 0);
+    let state = Journal::inspect(directory.path()).expect("replay abort");
+    let plan = state.latest_plan().expect("plan");
+    assert!(
+        plan.outcomes()
+            .any(|outcome| matches!(outcome, Outcome::Source))
+    );
+    assert!(plan.terminal.is_some());
+}
+
+#[tokio::test]
+async fn given_an_archived_certificate_when_the_source_disappears_should_finish_without_another_grant()
+ {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::SelectTarget),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drop(journal);
+    let (mut reopened, _) = Journal::open(directory.path()).expect("resume");
+    drive(&mut reopened, &mut world, false)
+        .await
+        .expect("select and open");
+    assert_eq!(world.grants.len(), 1);
+    assert_eq!(world.opens, 1);
+}
+
+#[tokio::test]
+async fn given_a_granted_source_when_its_guard_is_lost_or_swapped_should_block_restore() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).expect("lock"),
+        plan.plan.source.uid,
+    )
+    .expect("source");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&target).expect("lock"),
+        plan.plan.target.uid,
+    )
+    .expect("target");
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .expect("grant");
+    let path = source.journal.join(POINTER);
+    fs::remove_file(&path).expect("lose source pointer");
+    assert!(ensure_available(&source).is_err());
+    assert!(ensure_available(&target).is_err());
+    let _bytes = fs::copy(target.journal.join(POINTER), &path).expect("swap pointer");
+    assert!(ensure_available(&source).is_err());
+    assert!(ensure_available(&target).is_err());
+}
+
+#[tokio::test]
+async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target_is_verified() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).expect("lock"),
+            uid,
+        )
+        .expect("reserve");
+        assert!(matches!(
+            ensure_available(deployment),
+            Err(MigrationError::Reserved)
+        ));
+    }
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .expect("complete");
+    assert!(matches!(
+        ensure_available(&source),
+        Err(MigrationError::Reserved)
+    ));
+    ensure_available(&target).expect("only the target may restart");
+    fs::remove_file(target.journal.join(POINTER)).expect("lose destination guard");
+    assert!(matches!(
+        ensure_available(&target),
+        Err(MigrationError::Reserved)
+    ));
+}
+
+#[tokio::test]
+async fn given_a_grant_when_an_old_cancelled_guard_returns_should_still_block_the_source() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    let mut transfer = plan.plan.clone();
+    let mut deployment = lock(&source).expect("lock");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut deployment,
+        plan.plan.source.uid,
+    )
+    .expect("first");
+    let path = source.journal.join(POINTER);
+    let stale = fs::read(&path).expect("old guard");
+    drive(&mut journal, &mut Fake::default(), true)
+        .await
+        .expect("cancel");
+    transfer.id = MigrationId::generate().expect("id");
+    let _next = journal
+        .accept_plan(Digest::of(b"second"), transfer)
+        .expect("accept");
+    let second = journal.state().open_plan().expect("second");
+    reserve(
+        journal.directory(),
+        second,
+        &mut deployment,
+        second.plan.source.uid,
+    )
+    .expect("second");
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .expect("grant");
+    fs::write(&path, stale).expect("old pointer");
+    assert!(matches!(
+        ensure_available(&source),
+        Err(MigrationError::Reserved)
+    ));
+}
+
+#[tokio::test]
+async fn given_an_archived_decision_when_both_signatures_name_one_disk_should_refuse_the_certificate()
+ {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Attest),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    let plan = journal.state().open_plan().expect("plan");
+    let intent = plan.outstanding_migration().expect("attest");
+    let Outcome::Certified(proof) = world.perform(plan, intent).await.expect("sign") else {
+        panic!("certificate")
+    };
+    let forged = JournalEntry::MigrationFinished {
+        generation: plan.generation,
+        step: intent.step,
+        outcome: Outcome::Certified(Box::new([proof[0], proof[0]])),
+    };
+    assert!(journal.append(forged).is_err());
+}
+
+#[tokio::test]
+async fn given_a_denied_capture_when_aborting_should_release_both_guards_without_a_new_capture() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).expect("lock"),
+        plan.plan.source.uid,
+    )
+    .expect("source");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&target).expect("lock"),
+        plan.plan.target.uid,
+    )
+    .expect("target");
+    let mut world = Fake {
+        deny_capture: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Client(IggyError::InvalidCommand))
+    ));
+    if journal.state().open_plan().is_some() {
+        drive(&mut journal, &mut world, true).await.expect("abort");
+    }
+    assert_eq!(world.captures, 1);
+    ensure_available(&source).expect("source");
+    ensure_available(&target).expect("target");
+}
+
+#[tokio::test]
+async fn given_a_crash_during_reservation_when_aborting_should_never_begin_capture() {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Reserve),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.expect("abort");
+    assert_eq!(world.captures, 0);
+    assert_eq!(world.reservations, 2);
+}
+
+#[test]
+fn given_a_partial_reservation_when_cancelling_should_finish_only_the_existing_guard() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let generation = journal.state().open_plan().expect("plan").generation;
+    let _sequence = journal
+        .append(JournalEntry::CancelRequested { generation })
+        .expect("cancel");
+    let plan = journal.state().open_plan().expect("plan");
+    let guard = Guard {
+        journal: journal.directory().to_owned(),
+        generation,
+        uid: plan.plan.source.uid,
+        id: plan.plan.id,
+    };
+    let pointer = source.journal.join(POINTER);
+    archive(&pointer, &serde_json::to_vec(&guard).expect("guard")).expect("publish");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).expect("source"),
+        guard.uid,
+    )
+    .expect("reconcile");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&target).expect("target"),
+        plan.plan.target.uid,
+    )
+    .expect("untouched");
+    check_guard(journal.directory(), plan, &source.journal, guard.uid).expect("durable");
+    assert!(!target.journal.join(POINTER).exists());
+    let _done = journal
+        .append(JournalEntry::CancellationApplied { generation })
+        .expect("cancelled");
+    ensure_available(&source).expect("released");
+    ensure_available(&target).expect("unused");
+}
+
+#[test]
+fn given_an_imported_destination_when_becoming_a_source_should_advance_the_prior_generation() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let prior = accepted(&directory.path().join("prior"));
+    let plan = prior.state().open_plan().expect("transfer");
+    reserve(
+        prior.directory(),
+        plan,
+        &mut lock(&source).expect("lock"),
+        plan.plan.target.uid,
+    )
+    .expect("guard");
+    let (fresh, _) = Journal::open(&source.journal.join(DIRECTORY)).expect("journal");
+    assert_eq!(
+        next_generation(&source, fresh.state()).expect("successor"),
+        PlanGeneration(2)
+    );
+}
+
+fn deployment(directory: &Path, name: &str) -> Deployment {
+    let journal = directory.join(name);
+    fs::create_dir(&journal).expect("journal");
+    toml::from_str(&format!(
+        r#"journal = "{}"
+restart_policies_disabled = true
+slots = []
+[cluster]
+username = "iggy"
+password = {{ source = "file", path = "password" }}
+activation_level = 2
+"#,
+        journal.display()
+    ))
+    .expect("settings")
+}
+
+fn accepted(directory: &Path) -> Journal {
+    let (mut journal, _) = Journal::open(directory).expect("journal");
+    let inventory = |uid| Inventory {
+        uid: ClusterLifetime(uid),
+        epoch: 3,
+        voters: BTreeMap::from([
+            (NodeSlot(0), DiskIncarnation(11)),
+            (NodeSlot(1), DiskIncarnation(12)),
+        ]),
+    };
+    let plan = Transfer {
+        id: MigrationId::generate().expect("id"),
+        verification_key: [1; 32].into(),
+        source: inventory(42),
+        target: inventory(44),
+        keys: BTreeMap::from([
+            (NodeSlot(0), Digest::of(&[1; 32])),
+            (NodeSlot(1), Digest::of(&[2; 32])),
+        ]),
+        config: directory.join("config"),
+        inputs: Digest::of(b"inputs"),
+        window: 30,
+        retire: None,
+    };
+    let _generation = journal
+        .accept_plan(Digest::of(b"plan"), plan)
+        .expect("accept");
+    journal
+}
+
+#[derive(Default)]
+struct Fake {
+    reservations: usize,
+    captures: usize,
+    deny_capture: bool,
+    fail: Option<Effect>,
+    opens: usize,
+    grants: Vec<RequestKey>,
+    decision: Option<ClusterMigrationDecision>,
+    proof: Option<MigrationAttestation>,
+}
+
+impl World for Fake {
+    async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
+        yield_now().await;
+        if intent.effect == Effect::Reserve {
+            self.reservations += 1;
+        }
+        if intent.effect == Effect::Grant {
+            self.grants.push(intent.request);
+        }
+        if self.fail == Some(intent.effect) {
+            self.fail = None;
+            return Err(MigrationError::Pending);
+        }
+        let digest = Digest::of(b"root");
+        Ok(match intent.effect {
+            Effect::Reserve => Outcome::Reserved,
+            Effect::Capture => {
+                self.captures += 1;
+                if self.deny_capture {
+                    return Err(MigrationError::Client(IggyError::InvalidCommand));
+                }
+                Outcome::Capturing(17)
+            }
+            Effect::Export => Outcome::Manifest(digest),
+            Effect::Close => Outcome::Closed(19),
+            Effect::Copy => Outcome::Copied,
+            Effect::Seal => Outcome::Sealed(digest),
+            Effect::Finish => Outcome::Finished {
+                manifest: digest,
+                root: digest,
+            },
+            Effect::Prepare => Outcome::Prepared,
+            Effect::Fence => Outcome::Fenced(digest),
+            Effect::Grant | Effect::Abort => {
+                let mut record = ClusterMigrationDecision {
+                    grant: intent.effect == Effect::Grant,
+                    op: 21,
+                    checksum: 33,
+                    digest: MigrationDigest::default(),
+                };
+                record.digest = plan.decision_digest(record)?;
+                self.decision = Some(record);
+                if record.grant {
+                    Outcome::Granted(record)
+                } else {
+                    Outcome::Aborted(record)
+                }
+            }
+            Effect::Attest => {
+                let decision = self.decision.expect("decision");
+                let sign = |slot: u8| {
+                    let mut proof = MigrationAttestation {
+                        operation_id: 17,
+                        node_id: ClusterNodeId::try_from(slot).expect("node"),
+                        disk: StorageIncarnation::from(11 + u128::from(slot)),
+                        boot: 32,
+                        decision_op: decision.op,
+                        decision_checksum: decision.checksum,
+                        configuration_epoch: 3,
+                        decision_digest: decision.digest,
+                        challenge: [7; 32].into(),
+                        mac: MigrationDigest::default(),
+                    };
+                    proof.mac = (*blake3::keyed_hash(
+                        &[slot + 1; 32],
+                        &MigrationAttestationResponse::from(proof).signed_bytes(),
+                    )
+                    .as_bytes())
+                    .into();
+                    proof
+                };
+                self.proof = Some(sign(0));
+                Outcome::Certified(Box::new([sign(0), sign(1)]))
+            }
+            Effect::SelectSource => Outcome::Source,
+            Effect::SelectTarget => Outcome::Target,
+            Effect::Open => {
+                self.opens += 1;
+                Outcome::Opened
+            }
+            Effect::Verify => Outcome::Verified(123),
+            Effect::Retire => Outcome::Retired,
+        })
+    }
+}
