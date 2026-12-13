@@ -270,7 +270,9 @@ where
                 .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
                 .fold(0, |mask, bit| mask | bit);
-            evidence.placement = metadata.placement_context(available).map(Box::new);
+            evidence.placement = metadata
+                .placement_context(available, shard.partition_reports_current())
+                .map(Box::new);
         }
     }
     Ok(evidence)

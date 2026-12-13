@@ -41,6 +41,8 @@ pub mod durable_storage;
 pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
+/// A storage that reads the disk and keeps every change in memory.
+pub mod read_only_storage;
 pub mod superblock;
 #[cfg(test)]
 mod test_process;

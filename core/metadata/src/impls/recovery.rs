@@ -623,47 +623,68 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 }
 
 /// Committed metadata available to offline storage preflight.
-pub struct RecoveryInspection {
+pub struct RecoveryInspection<M> {
     /// Last snapshot on disk, if one has been written.
     pub snapshot: Option<IggySnapshot>,
     /// Change log identity established by the first committed prepare.
     pub log_id: Option<u128>,
+    /// The metadata role that [`recover`] resolves from the same disk.
+    pub restore: MetadataRestore,
+    /// The snapshot state advanced in memory by the prefix [`recover`] replays.
+    pub mux_stm: M,
+    /// The last replayed op, or the snapshot op when replay applied none.
+    pub applied_op: u64,
+    /// Highest durable op above the snapshot within the replay limit.
+    pub last_journaled_op: Option<u64>,
 }
 
-/// Read a stopped replica's checkpoint and WAL without opening recovery writers.
+/// Apply a stopped replica's committed WAL prefix in memory, writing nothing.
 ///
 /// # Errors
-/// Returns the first invalid checkpoint, identity, or local WAL boundary.
-pub async fn inspect_recovery(
+/// Returns the first invalid checkpoint, identity, WAL boundary, cut or replayed prepare.
+pub async fn inspect_recovery<M>(
     data_dir: &Path,
     identity: MetadataRecoveryIdentity,
     journal_slots: usize,
-) -> Result<RecoveryInspection, RecoveryError> {
+    clients_table_max: usize,
+    change_log_capacities: ChangeLogCapacities,
+) -> Result<RecoveryInspection<M>, RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
     let dir = data_dir.join(super::METADATA_DIR);
     let (snapshot, checksum) = load_snapshot(&dir)?;
     let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
     let recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
-    let _restore = check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
+    let mut restore = check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
     verify_checkpoint_pairing(recovered_state.as_ref(), snapshot_op, checksum, &dir)?;
-    if let Some(snapshot) = &snapshot {
-        let table =
-            snapshot
-                .snapshot()
-                .client_table
-                .clone()
-                .ok_or(RecoveryError::RetryProtection(
-                    consensus::ClientTableWireError::EmptyRing,
-                ))?;
-        let _table = ClientTable::from_snapshot(table)?;
-    }
+    let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
+    let (mux_stm, change_log) =
+        restore_state_machine(snapshot.as_ref(), |_| {}, change_log_capacities)?;
 
     let path = dir.join(METADATA_JOURNAL_FILE);
-    let headers = PrepareJournal::inspect(&path, snapshot_op, journal_slots).await?;
+    let journal = PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
     let solo = match &identity {
         MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
         MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
         MetadataRecoveryIdentity::AdmittedLearner(..) => false,
     };
+    // Recovery truncates entries of a view this replica never proved.
+    let proven_below = match journal_history(&journal, recovered_state.as_ref(), solo) {
+        HistoryRecovery::Certified {
+            truncate_from: Some(from),
+            ..
+        } => from,
+        HistoryRecovery::Certified { .. } | HistoryRecovery::Unproven => u64::MAX,
+    };
+    let headers: Vec<PrepareHeader> = journal
+        .iter_headers_from(snapshot_op)
+        .into_iter()
+        .filter(|header| header.op < proven_below)
+        .collect();
     let prefix = replay_prefix(&headers, snapshot_op, solo);
     let local_head = prefix
         .headers
@@ -694,7 +715,38 @@ pub async fn inspect_recovery(
                 .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
                 .map(|header| header.checksum)
         });
-    Ok(RecoveryInspection { snapshot, log_id })
+    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
+        &journal,
+        &prefix,
+        &mut restore,
+        &identity,
+        snapshot_op,
+        &dir,
+    )
+    .await?;
+    let last_journaled_op = headers
+        .last()
+        .map(|header| header.op)
+        .filter(|op| *op > snapshot_op)
+        .map(|op| replay_limit.map_or(op, |limit| op.min(limit)));
+    let applied_op = replay_committed(
+        &journal,
+        headers_to_replay,
+        commit_watermark,
+        &mut client_table,
+        &mux_stm,
+        &change_log,
+    )
+    .await?
+    .unwrap_or(snapshot_op);
+    Ok(RecoveryInspection {
+        snapshot,
+        log_id,
+        restore,
+        mux_stm,
+        applied_op,
+        last_journaled_op,
+    })
 }
 
 /// Recover metadata state from disk.
@@ -963,17 +1015,7 @@ async fn open_journal(
 ) -> Result<(PrepareJournal, HistoryRecovery), RecoveryError> {
     let journal = PrepareJournal::open_with_slots(journal_path, watermark, journal_slots).await?;
 
-    let history = HistoryRecovery::new(recovered_state, solo, |op| {
-        usize::try_from(op)
-            .ok()
-            .and_then(|slot| journal.header(slot))
-            .map(|header| header.checksum)
-    });
-    let history = recovered_state
-        .and_then(|state| state.adopted_view.as_ref())
-        .map_or(history, |adopted| {
-            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
-        });
+    let history = journal_history(&journal, recovered_state, solo);
     if let HistoryRecovery::Certified {
         truncate_from: Some(from),
         ..
@@ -1004,6 +1046,25 @@ async fn open_journal(
         );
     }
     Ok((journal, history))
+}
+
+/// What the WAL of `journal` proves about the log of the recorded view.
+fn journal_history(
+    journal: &PrepareJournal,
+    recovered_state: Option<&VsrState>,
+    solo: bool,
+) -> HistoryRecovery {
+    let history = HistoryRecovery::new(recovered_state, solo, |op| {
+        usize::try_from(op)
+            .ok()
+            .and_then(|slot| journal.header(slot))
+            .map(|header| header.checksum)
+    });
+    recovered_state
+        .and_then(|state| state.adopted_view.as_ref())
+        .map_or(history, |adopted| {
+            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
+        })
 }
 
 /// Drop the entry view of `restore` when the disk proves that this node

@@ -178,7 +178,7 @@ fn given_a_promoted_node_when_placing_new_partitions_should_use_its_admission_ra
     for partition in request.partitions {
         assert!(partition.members.contains(&1), "{:?}", partition.members);
     }
-    let snapshot = metadata.placement_context(15).unwrap();
+    let snapshot = metadata.placement_context(15, true).unwrap();
     assert!(snapshot.is_current(&inner));
     inner.cluster.revision += 1;
     assert!(!snapshot.is_current(&inner));

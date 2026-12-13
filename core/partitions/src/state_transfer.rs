@@ -90,6 +90,7 @@ use std::os::unix::fs::MetadataExt;
 
 mod retry_checkpoints;
 
+pub use retry_checkpoints::inspect_retry_checkpoint;
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;

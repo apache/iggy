@@ -18,12 +18,15 @@
 use crate::shard_allocator::ShardingError;
 use consensus::{ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
+use iggy_common::{ConsumerKind, IggyError};
 use metadata::impls::recovery::RecoveryError;
-use partitions::{PartitionRecoveryError, StoreViewRequest};
+use partitions::{PartitionRecoveryError, SegmentInspectionError, StoreViewRequest};
 use server_common::log::LogError;
+use server_common::sharding::IggyNamespace;
 use shard::ShardCtorError;
 use std::error::Error as _;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -92,6 +95,28 @@ pub enum ServerError {
         expected: iggy_common::StorageIncarnation,
         /// The incarnation read from the local disk.
         found: iggy_common::StorageIncarnation,
+    },
+    /// Committed metadata retired the local disk from its replica slot.
+    #[error(
+        "local storage preflight at {path} found disk {disk} in replica slot {node}, which metadata operation {operation_id} retired from slot {node}: {reason}"
+    )]
+    StoragePreflightDiskRetired {
+        /// The local data directory.
+        path: PathBuf,
+        /// The replica slot under inspection.
+        node: u8,
+        /// The incarnation read from the local disk.
+        disk: iggy_common::StorageIncarnation,
+        /// The metadata operation that retired the disk.
+        operation_id: u64,
+        /// How the operation retired the disk.
+        reason: &'static str,
+    },
+    /// Partition copies assigned to the local replica that boot cannot serve as they are.
+    #[error("local storage preflight refused {refusals}")]
+    StoragePreflightPartitions {
+        /// Every refused copy and why.
+        refusals: PartitionRefusals,
     },
     /// Neither the checkpoint nor the committed WAL supplied a cluster identity.
     #[error(
@@ -1097,6 +1122,140 @@ impl fmt::Display for StorageMarkerText<'_> {
             Some(marker) => write!(formatter, "{:?}", String::from_utf8_lossy(marker)),
             None => formatter.write_str("absent"),
         }
+    }
+}
+
+/// Every partition copy a stopped replica would refuse at boot.
+#[derive(Debug)]
+pub struct PartitionRefusals(pub(crate) Vec<PartitionRefusal>);
+
+/// One partition copy boot cannot serve as it is.
+#[derive(Debug)]
+pub(crate) struct PartitionRefusal {
+    /// The partition.
+    pub namespace: IggyNamespace,
+    /// Its directory.
+    pub path: PathBuf,
+    /// Why.
+    pub reason: RefusalReason,
+}
+
+/// Why a partition copy cannot be served as it is.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefusalReason {
+    /// The record that retires the copy cannot be read.
+    #[error("its retirement fence does not read: {0}")]
+    RetirementFence(Box<ServerError>),
+    /// The record that marks the copy initialized cannot be read.
+    #[error("its initialization record does not read: {0}")]
+    InitializationRecord(io::Error),
+    /// The incarnation the directory records cannot be read.
+    #[error("its created.revision does not read: {0}")]
+    CreatedRevision(io::Error),
+    /// The disk initialized the copy, and its directory is gone.
+    #[error("the expected partition directory is missing")]
+    MissingCopy,
+    /// The directory holds a link, or an entry the inspection cannot read.
+    #[error("its directory does not read without following a link: {0}")]
+    Layout(io::Error),
+    /// An interrupted install cannot be rolled back to its backup.
+    #[error("its interrupted install does not roll back: {0}")]
+    InstallBackup(io::Error),
+    /// The superblock does not verify or names another replica.
+    #[error("{0}")]
+    Superblock(Box<ServerError>),
+    /// The disk initialized the copy, and its prepare WAL has no frontier.
+    #[error("the disk requires history but its prepare WAL has no frontier")]
+    MissingFrontier,
+    /// The prepare WAL does not recover.
+    #[error("its prepare WAL does not recover: {0}")]
+    PrepareWal(io::Error),
+    /// The prepare WAL certifies a view from before the partition was created.
+    #[error("its prepare WAL certifies view {log_view}, below creation view {created_view}")]
+    WalViewBelowCreation {
+        /// The certified view.
+        log_view: u32,
+        /// The view metadata created the partition in.
+        created_view: u32,
+    },
+    /// The receipt checkpoint the WAL names does not restore.
+    #[error("its receipt checkpoint at op {op} does not restore: {source}")]
+    RetryCheckpoint {
+        /// The op the checkpoint covers.
+        op: u64,
+        /// Why.
+        source: io::Error,
+    },
+    /// A recovered command belongs to no state machine of this release.
+    #[error("op {op} is a state machine command of kind {kind}, which this release does not run")]
+    UnsupportedCommand {
+        /// The op.
+        op: u64,
+        /// The kind, or `undecodable`.
+        kind: String,
+    },
+    /// The segments do not recover or do not verify.
+    #[error("{0}")]
+    Segments(SegmentInspectionError),
+    /// The stored offsets do not load.
+    #[error("its stored offsets do not load: {0}")]
+    Offsets(IggyError),
+    /// A stored position lies past every offset the copy minted.
+    #[error(
+        "{kind} {id} stored offset {offset}, and the copy minted only offsets below {frontier}"
+    )]
+    PositionPastFrontier {
+        /// A consumer or a consumer group.
+        kind: ConsumerKind,
+        /// The consumer or group.
+        id: u32,
+        /// The stored offset.
+        offset: u64,
+        /// One past the last offset the copy minted.
+        frontier: u64,
+    },
+    /// A remote segment differs from what the filesystem store holds.
+    #[error("its remote segment {start_offset} does not match the filesystem store: {finding}")]
+    RemoteSegment {
+        /// The segment.
+        start_offset: u64,
+        /// What the store holds instead.
+        finding: String,
+    },
+}
+
+impl fmt::Display for PartitionRefusals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} partition copies that boot cannot serve as they are:",
+            self.0.len()
+        )?;
+        for refusal in &self.0 {
+            write!(
+                f,
+                "\n  {} in {}: {}",
+                PartitionCopy(refusal.namespace),
+                refusal.path.display(),
+                refusal.reason
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A partition copy named for an operator.
+pub(crate) struct PartitionCopy(pub(crate) IggyNamespace);
+
+impl fmt::Display for PartitionCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "stream {} topic {} partition {}",
+            self.0.stream_id(),
+            self.0.topic_id(),
+            self.0.partition_id()
+        )
     }
 }
 

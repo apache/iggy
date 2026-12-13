@@ -111,7 +111,8 @@ where
             .filter(|peer| peer.ready && peer.reachability == PeerReachability::Reachable)
             .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
             .fold(0, |mask, bit| mask | bit);
-        let Some(context) = metadata.placement_context(available) else {
+        let Some(context) = metadata.placement_context(available, self.partition_reports_current())
+        else {
             return;
         };
         let mut coordinator = self.placement_coordinator.borrow_mut();

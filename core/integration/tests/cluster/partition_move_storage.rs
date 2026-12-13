@@ -1050,13 +1050,10 @@ async fn restart_three_voter_cluster(preflight: bool) {
     write_checkpoint_and_tail(&harness, &old).await;
     drop(old);
     harness.stop_all_at_once().await.unwrap();
-    check_stopped_voters(
-        &harness,
-        preflight.then(|| Path::new(&new_build.executable)),
-    );
     for slot in 0..harness.cluster_size() {
         new_build.select(harness.node_mut(slot));
     }
+    check_stopped_voters(&harness, preflight.then_some(&new_build));
     harness.start().await.expect("reopen the stopped cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         new_build.assert_running(node, slot);
@@ -1092,6 +1089,24 @@ async fn restart_three_voter_cluster(preflight: bool) {
     );
 }
 
+/// A fourth roster entry that only the target configuration lists.
+#[cfg(target_os = "linux")]
+pub(super) fn extra_static_voter() -> HashMap<String, String> {
+    [
+        ("NAME", "node-3"),
+        ("IP", "127.0.0.1"),
+        ("REPLICA_ID", "3"),
+        ("PORTS_TCP", "1"),
+        ("PORTS_TCP_REPLICA", "2"),
+        ("PORTS_HTTP", "3"),
+        ("PORTS_QUIC", "4"),
+        ("PORTS_WEBSOCKET", "5"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (format!("IGGY_CLUSTER_NODES_3_{key}"), value.to_owned()))
+    .collect()
+}
+
 #[cfg(target_os = "linux")]
 async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
     for index in 0..140 {
@@ -1120,11 +1135,19 @@ async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
 }
 
 #[cfg(target_os = "linux")]
-fn check_stopped_voters(harness: &TestHarness, preflight: Option<&Path>) {
+fn check_stopped_voters(harness: &TestHarness, preflight: Option<&ServerBuild>) {
     for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
-        if let Some(executable) = preflight {
-            let output = node.storage_preflight(executable, slot).unwrap();
+        if let Some(build) = preflight {
+            let refused = build.storage_preflight(node, slot, &extra_static_voter());
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                !refused.status.success()
+                    && diagnostic.contains("superblock replica_count in ")
+                    && diagnostic.contains(" is 3 but this replica is configured with 4"),
+                "replica {slot} must refuse a target roster it did not form with: {diagnostic}"
+            );
+            let output = build.storage_preflight(node, slot, &HashMap::new());
             assert!(
                 output.status.success(),
                 "replica {slot}: {}",

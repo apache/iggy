@@ -45,6 +45,8 @@ mod iggy_index_reader;
 mod iggy_index_writer;
 mod iggy_partition;
 mod iggy_partitions;
+/// Read-only checks of one partition copy, for a stopped replica.
+pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
@@ -252,8 +254,9 @@ pub use partition_storage::{
 pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult};
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
-    holds_neither_chain_nor_log, load_long_term_segments, load_persisted_segments,
+    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
+    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
+    inspect_segments, load_long_term_segments, load_persisted_segments,
     load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
     read_gap_start,
 };

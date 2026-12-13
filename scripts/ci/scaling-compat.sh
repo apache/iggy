@@ -280,13 +280,6 @@ candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]
 test -n "$candidate_wire"
 report "Candidate: $candidate_version, replica wire revision $candidate_wire"
 
-export AUDIT_OLD_SERVER="$history/10/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/10/core/server/config.toml"
-export AUDIT_NEW_SERVER="$history/12/iggy-server"
-export AUDIT_NEW_CONFIG="$scratch/12/core/server/config.toml"
-candidate_case 'Authenticated historical replica links' "$links"
-candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
-
 launcher="$scratch/old-server"
 cat >"$launcher" <<'LAUNCHER'
 #!/bin/sh
@@ -295,68 +288,89 @@ exec "$AUDIT_OLD_SERVER" "$@"
 LAUNCHER
 chmod +x "$launcher"
 
-export AUDIT_OLD_SERVER="$history/8/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/8/core/server/config.toml"
+# Every case names both builds, so reordering cases cannot change a pair.
+select_build() {
+  local side="$1" build="$2" server config revision
+  if [[ "$build" == candidate || "$build" == candidate-copy ]]; then
+    server="$candidate_target/iggy-server"
+    if [[ "$build" == candidate-copy ]]; then
+      server="$candidate_target/iggy-server-copy"
+    fi
+    config="$repo/core/server/config.toml"
+    revision="$candidate_wire"
+  else
+    server="$history/$build/iggy-server"
+    config="$scratch/$build/core/server/config.toml"
+    revision="$build"
+  fi
+  export "AUDIT_${side}_SERVER=$server" "AUDIT_${side}_CONFIG=$config" "AUDIT_${side}_REVISION=$revision"
+}
+
+use_pair() {
+  select_build OLD "$1"
+  select_build NEW "$2"
+}
+
+use_pair 10 12
+candidate_case 'Revision 10 and 12 authenticated replica links' "$links"
+use_pair 10 12
+candidate_case 'Revision 10 to 12 three-voter restart' "$voters"
+use_pair 8 12
 candidate_case 'Revision 8 to 12 bound-learner restart' "$learner"
 
 use_baseline 10 seed-10
+use_pair 10 candidate
 candidate_case 'Revision 10 to candidate forward readback' "$readback"
 candidate_case 'Read-only storage preflight' "$preflight"
-export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
-export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
+use_pair 8 candidate
 candidate_case 'Revision 8 to candidate bound-learner restart' "$learner"
+use_pair 8 candidate
 candidate_case 'Revision 8 to candidate checkpointed learner restart' "$checkpointed_learner"
+use_pair 8 candidate
 candidate_case 'Revision 8 to candidate cancelled and expired grants' "$refused_grants"
-export AUDIT_NEW_SERVER="$history/12/iggy-server"
-export AUDIT_NEW_CONFIG="$scratch/12/core/server/config.toml"
+use_pair 8 12
 candidate_case 'Revision 12 origin move with revision 8 shadow' "$fixed_geo"
+use_pair 8 12
 candidate_case 'Revision 8 shadow first adopting a grown revision 12 topic' "$first_geo"
+use_pair 8 12
 candidate_case 'Revision 8 existing shadow staying at its original partition count' "$existing_geo"
-export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
-export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
-export AUDIT_OLD_SERVER="$history/10/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/10/core/server/config.toml"
+use_pair 10 candidate
 candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
 
-export AUDIT_OLD_SERVER="$history/12/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
+use_pair 12 candidate
 candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
   'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
+use_pair 12 candidate
 candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
+use_pair 12 candidate
 candidate_case 'Revision 12 to candidate returning retired disk' "$retired"
-export AUDIT_NEW_SERVER="$AUDIT_OLD_SERVER"
-export AUDIT_NEW_CONFIG="$AUDIT_OLD_CONFIG"
+use_pair 12 12
 candidate_case 'Revision 12 same-build interrupted partition move' "$cut"
-export AUDIT_OLD_SERVER="$candidate_target/iggy-server"
-export AUDIT_OLD_CONFIG="$repo/core/server/config.toml"
+use_pair candidate 12
 candidate_case 'Candidate shadow follows revision 12 origin growth' "$growth_geo"
 
-export AUDIT_OLD_SERVER="$history/12/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/12/core/server/config.toml"
-export AUDIT_NEW_SERVER="$candidate_target/iggy-server"
-export AUDIT_NEW_CONFIG="$repo/core/server/config.toml"
-AUDIT_OLD_REVISION=12 AUDIT_NEW_REVISION="$candidate_wire" \
-  candidate_case 'Authenticated revision 12 and candidate replica links' "$links"
-export AUDIT_OLD_SERVER="$history/15/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/15/core/server/config.toml"
-AUDIT_OLD_REVISION=15 AUDIT_NEW_REVISION="$candidate_wire" \
-  candidate_case 'Authenticated revision 15 and candidate replica links' "$links"
-export AUDIT_OLD_SERVER="$history/14/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/14/core/server/config.toml"
-AUDIT_OLD_REVISION=14 AUDIT_NEW_REVISION="$candidate_wire" \
-  candidate_case 'Authenticated revision 14 and candidate replica links' "$links"
-export AUDIT_OLD_SERVER="$history/13/iggy-server"
-export AUDIT_OLD_CONFIG="$scratch/13/core/server/config.toml"
+use_pair 12 candidate
+candidate_case 'Revision 12 and candidate authenticated replica links' "$links"
+use_pair 15 candidate
+candidate_case 'Revision 15 and candidate authenticated replica links' "$links"
+use_pair 14 candidate
+candidate_case 'Revision 14 and candidate authenticated replica links' "$links"
+use_pair 13 candidate
 candidate_case 'Revision 13 shadow follows candidate origin growth' "$growth_geo"
+use_pair 13 candidate
 candidate_case 'Candidate origin move with revision 13 shadow' "$fixed_geo"
+use_pair 13 candidate
 candidate_case 'Revision 13 shadow first adopting a grown candidate topic' "$first_geo"
-AUDIT_OLD_REVISION=13 AUDIT_NEW_REVISION="$candidate_wire" \
-  candidate_case 'Authenticated previous-release and candidate replica links' "$links"
+use_pair 13 candidate
+candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
 wait_for_cases
+use_pair 13 candidate
 serial_case 'Revision 13 reopens candidate source-level writes' "$repo" "$candidate_target" \
   "$activation::given_candidate_source_level_writes_when_the_previous_build_reopens_should_keep_the_acknowledged_history"
+use_pair 13 candidate
 serial_case 'Revision 13 refuses the activated candidate snapshot floor' "$repo" "$candidate_target" \
   "$activation::given_an_activated_candidate_checkpoint_when_the_previous_build_reopens_should_refuse_the_snapshot_floor"
+use_pair 13 candidate
 for case in \
   given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply \
   given_a_revoked_manager_when_retrying_the_original_activation_should_refuse_status_and_retry \

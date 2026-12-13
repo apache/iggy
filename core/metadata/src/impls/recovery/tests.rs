@@ -56,6 +56,7 @@ use tempfile::tempdir;
 use crate::MuxStateMachine;
 
 mod create_topic_receipts;
+mod inspection;
 mod reports;
 
 type TestStm = MuxStateMachine<()>;
@@ -283,78 +284,6 @@ async fn recover_snapshot_only() {
         Some(42)
     );
     assert_eq!(recovered.last_applied_op, None);
-}
-
-#[compio::test]
-async fn given_a_journal_only_identity_when_preflighting_should_read_the_committed_first_checksum()
-{
-    let dir = tempdir().unwrap();
-    let metadata_dir = dir.path().join("metadata");
-    std::fs::create_dir(&metadata_dir).unwrap();
-    let path = metadata_dir.join(METADATA_JOURNAL_FILE);
-    let first = make_chained_prepare(1, 0, 0);
-    let checksum = first.header().checksum;
-    let journal = PrepareJournal::open(&path, 0).await.unwrap();
-    journal.append(first).await.unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
-    let solo = inspect_recovery(dir.path(), SOLO.into(), slots)
-        .await
-        .unwrap();
-    assert!(solo.snapshot.is_none());
-    assert_eq!(solo.log_id, Some(checksum));
-    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-        .await
-        .unwrap();
-    assert_eq!(clustered.log_id, None);
-    let journal = PrepareJournal::open(&path, 0).await.unwrap();
-    journal
-        .append(make_chained_prepare(2, 1, checksum))
-        .await
-        .unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let clustered = inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-        .await
-        .unwrap();
-    assert_eq!(clustered.log_id, Some(checksum));
-}
-
-#[compio::test]
-async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
- {
-    let dir = tempdir().unwrap();
-    let metadata_dir = dir.path().join("metadata");
-    std::fs::create_dir(&metadata_dir).unwrap();
-    let wal = metadata_dir.join(METADATA_JOURNAL_FILE);
-    let journal = PrepareJournal::open(&wal, 0).await.unwrap();
-    journal.append(make_prepare(1, 32)).await.unwrap();
-    journal.storage_ref().fsync().await.unwrap();
-    drop(journal);
-    let before = std::fs::read(&wal).unwrap();
-    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-    let mut state = vsr_state_with_checkpoint(0, 0);
-    state.commit_max = 1;
-    superblock.write(&state.to_bytes()).await.unwrap();
-    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
-    assert!(
-        inspect_recovery(dir.path(), CLUSTERED.into(), slots)
-            .await
-            .unwrap()
-            .snapshot
-            .is_none()
-    );
-
-    state.commit_max = 2;
-    superblock.write(&state.to_bytes()).await.unwrap();
-    drop(superblock);
-    let result = inspect_recovery(dir.path(), CLUSTERED.into(), slots).await;
-    assert!(
-        matches!(result, Err(RecoveryError::Journal(JournalError::Io(ref error)))
-        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("through op 2"))
-    );
-    assert_eq!(std::fs::read(wal).unwrap(), before);
 }
 
 #[compio::test]

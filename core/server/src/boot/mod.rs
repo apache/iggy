@@ -31,6 +31,7 @@ mod listeners;
 mod memory;
 /// Shard 0's driver of the local steps of a metadata voter transition.
 pub mod metadata_transition;
+mod partition_preflight;
 mod recovery;
 mod storage_preflight;
 #[cfg(feature = "systemd")]

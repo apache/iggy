@@ -220,7 +220,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
 
 /// Refuse a stored topic that still asks for the removed `enforce_fsync`
 /// option.
-fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
     #[expect(
         clippy::expect_used,
         reason = "a header key parses when it has 1 to 255 bytes, and `enforce_fsync` has 13"
@@ -821,7 +821,7 @@ fn defer_or_refuse_stream_key(
 
 /// A topic whose critical options this build cannot read is never served, the
 /// way unreadable stream state refuses boot.
-fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
+pub(super) fn refuse_unreadable_topics(streams: &Streams) -> Result<(), ServerError> {
     let unreadable = streams.read(|inner| {
         inner.items.iter().find_map(|(_, stream)| {
             stream.topics.iter().find_map(|(topic_id, topic)| {

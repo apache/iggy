@@ -369,10 +369,14 @@ where
 
     /// What the placement coordinator plans with: the nodes of `available`,
     /// the rack of every node, the partitions each leads at its observed
-    /// view and the node the metadata view names primary. `None` without a
-    /// consensus.
+    /// view, the node the metadata view names primary and whether the
+    /// partition reports are current. `None` without a consensus.
     #[must_use]
-    pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
+    pub fn placement_context(
+        &self,
+        available: u32,
+        reports_current: bool,
+    ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
         let streams = self.mux_stm.streams();
         let mut placement = self.placement.borrow_mut();
@@ -388,6 +392,7 @@ where
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
                 revisions: (inner.revision, inner.cluster.revision),
+                reports_current,
             })
         })
     }
