@@ -32,13 +32,13 @@ under the License.
         <PackageVersion Include="Moq" Version="4.21.0" />
         <PackageVersion Include="Shouldly" Version="4.3.0" />
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
-        <PackageVersion Include="System.Text.Json" Version="10.0.16" />
+        <PackageVersion Include="System.Text.Json" Version="11.0.0" />
         <PackageVersion Include="Testcontainers" Version="4.17.0" />
-        <PackageVersion Include="TUnit" Version="1.90.2" />
-        <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1">
+        <PackageVersion Include="TUnit" Version="1.90.6" />
+        <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageVersion>
-        <PackageVersion Include="xunit.v3.mtp-v2" Version="4.0.3" />
+        <PackageVersion Include="xunit.v3.mtp-v2" Version="4.0.4" />
     </ItemGroup>
 </Project>
