@@ -49,6 +49,7 @@ use crate::protocol::bounds_guard::{
 };
 use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
     delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
@@ -323,6 +324,11 @@ pub struct GatewayState {
     pub bridge: Option<Arc<IggyBridge>>,
     /// The largest request frame that a connection accepts, in bytes. Sizes the Produce memory cap.
     pub max_frame_size: usize,
+    /// Topics one `CreateTopics`, `CreatePartitions`, `DeleteTopics`, `DescribeConfigs`,
+    /// `AlterConfigs` or `IncrementalAlterConfigs` request can name. A repeated name counts once,
+    /// except in `DeleteTopics`, and `DescribeConfigs` also counts each broker resource. A larger
+    /// request answers `POLICY_VIOLATION` (44) for every resource and changes nothing.
+    pub max_topics_per_admin_request: usize,
     /// Shared across every connection this gateway serves: a producer id has to be unique for
     /// the process, not for the connection that asked for it.
     pub producer_ids: ProducerIdAllocator,
@@ -427,6 +433,7 @@ impl GatewayState {
         Self {
             bridge,
             max_frame_size,
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             producer_ids: ProducerIdAllocator::new(instance_id),
             produce_memory: Arc::new(Semaphore::new(produce_memory_capacity(max_frame_size))),
             produce_large: Arc::new(Semaphore::new(PRODUCE_LARGE)),
@@ -528,6 +535,15 @@ impl GatewayState {
     #[must_use]
     pub fn with_node_id(mut self, node_id: u16) -> Self {
         self.node_id = i32::from(node_id);
+        self
+    }
+
+    /// Lets one admin request name up to `max_topics` topics, in place of the default 100.
+    /// `GatewayConfig::check_limits` keeps the value of a gateway from 1 to
+    /// `MAX_REQUEST_ELEMENTS`.
+    #[must_use]
+    pub const fn with_max_topics_per_admin_request(mut self, max_topics: usize) -> Self {
+        self.max_topics_per_admin_request = max_topics;
         self
     }
 
