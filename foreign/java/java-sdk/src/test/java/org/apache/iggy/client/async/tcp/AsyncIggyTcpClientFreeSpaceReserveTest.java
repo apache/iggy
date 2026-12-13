@@ -37,6 +37,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
@@ -57,10 +58,12 @@ class AsyncIggyTcpClientFreeSpaceReserveTest {
     private static final int GET_PARTITION_ROUTE_CODE = 105;
     private static final int OPERATION_SEND_MESSAGES = 160;
     private static final int FREE_SPACE_RESERVE_REACHED = IggyErrorCode.FREE_SPACE_RESERVE_REACHED.getCode();
+    private static final int TRANSIENT_NOT_ACCEPTED = IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode();
+    private static final int ACCEPTED = 0;
 
     @Test
     void shouldResendToTheSamePrimaryUntilItHasRoom() throws Exception {
-        assertSends(2, (client, sends, routes) -> {
+        assertSends(send -> send <= 2 ? FREE_SPACE_RESERVE_REACHED : ACCEPTED, (client, sends, routes) -> {
             send(client).get(5, TimeUnit.SECONDS);
 
             assertThat(sends).hasSize(3);
@@ -73,7 +76,7 @@ class AsyncIggyTcpClientFreeSpaceReserveTest {
 
     @Test
     void shouldEndWithTheRefusalAtTheDeadline() throws Exception {
-        assertSends(Integer.MAX_VALUE, (client, sends, routes) -> {
+        assertSends(send -> FREE_SPACE_RESERVE_REACHED, (client, sends, routes) -> {
             assertServerError(send(client), FREE_SPACE_RESERVE_REACHED);
 
             assertThat(sends).hasSizeGreaterThan(1);
@@ -84,8 +87,22 @@ class AsyncIggyTcpClientFreeSpaceReserveTest {
         });
     }
 
-    /** Runs {@code scenario} against a node whose partition primary refuses the first {@code refusals} sends. */
-    private static void assertSends(int refusals, Scenario scenario) throws Exception {
+    /** The refusal that came last decides, and the primary no longer said that it lacks room. */
+    @Test
+    void shouldEndWithALaterRefusalOfAnotherKindAtTheDeadline() throws Exception {
+        assertSends(
+                send -> send == 1 ? FREE_SPACE_RESERVE_REACHED : TRANSIENT_NOT_ACCEPTED, (client, sends, routes) -> {
+                    assertServerError(send(client), TRANSIENT_NOT_ACCEPTED);
+
+                    assertThat(sends).hasSizeGreaterThan(1);
+                });
+    }
+
+    /**
+     * Runs {@code scenario} against a node whose partition primary answers the n-th send, counted from 1, with the
+     * error {@code answers} gives for n, or accepts it when that is {@link #ACCEPTED}.
+     */
+    private static void assertSends(IntUnaryOperator answers, Scenario scenario) throws Exception {
         try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             List<Request> sends = new CopyOnWriteArrayList<>();
             AtomicInteger routes = new AtomicInteger();
@@ -102,9 +119,10 @@ class AsyncIggyTcpClientFreeSpaceReserveTest {
                 }
                 if (request.operation() == OPERATION_SEND_MESSAGES) {
                     sends.add(request);
-                    return sends.size() <= refusals
-                            ? Response.error(OPERATION_SEND_MESSAGES, FREE_SPACE_RESERVE_REACHED)
-                            : Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER);
+                    int answer = answers.applyAsInt(sends.size());
+                    return answer == ACCEPTED
+                            ? Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER)
+                            : Response.error(OPERATION_SEND_MESSAGES, answer);
                 }
                 throw new IllegalStateException("Unexpected request: " + request);
             });
