@@ -138,6 +138,10 @@ wire_code_enum! {
         MetadataMembership = 16,
         /// Activation of a release behavior level.
         ReleaseActivation = 18,
+        /// Export of this cluster's application state to an independent cluster.
+        MigrationExport = 19,
+        /// Import of an independent cluster's application state into this cluster.
+        MigrationImport = 20,
     }
 }
 
@@ -224,6 +228,20 @@ wire_code_enum! {
         RemoveMetadataVoter = 17,
         /// Begin activating a release behavior level.
         ActivateRelease = 18,
+        /// Freeze the catalog and begin exporting to an independent cluster.
+        BeginMigration = 19,
+        /// Close application admission and seal every frozen partition.
+        SealMigration = 20,
+        /// Commit the grant or the abort of an export.
+        DecideMigration = 21,
+        /// Open a closed import of an independent cluster's state.
+        BeginImport = 22,
+        /// Record the target root of a closed import.
+        PrepareImport = 23,
+        /// Open a prepared import to application traffic.
+        OpenImport = 24,
+        /// Install one step of the catalog of a closed import.
+        ImportCatalog = 25,
     }
 }
 
@@ -310,6 +328,38 @@ wire_code_enum! {
         Removed = 1,
         /// A live assessment, valid for the observation it names.
         Assessed = 2,
+    }
+}
+
+wire_code_enum! {
+    /// Where a migration export or import stands.
+    WireMigrationPhase {
+        /// Code 1: the catalog is frozen and application traffic continues.
+        Capturing = 1,
+        /// Code 2: application admission is closed and the partitions are sealing.
+        Sealing = 2,
+        /// Code 3: every frozen partition reported a durable seal.
+        Sealed = 3,
+        /// Code 4: the destination received authority.
+        Granted = 4,
+        /// Code 5: the export is aborted and the partitions are unsealing.
+        Aborting = 5,
+        /// Code 6: every frozen partition unsealed after the abort.
+        Aborted = 6,
+        /// Code 16: an import is installing state, closed to applications.
+        Closed = 16,
+        /// Code 17: the import recorded its target root.
+        Prepared = 17,
+        /// Code 18: the import opened to applications.
+        Opened = 18,
+    }
+}
+
+impl WireClusterOperationKind {
+    /// Whether the operation is a migration export or import.
+    #[must_use]
+    pub const fn is_migration(self) -> bool {
+        matches!(self, Self::MigrationExport | Self::MigrationImport)
     }
 }
 
@@ -525,6 +575,11 @@ mod tests {
         );
         assert!(WireClusterOperationKind::from_code(15).is_err());
         assert!(WireClusterOperationKind::from_code(17).is_err());
+        assert_eq!(
+            WireClusterOperationKind::from_code(20).expect("a migration import"),
+            WireClusterOperationKind::MigrationImport
+        );
+        assert!(WireClusterOperationKind::from_code(21).is_err());
         assert!(WireClusterOperationState::from_code(5).is_err());
         assert!(WireClusterOperationState::from_code(11).is_err());
         assert!(WireClusterBlocker::from_code(3).is_err());
@@ -535,6 +590,15 @@ mod tests {
         assert!(WireClusterBlocker::from_code(21).is_err());
         assert!(WireClusterActionKind::from_code(4).is_err());
         assert!(WireClusterActionKind::from_code(12).is_err());
+        assert_eq!(
+            WireClusterActionKind::from_code(24).expect("an import opening"),
+            WireClusterActionKind::OpenImport
+        );
+        assert_eq!(
+            WireClusterActionKind::from_code(25).expect("an imported catalog step"),
+            WireClusterActionKind::ImportCatalog
+        );
+        assert!(WireClusterActionKind::from_code(26).is_err());
         assert!(WireClusterTransitionKind::from_code(0).is_err());
         assert!(WireClusterTransitionKind::from_code(7).is_err());
         assert!(WireClusterTransitionKind::from_code(9).is_err());
@@ -543,6 +607,13 @@ mod tests {
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());
         assert!(WireNodeStopKind::from_code(3).is_err());
+        assert!(WireMigrationPhase::from_code(0).is_err());
+        assert!(WireMigrationPhase::from_code(7).is_err());
+        assert_eq!(
+            WireMigrationPhase::from_code(18).expect("an opened import"),
+            WireMigrationPhase::Opened
+        );
+        assert!(WireMigrationPhase::from_code(19).is_err());
     }
 
     #[test]

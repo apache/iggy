@@ -18,28 +18,32 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
-    ActivateRelease, AdmitClusterNode, BinaryClient, CancelClusterOperation, ClusterClient,
-    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
-    ClusterOperationSelector, EvacuateClusterNode, IggyError, MaintainClusterNode,
-    MoveClusterPartition, PageQuery, PromoteMetadataVoters, RedistributeClusterNodes,
-    RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, AttestMigration, BeginImport, BeginMigration, BinaryClient,
+    CancelClusterOperation, ClusterClient, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterNodeId, ClusterOperation, ClusterOperationSelector, DecideMigration,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
+    MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
-    GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_CLUSTER_OPERATION_CODE, MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
+    ATTEST_MIGRATION_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
+    GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, MANAGE_CLUSTER_CODE,
+    RETIRE_GEO_ORIGIN_CODE,
 };
 use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::requests::cluster::{
-    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+    AttestMigrationRequest, GetClusterMembersRequest, GetClusterOperationRequest,
+    ManageClusterRequest,
 };
 use iggy_binary_protocol::requests::system::{
     GetClusterIdentityRequest, GetClusterMetadataRequest, RetireGeoOriginRequest,
 };
 use iggy_binary_protocol::responses::cluster::{
     ClusterMembersResponse, ClusterOperationResponse, ManageClusterResponse,
+    MigrationAttestationResponse,
 };
 use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
@@ -193,6 +197,60 @@ impl<B: BinaryClient> ClusterClient for B {
     ) -> Result<ClusterMutation, IggyError> {
         fail_if_not_authenticated(self).await?;
         manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn begin_migration(
+        &self,
+        request: &BeginMigration,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn seal_migration(&self, request: &SealMigration) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn decide_migration(
+        &self,
+        request: &DecideMigration,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn begin_import(&self, request: &BeginImport) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn prepare_import(&self, request: &PrepareImport) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn open_import(&self, request: &OpenImport) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn attest_migration(
+        &self,
+        node_id: ClusterNodeId,
+        request: &AttestMigration,
+    ) -> Result<MigrationAttestation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let response = self
+            .send_raw_to_replica(
+                ATTEST_MIGRATION_CODE,
+                AttestMigrationRequest::from(request).to_bytes(),
+                u8::from(node_id),
+            )
+            .await?;
+        MigrationAttestation::try_from(super::decode_response::<MigrationAttestationResponse>(
+            &response,
+        )?)
     }
 }
 

@@ -85,4 +85,6 @@ internal static class CommandCodes
     internal const int GET_CLUSTER_MEMBERS_CODE = 700;
     internal const int GET_CLUSTER_OPERATION_CODE = 701;
     internal const int MANAGE_CLUSTER_CODE = 702;
+    internal const int ATTEST_MIGRATION_CODE = 703;
+    internal const int IMPORT_PARTITION_CODE = 704;
 }

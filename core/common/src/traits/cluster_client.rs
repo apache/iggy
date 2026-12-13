@@ -16,10 +16,12 @@
 // under the License.
 
 use crate::{
-    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterIdentity, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, AttestMigration, BeginImport, BeginMigration,
+    CancelClusterOperation, ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterNodeId, ClusterOperation, ClusterOperationSelector, DecideMigration,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
+    MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use async_trait::async_trait;
 
@@ -147,4 +149,30 @@ pub trait ClusterClient {
         &self,
         request: &RemoveMetadataVoter,
     ) -> Result<ClusterMutation, IggyError>;
+    /// Start exporting this cluster to another one. The catalog freezes at once
+    /// and idempotent producer batches are refused until the export ends.
+    async fn begin_migration(&self, request: &BeginMigration)
+    -> Result<ClusterMutation, IggyError>;
+    /// Seal every partition of an export. Application writes stop on every node.
+    async fn seal_migration(&self, request: &SealMigration) -> Result<ClusterMutation, IggyError>;
+    /// Grant a sealed export to its target, or abort it and unseal every partition.
+    async fn decide_migration(
+        &self,
+        request: &DecideMigration,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Close an empty cluster to every user but root, ready to import.
+    async fn begin_import(&self, request: &BeginImport) -> Result<ClusterMutation, IggyError>;
+    /// Record that an import holds the whole manifest of its source.
+    async fn prepare_import(&self, request: &PrepareImport) -> Result<ClusterMutation, IggyError>;
+    /// Open a prepared import to every user.
+    async fn open_import(&self, request: &OpenImport) -> Result<ClusterMutation, IggyError>;
+    /// Ask the node `node_id` for its keyed attestation of an export decision.
+    /// Each voter answers for itself and the request is never forwarded. Over
+    /// HTTP the connected node answers, and a reply from another node returns
+    /// [`IggyError::InvalidIdentifier`].
+    async fn attest_migration(
+        &self,
+        node_id: ClusterNodeId,
+        request: &AttestMigration,
+    ) -> Result<MigrationAttestation, IggyError>;
 }

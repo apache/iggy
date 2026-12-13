@@ -71,6 +71,8 @@ class ProtocolParityTest {
             Map.entry(CommandCode.System.GET_CLUSTER_MEMBERS, "GET_CLUSTER_MEMBERS_CODE"),
             Map.entry(CommandCode.System.GET_CLUSTER_OPERATION, "GET_CLUSTER_OPERATION_CODE"),
             Map.entry(CommandCode.System.MANAGE_CLUSTER, "MANAGE_CLUSTER_CODE"),
+            Map.entry(CommandCode.System.ATTEST_MIGRATION, "ATTEST_MIGRATION_CODE"),
+            Map.entry(CommandCode.System.IMPORT_PARTITION, "IMPORT_PARTITION_CODE"),
             Map.entry(CommandCode.System.GET_ME, "GET_ME_CODE"),
             Map.entry(CommandCode.System.GET_CLIENT, "GET_CLIENT_CODE"),
             Map.entry(CommandCode.System.GET_ALL_CLIENTS, "GET_CLIENTS_CODE"),

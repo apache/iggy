@@ -364,8 +364,15 @@ impl ClusterState {
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => 0,
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => 0,
         };
         if self
             .active_placements()
@@ -511,10 +518,15 @@ impl ClusterState {
             | WireClusterAction::CancelAdmission { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
+            | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::SealMigration { .. }
+            | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::BeginImport { .. }
+            | WireClusterAction::PrepareImport { .. }
+            | WireClusterAction::OpenImport { .. }
             | WireClusterAction::PromoteMetadataVoters(_)
-            | WireClusterAction::RemoveMetadataVoter { .. } => {
-                Err(ManageClusterResult::InvalidCommand)
-            }
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ImportCatalog(_) => Err(ManageClusterResult::InvalidCommand),
         }
     }
 

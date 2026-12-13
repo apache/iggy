@@ -623,6 +623,9 @@ where
     if manage.request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
+    if manage.action.is_migration() {
+        return Err(IggyError::FeatureUnavailable);
+    }
     if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
         let users = shard.plane.metadata().mux_stm.users();
         if !user_id.is_some_and(|user_id| {
@@ -1035,6 +1038,35 @@ mod tests {
             request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
         )?;
         Ok(ManageClusterRequest::decode_from(request_body(&bounded)).unwrap())
+    }
+
+    #[test]
+    fn given_a_migration_action_when_bounding_should_refuse_before_replication() {
+        let cluster = joining_cluster(true);
+        for action in [
+            WireClusterAction::BeginMigration {
+                migration_id: 1,
+                generation: 1,
+                target_cluster: 2,
+            },
+            WireClusterAction::BeginImport {
+                migration_id: 1,
+                generation: 1,
+                source_cluster: 3,
+                manifest: [1; 32],
+                verification_key: [2; 32],
+            },
+        ] {
+            let request = ManageClusterRequest {
+                request_id: 10,
+                expected_revision: 0,
+                action,
+            };
+            assert_eq!(
+                bound(DEFAULT_ROOT_USER_ID, &cluster, &request),
+                Err(IggyError::FeatureUnavailable)
+            );
+        }
     }
 
     #[test]

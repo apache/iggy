@@ -186,6 +186,10 @@ pub const GET_CLUSTER_MEMBERS_CODE: u32 = 700;
 pub const GET_CLUSTER_OPERATION_CODE: u32 = 701;
 /// Admits a node to the cluster or cancels an admission. Replicated.
 pub const MANAGE_CLUSTER_CODE: u32 = 702;
+/// The receiving node attests an export decision it applied.
+pub const ATTEST_MIGRATION_CODE: u32 = 703;
+/// One step of a migration import for one partition, from root only.
+pub const IMPORT_PARTITION_CODE: u32 = 704;
 
 /// Lookup the human-readable name for a command code.
 ///
@@ -266,6 +270,8 @@ mod tests {
         GET_CLUSTER_MEMBERS_CODE,
         GET_CLUSTER_OPERATION_CODE,
         MANAGE_CLUSTER_CODE,
+        ATTEST_MIGRATION_CODE,
+        IMPORT_PARTITION_CODE,
     ];
 
     #[test]

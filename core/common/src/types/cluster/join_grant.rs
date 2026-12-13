@@ -171,7 +171,7 @@ impl<'de> Deserialize<'de> for JoinGrantVerifier {
     }
 }
 
-fn parse_hex(text: &str, bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Result<(), IggyError> {
+pub fn parse_hex(text: &str, bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Result<(), IggyError> {
     if text.len() != 2 * JOIN_GRANT_VERIFIER_SIZE {
         return Err(IggyError::InvalidFormat);
     }

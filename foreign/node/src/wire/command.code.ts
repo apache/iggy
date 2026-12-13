@@ -84,6 +84,8 @@ export const COMMAND_CODE = {
   GetClusterMembers: 700,
   GetClusterOperation: 701,
   ManageCluster: 702,
+  AttestMigration: 703,
+  ImportPartition: 704,
 };
 
 const reverseCommandCodeMap = reverseRecord(COMMAND_CODE);

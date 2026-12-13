@@ -64,6 +64,8 @@ public enum ClusterObserverRole : byte
 /// <summary>What a cluster operation does.</summary>
 public enum ClusterOperationKind : byte
 {
+    /// <summary>A kind this SDK does not define, such as a migration export or import read over HTTP.</summary>
+    Unknown = 0,
     /// <summary>Admission of a new node, started by a ManageCluster AdmitNode action.</summary>
     Admission = 1,
     /// <summary>Move one partition to a new voter set.</summary>

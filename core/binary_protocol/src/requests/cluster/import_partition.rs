@@ -1,0 +1,549 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::WireError;
+use crate::codec::{
+    WireDecode, WireEncode, bounded_capacity, read_bytes, read_u8, read_u32_le, read_u64_le,
+    read_u128_le,
+};
+use bytes::{BufMut, Bytes, BytesMut};
+
+/// The most messages one request carries.
+pub const MAX_IMPORT_REQUEST_MESSAGES: usize = 65_536;
+/// The most stored offsets of one kind one request or reply carries.
+pub const MAX_IMPORT_OFFSETS: usize = 1 << 20;
+
+const HEAD_SIZE: usize = 8 + 8 + 4 + 4 + 4 + 1;
+const MESSAGES_KIND: u8 = 1;
+const OFFSETS_KIND: u8 = 2;
+const READ_OFFSETS_KIND: u8 = 3;
+const READ_GROUP_COUNTER_KIND: u8 = 4;
+const READ_END_KIND: u8 = 5;
+const FENCE_KIND: u8 = 6;
+const MESSAGE_HEAD_SIZE: usize = 8 + 16 + 8 + 8 + 4 + 4;
+const OFFSET_SIZE: usize = 4 + 8;
+
+/// `ImportPartition`, code 704: one migration import step for one partition.
+///
+/// The step is bound to a migration operation and its generation: a write to
+/// the closed import, a read to an export or an import. Only root sends it,
+/// to the replica that leads the partition.
+///
+/// ```text
+/// [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1]
+///   1 Messages:         [count:4] count x message
+///   2 Offsets:          offsets
+///   3 ReadOffsets:      nothing
+///   4 ReadGroupCounter: nothing
+/// message: [offset:8][id:16][timestamp:8][origin_timestamp:8]
+///          [headers_len:4][headers][payload_len:4][payload]
+/// offsets: [consumers:4] x [id:4][offset:8], [groups:4] x [id:4][offset:8]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportPartitionRequest {
+    /// The migration operation, export or import.
+    pub operation_id: u64,
+    /// The generation of the migration.
+    pub generation: u64,
+    /// The stream id.
+    pub stream_id: u32,
+    /// The topic id within the stream.
+    pub topic_id: u32,
+    /// The partition id within the topic.
+    pub partition_id: u32,
+    /// What the request does.
+    pub step: WireImportPartitionStep,
+}
+
+/// What one partition step does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireImportPartitionStep {
+    /// Kind 1: append messages at the source's offsets, one offset each.
+    Messages(Vec<WireImportedMessage>),
+    /// Kind 2: store the source's offsets of consumers and groups.
+    Offsets(WireStoredOffsets),
+    /// Kind 3: read every stored offset of the partition.
+    ReadOffsets,
+    /// Kind 4: read the id the next consumer group of the topic takes.
+    ReadGroupCounter,
+    /// Read the committed end, including a deleted prefix.
+    ReadEnd,
+    /// Order the last import write before the partition opens.
+    Fence {
+        /// The first client offset after handover.
+        next_offset: u64,
+    },
+}
+
+/// One message as the source stored it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireImportedMessage {
+    /// The offset the source assigned.
+    pub offset: u64,
+    /// The message id.
+    pub id: u128,
+    /// The time the source stored the message, in microseconds.
+    pub timestamp: u64,
+    /// The time the producer created the message, in microseconds.
+    pub origin_timestamp: u64,
+    /// The user headers in wire encoding, empty when there are none.
+    pub user_headers: Bytes,
+    /// The message body.
+    pub payload: Bytes,
+}
+
+/// The stored offsets of one partition, each table ascending by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireStoredOffsets {
+    /// Offsets of single consumers.
+    pub consumers: Vec<WireStoredOffset>,
+    /// Offsets of consumer groups.
+    pub groups: Vec<WireStoredOffset>,
+}
+
+/// One stored offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WireStoredOffset {
+    /// The consumer or group id.
+    pub id: u32,
+    /// The stored offset.
+    pub offset: u64,
+}
+
+/// The reply to an [`ImportPartitionRequest`], by the kind of its step.
+///
+/// ```text
+/// [kind:1] then
+///   1 Appended:  [next_offset:8][appended:4]
+///   2 Installed:    [stored:4]
+///   3 Offsets:      offsets
+///   4 GroupCounter: [next_consumer_group_id:8]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportPartitionResponse {
+    /// The messages are in the log, which continues at `next_offset`.
+    Appended {
+        /// The offset the next message takes.
+        next_offset: u64,
+        /// How many of the request's messages this request appended. Zero
+        /// for an exact resend.
+        appended: u32,
+    },
+    /// The offsets are stored.
+    Installed {
+        /// How many offsets the request stored.
+        stored: u32,
+    },
+    /// Every stored offset of the partition.
+    Offsets(WireStoredOffsets),
+    /// The end of the source log or the accepted fence.
+    End {
+        /// The first offset after the transferred log.
+        next_offset: u64,
+    },
+    /// The id the next consumer group of the topic takes, above every live
+    /// group even after the highest one was deleted.
+    GroupCounter {
+        /// The id.
+        next_consumer_group_id: u64,
+    },
+}
+
+impl WireStoredOffsets {
+    const fn encoded_size(&self) -> usize {
+        4 + 4 + (self.consumers.len() + self.groups.len()) * OFFSET_SIZE
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each table holds at most `MAX_IMPORT_OFFSETS` entries"
+    )]
+    fn encode(&self, buf: &mut BytesMut) {
+        for table in [&self.consumers, &self.groups] {
+            buf.put_u32_le(table.len() as u32);
+            for entry in table {
+                buf.put_u32_le(entry.id);
+                buf.put_u64_le(entry.offset);
+            }
+        }
+    }
+
+    fn decode(buf: &[u8], start: usize) -> Result<(Self, usize), WireError> {
+        let mut offset = start;
+        let mut tables = [Vec::new(), Vec::new()];
+        for table in &mut tables {
+            let count = read_u32_le(buf, offset)? as usize;
+            if count > MAX_IMPORT_OFFSETS {
+                return Err(WireError::Validation("too many imported offsets".into()));
+            }
+            offset += 4;
+            table.reserve(bounded_capacity(
+                count,
+                buf.len().saturating_sub(offset),
+                OFFSET_SIZE,
+            ));
+            for _ in 0..count {
+                table.push(WireStoredOffset {
+                    id: read_u32_le(buf, offset)?,
+                    offset: read_u64_le(buf, offset + 4)?,
+                });
+                offset += OFFSET_SIZE;
+            }
+        }
+        let [consumers, groups] = tables;
+        Ok((Self { consumers, groups }, offset - start))
+    }
+}
+
+impl WireImportedMessage {
+    const fn encoded_size(&self) -> usize {
+        MESSAGE_HEAD_SIZE + self.user_headers.len() + self.payload.len()
+    }
+}
+
+impl WireEncode for ImportPartitionRequest {
+    fn encoded_size(&self) -> usize {
+        HEAD_SIZE
+            + match &self.step {
+                WireImportPartitionStep::Messages(messages) => {
+                    4 + messages
+                        .iter()
+                        .map(WireImportedMessage::encoded_size)
+                        .sum::<usize>()
+                }
+                WireImportPartitionStep::Offsets(offsets) => offsets.encoded_size(),
+                WireImportPartitionStep::Fence { .. } => 8,
+                WireImportPartitionStep::ReadEnd
+                | WireImportPartitionStep::ReadOffsets
+                | WireImportPartitionStep::ReadGroupCounter => 0,
+            }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a request holds at most `MAX_IMPORT_REQUEST_MESSAGES` messages and fits one \
+                  frame, so every count and length fits `u32`"
+    )]
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u64_le(self.operation_id);
+        buf.put_u64_le(self.generation);
+        buf.put_u32_le(self.stream_id);
+        buf.put_u32_le(self.topic_id);
+        buf.put_u32_le(self.partition_id);
+        match &self.step {
+            WireImportPartitionStep::Messages(messages) => {
+                buf.put_u8(MESSAGES_KIND);
+                buf.put_u32_le(messages.len() as u32);
+                for message in messages {
+                    buf.put_u64_le(message.offset);
+                    buf.put_u128_le(message.id);
+                    buf.put_u64_le(message.timestamp);
+                    buf.put_u64_le(message.origin_timestamp);
+                    buf.put_u32_le(message.user_headers.len() as u32);
+                    buf.put_slice(&message.user_headers);
+                    buf.put_u32_le(message.payload.len() as u32);
+                    buf.put_slice(&message.payload);
+                }
+            }
+            WireImportPartitionStep::Offsets(offsets) => {
+                buf.put_u8(OFFSETS_KIND);
+                offsets.encode(buf);
+            }
+            WireImportPartitionStep::ReadEnd => buf.put_u8(READ_END_KIND),
+            WireImportPartitionStep::Fence { next_offset } => {
+                buf.put_u8(FENCE_KIND);
+                buf.put_u64_le(*next_offset);
+            }
+            WireImportPartitionStep::ReadOffsets => buf.put_u8(READ_OFFSETS_KIND),
+            WireImportPartitionStep::ReadGroupCounter => buf.put_u8(READ_GROUP_COUNTER_KIND),
+        }
+    }
+}
+
+impl WireDecode for ImportPartitionRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let kind = read_u8(buf, HEAD_SIZE - 1)?;
+        let (step, consumed) = match kind {
+            MESSAGES_KIND => decode_messages(buf, HEAD_SIZE)?,
+            OFFSETS_KIND => {
+                let (offsets, size) = WireStoredOffsets::decode(buf, HEAD_SIZE)?;
+                (WireImportPartitionStep::Offsets(offsets), size)
+            }
+            READ_END_KIND => (WireImportPartitionStep::ReadEnd, 0),
+            FENCE_KIND => (
+                WireImportPartitionStep::Fence {
+                    next_offset: read_u64_le(buf, HEAD_SIZE)?,
+                },
+                8,
+            ),
+            READ_OFFSETS_KIND => (WireImportPartitionStep::ReadOffsets, 0),
+            READ_GROUP_COUNTER_KIND => (WireImportPartitionStep::ReadGroupCounter, 0),
+            value => {
+                return Err(WireError::UnknownDiscriminant {
+                    type_name: "WireImportPartitionStep",
+                    value,
+                    offset: HEAD_SIZE - 1,
+                });
+            }
+        };
+        if HEAD_SIZE + consumed != buf.len() {
+            return Err(WireError::Validation(
+                "trailing import partition bytes".into(),
+            ));
+        }
+        Ok((
+            Self {
+                operation_id: read_u64_le(buf, 0)?,
+                generation: read_u64_le(buf, 8)?,
+                stream_id: read_u32_le(buf, 16)?,
+                topic_id: read_u32_le(buf, 20)?,
+                partition_id: read_u32_le(buf, 24)?,
+                step,
+            },
+            HEAD_SIZE + consumed,
+        ))
+    }
+}
+
+impl WireEncode for ImportPartitionResponse {
+    fn encoded_size(&self) -> usize {
+        1 + match self {
+            Self::Appended { .. } => 8 + 4,
+            Self::Installed { .. } => 4,
+            Self::Offsets(offsets) => offsets.encoded_size(),
+            Self::End { .. } | Self::GroupCounter { .. } => 8,
+        }
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Appended {
+                next_offset,
+                appended,
+            } => {
+                buf.put_u8(MESSAGES_KIND);
+                buf.put_u64_le(*next_offset);
+                buf.put_u32_le(*appended);
+            }
+            Self::Installed { stored } => {
+                buf.put_u8(OFFSETS_KIND);
+                buf.put_u32_le(*stored);
+            }
+            Self::Offsets(offsets) => {
+                buf.put_u8(READ_OFFSETS_KIND);
+                offsets.encode(buf);
+            }
+            Self::End { next_offset } => {
+                buf.put_u8(READ_END_KIND);
+                buf.put_u64_le(*next_offset);
+            }
+            Self::GroupCounter {
+                next_consumer_group_id,
+            } => {
+                buf.put_u8(READ_GROUP_COUNTER_KIND);
+                buf.put_u64_le(*next_consumer_group_id);
+            }
+        }
+    }
+}
+
+impl WireDecode for ImportPartitionResponse {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        match read_u8(buf, 0)? {
+            MESSAGES_KIND => Ok((
+                Self::Appended {
+                    next_offset: read_u64_le(buf, 1)?,
+                    appended: read_u32_le(buf, 9)?,
+                },
+                13,
+            )),
+            OFFSETS_KIND => Ok((
+                Self::Installed {
+                    stored: read_u32_le(buf, 1)?,
+                },
+                5,
+            )),
+            READ_OFFSETS_KIND => {
+                let (offsets, size) = WireStoredOffsets::decode(buf, 1)?;
+                Ok((Self::Offsets(offsets), 1 + size))
+            }
+            READ_END_KIND => Ok((
+                Self::End {
+                    next_offset: read_u64_le(buf, 1)?,
+                },
+                9,
+            )),
+            READ_GROUP_COUNTER_KIND => Ok((
+                Self::GroupCounter {
+                    next_consumer_group_id: read_u64_le(buf, 1)?,
+                },
+                9,
+            )),
+            value => Err(WireError::UnknownDiscriminant {
+                type_name: "ImportPartitionResponse",
+                value,
+                offset: 0,
+            }),
+        }
+    }
+}
+
+fn decode_messages(
+    buf: &[u8],
+    start: usize,
+) -> Result<(WireImportPartitionStep, usize), WireError> {
+    let count = read_u32_le(buf, start)? as usize;
+    if count > MAX_IMPORT_REQUEST_MESSAGES {
+        return Err(WireError::Validation("too many imported messages".into()));
+    }
+    let mut offset = start + 4;
+    let mut messages = Vec::with_capacity(bounded_capacity(
+        count,
+        buf.len().saturating_sub(offset),
+        MESSAGE_HEAD_SIZE,
+    ));
+    for _ in 0..count {
+        let headers_len = read_u32_le(buf, offset + 40)? as usize;
+        let user_headers = Bytes::copy_from_slice(read_bytes(buf, offset + 44, headers_len)?);
+        let payload_at = offset + 44 + headers_len;
+        let payload_len = read_u32_le(buf, payload_at)? as usize;
+        let payload = Bytes::copy_from_slice(read_bytes(buf, payload_at + 4, payload_len)?);
+        messages.push(WireImportedMessage {
+            offset: read_u64_le(buf, offset)?,
+            id: read_u128_le(buf, offset + 8)?,
+            timestamp: read_u64_le(buf, offset + 24)?,
+            origin_timestamp: read_u64_le(buf, offset + 32)?,
+            user_headers,
+            payload,
+        });
+        offset = payload_at + 4 + payload_len;
+    }
+    Ok((WireImportPartitionStep::Messages(messages), offset - start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_every_step_when_round_tripping_should_decode_what_was_encoded() {
+        for request in requests() {
+            let bytes = request.to_bytes();
+
+            assert_eq!(bytes.len(), request.encoded_size());
+            assert_eq!(ImportPartitionRequest::decode_from(&bytes), Ok(request));
+        }
+    }
+
+    #[test]
+    fn given_a_request_cut_short_when_decoding_should_refuse_it() {
+        for request in requests() {
+            let bytes = request.to_bytes();
+            for length in [0, HEAD_SIZE - 1, bytes.len() - 1] {
+                assert!(
+                    ImportPartitionRequest::decode_from(&bytes[..length]).is_err(),
+                    "{length} of {} bytes",
+                    bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_every_reply_when_round_tripping_should_decode_what_was_encoded() {
+        let replies = [
+            ImportPartitionResponse::Appended {
+                next_offset: 120,
+                appended: 20,
+            },
+            ImportPartitionResponse::Installed { stored: 3 },
+            ImportPartitionResponse::End {
+                next_offset: u64::MAX,
+            },
+            ImportPartitionResponse::Offsets(offsets()),
+            ImportPartitionResponse::Offsets(WireStoredOffsets::default()),
+            ImportPartitionResponse::GroupCounter {
+                next_consumer_group_id: 3,
+            },
+        ];
+        for reply in replies {
+            let bytes = reply.to_bytes();
+
+            assert_eq!(bytes.len(), reply.encoded_size());
+            assert_eq!(ImportPartitionResponse::decode_from(&bytes), Ok(reply));
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_kind_when_decoding_should_refuse_it() {
+        let mut bytes = requests()[0].to_bytes().to_vec();
+        bytes[HEAD_SIZE - 1] = 9;
+
+        assert!(matches!(
+            ImportPartitionRequest::decode_from(&bytes),
+            Err(WireError::UnknownDiscriminant { value: 9, .. })
+        ));
+    }
+
+    fn requests() -> Vec<ImportPartitionRequest> {
+        let request = |step| ImportPartitionRequest {
+            operation_id: 7,
+            generation: 2,
+            stream_id: 4,
+            topic_id: 9,
+            partition_id: 1,
+            step,
+        };
+        vec![
+            request(WireImportPartitionStep::Messages(vec![
+                WireImportedMessage {
+                    offset: 40,
+                    id: 11,
+                    timestamp: 1_700_000_000_000_000,
+                    origin_timestamp: 1_699_999_999_999_000,
+                    user_headers: Bytes::new(),
+                    payload: Bytes::from_static(b"first"),
+                },
+                WireImportedMessage {
+                    offset: 41,
+                    id: 12,
+                    timestamp: 1_700_000_000_000_000,
+                    origin_timestamp: 1_699_999_999_999_500,
+                    user_headers: Bytes::from_static(b"\x01\x02\x03"),
+                    payload: Bytes::from_static(b"second"),
+                },
+            ])),
+            request(WireImportPartitionStep::Offsets(offsets())),
+            request(WireImportPartitionStep::ReadOffsets),
+            request(WireImportPartitionStep::ReadGroupCounter),
+            request(WireImportPartitionStep::ReadEnd),
+            request(WireImportPartitionStep::Fence {
+                next_offset: u64::MAX,
+            }),
+        ]
+    }
+
+    fn offsets() -> WireStoredOffsets {
+        WireStoredOffsets {
+            consumers: vec![
+                WireStoredOffset { id: 1, offset: 4 },
+                WireStoredOffset { id: 7, offset: 40 },
+            ],
+            groups: vec![WireStoredOffset { id: 3, offset: 41 }],
+        }
+    }
+}

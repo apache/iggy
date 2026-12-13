@@ -506,6 +506,7 @@ fn operation_response(
                 placement: None,
                 metadata: None,
                 activation: None,
+                migration: None,
                 groups,
             }
         }
@@ -531,6 +532,7 @@ fn operation_response(
             placement: None,
             metadata: None,
             activation: None,
+            migration: None,
             groups,
         },
         SelectedOperation::Placement(record) => {
@@ -588,6 +590,7 @@ fn placement_operation(
         placement: Some(status),
         metadata: None,
         activation: None,
+        migration: None,
         groups,
     }
 }
@@ -647,6 +650,7 @@ fn activation_operation(
             remaining_bytes: capacity.remaining_bytes as u64,
             blocker,
         }),
+        migration: None,
         groups,
     }
 }
@@ -720,6 +724,7 @@ fn metadata_operation(
         placement: None,
         metadata: Some(status),
         activation: None,
+        migration: None,
         groups,
     }
 }

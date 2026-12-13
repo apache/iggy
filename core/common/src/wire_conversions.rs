@@ -28,9 +28,9 @@ use crate::{
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
     ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataTransition,
-    ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole,
-    ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
-    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterMigrationStatus, ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId,
+    ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
     ClusterReachability, ClusterRequestId, ClusterStoreBlocker, ClusterUid, Consumer,
     ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
@@ -613,7 +613,9 @@ mirror_wire_enum!(
     Replacement,
     Maintenance,
     MetadataMembership,
-    ReleaseActivation
+    ReleaseActivation,
+    MigrationExport,
+    MigrationImport
 );
 mirror_wire_enum!(
     ClusterOperationState,
@@ -919,6 +921,10 @@ impl TryFrom<ClusterOperationResponse> for ClusterOperation {
             activation: w
                 .activation
                 .map(ClusterActivationStatus::try_from)
+                .transpose()?,
+            migration: w
+                .migration
+                .map(ClusterMigrationStatus::try_from)
                 .transpose()?,
             groups: page_from_wire(w.groups, ClusterGroupProgress::try_from)?,
         })
@@ -1777,6 +1783,7 @@ mod tests {
             placement: None,
             metadata: None,
             activation: None,
+            migration: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,
@@ -1820,6 +1827,7 @@ mod tests {
             placement: None,
             metadata: Some(transition),
             activation: None,
+            migration: None,
             groups: PageResponse {
                 items: vec![],
                 next: None,

@@ -40,7 +40,7 @@ extension Responses {
         try decode(body) { reader in
             let operationID = try reader.readUInt64()
             let requestID = try reader.readUInt128()
-            let kind: ClusterOperationKind = try reader.code()
+            let kind = try reader.operationKind(version: version)
             let state: ClusterOperationState = try reader.code()
             let revision = try reader.readUInt64()
             let node = try reader.node()
@@ -52,7 +52,7 @@ extension Responses {
             let observation = try reader.clusterObservation()
             let extended = version >= .placement
             let activating = kind == .releaseActivation
-            guard !requestID.isZero, !activating || version >= .current,
+            guard !requestID.isZero, !activating || version >= .releaseActivation,
                 extended || (kind == .admission && state.rawValue <= ClusterOperationState.expired.rawValue && blocker.rawValue <= 2)
             else {
                 throw IggyError(.invalidFormat)
@@ -60,6 +60,7 @@ extension Responses {
             let placement = try extended && reader.flag() ? reader.placementStatus() : nil
             let metadata = try extended && reader.flag() ? reader.metadataTransition() : nil
             let activation = activating ? try reader.activationStatus() : nil
+            if kind == .unknown { try reader.skipMigrationStatus() }
             let groups = try page(body[reader.offset...]) { try $0.groupProgress(extended: extended, activating: activating) }
             return ClusterOperation(
                 operationID: operationID, requestID: requestID, kind: kind, state: state, revision: revision, nodeID: node, createdAt: created,
@@ -79,6 +80,20 @@ private extension ByteReader {
     mutating func code<Value: RawRepresentable>() throws -> Value where Value.RawValue == UInt8 {
         guard let value = Value(rawValue: try readUInt8()) else { throw IggyError(.invalidFormat) }
         return value
+    }
+
+    mutating func operationKind(version: ProtocolVersion) throws -> ClusterOperationKind {
+        let code = try readUInt8()
+        if version >= .migration, (19...20).contains(code) { return .unknown }
+        guard let kind = ClusterOperationKind(rawValue: code), kind != .unknown else { throw IggyError(.invalidFormat) }
+        return kind
+    }
+
+    // Skipped by its layout, so a phase, decision or blocker code this SDK does not know never fails the read.
+    mutating func skipMigrationStatus() throws {
+        try skip(185)
+        if try flag() { try skip(57) }
+        if try flag() { try skip(42) }
     }
 
     mutating func optionalNode() throws -> UInt8? {

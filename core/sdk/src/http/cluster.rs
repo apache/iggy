@@ -21,10 +21,12 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterIdentity, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, AttestMigration, BeginImport, BeginMigration,
+    CancelClusterOperation, ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterNodeId, ClusterOperation, ClusterOperationSelector, DecideMigration,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
+    MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use serde::Serialize;
 
@@ -177,6 +179,56 @@ impl ClusterClient for HttpClient {
     ) -> Result<ClusterMutation, IggyError> {
         self.post_mutation("/cluster/metadata/voters/remove", request)
             .await
+    }
+
+    async fn begin_migration(
+        &self,
+        request: &BeginMigration,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/migrations", request).await
+    }
+
+    async fn seal_migration(&self, request: &SealMigration) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/migrations/seal", request)
+            .await
+    }
+
+    async fn decide_migration(
+        &self,
+        request: &DecideMigration,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/migrations/decisions", request)
+            .await
+    }
+
+    async fn begin_import(&self, request: &BeginImport) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/imports", request).await
+    }
+
+    async fn prepare_import(&self, request: &PrepareImport) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/imports/prepare", request)
+            .await
+    }
+
+    async fn open_import(&self, request: &OpenImport) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/imports/open", request).await
+    }
+
+    async fn attest_migration(
+        &self,
+        node_id: ClusterNodeId,
+        request: &AttestMigration,
+    ) -> Result<MigrationAttestation, IggyError> {
+        let attestation: MigrationAttestation = self
+            .post("/cluster/migrations/attest", request)
+            .await?
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)?;
+        if attestation.node_id != node_id {
+            return Err(IggyError::InvalidIdentifier);
+        }
+        Ok(attestation)
     }
 }
 
@@ -337,6 +389,58 @@ mod tests {
             assert!(request.line.starts_with("POST /cluster/activations "));
             assert_eq!(request.body, body.as_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn given_a_migration_begin_and_an_attestation_when_sending_should_post_to_their_routes() {
+        let attestation = r#"{"operation_id":12,"node_id":1,"disk":"0000000000000000000000000000000a","boot":"0000000000000000000000000000000b","decision_op":40,"decision_checksum":"0000000000000000000000000000000c","configuration_epoch":3,"decision_digest":"0101010101010101010101010101010101010101010101010101010101010101","challenge":"0202020202020202020202020202020202020202020202020202020202020202","mac":"0303030303030303030303030303030303030303030303030303030303030303"}"#;
+        let server = ScriptedServer::start(vec![
+            Reply::text(200, MUTATION),
+            Reply::text(200, attestation),
+            Reply::text(200, attestation),
+        ])
+        .await;
+        let client = server.client();
+        let begin = r#"{"request_id":"0123456789abcdef0123456789abcdef","expected_revision":11,"migration_id":"000000000000000000000000000000aa","generation":1,"target_cluster":"000000000000000000000000000000bb"}"#;
+        let begin: BeginMigration = serde_json::from_str(begin).expect("begin");
+        let attest = AttestMigration {
+            operation_id: 12,
+            challenge: serde_json::from_str(
+                r#""0202020202020202020202020202020202020202020202020202020202020202""#,
+            )
+            .expect("challenge"),
+        };
+
+        let node = ClusterNodeId::try_from(1).expect("node");
+        let committed = client.begin_migration(&begin).await.expect("begun");
+        let attested = client
+            .attest_migration(node, &attest)
+            .await
+            .expect("attested");
+
+        assert_eq!(committed.operation_id, 12);
+        assert_eq!(
+            attested,
+            serde_json::from_str::<MigrationAttestation>(attestation).expect("attestation")
+        );
+        let requests = server.requests();
+        assert!(requests[0].line.starts_with("POST /cluster/migrations "));
+        let sent: BeginMigration = serde_json::from_slice(&requests[0].body).expect("begin body");
+        assert_eq!(sent, begin);
+        assert!(
+            requests[1]
+                .line
+                .starts_with("POST /cluster/migrations/attest ")
+        );
+        let sent_attest: AttestMigration =
+            serde_json::from_slice(&requests[1].body).expect("attest body");
+        assert_eq!(sent_attest, attest);
+        let other = ClusterNodeId::try_from(2).expect("node");
+        assert_eq!(
+            client.attest_migration(other, &attest).await,
+            Err(IggyError::InvalidIdentifier),
+            "a reply from another node than the one asked"
+        );
     }
 
     #[tokio::test]

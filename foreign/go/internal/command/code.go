@@ -82,6 +82,8 @@ const (
 	GetClusterMembersCode      Code = 700
 	GetClusterOperationCode    Code = 701
 	ManageClusterCode          Code = 702
+	AttestMigrationCode        Code = 703
+	ImportPartitionCode        Code = 704
 )
 
 //    internal const int GET_PERSONAL_ACCESS_TOKENS_CODE = 41;

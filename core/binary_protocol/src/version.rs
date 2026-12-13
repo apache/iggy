@@ -128,16 +128,21 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// adds `GetPartitions` (404).
 /// Version 0.12.4 adds epoch-aware routes and placement operation status.
 /// Version 0.12.5 adds release activation operation status.
+/// Version 0.12.6 adds migration export and import operation status, the
+/// `AttestMigration` command (703) and the `ImportPartition` command (704).
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL;
+pub const IGGY_PROTOCOL_VERSION: u32 = MIGRATION_PROTOCOL;
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
 
 /// First client protocol that can represent release activation status.
 pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
+
+/// First client protocol that can represent migration operation status.
+pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
@@ -433,7 +438,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 6)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 7)));
     }
 
     #[test]

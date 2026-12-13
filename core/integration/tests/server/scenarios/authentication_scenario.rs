@@ -32,6 +32,7 @@ use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
 use iggy_binary_protocol::dispatch::COMMAND_TABLE;
+use iggy_binary_protocol::requests::cluster::{ImportPartitionRequest, WireImportPartitionStep};
 use iggy_binary_protocol::requests::consumer_offsets::GetGeoPositionsRequest;
 use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
@@ -44,7 +45,9 @@ use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,
 };
-use iggy_common::{DeferredPollOptions, MetadataChangeGroups, VsrSessionControl};
+use iggy_common::{
+    DeferredPollOptions, MIGRATION_DIGEST_LEN, MetadataChangeGroups, VsrSessionControl,
+};
 use integration::harness::{TestHarness, login_root};
 
 const STREAM_NAME: &str = "auth-test-stream";
@@ -223,6 +226,31 @@ async fn call_system_command(
             .map(|_| ()),
         GET_CLUSTER_OPERATION_CODE => client
             .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+            .await
+            .map(|_| ()),
+        ATTEST_MIGRATION_CODE => client
+            .attest_migration(
+                ClusterNodeId::try_from(0).expect("first replica"),
+                &AttestMigration {
+                    operation_id: 1,
+                    challenge: MigrationDigest::from([1; MIGRATION_DIGEST_LEN]),
+                },
+            )
+            .await
+            .map(|_| ()),
+        IMPORT_PARTITION_CODE => client
+            .send_binary_request(
+                code,
+                ImportPartitionRequest {
+                    operation_id: 1,
+                    generation: 1,
+                    stream_id: 1,
+                    topic_id: 1,
+                    partition_id: 0,
+                    step: WireImportPartitionStep::ReadEnd,
+                }
+                .to_bytes(),
+            )
             .await
             .map(|_| ()),
         MANAGE_CLUSTER_CODE => client

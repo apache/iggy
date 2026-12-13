@@ -64,7 +64,8 @@ public abstract record ClusterOperationSelector
 /// <summary>Operation status, with microsecond timestamps and progress for one page of groups.</summary>
 public sealed record ClusterOperation(ulong OperationId,
     [property: JsonConverter(typeof(HexUInt128Converter))] UInt128 RequestId,
-    ClusterOperationKind Kind, ClusterOperationState State, ulong Revision, byte NodeId,
+    [property: JsonConverter(typeof(ClusterOperationKindConverter))] ClusterOperationKind Kind,
+    ClusterOperationState State, ulong Revision, byte NodeId,
     ulong CreatedAt, ulong ExpiresAt, ulong UpdatedOp,
     [property: JsonConverter(typeof(HexUInt128Converter))] UInt128 BoundIncarnation,
     ClusterOperationBlocker Blocker, ClusterObservation Observation, ClusterPlacementStatus? Placement,

@@ -314,6 +314,14 @@ iggy cluster remove-voter 2 --primary 0
 # Use the revision reported by cluster members
 iggy cluster activate-release 1 2 --expected-revision 41
 
+# Export to another cluster: begin with a target cluster uid and a generation,
+# seal, then grant with the sealed manifest or abort
+iggy cluster migration begin 000000000000000000000000000000bb 1
+iggy cluster migration seal 42
+iggy cluster migration grant 42 --evidence <HEX> --final-manifest <HEX> --target-root <HEX>
+iggy cluster migration abort 42
+iggy cluster migration attest 42 <CHALLENGE> --node 1
+
 # Cancel an admission, stop starting placement moves, or close maintenance
 iggy cluster cancel 42
 ```
