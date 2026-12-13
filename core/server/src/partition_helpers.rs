@@ -135,7 +135,7 @@ pub async fn open_partition_superblock(
     Ok((Rc::new(superblock), recovered_state))
 }
 
-fn decode_partition_superblock(
+pub fn decode_partition_superblock(
     latest: SuperblockContents,
     partition_dir: &str,
     identity: ReplicaIdentity,
@@ -612,7 +612,7 @@ impl StorageDates {
             .is_some_and(|epoch| created_at_us.saturating_add(STORAGE_EPOCH_SKEW_US) < epoch)
     }
 
-    fn missing_copy_needs_recovery(
+    pub(crate) fn missing_copy_needs_recovery(
         self,
         created_op: u64,
         created_at_us: u64,
@@ -2011,7 +2011,7 @@ async fn settle_lost_chain(
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
 /// that lists their evicted segments. A partition that keeps the long-term
 /// log keeps that instead.
-const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
+pub const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
     runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
@@ -2882,7 +2882,7 @@ pub async fn clear_history_pending(
         .map_err(io_error)
 }
 
-fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
+pub fn partition_initialization_path(system_path: &str, namespace: IggyNamespace) -> String {
     format!(
         "{system_path}/{PARTITION_INITIALIZATION_DIR}/{}",
         namespace.inner()

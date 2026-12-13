@@ -633,6 +633,19 @@ impl PrepareJournal {
         snapshot_op: u64,
         slot_count: usize,
     ) -> Result<Vec<PrepareHeader>, JournalError> {
+        let journal = Self::open_read_only(path, snapshot_op, slot_count).await?;
+        Ok(journal.iter_headers_from(0))
+    }
+
+    /// Open the stored WAL for reads without repairing it.
+    ///
+    /// # Errors
+    /// Returns an error if the WAL cannot be read or has an invalid or torn entry.
+    pub async fn open_read_only(
+        path: &Path,
+        snapshot_op: u64,
+        slot_count: usize,
+    ) -> Result<Self, JournalError> {
         if slot_count == 0 {
             return Err(JournalError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -640,8 +653,7 @@ impl PrepareJournal {
             )));
         }
         let storage = FileStorage::open_read_only(path).await?;
-        let journal = Self::scan(storage, snapshot_op, slot_count, TailHandling::Refuse).await?;
-        Ok(journal.iter_headers_from(0))
+        Self::scan(storage, snapshot_op, slot_count, TailHandling::Refuse).await
     }
 
     async fn scan(

@@ -32,7 +32,7 @@ use integration::harness::TestServerConfig;
 use integration::harness::{ServerHandle, TestBinaryError, TestHarness, cargo_bin_path};
 use integration::iggy_harness;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -95,7 +95,10 @@ async fn given_dns_only_certificates_when_a_replica_joins_should_promote_and_rec
     drop(client);
     harness.stop_node(3).expect("stop the promoted voter");
     let server = cargo_bin_path("iggy-server").unwrap();
-    let preflight = harness.node(3).storage_preflight(&server, 3).unwrap();
+    let preflight = harness
+        .node(3)
+        .storage_preflight(&server, 3, &HashMap::new())
+        .unwrap();
     assert!(preflight.status.success(), "{preflight:?}");
     harness.start_node(3).expect("restore the DNS voter");
     harness

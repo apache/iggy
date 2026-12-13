@@ -437,6 +437,39 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
     );
 }
 
+/// A stop assessment trusts an unmarked report only once a whole pass of the
+/// coordinator's view could mark it stale.
+#[compio::test]
+async fn given_a_new_metadata_view_when_no_whole_pass_had_a_stale_cutoff_should_not_count_reports_current()
+ {
+    let (shard, _inbox) = owner();
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(IggyNamespace::new(1, 1, 0), 1, 0);
+    // The probes carry reports, which the recording bus does not take.
+    shard.bus.disconnected.set(true);
+    shard.primary_rebalance.borrow_mut().view = None;
+    shard.tick_primary_rebalance().await;
+    let start = shard.bus.monotonic_now();
+    let scan = async |at: Instant| {
+        for peer in &mut shard.primary_rebalance.borrow_mut().peers {
+            peer.heard = true;
+            peer.live_at = Some(at);
+        }
+        shard.bus.now.set(Some(at));
+        shard.tick_primary_rebalance().await;
+        shard.partition_reports_current()
+    };
+
+    assert!(
+        !scan(start + PROBE_INTERVAL).await,
+        "the view is younger than the wait"
+    );
+    assert!(scan(start + report_stale_after(1) + PROBE_INTERVAL).await);
+
+    shard.primary_rebalance.borrow_mut().view = None;
+    assert!(!shard.partition_reports_current(), "another view");
+}
+
 /// Answers the newest probe sent to `peer`, reporting `tiered_storage_ready`.
 async fn answer_newest_probe(shard: &TestShard, peer: u8, tiered_storage_ready: u8) {
     let (_, mut reply) = *shard

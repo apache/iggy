@@ -39,7 +39,7 @@ use crate::{CREATED_REVISION_FILE, FILE_SYNC_CONCURRENCY};
 /// new one.
 pub(crate) const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
-const BACKUP: &str = ".install-backup";
+pub(crate) const BACKUP: &str = ".install-backup";
 const BUILDING: &str = ".install-building";
 const RETIRED: &str = ".install-retired";
 

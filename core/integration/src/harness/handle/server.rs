@@ -262,7 +262,11 @@ impl ServerHandle {
         self.config.extra_envs.get(key).map(String::as_str)
     }
 
-    /// Run the candidate against this stopped replica with its last launch environment.
+    /// Run `executable` against this stopped replica with the environment of
+    /// its next launch, then `overrides` on top.
+    ///
+    /// Select the target build before the call, so the preflight reads the
+    /// configuration that the next boot reads.
     ///
     /// # Errors
     /// Returns the process error if the candidate cannot be run.
@@ -270,21 +274,40 @@ impl ServerHandle {
         &self,
         executable: &Path,
         replica_id: usize,
+        overrides: &HashMap<String, String>,
     ) -> io::Result<std::process::Output> {
         let mut command = Command::new(executable);
         command
             .arg("--storage-preflight")
             .arg("--replica-id")
             .arg(replica_id.to_string())
-            .env("IGGY_PATH", self.data_path())
-            .envs(&self.envs);
-        for key in &self.config.removed_envs {
-            command.env_remove(key);
-        }
+            .env_clear()
+            .envs(self.preflight_envs(overrides));
         if let Some(directory) = &self.config.current_dir {
             command.current_dir(directory);
         }
         command.output()
+    }
+
+    /// The environment [`Self::storage_preflight`] passes with `overrides`:
+    /// the last launch environment, then the configured variables that the
+    /// next start applies, then `overrides`, without the removed ones.
+    #[must_use]
+    pub fn preflight_envs(&self, overrides: &HashMap<String, String>) -> HashMap<String, String> {
+        let mut envs: HashMap<String, String> = std::env::vars()
+            .filter(|(key, _)| !key.starts_with("IGGY_"))
+            .collect();
+        envs.extend(self.envs.clone());
+        envs.extend(self.config.extra_envs.clone());
+        envs.insert(
+            "IGGY_PATH".to_owned(),
+            self.data_path().display().to_string(),
+        );
+        envs.extend(overrides.clone());
+        for key in &self.config.removed_envs {
+            let _: Option<String> = envs.remove(key);
+        }
+        envs
     }
 
     /// The captured stdout and stderr of the server, or a placeholder for a
@@ -1686,11 +1709,58 @@ fn generate_test_certificates(cert_dir: &str) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
-    use super::{FAILURE_LOG_TAIL_LINES, TestBinaryError, archive_log_files, failure_logs};
+    use super::{
+        FAILURE_LOG_TAIL_LINES, ServerHandle, TestBinaryError, archive_log_files, failure_logs,
+    };
+    use crate::harness::config::TestServerConfig;
+    use crate::harness::context::TestContext;
+    use crate::harness::traits::TestBinary;
+    use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::fs;
     use std::io::ErrorKind;
+    use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn given_a_selected_target_config_when_preflighting_should_use_the_next_launch_environment() {
+        let context = Arc::new(TestContext::new(Some("preflight_envs".to_owned()), true).unwrap());
+        let mut server = ServerHandle::with_config(TestServerConfig::default(), context);
+        server.envs.insert(
+            "IGGY_CONFIG_PATH".to_owned(),
+            "/source/config.toml".to_owned(),
+        );
+        server
+            .envs
+            .insert("IGGY_SYSTEM_PATH".to_owned(), "/source/system".to_owned());
+        server
+            .envs
+            .insert("IGGY_HTTP_ENABLED".to_owned(), "false".to_owned());
+        server.add_env("IGGY_CONFIG_PATH", "/target/config.toml");
+        server.remove_env("IGGY_HTTP_ENABLED");
+        let overrides =
+            HashMap::from([("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "512".to_owned())]);
+
+        let envs = server.preflight_envs(&overrides);
+
+        assert_eq!(
+            envs.get("IGGY_CONFIG_PATH").map(String::as_str),
+            Some("/target/config.toml")
+        );
+        assert_eq!(
+            envs.get("IGGY_SYSTEM_PATH").map(String::as_str),
+            Some("/source/system")
+        );
+        assert_eq!(
+            envs.get("IGGY_METADATA_JOURNAL_SLOTS").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            envs.get("IGGY_PATH").map(String::as_str),
+            Some(server.data_path().to_str().unwrap())
+        );
+        assert!(!envs.contains_key("IGGY_HTTP_ENABLED"));
+    }
 
     #[test]
     fn given_restarts_when_captures_are_truncated_should_preserve_each_incarnation() {

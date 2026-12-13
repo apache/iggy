@@ -56,9 +56,11 @@ use tracing::{debug, error, info, warn};
 
 mod file_scanner;
 mod index_anchor;
+mod inspection;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
 use index_anchor::{find_provable_index_anchor, index_is_consistent};
+pub use inspection::{SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments};
 
 const LOG_EXTENSION: &str = "log";
 const INDEX_EXTENSION: &str = "index";
@@ -947,8 +949,8 @@ pub async fn load_long_term_segments(
 
 /// What the segment files of a partition hold, which decides how boot reads
 /// them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SegmentFiles {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegmentFiles {
     /// Messages.
     Logs,
     /// Messages of a partition whose evicted segments leave their `.index`
@@ -991,7 +993,9 @@ async fn load_segments(
     let SweptDirectory {
         mut start_offsets,
         stems_without_log,
-    } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems).await?;
+        ..
+    } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems, true)
+        .await?;
     start_offsets.sort_unstable();
     let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
     if let Some(checkpoint) = checkpoint {
@@ -1003,12 +1007,12 @@ async fn load_segments(
     let max_size = segment_size;
     let mut scratch = ScanScratch::default();
     let load = SegmentLoad {
-        config,
         identity,
         checkpoint,
         either_shape,
         durable_segments,
         max_size,
+        stage_index: true,
     };
 
     // Pass A: derive every segment's bounds without touching an existing
@@ -1078,12 +1082,13 @@ async fn load_segments(
 /// What pass A reads every local segment of one partition load with.
 #[derive(Clone, Copy)]
 struct SegmentLoad<'load> {
-    config: &'load PartitionsConfig,
     identity: PartitionIdentity<'load>,
     checkpoint: Option<journal::partition_journal::SegmentPosition>,
     either_shape: bool,
     durable_segments: bool,
     max_size: IggyByteSize,
+    /// Off for the read-only inspection, which only names the staging file.
+    stage_index: bool,
 }
 
 /// Pass A for one local segment: derive its bounds without touching an
@@ -1096,21 +1101,14 @@ async fn plan_local_segment(
     scratch: &mut ScanScratch,
 ) -> Result<PlannedSegment, PartitionRecoveryError> {
     let SegmentLoad {
-        config,
         identity,
         checkpoint,
         either_shape,
         durable_segments,
         ..
     } = *load;
-    let PartitionIdentity {
-        stream_id,
-        topic_id,
-        partition_id,
-        ..
-    } = identity;
-    let messages_path = config.get_messages_path(stream_id, topic_id, partition_id, start_offset);
-    let index_path = config.get_index_path(stream_id, topic_id, partition_id, start_offset);
+    let messages_path = format!("{}/{start_offset:0>20}.log", identity.partition_path);
+    let index_path = format!("{}/{start_offset:0>20}.index", identity.partition_path);
 
     let raw_messages_size = file_len(&messages_path).await?;
     let checkpoint_segment =
@@ -1277,7 +1275,8 @@ async fn plan_walked_segment(
     // Staged now so pass C can install it with one atomic rename, and so
     // a long chain never holds more than one rebuilt index in memory.
     let rebuilt_index_staging = match bounds.rebuilt_index {
-        Some(entries) => Some(stage_rebuilt_index(&index_path, entries).await?),
+        Some(entries) if load.stage_index => Some(stage_rebuilt_index(&index_path, entries).await?),
+        Some(_) => Some(format!("{index_path}{STAGING_SUFFIX}")),
         None => None,
     };
 
@@ -1981,6 +1980,7 @@ async fn sweep_scratch_files_and_collect_offsets(
     partition_path: &str,
     remote: &BTreeMap<u64, SegmentRecord>,
     keep_front_stems: bool,
+    sweep: bool,
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
@@ -2049,8 +2049,8 @@ async fn sweep_scratch_files_and_collect_offsets(
         }
         !remote.contains_key(&start_offset)
     }));
-    for path in swept {
-        if let Err(error) = fs::remove_file(&path).await {
+    for path in swept.iter().filter(|_| sweep) {
+        if let Err(error) = fs::remove_file(path).await {
             warn!(
                 partition_path,
                 path = %path.display(),
@@ -2062,6 +2062,7 @@ async fn sweep_scratch_files_and_collect_offsets(
     Ok(SweptDirectory {
         start_offsets,
         stems_without_log: stems_without_log.into_iter().collect(),
+        swept,
     })
 }
 
@@ -2072,6 +2073,8 @@ struct SweptDirectory {
     start_offsets: Vec<u64>,
     /// The start offsets of the orphans it kept, ascending.
     stems_without_log: Vec<u64>,
+    /// The scratch and orphan files it removes.
+    swept: Vec<PathBuf>,
 }
 
 /// Byte length of a segment file, a missing file reading as empty.

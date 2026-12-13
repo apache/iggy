@@ -21,9 +21,10 @@ use super::{
     write_staging_file,
 };
 use crate::IggyPartition;
+use crate::state_machine::StateMachines;
 use compio::io::AsyncReadAtExt;
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
-use journal::durable_storage::{DiskStorage, DurableStorage};
+use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use std::path::{Path, PathBuf};
@@ -194,6 +195,76 @@ where
     pub(crate) async fn reclaim_retry_checkpoints(&self, through_op: u64) -> std::io::Result<()> {
         reclaim_retry_checkpoint_files(&self.retry_checkpoint_path(through_op)?, true).await
     }
+}
+
+/// Check a receipt checkpoint as a restart restores it, without changing it.
+///
+/// Reads the checkpoint through `through_op` in `wal_directory` through
+/// `storage`, as [`IggyPartition::restore_retry_checkpoint`] does, and checks
+/// its machine state against `machines`. Returns whether one was read.
+///
+/// # Errors
+/// Returns an error for a missing, corrupt, foreign or unsupported checkpoint.
+pub async fn inspect_retry_checkpoint<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    machines: &mut StateMachines,
+) -> std::io::Result<bool> {
+    let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let path = wal_directory.join(format!(
+        "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
+    ));
+    if through_op == 0 && !storage.exists(&path).await? {
+        return Ok(false);
+    }
+    let file = storage.open(&path, OpenMode::Read).await?;
+    let length = file.length().await?;
+    if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
+        return Err(invalid(
+            "receipt checkpoint exceeds the allocation limit".to_owned(),
+        ));
+    }
+    let length = usize::try_from(length).map_err(|error| invalid(error.to_string()))?;
+    let bytes = file.read(0, length).await?;
+    let content = split_verified_trailer(&bytes)
+        .map_err(|_| invalid("receipt checkpoint checksum mismatch".to_owned()))?;
+    let mut cursor = LeCursor::new(content);
+    let identity = (|| -> Result<bool, Truncated> {
+        Ok(
+            cursor.take(RETRY_CHECKPOINT_MAGIC.len())? == RETRY_CHECKPOINT_MAGIC
+                && cursor.u64()? == group
+                && cursor.u64()? == created_revision
+                && cursor.u64()? == through_op,
+        )
+    })()
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "receipt checkpoint identity is truncated",
+        )
+    })?;
+    if !identity {
+        return Err(invalid("receipt checkpoint identity mismatch".to_owned()));
+    }
+    let wire = ConsumerOffsetsWire::decode(cursor.remaining())
+        .map_err(|error| invalid(error.to_string()))?;
+    wire.validate_owners(created_revision, through_op)
+        .map_err(|error| invalid(error.to_string()))?;
+    if let Some(snapshot) = &wire.machines {
+        if snapshot.op() != through_op {
+            return Err(invalid(format!(
+                "receipt checkpoint carries machine state of op {} for op {through_op}",
+                snapshot.op()
+            )));
+        }
+        machines
+            .restore(snapshot)
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    Ok(true)
 }
 
 pub async fn write_retry_checkpoint(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {

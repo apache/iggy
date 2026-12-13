@@ -108,6 +108,12 @@ impl PartitionDirectory {
         self.ready_nodes.store(ready_nodes, Ordering::Relaxed);
     }
 
+    /// The nodes the reads narrow in-sync nodes to.
+    #[must_use]
+    pub fn ready_nodes(&self) -> u32 {
+        self.ready_nodes.load(Ordering::Relaxed)
+    }
+
     fn narrowed(&self, recorded: &Recorded) -> PartitionStatusEntry {
         let in_sync_nodes = if recorded.stale {
             0
