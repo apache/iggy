@@ -109,7 +109,7 @@ jobs:
       - name: Cache historical scaling servers and storage tests
         if: matrix.task == 'test-scaling-compat'
         id: scaling_cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           lookup-only: ${{ inputs.warm-scaling-cache }}
           path: ${{ runner.temp }}/scaling-history/${{ steps.scaling.outputs.key }}

@@ -106,7 +106,7 @@ jobs:
 
       - name: Save Swift build directory
         if: matrix.task == 'examples-swift' && steps.setup-swift.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
+        uses: actions/cache/save@v6
         with:
           path: examples/swift/getting-started/.build
           key: ${{ steps.setup-swift.outputs.cache-key }}
