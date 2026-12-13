@@ -121,6 +121,8 @@ When the server address uses `localhost` or `127.0.0.1`, the saved command inclu
 
 `-o/--output-dir` defaults to `performance_results`. Optional flags (`--remark`, `--gitref`, extra info) annotate the run. Generated charts use the in-repo report library (`core/bench/report`). The runner (`core/bench/runner`) executes benchmarks across Git revisions. You can browse or compare results in the dashboard (`core/bench/dashboard`), the same code that runs the public [benchmark dashboard](https://benchmarks.iggy.apache.org). A prebuilt dashboard image is available: `docker pull apache/iggy-bench-dashboard:edge`.
 
+When deploying the benchmark dashboard behind a reverse proxy, configure the proxy to connect to the dashboard over HTTP/1.1.
+
 ## Performance
 
 The server is thread-per-core and shared-nothing, built on `io_uring` on Linux (via `compio`), with shard and CPU pinning configurable under `[sharding]`. Throughput and latency depend heavily on hardware, transport, and payload shape (`messages-per-batch * message-size`). Run the benchmarks on your own hardware, or browse current, dated results on the [benchmark dashboard](https://benchmarks.iggy.apache.org).
