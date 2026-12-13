@@ -228,6 +228,9 @@ updates:
       - dependency-name: "System.IO.Hashing"
       - dependency-name: "Microsoft.SourceLink.GitHub"
       - dependency-name: "Microsoft.Extensions.Logging.Abstractions"
+      # Docker.DotNet's generated serializers need System.Text.Json 10 on .NET 8.
+      - dependency-name: "System.Text.Json"
+        update-types: ["version-update:semver-major"]
     groups:
       csharp:
         patterns:

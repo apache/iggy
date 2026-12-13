@@ -32,7 +32,7 @@ under the License.
         <PackageVersion Include="Moq" Version="4.21.0" />
         <PackageVersion Include="Shouldly" Version="4.3.0" />
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
-        <PackageVersion Include="System.Text.Json" Version="11.0.0" />
+        <PackageVersion Include="System.Text.Json" Version="10.0.16" />
         <PackageVersion Include="Testcontainers" Version="4.17.0" />
         <PackageVersion Include="TUnit" Version="1.90.6" />
         <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2">
