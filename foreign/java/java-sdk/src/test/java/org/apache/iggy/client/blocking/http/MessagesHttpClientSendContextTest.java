@@ -46,6 +46,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -148,32 +149,73 @@ class MessagesHttpClientSendContextTest {
     }
 
     @Test
-    void shouldResendUnderTheContextReadAgainWhenTheResendAfterAFreeSpaceRefusalIsRefused() throws IOException {
+    void shouldResendASendRefusedBelowTheFreeSpaceReserveUntilSpaceReturns() throws IOException {
         try (var server = new FakeServer();
                 var client = new IggyHttpClient(server.url())) {
             send(client, Partitioning.partitionId(3L));
-            // A 507 proves the server stored nothing, so the refused resend was the only attempt.
-            server.interruptNextRequest(507);
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
 
             send(client, Partitioning.partitionId(3L));
 
             assertThat(server.requests)
-                    .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES, GET_TOPIC, POST_MESSAGES);
+                    .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES);
         }
     }
 
     @Test
-    void shouldReturnFreeSpaceReserveReachedWhenTheResendIsRefusedBelowTheReserveToo() throws IOException {
+    void shouldReturnFreeSpaceReserveReachedWhenTheRefusalsOutlastTheRequestTimeout() throws IOException {
         try (var server = new FakeServer();
-                var client = new IggyHttpClient(server.url())) {
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(1), null)) {
             send(client, Partitioning.partitionId(3L));
-            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
-            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            for (int refusal = 0; refusal < 10; refusal++) {
+                server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            }
 
             assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
                     .isInstanceOfSatisfying(
                             IggyServerException.class,
                             error -> assertThat(error.getRawErrorCode()).isEqualTo(FREE_SPACE_RESERVE_REACHED));
+            // The pauses double from 50 ms. After 50 + 100 + 200 + 400 ms, the next pause of 800 ms passes 1 s, so the
+            // refused send takes at most five POSTs. A slow machine fits fewer, but more than the two of one resend.
+            List<String> refusedSend = server.requests.subList(2, server.requests.size());
+            assertThat(refusedSend).hasSizeBetween(3, 5).containsOnly(POST_MESSAGES);
+        }
+    }
+
+    /**
+     * A proxy can answer 507 after the server stored the send, so only the server's refusal with
+     * {@code FREE_SPACE_RESERVE_REACHED} allows a resend.
+     */
+    @ParameterizedTest(name = "a 507 with {0}")
+    @EnumSource(NotTheServers507.class)
+    void shouldReportAnUnknownOutcomeWhenASendGetsA507ThatIsNotTheServers(NotTheServers507 answer) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, 507, answer.body));
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** A 503 does not prove that the first attempt was not stored, so a refusal of the resend cannot settle it. */
+    @Test
+    void shouldReportAnUnknownOutcomeWhenTheResendAfterA503IsRefusedBelowTheFreeSpaceReserve() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, HttpStatus.SC_SERVICE_UNAVAILABLE, ""));
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
             assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES);
         }
     }
@@ -492,6 +534,19 @@ class MessagesHttpClientSendContextTest {
 
     private static JsonNode context(long incarnation) {
         return MAPPER.readTree("{\"incarnation\": " + incarnation + ", \"owner_generation\": 0, \"metadata_op\": 52}");
+    }
+
+    enum NotTheServers507 {
+        A_PROXY_HTML_PAGE("<html><body><h1>507 Insufficient Storage</h1></body></html>"),
+        NO_BODY(""),
+        // The server answers TRANSIENT_NOT_ACCEPTED with a 503, never with a 507.
+        A_SERVER_ERROR_OTHER_THAN_4109(FakeServer.error(58, "transient_not_accepted"));
+
+        private final String body;
+
+        NotTheServers507(String body) {
+            this.body = body;
+        }
     }
 
     enum LayoutChange {

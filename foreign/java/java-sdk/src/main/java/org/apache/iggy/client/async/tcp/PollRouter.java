@@ -1848,9 +1848,8 @@ final class PollRouter {
             if (dataCommand == CommandCode.Messages.POLL_DEFERRED.getValue()) {
                 attemptDeadline = deadline - DeferredPollOptions.REPLY_MARGIN.toNanos();
             }
-            if (isCapacityRefusal(refusal)) {
-                capacityRefusal = refusal;
-            }
+            // A later refusal of another kind supersedes it, so the call reports the last one.
+            capacityRefusal = isCapacityRefusal(refusal) ? refusal : null;
             if (attemptDeadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(delayMillis)) {
                 fail(deadlineRefusal());
                 return false;

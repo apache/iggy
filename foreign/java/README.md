@@ -667,7 +667,11 @@ The HTTP client sends a poll or an offset store whose context is all zero withou
 
 The SDK's custom exception types inherit from `IggyException`. When you join a failed future, the cause can come back inside a `CompletionException`. The HTTP client's `close()` method declares `IOException`. Handle these two boundaries as well as the specific SDK errors.
 
-The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy, which also resends a 507: a send refused below the free-space reserve of the partition primary, which stored nothing. That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
+The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy.
+A 507 with error `FREE_SPACE_RESERVE_REACHED` (4109) is a send that the partition primary refused for its free-space reserve, and that stored nothing.
+The client sends it again after a pause that doubles from 50 ms up to 1 s, until a resend would start past the request timeout, 30 s when none is set.
+A 507 without that error is not the server's, because a proxy can answer 507 after the server stored the send, so the client does not resend it and throws `TRANSIENT_NOT_COMMITTED` (57).
+That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
 
 On a multi-node cluster, an HTTP call often reaches a node that is not the
 partition primary. For message sends, polls and consumer offset calls, that
