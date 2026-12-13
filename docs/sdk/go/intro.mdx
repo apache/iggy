@@ -222,6 +222,20 @@ cli, err := client.NewIggyClient(
 
 `tcp.WithTLSValidateCertificate` controls certificate validation. The client also accepts `client.WithLogger` for a custom `*slog.Logger` and runs a built-in heartbeat loop (every 5 seconds by default) once connected.
 
+## Payload encryption
+
+With the SDK built from source, `client.WithEncryptor` encrypts the payload and user headers of each message before `SendMessages` sends it, and decrypts them after `PollMessages` returns them. The server stores only ciphertext:
+
+```go
+encryptor, err := iggcon.NewAes256GcmEncryptor(key) // 32 bytes; NewAes256GcmEncryptorFromBase64 takes base64
+cli, err := client.NewIggyClient(
+	client.WithTcp(tcp.WithServerAddress("localhost:8090")),
+	client.WithEncryptor(encryptor),
+)
+```
+
+The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`, so both SDKs read each other's messages with the same key. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+
 ## Username and password limits
 
 When built from source, the Go SDK checks field lengths in bytes before it sends a request. `CreateUser` returns `ErrInvalidUsername` for usernames over 50 bytes and `ErrInvalidPassword` for passwords over 100 bytes. `ChangePassword` applies the 100-byte limit to both the current and new passwords.
