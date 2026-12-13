@@ -63,13 +63,14 @@ use std::mem;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
-/// How often the metadata primary probes each node of its group, whose
-/// replies carry the nodes' partition reports. Rounds of moves and
-/// replication scans start at most this often.
+/// Normal interval between metadata probes, whose replies carry partition
+/// reports. Rounds of moves and replication scans start at most this often.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a probe answer stays evidence that its peer hears this primary.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STABLE_INTERVAL: Duration = Duration::from_secs(5);
+/// One stuck election must not prevent balancing on a surviving quorum.
+const FAILOVER_WAIT_MAX: Duration = Duration::from_secs(30);
 const GRANT_TIMEOUT: Duration = Duration::from_secs(1);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBES_PER_TICK: usize = 8;
@@ -92,6 +93,11 @@ pub const MOVE_WATCH_INTERVAL: Duration = TARGET_BACKOFF_MAX;
 const TARGET_BACKOFF_MAX: Duration = Duration::from_secs(240);
 /// Partition reports one metadata probe or reply carries.
 const STATUS_ENTRIES_PER_FRAME: usize = 512;
+/// Bound the extra probes of a voter with a burst of partition changes.
+const STATUS_BURST_INTERVAL: Duration = Duration::from_millis(100);
+/// A full reply can be all routine refreshes. Ask sooner if half the usual
+/// change budget updated the directory, allowing overlap with the cycle.
+const STATUS_BURST_CHANGES: u64 = (STATUS_ENTRIES_PER_FRAME / 4) as u64;
 /// How many passes a report waits before it counts as stale. A pass is the
 /// frames all of a node's reports fill. Changes leave the cycle half of each
 /// frame, so it comes round within two passes, and a lost reply costs one more
@@ -323,6 +329,8 @@ pub struct PrimaryRebalance {
     installed_at: u64,
     /// Per metadata member index.
     peers: Vec<Peer>,
+    /// Resume after the last voter probed when a tick exhausted its budget.
+    next_voter: u8,
     /// Learners, probed for health only, so they count toward no admission.
     learners: Vec<LearnerPeer>,
     /// Per node id.
@@ -340,6 +348,7 @@ pub struct PrimaryRebalance {
     view_since: Instant,
     next_quorum_scan: Instant,
     stable_since: Instant,
+    stable_tick: u64,
     next_move: Instant,
     cursor: Option<IggyNamespace>,
     /// Moves planned, probed or granted whose new view no report shows yet.
@@ -458,8 +467,8 @@ pub enum PrimaryHandoff {
         /// ends when the node recovers, and a later pass hands off what the
         /// shard took since.
         shedding: bool,
-        /// Partitions the pass has not visited.
-        remaining: Vec<IggyNamespace>,
+        /// A partition still awaiting heartbeat answers goes to the back.
+        remaining: VecDeque<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
         /// with the time after which the pass stops waiting for it.
         handed_off: Vec<(IggyNamespace, Instant)>,
@@ -551,6 +560,8 @@ struct Peer {
     status_cursor: Option<u64>,
     /// The last directory change sent to this peer.
     changes_sent: u64,
+    /// The last reply warrants one early probe for more changes.
+    status_burst: bool,
 }
 
 impl Peer {
@@ -946,6 +957,7 @@ impl Default for PrimaryRebalance {
             view: None,
             installed_at: 0,
             peers: Vec::new(),
+            next_voter: 0,
             learners: Vec::new(),
             eligible: Vec::new(),
             readiness_known: false,
@@ -955,6 +967,7 @@ impl Default for PrimaryRebalance {
             view_since: Instant::now(),
             next_quorum_scan: Instant::now(),
             stable_since: Instant::now(),
+            stable_tick: 0,
             next_move: Instant::now(),
             cursor: None,
             pending: BTreeMap::new(),
@@ -997,7 +1010,7 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
             answers_due_at: self.heartbeat_answers_due_at(&remaining),
-            remaining,
+            remaining: remaining.into(),
             handed_off,
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
@@ -1090,6 +1103,16 @@ where
         metadata.consensus.as_ref().is_some_and(consensus_ready)
             && metadata.applied_frontier().storage_verified()
             && !self.is_leaving()
+    }
+
+    /// A recovered partition can answer before the node has any spare
+    /// transfer capacity. Keep elections independent of voluntary placement.
+    fn accepts_primary_placement(&self) -> bool {
+        self.may_lead_partitions()
+            && !self
+                .plane
+                .partitions()
+                .recovery_at_capacity(crate::PARTITION_TRANSFERS_INFLIGHT_MAX)
     }
 
     /// Takes the sender of `vote` for a node that leaves, if it is the primary
@@ -1308,6 +1331,7 @@ where
         };
         if changed {
             state.stable_since = now;
+            state.stable_tick = self.ticks();
             state.keep_granted_moves();
         }
         if changed || readiness_known != state.readiness_known {
@@ -1387,6 +1411,7 @@ where
             next_quorum_scan: now,
             backoffs: vec![TargetBackoff::default(); node_slots],
             stable_since: now,
+            stable_tick: self.ticks(),
             next_move: now,
             next_watch: now,
             received_probe: state.received_probe,
@@ -1407,17 +1432,19 @@ where
     ) -> bool {
         let mut changed = false;
         let admission_opened = state.admission_opened;
-        for (replica, node) in (0..).zip(members.nodes()) {
+        let start = state.next_voter;
+        for replica in (start..members.len()).chain(0..start) {
             let index = usize::from(replica);
+            let node = usize::from(members.nodes()[index]);
             let ready = if replica == consensus.replica() {
-                self.may_lead_partitions()
+                self.accepts_primary_placement()
             } else {
                 state.peers[index]
                     .ready_at
                     .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
             };
-            if state.eligible[usize::from(*node)] != ready {
-                state.eligible[usize::from(*node)] = ready;
+            if state.eligible[node] != ready {
+                state.eligible[node] = ready;
                 changed = true;
             }
             if replica == consensus.replica() || outgoing.len() == PROBES_PER_TICK {
@@ -1436,8 +1463,13 @@ where
             let missed_opening = peer.nonce.is_none()
                 && admission_opened
                     .is_some_and(|opened| peer.sent_at.is_some_and(|sent| sent < opened));
+            let interval = if peer.status_burst {
+                STATUS_BURST_INTERVAL
+            } else {
+                PROBE_INTERVAL
+            };
             if !missed_opening
-                && ((peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < PROBE_INTERVAL)
+                && ((peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < interval)
             {
                 continue;
             }
@@ -1445,7 +1477,11 @@ where
             peer.replied &= peer.nonce.is_none();
             peer.nonce = Some(nonce);
             peer.sent_at = Some(now);
+            peer.status_burst = false;
             outgoing.push((replica, probe_header(consensus, nonce)));
+            if outgoing.len() == PROBES_PER_TICK {
+                state.next_voter = (replica + 1) % members.len();
+            }
         }
         changed
     }
@@ -1657,6 +1693,31 @@ where
         }
     }
 
+    /// A departing peer stops taking placements before it finishes handing
+    /// off. After a crash even the first vote can wait an idle heartbeat.
+    /// A shard may still have votes waiting for its next sweep after the
+    /// coordinator's own elections finish.
+    fn failover_pending(
+        &self,
+        state: &PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        now: Instant,
+    ) -> bool {
+        now.duration_since(state.stable_since) < FAILOVER_WAIT_MAX
+            && consensus
+                .members()
+                .nodes()
+                .iter()
+                .any(|&node| !state.eligible[usize::from(node)])
+            && (self.ticks().saturating_sub(state.stable_tick)
+                < consensus.heartbeat_schedule().idle_timeout_ticks
+                || self.plane.partitions().primary_changes_in_flight() > 0
+                || self
+                    .senders
+                    .iter()
+                    .any(|sender| sender.placement().failover_pending()))
+    }
+
     /// Plan the moves of a round when one is due, and queue the probe that
     /// captures each source's commit point.
     fn plan_primary_moves(
@@ -1672,6 +1733,9 @@ where
             && now.duration_since(state.stable_since) >= STABLE_INTERVAL
         {
             state.next_move = now + PROBE_INTERVAL;
+            if self.failover_pending(state, consensus, now) {
+                return;
+            }
             // A backed-off target that may get no move now also sits out as a
             // source: it lost the primaries moved to it, so it rarely has any
             // to give.
@@ -2017,7 +2081,7 @@ where
         reply.ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self.metadata_ready()
-                && self.may_lead_partitions(),
+                && self.accepts_primary_placement(),
         );
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
@@ -2037,6 +2101,13 @@ where
             if !self.send_rebalance(header.replica, reply, &statuses).await {
                 self.partition_status_outbox
                     .forget_unsent(&statuses, unsent);
+            }
+            let pending = self.partition_status_outbox.changes.borrow().len();
+            if pending > 0 {
+                tracing::debug!(
+                    pending_status_changes = pending,
+                    "partition reports queued after metadata probe"
+                );
             }
         } else {
             // A reply the bus refused expires the coordinator's move after
@@ -2078,8 +2149,18 @@ where
             }
             // Only a reply to the outstanding probe carries reports
             // newer than what the directory already holds.
-            if answered && consensus.members().member(header.replica).is_some() {
+            if answered && let Some(member) = consensus.members().member(header.replica) {
+                let streams = self.plane.metadata().mux_stm.streams();
+                let before = (statuses.len() == STATUS_ENTRIES_PER_FRAME)
+                    .then(|| streams.partition_status_last_change());
                 self.record_partition_statuses(statuses);
+                if let Some(before) = before {
+                    let changed = streams
+                        .partition_status_last_change()
+                        .saturating_sub(before);
+                    let mut state = self.primary_rebalance.borrow_mut();
+                    state.peers[usize::from(member)].status_burst = changed >= STATUS_BURST_CHANGES;
+                }
                 let views: Vec<_> = statuses
                     .iter()
                     .map(|status| metadata::impls::metadata::PartitionPlacementView {
@@ -2226,7 +2307,7 @@ where
             return false;
         }
         if target == consensus.node_id() {
-            return self.may_lead_partitions()
+            return self.accepts_primary_placement()
                 && self.primary_lost_at_micros() <= state.own_loss_judged;
         }
         consensus
@@ -2277,17 +2358,14 @@ where
                 let namespace = IggyNamespace::from_raw(header.namespace);
                 let partition = self.plane.partitions().get_by_ns(&namespace);
                 header.ready = u8::from(partition.is_some_and(|partition| {
-                    // A source that is overloaded still gives its partition up.
-                    (if capture {
-                        !self.is_leaving()
-                    } else {
-                        self.may_lead_partitions()
-                    }) && self.rebalance_incarnation_current(namespace, header.created_revision)
+                    self.rebalance_incarnation_current(namespace, header.created_revision)
                         && if capture {
-                            partition_history_ready(partition, &header)
+                            !self.is_leaving()
+                                && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
-                            partition_ready(partition, &header, self.primary_probation())
+                            self.accepts_primary_placement()
+                                && partition_ready(partition, &header, self.primary_probation())
                         }
                 }));
                 if let Some(partition) = partition {
@@ -2398,33 +2476,29 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        let waiting = partitions.tick_clock().now() < *answers_due_at
-            && remaining.iter().any(|namespace| {
-                partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                    self.handoff_candidates(partition.consensus(), *leaving)
-                        & !answers.takers(*namespace)
-                        != 0
-                })
-            });
-        if waiting {
-            return;
-        }
+        let waiting_for_answers = partitions.tick_clock().now() < *answers_due_at;
         let mut started = 0usize;
-        while let Some(&namespace) = remaining.last() {
+        for _ in 0..remaining.len().min(STATUS_ENTRIES_PER_FRAME) {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
                 || self.partition_view_moves_inflight.get()
                     >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
             {
                 return;
             }
-            let _: Option<IggyNamespace> = remaining.pop();
+            let Some(namespace) = remaining.pop_back() else {
+                break;
+            };
             let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
             let consensus = partition.consensus();
-            let candidates =
-                self.handoff_candidates(consensus, *leaving) & answers.takers(namespace);
-            let Some(target) = least_given(consensus, candidates, given) else {
+            let candidates = self.handoff_candidates(consensus, *leaving);
+            let takers = answers.takers(namespace);
+            if waiting_for_answers && candidates & !takers != 0 {
+                remaining.push_front(namespace);
+                continue;
+            }
+            let Some(target) = least_given(consensus, candidates & takers, given) else {
                 continue;
             };
             let expires_at = now
@@ -2454,7 +2528,7 @@ where
                 handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
             }
         }
-        if !handed_off.is_empty() {
+        if !remaining.is_empty() || !handed_off.is_empty() {
             return;
         }
         // A request that expires in its drain, or whose target goes away,

@@ -129,7 +129,7 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: true,
             answers_due_at: self.heartbeat_answers_due_at(&led),
-            remaining: led,
+            remaining: led.into(),
             handed_off: Vec::new(),
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,

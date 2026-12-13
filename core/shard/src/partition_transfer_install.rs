@@ -53,10 +53,8 @@ where
     /// repair session (transfer supersedes repair) and leaves the stage to its
     /// callers (they own the `AwaitingTarget` transition).
     ///
-    /// Refuses past [`PARTITION_TRANSFERS_INFLIGHT_MAX`]: the arm
-    /// converts to a scheduled re-arm (no failure charged -- the local slot
-    /// shortage is not the peer's fault) and the stage returns to Idle, which
-    /// is the stage the re-arm fires from.
+    /// When [`PARTITION_TRANSFERS_INFLIGHT_MAX`] is reached, the receiver
+    /// schedules a retry without charging the peer a failure.
     ///
     /// Refuses the same way while the partition is tiered and this node
     /// cannot read its object store: the peer sends stored segments as chain
@@ -88,7 +86,7 @@ where
                      it before it requests a state transfer"
                 );
             }
-            self.defer_partition_transfer_arm(partition, peer);
+            partition.schedule_transfer_rearm(peer, self.repair_retry_ticks.get());
             return;
         }
         if partition.note_transfer_waits_for_store(false) {
@@ -103,18 +101,45 @@ where
         }
         let partitions = self.plane.partitions();
         partition.set_transfer(None);
-        let Some(slot) = partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX) else {
-            tracing::info!(
+        let slot = if partition.requires_state_transfer() {
+            let Some(node) = partition.consensus().members().node(peer) else {
+                partition.transfer_rearm = None;
+                partition.consensus().begin_view_probe();
+                return;
+            };
+            partitions.try_recovery_slot(
+                PARTITION_TRANSFERS_INFLIGHT_MAX,
+                node,
+                IggyNamespace::from_raw(partition.consensus().group()),
+            )
+        } else {
+            partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX)
+        };
+        let Some(slot) = slot else {
+            if partition
+                .transfer_rearm
+                .is_some_and(|pending| pending.peer == peer)
+            {
+                return;
+            }
+            self.metrics.record_transfer_slot_deferral();
+            tracing::debug!(
                 target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
                 peer,
                 cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
-                "This node has no free partition transfer slot."
+                "Waiting for a local transfer slot or source."
             );
-            self.defer_partition_transfer_arm(partition, peer);
+            let delay = if partition.requires_state_transfer() {
+                0
+            } else {
+                self.repair_retry_ticks.get()
+            };
+            partition.schedule_transfer_rearm(peer, delay);
             return;
         };
+        partition.transfer_rearm = None;
         partition.set_repair(None);
         partition.restart_repair_budget();
         let nonce = iggy_common::random_id::get_uuid();
@@ -160,24 +185,8 @@ where
             missing_len = session.missing_len(),
             "The partition transfer awaits staging capacity on this node."
         );
-        self.defer_partition_transfer_arm(partition, peer);
+        partition.schedule_transfer_rearm(peer, self.repair_retry_ticks.get());
         false
-    }
-
-    /// Put off an arm against `peer` by one retry interval: no session, the
-    /// stage back to Idle and a re-arm the tick sweep fires. No failure is
-    /// charged, since the peer did nothing wrong.
-    fn defer_partition_transfer_arm(&self, partition: &mut IggyPartition<B, SB>, peer: u8) {
-        partition.set_transfer(None);
-        let consensus = partition.consensus();
-        if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
-            consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
-        }
-        partition.note_transfer_rearm_scheduled();
-        partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
-            peer,
-            after_ticks: self.repair_retry_ticks.get(),
-        });
     }
 
     /// Arm partition journal repair when this replica is lagging its group
@@ -1102,6 +1111,7 @@ where
             namespace_raw = namespace,
             artifacts = session.artifacts.len(),
             pulled_len = session.pulled_len,
+            partition_io_wait_depth = self.partition_io.wait_depth(),
             "partition transfer pulled every artifact"
         );
         let commit_op = session.commit_op;
@@ -1361,14 +1371,11 @@ where
         B: MessageBus + 'static,
         T: ShardsTable,
     {
-        // Deliberately NOT `transfer_rearm_backoff`: a flat interval, so a peer
-        // that spends a minute catching up costs a minute of retries rather than
-        // a climb to the 1024x ceiling.
+        // A refusal can reserve the next slot remotely. Bound the number
+        // of turns a group can claim ahead of local waiters.
+        const PRIORITY_RETRIES: u32 = 2;
+        // A transient refusal keeps a flat interval, even on a slow offer build.
         let after_ticks = self.repair_retry_ticks.get();
-        // The flat interval means a partition can sit here for hours without
-        // charging anything, so the ONLY operator signal is this count: it
-        // escalates the log level and feeds a metric, and it never touches the
-        // backoff.
         let refusals = partition.record_transfer_refusal();
         self.metrics.record_partition_transfer_refusal();
         if refusals >= TRANSFER_REFUSALS_BEFORE_ESCALATION
@@ -1392,6 +1399,12 @@ where
         }
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
+        if !rotate
+            && refusals <= PRIORITY_RETRIES
+            && let Some(rearm) = &mut partition.transfer_rearm
+        {
+            rearm.priority = true;
+        }
     }
 
     /// Drop the session, pick the next peer, and schedule the re-arm; shared by
@@ -1412,11 +1425,7 @@ where
     ) where
         B: MessageBus + 'static,
     {
-        partition.set_transfer(None);
         let consensus = partition.consensus();
-        if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
-            consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
-        }
         let next_peer = if rotate {
             consensus.forget_primary(peer);
             next_transfer_peer(
@@ -1437,15 +1446,7 @@ where
             after_ticks,
             "partition transfer did not land; scheduling a re-arm"
         );
-        // The stall budget belongs to ONE attempt: carried across, an exhausted
-        // count left every later session a single retry-interval window to land
-        // its first response, against a backoff climbing to 1024x. Livelock
-        // across attempts is bounded by `transfer_failures` and that backoff.
-        partition.note_transfer_rearm_scheduled();
-        partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
-            peer: next_peer,
-            after_ticks,
-        });
+        partition.schedule_transfer_rearm(next_peer, after_ticks);
         let config = self.plane.partitions().config().clone();
         partition.commit_journal(&config).await;
     }

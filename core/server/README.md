@@ -13,10 +13,12 @@ IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=... cargo run --bin iggy-server --rel
 The leader needs `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to create root. For local development, `--with-default-root-credentials` sets both to `iggy`. The leader records root in the metadata journal and replicates the same username and password hash to followers. Restarts recover root without these inputs. The server never generates a root password or writes either credential value to its output or log files.
 
 Missing or empty storage is initialized automatically. Existing incompatible
-storage is refused without modification. `--fresh` deletes existing data in
-the configured system path and must be an explicit reset, never a restart
-default. A new cluster starts automatically when its metadata WAL and
-superblock are absent. A node with retained metadata rejoins through recovery.
+storage is refused without modification. `--fresh` deletes all contents of
+`IGGY_PATH` (`local_data` by default), keeping the directory itself in place.
+Use a dedicated directory, especially when it is a mount point. Never keep
+`--fresh` in a restart command. A new cluster starts automatically when its
+metadata WAL and superblock are absent. A node with retained metadata rejoins
+through recovery.
 Loss of a replica's entire metadata directory is outside the automatic recovery
 guarantee, including loss on every replica. Empty metadata cannot distinguish a
 new cluster from a previously used one. Restore a verified consistent backup
@@ -201,7 +203,10 @@ committed frontier and the target's applied history, then grants the move to
 the source primary. The
 source finishes its accepted writes before it requests a persisted consensus
 view change.
-Recovering partitions are skipped without delaying transfers of other partitions.
+A node declines voluntary primary placement when its receiving slots are
+full or the number of partitions in storage recovery reaches the transfer
+cap. The target checks capacity again on the partition probe. Elections can
+still proceed.
 Every replica still stores every partition.
 Balancing primary counts does not balance bytes, throughput or CPU load. A hot
 partition still has one ordering primary.
@@ -213,7 +218,9 @@ that are in sync and reachable, and the node takes no primaries while it leaves.
 The shutdown waits for every shard to finish, at most
 `sharding.shutdown_primary_handoff_timeout` (15 s by default). `"0 s"` skips
 the handoff, and so do `"disabled"`, `"none"` and `"unlimited"`, which also read
-as zero. A second stop signal ends the handoff. The metadata group has no
+as zero. Handoff is best effort. Each shard starts at most four transfers
+per tick and waits for heartbeat answers first. Partitions still led by the
+stopping node at the deadline need elections. A second stop signal ends the handoff. The metadata group has no
 handoff and still waits for the timeout.
 
 When a node fails, each partition it led elects a new primary after a heartbeat
@@ -232,10 +239,10 @@ After a quorum restart under `replicated` durability, a partition can lose every
 On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
 
 The 10 ms tick of a shard visits only the partitions with work. A partition
-with nothing to commit, replicate, persist or repair sleeps until its next
-timeout, and a frame for it or a finished I/O step makes it due on the next
-tick. `/metrics` reports `partition_tick_visits`, the visits of a shard, and
-`partition_missed_wakeups`, the sleeping partitions that a check found with
+with no immediate work sleeps until its next timeout, replication retry or
+replica lag deadline. A frame for it or a finished I/O step makes it due on
+the next tick. `/metrics` reports `partition_tick_visits_total`, the visits of a shard, and
+`partition_missed_wakeups_total`, the sleeping partitions that a check found with
 work and woke. That check tests a few sleeping partitions per tick. Its
 counter stays at 0 on a correct server, so report a value above 0 as a bug.
 

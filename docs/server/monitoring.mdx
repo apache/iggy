@@ -24,7 +24,7 @@ The token can read every metric the server exports. Keep it in a Kubernetes Secr
 The core metrics are below. The gauges are read fresh on every scrape.
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `http_requests_total` | counter | HTTP API requests |
 | `streams`, `topics`, `partitions`, `segments` | gauge | Current number of each |
 | `messages` | gauge | Messages stored |
@@ -49,7 +49,7 @@ Two series show whether deferred reads, such as the fetches of the SDK readers, 
 Direct I/O and object store reads share one cache per shard. The local counters distinguish reads from disk, cache hits and the first use of data fetched ahead. A request can share a disk read with another poll, so requested bytes and device traffic can differ.
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `remote_read_block_hits_total` | counter | Blocks that polls took from the cache |
 | `remote_read_block_misses_total` | counter | Blocks that polls fetched, or waited for while another poll fetched them |
 | `remote_read_ahead_hits_total` | counter | First reads of blocks that readahead fetched |
@@ -100,6 +100,28 @@ In a cluster, each shard counts what it receives as a backup to keep up with its
 | `partition_duplicate_prepares_received_total` | counter | Prepares for an op that the shard had already applied or held, by `delivery` |
 | `partition_duplicate_prepare_bytes_received_total` | counter | Bytes of those duplicate prepares, by `delivery` |
 | `partition_state_transfer_bytes_received_total` | counter | Bytes of partition state transfer that the shard received, which replaces repair when the ops a backup lacks are no longer in the log |
+
+## Diagnose a busy replica
+
+Compare rates over the same interval on each shard. A node average can hide a single shard whose queue is growing.
+
+- **Idle traffic.** Each replicated partition still exchanges heartbeats. Compare the rates of `commit_batch_entries_sent_total` and `commit_reply_batch_entries_sent_total` with `partition_tick_visits_total`. Batching reduces the number of frames. The number of entries still grows with the number of partition replicas.
+- **A peer is down.** Check `partitions_in_view_change` first. If visits stay high after elections finish, check `replication_live_refusals_total` and `replication_replayed_prepares_total`. A refusal counts a copy delayed for a backup. The primary can still commit with a quorum.
+  The `partition_view_change_votes_held` gauge counts expired heartbeat votes waiting for admission. Its two components are `partition_view_change_votes_held_by_sweep` for votes waiting their turn in the shard's tick budget and `partition_view_change_votes_held_by_inflight` for votes waiting for a view change to finish.
+- **A peer is returning.** Watch `partitions_storage_recovering` on the receiver. The node declines voluntary primary placement when its receiving slots are full or the number of partitions in storage recovery reaches the transfer cap. Elections remain available.
+  `partition_transfer_slot_deferrals_total` counts requests deferred for lack of receiver capacity. `partition_transfer_refusals_total` counts refusals by the serving peer. Compare the pull and install log times for the same `namespace_raw` with `partition_io_wait_depth`.
+- **Slow writes.** Compare publish latency with `pump_tick_lateness_seconds` and `pump_tick_duration_seconds`. The first measures the delay between the timer firing and the pump starting the tick. The second measures the time spent running the tick before the timer is armed again.
+- **Disk writes after producers stop.** Ending a session can require a replicated retirement operation. Compare `partition_wal_prepares_total`, `partition_wal_checkpoint_starts_total` by trigger, `partition_wal_checkpoints_total` and `partition_retention_removals_total` with disk activity. These counters measure operations. Use filesystem and device measurements to attribute bytes.
+
+For slow elections, enable debug logging for `iggy.shard.failover`. Compare `expired_tick` and `admitted_tick` for each local vote. With `priority=true`, a peer requested a view change early, so the replica prioritized its vote once its own heartbeat expired.
+
+While votes wait, each shard reports the two hold counts, `partition_io_wait_depth` and `view_writes_pending` on each tick. The last count includes queued superblock writes, writes in progress and retries for pending views.
+
+For slow restarts, enable trace logging for `iggy.recovery`. Match `namespace_raw` across the disk load, first recovery probe and the log entry for all voters answering. The load breaks down time spent opening consensus files and reading the WAL, loading the checkpoint and segments, opening persistence with the recovered data and finishing the copy. A probe can repeat while the peers in the `awaited` bitmask remain silent.
+
+To follow redistribution, enable debug logging for `iggy.placement` for planner decisions and the number of moves in flight. At trace level, match the placement ID to each move's `operation_id`, then follow its `namespace_raw` through handover and source release. Limit tracing to a diagnostic run on large clusters. Each active move can generate many events.
+
+For a slow install, enable debug logging for `iggy.partitions.install`. The first `elapsed_us` measures the wait from queuing the install to the first service. Later entries show the phase and `since_progress_us`. For file jobs, `dispatch_to_accept_us` includes the time until the pump accepts completion, which can include queueing after the file operation finishes.
 
 ## What to alert on
 

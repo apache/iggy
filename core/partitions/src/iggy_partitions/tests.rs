@@ -79,6 +79,31 @@ fn partitions() -> IggyPartitions<IggyMessageBus> {
 }
 
 #[test]
+fn given_recovery_across_shards_when_transfers_back_off_should_keep_the_node_busy_for_placement() {
+    static USAGE: DiskUsage = DiskUsage::new();
+    let node = Arc::new(FreeSpaceReserve::new(0, &USAGE));
+    let shard = |id| {
+        IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
+            .with_transfer_space(Some(Arc::clone(&node)))
+    };
+    let first = shard(0);
+    let second = shard(1);
+    let cap = 2;
+    first.set_recovering_partitions(1);
+    first.set_recovering_partitions(1);
+    assert!(!second.recovery_at_capacity(cap));
+    second.set_recovering_partitions(1);
+    assert!(first.recovery_at_capacity(cap));
+    assert!(second.try_transfer_slot(cap).is_some());
+    first.set_recovering_partitions(0);
+    assert!(!second.recovery_at_capacity(cap));
+    second.set_recovering_partitions(cap);
+    assert!(first.recovery_at_capacity(cap));
+    drop(second);
+    assert!(!first.recovery_at_capacity(cap));
+}
+
+#[test]
 fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_disk_until_release() {
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
@@ -101,7 +126,9 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     let first = shard(0);
     let second = shard(1);
     let active = first.try_transfer_slot(2).expect("first shard starts");
+    assert!(!second.transfer_slots_full(2));
     let stalled = second.try_transfer_slot(2).expect("second shard starts");
+    assert!(first.transfer_slots_full(2));
     assert!(
         second.try_transfer_slot(2).is_none(),
         "two transfers already own the node slots"
@@ -122,6 +149,7 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     assert!(second.try_transfer_slot(2).is_none());
     assert_eq!(node.pending_bytes(), 100);
     drop(pending_io);
+    assert!(!first.transfer_slots_full(2));
     let retry = second
         .try_transfer_slot(2)
         .expect("a failed transfer returns its node slot");
@@ -1268,8 +1296,24 @@ fn given_a_live_namespace_when_inserting_it_again_should_replace_its_partition()
 /// The partition ids that a shard tick at `now` visits.
 fn due(partitions: &IggyPartitions<IggyMessageBus>, now: u64) -> Vec<usize> {
     let mut due = Vec::new();
-    partitions.due_namespaces(now, &mut due);
+    partitions.due_namespaces(now, 0, &mut due);
     due.iter().map(IggyNamespace::partition_id).collect()
+}
+
+#[test]
+fn given_a_slow_tick_when_the_bus_deadline_passes_should_visit_before_the_logical_timeout() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partitions = shard_with(&[namespace]);
+    let deadline = WakeAt {
+        tick: 10,
+        micros: 500,
+    };
+    partitions.settle(&namespace, Some(deadline));
+    let mut due = Vec::new();
+    partitions.due_namespaces(1, deadline.micros - 1, &mut due);
+    assert_eq!(due, []);
+    partitions.due_namespaces(2, deadline.micros, &mut due);
+    assert_eq!(due, [namespace]);
 }
 
 #[test]
@@ -1278,7 +1322,13 @@ fn given_a_settled_partition_when_ticks_pass_should_be_due_from_its_wake_tick_on
     let partitions = shard_with(&[quiet, busy]);
     assert_eq!(due(&partitions, 1), [0, 1], "a new partition is due");
 
-    partitions.settle(&quiet, Some(10));
+    partitions.settle(
+        &quiet,
+        Some(WakeAt {
+            tick: 10,
+            ..WAKE_NEVER
+        }),
+    );
     partitions.settle(&busy, None);
     assert_eq!(due(&partitions, 9), [1]);
     assert_eq!(due(&partitions, 10), [0, 1]);
@@ -1321,7 +1371,7 @@ fn given_a_sleeping_partition_when_the_table_hands_it_out_should_be_due_again() 
     let namespace = IggyNamespace::new(1, 1, 0);
     for (name, access) in accesses {
         let partitions = shard_with(&[namespace]);
-        partitions.settle(&namespace, Some(u64::MAX));
+        partitions.settle(&namespace, Some(WAKE_NEVER));
         assert!(due(&partitions, 1).is_empty(), "{name}: asleep");
         assert!(partitions.sleeper(0, 1).is_some(), "{name}: a sleeper");
 
@@ -1335,7 +1385,7 @@ fn given_a_sleeping_partition_when_the_table_hands_it_out_should_be_due_again() 
 fn given_a_sleeping_partition_when_removed_should_leave_its_slot_awake_for_the_next_one() {
     let [removed, newcomer] = [0, 1].map(|id| IggyNamespace::new(1, 1, id));
     let partitions = shard_with(&[removed]);
-    partitions.settle(&removed, Some(u64::MAX));
+    partitions.settle(&removed, Some(WAKE_NEVER));
 
     drop(partitions.remove(&removed));
     assert!(due(&partitions, 1).is_empty(), "a vacant slot is never due");
@@ -1353,8 +1403,14 @@ fn given_sleeping_partitions_when_waking_all_should_make_each_one_due() {
     let namespaces = [0, 1, 2].map(|id| IggyNamespace::new(1, 1, id));
     let partitions = shard_with(&namespaces);
     drop(partitions.remove(&namespaces[1]));
-    partitions.settle(&namespaces[0], Some(u64::MAX));
-    partitions.settle(&namespaces[2], Some(50));
+    partitions.settle(&namespaces[0], Some(WAKE_NEVER));
+    partitions.settle(
+        &namespaces[2],
+        Some(WakeAt {
+            tick: 50,
+            ..WAKE_NEVER
+        }),
+    );
 
     partitions.wake_all();
     assert_eq!(due(&partitions, 1), [0, 2]);
@@ -1371,16 +1427,16 @@ async fn given_sleeping_ring_owners_when_shedding_should_wake_only_the_shed_ones
     let partitions = shard_with_ring_budget(budget, &[shed, kept]);
     grow_ring(&partitions, shed, RING_OPS).await;
     grow_ring(&partitions, kept, RING_OPS).await;
-    partitions.settle(&shed, Some(u64::MAX));
-    partitions.settle(&kept, Some(u64::MAX));
+    partitions.settle(&shed, Some(WAKE_NEVER));
+    partitions.settle(&kept, Some(WAKE_NEVER));
 
     assert!(partitions.shed_repair_rings().unwrap().bodies_released > 0);
     assert_eq!(due(&partitions, 1), [0]);
     // The layout read hands the partition out, so it comes after.
     assert_eq!(ring_layout(&partitions, kept, RING_OPS), "BBBB");
 
-    partitions.settle(&shed, Some(u64::MAX));
-    partitions.settle(&kept, Some(u64::MAX));
+    partitions.settle(&shed, Some(WAKE_NEVER));
+    partitions.settle(&kept, Some(WAKE_NEVER));
     assert_eq!(partitions.shed_repair_rings().unwrap().bodies_released, 0);
     assert!(
         due(&partitions, 1).is_empty(),
@@ -1398,7 +1454,7 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
     grow_ring(&partitions, second, 1..=1).await;
     assert_eq!(partitions.gauge_sums(), GaugeShare::default());
 
-    partitions.settle(&first, Some(u64::MAX));
+    partitions.settle(&first, Some(WAKE_NEVER));
     let first_share = partitions.gauge_sums();
     assert_eq!(first_share.repair_ring_entries, RING_OPS.count());
     assert!(first_share.repair_ring_bytes > 0);
@@ -1412,7 +1468,7 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
 
     // The ring grows with no settle: the sums keep the old share, and the
     // check for missed wake-ups sees the difference.
-    partitions.settle(&second, Some(u64::MAX));
+    partitions.settle(&second, Some(WAKE_NEVER));
     let journal = &partitions.slots()[1].as_ref().unwrap().partition().log;
     journal
         .journal()

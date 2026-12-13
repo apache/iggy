@@ -535,7 +535,7 @@ where
     /// a per-session counter bounded nothing and a permanent failure cycled
     /// abandon -> repair -> refusal -> re-arm at zero forever. Reset by
     /// [`Self::note_transfer_progress`] and by
-    /// [`Self::note_transfer_rearm_scheduled`]; livelock across attempts is
+    /// [`Self::schedule_transfer_rearm`]. Livelock across attempts is
     /// bounded by [`Self::transfer_failures`] and its exponential backoff.
     transfer_attempts: u32,
     /// Repair stall rounds without progress in [`Self::repair_charged_view`],
@@ -576,14 +576,13 @@ where
     /// [`Self::note_transfer_installed`]; drives the re-arm backoff.
     transfer_failures: u32,
     /// CONSECUTIVE transient refusals (a peer that cannot serve right now).
-    /// Drives log escalation only -- never the backoff. See
+    /// Drives log escalation and queue priority, never the backoff. See
     /// [`Self::record_transfer_refusal`].
     transfer_refusals: u32,
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
-    /// A scheduled transfer re-arm: try `peer` again once `after_ticks`
-    /// consensus ticks elapse. Owned by the shard tick sweep; while one is
+    /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
     /// Memoized segment-payload checksum state, keyed by segment base offset.

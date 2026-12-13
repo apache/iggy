@@ -452,15 +452,15 @@ pub(crate) struct SpilledHasher {
 
 /// A scheduled transfer re-arm (see `IggyPartition::transfer_rearm`).
 ///
-/// The shard tick sweep counts `after_ticks` down and arms a fresh session
-/// against `peer` when it reaches zero, provided nothing else armed one in
-/// the meantime.
-#[derive(Debug, Clone, Copy)]
+/// A sleeping partition can skip ticks without extending the backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingTransferRearm {
     /// The peer that the new session pulls from.
     pub peer: u8,
-    /// The ticks left until the re-arm.
-    pub after_ticks: u32,
+    /// First eligible tick on the partition's shard clock.
+    pub retry_at: u64,
+    /// A remote refusal can leave a reservation on the serving shard.
+    pub priority: bool,
 }
 
 /// One artifact slot of an in-flight partition transfer.
@@ -2055,6 +2055,8 @@ pub struct PlannedOffsetWrite {
 pub(crate) struct PendingInstall {
     _floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
+    queued_at_micros: u64,
+    last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
@@ -2099,6 +2101,7 @@ struct TransferredChain {
     remote: Vec<SegmentRecord>,
 }
 
+#[derive(Debug)]
 enum InstallPhase {
     StageOffsets(usize),
     Drain,
@@ -2130,6 +2133,7 @@ enum InstallPhase {
     Done,
 }
 
+#[derive(Debug)]
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,

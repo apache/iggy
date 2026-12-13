@@ -87,6 +87,58 @@ fn source_probes_sent(shard: &TestShard) -> usize {
         .count()
 }
 
+#[test]
+fn given_another_shard_with_votes_pending_when_the_heartbeat_wait_ends_should_bound_the_extra_wait()
+{
+    let (mut shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let (other, _main, _reply) = crate::shard_channel(1, 1, 1);
+    shard.senders.push(other.clone());
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    state.stable_tick = shard.ticks();
+    for _ in 0..consensus.heartbeat_schedule().idle_timeout_ticks {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    let mut captures = Vec::new();
+    other.placement().set_failover_pending(true);
+    shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
+    assert_eq!(captures.len(), 0);
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+
+    other.placement().set_failover_pending(false);
+    shard.plan_primary_moves(
+        &mut state,
+        consensus,
+        now + STABLE_INTERVAL + PROBE_INTERVAL,
+        &mut captures,
+    );
+    assert_ne!(captures.len(), 0);
+}
+
+#[test]
+fn given_a_lost_peer_when_planning_voluntary_moves_should_wait_for_failover_but_bound_the_wait() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    state.stable_tick = shard.ticks();
+    let mut captures = Vec::new();
+    shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
+    assert_eq!(captures.len(), 0);
+    shard.plan_primary_moves(
+        &mut state,
+        consensus,
+        now + FAILOVER_WAIT_MAX,
+        &mut captures,
+    );
+    assert_ne!(captures.len(), 0);
+}
+
 #[compio::test]
 async fn given_every_primary_on_one_node_when_the_coordinator_ticks_should_plan_one_round_that_ends_in_balance()
  {
@@ -582,11 +634,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             ready_at: Some(previous),
             tiered_storage_ready_at: Some(previous),
             live_at: Some(previous),
-            answered_at: None,
-            heard: false,
-            replied: false,
-            status_cursor: None,
-            changes_sent: 0,
+            ..Peer::default()
         };
         let mut invalid = reply;
         match changed {

@@ -76,6 +76,11 @@ impl ShardMetrics {
             "1 while the message pump of this shard runs too late for the node to lead partitions",
             self.placement.pump_overloaded.clone(),
         );
+        registry.register(
+            "pump_tick_duration_seconds",
+            "time spent running a consensus tick before rearming the pump timer",
+            self.pump_tick_duration.clone(),
+        );
         self.register_cache_reads(registry);
         self.register_remote_reads(registry);
         self.register_object_store(registry);
@@ -187,6 +192,16 @@ impl ShardMetrics {
             self.partition_transfer_refusals_total.clone(),
         );
         registry.register(
+            "partition_transfer_slot_deferrals",
+            "partition transfer requests deferred for lack of receiver capacity",
+            self.partition_transfer_slot_deferrals.clone(),
+        );
+        registry.register(
+            "partition_retention_removals",
+            "successful local segment removals by partition retention",
+            self.partition_retention_removals.clone(),
+        );
+        registry.register(
             "partition_applied_divergences",
             "adopted views that contradicted an applied partition op; non-zero means committed \
              history diverged",
@@ -276,6 +291,16 @@ impl ShardMetrics {
             "backups whose heartbeat timer fired and whose vote waits for the per-shard view \
              change limits; non-zero while a failover is paced",
             self.partition_view_change_votes_held.clone(),
+        );
+        registry.register(
+            "partition_view_change_votes_held_by_sweep",
+            "heartbeat votes waiting for a turn in the per-sweep vote budget",
+            self.partition_view_change_votes_held_by_sweep.clone(),
+        );
+        registry.register(
+            "partition_view_change_votes_held_by_inflight",
+            "heartbeat votes waiting for an in-flight view change to finish",
+            self.partition_view_change_votes_held_by_inflight.clone(),
         );
         registry.register(
             "partitions_under_replicated",

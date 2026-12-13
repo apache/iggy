@@ -123,6 +123,30 @@ fn removing_a_poll_window_retracts_its_gauges_and_keeps_shard_totals() {
 }
 
 #[test]
+fn given_receiver_pressure_when_scraping_should_distinguish_local_work_from_peer_refusals() {
+    let metrics = ShardMetrics::for_shard();
+    metrics.record_transfer_slot_deferral();
+    metrics.record_retention_removal();
+    metrics.record_pump_tick_duration(consensus::TICK_INTERVAL);
+    let mut registry = Registry::default();
+    metrics.register(&mut registry);
+    let mut buffer = String::new();
+    prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+    for expected in [
+        "partition_transfer_slot_deferrals_total 1",
+        "partition_transfer_refusals_total 0",
+        "partition_retention_removals_total 1",
+        "pump_tick_duration_seconds_count 1",
+        "pump_tick_lateness_seconds_count 0",
+    ] {
+        assert!(
+            buffer.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
+
+#[test]
 fn persistence_scrape_distinguishes_retained_budget_from_wal_file_bytes() {
     let metrics = ShardMetrics::for_shard();
     metrics.set_partition_levels(&partitions::GaugeShare {

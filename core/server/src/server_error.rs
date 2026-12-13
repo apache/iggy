@@ -974,7 +974,7 @@ pub enum ServerError {
         max: usize,
     },
     /// `--fresh` could not remove a path of the data directory.
-    #[error("--fresh could not remove the system path at {path}")]
+    #[error("--fresh could not clear the system path at {path}")]
     FreshWipeFailed {
         /// The path that could not be removed.
         path: PathBuf,

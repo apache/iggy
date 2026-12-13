@@ -26,14 +26,15 @@ use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, Wi
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::placement_plan::{PlacementPlan, PlacementWalk, plan_slice};
+use metadata::placement_plan::{PlacementPlan, PlacementWalk, group_movement, plan_slice};
+use metadata::stm::cluster::ClusterState;
+use metadata::stm::placement_operation::PlacementRecord;
 use server_common::Message;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{debug, info, trace};
 
-/// How often the metadata primary plans the next step of each placement
-/// operation.
+/// Fallback for an unfinished walk or changed readiness without a commit.
 pub const PLACEMENT_PLAN_INTERVAL: Duration = Duration::from_millis(200);
 /// Partition groups one plan of one operation visits, so a plan stays short
 /// at any cluster size. The next plan resumes after the last group visited.
@@ -45,7 +46,8 @@ pub const PLACEMENT_STEP_RETRY: Duration = Duration::from_secs(2);
 /// Shard 0 of the metadata primary: the steps it proposed and when.
 #[derive(Debug, Default)]
 pub struct PlacementCoordinator {
-    next_plan: Option<Instant>,
+    /// Cluster revision at the last plan and the fallback deadline.
+    next_plan: Option<(u64, Instant)>,
     /// Per operation, the revision a step was proposed against and when.
     proposed: BTreeMap<u64, ProposedStep>,
     /// Per operation, where its next plan resumes the walk of the groups.
@@ -55,6 +57,17 @@ pub struct PlacementCoordinator {
 }
 
 impl PlacementCoordinator {
+    fn plan_due(&mut self, now: Instant, revision: u64) -> bool {
+        if let Some((planned, deadline)) = self.next_plan
+            && planned == revision
+            && now < deadline
+        {
+            return false;
+        }
+        self.next_plan = Some((revision, now + PLACEMENT_PLAN_INTERVAL));
+        true
+    }
+
     fn discard(&mut self, operation_id: u64) {
         if let Some(discarded) = self.proposed.remove(&operation_id) {
             let _: Option<PlacementWalk> = self.walks.insert(operation_id, discarded.previous_walk);
@@ -98,12 +111,18 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
+        // Both a committed step and a terminal movement advance this
+        // revision. Data and namespace writes alone must not trigger a walk.
+        let revision = metadata
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.revision);
+        if !self
+            .placement_coordinator
+            .borrow_mut()
+            .plan_due(now, revision)
         {
-            let mut coordinator = self.placement_coordinator.borrow_mut();
-            if coordinator.next_plan.is_some_and(|next| now < next) {
-                return;
-            }
-            coordinator.next_plan = Some(now + PLACEMENT_PLAN_INTERVAL);
+            return;
         }
         let available = self
             .peer_observations()
@@ -132,18 +151,29 @@ where
                 .active_placements()
                 .filter_map(|record| {
                     let operation_id = record.operation_id;
+                    trace_moves(consensus.node_id(), &inner.cluster, record);
                     // A step waits for its revision to change. Planning
                     // it again would only move the walk past it.
-                    let waiting = proposed.get(&operation_id).is_some_and(|proposal| {
-                        proposal.revision == record.revision
-                            && now.saturating_duration_since(proposal.at) < PLACEMENT_STEP_RETRY
-                    });
-                    if waiting {
+                    if let Some(proposal) = proposed.get(&operation_id)
+                        && proposal.revision == record.revision
+                        && now.saturating_duration_since(proposal.at) < PLACEMENT_STEP_RETRY
+                    {
+                        trace!(
+                            target: "iggy.placement",
+                            node = consensus.node_id(),
+                            placement_id = operation_id,
+                            revision = record.revision,
+                            step = ?proposal.step,
+                            wait_ms = now.saturating_duration_since(proposal.at).as_millis(),
+                            "Placement waits for proposed step to commit"
+                        );
                         return None;
                     }
                     let walk = walks.entry(operation_id).or_default();
                     let previous_walk = *walk;
-                    match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
+                    let plan = plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK);
+                    trace_plan(consensus.node_id(), inner.cluster.revision, record, plan);
+                    match plan {
                         PlacementPlan::Step(step) => {
                             let _: Option<ProposedStep> = proposed.insert(
                                 operation_id,
@@ -293,5 +323,68 @@ where
         if metadata.persist_superblock_if_needed(consensus).await {
             dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
         }
+    }
+}
+
+fn trace_plan(node: u8, cluster_revision: u64, placement: &PlacementRecord, plan: PlacementPlan) {
+    debug!(
+        target: "iggy.placement",
+        node,
+        request_id = placement.request_id,
+        placement_id = placement.operation_id,
+        revision = placement.revision,
+        cluster_revision,
+        phase = ?placement.phase,
+        started = placement.moves_started,
+        completed = placement.moves_completed,
+        inflight = placement.inflight.len(),
+        ?plan,
+        "Placement plan"
+    );
+}
+
+fn trace_moves(node: u8, cluster: &ClusterState, placement: &PlacementRecord) {
+    if !tracing::enabled!(target: "iggy.placement", tracing::Level::TRACE) {
+        return;
+    }
+    for &operation_id in &placement.inflight {
+        let Some(movement) = cluster.move_record(operation_id) else {
+            continue;
+        };
+        let status = group_movement(movement);
+        trace!(
+            target: "iggy.placement",
+            node,
+            placement_id = placement.operation_id,
+            cluster_revision = cluster.revision,
+            operation_id,
+            namespace_raw = movement.namespace,
+            updated_op = movement.updated_op,
+            phase = ?status.phase,
+            staged_nodes = movement.staged_nodes,
+            missing_nodes = status.missing_nodes,
+            acked_nodes = movement.acked_nodes,
+            source_only_nodes = movement.source_only_nodes(),
+            released_nodes = movement.released_nodes,
+            store_blocker = ?status.store_blocker,
+            "Placement move evidence"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_placement_step_when_the_revision_advances_should_plan_before_the_fallback() {
+        let mut coordinator = PlacementCoordinator::default();
+        let now = Instant::now();
+        let tick = PLACEMENT_PLAN_INTERVAL / 10;
+        assert!(coordinator.plan_due(now, 1));
+        assert!(!coordinator.plan_due(now + tick, 1));
+        assert!(coordinator.plan_due(now + tick, 2));
+        assert!(!coordinator.plan_due(now + PLACEMENT_PLAN_INTERVAL, 2));
+        assert!(coordinator.plan_due(now + tick + PLACEMENT_PLAN_INTERVAL, 2));
     }
 }

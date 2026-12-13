@@ -40,7 +40,8 @@ async fn given_scheduled_transfer_when_repair_catches_up_should_cancel_only_caug
         );
         partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
             peer: 0,
-            after_ticks: u32::from(repair_finished),
+            retry_at: u64::from(repair_finished) + 1,
+            priority: false,
         });
         partition.set_repair(repair_finished.then_some(partitions::RepairSession {
             nonce: 1,
@@ -416,7 +417,8 @@ async fn given_ring_that_cannot_convert_when_ring_is_spent_should_never_arm_a_tr
         if replica != REPAIR_PRIMARY {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
             });
         }
         owner.plane.partitions().insert(namespace, partition);
@@ -898,7 +900,8 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
         ("a scheduled re-arm", LAGGING_COMMIT_MAX, |partition| {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
             });
         }),
         ("a transfer stage", LAGGING_COMMIT_MAX, |partition| {
@@ -1265,7 +1268,8 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
     let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
     backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
         peer: REPAIR_PRIMARY,
-        after_ticks: REARM_BACKOFF_TICKS,
+        retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+        priority: false,
     });
     owner.plane.partitions().insert(namespace, backup);
 

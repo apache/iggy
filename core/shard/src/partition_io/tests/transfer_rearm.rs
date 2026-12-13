@@ -17,6 +17,215 @@
 
 use super::*;
 
+async fn arm_missing_voter(
+    owner: &IoTestShard,
+    bus: &Rc<IggyMessageBus>,
+    directory: &Path,
+    namespace: IggyNamespace,
+) -> PrepareHeader {
+    let partitions = owner.plane.partitions();
+    let mut backup = repairing_backup(bus, namespace, 0, 0);
+    let path = directory.join(namespace.inner().to_string());
+    std::fs::create_dir(&path).unwrap();
+    let path = path.to_str().unwrap();
+    backup.set_partition_dir(path.to_owned());
+    partitions::state_transfer::mark_materialization_missing(path, 0)
+        .await
+        .unwrap();
+    Box::pin(backup.open_persistence()).await.unwrap();
+    backup.consensus().begin_storage_recovery();
+    partitions.insert(namespace, backup);
+    let head = *primary_prepares(bus, namespace, 1).await[0].header();
+    owner
+        .on_start_view(start_view_suffix(namespace, REPAIR_VIEW, 1, 1, &[head]))
+        .await;
+    let partition = partitions.peek_by_ns(&namespace).unwrap();
+    assert_eq!(partition.consensus().commit_max(), 1);
+    assert!(partition.consensus().view_log_unproven());
+    head
+}
+
+#[compio::test]
+async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_reserved_group_then_yield()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [reserved, waiting] = [2, 1].map(|id| IggyNamespace::new(0, 0, id));
+    for namespace in [reserved, waiting] {
+        arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
+    }
+    for expected in [reserved, reserved, waiting] {
+        let nonce = partitions
+            .peek_by_ns(&reserved)
+            .unwrap()
+            .transfer()
+            .unwrap()
+            .nonce;
+        owner
+            .on_message(transient_transfer_refusal(
+                reserved,
+                (REPAIR_PRIMARY, nonce),
+            ))
+            .await;
+        let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+        let slots: Vec<_> = (0..cap)
+            .map(|_| partitions.try_transfer_slot(cap).unwrap())
+            .collect();
+        for _ in 0..2 {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+        drop(slots);
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(partitions.transfers_inflight(), 1);
+        assert!(
+            partitions
+                .peek_by_ns(&expected)
+                .unwrap()
+                .transfer()
+                .is_some(),
+            "expected {expected:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_missing_voters_when_a_source_is_busy_should_park_and_wake_in_order() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let voters = [4, 3, 2, 1].map(|id| IggyNamespace::new(0, 0, id));
+    let [first, cancelled, second, third] = voters;
+    for namespace in voters {
+        arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    assert_eq!(partitions.transfers_inflight(), 1);
+    let mut due = Vec::new();
+    partitions.due_namespaces(owner.ticks() + 1, bus.monotonic_micros(), &mut due);
+    due.retain(|namespace| voters.contains(namespace));
+    assert_eq!(due, [first]);
+    assert!(partitions.recovery_at_capacity(voters.len()));
+    drop(partitions.remove(&cancelled));
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(partitions.recovery_at_capacity(3));
+    assert!(!partitions.recovery_at_capacity(4));
+    let held = partitions.remove(&first).unwrap();
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(!partitions.recovery_at_capacity(3));
+    assert!(partitions.peek_by_ns(&second).unwrap().transfer().is_none());
+    drop(held);
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(partitions.peek_by_ns(&second).unwrap().transfer().is_some());
+    assert!(partitions.peek_by_ns(&third).unwrap().transfer().is_none());
+    owner.set_repair_retry_ticks(1);
+    for _ in 0..=consensus::STATE_TRANSFER_MAX_STALL_RETRIES {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let retry = partitions
+        .peek_by_ns(&second)
+        .unwrap()
+        .transfer_rearm
+        .unwrap();
+    assert_eq!(retry.peer, REPAIR_NEXT_PEER);
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(partitions.peek_by_ns(&third).unwrap().transfer().is_some());
+    while owner.ticks() < retry.retry_at {
+        assert!(partitions.peek_by_ns(&second).unwrap().transfer().is_none());
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let resumed = partitions.peek_by_ns(&second).unwrap();
+    assert_eq!(resumed.transfer().unwrap().peer, REPAIR_NEXT_PEER);
+}
+
+#[compio::test]
+async fn given_a_queued_voter_when_a_new_primary_takes_over_should_wake_and_leave_the_old_queue() {
+    const NEW_VIEW: u32 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [first, moving, waiting] = [3, 2, 1].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&owner, &bus, directory.path(), first).await;
+    let head = arm_missing_voter(&owner, &bus, directory.path(), moving).await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+
+    owner
+        .on_start_view(start_view_suffix(moving, NEW_VIEW, 1, 1, &[head]))
+        .await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    let moved = partitions.peek_by_ns(&moving).unwrap();
+    assert_eq!(moved.consensus().view(), NEW_VIEW);
+    assert_eq!(moved.transfer().unwrap().peer, REPAIR_NEXT_PEER);
+    assert!(moved.consensus().view_log_unproven());
+    assert!(
+        partitions
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_none()
+    );
+
+    drop(partitions.remove(&first));
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    let resumed = partitions.peek_by_ns(&waiting).unwrap();
+    assert_eq!(resumed.transfer().unwrap().peer, REPAIR_PRIMARY);
+}
+
+#[compio::test]
+async fn given_a_voter_missing_its_data_when_slots_fill_should_retry_without_another_view_probe() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 3);
+    let mut backup = repairing_backup(&bus, namespace, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    backup.set_partition_dir(path.to_owned());
+    partitions::state_transfer::mark_materialization_missing(path, 0)
+        .await
+        .unwrap();
+    Box::pin(backup.open_persistence()).await.unwrap();
+    assert!(backup.requires_state_transfer());
+    backup.consensus().init();
+    let partitions = owner.plane.partitions();
+    partitions.insert(namespace, backup);
+    let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+    let slots: Vec<_> = (0..cap)
+        .map(|_| partitions.try_transfer_slot(cap).unwrap())
+        .collect();
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    owner
+        .arm_partition_transfer(partition, REPAIR_PRIMARY)
+        .await;
+    assert!(partition.transfer_rearm.is_some());
+    assert!(partition.consensus().is_transferring());
+    assert!(partition.repair().is_none());
+    assert_eq!(stall_rounds(&owner, namespace, 3).await, [(None, None); 3]);
+    let waiting = partitions.get_by_ns(&namespace).unwrap();
+    assert!(waiting.requires_state_transfer());
+    assert!(waiting.consensus().is_normal());
+    assert!(waiting.consensus().is_transferring());
+    assert!(waiting.transfer_rearm.unwrap().retry_at <= owner.ticks());
+    drop(slots);
+    assert_eq!(
+        stall_rounds(&owner, namespace, 1).await,
+        [(None, Some(REPAIR_PRIMARY))]
+    );
+    assert!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer_rearm
+            .is_none()
+    );
+}
+
 #[compio::test]
 async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
  {
@@ -437,7 +646,8 @@ async fn given_spent_rings_at_ceiling_when_transfers_cannot_arm_should_admit_wai
             }
             backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
             });
         } else {
             backup.set_repair(None);
@@ -530,6 +740,192 @@ async fn given_staggered_sessions_at_ceiling_when_rotating_should_preserve_each_
     }
 }
 
+#[compio::test]
+async fn given_two_backups_when_heartbeat_votes_are_due_should_start_apart_and_finish_without_a_peer()
+ {
+    const ROUNDS: usize = 4;
+    const GROUPS: usize = ROUNDS * PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    const HEARTBEAT_TICKS: u64 = 2 * ROUNDS as u64;
+    let namespaces: Vec<_> = (0..GROUPS)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for replica in [REPAIR_BACKUP, REPAIR_NEXT_PEER] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        for &namespace in &namespaces {
+            partitions.insert(
+                namespace,
+                quiet_backup_at(&bus, namespace, HEARTBEAT_TICKS, replica),
+            );
+        }
+        for _ in 1..HEARTBEAT_TICKS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            assert!(!sender.placement().failover_pending());
+        }
+        for round in 1..=ROUNDS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            assert!(sender.placement().failover_pending());
+            let cast = round * PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+            let expected = if replica == REPAIR_BACKUP {
+                &namespaces[..cast]
+            } else {
+                &namespaces[GROUPS - cast..]
+            };
+            let voted: Vec<_> = namespaces
+                .iter()
+                .copied()
+                .filter(|namespace| {
+                    let group = partitions.get_by_ns(namespace).unwrap();
+                    group.consensus().votes_to_leave_view()
+                })
+                .collect();
+            assert_eq!(voted, expected, "replica {replica}, round {round}");
+            assert_eq!(
+                owner.metrics().partition_vote_holds_value(),
+                (i64::try_from(GROUPS - cast).unwrap(), 0)
+            );
+        }
+        for namespace in &namespaces {
+            partitions.remove(namespace).unwrap();
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert!(!sender.placement().failover_pending());
+    }
+}
+
+#[compio::test]
+async fn given_early_peer_votes_when_heartbeats_expire_should_prioritize_without_counting_them() {
+    const LIMIT: usize = PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    const HEARTBEAT_TICKS: u64 = 3;
+    let namespaces: Vec<_> = (0..2 * LIMIT)
+        .map(|id| IggyNamespace::new(0, 0, id))
+        .collect();
+    for (replica, peer) in [
+        (REPAIR_BACKUP, REPAIR_NEXT_PEER),
+        (REPAIR_NEXT_PEER, REPAIR_BACKUP),
+    ] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        for &namespace in &namespaces {
+            partitions.insert(
+                namespace,
+                quiet_backup_at(&bus, namespace, HEARTBEAT_TICKS, replica),
+            );
+        }
+        let (first, last) = namespaces.split_at(LIMIT);
+        let (ordinary, early) = if replica == REPAIR_BACKUP {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        for &namespace in early {
+            let MessageBag::StartViewChange(vote) =
+                view_control_message(namespace, Command::StartViewChange, REPAIR_VIEW + 1, peer)
+            else {
+                unreachable!()
+            };
+            owner.on_start_view_change(vote).await;
+        }
+        let votes = |groups: &[IggyNamespace]| {
+            groups
+                .iter()
+                .filter(|namespace| {
+                    let consensus = partitions.get_by_ns(namespace).unwrap().consensus();
+                    assert!(consensus.is_normal());
+                    assert_eq!(consensus.view(), REPAIR_VIEW);
+                    consensus.votes_to_leave_view()
+                })
+                .count()
+        };
+        for _ in 1..HEARTBEAT_TICKS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            assert_eq!(votes(&namespaces), 0);
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(votes(early), LIMIT - 1, "replica {replica}");
+        assert_eq!(votes(ordinary), 1, "ordinary votes must still advance");
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(votes(&namespaces), namespaces.len());
+    }
+}
+
+#[compio::test]
+async fn given_a_declined_vote_when_the_primary_heartbeats_should_drop_priority_only_on_new_evidence()
+ {
+    const HEARTBEAT_TICKS: u64 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partition = quiet_backup(&bus, namespace, HEARTBEAT_TICKS);
+    let consensus = partition.consensus();
+    let heartbeat = |stamp| {
+        CommitEntry::new(
+            namespace.inner(),
+            0,
+            REPAIR_VIEW,
+            0,
+            stamp,
+            HeartbeatState::Busy,
+            REPAIR_PRIMARY,
+            0,
+        )
+    };
+    let vote = |peer| {
+        let MessageBag::StartViewChange(message) =
+            view_control_message(namespace, Command::StartViewChange, REPAIR_VIEW + 1, peer)
+        else {
+            unreachable!()
+        };
+        consensus.handle_start_view_change(PlaneKind::Partitions, message.header())
+    };
+    let _ = consensus.handle_commit(&heartbeat(1));
+    assert!(vote(REPAIR_NEXT_PEER).is_empty());
+    assert!(consensus.declined_early_vote());
+    let _ = consensus.handle_commit(&heartbeat(1));
+    assert!(consensus.declined_early_vote());
+    let _ = consensus.handle_commit(&heartbeat(2));
+    assert!(!consensus.declined_early_vote());
+    assert!(vote(REPAIR_NEXT_PEER).is_empty());
+    assert!(consensus.declined_early_vote());
+    let _ = vote(REPAIR_PRIMARY);
+    assert_eq!(consensus.view(), REPAIR_VIEW + 1);
+    assert!(!consensus.declined_early_vote());
+}
+
+#[compio::test]
+async fn given_a_skipped_heartbeat_vote_when_the_other_backup_votes_should_join_immediately() {
+    const HEARTBEAT_TICKS: u64 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    for partition_id in 0..=PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX {
+        let namespace = IggyNamespace::new(0, 0, partition_id);
+        partitions.insert(
+            namespace,
+            quiet_backup_at(&bus, namespace, HEARTBEAT_TICKS, REPAIR_NEXT_PEER),
+        );
+    }
+    for _ in 0..HEARTBEAT_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let first = IggyNamespace::new(0, 0, 0);
+    let consensus = partitions.get_by_ns(&first).unwrap().consensus();
+    assert!(consensus.heartbeat_timed_out());
+    assert!(!consensus.votes_to_leave_view());
+    let MessageBag::StartViewChange(vote) = view_control_message(
+        first,
+        Command::StartViewChange,
+        REPAIR_VIEW + 1,
+        REPAIR_BACKUP,
+    ) else {
+        unreachable!()
+    };
+    let _ = consensus.handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert_eq!(consensus.status(), consensus::Status::ViewChange);
+    assert_eq!(consensus.view(), REPAIR_VIEW + 1);
+}
+
 /// Every backup stops hearing its primary on the same tick, as after the
 /// death of a node. The sweep casts the votes a few per tick and reports the
 /// rest as held.
@@ -611,6 +1007,7 @@ async fn given_view_changes_at_the_inflight_limit_when_a_backup_times_out_should
         assert!(!waiting_votes(), "sweep {sweep}");
     }
     let limit = i64::try_from(PARTITION_VIEW_CHANGES_INFLIGHT_MAX).unwrap();
+    assert_eq!(owner.metrics().partition_vote_holds_value(), (0, 1));
     assert_eq!(
         owner.metrics().partition_view_changes_value(),
         (limit, 1),
@@ -621,6 +1018,7 @@ async fn given_view_changes_at_the_inflight_limit_when_a_backup_times_out_should
     assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
 
     assert!(waiting_votes());
+    assert_eq!(owner.metrics().partition_vote_holds_value(), (0, 0));
     assert_eq!(
         owner.metrics().partition_view_changes_value(),
         (limit - 1, 0),
@@ -871,7 +1269,7 @@ async fn given_superseded_repair_when_its_transfer_is_abandoned_should_open_no_r
         .await;
     assert!(backup.repair().is_none());
     let rearm = backup.transfer_rearm.as_mut().unwrap();
-    rearm.after_ticks = REARM_BACKOFF_TICKS;
+    rearm.retry_at = u64::from(REARM_BACKOFF_TICKS) + 1;
     let rearm_peer = rearm.peer;
     owner.plane.partitions().insert(namespace, backup);
     let waiting = REARM_BACKOFF_TICKS as usize;
@@ -1085,7 +1483,8 @@ async fn given_hole_filled_while_a_long_re_arm_waits_when_a_new_gap_opens_should
     backup.set_repair(None);
     backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
         peer: REPAIR_PRIMARY,
-        after_ticks: REARM_BACKOFF_TICKS,
+        retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+        priority: false,
     });
     for prepare in primary_prepares(&bus, namespace, HEAD).await {
         backup.on_replicate(prepare).await;
@@ -1384,9 +1783,18 @@ fn quiet_backup(
     namespace: IggyNamespace,
     heartbeat_ticks: u64,
 ) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
+    quiet_backup_at(bus, namespace, heartbeat_ticks, REPAIR_BACKUP)
+}
+
+fn quiet_backup_at(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+    heartbeat_ticks: u64,
+    replica: u8,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
     let mut consensus = VsrConsensus::new(
         1,
-        REPAIR_BACKUP,
+        replica,
         3,
         namespace.inner(),
         Rc::clone(bus),

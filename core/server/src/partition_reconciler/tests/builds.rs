@@ -16,7 +16,11 @@
 // under the License.
 
 use super::*;
-use crate::partition_reconciler::partitions_awaiting_load;
+use crate::partition_reconciler::{
+    allow_history_acknowledgements, committed_target, load_boot_copies, partitions_awaiting_load,
+};
+use consensus::CopyHistory;
+use partitions::WakeAt;
 
 const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
@@ -92,6 +96,142 @@ async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_o
     );
     reconcile_pass(&ctx).await;
     assert_eq!(shard.metrics().partitions_awaiting_load_value(), 0);
+}
+
+#[compio::test]
+async fn given_existing_copies_when_boot_hits_the_disk_limit_should_drain_loads_and_resume_in_order()
+ {
+    let tmp = TempDir::new().expect("data directory");
+    let config = Rc::new(test_config(&tmp));
+    let count = DISK_VISITS_PER_PASS + 1;
+    let start = || {
+        let mux = TestMux::default();
+        seed_stream(&mux, 1, "stream-a");
+        seed_topic(
+            &mux,
+            2,
+            0,
+            "topic-a",
+            (0..u32::try_from(count).unwrap())
+                .map(|index| assignment(index, u64::from(index) + 1))
+                .collect(),
+        );
+        make_ctx(build_test_shard(0, &config, mux), Rc::clone(&config))
+    };
+    {
+        let ctx = start();
+        reconcile_pass(&ctx).await;
+        reconcile_pass(&ctx).await;
+        assert_eq!(ctx.shard.plane.partitions().len(), count);
+    }
+
+    let ctx = start();
+    let partitions = ctx.shard.plane.partitions();
+    let names = (0..count)
+        .map(|id| IggyNamespace::new(0, 0, id))
+        .collect::<Vec<_>>();
+    ctx.mark_unbuilt(names.iter().copied());
+    assert!(reconcile_once(&ctx).await);
+    assert_eq!(partitions.len(), 0, "only the pump installs copies");
+    assert!(
+        !ctx.shard
+            .has_staged_insert_owned(names[DISK_VISITS_PER_PASS])
+    );
+    ctx.shard.apply_reconcile_ops();
+    assert_eq!(
+        partitions.namespaces().copied().collect::<Vec<_>>(),
+        names[..DISK_VISITS_PER_PASS]
+    );
+    assert_eq!(partitions.awaiting_load_count(), 1);
+    assert!(!reconcile_once(&ctx).await);
+    ctx.shard.apply_reconcile_ops();
+    assert_eq!(partitions.namespaces().copied().collect::<Vec<_>>(), names);
+    assert_eq!(partitions.awaiting_load_count(), 0);
+    assert!(ctx.failure_state.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_queued_boot_load_when_the_stream_is_deleted_should_skip_the_copy_and_remove_its_files()
+ {
+    let tmp = TempDir::new().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    let directory = ctx.config.get_partition_path(0, 0, 0);
+    std::fs::create_dir_all(&directory).expect("existing copy");
+    ctx.mark_unbuilt([ns]);
+    fill_pending(&ctx, FullRoundTrigger::Boot).await;
+    let dates = StorageDates::read(&ctx.config.get_system_path())
+        .await
+        .unwrap();
+    let mut loads = Vec::new();
+    let mut counters = PassCounters::default();
+    let target = committed_target(&ctx, ns).unwrap();
+    assert_eq!(
+        Box::pin(reconcile_target(
+            &ctx,
+            dates,
+            ns,
+            target,
+            &mut counters,
+            &mut loads
+        ))
+        .await,
+        Convergence::Pending
+    );
+    assert_eq!(loads.len(), 1);
+    seed_delete_stream(&shard.plane.metadata().mux_stm, 3, 0);
+    Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+    assert_eq!(counters.deferred, 1);
+    assert!(!shard.has_staged_insert_owned(ns));
+    assert!(ctx.pending.borrow().contains(&ns));
+    reconcile_pass(&ctx).await;
+    assert!(!Path::new(&directory).exists());
+}
+
+#[compio::test]
+async fn given_a_sleeping_copy_when_checking_its_history_should_wake_only_to_record_it() {
+    let tmp = TempDir::new().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+
+    let partitions = shard.plane.partitions();
+    let ns = IggyNamespace::new(0, 0, 0);
+    let copy = partitions.remove(&ns).expect("mounted copy");
+    copy.consensus().set_copy_history(CopyHistory::Unbuilt);
+    let slot = partitions.insert(ns, copy);
+    let deadline = WakeAt {
+        tick: 100,
+        micros: u64::MAX,
+    };
+    partitions.settle(&ns, Some(deadline));
+
+    ctx.record_failure(ns, FailureCause::HistoryMark, Instant::now());
+    allow_history_acknowledgements(&ctx).await;
+    assert_eq!(partitions.unsettled_history(), [ns]);
+    assert!(partitions.sleeper(*slot, 0).is_some());
+
+    ctx.record_success(ns, FailureCause::HistoryMark);
+    allow_history_acknowledgements(&ctx).await;
+    assert!(partitions.sleeper(*slot, 0).is_none());
+    assert!(
+        partitions
+            .peek_by_ns(&ns)
+            .unwrap()
+            .consensus()
+            .holds_history_record()
+    );
+    allow_history_acknowledgements(&ctx).await;
+    assert_eq!(partitions.unsettled_history().len(), 0);
 }
 
 #[compio::test]
@@ -610,6 +750,7 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             ns,
             target,
             &mut PassCounters::default(),
+            &mut Vec::new(),
         ))
         .await;
 

@@ -560,9 +560,24 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// restarts the timer and so ends it.
     #[must_use]
     pub fn heartbeat_timed_out(&self) -> bool {
-        self.status.get() == Status::Normal
-            && !self.is_acting_primary()
-            && self.timeouts.borrow().fired(TimeoutKind::NormalHeartbeat)
+        self.expired_heartbeat_tick().is_some()
+    }
+
+    /// The original deadline on the group's tick clock, including while a
+    /// local vote is held. A fresh heartbeat or a vote restarts the timer.
+    #[must_use]
+    pub fn expired_heartbeat_tick(&self) -> Option<u64> {
+        if self.status.get() != Status::Normal || self.is_acting_primary() {
+            return None;
+        }
+        self.timeouts.borrow().expired_heartbeat_tick()
+    }
+
+    /// A peer asked for the next view before this heartbeat expired.
+    /// Only affects scheduling once the local heartbeat vote is due.
+    #[must_use]
+    pub fn declined_early_vote(&self) -> bool {
+        self.timeouts.borrow().early_view_change && !self.has_observed_newer_view()
     }
 
     /// Drop the vote of this replica to leave its view, and the votes it counted

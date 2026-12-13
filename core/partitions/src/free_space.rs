@@ -63,6 +63,7 @@ pub struct FreeSpaceReserve {
     sampled_baseline_bytes: AtomicU64,
     pending_bytes: AtomicU64,
     transfers: AtomicUsize,
+    recovering_partitions: AtomicUsize,
     transfer_buffers: AtomicU64,
     /// Whether the last sample fit, was short or had no size, for the sampler
     /// to log a change once. Admission reads the estimate instead.
@@ -98,6 +99,7 @@ impl FreeSpaceReserve {
             sampled_baseline_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
             transfers: AtomicUsize::new(0),
+            recovering_partitions: AtomicUsize::new(0),
             transfer_buffers: AtomicU64::new(0),
             sampled_state: AtomicU8::new(NO_SAMPLE),
             refused_requests: AtomicU64::new(0),
@@ -211,6 +213,26 @@ impl FreeSpaceReserve {
     pub fn refused_requests(&self) -> u64 {
         self.refused_requests.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn transfers_inflight(&self) -> usize {
+        self.transfers.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn update_recovering(&self, previous: usize, current: usize) {
+        if current > previous {
+            let _: usize = self
+                .recovering_partitions
+                .fetch_add(current - previous, Ordering::Relaxed);
+        } else if current < previous {
+            let _: usize = self
+                .recovering_partitions
+                .fetch_sub(previous - current, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn recovering_partitions(&self) -> usize {
+        self.recovering_partitions.load(Ordering::Relaxed)
+    }
 }
 
 /// Counts one live transfer session against the transfer caps of its shard
@@ -223,7 +245,7 @@ impl FreeSpaceReserve {
 /// included.
 #[derive(Clone, Debug)]
 pub struct TransferSlot {
-    lease: Rc<TransferLease>,
+    pub(crate) lease: Rc<TransferLease>,
     pub(crate) node_permit: Option<Rc<NodeTransferSlot>>,
 }
 
@@ -237,7 +259,7 @@ impl Drop for NodeTransferSlot {
 }
 
 #[derive(Debug)]
-struct TransferLease {
+pub struct TransferLease {
     shard: Rc<Cell<usize>>,
     node: Option<Arc<FreeSpaceReserve>>,
     disk: Cell<u64>,

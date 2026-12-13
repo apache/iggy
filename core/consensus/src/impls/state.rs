@@ -260,12 +260,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// point for less than `lag_max`.
     #[must_use]
     pub fn member_lag_pending(&self, lag_max: Duration) -> bool {
-        self.is_acting_primary()
-            && self.commit_announcements.borrow().lag_pending(
-                self.replica.get(),
-                self.message_bus.monotonic_micros(),
-                u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
-            )
+        self.member_lag_deadline(lag_max).is_some()
+    }
+
+    /// Monotonic microseconds of the next change to the in-sync mask without a frame.
+    #[must_use]
+    pub fn member_lag_deadline(&self, lag_max: Duration) -> Option<u64> {
+        if !self.is_acting_primary() {
+            return None;
+        }
+        self.commit_announcements.borrow().lag_deadline(
+            self.replica.get(),
+            self.message_bus.monotonic_micros(),
+            u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
+        )
     }
 
     /// The in-sync members as a mask of member indices.
