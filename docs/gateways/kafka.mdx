@@ -140,6 +140,23 @@ Do not mix `LISTENERS` with the single-listener advertised host/port or SASL tog
 
 The [gateway configuration reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md) also lists timeouts, TLS reload, client-certificate mapping, authentication capacity and producer session expiry.
 
+## Limits
+
+Some gateway limits are lower than the Kafka values, so the gateway refuses some requests that Kafka accepts. These variables raise them:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `IGGY_KAFKA_MAX_GROUPS` | 1000 | Consumer groups of one gateway |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Members of one group, as Kafka's `group.max.size`, at most 4096 |
+| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | 10000 | Members of all groups together |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 65536 | Bytes of one member in a JoinGroup, and of each assignment in a SyncGroup. A JoinGroup counts the metadata of every protocol it lists, one for each assignor, with their names, the protocol type and the instance id. A large Kafka Streams application can need more |
+| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | 4194304 | Largest member list that a group leader gets in its JoinGroup response |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | 100 | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A repeated name counts once, except in DeleteTopics. One request also holds at most 4096 array elements, so a request with nested entries reaches fewer topics |
+
+When a limit refuses a request, the gateway log names the variable that raises it. These variables need a gateway release newer than 0.2.0. If one of them is set, gateway 0.2.0 does not start. The [limits reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#limits-4530) compares each limit with the Kafka value.
+
+The group caps apply as a group or a member joins. A gateway that takes over groups from another gateway keeps all their members, also past its caps. So give every gateway the same values, and raise a cap on every gateway before clients rely on it. Past the member count of a gateway, such a group admits no new member, but its members can rejoin. Past a byte cap, the gateway can refuse a rejoin or an assignment, so the next rebalance of the group can fail.
+
 ## Run several gateways
 
 Give every gateway the same `IGGY_KAFKA_BROKERS` list and a unique `IGGY_KAFKA_NODE_ID`. Put each gateway beside an Iggy node and point its bridge at that node. Clients list multiple gateways in `bootstrap.servers`. Each gateway can route requests to any Iggy partition primary.

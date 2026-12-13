@@ -1572,11 +1572,7 @@ fn report_release(ctx: &ReconcilerCtx, dates: StorageDates, record: &MoveRecord)
     );
     ctx.shard
         .forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
-            ReportClusterTransitionRequest::Released {
-                operation_id: record.operation_id,
-                node: ctx.self_replica_id,
-                incarnation: incarnation.into(),
-            },
+            record.release_report(ctx.self_replica_id, incarnation.into()),
         ));
 }
 

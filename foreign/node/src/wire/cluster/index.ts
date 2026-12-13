@@ -20,3 +20,6 @@ export * from './get-cluster-identity.command.js';
 export * from './cluster.type.js';
 export { formatClusterUid, type ClusterIdentity } from './cluster.utils.js';
 export * from './retire-geo-origin.command.js';
+export * from './cluster-scaling.command.js';
+export * from './cluster-scaling.js';
+export * from './join-grant.js';

@@ -265,10 +265,18 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error if the frontier cannot be read.
     pub async fn has_published_frontier(directory: &Path) -> io::Result<bool> {
+        Ok(Self::published_head(directory).await?.is_some())
+    }
+
+    /// The published WAL head before recovery, or `None` if no frontier verifies.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head(directory: &Path) -> io::Result<Option<u64>> {
         let (frontier, slots) =
             Self::open_frontier(&DiskStorage, &directory.join(FRONTIER_FILE_NAME)).await?;
         let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
-        Ok(state.is_some())
+        Ok(state.map(|state| state.head))
     }
 
     /// The segment tail in whichever slot of `frontier`, the bytes of a
@@ -1731,7 +1739,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        if kind != INLINE_RECORD && kind != SEGMENT_RECORD {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -1747,6 +1755,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("partition WAL prepare identity mismatch"));
         }
         let reference = if kind == SEGMENT_RECORD {
+            // The surviving frontier can predate the first reference in the tail.
+            if position < self.state.length && !self.state.segment_references {
+                return Err(invalid(
+                    "partition WAL frontier forbids segment references in the published prefix",
+                ));
+            }
             if frame_length != REFERENCED_PREPARE_BYTES {
                 return Err(invalid("invalid segment reference record size"));
             }

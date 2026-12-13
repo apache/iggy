@@ -34,7 +34,8 @@ internal static class VsrReplyDecoder
     ///     section. Reading the status before the body is what lets an empty deny reply fail with the right
     ///     error instead of a truncation.
     /// </summary>
-    internal static ReadOnlyMemory<byte> Decode(ReadOnlySpan<byte> header, ReadOnlyMemory<byte> body)
+    internal static ReadOnlyMemory<byte> Decode(ReadOnlySpan<byte> header, ReadOnlyMemory<byte> body,
+        uint declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN)
     {
         if (header.Length < VsrHeader.HEADER_SIZE)
         {
@@ -44,7 +45,7 @@ internal static class VsrReplyDecoder
         switch (VsrHeader.PeekCommand(header))
         {
             case Command.Eviction:
-                throw ToException(VsrHeader.ReadEviction(header));
+                throw ToException(VsrHeader.ReadEviction(header), declaredProtocol);
             case Command.Reply:
                 break;
             default:
@@ -89,7 +90,7 @@ internal static class VsrReplyDecoder
         return (int)size - VsrHeader.HEADER_SIZE;
     }
 
-    internal static Exception ToException(EvictionFrame eviction)
+    internal static Exception ToException(EvictionFrame eviction, uint declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN)
     {
         var (code, message) = eviction.Reason switch
         {
@@ -113,7 +114,7 @@ internal static class VsrReplyDecoder
             EvictionReason.SessionTooLow => (VsrError.UNAUTHENTICATED, "Session is below the cluster minimum."),
             EvictionReason.SessionReleaseMismatch => (VsrError.UNAUTHENTICATED, "Session release mismatch."),
             EvictionReason.StaleClient => (VsrError.STALE_CLIENT, "Client missed too many heartbeats."),
-            EvictionReason.IncompatibleProtocol => IncompatibleProtocol(eviction),
+            EvictionReason.IncompatibleProtocol => IncompatibleProtocol(eviction, declaredProtocol),
             EvictionReason.MalformedLogin => (VsrError.INVALID_FORMAT, "Malformed login body."),
 
             // Reserved and any reason this build cannot decode share the grader's catch-all.
@@ -156,7 +157,7 @@ internal static class VsrReplyDecoder
         return body.Length >= length ? (int)length : null;
     }
 
-    private static (int Code, string Message) IncompatibleProtocol(EvictionFrame eviction)
+    private static (int Code, string Message) IncompatibleProtocol(EvictionFrame eviction, uint declaredProtocol)
     {
         if (eviction.ServerProtocolVersionMin == 0 ||
             eviction.ServerProtocolVersion < eviction.ServerProtocolVersionMin)
@@ -165,7 +166,7 @@ internal static class VsrReplyDecoder
         }
 
         return (VsrError.INCOMPATIBLE_PROTOCOL_VERSION,
-            $"Client protocol version {LoginRegister.PROTOCOL_VERSION} is outside the range accepted by the server " +
+            $"Client protocol version {declaredProtocol & ~LoginRegister.ROUTES_BY_EPOCH} is outside the range accepted by the server " +
             $"({eviction.ServerProtocolVersionMin}..{eviction.ServerProtocolVersion}).");
     }
 

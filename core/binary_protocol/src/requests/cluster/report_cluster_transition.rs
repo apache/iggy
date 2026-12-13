@@ -95,6 +95,15 @@ pub enum ReportClusterTransitionRequest {
         /// Storage incarnation that identifies this disk.
         incarnation: u128,
     },
+    /// An epoch-zero source released its copy from the disk bound to this slot.
+    BoundSourceReleased {
+        /// The move that dropped the copy.
+        operation_id: u64,
+        /// Source node that released its copy.
+        node: u8,
+        /// Disk that held the copy.
+        incarnation: u128,
+    },
     /// The source primary served history to the incoming nodes in bit mask
     /// `staged_nodes`, for the move's status.
     Staged {
@@ -304,6 +313,7 @@ impl ReportClusterTransitionRequest {
             Self::CutCommitted { .. } => WireClusterTransitionKind::CutCommitted,
             Self::Confirmed { .. } => WireClusterTransitionKind::Confirmed,
             Self::Released { .. } => WireClusterTransitionKind::Released,
+            Self::BoundSourceReleased { .. } => WireClusterTransitionKind::BoundSourceReleased,
             Self::Staged { .. } => WireClusterTransitionKind::Staged,
             Self::PartitionStoreChecked { .. } => WireClusterTransitionKind::PartitionStoreChecked,
             Self::MetadataStaged { .. } => WireClusterTransitionKind::MetadataStaged,
@@ -366,6 +376,7 @@ impl ReportClusterTransitionRequest {
             } => Some((operation_id, namespace, partition_incarnation, epoch)),
             Self::BindStaticDisk { .. }
             | Self::Released { .. }
+            | Self::BoundSourceReleased { .. }
             | Self::MetadataStaged { .. }
             | Self::MetadataCut { .. }
             | Self::MetadataConfirmed { .. }
@@ -384,7 +395,7 @@ impl ReportClusterTransitionRequest {
             Self::BindStaticDisk { .. } => BIND_STATIC_DISK_SIZE,
             Self::CutCommitted { .. } => CUT_COMMITTED_SIZE,
             Self::Confirmed { .. } => CONFIRMED_SIZE,
-            Self::Released { .. } => RELEASED_SIZE,
+            Self::Released { .. } | Self::BoundSourceReleased { .. } => RELEASED_SIZE,
             Self::Staged { .. } => STAGED_SIZE,
             Self::PartitionStoreChecked { .. } => PARTITION_STORE_CHECKED_SIZE,
             Self::AdvancePlacement {
@@ -518,6 +529,11 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u32_le(staged_nodes);
             }
             Self::Released {
+                operation_id,
+                node,
+                incarnation,
+            }
+            | Self::BoundSourceReleased {
                 operation_id,
                 node,
                 incarnation,
@@ -691,6 +707,11 @@ impl WireDecode for ReportClusterTransitionRequest {
                 source_epoch: read_u64_le(buf, at + 24)?,
                 staged_nodes: read_u32_le(buf, at + 32)?,
             },
+            WireClusterTransitionKind::BoundSourceReleased => Self::BoundSourceReleased {
+                operation_id: read_u64_le(buf, at)?,
+                node: check_node_id(read_u8(buf, at + 8)?, at + 8)?,
+                incarnation: read_u128_le(buf, at + 9)?,
+            },
             WireClusterTransitionKind::Released => Self::Released {
                 operation_id: read_u64_le(buf, at)?,
                 node: check_node_id(read_u8(buf, at + 8)?, at + 8)?,
@@ -766,7 +787,7 @@ impl WireDecode for ReportClusterTransitionRequest {
 mod tests {
     use super::*;
 
-    fn reports() -> [ReportClusterTransitionRequest; 14] {
+    fn reports() -> [ReportClusterTransitionRequest; 15] {
         [
             ReportClusterTransitionRequest::BindStaticDisk {
                 slot: 2,
@@ -852,6 +873,11 @@ mod tests {
                     move_id: 44,
                     node: 2,
                 },
+            },
+            ReportClusterTransitionRequest::BoundSourceReleased {
+                operation_id: 40,
+                node: 31,
+                incarnation: 0x88,
             },
         ]
     }

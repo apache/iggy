@@ -73,7 +73,7 @@ use tracing::{error, info, warn};
 
 use crate::cluster_meta::ClusterRoster;
 use crate::http::handlers::{
-    admit_cluster_node, cancel_cluster_admission, change_password, create_cg, create_partitions,
+    admit_cluster_node, cancel_cluster_operation, change_password, create_cg, create_partitions,
     create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
     delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
     delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
@@ -593,7 +593,7 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         )
         .route(
             "/cluster/operations/{operation_id}/cancel",
-            post(cancel_cluster_admission),
+            post(cancel_cluster_operation),
         )
         .route(
             "/cluster/moves",

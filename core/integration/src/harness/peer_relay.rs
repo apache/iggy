@@ -417,7 +417,7 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Lin
     let (mut dialer_read, mut dialer_write) = inbound.split();
     let (mut peer_read, mut peer_write) = outbound.split();
     let copy = async {
-        tokio::join!(
+        tokio::try_join!(
             copy_counted(
                 &mut dialer_read,
                 &mut peer_write,

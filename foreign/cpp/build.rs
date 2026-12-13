@@ -22,12 +22,5 @@ fn main() {
         .std("c++17")
         .compile("iggy-cpp-bridge");
 
-    println!("cargo:rerun-if-changed=src/client.rs");
-    println!("cargo:rerun-if-changed=src/consumer.rs");
-    println!("cargo:rerun-if-changed=src/identifier.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");
-    println!("cargo:rerun-if-changed=src/messages.rs");
-    println!("cargo:rerun-if-changed=src/producer.rs");
-    println!("cargo:rerun-if-changed=src/reader.rs");
-    println!("cargo:rerun-if-changed=src/type_conversion.rs");
 }

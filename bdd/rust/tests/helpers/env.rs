@@ -33,6 +33,10 @@ pub fn server_address() -> String {
     required_env("IGGY_TCP_ADDRESS")
 }
 
+pub fn leader_address() -> String {
+    required_env("IGGY_TCP_ADDRESS_LEADER")
+}
+
 pub fn root_username() -> String {
     required_env("IGGY_ROOT_USERNAME")
 }

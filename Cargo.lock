@@ -5836,6 +5836,7 @@ dependencies = [
  "iggy_common",
  "keyring-core",
  "passterm",
+ "reqwest 0.13.5",
  "secrecy",
  "serde",
  "serde_json",
@@ -5847,6 +5848,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-native-keyring-store",
+ "wiremock",
  "zbus-secret-service-keyring-store",
 ]
 
@@ -5959,6 +5961,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "dioxus",
+ "futures",
  "gloo-net 0.8.0",
  "gloo-timers 0.4.0",
  "iggy_common",
