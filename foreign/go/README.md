@@ -510,6 +510,18 @@ err = consumer.Shutdown(ctx)
 
 `SendBinaryRequest` sends codes 106 and 109 as they are and refuses code 108. External implementations, wrappers and mocks of `contracts.Client` implement `PollMessages` with its options.
 
+## Payload encryption
+
+`client.WithEncryptor` encrypts the payload and the user headers of each message before `SendMessages` sends it, and decrypts them after `PollMessages` returns them. The server stores only ciphertext. `iggcon.NewAes256GcmEncryptor` takes a 32-byte key, and `iggcon.NewAes256GcmEncryptorFromBase64` takes it in standard base64. Its output is the 12-byte nonce, then the ciphertext with its 16-byte tag, as the Rust SDK writes it, so both read what the other encrypts with the same key.
+
+```go
+encryptor, err := iggcon.NewAes256GcmEncryptor(key)
+iggyClient, err := client.NewIggyClient(client.WithTcp(tcp.WithServerAddress(address)),
+    client.WithEncryptor(encryptor))
+```
+
+A message that does not decrypt fails the poll with `errors.ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `errors.ErrInvalidConfiguration`, because the server would store the offset of a batch before the client decrypts it. A `reader.PartitionReader` and a `reader.IggyConsumer` cannot read through a client with an encryptor and fail with `errors.ErrFeatureUnavailable`.
+
 ## Testing
 
 Unit tests need nothing running:

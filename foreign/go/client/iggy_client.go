@@ -25,12 +25,14 @@ import (
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 )
 
 type Options struct {
 	protocol   iggcon.Protocol
 	tcpOptions []tcp.Option
 	logger     *slog.Logger
+	encryptor  iggcon.Encryptor
 }
 
 func GetDefaultOptions() Options {
@@ -63,12 +65,34 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
+// WithEncryptor encrypts the payload and the user headers of each message
+// that SendMessages sends, and decrypts those of each message that
+// PollMessages returns. A nil encryptor leaves messages as they are.
+//
+// With an encryptor, PollMessages refuses CommitOnRead with
+// ierror.ErrInvalidConfiguration: the server would store the offset of a
+// batch before the client decrypts it, so a batch that fails to decrypt
+// would be skipped. A reader.PartitionReader cannot read through the client,
+// because it would return the messages still encrypted.
+func WithEncryptor(encryptor iggcon.Encryptor) Option {
+	return func(opts *Options) {
+		opts.encryptor = encryptor
+	}
+}
+
 type IggyClient struct {
 	iggcon.Client
+	encryptor iggcon.Encryptor
 }
 
 // Unwrap is the client of the protocol, which a reader.PartitionReader reads through.
-func (c *IggyClient) Unwrap() iggcon.Client { return c.Client }
+// It is nil for a client with an encryptor, whose messages the reader would not decrypt.
+func (c *IggyClient) Unwrap() iggcon.Client {
+	if c.encryptor != nil {
+		return nil
+	}
+	return c.Client
+}
 
 // NewIggyClient creates the IggyClient instance without connecting.
 // Call Connect to establish the connection to the server.
@@ -87,7 +111,83 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
 	}
-	return &IggyClient{Client: cli}, nil
+	return &IggyClient{Client: cli, encryptor: opts.encryptor}, nil
+}
+
+// SendMessages sends messages as the client of the protocol does. With an
+// encryptor, it sends encrypted copies and leaves messages unchanged.
+func (c *IggyClient) SendMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	if c.encryptor == nil {
+		return c.Client.SendMessages(ctx, streamId, topicId, partitioning, messages)
+	}
+	encrypted := make([]iggcon.IggyMessage, len(messages))
+	for i, message := range messages {
+		payload, err := c.encryptor.Encrypt(message.Payload)
+		if err != nil {
+			return nil, err
+		}
+		message.Payload = payload
+		message.Header.PayloadLength = uint32(len(payload))
+		if len(message.UserHeaders) > 0 {
+			userHeaders, err := c.encryptor.Encrypt(message.UserHeaders)
+			if err != nil {
+				return nil, err
+			}
+			message.UserHeaders = userHeaders
+			message.Header.UserHeaderLength = uint32(len(userHeaders))
+		}
+		encrypted[i] = message
+	}
+	return c.Client.SendMessages(ctx, streamId, topicId, partitioning, encrypted)
+}
+
+// PollMessages polls messages as the client of the protocol does. With an
+// encryptor, it refuses CommitOnRead with ierror.ErrInvalidConfiguration, and
+// returns the messages decrypted or fails with ierror.ErrCannotDecryptData.
+func (c *IggyClient) PollMessages(
+	ctx context.Context,
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	partitionId uint32,
+	consumer iggcon.Consumer,
+	strategy iggcon.PollingStrategy,
+	options iggcon.PollOptions,
+) (*iggcon.PolledMessage, error) {
+	if c.encryptor == nil {
+		return c.Client.PollMessages(ctx, streamId, topicId, partitionId, consumer, strategy, options)
+	}
+	if options.Commit.Kind == iggcon.CommitOnRead {
+		return nil, fmt.Errorf("%w: the server would store the offset of messages that fail to decrypt; "+
+			"poll with a manual commit and store the offset after decrypting", ierror.ErrInvalidConfiguration)
+	}
+	polled, err := c.Client.PollMessages(ctx, streamId, topicId, partitionId, consumer, strategy, options)
+	if err != nil {
+		return nil, err
+	}
+	for i := range polled.Messages {
+		message := &polled.Messages[i]
+		payload, err := c.encryptor.Decrypt(message.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("payload of the message at offset %d: %w", message.Header.Offset, err)
+		}
+		message.Payload = payload
+		message.Header.PayloadLength = uint32(len(payload))
+		if len(message.UserHeaders) > 0 {
+			userHeaders, err := c.encryptor.Decrypt(message.UserHeaders)
+			if err != nil {
+				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)
+			}
+			message.UserHeaders = userHeaders
+			message.Header.UserHeaderLength = uint32(len(userHeaders))
+		}
+	}
+	return polled, nil
 }
 
 func (c *IggyClient) GetClusterMembersPage(ctx context.Context, query iggcon.PageQuery) (*iggcon.ClusterMembers, error) {
