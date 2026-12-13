@@ -19,9 +19,13 @@
 
 package org.apache.iggy.client.blocking;
 
+import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.identifier.StreamId;
+import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.topic.TopicDetails;
+import org.apache.iggy.topic.TopicOptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -31,8 +35,15 @@ import java.util.List;
 import static org.apache.iggy.TestConstants.STREAM_NAME;
 import static org.apache.iggy.TestConstants.TOPIC_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public abstract class PartitionsClientBaseTest extends IntegrationTest {
+
+    // 5 messages of ~220KB exceed the 1MB segment, sealing one segment and
+    // leaving the second one active.
+    private static final int SEGMENT_SIZE_BYTES = 1024 * 1024;
+    private static final int MESSAGE_SIZE_BYTES = 220_000;
+    private static final int MESSAGES_PER_SEGMENT = 5;
 
     TopicsClient topicsClient;
     PartitionsClient partitionsClient;
@@ -87,5 +98,59 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
                 .get(0);
         assertThat(partition.segmentsCount()).isEqualTo(1L);
         assertThat(partition.messagesCount()).isEqualTo(BigInteger.TWO);
+    }
+
+    @Test
+    void shouldRejectOutOfRangeSegmentArguments() {
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, -1L, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 4294967296L, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 0L, -1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TOPIC_NAME, 0L, 4294967296L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+    }
+
+    @Test
+    void shouldDeleteSegments() throws InterruptedException {
+        // given
+        var topicId = TopicId.of("segments-topic");
+        topicsClient.createTopic(
+                STREAM_NAME,
+                topicId.getName(),
+                1L,
+                TopicOptions.builder()
+                        .segmentSize(BigInteger.valueOf(SEGMENT_SIZE_BYTES))
+                        .messagesRequiredToSave(1)
+                        .build());
+        var message = Message.of("a".repeat(MESSAGE_SIZE_BYTES));
+        long segments = 1L;
+        for (int count = 0; count < MESSAGES_PER_SEGMENT && segments < 2; count++) {
+            client.messages().sendMessages(STREAM_NAME, topicId, Partitioning.partitionId(0L), List.of(message));
+            segments = topicsClient.getTopic(STREAM_NAME, topicId)
+                                   .orElseThrow().partitions().get(0).segmentsCount();
+        }
+        assertThat(segments).isGreaterThanOrEqualTo(2L);
+
+        // when
+        partitionsClient.deleteSegments(STREAM_NAME, topicId, 0L, 1L);
+
+        // then: the server acks the metadata commit before the reconciler
+        // removes the segment, so poll until the count drops
+        var topic = awaitSegmentsCount(STREAM_NAME, topicId, segments - 1);
+        assertThat(topic.partitions().get(0).segmentsCount()).isEqualTo(segments - 1);
+    }
+
+    private TopicDetails awaitSegmentsCount(StreamId streamId, TopicId topicId, long expected)
+            throws InterruptedException {
+        for (int attempt = 0; attempt < 50; attempt++) {
+            var details = topicsClient.getTopic(streamId, topicId).orElseThrow();
+            if (details.partitions().get(0).segmentsCount() == expected) {
+                return details;
+            }
+            Thread.sleep(200);
+        }
+        return topicsClient.getTopic(streamId, topicId).orElseThrow();
     }
 }
