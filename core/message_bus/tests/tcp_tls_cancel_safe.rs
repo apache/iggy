@@ -61,7 +61,7 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
 use compio::tls::{TlsAcceptor, TlsConnector};
 use futures::FutureExt;
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{client_config_builder, self_signed_for_loopback};
 use rustls::RootCertStore;
 use std::sync::Arc;
 
@@ -73,22 +73,15 @@ const PHASE2_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[compio::test]
 async fn tls_read_pending_cancel_does_not_poison_stream() {
-    install_default_crypto_provider();
-
     let creds = self_signed_for_loopback();
-    let cert_chain = creds.cert_chain.clone();
-    let server_cfg: Arc<rustls::ServerConfig> = Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(creds.cert_chain, creds.key_der)
-            .expect("ServerConfig::with_single_cert"),
-    );
     let mut roots = RootCertStore::empty();
-    for cert in cert_chain {
-        roots.add(cert).expect("trust self-signed cert");
+    for cert in &creds.cert_chain {
+        roots.add(cert.clone()).expect("trust self-signed cert");
     }
+    let server_cfg = Arc::new(creds.into_server_config().expect("server credentials"));
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder(rustls::DEFAULT_VERSIONS)
+            .expect("client TLS versions")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );

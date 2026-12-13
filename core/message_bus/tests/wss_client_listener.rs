@@ -46,7 +46,7 @@ use iggy_binary_protocol::GenericHeader;
 use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::wss::{bind, run};
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{client_config_builder, self_signed_for_loopback};
 use message_bus::transports::wss::WssTransportConn;
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, MessageBusConfig, Shutdown, framing};
@@ -60,8 +60,6 @@ use std::time::{Duration, Instant};
 
 #[compio::test]
 async fn wss_client_listener_accepts_and_round_trips() {
-    install_default_crypto_provider();
-
     let bus = Rc::new(IggyMessageBus::new(0));
 
     let bus_for_handler = Rc::clone(&bus);
@@ -89,7 +87,8 @@ async fn wss_client_listener_accepts_and_round_trips() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder(rustls::DEFAULT_VERSIONS)
+            .expect("client TLS versions")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );
@@ -141,7 +140,6 @@ async fn slow_handshake_evicts_registry() {
     // handshakes; the TLS step alone consumes the whole grace here, so
     // the timeout fires inside `tls_handshake` and the spawned
     // transport returns, triggering the install scopeguard.
-    install_default_crypto_provider();
 
     let cfg = MessageBusConfig {
         handshake_grace: Duration::from_millis(200),
@@ -206,7 +204,6 @@ async fn stalled_rejected_and_interrupted_websocket_upgrades_release_delegated_c
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
     const UPGRADE_WAIT: Duration = Duration::from_millis(10);
 
-    install_default_crypto_provider();
     let bus = Rc::new(IggyMessageBus::with_tunables(
         OWNER,
         MessageBusConfig {
@@ -220,7 +217,8 @@ async fn stalled_rejected_and_interrupted_websocket_upgrades_release_delegated_c
         roots.add(cert.clone()).unwrap();
     }
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder(rustls::DEFAULT_VERSIONS)
+            .expect("client TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));

@@ -48,6 +48,7 @@ use iggy_binary_protocol::{
     WireIdentifier, WireName,
 };
 use iggy_common::{Credentials, Identifier, IggyError};
+use message_bus::transports::tls::TlsServerCredentials;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::SecretString;
 use std::cell::{Cell, RefCell};
@@ -1391,14 +1392,12 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     ca_file
         .write_all(certificate.cert.pem().as_bytes())
         .unwrap();
-    message_bus::transports::tls::install_default_crypto_provider();
-    let server = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(certificate.cert.der().to_vec())],
-            PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap(),
-        )
-        .unwrap();
+    let server = TlsServerCredentials {
+        cert_chain: vec![CertificateDer::from(certificate.cert.der().to_vec())],
+        key_der: PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap(),
+    }
+    .into_server_config()
+    .unwrap();
     let peer = FakePeer::start_at(
         "127.0.0.1:0".parse().unwrap(),
         Some(Arc::new(server)),

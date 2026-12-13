@@ -201,22 +201,18 @@ impl<F: Future<Output = ()> + 'static> Executor<F> for LocalExecutor {
     }
 }
 
-/// Turn credentials into an ALPN-configured `ServerConfig`. Mirrors the
-/// binary TCP-TLS path (`with_no_client_auth`, `max_early_data_size = 0`);
-/// the only HTTP-specific step is the ALPN advertisement.
 fn build_server_config(
     credentials: TlsServerCredentials,
 ) -> Result<Arc<rustls::ServerConfig>, ServerError> {
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(credentials.cert_chain, credentials.key_der)
-        .map_err(|error| ServerError::ListenerCredentials {
-            transport: "http.tls",
-            source: std::io::Error::other(format!(
-                "http TLS server config rejected credentials: {error}"
-            )),
-        })?;
-    config.max_early_data_size = 0;
+    let mut config =
+        credentials
+            .into_server_config()
+            .map_err(|error| ServerError::ListenerCredentials {
+                transport: "http.tls",
+                source: std::io::Error::other(format!(
+                    "http TLS server config rejected credentials: {error}"
+                )),
+            })?;
     config.alpn_protocols = vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()];
     Ok(Arc::new(config))
 }

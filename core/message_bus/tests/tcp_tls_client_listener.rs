@@ -43,7 +43,7 @@ use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::tcp_tls::{bind, run};
 use message_bus::transports::tcp_tls::TcpTlsTransportConn;
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{client_config_builder, self_signed_for_loopback};
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, MessageBusConfig, Shutdown, framing};
 use rustls::RootCertStore;
@@ -55,8 +55,6 @@ use std::time::{Duration, Instant};
 
 #[compio::test]
 async fn tcp_tls_client_listener_accepts_and_round_trips() {
-    install_default_crypto_provider();
-
     let bus = Rc::new(IggyMessageBus::new(0));
 
     // Handler echoes a Reply back to the connection the Request arrived on,
@@ -88,7 +86,8 @@ async fn tcp_tls_client_listener_accepts_and_round_trips() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder(rustls::DEFAULT_VERSIONS)
+            .expect("client TLS versions")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );
@@ -140,7 +139,6 @@ async fn slow_tls_handshake_evicts_registry() {
     // transport's `run` body wraps the rustls accept in
     // `compio::time::timeout(handshake_grace, _)` and, on Elapsed,
     // returns so the install scopeguard removes the slot.
-    install_default_crypto_provider();
 
     let cfg = MessageBusConfig {
         handshake_grace: Duration::from_millis(200),

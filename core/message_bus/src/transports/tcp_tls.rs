@@ -694,63 +694,17 @@ mod tests {
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
-    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+    use crate::transports::tls::test_support::{client_cfg_trusting, server_cfg};
     use async_channel::{Receiver, Sender, bounded};
     use compio::io::compat::AsyncStream;
     use compio::net::TcpListener;
     use futures::{AsyncReadExt as _, AsyncWriteExt as _};
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-    use rustls::RootCertStore;
     use server_common::tracing_capture::logged_events_while;
     use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
     use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
     use std::pin::Pin;
-    use std::sync::OnceLock;
-
-    fn ensure_provider() {
-        static GUARD: OnceLock<()> = OnceLock::new();
-        GUARD.get_or_init(install_default_crypto_provider);
-    }
-
-    fn server_cfg() -> (
-        Arc<rustls::ServerConfig>,
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-    ) {
-        ensure_provider();
-        let creds = self_signed_for_loopback();
-        let cert_chain = creds.cert_chain.clone();
-        let mut cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), creds.key_der)
-            .expect("server config");
-        cfg.max_early_data_size = 0;
-        (Arc::new(cfg), cert_chain)
-    }
-
-    fn client_cfg_trusting(
-        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
-    ) -> Arc<rustls::ClientConfig> {
-        ensure_provider();
-        let mut roots = RootCertStore::empty();
-        for cert in server_cert_chain {
-            roots.add(cert.clone()).expect("add cert");
-        }
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(Arc::new(roots))
-                .with_no_client_auth(),
-        )
-    }
-
-    fn client_cfg_with_empty_roots() -> Arc<rustls::ClientConfig> {
-        ensure_provider();
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(Arc::new(RootCertStore::empty()))
-                .with_no_client_auth(),
-        )
-    }
 
     async fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -929,7 +883,7 @@ mod tests {
     #[compio::test]
     async fn wrong_cert_handshake_fails_cleanly() {
         let (server_config, _cert_chain) = server_cfg();
-        let client_config = client_cfg_with_empty_roots();
+        let client_config = client_cfg_trusting(&[]);
         let server_name: ServerName<'static> = "localhost".try_into().expect("server name");
 
         let (client_stream, server_stream) = connected_pair().await;
