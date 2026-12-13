@@ -138,13 +138,13 @@ type Record struct {
 }
 
 func ensureStream(ctx context.Context, cli iggcon.Client, streamID iggcon.Identifier, stream string) error {
-	_, err := cli.GetStream(ctx, streamID)
-	switch {
-	case err == nil:
+	existing, err := cli.GetStream(ctx, streamID)
+	if err != nil {
+		return fmt.Errorf("get stream %q: %w", stream, err)
+	}
+	if existing != nil {
 		log.Printf("Stream %q already exists, reusing it.", stream)
 		return nil
-	case !errors.Is(err, ierror.ErrStreamIdNotFound):
-		return fmt.Errorf("get stream %q: %w", stream, err)
 	}
 
 	_, err = cli.CreateStream(ctx, stream, nil)
