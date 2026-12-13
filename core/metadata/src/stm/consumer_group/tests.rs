@@ -1021,6 +1021,7 @@ fn streams_with_topic() -> StreamsInner {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
     inner

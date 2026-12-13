@@ -109,9 +109,10 @@ macro_rules! fuzz_seeds {
     };
 }
 
+// Both tick comparisons below already run seed 1 with the default flags
+// and check the same coverage floors before comparing the two schedules.
 fuzz_seeds! {
     LIFECYCLE_ARGS,
-    given_seed_1_when_lifecycle_runs_should_pass_every_floor => 1,
     given_seed_2_when_lifecycle_runs_should_pass_every_floor => 2,
     given_seed_3_when_lifecycle_runs_should_pass_every_floor => 3,
     given_seed_4_when_lifecycle_runs_should_pass_every_floor => 4,
@@ -127,7 +128,6 @@ fuzz_seeds! {
 
 fuzz_seeds! {
     CONSUMER_ARGS,
-    given_seed_1_when_consumers_poll_should_pass_every_floor => 1,
     given_seed_3_when_consumers_poll_should_pass_every_floor => 3,
     given_seed_4_when_consumers_poll_should_pass_every_floor => 4,
     // Polls below the prefix that its partition flushed out of the journal.

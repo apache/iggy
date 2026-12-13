@@ -33,6 +33,7 @@ mod api;
 mod auth;
 mod changes;
 mod components;
+mod config;
 mod decode;
 mod format;
 mod forms;
@@ -46,6 +47,7 @@ use dioxus::prelude::*;
 
 use crate::auth::Session;
 use crate::components::RefreshTick;
+use crate::config::{ConfigError, RuntimeConfig};
 pub(crate) use crate::route::Route;
 use crate::settings::UiSettings;
 
@@ -81,8 +83,8 @@ mod route {
     use dioxus::prelude::*;
 
     use crate::pages::{
-        Changes, DashboardLayout, Messages, NotFound, Overview, SignIn, StreamPage, Streams,
-        TopicPage, Users, WebUiSettings,
+        Changes, DashboardLayout, Messages, NotFound, Overview, SignIn, SignOut, StreamPage,
+        Streams, TopicPage, Users, WebUiSettings,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Routable)]
@@ -91,6 +93,8 @@ mod route {
         #[redirect("/", || Route::SignIn {})]
         #[route("/auth/sign-in")]
         SignIn {},
+        #[route("/auth/logout")]
+        SignOut {},
         #[layout(DashboardLayout)]
             #[redirect("/dashboard", || Route::Overview {})]
             #[route("/dashboard/overview")]
@@ -128,12 +132,42 @@ fn App() -> Element {
     let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
     let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
     use_hook(move || settings::follow_other_tabs(settings));
+    // Nothing calls the API until the base URL is known.
+    let mut configured = use_resource(|| async {
+        let config = RuntimeConfig::load().await?;
+        api::set_api_base_url(config.api_url());
+        Ok::<(), ConfigError>(())
+    });
+    let content = match &*configured.read() {
+        Some(Ok(())) => rsx! { Router::<Route> {} },
+        Some(Err(error)) => rsx! {
+            main { class: "auth",
+                div { class: "auth-card",
+                    h1 { "The web UI could not start" }
+                    p { class: "error-box", "{error}" }
+                    button { onclick: move |_| configured.restart(), "Retry" }
+                }
+            }
+        },
+        None => rsx! {},
+    };
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: STYLESHEET }
-        div { class: "app", "data-theme": settings.read().theme.as_str(),
-            Router::<Route> {}
-        }
+        div { class: "app", "data-theme": settings.read().theme.as_str(), {content} }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_svelte_logout_path_when_routing_should_sign_out() {
+        assert_eq!(
+            "/auth/logout".parse::<Route>().ok(),
+            Some(Route::SignOut {})
+        );
     }
 }
