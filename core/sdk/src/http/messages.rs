@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn given_a_send_refused_below_the_free_space_reserve_until_the_deadline_should_return_4109()
+    async fn given_a_send_refused_below_the_free_space_reserve_when_the_deadline_passes_should_return_4109()
      {
         let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
         replies.extend(
@@ -1125,8 +1125,7 @@ mod tests {
     /// with error 4109 proves that nothing was stored. The 201 after the 507 would answer a
     /// resend, which must not happen.
     #[tokio::test(start_paused = true)]
-    async fn given_a_send_answered_with_a_507_that_is_not_the_servers_should_report_an_unknown_outcome()
-     {
+    async fn given_a_507_that_is_not_the_servers_when_sending_should_report_an_unknown_outcome() {
         let not_the_servers = [
             (
                 "a proxy's HTML page",
