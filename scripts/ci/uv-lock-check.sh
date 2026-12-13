@@ -75,7 +75,6 @@ fi
 
 PYTHON_DIRS=(
     "foreign/python"
-    "bdd/python"
     "examples/python"
 )
 

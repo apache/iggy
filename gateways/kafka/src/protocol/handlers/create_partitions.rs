@@ -112,12 +112,11 @@ use crate::protocol::api::{
     HandleOutcome,
 };
 use crate::protocol::bounds_guard::validate_create_partitions_shape;
-use crate::protocol::handlers::topic_config::{
-    exceeds_topic_cap, find_duplicate_names, topic_cap_message,
-};
+use crate::protocol::handlers::topic_config::{RequestedNames, topic_cap_message};
 use crate::protocol::handlers::{
     MAX_REQUEST_TIMEOUT, another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, respond_or_close, unsupported_version_response,
+    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    unsupported_version_response,
 };
 
 /// Every version Kafka itself serves. v0 and v1 are the legacy wire shape, v2 and v3 flexible.
@@ -207,8 +206,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode CreatePartitions request");
+            log_undecoded_admin_request(
+                "CreatePartitions",
+                "an empty result list, since its response has no error code outside the results",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreatePartitions",
@@ -224,13 +226,12 @@ pub async fn handle(
 
     // Kafka's `ControllerApis.createPartitions` order: duplicates are answered first, once per
     // name, before authorization looks at the rest.
-    let topic_names = req.topics.iter().map(|topic| topic.name.as_str());
-    let duplicate_names = find_duplicate_names(topic_names.clone());
-    let mut results = duplicate_results(&req.topics, &duplicate_names);
+    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
+    let mut results = duplicate_results(&req.topics, &names.duplicates);
     let topics: Vec<&CreatePartitionsTopic> = req
         .topics
         .iter()
-        .filter(|topic| !duplicate_names.contains(topic.name.as_str()))
+        .filter(|topic| !names.duplicates.contains(topic.name.as_str()))
         .collect();
 
     if let Some(denied) = authorize(principal, &topics) {
@@ -238,14 +239,17 @@ pub async fn handle(
         return respond(api_version, results);
     }
 
-    if exceeds_topic_cap(topic_names) {
+    let cap = state.max_topics_per_admin_request;
+    if names.distinct > cap {
         tracing::warn!(
             requested_topics = req.topics.len(),
-            "CreatePartitions request addresses too many distinct topics; rejecting"
+            max = cap,
+            "CreatePartitions request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         // A server-imposed limit, not a malformed request. INVALID_REQUEST would blame the
         // client for a request Kafka itself would accept.
-        let message = StrBytes::from(topic_cap_message("CreatePartitions"));
+        let message = StrBytes::from(topic_cap_message("CreatePartitions", cap));
         results.extend(
             topics
                 .iter()
@@ -1464,8 +1468,8 @@ mod tests {
             topic("orders", 3),
             topic("orders", 4),
         ];
-        let duplicate_names = find_duplicate_names(topics.iter().map(|t| t.name.as_str()));
-        let results = duplicate_results(&topics, &duplicate_names);
+        let names: RequestedNames = topics.iter().map(|t| t.name.as_str()).collect();
+        let results = duplicate_results(&topics, &names.duplicates);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name.as_str(), "orders");
         assert_eq!(results[0].error_code, ERROR_INVALID_REQUEST);

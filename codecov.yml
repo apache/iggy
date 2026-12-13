@@ -56,9 +56,6 @@ flag_management:
       paths:
         - core/
         - gateways/
-    - name: rust-bdd
-      paths:
-        - core/
     - name: java
       paths:
         - foreign/java/
@@ -137,7 +134,6 @@ ignore:
   - "core/tools/**"
   - "gateways/kafka/tools/**"
   - "core/harness_derive/**"
-  - "bdd/**"
   - "examples/**"
   - "web/**"
   - "**/tests/**"

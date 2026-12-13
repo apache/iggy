@@ -76,7 +76,7 @@ runs:
       uses: actions/cache@v5
       with:
         path: ~/.cache/uv
-        key: uv-${{ runner.os }}-${{ hashFiles('examples/python/uv.lock', 'foreign/python/uv.lock', 'bdd/python/uv.lock') }}
+        key: uv-${{ runner.os }}-${{ hashFiles('examples/python/uv.lock', 'foreign/python/uv.lock') }}
 
     - name: Install dependencies
       shell: bash
@@ -89,12 +89,10 @@ runs:
       run: |
         # Build list of directories to check
         DIR_SDK="${GITHUB_WORKSPACE}/foreign/python"
-        DIR_BDD="${GITHUB_WORKSPACE}/bdd/python"
         DIR_EXAMPLES="${GITHUB_WORKSPACE}/examples/python"
 
         # Collect all Python directories that exist
         DIRS_TO_CHECK="$DIR_SDK"
-        [ -d "$DIR_BDD" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_BDD"
         [ -d "$DIR_EXAMPLES" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_EXAMPLES"
 
         cd foreign/python

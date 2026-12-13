@@ -50,9 +50,11 @@ The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage mar
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
-Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation. Server 0.10.1-edge.3 uses revision 8, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5, 6 or 7 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
+Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation.
 
-Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
+You can reuse data directories from revision 4 onward if the new build can read their snapshots and storage markers. The supported markers are `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` and `IGGY-METADATA-SEGMENTS-1`. Older markers require fresh storage. Stop all replicas before the upgrade and restart them together.
+
+Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Revision 8 replicates the admission of nodes joining a running cluster. Revisions 8 and 9 write metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
 
 Revision 9 lets a geo topic add partitions.
 
@@ -62,7 +64,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 uses revision 12. It binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
 
@@ -147,6 +149,22 @@ Revision 15 adds DNS names to replica endpoints. Revisions 14 and 15 refuse each
 Start every replica with the same revision 15 build and its original disk. Check membership and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm upgrade procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-15).
 
 The new server reads version 1 records. Older servers cannot read version 2 join, bootstrap or DNS formation records. To roll back, stop the entire cluster and restore the coordinated backup. Writes made after the backup will be lost.
+
+## Upgrade from replica wire revision 15 to 16
+
+Revision 16 checks the disk bound at admission when a promoted node releases a source copy at epoch zero. It can replay older release reports. Revision 15 cannot read the new reports, and the two revisions refuse each other's replica links.
+
+Finish membership changes, pause clients and stop all voters and learners together. Back up every data directory and any object-store roots at the same recovery point. Restart every replica with the same revision 16 build and its original disk. Check membership and test reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-16).
+
+To roll back, stop the entire cluster and restore the coordinated backup. This discards writes after the backup.
+
+## Upgrade from replica wire revision 16 to 17
+
+When a client creates a topic, revision 17 records the initial segment count in the replicated request. Shadow adoption and restoration omit the count and keep their previous frame sizes. The storage marker and snapshot formats are unchanged, so revision 16 can open the directory but cannot replay a new `CreateTopic` entry.
+
+Revisions 16 and 17 refuse each other's replica links. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together. Tiered segments can exist only in the object store. Restart all replicas with the same revision 17 build and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17).
+
+To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
 ## Check the cutover
 

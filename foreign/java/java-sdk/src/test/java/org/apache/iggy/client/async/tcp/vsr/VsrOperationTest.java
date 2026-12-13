@@ -73,7 +73,8 @@ class VsrOperationTest {
                     .as(retired.getKey())
                     .isFalse();
         }
-        assertThat(VsrLoginCodec.PROTOCOL_VERSION)
+        assertThat(VsrLoginCodec.PROTOCOL_VERSION).isGreaterThanOrEqualTo(VsrLoginCodec.PLACEMENT_PROTOCOL);
+        assertThat(VsrLoginCodec.PLACEMENT_PROTOCOL)
                 .isEqualTo(constants.get("protocol_version").get("packed").asInt())
                 .isGreaterThanOrEqualTo(
                         constants.get("protocol_version_min").get("packed").asInt());

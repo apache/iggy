@@ -19,6 +19,7 @@ package client
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -28,6 +29,22 @@ import (
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
+
+func TestClusterClientUsesWrappedTransport(t *testing.T) {
+	var wrapper iggcon.ClusterClient = &IggyClient{Client: struct{ iggcon.Client }{}}
+	_, err := wrapper.GetClusterMembersPage(t.Context(), iggcon.PageQuery{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("members without cluster support: %v", err)
+	}
+	_, err = wrapper.GetClusterOperation(t.Context(), iggcon.ClusterOperationSelector{}, iggcon.PageQuery{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("operation without cluster support: %v", err)
+	}
+	_, err = wrapper.ActivateRelease(t.Context(), iggcon.ActivateRelease{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("mutation without cluster support: %v", err)
+	}
+}
 
 func TestWithLogger_Nil(t *testing.T) {
 	cli, err := NewIggyClient(WithLogger(nil))

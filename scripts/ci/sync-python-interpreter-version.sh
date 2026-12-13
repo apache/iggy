@@ -409,7 +409,6 @@ ensure_classifiers "$SOURCE_FILE"
 
 PYTHON_VERSION_FILES=(
     "foreign/python/.python-version"
-    "bdd/python/.python-version"
     "examples/python/.python-version"
 )
 
@@ -435,13 +434,6 @@ ensure_line \
     "^- Python ${PYTHON_VERSION_REGEX}\\+.*$" \
     "\\1${PYTHON_VERSION}\\2" \
     "README Python requirement"
-
-ensure_line \
-    "bdd/python/pyproject.toml" \
-    "^(requires-python = \">=)[0-9]+\\.[0-9]+(\".*)$" \
-    "^requires-python = \">=${PYTHON_VERSION_REGEX}\".*$" \
-    "\\1${PYTHON_VERSION}\\2" \
-    "BDD Python requirement"
 
 ensure_line \
     "examples/python/pyproject.toml" \
@@ -483,7 +475,6 @@ ensure_wheel_matrix ".github/workflows/_build_python_wheels.yml"
 
 PYLOCK_FILES=(
     "foreign/python/pylock.toml"
-    "bdd/python/pylock.toml"
     "examples/python/pylock.toml"
 )
 

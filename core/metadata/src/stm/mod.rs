@@ -34,7 +34,8 @@ pub mod store_duties;
 pub mod stream;
 pub mod user;
 pub mod walk;
-use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::{PrepareHeader, WireEncode};
 use iggy_common::Either;
 use left_right::{Absorb, ReadHandle, ReadHandleFactory, WriteHandle};
 use std::cell::Cell;
@@ -360,6 +361,20 @@ pub trait StateMachine {
     ///
     /// Returns the error of that state, see [`State::apply`].
     fn update(&self, input: Self::Input) -> Result<Self::Output, Self::Error>;
+}
+
+/// How many assignments fit after the unassigned body. The member lists
+/// share a single width byte. Even the empty prepare must fit the frame.
+pub(crate) fn partitions_per_prepare(
+    unassigned: &impl WireEncode,
+    members: usize,
+    frame_limit: usize,
+) -> Option<usize> {
+    let remaining =
+        frame_limit.checked_sub(size_of::<PrepareHeader>() + unassigned.encoded_size())?;
+    let width_byte = usize::from(members > 0);
+    let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
+    Some(remaining.saturating_sub(width_byte) / per_partition)
 }
 
 /// Hands out the consensus group ids of new partitions, each above every id

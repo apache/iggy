@@ -938,6 +938,7 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
+        IggyError::FeatureUnavailable,
         IggyError::RequestTooOld,
         IggyError::HistoryUnavailable,
         IggyError::LifecycleBusy,
@@ -1215,6 +1216,7 @@ mod tests {
     #[test]
     fn typed_refusals_survive_http_decoding() {
         for error in [
+            IggyError::FeatureUnavailable,
             IggyError::RequestTooOld,
             IggyError::HistoryUnavailable,
             IggyError::LifecycleBusy,

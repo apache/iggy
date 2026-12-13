@@ -61,9 +61,7 @@ use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
 };
-use iggy_binary_protocol::{
-    MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
-};
+use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireError, WireIdentifier, WireName};
 use iggy_common::{
     GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyError, IggyExpiry,
     IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, ResourceOptions,
@@ -450,10 +448,7 @@ impl ShadowTopicRequest {
     /// are empty until the metadata primary fills them in.
     #[must_use]
     pub fn fit_partitions_to_frame(&mut self, members: usize, frame_limit: usize) -> Option<u32> {
-        let unassigned = size_of::<PrepareHeader>() + self.encoded_size();
-        let member_size = usize::from(members > 0);
-        let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
-        let fitting = frame_limit.saturating_sub(unassigned + member_size) / per_partition;
+        let fitting = super::partitions_per_prepare(self, members, frame_limit).unwrap_or(0);
         let fitting = u32::try_from(fitting)
             .unwrap_or(u32::MAX)
             .min(MAX_PARTITIONS_PER_REQUEST);

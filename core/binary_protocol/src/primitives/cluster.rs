@@ -260,6 +260,8 @@ wire_code_enum! {
         FinishActivation = 27,
         /// Order the metadata group's release activation barrier.
         OrderMetadataActivationBarrier = 28,
+        /// Release a copy using the bound disk of an epoch-zero source.
+        BoundSourceReleased = 29,
     }
 }
 

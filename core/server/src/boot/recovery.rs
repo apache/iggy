@@ -1581,6 +1581,7 @@ mod tests {
                         initial_view: 0,
                         members: Vec::new(),
                     }],
+                    initial_segments_count: 1,
                 }
                 .to_bytes(),
             ))

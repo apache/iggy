@@ -119,7 +119,7 @@ pub struct AdmitClusterNode {
 /// placement operation that still runs. The server refuses the id of any other
 /// operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelClusterAdmission {
+pub struct CancelClusterOperation {
     /// Identity of the request, kept across its retries.
     pub request_id: ClusterRequestId,
     /// The `revision` of the membership read this request follows.

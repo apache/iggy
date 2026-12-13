@@ -156,6 +156,9 @@ func existingStream(ctx context.Context, cli iggcon.Client, name string) (*iggco
 	if err != nil {
 		return nil, fmt.Errorf("stream %q is not available (%v): run the multi-tenant producer first", name, err)
 	}
+	if stream == nil {
+		return nil, fmt.Errorf("stream %q does not exist: run the multi-tenant producer first", name)
+	}
 	return stream, nil
 }
 
