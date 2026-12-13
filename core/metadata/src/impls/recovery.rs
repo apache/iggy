@@ -19,7 +19,7 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
+use crate::impls::metadata::{IggySnapshot, Revocation, caches_commit_reply, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
 use crate::stm::segment::{
     SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
@@ -547,7 +547,8 @@ pub struct RecoveredMetadata<M> {
     /// committed suffix: registers carry their own commit op as the epoch, so
     /// replay reads fences out of the log rather than deriving them from replay
     /// order, and replies re-cache byte-identically (`build_reply_message*` reads
-    /// only the prepare header + deterministic apply output). Sessions whose
+    /// only the prepare header and apply output, and an operation whose reply
+    /// depends on build state records that state in its body). Sessions whose
     /// register fell below the snapshot floor come back from the checkpoint's
     /// folded table, watermarks included.
     pub client_table: ClientTable,
@@ -1358,14 +1359,8 @@ where
             .changes
             .extend(mux_stm.end_memberships(&client_ids, header, actor));
     }
-    // Every client commit must restore its original receipt before admission.
-    if header.client != consensus::client_table::RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    // Every client commit must restore its original receipt.
+    if caches_commit_reply(header.client, header.operation) {
         let cached = build_reply_message_with(header, reply.reply_body_len(), |dst| {
             reply.write_reply_body(dst);
         });

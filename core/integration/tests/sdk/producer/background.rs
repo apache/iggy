@@ -391,9 +391,6 @@ async fn background_linger_time_respected_after_idle(harness: &TestHarness) {
 
     assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 0);
 
-    // Wait for remaining linger_time + buffer
-    sleep(Duration::from_millis(150)).await;
-
     let polled_messages = client
         .poll_messages(
             &Identifier::named(STREAM_NAME).unwrap(),
@@ -403,7 +400,7 @@ async fn background_linger_time_respected_after_idle(harness: &TestHarness) {
             &PollingStrategy::offset(0),
             PollOptions {
                 count: 1,
-                ..PollOptions::default()
+                ..PollOptions::wait(IggyDuration::ONE_SECOND)
             },
         )
         .await

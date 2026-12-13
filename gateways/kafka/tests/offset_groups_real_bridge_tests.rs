@@ -154,6 +154,14 @@ const PAST_SDK_DEADLINE: Duration = Duration::from_secs(31);
 /// Past the 45 s for which a write waits for an earlier write in doubt on its client to settle.
 const PAST_SLOT_LIMIT: Duration = Duration::from_secs(48);
 
+// Only the client timers can make progress while the relay holds the request.
+// Run them in order and resume real time before the next network operation.
+async fn expire_held_request() {
+    tokio::time::pause();
+    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    tokio::time::resume();
+}
+
 /// A TCP relay to a server that numbers its connections in the order they open. It can hold what
 /// the client sends on one of them, so a call there waits, unanswered, until it is released.
 struct PausingRelay {
@@ -909,7 +917,7 @@ async fn given_a_group_deletion_in_doubt_commits_should_wait_until_its_outcome_i
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
     );
-    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    expire_held_request().await;
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 1, 7).await,
         ERROR_COORDINATOR_LOAD_IN_PROGRESS,
@@ -956,7 +964,7 @@ async fn given_a_commit_in_doubt_delete_groups_should_wait_until_its_outcome_is_
         ERROR_COORDINATOR_LOAD_IN_PROGRESS,
         "the commit runs past its deadline"
     );
-    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    expire_held_request().await;
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)],
@@ -1049,6 +1057,8 @@ async fn given_a_delete_that_a_delete_in_doubt_kept_from_iggy_its_group_should_t
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
     );
+    // The second group needs a live connection on another lane throughout
+    // both waits. Advancing its timers ahead of socket I/O can lose it.
     tokio::time::sleep(PAST_SDK_DEADLINE).await;
     assert_eq!(
         delete_groups(&state, &[OTHER]).await,
