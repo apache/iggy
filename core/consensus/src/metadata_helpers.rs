@@ -492,8 +492,8 @@ where
         && consensus.commit_max() >= consensus.recovery_barrier()
 }
 
-/// [`is_settled_primary`] whose applied state holds every op an older view or
-/// an earlier run acknowledged.
+/// [`is_settled_primary`] that has not observed a newer view and whose applied
+/// state holds every op an older view or an earlier run acknowledged.
 ///
 /// A new primary's merged log can hold such ops above its commit, so
 /// commit-equality does not cover them. Until this holds, an entity missing
@@ -504,6 +504,7 @@ where
     P: Pipeline<Entry = PipelineEntry>,
 {
     is_settled_primary(consensus)
+        && !consensus.has_observed_newer_view()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
 }
@@ -1356,6 +1357,28 @@ mod tests {
         recovering.set_state_transfer_stage(crate::StateTransferStage::Idle);
         recovering.advance_commit_max(5);
         assert!(!is_caught_up_primary_except_barrier(&recovering));
+
+        // Observing a newer view disqualifies the old primary even before it
+        // steps down.
+        let superseded = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        superseded.init();
+        assert!(is_applied_settled_primary(&superseded));
+        let newer_commit = iggy_binary_protocol::CommitEntry::new(
+            0,
+            0,
+            1,
+            0,
+            1,
+            iggy_binary_protocol::HeartbeatState::Busy,
+            1,
+            0,
+        );
+        assert!(matches!(
+            superseded.handle_commit(&newer_commit),
+            crate::CommitOutcome::Ignored
+        ));
+        assert!(superseded.has_observed_newer_view());
+        assert!(!is_applied_settled_primary(&superseded));
     }
 
     #[test]

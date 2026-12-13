@@ -300,13 +300,12 @@ impl<'a> IggyCredentials<'a> {
 
 /// A server that forwards unknown tokens to external authentication answers
 /// every unknown token as retryable on a backup, mistyped or external, so the
-/// client exhausts its deadline and the bare error points at neither cause.
+/// bare error points at neither cause.
 const fn token_login_failure(error: &IggyError) -> &'static str {
     if matches!(error, IggyError::TransientNotAccepted) {
-        "Problem with server login with token. The server did not accept the token \
-         before the deadline. If the server forwards unknown tokens to external \
-         authentication, make sure that the token is correct and connect to the \
-         metadata primary, or try another node"
+        "Problem with server login with token. The server did not accept the token. \
+         If the server forwards unknown tokens to external authentication, make sure \
+         that the token is correct and connect to the metadata primary, or try another node"
     } else {
         "Problem with server login with token"
     }

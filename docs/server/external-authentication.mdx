@@ -26,7 +26,7 @@ credential_types = ["username_password", "personal_access_token"]
 
 `credential_types` selects the logins the service handles. It defaults to `["username_password"]`. Add `personal_access_token` to forward token logins once the service accepts that credential type. `IGGY_EXTERNAL_AUTH_CREDENTIAL_TYPES` sets the list from the environment, for example `[username_password, personal_access_token]`.
 
-The binary protocol carries a token with a one-byte length, so TCP, QUIC and WebSocket accept tokens of at most 255 bytes. Most JWT and OAuth tokens are longer. Send longer tokens over HTTP, which accepts up to 8192 bytes for the callout. A longer credential fails with the local rejection error on every node, without a callout.
+The binary protocol carries a token with a one-byte length, so TCP, QUIC and WebSocket accept tokens of at most 255 bytes. Most JWT and OAuth tokens are longer. Send longer tokens over HTTP, which accepts up to 8192 bytes for the callout. Once a request passes HTTP body-size validation (`http.max_request_size`, which returns 413) and recovery checks (which return 503), a credential over 8192 bytes fails with the local rejection error on every node, without a callout.
 
 The concurrency cap applies per shard and per credential type, so the in-flight callouts of each type can reach the shard count multiplied by this value. There is no per-client rate limit in the callout. Apply one at the service or network boundary if required. A token login costs the client only a random string, so with `personal_access_token` forwarded, a flood of random tokens can fill the token cap and make real external token logins fail with a retryable error. Password callouts have their own cap.
 
@@ -47,7 +47,7 @@ Iggy sends a JSON `POST`:
 }
 ```
 
-A personal access token login carries the token instead:
+For a personal access token login, the `credentials` field carries the token instead:
 
 ```json
 {
@@ -56,7 +56,7 @@ A personal access token login carries the token instead:
 }
 ```
 
-`transport` is `tcp`, `tcp_tls`, `ws`, `wss`, `quic`, `ipc` or `http`. `ipc` is the [shared memory link](/docs/server/shared-memory-link) of a client on the host of the server. For `ipc`, `client_address` is the address that the server saw on the TCP connection of that client. `connection_id` identifies the link, not that TCP connection. Binary connections keep their connection identity across reconnect retries. HTTP creates a new UUID for each login request.
+`transport` is `tcp`, `tcp_tls`, `ws`, `wss`, `quic`, `ipc` or `http`. `ipc` is the [shared memory link](/docs/server/shared-memory-link) of a client on the host of the server. For `ipc`, `client_address` is the address that the server saw on the TCP connection of that client. `connection_id` identifies the link, not that TCP connection. Binary retries on the same connection keep their `connection_id`, while a reconnect gets a new one. HTTP creates a new UUID for each login request.
 
 The service must return a successful HTTP status and a JSON decision:
 

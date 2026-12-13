@@ -1642,9 +1642,10 @@ handshake_grace = "10 s"
 # client_address is the address that the server saw on the TCP connection
 # of that client, and its connection_id identifies the link.
 #
-# connection_id on TCP/QUIC/WS is the client's persistent connection id
-# (stable across reconnect retries). On HTTP it is a fresh UUIDv7 per
-# login request because each REST call is stateless.
+# connection_id on TCP/QUIC/WS identifies the current connection (stable
+# across retries on the same connection; a reconnect gets a fresh id). On
+# HTTP it is a fresh UUIDv7 per login request because each REST call is
+# stateless.
 #
 # The service must return 2xx JSON. Any non-2xx status is treated as an
 # error (5xx and 429 are retryable; other 4xx are terminal). A 2xx body

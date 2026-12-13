@@ -28,10 +28,17 @@
 //! `login_user` redirects to the leader after a successful sign-in and would
 //! hide which node actually served the register.
 
+use crate::server::raw_tcp;
 use iggy::prelude::*;
+use iggy_binary_protocol::codec::WireEncode;
+use iggy_binary_protocol::consensus::{Operation, result_code};
+use iggy_binary_protocol::requests::users::LoginRegisterWithPatRequest;
+use iggy_binary_protocol::requests::users::login_register::BindSecret;
+use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
 use integration::harness::ext_auth_server::ExtAuthServer;
 use integration::harness::{TestHarness, TestServerConfig};
 use integration::iggy_harness;
+use secrecy::SecretString;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -410,15 +417,28 @@ async fn given_a_backup_with_forwarded_tokens_when_an_unknown_pat_arrives_should
     harness.start().await.expect("start cluster");
 
     let address = backup_address(&harness).await;
-    let client = connect_without_login(address).await;
-    let error = client
-        .login_with_personal_access_token("not-a-token-anyone-issued")
-        .await
-        .expect_err("a backup must not accept an unknown token");
+    let mut raw = raw_tcp::connect_to(address).await;
+    let body = LoginRegisterWithPatRequest {
+        version_info: ClientVersionInfo {
+            protocol_version: IGGY_PROTOCOL_VERSION,
+            sdk_name: WireName::new("raw-tcp").expect("sdk name"),
+            sdk_version: WireName::new("0.0.1").expect("sdk version"),
+        },
+        bind_secret: BindSecret::new(Box::new(raw_tcp::TEST_BIND_SECRET)),
+        token: SecretString::from("not-a-token-anyone-issued".to_owned()),
+        client_context: None,
+    }
+    .to_bytes();
+    let header = raw_tcp::request_header(Operation::Register, 0xCAFE, 0, 0, body.len());
+    let (reply_header, reply_body) = raw_tcp::exchange(&mut raw, &header, &body).await;
+    let code = match raw_tcp::reply_status(&reply_header) {
+        0 => result_code(&reply_body).expect("register reply must carry a result section"),
+        status => status,
+    };
     assert_eq!(
-        error.as_code(),
+        code,
         IggyError::TransientNotAccepted.as_code(),
-        "a backup must answer an unknown forwarded token as retryable, got {error}"
+        "a backup must answer an unknown forwarded token with TransientNotAccepted (58)"
     );
     assert_eq!(
         ext_server.request_count(),
