@@ -981,8 +981,10 @@ mod ffi {
     struct AdmitClusterNode {
         request_id: String,
         expected_revision: u64,
+        // An empty vector omits the slot. A present slot has exactly one entry.
         requested_slot: Vec<u8>,
         endpoint: ClusterNodeEndpoint,
+        // An empty vector omits the rack. A present rack has exactly one entry.
         rack: Vec<String>,
         grant_verifier: String,
         expires_at: u64,

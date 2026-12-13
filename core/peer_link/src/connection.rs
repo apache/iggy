@@ -33,6 +33,7 @@ use iggy_binary_protocol::responses::messages::fetch_messages::{
 };
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
 use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION_MIN;
+use iggy_binary_protocol::version::server_protocol;
 use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireName,
 };
@@ -616,7 +617,7 @@ async fn negotiate_binding(
     declared: u32,
     maximum: u32,
 ) -> Result<u32, LinkError> {
-    let negotiated = Session::server_protocol(maximum);
+    let negotiated = server_protocol(maximum);
     if negotiated != declared {
         let _: LoginRegisterResponse =
             bind_version(read, write, session, identity, negotiated).await?;

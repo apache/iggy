@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -61,7 +60,7 @@ type routeHint struct {
 	configurationEpoch uint64
 	floorEpoch         uint64
 	fence              uint64
-	floor              uint32
+	floor              uint64
 	view               uint32
 	primary            uint8
 	preferred          uint8
@@ -200,10 +199,7 @@ func (p *pollRouter) invalidate(route pollRoute, refused bool) {
 			p.clock++
 			hint.refusal = p.clock
 		}
-		floor := route.view
-		if floor < math.MaxUint32 {
-			floor++
-		}
+		floor := uint64(route.view) + 1
 		if route.configurationEpoch > hint.floorEpoch {
 			hint.floorEpoch, hint.floor = route.configurationEpoch, floor
 		} else if route.configurationEpoch == hint.floorEpoch {
@@ -483,7 +479,7 @@ func (c *IggyTcpClient) recordLookupFailure(fence uint64, cached pollRoute, foun
 
 func (hint routeHint) atFloor(route pollRoute) bool {
 	return route.configurationEpoch > hint.floorEpoch ||
-		route.configurationEpoch == hint.floorEpoch && route.view >= hint.floor
+		route.configurationEpoch == hint.floorEpoch && uint64(route.view) >= hint.floor
 }
 
 func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute, confirmation uint64) (pollRoute, error) {
@@ -516,8 +512,8 @@ func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, dec
 	}
 	if hint.refusal != 0 && confirmation >= hint.refusal && hint.fence == fence &&
 		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view && route.primary == hint.primary &&
-		hint.floorEpoch == route.configurationEpoch && hint.floor == route.view+1 {
-		hint.floor = route.view
+		hint.floorEpoch == route.configurationEpoch && hint.floor == uint64(route.view)+1 {
+		hint.floor = uint64(route.view)
 	}
 	if !hint.atFloor(route) || known && (decoded.MetadataOp < hint.metadataOp || route.configurationEpoch < hint.configurationEpoch ||
 		route.configurationEpoch == hint.configurationEpoch && (route.view < hint.view || route.view == hint.view && route.primary != hint.primary)) {

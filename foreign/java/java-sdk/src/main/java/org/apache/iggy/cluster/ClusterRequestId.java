@@ -25,7 +25,6 @@ import org.apache.iggy.exception.IggyErrorCode;
 
 import java.math.BigInteger;
 import java.security.SecureRandom;
-import java.util.HexFormat;
 
 public record ClusterRequestId(BigInteger value) {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -39,11 +38,7 @@ public record ClusterRequestId(BigInteger value) {
 
     @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
     public static ClusterRequestId parse(String text) {
-        if (text == null || text.length() != 32 || !text.chars().allMatch(HexFormat::isHexDigit)) {
-            throw ClusterRequestValidation.invalid(
-                    IggyErrorCode.INVALID_FORMAT, "A request ID must contain 32 hex characters");
-        }
-        return new ClusterRequestId(new BigInteger(text, 16));
+        return new ClusterRequestId(ClusterHex.parse(text, "A request ID"));
     }
 
     public static ClusterRequestId generate() {
@@ -57,6 +52,6 @@ public record ClusterRequestId(BigInteger value) {
     @JsonValue
     @Override
     public String toString() {
-        return "%032x".formatted(value);
+        return ClusterHex.format(value);
     }
 }

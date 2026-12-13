@@ -66,7 +66,11 @@ final class ClusterTest extends TestCase
         assert_throws(fn () => $client->getClusterOperation(['operation' => '1', 'request' => 'invalid']), 'selector');
         assert_throws(fn () => $client->maintainClusterNode(\Iggy\Client::generateClusterRequestId(), '1', 32), 'node_id');
         assert_throws(fn () => $client->promoteMetadataVoters(\Iggy\Client::generateClusterRequestId(), '1', [3 => 1], 0), 'nodes');
-        $endpoint = ['name' => 'joined', 'ip' => '127.0.0.1', 'replica' => 65536];
+        assert_throws(fn () => $client->maintainClusterNode('bad', 1, 0), 'request_id');
+        assert_throws(fn () => \Iggy\Client::deriveJoinGrantVerifier('bad', str_repeat('0', 64)), 'cluster_id');
+        $endpoint = ['name' => 'joined', 'ip' => '127.0.0.1', 'replica' => 8091];
+        assert_throws(fn () => $client->admitClusterNode(\Iggy\Client::generateClusterRequestId(), 1, $endpoint, 'bad', 1), 'grant_verifier');
+        $endpoint['replica'] = 65536;
         assert_throws(fn () => $client->admitClusterNode(\Iggy\Client::generateClusterRequestId(), 1, $endpoint, str_repeat('0', 64), 1), 'endpoint.replica');
     }
 

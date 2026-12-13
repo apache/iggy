@@ -46,10 +46,10 @@ use crate::cluster::{
     ClusterIdentity as PyClusterIdentity, ClusterMembers as PyClusterMembers,
     ClusterMetadata as PyClusterMetadata, ClusterMutation as PyClusterMutation,
     ClusterNodeEndpoint as PyClusterNodeEndpoint, ClusterOperation as PyClusterOperation,
-    build_activate_release, build_admit_cluster_node, build_cancel_cluster_operation,
-    build_evacuate_cluster_node, build_maintain_cluster_node, build_move_cluster_partition,
-    build_promote_metadata_voters, build_redistribute_cluster_nodes, build_remove_metadata_voter,
-    build_replace_cluster_node, resolve_operation_selector,
+    JoinGrantVerifier, build_activate_release, build_admit_cluster_node,
+    build_cancel_cluster_operation, build_evacuate_cluster_node, build_maintain_cluster_node,
+    build_move_cluster_partition, build_promote_metadata_voters, build_redistribute_cluster_nodes,
+    build_remove_metadata_voter, build_replace_cluster_node, resolve_operation_selector,
 };
 use crate::config::PyClientConfig;
 use crate::consumer::{
@@ -812,15 +812,16 @@ impl IggyClient {
 
     /// Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
     ///
-    /// Requires root or the global `manage_servers` permission. Reuse `request_id`
-    /// and `expected_revision` on uncertain retries.
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
     ///     endpoint: Joining node addresses as `ClusterNodeEndpoint`.
-    ///     `grant_verifier`: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
-    ///     `expires_at`: Grant expiry timestamp in Unix microseconds.
+    ///     `grant_verifier`: A `JoinGrantVerifier` derived from `JoinGrantSecret`.
+    ///     `expires_at`: Grant expiry in Unix microseconds, in the future and at most seven days from server time.
     ///     `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
     ///     rack: Optional rack label for the node.
     ///
@@ -828,7 +829,7 @@ impl IggyClient {
     ///     An awaitable that resolves to `ClusterMutation`.
     ///
     /// Raises:
-    ///     `ValueError`: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+    ///     `ValueError`: If `request_id` or `requested_slot` is invalid or `endpoint.replica` is zero.
     ///     `OverflowError` if a node slot is negative or exceeds 255.
     ///     `IggyError`: If the server refuses the admission or the request fails.
     #[pyo3(signature = (request_id, expected_revision, endpoint, grant_verifier, expires_at, requested_slot=None, rack=None))]
@@ -843,7 +844,7 @@ impl IggyClient {
         request_id: &str,
         expected_revision: u64,
         endpoint: &PyClusterNodeEndpoint,
-        grant_verifier: &str,
+        grant_verifier: &JoinGrantVerifier,
         expires_at: u64,
         #[gen_stub(override_type(type_repr = "builtins.int | None"))] requested_slot: Option<u8>,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] rack: Option<String>,
@@ -868,6 +869,8 @@ impl IggyClient {
     /// Cancel a pending or expired admission, or stop a placement or maintenance operation.
     ///
     /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
@@ -901,6 +904,8 @@ impl IggyClient {
     ///
     /// Requires root or the global `manage_servers` permission. The order of
     /// `target_nodes` is preserved verbatim.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
@@ -955,6 +960,8 @@ impl IggyClient {
     ///
     /// Requires root or the global `manage_servers` permission.
     ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -989,6 +996,8 @@ impl IggyClient {
     /// Requires root or the global `manage_servers` permission. The order of
     /// `node_ids` is preserved verbatim.
     ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -1021,6 +1030,8 @@ impl IggyClient {
     /// Replace `node_id` with an empty admitted spare node `spare_node_id`.
     ///
     /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
@@ -1059,6 +1070,8 @@ impl IggyClient {
     /// Requires root or the global `manage_servers` permission. Cancel the
     /// resulting operation to close the maintenance window.
     ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -1091,6 +1104,8 @@ impl IggyClient {
     ///
     /// Requires root or the global `manage_servers` permission. The order of
     /// `nodes` is preserved verbatim.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
@@ -1128,6 +1143,8 @@ impl IggyClient {
     ///
     /// Requires root or the global `manage_servers` permission.
     ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.
     ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -1162,8 +1179,9 @@ impl IggyClient {
 
     /// Start a coordinated release activation from `source_level` to `target_level`.
     ///
-    /// Requires root or the global `manage_servers` permission. Reuse `request_id`
-    /// and `expected_revision` on uncertain retries.
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
     ///
     /// Args:
     ///     `request_id`: Nonzero 32-hex-character request id.

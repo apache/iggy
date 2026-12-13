@@ -79,6 +79,7 @@ internal sealed class VsrConnection : IDisposable
     private bool _waitingForActiveDeadlines;
     private Exception? _failure;
 
+    private volatile uint _declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
     internal uint Protocol { get; set; } = LoginRegister.PROTOCOL_VERSION_MIN;
 
     internal Task Closed => _closed.Task;
@@ -361,6 +362,11 @@ internal sealed class VsrConnection : IDisposable
                     {
                         using var writeCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                         writeCancellation.CancelAfter(_requestTimeoutMs);
+                        if (request.Code is CommandCodes.LOGIN_REGISTER_CODE or CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE
+                            or CommandCodes.BIND_SESSION_CODE && request.Frame.Length >= VsrHeader.HEADER_SIZE + sizeof(uint))
+                        {
+                            _declaredProtocol = BinaryPrimitives.ReadUInt32LittleEndian(request.Frame.AsSpan(VsrHeader.HEADER_SIZE));
+                        }
                         await _stream.WriteAsync(request.Frame, writeCancellation.Token);
                         await _stream.FlushAsync(writeCancellation.Token);
                     }
@@ -399,7 +405,7 @@ internal sealed class VsrConnection : IDisposable
                 {
                     var eviction = VsrHeader.ReadEviction(header);
                     _logger.LogWarning("Consensus link evicted by the server: {Reason}", eviction.Reason);
-                    var verdict = VsrReplyDecoder.ToException(eviction);
+                    var verdict = VsrReplyDecoder.ToException(eviction, _declaredProtocol);
                     throw new VsrSessionEvictedException(eviction.Reason, verdict);
                 }
                 if (VsrHeader.PeekCommand(header) != Command.Reply)

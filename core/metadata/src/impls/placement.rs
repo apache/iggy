@@ -196,6 +196,15 @@ impl PlacementState {
         racks
     }
 
+    pub(super) fn placement_racks(&self, inner: &StreamsInner) -> Vec<Option<u32>> {
+        self.racks_with(
+            inner
+                .cluster
+                .bound_nodes()
+                .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
+        )
+    }
+
     pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool]) {
         self.readiness_reported = true;
         self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
@@ -401,7 +410,7 @@ impl PlacementState {
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
                     (!ready(node), shares_rack, replicas, primaries, node)
                 })
-                .ok_or(IggyError::InvalidReplicationFactor)?;
+                .ok_or(IggyError::TransientNotAccepted)?;
             let _: u8 = candidates.swap_remove(index);
             used_racks.extend(rack(follower));
             members.push(follower);

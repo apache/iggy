@@ -38,6 +38,7 @@ import java.util.Arrays;
 public final class VsrRequestEncoder {
 
     public static final int MIN_PROTOCOL_VERSION = VsrLoginCodec.MIN_PROTOCOL_VERSION;
+    public static final int PLACEMENT_PROTOCOL = VsrLoginCodec.PLACEMENT_PROTOCOL;
     public static final int ROUTES_BY_EPOCH = VsrLoginCodec.ROUTES_BY_EPOCH;
 
     private static final int LOGIN_USER_CODE = 38;

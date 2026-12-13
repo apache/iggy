@@ -189,6 +189,26 @@ func TestScalingReusedNamesRequireNewerMetadata(t *testing.T) {
 	}
 }
 
+func TestScalingRefusedMaxViewNeedsConfirmationOrNewEpoch(t *testing.T) {
+	client, _ := newPipeClient(t)
+	query := newRouteCacheProbe(t, client).query(0)
+	candidate := iggcon.PartitionRoute{Incarnation: 7, ConfigurationEpoch: 1, MetadataOp: 21, View: math.MaxUint32, PartitionsCount: 1}
+	accept := func(token uint64) (pollRoute, error) {
+		return client.acceptLookup(client.sessionFence, string(query), query, candidate, token)
+	}
+	route, err := accept(0)
+	require.NoError(t, err)
+	client.polls.invalidate(route, true)
+	_, err = accept(0)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	route, err = accept(client.polls.hints[route.key].refusal)
+	require.NoError(t, err)
+	client.polls.invalidate(route, true)
+	candidate.ConfigurationEpoch, candidate.View = 2, 0
+	_, err = accept(0)
+	require.NoError(t, err)
+}
+
 func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	client, peer := newPipeClient(t)
 	fence := client.sessionFence

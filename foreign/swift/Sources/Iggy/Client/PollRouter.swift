@@ -328,6 +328,8 @@ final class PollRouter: Sendable {
     /// keeps asking. A replica id the roster repeats keeps its first node. A
     /// leader the roster does not report healthy is not taken for the
     /// metadata primary, as the leader check does not move to it either.
+    var hasSeenCluster: Bool { state.withLockedValue { $0.clustered } }
+
     func learnRoster(_ metadata: ClusterMetadata) {
         guard !metadata.nodes.isEmpty else {
             return
@@ -797,7 +799,7 @@ final class PollRouter: Sendable {
         if state.withLockedValue({ $0.nodes.isEmpty }) {
             try await readRoster(coordinator, lineage: lineage, deadline: deadline)
         }
-        return state.withLockedValue { $0.clustered }
+        return hasSeenCluster
     }
 
     private func readRoster(_ coordinator: ClientCore, lineage: UInt64, deadline: ContinuousClock.Instant) async throws {
@@ -868,7 +870,7 @@ final class PollRouter: Sendable {
         if state.withLockedValue({ $0.nodes[route.primaryReplica] == nil }) {
             try await readRoster(coordinator, lineage: request.lineage, deadline: request.deadline)
             guard state.withLockedValue({ $0.nodes[route.primaryReplica] != nil }) else {
-                removeRoute(request.key)
+                dropRoutes([request.key])
                 throw IggyError(.transientNotAccepted, context: "the partition primary is absent from the roster")
             }
         }
@@ -887,10 +889,10 @@ final class PollRouter: Sendable {
             return try await coordinator.exchange(
                 code: request.code.rawValue, payload: payload, context: context, deadline: request.deadline, lineage: request.lineage)
         } catch let unsent as UnsentRequest {
-            removeRoute(request.key)
+            dropRoutes([request.key])
             throw unsent.refusal
         } catch let error as IggyError {
-            removeRoute(request.key)
+            dropRoutes([request.key])
             throw Self.gradedLoss(error, on: "the coordinator")
         }
     }
@@ -931,7 +933,7 @@ final class PollRouter: Sendable {
                 identity: route.consumerSession, lineage: request.lineage, fence: route.fence, coordinator: coordinator, deadline: request.deadline,
                 dialDeadline: request.deadline, replay: &replay)
         } catch let unsent as UnsentRequest {
-            removeRoute(request.key)
+            dropRoutes([request.key])
             throw unsent.refusal
         } catch let error as IggyError {
             if error.code == .notPrimary {
@@ -944,7 +946,7 @@ final class PollRouter: Sendable {
                 markNotPrimary(route, partitionID: request.key.partitionID)
                 throw ClientCore.graded(error)
             }
-            removeRoute(request.key)
+            dropRoutes([request.key])
             let source = MissSource.replica(identity: route.consumerSession, lineage: request.lineage, fence: route.fence)
             if error.isNamespaceMiss, await !isMetadataPrimary(route.primaryReplica, answeredOn: source, coordinator: coordinator, deadline: request.deadline) {
                 throw IggyError(.transientNotAccepted, context: "replica \(route.primaryReplica) is not the metadata primary: \(error)")
@@ -1516,10 +1518,6 @@ final class PollRouter: Sendable {
             state.slots[endpoint] = slot
             return slot
         }
-    }
-
-    private func removeRoute(_ key: RouteKey) {
-        dropRoutes([key])
     }
 
     private func markNotPrimary(_ route: Route, partitionID: UInt32) {

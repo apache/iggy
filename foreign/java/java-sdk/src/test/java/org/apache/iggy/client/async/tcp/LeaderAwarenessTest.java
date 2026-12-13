@@ -136,6 +136,14 @@ class LeaderAwarenessTest {
     class CheckLeader {
 
         @Test
+        void shouldFollowTheOnlyRemainingLeaderAfterShrink() {
+            var metadata =
+                    cluster(node("survivor", "127.0.0.2", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy));
+            assertThat(LeaderAwareness.checkLeader(metadata, new ConnectionInfo("127.0.0.1", 8090), true))
+                    .isEqualTo(new LeaderCheck.Redirect(new ConnectionInfo("127.0.0.2", 8090)));
+        }
+
+        @Test
         void shouldStayForSingleNodeCluster() {
             var metadata =
                     cluster(node("iggy-node", "other-host", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy));

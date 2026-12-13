@@ -19,9 +19,11 @@
 
 package org.apache.iggy.client.blocking.http;
 
+import org.apache.hc.client5.http.classic.ExecChain;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.ChainElement;
 import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
@@ -30,6 +32,7 @@ import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.core5.http.ClassicHttpRequest;
 import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.HttpException;
 import org.apache.hc.core5.http.HttpRequest;
@@ -51,6 +54,7 @@ import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyConnectionException;
+import org.apache.iggy.exception.IggyEmptyResponseException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyException;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
@@ -62,6 +66,8 @@ import org.apache.iggy.exception.IggyTlsException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.CommandCode;
+import org.apache.iggy.system.Snapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -106,6 +112,10 @@ final class InternalHttpClient implements Closeable {
     private static final String UNCERTAIN_ATTEMPT = "iggy.uncertain-attempt";
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
+    private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
+    private static final ContentType SNAPSHOT_TYPE = ContentType.create("application/zip");
+    private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_SNAPSHOT_ERROR_BYTES = 64 * 1024;
     private static final Set<IggyErrorCode> SETTLED_REFUSALS = EnumSet.of(
             IggyErrorCode.HISTORY_UNAVAILABLE,
             IggyErrorCode.LIFECYCLE_BUSY,
@@ -169,6 +179,8 @@ final class InternalHttpClient implements Closeable {
                 .setDefaultRequestConfig(requestConfigBuilder.build())
                 .setRequestExecutor(new AttemptRecordingExecutor())
                 .setRetryStrategy(new UncertainAttempts())
+                .addExecInterceptorAfter(
+                        ChainElement.RETRY.name(), SNAPSHOT_RESPONSE, InternalHttpClient::boundSnapshot)
                 .build();
     }
 
@@ -476,6 +488,47 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
+    Snapshot executeSnapshot(ClassicHttpRequest request) {
+        return executeSnapshot(request, MAX_SNAPSHOT_BYTES);
+    }
+
+    Snapshot executeSnapshot(ClassicHttpRequest request, int maxBodyBytes) {
+        var context = HttpClientContext.create();
+        var snapshot = new SnapshotResponse(maxBodyBytes);
+        context.setAttribute(SNAPSHOT_RESPONSE, snapshot);
+        try {
+            // The snapshot POST is a read, even when an earlier attempt received a 503.
+            return httpClient.execute(request, context, response -> {
+                if (response.getCode() != HttpStatus.SC_OK) {
+                    throw errorResponse(response.getCode(), snapshot.errorBody);
+                }
+                return snapshot.archive;
+            });
+        } catch (IOException e) {
+            throw new IggyConnectionException("HTTP request failed", e);
+        }
+    }
+
+    private static ClassicHttpResponse boundSnapshot(ClassicHttpRequest request, ExecChain.Scope scope, ExecChain chain)
+            throws IOException, HttpException {
+        var snapshot = (SnapshotResponse) scope.clientContext.getAttribute(SNAPSHOT_RESPONSE);
+        if (snapshot == null) {
+            return chain.proceed(request, scope);
+        }
+
+        // The retry and redirect handlers close intermediate responses before the final handler runs.
+        snapshot.errorBody = null;
+        var response = chain.proceed(request, scope);
+        try {
+            snapshot.read(response);
+            response.setEntity(null);
+        } catch (IOException | RuntimeException | Error unread) {
+            ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
+            throw unread;
+        }
+        return response;
+    }
+
     private static CloseableHttpClient createDeferredHttpClient(
             Optional<Duration> connectionTimeout, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
@@ -620,6 +673,61 @@ final class InternalHttpClient implements Closeable {
 
     private static boolean isSuccessful(int statusCode) {
         return statusCode >= 200 && statusCode < 300;
+    }
+
+    private static final class SnapshotResponse {
+        private final int maxBodyBytes;
+        private Snapshot archive;
+        private byte[] errorBody;
+
+        SnapshotResponse(int maxBodyBytes) {
+            this.maxBodyBytes = maxBodyBytes;
+        }
+
+        void read(ClassicHttpResponse response) throws IOException {
+            int status = response.getCode();
+            var entity = response.getEntity();
+            if (!isSuccessful(status)) {
+                errorBody = readError(entity);
+                return;
+            }
+            if (status != HttpStatus.SC_OK) {
+                throw new IggyMalformedResponseException("Expected HTTP 200 for a snapshot, got " + status);
+            }
+            if (entity == null || entity.getContentLength() == 0) {
+                throw new IggyEmptyResponseException(CommandCode.System.GET_SNAPSHOT.toString());
+            }
+            var contentType = entity.getContentType();
+            if (!SNAPSHOT_TYPE.isSameMimeType(ContentType.parseLenient(contentType))) {
+                throw new IggyMalformedResponseException("Expected an application/zip snapshot response, got "
+                        + Objects.toString(contentType, "missing Content-Type"));
+            }
+            var content = entity.getContent();
+            archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
+            content.close();
+        }
+
+        private byte[] readError(HttpEntity entity) throws IOException {
+            if (entity == null) {
+                return new byte[0];
+            }
+            int limit = Math.min(maxBodyBytes, MAX_SNAPSHOT_ERROR_BYTES);
+            if (entity.getContentLength() > limit) {
+                throw oversized(limit);
+            }
+            var content = entity.getContent();
+            var body = content.readNBytes(limit + 1);
+            if (body.length > limit) {
+                throw oversized(limit);
+            }
+            content.close();
+            return body;
+        }
+
+        private static IggyMalformedResponseException oversized(int limit) {
+            return new IggyMalformedResponseException(
+                    "Snapshot error response exceeds the limit of " + limit + " bytes");
+        }
     }
 
     private static final class AttemptRecordingExecutor extends HttpRequestExecutor {

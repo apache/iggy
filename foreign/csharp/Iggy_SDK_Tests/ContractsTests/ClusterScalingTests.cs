@@ -121,6 +121,13 @@ public sealed class ClusterScalingTests
             ClusterContracts.GetOperation(new ClusterOperationSelector.Request(0), page));
     }
 
+    [Fact]
+    public void given_a_store_blocker_when_reading_the_reason_should_distinguish_offset_zero_from_an_unverified_root()
+    {
+        Assert.Equal(PartitionStoreBlockerKind.UnverifiedRoot, new PartitionStoreBlocker(null).Kind);
+        Assert.Equal(PartitionStoreBlockerKind.UnreadableSegment, new PartitionStoreBlocker(0).Kind);
+    }
+
     [Theory]
     [InlineData("admission", 3)]
     [InlineData("admission", 5)]
@@ -182,6 +189,52 @@ public sealed class ClusterScalingTests
 
         void Check(string name, ClusterRequest request) =>
             Assert.Equal(Hex(vectors, name), ClusterContracts.Manage(request));
+    }
+
+    [Fact]
+    public async Task given_a_backup_maintenance_reply_when_reading_status_should_refresh_and_retry_on_the_primary()
+    {
+        const int observerRoleOffset = 89;
+        var primary = Hex(Fixture.GetProperty("operations"), "maintenance_assessed_0_12_4");
+        var backup = primary.ToArray();
+        backup[observerRoleOffset] = (byte)ClusterObserverRole.Backup;
+        var rosters = 0;
+        var statuses = 0;
+        using var node = new MockNode();
+        node.Serve(request =>
+        {
+            if (request.Operation == MockFrames.OPERATION_REGISTER)
+            {
+                return MockFrames.Reply(request.Operation, MockFrames.RegisterBody(128, LoginRegister.PROTOCOL_VERSION));
+            }
+            if (request.Code == MockFrames.GET_CLUSTER_METADATA_CODE)
+            {
+                Interlocked.Increment(ref rosters);
+                return MockFrames.StandaloneRoster(node.Port);
+            }
+            return request.Code switch
+            {
+                MockFrames.BIND_SESSION_CODE => MockFrames.Reply(MockFrames.OPERATION_NON_REPLICATED,
+                    MockFrames.RegisterBody(128, LoginRegister.PROTOCOL_VERSION)[4..]),
+                CommandCodes.GET_CLUSTER_OPERATION_CODE => MockFrames.Reply(MockFrames.OPERATION_NON_REPLICATED,
+                    Interlocked.Increment(ref statuses) == 1 ? backup : primary),
+                _ => MockFrames.Answer(request)
+            };
+        });
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp
+        }, NullLoggerFactory.Instance);
+        var token = TestContext.Current.CancellationToken;
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+        var initial = rosters;
+        var status = await client.GetClusterOperationAsync(ClusterOperationSelector.Active, token: token);
+        Assert.Equal(ClusterObserverRole.Primary, status.Observation.ObserverRole);
+        Assert.True(status.Placement?.Stop?.Safe);
+        Assert.Equal(2, statuses);
+        Assert.Equal(initial + 1, rosters);
     }
 
     [Fact]

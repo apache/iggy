@@ -107,7 +107,22 @@ public sealed record ClusterStoreBlocker(byte Node, PartitionStoreBlocker Reason
 
 /// <summary>An unreadable segment's starting offset, or null when the store root is unverified.</summary>
 [JsonConverter(typeof(PartitionStoreBlockerConverter))]
-public sealed record PartitionStoreBlocker(ulong? StartOffset);
+public sealed record PartitionStoreBlocker(ulong? StartOffset)
+{
+    /// <summary>The failed store check.</summary>
+    public PartitionStoreBlockerKind Kind => StartOffset.HasValue
+        ? PartitionStoreBlockerKind.UnreadableSegment
+        : PartitionStoreBlockerKind.UnverifiedRoot;
+}
+
+/// <summary>Why a partition store blocked the move.</summary>
+public enum PartitionStoreBlockerKind
+{
+    /// <summary>The store root could not be verified.</summary>
+    UnverifiedRoot,
+    /// <summary>A segment could not be read at the reported offset.</summary>
+    UnreadableSegment
+}
 
 /// <summary>The activation barrier and whether this group has crossed it.</summary>
 public sealed record ClusterGroupActivation(ulong BarrierOp, bool Crossed);

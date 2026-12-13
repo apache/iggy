@@ -32,6 +32,7 @@ import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.cluster.ClusterRequestId;
 import org.apache.iggy.cluster.JoinGrant;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.partition.PartitionRoute;
@@ -178,7 +179,7 @@ class ClusterScalingTest {
         assertThat(mutation)
                 .isEqualTo(ObjectMapperFactory.getInstance()
                         .treeToValue(response.get("response_http_json"), ClusterMutation.class));
-        assertThatThrownBy(() -> ClusterRequestId.parse("not-hex")).isInstanceOf(IggyValidationException.class);
+        assertThatThrownBy(() -> ClusterRequestId.parse("not-hex")).isInstanceOf(IggyInvalidArgumentException.class);
         assertThatThrownBy(() -> new ClusterRequestId(BigInteger.ZERO)).isInstanceOf(IggyValidationException.class);
         assertThatThrownBy(() -> new ClusterRequest.MaintainClusterNode(REQUEST, REVISION, 32))
                 .isInstanceOf(IggyValidationException.class);

@@ -31,6 +31,7 @@ from apache_iggy import (
     IggyClient,
     IggyError,
     JoinGrantSecret,
+    JoinGrantVerifier,
     PageOrder,
     PartitionStoreBlocker,
     generate_cluster_request_id,
@@ -55,11 +56,13 @@ def test_given_join_secret_when_deriving_should_match_cluster_verifier(case):
     cluster_id = case["cluster_id_hex"]
     verifier = case["verifier_hex"]
     secret = JoinGrantSecret.from_hex(secret_hex)
-    assert secret.verifier(cluster_id) == verifier
+    assert secret.verifier(cluster_id).expose_hex() == verifier
     assert secret.expose_hex() == secret_hex
     assert secret.expose_bytes() == bytes.fromhex(secret_hex)
     assert (
-        JoinGrantSecret.from_bytes(secret.expose_bytes()).verifier(cluster_id)
+        JoinGrantSecret.from_bytes(secret.expose_bytes())
+        .verifier(cluster_id)
+        .expose_hex()
         == verifier
     )
     assert str(secret) == repr(secret) == "JoinGrantSecret(<redacted>)"
@@ -116,6 +119,14 @@ def test_given_a_string_selector_when_reading_should_require_a_typed_selector(ki
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("raw_verifier", ["f" * 64, bytes(32)])
+def test_given_untyped_verifier_when_admitting_should_reject_before_io(raw_verifier):
+    endpoint = ClusterNodeEndpoint("spare", "::1", replica=8091)
+    with pytest.raises(TypeError):
+        IggyClient().admit_cluster_node("f" * 32, 0, endpoint, raw_verifier, U64_MAX)
+
+
+@pytest.mark.unit
 def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     client = IggyClient()
     request_id = "f" * 32
@@ -124,8 +135,13 @@ def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     with pytest.raises(ValueError, match="32 hex digits and cannot be all zero"):
         client.maintain_cluster_node("0" * 32, U64_MAX, 31)
     with pytest.raises(ValueError):
-        client.admit_cluster_node(request_id, 0, endpoint, "z" * 64, U64_MAX)
-    with pytest.raises(ValueError):
+        JoinGrantVerifier.from_hex("z" * 64)
+    verifier = JoinGrantVerifier.from_hex("f" * 64)
+    with pytest.raises(ValueError, match="endpoint.replica"):
+        client.admit_cluster_node(
+            request_id, 0, ClusterNodeEndpoint("spare", "::1"), verifier, U64_MAX
+        )
+    with pytest.raises(ValueError, match="target_nodes.*32"):
         client.move_cluster_partition(request_id, 0, 3, 4, 5, [1, 32], 1)
     with pytest.raises(OverflowError):
         client.cancel_cluster_operation(request_id, U64_MAX + 1, 1)

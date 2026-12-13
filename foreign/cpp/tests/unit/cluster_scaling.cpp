@@ -82,6 +82,12 @@ constexpr bool kRequiresLastField =
 
 TEST(ClusterScaling, RequiresExplicitNodeSlotsIncludingZero) {
     using Nodes = std::vector<std::uint8_t>;
+    static_assert(kRequiresLastField<iggy::CancelClusterOperation>);
+    static_assert(kRequiresLastField<iggy::ActivateRelease, std::uint32_t>);
+    static_assert(!std::is_copy_constructible_v<iggy::JoinGrantSecret>);
+    static_assert(!std::is_copy_assignable_v<iggy::JoinGrantSecret>);
+    static_assert(std::is_move_constructible_v<iggy::JoinGrantSecret>);
+    static_assert(std::is_move_assignable_v<iggy::JoinGrantSecret>);
     static_assert(kRequiresLastField<iggy::EvacuateClusterNode>);
     static_assert(kRequiresLastField<iggy::MaintainClusterNode>);
     static_assert(kRequiresLastField<iggy::RedistributeClusterNodes>);

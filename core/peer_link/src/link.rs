@@ -24,6 +24,8 @@ use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
 use futures::future::join_all;
+use futures::lock::Mutex;
+use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::codes::{
     FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
     GET_PARTITION_ROUTE_CODE,
@@ -49,6 +51,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
+const MAX_ROUTE_LOOKUPS_IN_FLIGHT: usize = 16;
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
 const RETRY_PAUSE_MAX: Duration = Duration::from_millis(500);
 /// The peer answers a fetch before the timeout of the request. A reply that
@@ -398,7 +401,7 @@ impl PeerLink {
         targets: impl IntoIterator<Item = (T, PartitionKey)>,
         mut visit: impl FnMut(T, Result<PartitionRoute, LinkError>),
     ) {
-        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        let refreshed = Mutex::new(RosterRefresh::for_batch(self.inner.nodes_known.get()));
         let mut roster = None;
         for (target, key) in targets {
             if let Some(route) = self.cached_route(&key) {
@@ -412,10 +415,7 @@ impl PeerLink {
             if let Some(Err(error)) = &roster {
                 visit(target, Err(error.clone()));
             } else {
-                visit(
-                    target,
-                    self.lookup_route(&key, deadline, &mut refreshed).await,
-                );
+                visit(target, self.lookup_route(&key, deadline, &refreshed).await);
             }
         }
     }
@@ -444,18 +444,32 @@ impl PeerLink {
                 "fetch names no partition".into(),
             )));
         }
-        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        let refreshed = Mutex::new(RosterRefresh::for_batch(self.inner.nodes_known.get()));
         self.ensure_nodes(self.deadline()).await?;
         let mut partitions = Vec::with_capacity(request.targets.len());
         let mut groups: Vec<FetchGroup> = Vec::new();
-        for (index, target) in request.targets.iter().enumerate() {
-            let deadline = self.deadline();
-            let key = PartitionKey {
-                stream_id: request.stream_id.clone(),
-                topic_id: request.topic_id.clone(),
-                partition_id: target.partition_id,
-            };
-            let route = match self.lookup_route(&key, deadline, &mut refreshed).await {
+        let lookups = stream::iter(&request.targets)
+            .map(|target| async {
+                let deadline = self.deadline();
+                let key = PartitionKey {
+                    stream_id: request.stream_id.clone(),
+                    topic_id: request.topic_id.clone(),
+                    partition_id: target.partition_id,
+                };
+                let route = self.lookup_route(&key, deadline, &refreshed).await;
+                if let Ok(resolved) = &route
+                    && self.replica_node(resolved.primary_replica).is_none()
+                {
+                    let _: Option<SocketAddr> = self.refresh_once(&refreshed, deadline).await;
+                }
+                (key, route)
+            })
+            .buffered(MAX_ROUTE_LOOKUPS_IN_FLIGHT);
+        let mut lookups = std::pin::pin!(lookups);
+        while let Some((key, result)) = lookups.next().await {
+            let index = partitions.len();
+            let target = &request.targets[index];
+            let route = match result {
                 Ok(route) => route,
                 Err(error) => {
                     partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
@@ -463,12 +477,6 @@ impl PeerLink {
                 }
             };
             partitions.push(None);
-            if refreshed == RosterRefresh::Available
-                && self.replica_node(route.primary_replica).is_none()
-            {
-                refreshed = RosterRefresh::Used;
-                self.try_refresh_nodes(deadline).await;
-            }
             let wire = target.to_wire(target.incarnation.unwrap_or(route.incarnation));
             match groups
                 .iter_mut()
@@ -704,13 +712,13 @@ impl PeerLink {
         request: (&R, Option<&WriteId>),
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
-        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        let refreshed = Mutex::new(RosterRefresh::for_batch(self.inner.nodes_known.get()));
         self.ensure_nodes(deadline).await?;
-        let route = self
-            .lookup_route(&target.key, deadline, &mut refreshed)
-            .await?;
+        let route = self.lookup_route(&target.key, deadline, &refreshed).await?;
         let replica = route.primary_replica;
-        if refreshed == RosterRefresh::Available && self.replica_node(replica).is_none() {
+        if *refreshed.lock().await == RosterRefresh::Available
+            && self.replica_node(replica).is_none()
+        {
             self.try_refresh_nodes(deadline).await;
         }
         let Some(node) = self.replica_node(replica) else {
@@ -752,15 +760,15 @@ impl PeerLink {
             return Ok(route);
         }
         self.ensure_nodes(deadline).await?;
-        let mut refreshed = RosterRefresh::Available;
-        self.lookup_route(key, deadline, &mut refreshed).await
+        let refreshed = Mutex::new(RosterRefresh::Available);
+        self.lookup_route(key, deadline, &refreshed).await
     }
 
     async fn lookup_route(
         &self,
         key: &PartitionKey,
         deadline: Instant,
-        refreshed: &mut RosterRefresh,
+        refreshed: &Mutex<RosterRefresh>,
     ) -> Result<PartitionRoute, LinkError> {
         if let Some(route) = self.cached_route(key) {
             return Ok(route);
@@ -839,7 +847,9 @@ impl PeerLink {
                 }
                 Err(LinkError::Rejected(error)) if is_namespace_miss(&error) => {
                     if self.inner.leader.get() == Some(node.address) {
-                        if self.confirm_leader(node.address, deadline, refreshed).await {
+                        if self.refresh_once(refreshed, deadline).await == Some(node.address)
+                            && self.inner.leader.get() == Some(node.address)
+                        {
                             return Err(LinkError::Rejected(error));
                         }
                         unconfirmed_miss = true;
@@ -866,21 +876,27 @@ impl PeerLink {
         Err(last)
     }
 
-    async fn confirm_leader(
+    async fn refresh_once(
         &self,
-        address: SocketAddr,
+        refresh: &Mutex<RosterRefresh>,
         deadline: Instant,
-        refreshed: &mut RosterRefresh,
-    ) -> bool {
-        if *refreshed == RosterRefresh::Available {
-            *refreshed = RosterRefresh::Used;
+    ) -> Option<SocketAddr> {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let mut state = compio::time::timeout(remaining, refresh.lock())
+            .await
+            .ok()?;
+        if *state == RosterRefresh::Available {
+            *state = RosterRefresh::Used;
             if self.refresh_nodes_until(deadline).await.is_ok()
                 && let Some(primary) = self.inner.leader.get()
             {
-                *refreshed = RosterRefresh::Confirmed(primary);
+                *state = RosterRefresh::Confirmed(primary);
             }
         }
-        *refreshed == RosterRefresh::Confirmed(address) && self.inner.leader.get() == Some(address)
+        match *state {
+            RosterRefresh::Confirmed(primary) => Some(primary),
+            RosterRefresh::Available | RosterRefresh::Used => None,
+        }
     }
 
     fn route_candidates(&self, key: &PartitionKey, fence: u64) -> Vec<Rc<Node>> {
@@ -1151,7 +1167,7 @@ impl PeerLink {
     }
 
     /// A refusal as unauthenticated on a bound connection means the peer
-    /// dropped the session, so the next call signs in again.
+    /// dropped the session, so the next call signs in again. A link without epoch routing also resets on `EpochRoutesRequired` so login can negotiate that capability.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
         let bound = connection.bound();
         let should_reset = matches!(error, LinkError::Permission(IggyError::Unauthenticated))

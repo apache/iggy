@@ -1625,15 +1625,15 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 14 when connecting to peers.
+This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 16 when connecting to peers. Upgrading from revision 15 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 16.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Revision 14 reads metadata snapshot formats 21 through 26. It writes format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
+Revision 16 reads metadata snapshot formats 21 through 26. It writes format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12 or 13 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 14. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14 or 15 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 16. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
 
 Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
 

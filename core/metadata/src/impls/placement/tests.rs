@@ -1118,6 +1118,10 @@ fn given_a_draining_node_when_placing_should_give_it_no_new_partition() {
     );
     assert_eq!(
         placement.select(&mut counts(0b011), 1, Some(2)),
+        Err(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(
+        placement.select(&mut counts(0b011), 1, Some(4)),
         Err(IggyError::InvalidReplicationFactor)
     );
 }

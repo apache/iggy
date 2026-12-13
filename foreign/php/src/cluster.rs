@@ -27,6 +27,7 @@ use iggy::prelude::{
     ClusterMetadata as RustClusterMetadata, ClusterNode as RustClusterNode,
     ConnectionInfo as RustConnectionInfo, TransportEndpoints as RustTransportEndpoints,
 };
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::ClusterIdentity as RustClusterIdentity;
 
 #[php_class]
@@ -238,8 +239,11 @@ impl TransportEndpoints {
 
 pub fn node(value: &Zval, field: &str) -> PhpResult<sdk::ClusterNodeId> {
     let slot: u8 = unsigned_argument(value, field)?;
-    sdk::ClusterNodeId::try_from(slot)
-        .map_err(|_| to_php_exception(format!("'{field}' must be a node slot in 0..32")))
+    sdk::ClusterNodeId::try_from(slot).map_err(|_| {
+        to_php_exception(format!(
+            "'{field}' must be a node slot in 0..{CLUSTER_NODE_SLOTS}"
+        ))
+    })
 }
 
 pub fn nodes(values: &ZendHashTable, field: &str) -> PhpResult<Vec<sdk::ClusterNodeId>> {
@@ -779,20 +783,12 @@ impl ClusterPlacementStatus {
 
     #[php(getter, change_case = "snake_case")]
     pub fn subject_nodes(&self) -> Vec<u8> {
-        self.inner
-            .subject_nodes
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.subject_nodes)
     }
 
     #[php(getter, change_case = "snake_case")]
     pub fn awaiting_voters(&self) -> Vec<u8> {
-        self.inner
-            .awaiting_voters
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.awaiting_voters)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -877,20 +873,12 @@ impl ClusterMetadataTransition {
 
     #[php(getter, change_case = "snake_case")]
     pub fn source_voters(&self) -> Vec<u8> {
-        self.inner
-            .source_voters
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.source_voters)
     }
 
     #[php(getter, change_case = "snake_case")]
     pub fn target_voters(&self) -> Vec<u8> {
-        self.inner
-            .target_voters
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.target_voters)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -900,11 +888,7 @@ impl ClusterMetadataTransition {
 
     #[php(getter, change_case = "snake_case")]
     pub fn staged_nodes(&self) -> Vec<u8> {
-        self.inner
-            .staged_nodes
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.staged_nodes)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -988,11 +972,7 @@ impl ClusterGroupMovement {
 
     #[php(getter, change_case = "snake_case")]
     pub fn target_nodes(&self) -> Vec<u8> {
-        self.inner
-            .target_nodes
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.target_nodes)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -1017,29 +997,17 @@ impl ClusterGroupMovement {
 
     #[php(getter, change_case = "snake_case")]
     pub fn witnesses_present(&self) -> Vec<u8> {
-        self.inner
-            .witnesses_present
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.witnesses_present)
     }
 
     #[php(getter, change_case = "snake_case")]
     pub fn missing_nodes(&self) -> Vec<u8> {
-        self.inner
-            .missing_nodes
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.missing_nodes)
     }
 
     #[php(getter, change_case = "snake_case")]
     pub fn released_nodes(&self) -> Vec<u8> {
-        self.inner
-            .released_nodes
-            .iter()
-            .map(|node| node.get())
-            .collect()
+        slots(&self.inner.released_nodes)
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -1281,4 +1249,8 @@ impl ClusterMutation {
     pub const fn existing(&self) -> bool {
         self.inner.existing
     }
+}
+
+fn slots(nodes: &[sdk::ClusterNodeId]) -> Vec<u8> {
+    nodes.iter().copied().map(sdk::ClusterNodeId::get).collect()
 }

@@ -92,6 +92,7 @@ __all__ = [
     "IggyExpiry",
     "IggyProducer",
     "JoinGrantSecret",
+    "JoinGrantVerifier",
     "MaxTopicSize",
     "MemberObservation",
     "MetadataChangeCursor",
@@ -2764,7 +2765,7 @@ class IggyClient:
         request_id: builtins.str,
         expected_revision: builtins.int,
         endpoint: ClusterNodeEndpoint,
-        grant_verifier: builtins.str,
+        grant_verifier: JoinGrantVerifier,
         expires_at: builtins.int,
         requested_slot: builtins.int | None = None,
         rack: builtins.str | None = None,
@@ -2772,15 +2773,16 @@ class IggyClient:
         r"""
         Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
 
-        Requires root or the global `manage_servers` permission. Reuse `request_id`
-        and `expected_revision` on uncertain retries.
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
 
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
             endpoint: Joining node addresses as `ClusterNodeEndpoint`.
-            `grant_verifier`: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
-            `expires_at`: Grant expiry timestamp in Unix microseconds.
+            `grant_verifier`: A `JoinGrantVerifier` derived from `JoinGrantSecret`.
+            `expires_at`: Grant expiry in Unix microseconds, in the future and at most seven days from server time.
             `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
             rack: Optional rack label for the node.
 
@@ -2788,7 +2790,7 @@ class IggyClient:
             An awaitable that resolves to `ClusterMutation`.
 
         Raises:
-            `ValueError`: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+            `ValueError`: If `request_id` or `requested_slot` is invalid or `endpoint.replica` is zero.
             `OverflowError` if a node slot is negative or exceeds 255.
             `IggyError`: If the server refuses the admission or the request fails.
         """
@@ -2802,6 +2804,8 @@ class IggyClient:
         Cancel a pending or expired admission, or stop a placement or maintenance operation.
 
         Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
 
         Args:
             `request_id`: Nonzero 32-hex-character request id.
@@ -2831,6 +2835,8 @@ class IggyClient:
         Requires root or the global `manage_servers` permission. The order of
         `target_nodes` is preserved verbatim.
 
+        On retry, reuse the request ID, expected revision and all other arguments.
+
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -2859,6 +2865,8 @@ class IggyClient:
 
         Requires root or the global `manage_servers` permission.
 
+        On retry, reuse the request ID, expected revision and all other arguments.
+
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -2884,6 +2892,8 @@ class IggyClient:
         Requires root or the global `manage_servers` permission. The order of
         `node_ids` is preserved verbatim.
 
+        On retry, reuse the request ID, expected revision and all other arguments.
+
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -2908,6 +2918,8 @@ class IggyClient:
         Replace `node_id` with an empty admitted spare node `spare_node_id`.
 
         Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
 
         Args:
             `request_id`: Nonzero 32-hex-character request id.
@@ -2935,6 +2947,8 @@ class IggyClient:
         Requires root or the global `manage_servers` permission. Cancel the
         resulting operation to close the maintenance window.
 
+        On retry, reuse the request ID, expected revision and all other arguments.
+
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -2960,6 +2974,8 @@ class IggyClient:
 
         Requires root or the global `manage_servers` permission. The order of
         `nodes` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
 
         Args:
             `request_id`: Nonzero 32-hex-character request id.
@@ -2987,6 +3003,8 @@ class IggyClient:
 
         Requires root or the global `manage_servers` permission.
 
+        On retry, reuse the request ID, expected revision and all other arguments.
+
         Args:
             `request_id`: Nonzero 32-hex-character request id.
             `expected_revision`: Membership revision from `get_cluster_members_page`.
@@ -3011,8 +3029,9 @@ class IggyClient:
         r"""
         Start a coordinated release activation from `source_level` to `target_level`.
 
-        Requires root or the global `manage_servers` permission. Reuse `request_id`
-        and `expected_revision` on uncertain retries.
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
 
         Args:
             `request_id`: Nonzero 32-hex-character request id.
@@ -4650,9 +4669,9 @@ class JoinGrantSecret:
         r"""
         Construct a join grant secret from exactly 32 raw bytes.
         """
-    def verifier(self, cluster_id: builtins.str) -> builtins.str:
+    def verifier(self, cluster_id: builtins.str) -> JoinGrantVerifier:
         r"""
-        Derive the 64-character lowercase hex BLAKE3 verifier bound to `cluster_id`.
+        Derive the BLAKE3 verifier bound to `cluster_id`.
         """
     def expose_hex(self) -> builtins.str:
         r"""
@@ -4664,6 +4683,21 @@ class JoinGrantSecret:
         """
     def __repr__(self) -> builtins.str: ...
     def __str__(self) -> builtins.str: ...
+
+@typing.final
+class JoinGrantVerifier:
+    r"""
+    Cluster-bound verifier for a node admission.
+    """
+    @classmethod
+    def from_hex(cls, text: builtins.str) -> JoinGrantVerifier:
+        r"""
+        Restore a verifier from 64 hexadecimal characters.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the verifier as 64 lowercase hexadecimal characters.
+        """
 
 class MaxTopicSize:
     r"""

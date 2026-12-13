@@ -334,6 +334,8 @@ struct CancelClusterOperation {
     std::string request_id{};
     std::uint64_t expected_revision{};
     std::uint64_t operation_id{};
+    CancelClusterOperation(std::string request_id, std::uint64_t expected_revision, std::uint64_t operation_id)
+        : request_id(std::move(request_id)), expected_revision(expected_revision), operation_id(operation_id) {}
     [[nodiscard]] ffi::CancelClusterOperation ToFfi() const;
 };
 
@@ -459,6 +461,14 @@ struct ActivateRelease {
     std::uint64_t expected_revision{};
     std::uint32_t source_level{};
     std::uint32_t target_level{};
+    ActivateRelease(std::string request_id,
+                    std::uint64_t expected_revision,
+                    std::uint32_t source_level,
+                    std::uint32_t target_level)
+        : request_id(std::move(request_id)),
+          expected_revision(expected_revision),
+          source_level(source_level),
+          target_level(target_level) {}
     [[nodiscard]] ffi::ActivateRelease ToFfi() const;
 };
 
@@ -495,6 +505,11 @@ std::string GenerateClusterRequestId();
 /** @brief A move-only join secret. Stream output redacts its value. */
 class JoinGrantSecret {
   public:
+    JoinGrantSecret(const JoinGrantSecret &)                = delete;
+    JoinGrantSecret &operator=(const JoinGrantSecret &)     = delete;
+    JoinGrantSecret(JoinGrantSecret &&) noexcept            = default;
+    JoinGrantSecret &operator=(JoinGrantSecret &&) noexcept = default;
+
     /** @brief Returns 64 lowercase hex digits for the joining node.
      * @throws IggyException if the secret was moved from.
      */

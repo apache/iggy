@@ -34,7 +34,10 @@ import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
 import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.Snapshot;
+import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.Stats;
+import org.apache.iggy.system.SystemSnapshotType;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -77,6 +80,25 @@ public interface SystemClient {
      * @return A CompletableFuture containing the catalog entries
      */
     CompletableFuture<List<OptionSpec>> describeOptions(OptionsScope scope);
+
+    /**
+     * Captures a diagnostic snapshot of the server state as a compressed archive asynchronously.
+     *
+     * <p>The request requires root or the global {@code manageServers} permission.
+     * The TCP client's {@code maxVsrFrameSize} must cover the archive plus the 256-byte header.
+     * An oversized frame closes the connection and fails other pending requests on it.
+     * The server reports {@code SNAPSHOT_FILE_COMPLETION_FAILED} (9000) if another collection is running,
+     * collection fails, or the archive exceeds the server's TCP frame limit. A timeout does not stop collection.
+     *
+     * @param compression how the server compresses the archive
+     * @param snapshotTypes which kinds of data to include. {@link SystemSnapshotType#All} must be the only entry
+     * @return A future with the archive or an {@link IggyOperationNotSupportedException} if the client lacks support.
+     */
+    default CompletableFuture<Snapshot> snapshot(
+            SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        return CompletableFuture.failedFuture(
+                new IggyOperationNotSupportedException("snapshot", getClass().getSimpleName()));
+    }
 
     /**
      * Reads one page of the node's metadata change log, or of its current state, asynchronously.

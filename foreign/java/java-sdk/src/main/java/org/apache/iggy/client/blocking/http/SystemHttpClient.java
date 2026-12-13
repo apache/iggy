@@ -39,7 +39,10 @@ import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
 import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.Snapshot;
+import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.Stats;
+import org.apache.iggy.system.SystemSnapshotType;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 
@@ -57,6 +60,7 @@ class SystemHttpClient implements SystemClient {
     private static final String OPTIONS = "/options";
     private static final String METADATA_CHANGES = "/metadata/changes";
     private static final String GEO_ORIGINS = "/geo/origins";
+    private static final String SNAPSHOT = "/snapshot";
     private final InternalHttpClient httpClient;
 
     public SystemHttpClient(InternalHttpClient httpClient) {
@@ -86,6 +90,16 @@ class SystemHttpClient implements SystemClient {
         var request = httpClient.prepareGetRequest(OPTIONS + "/" + scope.name().toLowerCase(Locale.ROOT));
         List<HttpOptionSpec> specs = httpClient.execute(request, new TypeReference<>() {});
         return specs.stream().map(HttpOptionSpec::toOptionSpec).toList();
+    }
+
+    @Override
+    public Snapshot snapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        var validatedTypes = SystemSnapshotType.validatedCopyOf(snapshotTypes);
+        var body = new SnapshotRequest(
+                compression.name(),
+                validatedTypes.stream().map(SystemSnapshotType::name).toList());
+        var request = httpClient.preparePostRequest(SNAPSHOT, body);
+        return httpClient.executeSnapshot(request);
     }
 
     @Override
@@ -212,6 +226,12 @@ class SystemHttpClient implements SystemClient {
                 .toArray(NameValuePair[]::new);
         return httpClient.execute(httpClient.prepareGetRequest(path, pairs), type);
     }
+
+    /**
+     * The REST body of a snapshot request. The server expects the variant names as written, such as
+     * {@code Deflated}, while this mapper lowercases enums, so the names are sent as plain strings.
+     */
+    private record SnapshotRequest(String compression, List<String> snapshotTypes) {}
 
     /**
      * The REST shape of a catalog entry: the kind arrives as its lowercase name, the default as a JSON

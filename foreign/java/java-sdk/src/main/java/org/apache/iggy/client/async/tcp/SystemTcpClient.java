@@ -29,6 +29,7 @@ import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
@@ -42,7 +43,10 @@ import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
 import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.Snapshot;
+import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.Stats;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -98,6 +102,23 @@ public class SystemTcpClient implements SystemClient {
                         response.release();
                     }
                 });
+    }
+
+    @Override
+    public CompletableFuture<Snapshot> snapshot(
+            SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        ByteBuf payload;
+        try {
+            payload = BytesSerializer.toGetSnapshot(compression, snapshotTypes);
+        } catch (IggyInvalidArgumentException refused) {
+            return CompletableFuture.failedFuture(refused);
+        }
+
+        log.debug("Getting {} snapshot of {}", compression, snapshotTypes);
+
+        return connection()
+                .exchangeForEntity(
+                        CommandCode.System.GET_SNAPSHOT, payload, response -> new Snapshot(response.nioBuffer()));
     }
 
     @Override

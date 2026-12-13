@@ -262,7 +262,7 @@ impl IggyClient {
     /// Derives the verifier for a 32-digit hexadecimal cluster ID and a `JoinGrantSecret` or its 64-digit hexadecimal value.
     pub fn derive_join_grant_verifier(cluster_id: &str, secret: &Zval) -> PhpResult<String> {
         let id = iggy_common::parse_hex_u128(cluster_id)
-            .ok_or_else(|| to_php_exception(IggyError::InvalidFormat))?;
+            .ok_or_else(|| to_php_exception("'cluster_id' must contain 32 hexadecimal digits"))?;
         let verifier = if let Some(secret) = secret.extract::<&cluster::JoinGrantSecret>() {
             secret.inner.verifier(id)
         } else {
@@ -311,6 +311,7 @@ impl IggyClient {
     }
 
     /// Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
+    /// Retry with the same request ID, expected revision and arguments.
     #[expect(
         clippy::too_many_arguments,
         reason = "one PHP argument per cluster request field"
@@ -326,10 +327,12 @@ impl IggyClient {
         rack: Option<String>,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = AdmitClusterNode {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             endpoint: cluster::endpoint(endpoint)?,
-            grant_verifier: grant_verifier.parse().map_err(to_php_exception)?,
+            grant_verifier: grant_verifier.parse().map_err(|_| {
+                to_php_exception("'grant_verifier' must contain 64 hexadecimal digits")
+            })?,
             expires_at: IggyTimestamp::checked_from_micros(unsigned_argument(
                 expires_at,
                 "expires_at",
@@ -343,12 +346,10 @@ impl IggyClient {
                 .transpose()?,
             rack,
         };
-        runtime()
-            .block_on(self.inner.admit_cluster_node(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.admit_cluster_node(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn cancel_cluster_operation(
         &self,
         request_id: &str,
@@ -356,16 +357,14 @@ impl IggyClient {
         operation_id: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = CancelClusterOperation {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             operation_id: unsigned_argument(operation_id, "operation_id")?,
         };
-        runtime()
-            .block_on(self.inner.cancel_cluster_operation(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.cancel_cluster_operation(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     #[expect(
         clippy::too_many_arguments,
         reason = "one PHP argument per cluster request field"
@@ -381,7 +380,7 @@ impl IggyClient {
         primary_node: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = MoveClusterPartition {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             stream_id: unsigned_argument(stream_id, "stream_id")?,
             topic_id: unsigned_argument(topic_id, "topic_id")?,
@@ -389,12 +388,10 @@ impl IggyClient {
             target_nodes: cluster::nodes(target_nodes, "target_nodes")?,
             primary_node: cluster::node(primary_node, "primary_node")?,
         };
-        runtime()
-            .block_on(self.inner.move_cluster_partition(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.move_cluster_partition(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn evacuate_cluster_node(
         &self,
         request_id: &str,
@@ -402,16 +399,14 @@ impl IggyClient {
         node_id: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = EvacuateClusterNode {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             node_id: cluster::node(node_id, "node_id")?,
         };
-        runtime()
-            .block_on(self.inner.evacuate_cluster_node(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.evacuate_cluster_node(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn redistribute_cluster_nodes(
         &self,
         request_id: &str,
@@ -419,16 +414,14 @@ impl IggyClient {
         node_ids: &ZendHashTable,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = RedistributeClusterNodes {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             node_ids: cluster::nodes(node_ids, "node_ids")?,
         };
-        runtime()
-            .block_on(self.inner.redistribute_cluster_nodes(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.redistribute_cluster_nodes(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn replace_cluster_node(
         &self,
         request_id: &str,
@@ -437,17 +430,15 @@ impl IggyClient {
         spare_node_id: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = ReplaceClusterNode {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             node_id: cluster::node(node_id, "node_id")?,
             spare_node_id: cluster::node(spare_node_id, "spare_node_id")?,
         };
-        runtime()
-            .block_on(self.inner.replace_cluster_node(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.replace_cluster_node(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn maintain_cluster_node(
         &self,
         request_id: &str,
@@ -455,16 +446,14 @@ impl IggyClient {
         node_id: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = MaintainClusterNode {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             node_id: cluster::node(node_id, "node_id")?,
         };
-        runtime()
-            .block_on(self.inner.maintain_cluster_node(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.maintain_cluster_node(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn promote_metadata_voters(
         &self,
         request_id: &str,
@@ -473,17 +462,15 @@ impl IggyClient {
         primary_node: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = PromoteMetadataVoters {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             nodes: cluster::nodes(nodes, "nodes")?,
             primary_node: cluster::node(primary_node, "primary_node")?,
         };
-        runtime()
-            .block_on(self.inner.promote_metadata_voters(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.promote_metadata_voters(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn remove_metadata_voter(
         &self,
         request_id: &str,
@@ -492,17 +479,15 @@ impl IggyClient {
         primary_node: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = RemoveMetadataVoter {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             node: cluster::node(node, "node")?,
             primary_node: cluster::node(primary_node, "primary_node")?,
         };
-        runtime()
-            .block_on(self.inner.remove_metadata_voter(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.remove_metadata_voter(&request))
     }
 
+    /// Retry with the same request ID, expected revision and arguments.
     pub fn activate_release(
         &self,
         request_id: &str,
@@ -511,15 +496,12 @@ impl IggyClient {
         target_level: &Zval,
     ) -> PhpResult<cluster::ClusterMutation> {
         let request = ActivateRelease {
-            request_id: request_id.parse().map_err(to_php_exception)?,
+            request_id: cluster_request_id(request_id)?,
             expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
             source_level: unsigned_argument(source_level, "source_level")?,
             target_level: unsigned_argument(target_level, "target_level")?,
         };
-        runtime()
-            .block_on(self.inner.activate_release(&request))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        cluster_mutation(self.inner.activate_release(&request))
     }
 
     /// Replays an exact retained operation. A committed rejection raises its original error
@@ -2306,6 +2288,21 @@ fn operation_id_from_decimal(value: &str) -> PhpResult<u64> {
     value
         .parse::<u64>()
         .map_err(|_| to_php_exception("'operation_id' exceeds the unsigned 64-bit range"))
+}
+
+fn cluster_request_id(text: &str) -> PhpResult<ClusterRequestId> {
+    text.parse().map_err(|_| {
+        to_php_exception("'request_id' must contain 32 hexadecimal digits and cannot be all zero")
+    })
+}
+
+fn cluster_mutation(
+    mutation: impl Future<Output = Result<iggy::prelude::ClusterMutation, IggyError>>,
+) -> PhpResult<cluster::ClusterMutation> {
+    runtime()
+        .block_on(mutation)
+        .map(Into::into)
+        .map_err(to_php_exception)
 }
 
 #[cfg(test)]

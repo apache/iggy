@@ -578,16 +578,8 @@ impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
         Self {
             phase: value.phase.into(),
             operation_revision: value.operation_revision,
-            subject_nodes: value
-                .subject_nodes
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
-            awaiting_voters: value
-                .awaiting_voters
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            subject_nodes: slots(value.subject_nodes),
+            awaiting_voters: slots(value.awaiting_voters),
             groups_remaining: value.groups_remaining,
             moves_in_flight: value.moves_in_flight,
             moves_started: value.moves_started,
@@ -595,11 +587,7 @@ impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
             moves_abandoned: value.moves_abandoned,
             last_progress_op: value.last_progress_op,
             blocked_group: value.blocked_group.into_iter().collect(),
-            blocked_node: value
-                .blocked_node
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            blocked_node: slots(value.blocked_node),
             choices: value.choices.into_iter().map(Into::into).collect(),
             cancellable: value.cancellable,
             stop: value.stop.into_iter().map(Into::into).collect(),
@@ -612,22 +600,10 @@ impl From<ClusterMetadataTransition> for ffi::ClusterMetadataTransition {
         Self {
             phase: value.phase.into(),
             target_epoch: value.target_epoch,
-            source_voters: value
-                .source_voters
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
-            target_voters: value
-                .target_voters
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            source_voters: slots(value.source_voters),
+            target_voters: slots(value.target_voters),
             primary_node: value.primary_node.get(),
-            staged_nodes: value
-                .staged_nodes
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            staged_nodes: slots(value.staged_nodes),
             cut_op: value.cut_op,
             confirm_op: value.confirm_op,
         }
@@ -640,34 +616,14 @@ impl From<ClusterGroupMovement> for ffi::ClusterGroupMovement {
             phase: value.phase.into(),
             operation_id: value.operation_id,
             target_epoch: value.target_epoch,
-            target_nodes: value
-                .target_nodes
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
-            primary_node: value
-                .primary_node
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            target_nodes: slots(value.target_nodes),
+            primary_node: slots(value.primary_node),
             cut_op: value.cut_op,
             confirm_op: value.confirm_op,
             witnesses_needed: value.witnesses_needed,
-            witnesses_present: value
-                .witnesses_present
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
-            missing_nodes: value
-                .missing_nodes
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
-            released_nodes: value
-                .released_nodes
-                .into_iter()
-                .map(ClusterNodeId::get)
-                .collect(),
+            witnesses_present: slots(value.witnesses_present),
+            missing_nodes: slots(value.missing_nodes),
+            released_nodes: slots(value.released_nodes),
             store_blocker: value.store_blocker.into_iter().map(Into::into).collect(),
         }
     }
@@ -742,6 +698,10 @@ impl From<ClusterMutation> for ffi::ClusterMutation {
             existing: value.existing,
         }
     }
+}
+
+fn slots(nodes: impl IntoIterator<Item = ClusterNodeId>) -> Vec<u8> {
+    nodes.into_iter().map(ClusterNodeId::get).collect()
 }
 
 #[cfg(test)]

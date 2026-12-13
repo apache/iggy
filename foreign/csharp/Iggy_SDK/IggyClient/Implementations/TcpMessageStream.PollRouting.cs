@@ -59,7 +59,7 @@ public sealed partial class TcpMessageStream
     private AutoLoginSettings? _configuredLoginOverride;
 
     private readonly record struct PartitionRouteKey(Identifier StreamId, Identifier TopicId, uint PartitionId);
-    private sealed record CachedRoute(ulong Generation, ulong Watermark, PartitionRoute Route,
+    private sealed record CachedRoute(ulong Generation, PartitionRoute Route,
         PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
     {
         internal bool Accepts(PartitionRoute candidate, bool direct, long lookup)
@@ -318,6 +318,7 @@ public sealed partial class TcpMessageStream
         var lastWasNotPrimary = false;
         var askMetadataPrimaryFirst = false;
         var rosterRead = false;
+        (byte Primary, ulong Epoch)? refreshedRoute = null;
         var terminal = false;
         var frameAcquired = false;
         var mayHaveCommitted = false;
@@ -433,9 +434,10 @@ public sealed partial class TcpMessageStream
                             {
                                 RemovePartitionRoute(waiting.Key);
                             }
-                            if (!rosterRead && NeedsRosterRefresh(route.Route.PrimaryReplica))
+                            var destination = (route.Route.PrimaryReplica, route.Route.ConfigurationEpoch);
+                            if (refreshedRoute != destination && NeedsRosterRefresh(route.Route.PrimaryReplica))
                             {
-                                rosterRead = true;
+                                refreshedRoute = destination;
                                 await RefreshPartitionRosterAsync(deadline, cancellation.Token);
                             }
                             await Task.Delay(PollRoutingRetryDelay(routingRetries++, Random.Shared.NextDouble()), cancellation.Token);
@@ -1068,7 +1070,7 @@ public sealed partial class TcpMessageStream
         lock (_pollRoutingGate)
         {
             if (_partitionRoutes.TryGetValue(key, out previous) && !previous.Stale
-                && previous.Watermark >= _metadataWatermark && previous.Generation == _consensusSession.Generation)
+                && previous.Route.MetadataOp >= _metadataWatermark && previous.Generation == _consensusSession.Generation)
             {
                 return previous;
             }
@@ -1184,7 +1186,7 @@ public sealed partial class TcpMessageStream
                     };
                 }
                 _groupState.SetPartitionCount(new TopicKey(key.StreamId, key.TopicId), route.PartitionsCount);
-                var cached = new CachedRoute(generation, route.MetadataOp, route, route,
+                var cached = new CachedRoute(generation, route, route,
                     false, checked(++_routeSequence));
                 if (_partitionRoutes.Count >= MaxCachedPartitionRoutes && !_partitionRoutes.ContainsKey(key))
                 {

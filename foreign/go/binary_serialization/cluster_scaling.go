@@ -118,7 +118,10 @@ func DeserializeClusterMutation(data []byte) (*iggcon.ClusterMutation, error) {
 		OperationID: reader.readUint64(), Revision: reader.readUint64(),
 		NodeID: reader.readClusterNode(), Existing: reader.readFlag(),
 	}
-	if reader.err != nil || reader.remaining() != 0 {
+	if reader.err != nil {
+		return nil, reader.err
+	}
+	if reader.remaining() != 0 {
 		return nil, ierror.ErrInvalidFormat
 	}
 	return result, nil

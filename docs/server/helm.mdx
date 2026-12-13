@@ -188,9 +188,13 @@ See [Joining a running cluster](/docs/clustering/configuration#joining-a-running
 
 ## Upgrade a cluster to replica wire revision 15
 
-[Revision 14 and revision 15](/docs/server/upgrading#upgrade-from-replica-wire-revision-14-to-15) cannot exchange replica traffic, even with literal IPs. Plan downtime. Each Helm release controls one replica. Its `Recreate` strategy cannot coordinate the other releases.
+[Revision 14 and revision 15](/docs/server/upgrading#upgrade-from-replica-wire-revision-14-to-15) cannot exchange replica traffic, even with literal IPs. Follow the coordinated restart below with the revision 15 image.
 
-Before stopping anything, confirm that **every** member has persistent storage. Replacing a Pod with an `emptyDir` destroys its data. Finish membership operations, stop client writes, and save the values for each release. Keep the existing IDs, roster, paths, PVCs and Secret references. Set the same pinned revision 15 image in each updated values file.
+## Upgrade a cluster to replica wire revision 16
+
+[Revisions 15 and 16](/docs/server/upgrading#upgrade-from-replica-wire-revision-15-to-16) refuse each other's replica links. Stop all voters and learners before starting any revision 16 Pod. Plan downtime. Each Helm release controls one replica. Its `Recreate` strategy cannot coordinate the other releases.
+
+Before stopping anything, confirm that **every** member has persistent storage. Replacing a Pod with an `emptyDir` destroys its data. Finish membership operations, stop client writes, and save the values for each release. Keep the existing IDs, roster, paths, PVCs and Secret references. Set the same pinned image for the target revision in each updated values file.
 
 For the three voters above, set `old_chart` to the chart directory used by the running releases. Include every additional voter and learner in `releases`. Stop them all with their existing chart.
 

@@ -45,6 +45,7 @@ export type CommandResponse = {
   length: number,
   /** Response payload data */
   data: Buffer,
+  /** GetClusterOperation decodes the reply using the protocol version of the link that served it. */
   protocolVersion?: number,
   /** Local recovery metadata for uncertain sections. The wire bytes stay unchanged. */
   fetchProgress?: { operationId: bigint, partitions: ReadonlySet<number> }

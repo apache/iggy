@@ -23,7 +23,7 @@ use crate::stm::activation::{
     ActivationError, ActivationGroupKey, ActivationOperation, ActivationReceipt, ActivationRequest,
     ActivationState,
 };
-use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
+use crate::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use crate::stm::result::{
     ApplyReply, BindClusterNodeResult, ManageClusterResult, ReportClusterTransitionResult,
     result_code,
@@ -1202,6 +1202,12 @@ impl ClusterState {
         let excluded = self.draining_nodes();
         if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
             return Err(IggyError::ClusterOperationActive);
+        }
+        if self.active_placements().any(|placement| {
+            matches!(placement.kind, PlacementKind::Replace { node, spare, .. }
+                if target & node_mask(&[node]) != 0 && incoming & node_mask(&[spare]) != 0)
+        }) {
+            return Err(IggyError::ClusterSpareInUse);
         }
         if target & self.retired_static_slots() != 0
             || movement.target_nodes.iter().any(|&node| {

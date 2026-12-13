@@ -100,7 +100,7 @@ const u32 = (value: number) => uint32ToBuf(integer(value, 0xffff_ffff));
 
 const nodes = (slots: readonly number[]) => {
   if (!Array.isArray(slots) || slots.length < 1 || slots.length > 32)
-    throw responseError(COMMAND_CODE.ManageCluster, INVALID_COMMAND, 'a voter list must contain 1 to 32 nodes');
+    throw responseError(COMMAND_CODE.ManageCluster, INVALID_COMMAND, 'a node list must contain 1 to 32 nodes');
   return Buffer.from([slots.length, ...Array.from(slots, node)]);
 };
 

@@ -18,9 +18,6 @@
 use crate::error::{LinkError, SettingsError};
 use iggy_binary_protocol::requests::system::bind_session::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
-use iggy_binary_protocol::version::{
-    IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, PLACEMENT_STATUS_PROTOCOL, ROUTES_BY_EPOCH,
-};
 
 /// Binds in a row that a node may refuse as behind the session before the
 /// link starts a new one. A node that lags catches up within its read
@@ -87,19 +84,6 @@ impl Session {
             metadata_watermark: 0,
             binds_behind: 0,
         })
-    }
-
-    pub(crate) const fn server_protocol(maximum: u32) -> u32 {
-        let version = if maximum < IGGY_PROTOCOL_VERSION {
-            maximum
-        } else {
-            IGGY_PROTOCOL_VERSION
-        };
-        if version < PLACEMENT_STATUS_PROTOCOL {
-            IGGY_PROTOCOL_VERSION_MIN
-        } else {
-            version | ROUTES_BY_EPOCH
-        }
     }
 
     pub(crate) const fn client_id(&self) -> u128 {

@@ -952,8 +952,7 @@ fn cluster_endpoint(endpoint: ClusterNodeEndpointArg) -> ClusterNodeEndpoint {
 }
 
 fn join_grant_verifier(text: &str) -> Result<JoinGrantVerifier, Reply> {
-    serde_json::from_value(Value::String(text.to_owned()))
-        .map_err(|_| sdk(IggyError::InvalidFormat))
+    text.parse().map_err(sdk)
 }
 
 fn decode<T: DeserializeOwned>(args: Value) -> Result<T, Reply> {

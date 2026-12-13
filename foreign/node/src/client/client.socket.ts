@@ -473,9 +473,10 @@ export class CommandResponseStream extends EventEmitter {
           }
         }
         const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
+        const roster = { refreshed: false };
         if (target && !selected) {
           try {
-            selected = await this.routeFor(target, deadline, sessionSignal, generation);
+            selected = await this.routeFor(target, deadline, sessionSignal, generation, false, roster);
           } catch (error) {
             // A session failure answered the lookup of the call itself.
             if (restartable && generation !== this.routingGeneration && !isSessionFailure(error)) continue;
@@ -556,12 +557,12 @@ export class CommandResponseStream extends EventEmitter {
         let lookupFence = 0;
         try {
           if (refresh && target)
-            selected = await this.routeFor(target, deadline, attemptSignal, generation, true);
+            selected = await this.routeFor(target, deadline, attemptSignal, generation, true, roster);
           else if (refresh && options.replica === undefined)
             await this.refreshRoster(deadline, attemptSignal);
           refresh = false;
           const link = target
-            ? await this.primaryLink(selected!, deadline, attemptSignal)
+            ? await this.primaryLink(selected!, deadline, attemptSignal, roster.refreshed)
             : options.replica !== undefined
               ? await this.replicaLink(command, options.replica, deadline, attemptSignal)
               : await this.readyLink(deadline, attemptSignal, safeRead ? previousLink : undefined);
@@ -951,12 +952,11 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async routeFor(target: PartitionTarget, deadline: number, signal: AbortSignal,
-    generation: number, force = false): Promise<CachedRoute> {
+    generation: number, force = false, roster = { refreshed: false }): Promise<CachedRoute> {
     const cached = this.partitionRoutes.get(target.key);
     if (!force && cached && cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark)
       return cached;
     let lastRefusal: ResponseError | undefined;
-    let refreshedRoster = false;
     let previous: IggyConnection | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     const visited = new Set<IggyConnection>();
@@ -993,8 +993,8 @@ export class CommandResponseStream extends EventEmitter {
         const entry = this.rememberRoute(target, attempt.response!, command, generation, link, lookupFence);
         if (entry) {
           const slot = this.replicas.get(entry.route.primaryReplica);
-          if ((!slot || slot.dialFailed) && !refreshedRoster) {
-            refreshedRoster = true;
+          if ((!slot || slot.dialFailed) && !roster.refreshed) {
+            roster.refreshed = true;
             await this.refreshRoster(deadline, signal);
           }
           this.ensureGeneration(generation, command);
@@ -1108,8 +1108,7 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
-  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal): Promise<IggyConnection> {
-    let refreshed = false;
+  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal, refreshed: boolean): Promise<IggyConnection> {
     for (;;) {
       const slot = this.replicas.get(route.route.primaryReplica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;

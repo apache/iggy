@@ -63,9 +63,9 @@ use iggy_common::{
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::debug;
 
@@ -152,6 +152,7 @@ pub struct OperationDriver {
     session: Arc<SessionOwner>,
     links: ReplicaLinks,
     routes: Mutex<RouteCache>,
+    discovery: Mutex<Weak<OnceCell<bool>>>,
     deferred_requests: tokio::sync::Semaphore,
 }
 
@@ -162,6 +163,7 @@ impl OperationDriver {
             session: Arc::clone(links.session()),
             links,
             routes: Mutex::default(),
+            discovery: Mutex::default(),
             deferred_requests: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
         }
     }
@@ -1100,15 +1102,18 @@ impl OperationDriver {
         call.refusal = IggyError::TransientNotAccepted;
         match (&call.partition, route) {
             (Some(partition), Some(route)) => {
-                self.routes()
-                    .failed(&route, partition.key.partition_id, route.primary_replica);
+                self.routes().failed(&route, partition.key.partition_id);
                 let destination = (route.primary_replica, route.configuration_epoch);
-                if call.refreshed_route != Some(destination)
-                    && self
-                        .discover_or_reconnect(target, &ready_links, call.deadline)
-                        .await?
+                if call.refreshed_route.is_none_or(|(last, retry_at)| {
+                    last != destination || Instant::now() >= retry_at
+                }) && self
+                    .discover_or_reconnect(target, &ready_links, call.deadline)
+                    .await?
                 {
-                    call.refreshed_route = Some(destination);
+                    call.refreshed_route = Some((
+                        destination,
+                        Instant::now() + crate::links::RETRY_BACKOFF_MAX,
+                    ));
                 }
                 if !self.links.has_replica(route.primary_replica) {
                     return Err(Next::Pause);
@@ -1144,6 +1149,8 @@ impl OperationDriver {
             .await?;
         Err(if call.roster_read {
             Next::Again
+        } else if self.links.has_replica(replica) {
+            Next::AwaitLink(ready_links)
         } else {
             Next::Pause
         })
@@ -1293,20 +1300,19 @@ impl OperationDriver {
         }
         if let (Some(partition), Some(route)) = (&call.partition, &hop.route) {
             let partition_id = partition.key.partition_id;
-            let replica = route.primary_replica;
             let mut routes = self.routes();
             let fence = self.session.fence();
             if call.fence() != Some(fence) {
                 return;
             }
             match failure {
-                Failure::NotPrimary => routes.not_primary(route, partition_id, replica, fence),
+                Failure::NotPrimary => routes.not_primary(route, partition_id, fence),
                 Failure::Refused | Failure::LostLink => {
-                    routes.failed(route, partition_id, replica);
+                    routes.failed(route, partition_id);
                 }
             }
         } else if matches!(failure, Failure::LostLink) {
-            let _: bool = self.find_metadata_primary(call.deadline).await;
+            let _: bool = self.discover(call.deadline, Some(&hop.link)).await;
         } else {
             let _: bool = self.read_roster(&hop.link, call.deadline).await;
         }
@@ -1454,6 +1460,8 @@ impl OperationDriver {
         }
         let start = first.map_or(0, |first| replicas.partition_point(|id| *id < first));
         replicas.rotate_left(start);
+        let mut refusals = 0;
+        let voters = replicas.len();
         for replica in replicas {
             let Ok(link) = self.links.link(Target::Replica(replica)) else {
                 continue;
@@ -1498,6 +1506,7 @@ impl OperationDriver {
                         return Ok(route);
                     }
                 }
+                Err(IggyError::NotPrimary) => refusals += 1,
                 Err(error) if retries_lookup(&error) => {}
                 Err(error) if is_namespace_miss(&error) => {
                     // A backup can miss metadata that another client just created.
@@ -1509,7 +1518,34 @@ impl OperationDriver {
                 Err(error) => return Err(error),
             }
         }
+        if voters != 0 && refusals == voters {
+            let _: bool = self.discover(deadline, None).await;
+        }
         Err(IggyError::TransientNotAccepted)
+    }
+
+    async fn discover(&self, deadline: Instant, lost: Option<&Arc<Link>>) -> bool {
+        let flight = {
+            let mut active = self
+                .discovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            active.upgrade().unwrap_or_else(|| {
+                let flight = Arc::new(OnceCell::new());
+                *active = Arc::downgrade(&flight);
+                flight
+            })
+        };
+        let read = flight.get_or_init(|| async {
+            if let Ok(link) = self.links.link(Target::MetadataPrimary)
+                && lost.is_none_or(|failed| !Arc::ptr_eq(failed, &link))
+            {
+                self.read_roster(&link, deadline).await
+            } else {
+                self.find_metadata_primary(deadline).await
+            }
+        });
+        timeout_at(deadline, read).await.is_ok_and(|result| *result)
     }
 
     /// Whether `replica` is the metadata primary. The belief can predate a
@@ -1556,12 +1592,7 @@ impl OperationDriver {
         ready_links: &watch::Receiver<()>,
         deadline: Instant,
     ) -> Result<bool, Next> {
-        let discovery = async {
-            match self.links.link(Target::MetadataPrimary) {
-                Ok(link) => self.read_roster(&link, deadline).await,
-                Err(_) => self.find_metadata_primary(deadline).await,
-            }
-        };
+        let discovery = self.discover(deadline, None);
         let reconnected = async {
             let mut ready = ready_links.clone();
             loop {
@@ -1626,7 +1657,7 @@ struct Call {
     /// A call to a replica the roster did not name read the roster once.
     roster_read: bool,
     /// The primary and epoch last refreshed successfully for this call. A new destination permits another discovery.
-    refreshed_route: Option<(u8, u64)>,
+    refreshed_route: Option<((u8, u64), Instant)>,
     started: Instant,
     deadline: Instant,
     ticket: Option<LaneTicket>,

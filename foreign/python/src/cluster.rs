@@ -44,13 +44,13 @@ use iggy::prelude::{
     ClusterPlacementStatus as RustClusterPlacementStatus,
     ClusterReachability as RustClusterReachability, ClusterRequestId,
     ClusterStoreBlocker as RustClusterStoreBlocker, EvacuateClusterNode, IggyError, IggyTimestamp,
-    JoinGrantSecret as RustJoinGrantSecret, JoinGrantVerifier, MaintainClusterNode,
-    MemberObservation as RustMemberObservation, MoveClusterPartition,
+    JoinGrantSecret as RustJoinGrantSecret, JoinGrantVerifier as RustJoinGrantVerifier,
+    MaintainClusterNode, MemberObservation as RustMemberObservation, MoveClusterPartition,
     PartitionStoreBlocker as RustPartitionStoreBlocker, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
     TransportEndpoints as RustTransportEndpoints,
 };
-use iggy_common::{ClusterIdentity as RustClusterIdentity, parse_hex_u128};
+use iggy::prelude::{ClusterIdentity as RustClusterIdentity, parse_hex_u128};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyType};
@@ -2002,13 +2002,37 @@ impl From<RustClusterMutation> for ClusterMutation {
     }
 }
 
+/// Cluster-bound verifier for a node admission.
+#[gen_stub_pyclass]
+#[pyclass(frozen)]
+pub struct JoinGrantVerifier {
+    inner: RustJoinGrantVerifier,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl JoinGrantVerifier {
+    /// Restore a verifier from 64 hexadecimal characters.
+    #[classmethod]
+    pub fn from_hex(_cls: &Bound<'_, PyType>, text: &str) -> PyResult<Self> {
+        let inner = text
+            .parse()
+            .map_err(|_| PyValueError::new_err("a join grant verifier is 64 hex characters"))?;
+        Ok(Self { inner })
+    }
+
+    /// Return the verifier as 64 lowercase hexadecimal characters.
+    pub fn expose_hex(&self) -> String {
+        self.inner.expose_hex()
+    }
+}
+
 /// Secret minted by an operator for a single node admission.
 ///
 /// The raw secret is redacted in `repr()` and `str()`. Derive the cluster-bound
 /// verifier with `verifier(cluster_id)` before sending an admission request.
-#[derive(Clone)]
 #[gen_stub_pyclass]
-#[pyclass(frozen, from_py_object)]
+#[pyclass(frozen)]
 pub struct JoinGrantSecret {
     inner: RustJoinGrantSecret,
 }
@@ -2046,11 +2070,12 @@ impl JoinGrantSecret {
         })
     }
 
-    /// Derive the 64-character lowercase hex BLAKE3 verifier bound to `cluster_id`.
-    pub fn verifier(&self, cluster_id: &str) -> PyResult<String> {
+    /// Derive the BLAKE3 verifier bound to `cluster_id`.
+    pub fn verifier(&self, cluster_id: &str) -> PyResult<JoinGrantVerifier> {
         let cluster_id = parse_cluster_id(cluster_id)?;
-        let verifier = self.inner.verifier(cluster_id);
-        Ok(verifier.expose_hex())
+        Ok(JoinGrantVerifier {
+            inner: self.inner.verifier(cluster_id),
+        })
     }
 
     /// Return the 64-character lowercase hex secret to hand once to the joining node.
@@ -2072,12 +2097,8 @@ impl JoinGrantSecret {
         "JoinGrantSecret(<redacted>)"
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "Python calls this method on an instance and the secret must remain redacted"
-    )]
     const fn __str__(&self) -> &'static str {
-        "JoinGrantSecret(<redacted>)"
+        self.__repr__()
     }
 }
 
@@ -2115,18 +2136,25 @@ pub fn build_admit_cluster_node(
     request_id: &str,
     expected_revision: u64,
     endpoint: &ClusterNodeEndpoint,
-    grant_verifier: &str,
+    grant_verifier: &JoinGrantVerifier,
     expires_at: u64,
     requested_slot: Option<u8>,
     rack: Option<String>,
 ) -> PyResult<AdmitClusterNode> {
+    if endpoint.replica == 0 {
+        return Err(PyValueError::new_err(
+            "endpoint.replica must be a nonzero port",
+        ));
+    }
     Ok(AdmitClusterNode {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        requested_slot: requested_slot.map(parse_node_id).transpose()?,
+        requested_slot: requested_slot
+            .map(|slot| parse_node_id(slot, "requested_slot"))
+            .transpose()?,
         endpoint: RustClusterNodeEndpoint::from(endpoint),
         rack,
-        grant_verifier: parse_grant_verifier(grant_verifier)?,
+        grant_verifier: grant_verifier.inner,
         expires_at: IggyTimestamp::checked_from_micros(expires_at)
             .ok_or_else(|| to_runtime_error(IggyError::InvalidCommand))?,
     })
@@ -2159,8 +2187,8 @@ pub fn build_move_cluster_partition(
         stream_id,
         topic_id,
         partition_id,
-        target_nodes: parse_node_ids(target_nodes)?,
-        primary_node: parse_node_id(primary_node)?,
+        target_nodes: parse_node_ids(target_nodes, "target_nodes")?,
+        primary_node: parse_node_id(primary_node, "primary_node")?,
     })
 }
 
@@ -2172,7 +2200,7 @@ pub fn build_evacuate_cluster_node(
     Ok(EvacuateClusterNode {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        node_id: parse_node_id(node_id)?,
+        node_id: parse_node_id(node_id, "node_id")?,
     })
 }
 
@@ -2184,7 +2212,7 @@ pub fn build_redistribute_cluster_nodes(
     Ok(RedistributeClusterNodes {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        node_ids: parse_node_ids(node_ids)?,
+        node_ids: parse_node_ids(node_ids, "node_ids")?,
     })
 }
 
@@ -2197,8 +2225,8 @@ pub fn build_replace_cluster_node(
     Ok(ReplaceClusterNode {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        node_id: parse_node_id(node_id)?,
-        spare_node_id: parse_node_id(spare_node_id)?,
+        node_id: parse_node_id(node_id, "node_id")?,
+        spare_node_id: parse_node_id(spare_node_id, "spare_node_id")?,
     })
 }
 
@@ -2210,7 +2238,7 @@ pub fn build_maintain_cluster_node(
     Ok(MaintainClusterNode {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        node_id: parse_node_id(node_id)?,
+        node_id: parse_node_id(node_id, "node_id")?,
     })
 }
 
@@ -2223,8 +2251,8 @@ pub fn build_promote_metadata_voters(
     Ok(PromoteMetadataVoters {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        nodes: parse_node_ids(nodes)?,
-        primary_node: parse_node_id(primary_node)?,
+        nodes: parse_node_ids(nodes, "nodes")?,
+        primary_node: parse_node_id(primary_node, "primary_node")?,
     })
 }
 
@@ -2237,8 +2265,8 @@ pub fn build_remove_metadata_voter(
     Ok(RemoveMetadataVoter {
         request_id: parse_request_id(request_id)?,
         expected_revision,
-        node: parse_node_id(node)?,
-        primary_node: parse_node_id(primary_node)?,
+        node: parse_node_id(node, "node")?,
+        primary_node: parse_node_id(primary_node, "primary_node")?,
     })
 }
 
@@ -2266,18 +2294,16 @@ fn parse_request_id(text: &str) -> PyResult<ClusterRequestId> {
     })
 }
 
-fn parse_grant_verifier(text: &str) -> PyResult<JoinGrantVerifier> {
-    text.parse()
-        .map_err(|_| PyValueError::new_err("a join grant verifier is 64 hex characters"))
-}
-
-fn parse_node_id(node_id: u8) -> PyResult<ClusterNodeId> {
+fn parse_node_id(node_id: u8, field: &str) -> PyResult<ClusterNodeId> {
     ClusterNodeId::try_from(node_id)
-        .map_err(|_| PyValueError::new_err("cluster node id must be in 0..32"))
+        .map_err(|_| PyValueError::new_err(format!("{field} must be in 0..32, got {node_id}")))
 }
 
-fn parse_node_ids(node_ids: Vec<u8>) -> PyResult<Vec<ClusterNodeId>> {
-    node_ids.into_iter().map(parse_node_id).collect()
+fn parse_node_ids(node_ids: Vec<u8>, field: &str) -> PyResult<Vec<ClusterNodeId>> {
+    node_ids
+        .into_iter()
+        .map(|node| parse_node_id(node, field))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2326,12 +2352,21 @@ mod tests {
         for case in grant["cases"].as_array().expect("cases") {
             let cluster_id = case["cluster_id_hex"].as_str().expect("cluster_id_hex");
             let expected = case["verifier_hex"].as_str().expect("verifier_hex");
-            assert_eq!(secret.verifier(cluster_id).expect("derived"), expected);
+            assert_eq!(
+                secret.verifier(cluster_id).expect("derived").expose_hex(),
+                expected
+            );
         }
 
         assert_ne!(
-            secret.verifier("00000000000000000000000000000007").unwrap(),
-            secret.verifier("00000000000000000000000000000008").unwrap()
+            secret
+                .verifier("00000000000000000000000000000007")
+                .unwrap()
+                .expose_hex(),
+            secret
+                .verifier("00000000000000000000000000000008")
+                .unwrap()
+                .expose_hex()
         );
     }
 
@@ -2563,7 +2598,9 @@ mod tests {
             request_id,
             expected_revision,
             &endpoint,
-            verifier,
+            &JoinGrantVerifier {
+                inner: verifier.parse().unwrap(),
+            },
             1_700_000_060_000_000,
             Some(31),
             Some("rack-z".to_owned()),

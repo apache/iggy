@@ -304,7 +304,7 @@ async fn given_a_departing_voter_when_a_create_needs_all_voters_should_refuse_wi
     let frame = replies[0].first();
     assert_eq!(
         iggy_binary_protocol::result_code(&frame[size_of::<ReplyHeader>()..]),
-        Some(IggyError::InvalidReplicationFactor.as_code())
+        Some(IggyError::TransientNotAccepted.as_code())
     );
     assert_eq!(
         resolve_acting_user_id(Operation::CreateTopic, 2, &metadata.client_table).unwrap(),

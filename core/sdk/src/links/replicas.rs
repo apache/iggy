@@ -44,6 +44,7 @@ use iggy_binary_protocol::requests::system::{
 };
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
+use iggy_binary_protocol::version::server_protocol;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
@@ -1033,7 +1034,7 @@ impl LinksShared {
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
-        let version = SessionOwner::server_protocol(registered.server_protocol_version);
+        let version = server_protocol(registered.server_protocol_version);
         if declared != version {
             let identity = SessionIdentity {
                 client_id: self.session.session()?.client_id(),
@@ -1062,7 +1063,7 @@ impl LinksShared {
             }
             result => result?,
         };
-        let version = SessionOwner::server_protocol(reply.server_protocol_version);
+        let version = server_protocol(reply.server_protocol_version);
         if version != declared {
             let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
             self.session.record_protocol(version);
@@ -1111,8 +1112,7 @@ impl LinksShared {
 
     /// Rebuilds the slots from the roster that `via` carried. A removed
     /// replica or a moved endpoint retires its link, so the requests that
-    /// hold it finish first. The slot of a one-node roster dials the
-    /// configured endpoint.
+    /// hold it finish first. A one-node roster uses the configured endpoint only until the client has seen a cluster. After a shrink it keeps the advertised endpoint.
     async fn apply_roster(
         self: &Arc<Self>,
         roster: &ClusterMetadata,
@@ -1211,8 +1211,7 @@ impl LinksShared {
     }
 
     /// The replica that the bootstrap link reaches, told by the address of
-    /// its socket. With one replica in the roster, that replica, because no
-    /// other one serves this transport.
+    /// its socket. A single replica matches automatically only before the client has seen a cluster. After a shrink its advertised endpoint must match the socket.
     async fn bootstrap_replica(
         &self,
         wanted: &BTreeMap<u8, String>,

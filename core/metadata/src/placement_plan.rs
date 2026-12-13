@@ -38,6 +38,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+const INITIAL_PAGE_CAPACITY: usize = 128;
 const SLOTS: usize = CLUSTER_NODE_SLOTS as usize;
 
 /// What the metadata primary observes of its peers, which a plan and a stop
@@ -135,6 +136,9 @@ pub fn plan_slice(
     walk: &mut PlacementWalk,
     limit: usize,
 ) -> PlacementPlan {
+    if !record.is_active() {
+        return PlacementPlan::Idle;
+    }
     if let Some(node) = record.kind.leaving_node()
         && inner
             .cluster
@@ -428,7 +432,10 @@ fn status_plan(
     }
     let outcome = plan(inner, record, context);
     if let PlacementPlan::Blocked(blocker) = outcome
-        && blocker.reason == WireClusterBlocker::UnavailableVoter
+        && matches!(
+            blocker.reason,
+            WireClusterBlocker::UnavailableVoter | WireClusterBlocker::FailureBudget
+        )
         && let Ok(mut entries) = cache.lock()
     {
         let _: Option<OfflineBlocker> = entries.insert(
@@ -509,7 +516,7 @@ pub fn placement_groups_page(
         })
         .peekable();
     let mut inflight_iter = inflight.into_iter().peekable();
-    let mut page = Vec::with_capacity(limit.min(128));
+    let mut page = Vec::with_capacity(limit.min(INITIAL_PAGE_CAPACITY));
     let mut has_more = false;
     while let Some(entry) = next_merged_group(&mut inflight_iter, &mut planned) {
         if page.len() == limit {
@@ -631,17 +638,22 @@ fn plan_move(
         }
     }
     let racks = RackLayout::new(&context.racks);
-    if let Some(leaving) = record.kind.leaving_node() {
-        let feasibility_key = FeasibilityKey {
-            layout_revision: inner.placement_index.layout_revision,
-            static_roster: record.static_roster,
-            racks,
-            replacements,
-            eligible,
-            leaving_nodes,
-            leaving,
-        };
-        if let Some(result) = check_layout(inner, &feasibility_key, walk, limit) {
+    let key = record.kind.leaving_node().map(|leaving| FeasibilityKey {
+        layout_revision: inner.placement_index.layout_revision,
+        static_roster: record.static_roster,
+        racks,
+        replacements,
+        eligible,
+        leaving_nodes,
+        leaving,
+    });
+    let mut search = MoveSearch::default();
+    if let Some(key) = &key {
+        search.resume(inner, key);
+        if let Some(result) = check_layout(inner, key, walk, limit, &mut search) {
+            if result == PlacementPlan::Walking {
+                search.save(inner, key);
+            }
             return result;
         }
     }
@@ -658,19 +670,27 @@ fn plan_move(
         if visited == limit {
             return PlacementPlan::Walking;
         }
-        walk.cursor = Some(next);
         let Some((from, mut candidates)) =
             move_candidates(&record.kind, &group, eligible, share, &load)
         else {
+            walk.cursor = Some(next);
             continue;
         };
         let source = racks.spread(node_mask(&group.members));
-        candidates.retain(|&to| {
-            walk.feasibility_key.as_ref().map_or_else(
-                || eligible & node_mask(&[to]) != 0 && racks.after_move(source, from, to).is_some(),
-                |key| key.can_finish(source, from, to),
-            )
-        });
+        if let Some(key) = &key {
+            if key
+                .filter_candidates(source, from, &mut candidates, &mut search)
+                .is_none()
+            {
+                search.save(inner, key);
+                return PlacementPlan::Walking;
+            }
+        } else {
+            candidates.retain(|&to| {
+                eligible & node_mask(&[to]) != 0 && racks.after_move(source, from, to).is_some()
+            });
+        }
+        walk.cursor = Some(next);
         match group_step(
             &group,
             source.members,
@@ -716,6 +736,7 @@ struct FeasibilityKey {
 #[derive(Debug, Default)]
 pub(crate) struct LayoutCache {
     layouts: Mutex<BTreeMap<u8, CachedLayout>>,
+    searches: Mutex<BTreeMap<u8, (FeasibilityKey, MoveSearch)>>,
     offline: Mutex<BTreeMap<u8, OfflineBlocker>>,
 }
 
@@ -740,15 +761,50 @@ impl Clone for LayoutCache {
     }
 }
 
+const SEARCH_STATES_PER_SLICE: usize = 512;
+
+#[derive(Debug, Default)]
+struct MoveSearch {
+    checked: BTreeMap<u32, bool>,
+    visited: usize,
+}
+
+impl MoveSearch {
+    fn resume(&mut self, inner: &StreamsInner, key: &FeasibilityKey) {
+        if let Ok(mut searches) = inner.placement_index.feasibility.searches.lock()
+            && let Some((saved, search)) = searches.remove(&key.leaving)
+            && saved == *key
+        {
+            self.checked = search.checked;
+        }
+    }
+
+    fn save(self, inner: &StreamsInner, key: &FeasibilityKey) {
+        if !self.checked.is_empty()
+            && let Ok(mut searches) = inner.placement_index.feasibility.searches.lock()
+        {
+            let _: Option<(FeasibilityKey, Self)> = searches.insert(key.leaving, (*key, self));
+        }
+    }
+}
+
 fn check_layout(
     inner: &StreamsInner,
     key: &FeasibilityKey,
     walk: &mut PlacementWalk,
     limit: usize,
+    search: &mut MoveSearch,
 ) -> Option<PlacementPlan> {
     let revision = (inner.revision, inner.namespace_revision);
     for movement in inner.cluster.moves.values() {
-        if movement.is_active() && !key.has_destination(node_mask(&movement.target.members)) {
+        if !movement.is_active() {
+            continue;
+        }
+        let Some(possible) = key.has_destination(node_mask(&movement.target.members), search)
+        else {
+            return Some(PlacementPlan::Walking);
+        };
+        if !possible {
             return Some(PlacementPlan::Blocked(blocked(
                 WireClusterBlocker::NoEligibleDestination,
                 Some(movement.namespace),
@@ -773,7 +829,7 @@ fn check_layout(
         walk.feasibility_cursor = None;
         walk.blocker_revision = revision;
     }
-    let blocker = match check_final_layout_feasibility(inner, key, walk, limit) {
+    let blocker = match check_final_layout_feasibility(inner, key, walk, limit, search) {
         Feasibility::Feasible => None,
         Feasibility::Walking => return Some(PlacementPlan::Walking),
         Feasibility::Blocked(blocker) => Some(blocker),
@@ -792,18 +848,29 @@ fn check_layout(
 }
 
 impl FeasibilityKey {
-    fn has_destination(&self, members: u32) -> bool {
+    fn has_destination(&self, members: u32, search: &mut MoveSearch) -> Option<bool> {
         if members & node_mask(&[self.leaving]) == 0 {
-            return true;
+            return Some(true);
         }
-        self.has_move_order(self.racks.spread(members), &mut BTreeMap::new())
+        self.has_move_order(self.racks.spread(members), search)
     }
 
-    fn has_move_order(&self, source: RackSpread, checked: &mut BTreeMap<u32, bool>) -> bool {
+    fn has_move_order(&self, source: RackSpread, search: &mut MoveSearch) -> Option<bool> {
         let members = source.members;
-        if let Some(&result) = checked.get(&members) {
-            return result;
+        if let Some(&result) = search.checked.get(&members) {
+            return Some(result);
         }
+        if search.visited == SEARCH_STATES_PER_SLICE {
+            return None;
+        }
+        search.visited += 1;
+        let possible = self.try_moves(source, search)?;
+        let _: Option<bool> = search.checked.insert(members, possible);
+        Some(possible)
+    }
+
+    fn try_moves(&self, source: RackSpread, search: &mut MoveSearch) -> Option<bool> {
+        let members = source.members;
         let departing = members & self.leaving_nodes;
         let mut evacuating = 0;
         let mut reserved = 0;
@@ -818,17 +885,37 @@ impl FeasibilityKey {
         let destinations = self
             .racks
             .representatives(self.eligible & !members & !reserved);
-        let possible = nodes_of(departing & !evacuating).any(|from| {
-            self.check_move(source, from, self.replacements[usize::from(from)], checked)
-        }) || nodes_of(self.racks.representatives(evacuating)).any(|from| {
-            nodes_of(destinations).any(|to| self.check_move(source, from, to, checked))
-        });
-        let _: Option<bool> = checked.insert(members, possible);
-        possible
+        for from in nodes_of(departing & !evacuating) {
+            if self.check_move(source, from, self.replacements[usize::from(from)], search)? {
+                return Some(true);
+            }
+        }
+        for from in nodes_of(self.racks.representatives(evacuating)) {
+            for to in nodes_of(destinations) {
+                if self.check_move(source, from, to, search)? {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
     }
 
-    fn can_finish(&self, source: RackSpread, from: u8, to: u8) -> bool {
-        self.check_move(source, from, to, &mut BTreeMap::new())
+    fn filter_candidates(
+        &self,
+        source: RackSpread,
+        from: u8,
+        candidates: &mut Vec<u8>,
+        search: &mut MoveSearch,
+    ) -> Option<()> {
+        let mut kept = 0;
+        for index in 0..candidates.len() {
+            if self.check_move(source, from, candidates[index], search)? {
+                candidates[kept] = candidates[index];
+                kept += 1;
+            }
+        }
+        candidates.truncate(kept);
+        Some(())
     }
 
     fn check_move(
@@ -836,12 +923,12 @@ impl FeasibilityKey {
         source: RackSpread,
         from: u8,
         to: u8,
-        checked: &mut BTreeMap<u32, bool>,
-    ) -> bool {
+        search: &mut MoveSearch,
+    ) -> Option<bool> {
         let members = source.members;
         let destination = node_mask(&[to]);
         if destination & self.eligible & !members == 0 {
-            return false;
+            return Some(false);
         }
         let departing = members & self.leaving_nodes;
         let mut fixed = (members & !departing) | destination;
@@ -850,7 +937,7 @@ impl FeasibilityKey {
             if spare != NO_NODE {
                 let bit = node_mask(&[spare]);
                 if self.eligible & !fixed & bit == 0 {
-                    return false;
+                    return Some(false);
                 }
                 fixed |= bit;
             }
@@ -858,19 +945,21 @@ impl FeasibilityKey {
         let remaining = members.count_ones() - fixed.count_ones();
         let free = self.eligible & !fixed;
         if free.count_ones() < remaining {
-            return false;
+            return Some(false);
         }
         if self.racks.assigned == 0 {
-            return true;
+            return Some(true);
         }
         let Some(next) = self.racks.after_move(source, from, to) else {
-            return false;
+            return Some(false);
         };
-        departing.is_power_of_two()
-            || (self
-                .racks
-                .can_complete(next, fixed, free, remaining as usize)
-                && self.has_move_order(next, checked))
+        Some(
+            departing.is_power_of_two()
+                || (self
+                    .racks
+                    .can_complete(next, fixed, free, remaining as usize)
+                    && self.has_move_order(next, search)?),
+        )
     }
 }
 
@@ -886,6 +975,7 @@ fn check_final_layout_feasibility(
     key: &FeasibilityKey,
     walk: &mut PlacementWalk,
     limit: usize,
+    search: &mut MoveSearch,
 ) -> Feasibility {
     if walk.feasibility_cursor.is_none() {
         let mut blocked_layout = false;
@@ -899,7 +989,11 @@ fn check_final_layout_feasibility(
                 return Feasibility::Walking;
             }
             let members = if mask == 0 { key.static_roster } else { mask };
-            if !key.has_destination(members) {
+            let Some(possible) = key.has_destination(members, search) else {
+                walk.next_layout = mask;
+                return Feasibility::Walking;
+            };
+            if !possible {
                 blocked_layout = true;
                 break;
             }
@@ -910,16 +1004,15 @@ fn check_final_layout_feasibility(
         }
     }
     let groups = inner.placement_groups_after(key.static_roster, walk.feasibility_cursor);
-    let mut destinations = BTreeMap::new();
     for (visited, (namespace, members)) in groups.enumerate() {
         if visited == limit {
             return Feasibility::Walking;
         }
+        let Some(possible) = key.has_destination(members, search) else {
+            return Feasibility::Walking;
+        };
         walk.feasibility_cursor = Some(namespace);
-        if !*destinations
-            .entry(members)
-            .or_insert_with(|| key.has_destination(members))
-        {
+        if !possible {
             walk.feasibility_cursor = None;
             return Feasibility::Blocked(blocked(
                 WireClusterBlocker::NoEligibleDestination,
@@ -1055,12 +1148,12 @@ fn move_candidates(
 /// Copies the moves in progress add to each target node.
 fn reserved_copies(inner: &StreamsInner) -> [u64; SLOTS] {
     let mut reserved = [0; SLOTS];
-    for record in inner
-        .cluster
-        .moves
-        .values()
-        .filter(|record| record.is_active())
-    {
+    for record in inner.cluster.moves.values().filter(|record| {
+        matches!(
+            record.phase,
+            MovePhase::Staging | MovePhase::CutCommitted { .. }
+        )
+    }) {
         let source = node_mask(&record.source.members);
         for node in &record.target.members {
             if source & node_mask(&[*node]) == 0
@@ -1611,6 +1704,22 @@ mod tests {
     }
 
     #[test]
+    fn given_replacement_when_moving_should_reserve_spare_until_source_leaves() {
+        let mut inner = movable();
+        start(
+            &mut inner,
+            20,
+            WireClusterAction::ReplaceNode { node: 0, spare: 3 },
+        );
+        let request = |target: &[u8]| movement(21, inner.cluster.revision, 0, target, 3);
+        assert_eq!(
+            admit_move(&inner, &request(&[0, 1, 3])),
+            Err(IggyError::ClusterSpareInUse)
+        );
+        admit_move(&inner, &request(&[1, 2, 3])).unwrap();
+    }
+
+    #[test]
     fn given_an_active_move_to_a_spare_when_replacing_should_refuse() {
         let mut inner = movable();
         reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 0));
@@ -1977,6 +2086,27 @@ mod tests {
     }
 
     #[test]
+    fn given_an_incoming_copy_when_confirmed_should_stop_reserving_capacity() {
+        let mut inner = movable();
+        reply(&move_partition(&mut inner, 19, 1, &[0, 1, 3], 0));
+        assert_eq!(reserved_copies(&inner)[3], 1);
+        inner.cluster.moves.get_mut(&19).unwrap().phase = MovePhase::CutCommitted {
+            cut_op: 22,
+            cut_checksum: 1,
+            cut_view: 0,
+            target_view: 3,
+        };
+        assert_eq!(reserved_copies(&inner)[3], 1);
+        inner.cluster.moves.get_mut(&19).unwrap().phase = MovePhase::Confirmed {
+            cut_op: 22,
+            cut_checksum: 1,
+            target_view: 3,
+            confirm_op: 23,
+        };
+        assert_eq!(reserved_copies(&inner)[3], 0);
+    }
+
+    #[test]
     fn given_a_staged_or_committed_move_when_evacuating_should_check_the_incoming_copy() {
         let mut inner = movable();
         partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[3]).unwrap());
@@ -2053,23 +2183,57 @@ mod tests {
             leaving_nodes: 0xffff,
             leaving: 0,
         };
-        let mut checked = BTreeMap::new();
-        assert!(!key.has_move_order(key.racks.spread(key.static_roster), &mut checked));
-        assert_eq!(checked.len(), 15);
+        let mut search = MoveSearch::default();
+        assert!(
+            !key.has_move_order(key.racks.spread(key.static_roster), &mut search)
+                .unwrap()
+        );
+        assert_eq!(search.checked.len(), 15);
         for (index, rack) in racks.iter_mut().enumerate() {
             if !matches!(index, 0 | 1 | 16 | 17) {
                 *rack = Some(u32::try_from(index).unwrap());
             }
         }
-        checked.clear();
+        search = MoveSearch::default();
         let distinct = FeasibilityKey {
             racks: RackLayout::new(&racks),
             ..key
         };
         assert!(
-            !distinct.has_move_order(distinct.racks.spread(distinct.static_roster), &mut checked)
+            !distinct
+                .has_move_order(distinct.racks.spread(distinct.static_roster), &mut search)
+                .unwrap()
         );
-        assert_eq!(checked.len(), 15);
+        assert_eq!(search.checked.len(), 15);
+    }
+
+    #[test]
+    fn given_a_blocked_swap_when_search_yields_should_resume_completed_subtrees() {
+        let mut racks =
+            std::array::from_fn::<_, SLOTS, _>(|index| Some(u32::try_from(index % 16).unwrap()));
+        racks.swap(16, 17);
+        let key = FeasibilityKey {
+            layout_revision: 0,
+            static_roster: 0xfff,
+            racks: RackLayout::new(&racks),
+            replacements: std::array::from_fn(|index| u8::try_from(index + 16).unwrap()),
+            eligible: 0x0fff_0000,
+            leaving_nodes: 0xfff,
+            leaving: 0,
+        };
+        let inner = movable();
+        for tick in 0..4 {
+            let mut search = MoveSearch::default();
+            search.resume(&inner, &key);
+            if let Some(result) = key.has_destination(key.static_roster, &mut search) {
+                assert!(!result);
+                assert!(tick > 0);
+                return;
+            }
+            assert_eq!(search.visited, SEARCH_STATES_PER_SLICE);
+            search.save(&inner, &key);
+        }
+        panic!("blocked swap did not finish");
     }
 
     #[test]
@@ -2085,7 +2249,7 @@ mod tests {
             leaving_nodes: 7,
             leaving: 2,
         };
-        assert!(!key.has_destination(7));
+        assert!(!key.has_destination(7, &mut MoveSearch::default()).unwrap());
     }
 
     #[test]
@@ -2187,7 +2351,10 @@ mod tests {
             leaving_nodes: 0b101,
             leaving: 0,
         };
-        assert!(!key.can_finish(key.racks.spread(0b111), 0, 3));
+        assert!(
+            !key.check_move(key.racks.spread(0b111), 0, 3, &mut MoveSearch::default())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2221,11 +2388,18 @@ mod tests {
         let mut inner = movable();
         start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
         let record = inner.cluster.placement(20).unwrap();
-        for _ in 0..2 {
-            assert_eq!(
-                placement_status(&inner, record, Some(&context(7))).1,
-                WireClusterBlocker::UnavailableVoter
-            );
+        for (available, reason) in [
+            (7, WireClusterBlocker::UnavailableVoter),
+            (13, WireClusterBlocker::FailureBudget),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    placement_status(&inner, record, Some(&context(available))).1,
+                    reason
+                );
+                let cached = inner.placement_index.feasibility.offline.lock().unwrap();
+                assert_eq!(cached[&record.kind.subject_node()].blocker.reason, reason);
+            }
         }
         assert_eq!(
             inner

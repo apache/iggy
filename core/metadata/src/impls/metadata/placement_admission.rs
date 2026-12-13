@@ -384,12 +384,7 @@ where
             }
             Some(PlacementContext {
                 available,
-                racks: placement.racks_with(
-                    inner
-                        .cluster
-                        .bound_nodes()
-                        .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
-                ),
+                racks: placement.placement_racks(inner),
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
                 revisions: (inner.revision, inner.cluster.revision),
@@ -414,14 +409,9 @@ where
     }
 
     fn placement_racks(&self) -> Vec<Option<u32>> {
-        self.mux_stm.streams().read(|inner| {
-            self.placement.borrow().racks_with(
-                inner
-                    .cluster
-                    .bound_nodes()
-                    .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
-            )
-        })
+        self.mux_stm
+            .streams()
+            .read(|inner| self.placement.borrow().placement_racks(inner))
     }
 
     /// The assignments of `partitions_count` new partitions: a consensus

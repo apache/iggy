@@ -45,7 +45,6 @@ import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.partition.PartitionRoute;
-import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 
@@ -115,6 +114,7 @@ final class PollRouter {
     private int activeDeferredPolls;
     private volatile int rosterSize;
     private boolean clustered;
+    private final RosterRefresh rosterRefresh = new RosterRefresh(this::observeTopology);
     private final NavigableMap<Integer, ConnectionInfo> replicas = new TreeMap<>();
     // Read without the monitor: a slot opens its link under the slot monitor, and the client reads this there to size
     // the dial timeout.
@@ -639,6 +639,10 @@ final class PollRouter {
         routes.clear();
     }
 
+    synchronized boolean hasSeenCluster() {
+        return clustered;
+    }
+
     void observeTopology(ClusterMetadata metadata) {
         // Outside the monitor, as in clearSession: a close takes the slot monitor, which a slot holds while it opens
         // its link, and fails the waiters of the dial inline.
@@ -651,16 +655,17 @@ final class PollRouter {
         rosterSize = metadata.nodes().size();
         clustered |= LeaderAwareness.requiresReplicaAddresses(metadata, replicas.keySet());
         replicas.clear();
-        metadataPrimary = null;
+        ConnectionInfo leader = null;
         for (var node : metadata.nodes()) {
             if (node.endpoints().tcp() != 0) {
                 var endpoint = LeaderAwareness.nodeTarget(metadata, node, clustered ? null : configuredEndpoint);
                 replicas.put(node.replicaId(), endpoint);
                 if (node.role() == ClusterNodeRole.Leader) {
-                    metadataPrimary = endpoint;
+                    leader = endpoint;
                 }
             }
         }
+        metadataPrimary = leader;
         if (connectData == null || !coordinator.get().isAuthenticated()) {
             return List.of();
         }
@@ -926,7 +931,7 @@ final class PollRouter {
         ConnectionInfo known = replicaEndpoint(replicaId);
         CompletableFuture<ConnectionInfo> endpoint = known != null
                 ? CompletableFuture.completedFuture(known)
-                : refreshRoster(parent, deadline).thenApply(ignored -> replicaEndpoint(replicaId));
+                : rosterRefresh.read(parent, deadline).thenApply(ignored -> replicaEndpoint(replicaId));
         return endpoint.thenCompose(target -> {
             if (target == null) {
                 return CompletableFuture.failedFuture(
@@ -1201,7 +1206,7 @@ final class PollRouter {
         }
         long generation = parent.sessionOwner().generation();
         CompletableFuture<Void> roster = rosterSize == 0 || poll.refreshAfterLoss
-                ? refreshRoster(parent, poll.deadline).whenComplete((ignored, error) -> {
+                ? rosterRefresh.shared(parent, generation, poll.deadline).whenComplete((ignored, error) -> {
                     poll.terminalRoutingRefusal = error != null && rosterSize == 0;
                 })
                 : CompletableFuture.completedFuture(null);
@@ -1211,7 +1216,7 @@ final class PollRouter {
                     poll.refreshAfterLoss = false;
                     var known = connectData == null || replicaEndpoint(decoded.primaryReplica()) != null
                             ? CompletableFuture.completedFuture(null)
-                            : refreshRoster(parent, poll.deadline);
+                            : rosterRefresh.read(parent, poll.deadline);
                     return known.thenApply(ignored -> cacheRoute(parent, poll, decoded, generation));
                 });
     }
@@ -1295,7 +1300,8 @@ final class PollRouter {
             if (!sameNode) {
                 return CompletableFuture.completedFuture(false);
             }
-            return refreshRoster(hop, deadline)
+            return rosterRefresh
+                    .read(hop, deadline)
                     .handle((ignored, error) -> error == null ? metadataPrimary() : null)
                     .thenCompose(
                             named -> named == null ? CompletableFuture.completedFuture(false) : isNode(hop, named));
@@ -1337,6 +1343,9 @@ final class PollRouter {
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private CompletableFuture<AsyncTcpConnection> lookupConnection(Poll poll, Route stale) {
+        if (poll.result.isDone() || poll.deadline - System.nanoTime() <= 0) {
+            return CompletableFuture.failedFuture(notAccepted());
+        }
         AsyncTcpConnection current = coordinator.get();
         if (connectData == null || coordinatorEndpoint == null) {
             return CompletableFuture.completedFuture(current);
@@ -1372,28 +1381,7 @@ final class PollRouter {
         if (LeaderAwareness.isSameSpelling(target, coordinatorEndpoint.get())) {
             return CompletableFuture.completedFuture(current);
         }
-        return connectionFor(target, poll.deadline).exceptionallyCompose(error -> {
-            if (poll.result.isDone() || poll.deadline - System.nanoTime() <= 0) {
-                return CompletableFuture.failedFuture(notAccepted());
-            }
-            return lookupConnection(poll, stale);
-        });
-    }
-
-    private CompletableFuture<Void> refreshRoster(AsyncTcpConnection parent, long deadline) {
-        return parent.sendRouted(
-                        CommandCode.System.GET_CLUSTER_METADATA.getValue(),
-                        Unpooled.EMPTY_BUFFER,
-                        0,
-                        deadline,
-                        new AsyncTcpConnection.TransientFailoverState())
-                .thenAccept(response -> {
-                    try {
-                        observeTopology(BytesDeserializer.readClusterMetadata(response));
-                    } finally {
-                        response.release();
-                    }
-                });
+        return connectionFor(target, poll.deadline).exceptionallyCompose(error -> lookupConnection(poll, stale));
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})

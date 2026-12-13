@@ -23,6 +23,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.math.BigInteger;
 
+/** servedAt is in microseconds since the Unix epoch. */
 public record ClusterObservation(
         long metadataView, BigInteger configurationEpoch, int observer, Role observerRole, BigInteger servedAt) {
     public enum Role {

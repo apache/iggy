@@ -657,7 +657,7 @@ pub enum MetadataSubmit {
         /// The permission check that shard 0 runs for `user_id`.
         rule: fn(&metadata::permissioner::Permissioner, u32) -> Result<(), IggyError>,
         /// Only operation reads need placement evidence.
-        code: u32,
+        with_placement: bool,
         /// Gets what shard 0 observes, or the refusal.
         reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },

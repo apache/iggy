@@ -38,7 +38,7 @@ extension Requests {
             writer.write(UInt8(1))
             writer.write(id)
         case .request(let requestID):
-            guard !requestID.isZero else { throw IggyError(.invalidCommand) }
+            guard !requestID.isZero else { throw IggyError(.invalidCommand, context: "requestID must be nonzero") }
             writer.write(UInt8(2))
             writer.write(requestID)
         }
@@ -47,7 +47,7 @@ extension Requests {
     }
 
     static func manageCluster(requestID: UInt128Value, expectedRevision: UInt64, action: ClusterAction) throws -> [UInt8] {
-        guard !requestID.isZero else { throw IggyError(.invalidCommand) }
+        guard !requestID.isZero else { throw IggyError(.invalidCommand, context: "requestID must be nonzero") }
         var writer = ByteWriter()
         writer.write(requestID)
         writer.write(expectedRevision)
@@ -55,7 +55,7 @@ extension Requests {
         case .admitClusterNode(let requestedSlot, let endpoint, let rack, let grantVerifier, let expiresAt):
             writer.write(UInt8(1))
             if let requestedSlot {
-                try writer.writeNode(requestedSlot)
+                try writer.writeNode(requestedSlot, field: "requestedSlot")
             } else {
                 writer.write(UInt8.max)
             }
@@ -71,7 +71,7 @@ extension Requests {
             } else {
                 writer.write(UInt8(0))
             }
-            guard grantVerifier.count == 32 else { throw IggyError(.invalidFormat) }
+            guard grantVerifier.count == 32 else { throw IggyError(.invalidFormat, context: "grantVerifier must contain 32 bytes") }
             writer.write(grantVerifier)
             writer.write(expiresAt)
         case .cancelClusterOperation(let operationID):
@@ -82,29 +82,29 @@ extension Requests {
             writer.write(streamID)
             writer.write(topicID)
             writer.write(partitionID)
-            try writer.writeNodes(targetNodes)
-            try writer.writeNode(primaryNode)
+            try writer.writeNodes(targetNodes, field: "targetNodes")
+            try writer.writeNode(primaryNode, field: "primaryNode")
         case .evacuateClusterNode(let nodeID):
             writer.write(UInt8(8))
-            try writer.writeNode(nodeID)
+            try writer.writeNode(nodeID, field: "nodeID")
         case .redistributeClusterNodes(let nodeIDs):
             writer.write(UInt8(9))
-            try writer.writeNodes(nodeIDs)
+            try writer.writeNodes(nodeIDs, field: "nodeIDs")
         case .replaceClusterNode(let nodeID, let spareNodeID):
             writer.write(UInt8(10))
-            try writer.writeNode(nodeID)
-            try writer.writeNode(spareNodeID)
+            try writer.writeNode(nodeID, field: "nodeID")
+            try writer.writeNode(spareNodeID, field: "spareNodeID")
         case .maintainClusterNode(let nodeID):
             writer.write(UInt8(11))
-            try writer.writeNode(nodeID)
+            try writer.writeNode(nodeID, field: "nodeID")
         case .promoteMetadataVoters(let nodes, let primaryNode):
             writer.write(UInt8(16))
-            try writer.writeNodes(nodes)
-            try writer.writeNode(primaryNode)
+            try writer.writeNodes(nodes, field: "nodes")
+            try writer.writeNode(primaryNode, field: "primaryNode")
         case .removeMetadataVoter(let node, let primaryNode):
             writer.write(UInt8(17))
-            try writer.writeNode(node)
-            try writer.writeNode(primaryNode)
+            try writer.writeNode(node, field: "node")
+            try writer.writeNode(primaryNode, field: "primaryNode")
         case .activateRelease(let sourceLevel, let targetLevel):
             writer.write(UInt8(18))
             writer.write(sourceLevel)
@@ -115,14 +115,14 @@ extension Requests {
 }
 
 private extension ByteWriter {
-    mutating func writeNode(_ node: UInt8) throws {
-        guard node < 32 else { throw IggyError(.invalidCommand) }
+    mutating func writeNode(_ node: UInt8, field: String) throws {
+        guard node < 32 else { throw IggyError(.invalidCommand, context: "\(field) must be in 0...31, got \(node)") }
         write(node)
     }
 
-    mutating func writeNodes(_ nodes: [UInt8]) throws {
-        guard (1...32).contains(nodes.count) else { throw IggyError(.invalidCommand) }
+    mutating func writeNodes(_ nodes: [UInt8], field: String) throws {
+        guard (1...32).contains(nodes.count) else { throw IggyError(.invalidCommand, context: "\(field) must contain 1 to 32 nodes") }
         write(UInt8(nodes.count))
-        for node in nodes { try writeNode(node) }
+        for node in nodes { try writeNode(node, field: field) }
     }
 }

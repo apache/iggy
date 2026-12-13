@@ -90,13 +90,13 @@ where
     if code == GET_CLUSTER_MEMBERS_CODE {
         let request =
             GetClusterMembersRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
-        let evidence = evidence_from_owner(shard, user_id, rule, code).await?;
+        let evidence = evidence_from_owner(shard, user_id, rule, false).await?;
         return members_from_shard(shard, roster, &evidence, &request)
             .map(|response| response.to_bytes());
     }
     let request =
         GetClusterOperationRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
-    let evidence = evidence_from_owner(shard, user_id, rule, code).await?;
+    let evidence = evidence_from_owner(shard, user_id, rule, true).await?;
     operation_reply(
         &operation_from_shard(shard, &evidence, &request)?,
         protocol_version,
@@ -164,7 +164,7 @@ async fn evidence_from_owner<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
     rule: ClusterReadRule,
-    code: u32,
+    with_placement: bool,
 ) -> Result<ClusterEvidence, IggyError>
 where
     B: ShellBus,
@@ -174,13 +174,13 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.id == 0 {
-        return evidence_on_shard_zero(shard, user_id, rule, code);
+        return evidence_on_shard_zero(shard, user_id, rule, with_placement);
     }
     let (reply, receiver) = shard::channel(1);
     shard.forward_metadata_submit(MetadataSubmit::ClusterEvidence {
         user_id,
         rule,
-        code,
+        with_placement,
         reply,
     });
     let outcome = pin!(receiver.recv());
@@ -200,7 +200,7 @@ pub fn evidence_on_shard_zero<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
     rule: ClusterReadRule,
-    code: u32,
+    with_placement: bool,
 ) -> Result<ClusterEvidence, IggyError>
 where
     B: ShellBus,
@@ -258,7 +258,7 @@ where
     if metadata_role == WireObserverRole::Primary {
         evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
         let metadata = shard.plane.metadata();
-        if code != GET_CLUSTER_MEMBERS_CODE
+        if with_placement
             && metadata
                 .mux_stm
                 .streams()

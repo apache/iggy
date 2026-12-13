@@ -40,6 +40,7 @@ public record ClusterMembers(
             String storageIncarnation,
             Observation observation) {}
 
+    /** answerAge is a duration in microseconds when present. */
     public record Observation(Reachability reachability, boolean ready, Optional<BigInteger> answerAge) {}
 
     public enum Intent {

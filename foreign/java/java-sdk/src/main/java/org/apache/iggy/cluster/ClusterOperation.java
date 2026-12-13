@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+/** createdAt and expiresAt are microseconds since the Unix epoch. */
 public record ClusterOperation(
         BigInteger operationId,
         ClusterRequestId requestId,
@@ -112,6 +113,7 @@ public record ClusterOperation(
             int nodeId,
             String storageIncarnation) {}
 
+    /** age is a duration in microseconds. */
     public record Group(
             BigInteger namespace,
             BigInteger createdRevision,

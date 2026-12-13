@@ -274,10 +274,13 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ClusterEvidence {
                 user_id,
                 rule,
-                code,
+                with_placement,
                 reply,
             } => {
-                answer_submit(&reply, evidence_on_shard_zero(&shard, user_id, rule, code));
+                answer_submit(
+                    &reply,
+                    evidence_on_shard_zero(&shard, user_id, rule, with_placement),
+                );
             }
         }
     });

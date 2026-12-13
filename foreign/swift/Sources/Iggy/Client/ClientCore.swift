@@ -1929,7 +1929,7 @@ actor ClientCore {
             }
             pollRouter.learnRoster(metadata)
             let endpoints = Self.transportEndpoints(metadata)
-            if metadata.nodes.count <= 1 {
+            if metadata.nodes.isEmpty || (metadata.nodes.count == 1 && !pollRouter.hasSeenCluster) {
                 return LeaderCheck(redirect: nil, endpoints: endpoints)
             }
             guard let leader = metadata.nodes.first(where: { $0.role == .leader && $0.status == .healthy }) else {

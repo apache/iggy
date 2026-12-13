@@ -683,6 +683,29 @@ async fn given_a_peer_that_is_down_when_it_comes_back_should_connect_after_the_b
 }
 
 #[compio::test]
+async fn given_a_stalled_lookup_when_fetching_should_refresh_other_routes_before_timeout() {
+    let peer = FakePeer::start(|request| {
+        if request.code != GET_PARTITION_EPOCH_ROUTE_CODE {
+            return None;
+        }
+        let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+        Some(if query.partition_id == 0 {
+            Answer::Silent
+        } else {
+            epoch_route(1, 0, 1)
+        })
+    })
+    .await;
+    let link = link_to(&peer);
+    link.refresh_nodes().await.unwrap();
+    let request = fetch_of(&[(0, 0), (1, 0), (2, 0)]);
+    let result = compio::time::timeout(Duration::from_millis(300), link.fetch(&request)).await;
+    assert!(result.is_err());
+    assert_eq!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 3);
+    assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), 2);
+}
+
+#[compio::test]
 async fn given_unresolved_targets_when_fetching_should_refresh_the_roster_once_per_fetch() {
     let peer = FakePeer::start(|request| {
         (request.code == GET_PARTITION_EPOCH_ROUTE_CODE)

@@ -78,13 +78,37 @@ public sealed partial class TcpMessageStream
     public async Task<ClusterOperation> GetClusterOperationAsync(ClusterOperationSelector selector,
         PageQuery? query = null, CancellationToken token = default)
     {
-        using var response = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_OPERATION_CODE,
-            ClusterContracts.GetOperation(selector, query ?? new PageQuery()), token);
-        if (response is not ClusterOperationReply operation)
+        var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
+        var payload = ClusterContracts.GetOperation(selector, query ?? new PageQuery());
+        var retries = 0;
+        while (true)
         {
-            throw new InvalidResponseException("Missing cluster operation reply.");
+            ClusterOperation status;
+            using (var response = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_OPERATION_CODE,
+                       payload, token, deadline: deadline))
+            {
+                if (response is not ClusterOperationReply operation)
+                {
+                    throw new InvalidResponseException("Missing cluster operation reply.");
+                }
+                status = ClusterMapper.Operation(operation.Memory.Span, operation.Protocol);
+            }
+            if (status.Kind != ClusterOperationKind.Maintenance || status.Observation.ObserverRole != ClusterObserverRole.Backup)
+            {
+                return status;
+            }
+            if (retries > 0)
+            {
+                var delay = PollRoutingRetryDelay(retries - 1, Random.Shared.NextDouble());
+                if (Environment.TickCount64 + (long)delay.TotalMilliseconds >= deadline)
+                {
+                    throw PollNotAccepted();
+                }
+                await Task.Delay(delay, token);
+            }
+            retries++;
+            await RefreshPartitionRosterAsync(deadline, token);
         }
-        return ClusterMapper.Operation(operation.Memory.Span, operation.Protocol);
     }
 
     private async Task<ClusterMutation> ManageClusterAsync(ClusterRequest request, CancellationToken token)

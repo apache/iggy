@@ -43,6 +43,7 @@ async def mutate(
         kw["expires_at"] = args.u64(kw.pop("expires_at_us"))
         with sdk_call():
             kw["endpoint"] = iggy.ClusterNodeEndpoint(**kw["endpoint"])
+            kw["grant_verifier"] = iggy.JoinGrantVerifier.from_hex(kw["grant_verifier"])
     elif method == "cancel_cluster_operation":
         kw["operation_id"] = args.u64(kw["operation_id"])
     mutation = await getattr(client, method)(

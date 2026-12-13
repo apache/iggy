@@ -21,6 +21,7 @@ package org.apache.iggy.serde;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
+import org.apache.iggy.client.async.tcp.vsr.VsrRequestEncoder;
 import org.apache.iggy.cluster.ClusterId;
 import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMutation;
@@ -39,8 +40,6 @@ import java.util.function.Supplier;
 
 public final class ClusterDeserializer {
     private static final BigInteger NO_ANSWER = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
-    private static final int ROUTES_BY_EPOCH = 1 << 30;
-    private static final int PLACEMENT_PROTOCOL = 12 << 10 | 4;
     private static final int ACTIVATION_PROTOCOL = 12 << 10 | 5;
     private static final ClusterOperation.Choice[] CHOICES = {
         ClusterOperation.Choice.CANCEL,
@@ -157,7 +156,7 @@ public final class ClusterDeserializer {
     }
 
     public static ClusterOperation operation(ByteBuf data, int version) {
-        return new ClusterDeserializer(data).readOperation(version & ~ROUTES_BY_EPOCH);
+        return new ClusterDeserializer(data).readOperation(version & ~VsrRequestEncoder.ROUTES_BY_EPOCH);
     }
 
     public static ClusterMutation mutation(ByteBuf data) {
@@ -213,7 +212,7 @@ public final class ClusterDeserializer {
             var boundIncarnation = storage();
             var blocker = tag(BLOCKERS);
             var observation = observation();
-            boolean extended = protocol >= PLACEMENT_PROTOCOL;
+            boolean extended = protocol >= VsrRequestEncoder.PLACEMENT_PROTOCOL;
             boolean activating = kind == ClusterOperation.Kind.RELEASE_ACTIVATION;
             if (!extended) {
                 check(kind == ClusterOperation.Kind.ADMISSION

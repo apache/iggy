@@ -57,8 +57,8 @@ use cluster::{
     ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
     ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterReachability, ClusterStoreBlocker, JoinGrantSecret, MemberObservation,
-    PartitionStoreBlocker, TransportEndpoints, generate_cluster_request_id,
+    ClusterReachability, ClusterStoreBlocker, JoinGrantSecret, JoinGrantVerifier,
+    MemberObservation, PartitionStoreBlocker, TransportEndpoints, generate_cluster_request_id,
 };
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
@@ -283,6 +283,7 @@ fn register_cluster(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ClusterOperation>()?;
     m.add_class::<ClusterMutation>()?;
     m.add_class::<JoinGrantSecret>()?;
+    m.add_class::<JoinGrantVerifier>()?;
     m.add_function(wrap_pyfunction!(generate_cluster_request_id, m)?)?;
     Ok(())
 }

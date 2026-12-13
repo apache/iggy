@@ -91,6 +91,7 @@ export class JoinGrantSecret {
 
 export const generateJoinGrantSecret = (): JoinGrantSecret => new JoinGrantSecret();
 
+/** Save the ID as `id.toString()` and restore it with `BigInt(saved)` to retry without losing precision. */
 export const generateClusterRequestId = (): bigint => {
   let id: bigint;
   do {

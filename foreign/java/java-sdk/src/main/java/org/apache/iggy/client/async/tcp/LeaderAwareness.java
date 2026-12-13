@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -82,9 +83,24 @@ final class LeaderAwareness {
             ConnectionInfo currentTarget,
             Duration leaderlessWaitBudget,
             Duration leaderlessPollInterval) {
+        return findLeaderElsewhere(
+                fetchMetadata, currentTarget, leaderlessWaitBudget, leaderlessPollInterval, () -> false);
+    }
+
+    static CompletableFuture<LeaderLookup> findLeaderElsewhere(
+            Supplier<CompletableFuture<ClusterMetadata>> fetchMetadata,
+            ConnectionInfo currentTarget,
+            Duration leaderlessWaitBudget,
+            Duration leaderlessPollInterval,
+            BooleanSupplier clustered) {
         long electionDeadlineNanos = System.nanoTime() + leaderlessWaitBudget.toNanos();
         return pollForLeader(
-                fetchMetadata, currentTarget, leaderlessWaitBudget, leaderlessPollInterval, electionDeadlineNanos);
+                fetchMetadata,
+                currentTarget,
+                leaderlessWaitBudget,
+                leaderlessPollInterval,
+                electionDeadlineNanos,
+                clustered);
     }
 
     private static CompletableFuture<LeaderLookup> pollForLeader(
@@ -92,7 +108,8 @@ final class LeaderAwareness {
             ConnectionInfo currentTarget,
             Duration leaderlessWaitBudget,
             Duration leaderlessPollInterval,
-            long electionDeadlineNanos) {
+            long electionDeadlineNanos,
+            BooleanSupplier clustered) {
         CompletableFuture<ClusterMetadata> fetched;
         try {
             fetched = fetchMetadata.get();
@@ -111,7 +128,7 @@ final class LeaderAwareness {
                     List<ConnectionInfo> endpoints;
                     try {
                         endpoints = nodeTargets(metadata);
-                        check = checkLeader(metadata, currentTarget);
+                        check = checkLeader(metadata, currentTarget, clustered.getAsBoolean());
                     } catch (RuntimeException selectionError) {
                         log.warn(
                                 "Failed to select leader from cluster metadata: {}, connection will continue"
@@ -143,7 +160,8 @@ final class LeaderAwareness {
                                                 currentTarget,
                                                 leaderlessWaitBudget,
                                                 leaderlessPollInterval,
-                                                electionDeadlineNanos),
+                                                electionDeadlineNanos,
+                                                clustered),
                                         retryAfterInterval)
                                 .thenCompose(Function.identity());
                     }
@@ -242,8 +260,12 @@ final class LeaderAwareness {
      * One leader-check verdict from a cluster-metadata snapshot.
      */
     static LeaderCheck checkLeader(ClusterMetadata metadata, ConnectionInfo currentTarget) {
+        return checkLeader(metadata, currentTarget, false);
+    }
+
+    static LeaderCheck checkLeader(ClusterMetadata metadata, ConnectionInfo currentTarget, boolean clustered) {
         var nodes = metadata.nodes();
-        if (nodes.size() == 1) {
+        if (!clustered && nodes.size() == 1) {
             log.debug(
                     "Single-node cluster detected ({}), no leader redirection needed",
                     nodes.get(0).name());

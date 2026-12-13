@@ -123,7 +123,7 @@ Use the following names on your authenticated client. The table groups SDKs that
 | Remove vote | `remove_metadata_voter` | `removeMetadataVoter` | `RemoveMetadataVoter` | `RemoveMetadataVoterAsync` |
 | Activate | `activate_release` | `activateRelease` | `ActivateRelease` | `ActivateReleaseAsync` |
 
-For admission, derive the verifier from a fresh secret and the `cluster_id` on the members page. The `cluster_uid` from the identity read identifies the metadata change log and can differ from the ID used for admission. The last column shows how to select the original request when you need to recover its operation ID.
+For admission, derive the verifier from a fresh secret and the `cluster_id` on the members page. The `cluster_uid` from the identity read identifies the metadata change log and can differ from the ID used for admission. Pass a typed `JoinGrantVerifier` in Rust and Python, 32 raw bytes in Go, Node.js and Swift, and 64 hexadecimal characters in Java, C#, C++ and PHP. The last column shows how to select the original request when you need to recover its operation ID.
 
 | SDK | Request ID | Secret and verifier | Request selector |
 | --- | --- | --- | --- |

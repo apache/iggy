@@ -307,6 +307,7 @@ impl GroupPlacement {
 
     /// Whether `node` copies the group as a learner of its open move, which
     /// adds `node` to a committed configuration that does not hold it.
+    /// A singleton target keeps its source-epoch learner after the cut until it confirms the new configuration. It has no other target voter to copy from.
     #[must_use]
     pub fn stages(&self, node: u8) -> bool {
         self.committed.members().member(node).is_none()

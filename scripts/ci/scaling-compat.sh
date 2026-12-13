@@ -48,7 +48,27 @@ if [[ $# != 0 ]]; then
 fi
 
 scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iggy-scaling-compat.XXXXXX")"
-trap 'rm -rf -- "$scratch"' EXIT
+pending=()
+cleanup() {
+  trap '' INT TERM HUP
+  local pid attempt
+  for pid in "${pending[@]}"; do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  for pid in "${pending[@]}"; do
+    for ((attempt = 0; attempt < 50; attempt++)); do
+      kill -0 -- "-$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_TERM_COLOR=never
@@ -201,11 +221,8 @@ serial_case() {
   fi
 }
 
-pending=()
-
 wait_for_case() {
   if ! wait "${pending[0]}"; then
-    wait
     exit 1
   fi
   pending=("${pending[@]:1}")
@@ -222,8 +239,10 @@ candidate_case() {
   if (( ${#pending[@]} >= 3 )); then
     wait_for_case
   fi
-  run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" &
+  set -m
+  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
   pending+=("$!")
+  set +m
 }
 
 build_historical 10 "$revision_10"

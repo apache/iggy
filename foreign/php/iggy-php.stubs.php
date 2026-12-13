@@ -84,6 +84,8 @@ namespace Iggy {
         public function abandonOperation(string $operation_id): void {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $source_level
@@ -94,6 +96,7 @@ namespace Iggy {
 
         /**
          * Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
+         * Retry with the same request ID, expected revision and arguments.
          *
          * @param string $request_id
          * @param mixed $expected_revision
@@ -107,6 +110,8 @@ namespace Iggy {
         public function admitClusterNode(string $request_id, mixed $expected_revision, array $endpoint, string $grant_verifier, mixed $expires_at, mixed $requested_slot = null, ?string $rack = null): \Iggy\ClusterMutation {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $operation_id
@@ -427,6 +432,8 @@ namespace Iggy {
         public static function encryptionKeyFingerprint(string $key): string {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $node_id
@@ -721,6 +728,8 @@ namespace Iggy {
         public function logoutUser(): void {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $node_id
@@ -729,6 +738,8 @@ namespace Iggy {
         public function maintainClusterNode(string $request_id, mixed $expected_revision, mixed $node_id): \Iggy\ClusterMutation {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $stream_id
@@ -782,6 +793,8 @@ namespace Iggy {
         public function pollMessages(mixed $stream, mixed $topic, int $partition_id, mixed $consumer, \Iggy\PollingStrategy $polling_strategy, ?\Iggy\PollOptions $options = null, ?bool $group = null): \Iggy\PolledMessages {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param array $nodes
@@ -815,6 +828,8 @@ namespace Iggy {
         public function reader(mixed $stream, mixed $topic, mixed $consumer, array $partitions, ?\Iggy\PollingStrategy $start = null, ?\Iggy\PollOptions $options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null): \Iggy\PartitionReader {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param array $node_ids
@@ -823,6 +838,8 @@ namespace Iggy {
         public function redistributeClusterNodes(string $request_id, mixed $expected_revision, array $node_ids): \Iggy\ClusterMutation {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $node
@@ -832,6 +849,8 @@ namespace Iggy {
         public function removeMetadataVoter(string $request_id, mixed $expected_revision, mixed $node, mixed $primary_node): \Iggy\ClusterMutation {}
 
         /**
+         * Retry with the same request ID, expected revision and arguments.
+         *
          * @param string $request_id
          * @param mixed $expected_revision
          * @param mixed $node_id
