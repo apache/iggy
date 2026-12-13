@@ -1,0 +1,1657 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::assessment::{
+    AssessmentError, AssessmentRequest, ControlProof, DeploymentObservation, RecoveryPoint, assess,
+};
+use crate::cluster_control::RequestKey;
+use crate::ids::{Digest, MetadataPosition, NodeSlot, PlanGeneration};
+use crate::journal::{
+    ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, PlanState,
+    RecordSequence, RecoveryCause, RecoveryChoice, RecoveryRequired, StepIntent, StepOutcome,
+    StepTarget, WithheldReason, encode_frame, single_frame,
+};
+use crate::matrix::SupportMatrix;
+use crate::release::ReleaseIdentity;
+use crate::selection::{
+    DiskSet, Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError, SlotSelection,
+};
+use crate::staging::StagingError;
+use crate::supervisor::{ExecutorError, ProcessIdentity, StopReport, SupervisorError};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+mod local;
+
+pub use local::{LocalRestartExecutor, RestartSettings};
+
+/// The journal directory of coordinated plans, below the deployment journal.
+pub const COORDINATED_JOURNAL: &str = "coordinated";
+/// The suffix of the recovery record next to each backup generation.
+pub const RECOVERY_SUFFIX: &str = ".recovery";
+
+/// What a coordinated plan does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CoordinatedKind {
+    /// Stop every slot, back up, rehearse, select and start the target.
+    Restart,
+    /// Stop every slot, swap a backup into place and start its build.
+    Restore,
+}
+
+/// How the identity of a build was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum IdentityProof {
+    /// The executable reported it through `--build-identity`.
+    Reported,
+    /// The build predates `--build-identity`: the operator named its catalog
+    /// line, the digest pins the bytes and the boot log proves the wire revision.
+    Declared,
+}
+
+/// A build a plan starts, pinned by its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedBuild {
+    /// The absolute path of the executable.
+    pub executable: PathBuf,
+    /// The digest of its bytes.
+    pub digest: Digest,
+    /// What the build is.
+    pub identity: ReleaseIdentity,
+    /// How the identity was established.
+    pub proof: IdentityProof,
+    /// The configuration file the build starts with, `None` for the slot's own.
+    pub configuration: Option<PathBuf>,
+}
+
+/// One slot as the plan found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedSlot {
+    /// The data directory.
+    pub data_directory: PathBuf,
+    /// The identity of its disk.
+    pub root: RootIdentity,
+    /// The process running when the plan was accepted.
+    pub process: Option<ProcessIdentity>,
+    /// The digest of the configuration of the source launch.
+    pub source_configuration: Digest,
+    /// The digest of the configuration of the target launch.
+    pub target_configuration: Digest,
+}
+
+/// Where the coordinated backup and its rehearsal clones go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSettings {
+    /// The directory of backup generations, outside every data directory.
+    pub root: PathBuf,
+    /// The directory of rehearsal clones, outside every data directory.
+    pub rehearsal: PathBuf,
+    /// Object-store roots the slots write to, backed up with the disks.
+    pub object_stores: Vec<PathBuf>,
+    /// Bytes every copy leaves free on its volume.
+    pub reserve: u64,
+    /// Bytes a rehearsal clone may grow while the target boots on it.
+    pub growth_allowance: u64,
+}
+
+/// The assessment a restart plan was accepted under, kept to assess again with its backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssessmentInputs {
+    /// What the operator asked for.
+    pub request: AssessmentRequest,
+    /// The deployment before the stop.
+    pub observation: DeploymentObservation,
+    /// The operator's proof of control.
+    pub control: ControlProof,
+}
+
+/// A coordinated plan, the payload of the coordinated journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatedPlan {
+    /// What the plan does.
+    pub kind: CoordinatedKind,
+    /// The build every slot runs now.
+    pub source: PinnedBuild,
+    /// The build every slot runs at the end.
+    pub target: PinnedBuild,
+    /// Every slot.
+    pub slots: BTreeMap<NodeSlot, PlannedSlot>,
+    /// Where the backup and the rehearsal go.
+    pub backup: BackupSettings,
+    /// The partitions whose acknowledged messages prove the data.
+    pub canaries: Vec<Canary>,
+    /// The assessment of a restart.
+    pub assessment: Option<AssessmentInputs>,
+    /// The backup a restore returns to.
+    pub recovery: Option<RecoveryRecord>,
+}
+
+/// One partition whose messages the plan reads before and after.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Canary {
+    /// The stream name.
+    pub stream: String,
+    /// The topic name.
+    pub topic: String,
+    /// The partition id.
+    pub partition: u32,
+}
+
+/// One acknowledged message, by offset and the digest of its payload and user headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    /// The offset.
+    pub offset: u64,
+    /// The digest.
+    pub digest: Digest,
+}
+
+/// The messages of one canary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryLedger {
+    /// The partition.
+    pub canary: Canary,
+    /// Every message from offset 0, in order.
+    pub entries: Vec<LedgerEntry>,
+}
+
+/// The messages of every canary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    /// One ledger per canary, in the plan's order.
+    pub partitions: Vec<CanaryLedger>,
+}
+
+/// A message acknowledged after the cutoff that a restore discarded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardedWrite {
+    /// The partition.
+    pub canary: Canary,
+    /// The message.
+    pub entry: LedgerEntry,
+}
+
+/// One tree of the backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCopy {
+    /// The tree that was copied.
+    pub source: PathBuf,
+    /// The generation directory holding the copy.
+    pub generation: PathBuf,
+    /// The digest of its manifest.
+    pub manifest: Digest,
+    /// The bytes of the copy.
+    pub bytes: u64,
+}
+
+/// The full-set backup at one recovery point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRecord {
+    /// The digest over every manifest, the name of the recovery point.
+    pub recovery_point: Digest,
+    /// Every data directory.
+    pub slots: BTreeMap<NodeSlot, BackupCopy>,
+    /// Every object-store root.
+    pub object_stores: Vec<BackupCopy>,
+}
+
+/// What the isolated clones proved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RehearsalReport {
+    /// The messages the source build serves from the backup: the exact cutoff.
+    pub cutoff: Ledger,
+    /// The metadata position the source build reports on the backup.
+    pub metadata: MetadataPosition,
+    /// The most a clone grew while the target booted on it.
+    pub growth: u64,
+}
+
+/// A backup a restore can return to, written next to the backup generations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRecord {
+    /// The restart plan that took the backup.
+    pub generation: PlanGeneration,
+    /// The backup.
+    pub backup: BackupRecord,
+    /// The exact messages at the cutoff.
+    pub cutoff: Ledger,
+    /// The build that wrote the backup.
+    pub build: PinnedBuild,
+    /// The launch of every slot on the backup.
+    pub slots: BTreeMap<NodeSlot, SlotSelection>,
+}
+
+/// What a start verification proved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartReport {
+    /// The process serving each slot.
+    pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
+    /// The replica wire revision every slot logged at boot.
+    pub wire: u32,
+    /// The messages every canary served.
+    pub ledger: Ledger,
+}
+
+/// What a restore swapped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    /// Where each replaced data directory was kept.
+    pub superseded: BTreeMap<NodeSlot, PathBuf>,
+}
+
+/// The effect of one coordinated step.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CoordinatedEffect {
+    /// Read every canary through the running cluster.
+    SampleLedger,
+    /// Copy every stopped data directory and object-store root.
+    BackUpSet,
+    /// Boot isolated clones of the backup with the source and the target.
+    RehearseSet,
+    /// Run the storage preflight of the target on one stopped disk.
+    PreflightVolume {
+        /// The digest of the target executable.
+        executable: Digest,
+    },
+    /// Prove every started slot serves the selected build and the cutoff.
+    VerifySet {
+        /// The digest of the selected executable.
+        executable: Digest,
+    },
+    /// Swap the backup into place of every data directory.
+    RestoreSet {
+        /// The recovery point.
+        backup: Digest,
+    },
+}
+
+/// What a coordinated step produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CoordinatedOutcome {
+    /// The canaries before the stop, `None` when no node answered.
+    Sampled {
+        /// The messages.
+        ledger: Option<Ledger>,
+    },
+    /// The backup.
+    BackedUp(BackupRecord),
+    /// The rehearsal.
+    Rehearsed(RehearsalReport),
+    /// The target accepted the disk.
+    Preflighted {
+        /// The preflight report.
+        report: String,
+    },
+    /// The started set.
+    Verified(StartReport),
+    /// The swap.
+    Restored(RestoreOutcome),
+}
+
+/// How a run of the open plan ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Every step finished.
+    Completed(RestartReport),
+    /// Cancellation was applied and the source build runs again.
+    Cancelled(PlanGeneration),
+    /// The plan halted until the operator takes the named choice.
+    Halted(RecoveryRequired),
+}
+
+/// The end of a coordinated plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartReport {
+    /// The plan.
+    pub generation: PlanGeneration,
+    /// What it did.
+    pub kind: CoordinatedKind,
+    /// The selection every slot runs.
+    pub selection: SelectionEpoch,
+    /// What the started set proved.
+    pub verified: StartReport,
+    /// The recovery point the plan backed up or restored.
+    pub recovery_point: Digest,
+    /// Messages acknowledged after the cutoff that a restore discarded.
+    pub discarded: Vec<DiscardedWrite>,
+    /// Whether the later messages could be read before the restore stopped the cluster.
+    pub later_known: bool,
+}
+
+/// A coordinated plan that cannot proceed.
+#[derive(Debug, thiserror::Error)]
+pub enum RestartError {
+    /// The journal refused or failed.
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// The assessment inputs could not be encoded.
+    #[error(transparent)]
+    Assessment(#[from] AssessmentError),
+    /// A record could not be encoded.
+    #[error("cannot encode a record: {0}")]
+    Codec(#[from] serde_json::Error),
+    /// A file operation failed.
+    #[error("cannot use {path}: {source}")]
+    Io {
+        /// The path.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: io::Error,
+    },
+    /// No plan is open.
+    #[error("no coordinated plan is open")]
+    NoOpenPlan,
+    /// Another plan is open.
+    #[error("plan generation {0} is still open, resume or cancel it first")]
+    PlanOpen(u64),
+    /// The plan selected the target, so only repair forward or a restore remain.
+    #[error(
+        "plan generation {0} selected the target, so cancellation is refused: resume to repair forward or restore the backup"
+    )]
+    CancelAfterSelection(u64),
+    /// A restore stopped the cluster, so it can only be resumed.
+    #[error("plan generation {0} already stopped the cluster for its restore, resume it")]
+    CancelAfterStop(u64),
+    /// The plan is malformed.
+    #[error("the plan is invalid: {0}")]
+    InvalidPlan(&'static str),
+    /// No fresh request identity could be drawn.
+    #[error("cannot draw a request identity: {0}")]
+    Request(String),
+    /// A recovery record does not verify.
+    #[error("the recovery record {0} is torn or damaged")]
+    DamagedRecord(PathBuf),
+    /// A disk identity or selector failed.
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
+    /// The supervisor failed.
+    #[error(transparent)]
+    Supervisor(#[from] SupervisorError),
+    /// A staged copy failed.
+    #[error(transparent)]
+    Staging(#[from] StagingError),
+    /// A slot runs another executable than the plan's source.
+    #[error("{slot} runs process {pid} of another executable than the source build")]
+    ForeignBuild {
+        /// The slot.
+        slot: NodeSlot,
+        /// The process.
+        pid: u32,
+    },
+}
+
+/// The process, disk and cluster actions of a coordinated plan.
+///
+/// Every action is idempotent, so a step resumed after a crash repeats it.
+#[async_trait]
+pub trait RestartExecutor: Send {
+    /// Every process using the data directory of `slot`.
+    async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
+    /// Stop exactly `process`, gracefully first.
+    async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError>;
+    /// Read every canary through the running cluster.
+    async fn sample(&mut self, canaries: &[Canary]) -> Result<Ledger, ExecutorError>;
+    /// Copy every stopped tree of the plan into backup generation `generation`.
+    async fn back_up(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+    ) -> Result<BackupRecord, ExecutorError>;
+    /// Boot clones of `backup` with the source, which must serve `floor`, then
+    /// with the target, never touching the originals, and write the recovery record.
+    async fn rehearse(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+        backup: &BackupRecord,
+        floor: &Ledger,
+    ) -> Result<RehearsalReport, ExecutorError>;
+    /// Run the storage preflight of `build` on the stopped disk of `slot`.
+    async fn preflight(
+        &mut self,
+        slot: NodeSlot,
+        build: &PinnedBuild,
+    ) -> Result<String, ExecutorError>;
+    /// Bring every local selector in line with `selection`.
+    async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError>;
+    /// Start `slot` with `build` once its selector and disk match `selection`.
+    async fn start(
+        &mut self,
+        slot: NodeSlot,
+        build: &PinnedBuild,
+        selection: &Selection,
+    ) -> Result<ProcessIdentity, ExecutorError>;
+    /// Prove every slot of `processes` runs `build` and serves exactly `expected`.
+    async fn verify(
+        &mut self,
+        plan: &CoordinatedPlan,
+        build: &PinnedBuild,
+        processes: &BTreeMap<NodeSlot, ProcessIdentity>,
+        expected: &Ledger,
+    ) -> Result<StartReport, ExecutorError>;
+    /// Swap the backup of `recovery` into place of every data directory.
+    async fn restore(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+        recovery: &RecoveryRecord,
+    ) -> Result<RestoreOutcome, ExecutorError>;
+}
+
+/// The controller of coordinated restarts and restores over one journal.
+#[derive(Debug)]
+pub struct CoordinatedRestart<E> {
+    journal: ControlJournal<CoordinatedPlan>,
+    executor: E,
+    matrix: SupportMatrix,
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    sampled: bool,
+    later: Option<Ledger>,
+    stopped: BTreeSet<NodeSlot>,
+    backup: Option<BackupRecord>,
+    rehearsal: Option<RehearsalReport>,
+    preflighted: BTreeSet<NodeSlot>,
+    started: BTreeMap<NodeSlot, ProcessIdentity>,
+    verified: Option<StartReport>,
+    restored: bool,
+}
+
+enum Action {
+    Select(Selection),
+    Step {
+        slot: NodeSlot,
+        boot: Option<ProcessIdentity>,
+        effect: IntendedEffect,
+    },
+    Reassess(Digest),
+    Halt(RecoveryRequired),
+    Finish,
+    ApplyCancel,
+}
+
+impl<E: RestartExecutor> CoordinatedRestart<E> {
+    /// A controller over `journal` that acts through `executor` and assesses with `matrix`.
+    pub const fn new(
+        journal: ControlJournal<CoordinatedPlan>,
+        executor: E,
+        matrix: SupportMatrix,
+    ) -> Self {
+        Self {
+            journal,
+            executor,
+            matrix,
+        }
+    }
+
+    /// The journal.
+    #[must_use]
+    pub const fn journal(&self) -> &ControlJournal<CoordinatedPlan> {
+        &self.journal
+    }
+
+    /// The executor.
+    pub const fn executor_mut(&mut self) -> &mut E {
+        &mut self.executor
+    }
+
+    /// Hand back the journal and the executor.
+    #[must_use]
+    pub fn into_parts(self) -> (ControlJournal<CoordinatedPlan>, E) {
+        (self.journal, self.executor)
+    }
+
+    /// Accept `plan` under the assessment `digest`.
+    ///
+    /// # Errors
+    /// Returns [`RestartError::PlanOpen`] while another plan is open, or the journal failure.
+    pub fn accept(
+        &mut self,
+        digest: Digest,
+        plan: CoordinatedPlan,
+    ) -> Result<PlanGeneration, RestartError> {
+        if let Some(open) = self.journal.state().open_plan() {
+            return Err(RestartError::PlanOpen(open.generation.0));
+        }
+        if plan.slots.is_empty() {
+            return Err(RestartError::InvalidPlan("a plan names at least one slot"));
+        }
+        if plan.kind == CoordinatedKind::Restore && plan.recovery.is_none() {
+            return Err(RestartError::InvalidPlan("a restore names its backup"));
+        }
+        if let Some(record) = &plan.recovery
+            && (record.slots.len() != plan.slots.len()
+                || record.backup.slots.len() != plan.slots.len()
+                || plan.slots.iter().any(|(slot, planned)| {
+                    record.slots.get(slot).is_none_or(|choice| {
+                        choice.data_directory != planned.data_directory
+                            || choice.root != planned.root
+                    }) || record
+                        .backup
+                        .slots
+                        .get(slot)
+                        .is_none_or(|copy| copy.source != planned.data_directory)
+                }))
+        {
+            return Err(RestartError::InvalidPlan(
+                "the recovery record does not match the planned disks",
+            ));
+        }
+        let generation = self.journal.accept_plan(digest, plan)?;
+        tracing::info!(
+            generation = generation.0,
+            "Coordinated plan {generation} was accepted."
+        );
+        Ok(generation)
+    }
+
+    /// Stop dispatching the open plan and return to the source build.
+    ///
+    /// # Errors
+    /// Returns [`RestartError::CancelAfterSelection`] once the target is
+    /// selected, [`RestartError::CancelAfterStop`] once a restore stopped the
+    /// cluster, or the journal failure.
+    pub fn cancel(&mut self) -> Result<PlanGeneration, RestartError> {
+        let state = self.journal.state();
+        let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?;
+        let generation = plan.generation;
+        let progress = Progress::of(plan);
+        if target_selected(state.selection.as_ref(), plan) {
+            return Err(RestartError::CancelAfterSelection(generation.0));
+        }
+        if plan.plan.kind == CoordinatedKind::Restore && !progress.stopped.is_empty() {
+            return Err(RestartError::CancelAfterStop(generation.0));
+        }
+        let (requested, halted) = (plan.cancel_requested, plan.recovery.is_some());
+        if !requested {
+            let _: RecordSequence = self
+                .journal
+                .append(JournalEntry::CancelRequested { generation })?;
+        }
+        if halted {
+            let _: RecordSequence = self
+                .journal
+                .append(JournalEntry::RecoveryCleared { generation })?;
+        }
+        Ok(generation)
+    }
+
+    /// Clear the halt of the open plan after the operator took its recovery choice.
+    ///
+    /// # Errors
+    /// Returns [`RestartError::NoOpenPlan`] or the journal failure.
+    pub fn resume(&mut self) -> Result<(), RestartError> {
+        let plan = self
+            .journal
+            .state()
+            .open_plan()
+            .ok_or(RestartError::NoOpenPlan)?;
+        if plan.recovery.is_some() {
+            let generation = plan.generation;
+            let _: RecordSequence = self
+                .journal
+                .append(JournalEntry::RecoveryCleared { generation })?;
+        }
+        Ok(())
+    }
+
+    /// Drive the open plan until it ends or halts.
+    ///
+    /// # Errors
+    /// Returns [`RestartError::NoOpenPlan`] or a journal failure. Executor
+    /// failures halt the plan instead.
+    pub async fn run(&mut self) -> Result<RunOutcome, RestartError> {
+        loop {
+            let state = self.journal.state();
+            let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?.clone();
+            if let Some(recovery) = &plan.recovery {
+                return Ok(RunOutcome::Halted(recovery.clone()));
+            }
+            if let Some(intent) = plan.outstanding().cloned() {
+                self.settle(&plan, &intent).await?;
+                continue;
+            }
+            let selection = state.selection.clone();
+            let assessed = state.assessment;
+            match self.next_action(&plan, selection.as_ref(), assessed)? {
+                Action::Select(selection) => self.select(plan.generation, selection)?,
+                Action::Step { slot, boot, effect } => {
+                    if let IntendedEffect::StartProcess { .. } = effect
+                        && !self.reconcile(&plan, selection.as_ref()).await?
+                    {
+                        continue;
+                    }
+                    self.intend(&plan, slot, boot.as_ref(), effect)?;
+                }
+                Action::Reassess(digest) => {
+                    let _: RecordSequence =
+                        self.journal.append(JournalEntry::Assessed { digest })?;
+                }
+                Action::Halt(recovery) => self.halt(plan.generation, recovery)?,
+                Action::Finish => {
+                    let report = report(&plan, selection.as_ref())?;
+                    let generation = plan.generation;
+                    let _: RecordSequence = self
+                        .journal
+                        .append(JournalEntry::PlanCompleted { generation })?;
+                    tracing::info!(
+                        generation = generation.0,
+                        "Coordinated plan {generation} completed on selection epoch {}.",
+                        report.selection.0
+                    );
+                    return Ok(RunOutcome::Completed(report));
+                }
+                Action::ApplyCancel => {
+                    let generation = plan.generation;
+                    let _: RecordSequence = self
+                        .journal
+                        .append(JournalEntry::CancellationApplied { generation })?;
+                    tracing::warn!(
+                        generation = generation.0,
+                        "Coordinated plan {generation} was cancelled and the source build runs."
+                    );
+                    return Ok(RunOutcome::Cancelled(generation));
+                }
+            }
+        }
+    }
+
+    fn next_action(
+        &self,
+        plan: &PlanState<CoordinatedPlan>,
+        selection: Option<&Selection>,
+        assessed: Option<Digest>,
+    ) -> Result<Action, RestartError> {
+        let progress = Progress::of(plan);
+        let coordinated = &plan.plan;
+        let lowest = *coordinated
+            .slots
+            .keys()
+            .next()
+            .ok_or(RestartError::InvalidPlan("a plan names at least one slot"))?;
+        let set_step = |effect| Action::Step {
+            slot: lowest,
+            boot: None,
+            effect: IntendedEffect::Coordinated(effect),
+        };
+        let baseline = baseline_selection(plan, selection);
+        if plan.cancel_requested {
+            return Ok(cancel_action(plan, &progress, selection, &baseline));
+        }
+        if coordinated.kind == CoordinatedKind::Restart
+            && !progress.sampled
+            && !selection.is_some_and(|current| current.same_choice(&baseline))
+        {
+            return Ok(Action::Select(baseline));
+        }
+        if !progress.sampled {
+            return Ok(set_step(CoordinatedEffect::SampleLedger));
+        }
+        if let Some((slot, process)) = coordinated
+            .slots
+            .iter()
+            .filter(|(slot, _)| !progress.stopped.contains(slot))
+            .find_map(|(slot, planned)| planned.process.map(|process| (*slot, process)))
+        {
+            return Ok(Action::Step {
+                slot,
+                boot: Some(process),
+                effect: IntendedEffect::StopProcess,
+            });
+        }
+        let target = match coordinated.kind {
+            CoordinatedKind::Restart => {
+                let Some(backup) = &progress.backup else {
+                    return Ok(set_step(CoordinatedEffect::BackUpSet));
+                };
+                let Some(rehearsal) = &progress.rehearsal else {
+                    return Ok(set_step(CoordinatedEffect::RehearseSet));
+                };
+                if let Some(action) = self.reassess(plan, backup, rehearsal, assessed)? {
+                    return Ok(action);
+                }
+                if let Some(slot) = coordinated
+                    .slots
+                    .keys()
+                    .find(|slot| !progress.preflighted.contains(slot))
+                {
+                    return Ok(Action::Step {
+                        slot: *slot,
+                        boot: None,
+                        effect: IntendedEffect::Coordinated(CoordinatedEffect::PreflightVolume {
+                            executable: coordinated.target.digest,
+                        }),
+                    });
+                }
+                forward_selection(plan, selection, &coordinated.target)
+            }
+            CoordinatedKind::Restore => {
+                let recovery = coordinated
+                    .recovery
+                    .as_ref()
+                    .ok_or(RestartError::InvalidPlan("a restore names its backup"))?;
+                if !progress.restored {
+                    return Ok(set_step(CoordinatedEffect::RestoreSet {
+                        backup: recovery.backup.recovery_point,
+                    }));
+                }
+                restored_selection(plan, selection, recovery)
+            }
+        };
+        if !selection
+            .is_some_and(|current| current.plan == plan.generation && current.same_choice(&target))
+        {
+            return Ok(Action::Select(target));
+        }
+        if let Some(slot) = coordinated
+            .slots
+            .keys()
+            .find(|slot| !progress.started.contains_key(slot))
+        {
+            return Ok(Action::Step {
+                slot: *slot,
+                boot: None,
+                effect: IntendedEffect::StartProcess {
+                    executable: coordinated.target.digest,
+                },
+            });
+        }
+        if progress.verified.is_none() {
+            return Ok(set_step(CoordinatedEffect::VerifySet {
+                executable: coordinated.target.digest,
+            }));
+        }
+        Ok(Action::Finish)
+    }
+
+    fn reassess(
+        &self,
+        plan: &PlanState<CoordinatedPlan>,
+        backup: &BackupRecord,
+        rehearsal: &RehearsalReport,
+        assessed: Option<Digest>,
+    ) -> Result<Option<Action>, RestartError> {
+        let Some(inputs) = &plan.plan.assessment else {
+            return Ok(None);
+        };
+        let mut observation = inputs.observation.clone();
+        observation.recovery_point = Some(RecoveryPoint {
+            label: backup.recovery_point.to_string(),
+            metadata: rehearsal.metadata,
+            slots: backup.slots.keys().copied().collect(),
+        });
+        let assessment = assess(&self.matrix, &inputs.request, &observation, &inputs.control)?;
+        if !assessment.is_executable() {
+            return Ok(Some(Action::Halt(RecoveryRequired {
+                slot: None,
+                cause: RecoveryCause::BackupFailed,
+                choice: RecoveryChoice::FixThenResumeOrCancel,
+                detail: format!(
+                    "the assessment with the backup is not executable: {}",
+                    assessment.explain()
+                ),
+            })));
+        }
+        Ok((assessed != Some(assessment.digest)).then_some(Action::Reassess(assessment.digest)))
+    }
+
+    async fn settle(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        intent: &StepIntent,
+    ) -> Result<(), RestartError> {
+        let slot = intent.target.slot;
+        let coordinated = &plan.plan;
+        let restore = coordinated.kind == CoordinatedKind::Restore;
+        let withheld = match intent.effect {
+            IntendedEffect::Coordinated(effect) => plan.cancel_requested && effect.is_disruptive(),
+            IntendedEffect::OpenMaintenance
+            | IntendedEffect::StopProcess
+            | IntendedEffect::StartProcess { .. }
+            | IntendedEffect::AwaitRejoin
+            | IntendedEffect::CloseMaintenance => false,
+        };
+        let outcome = match intent.effect {
+            IntendedEffect::Coordinated(_) if withheld => Ok(StepOutcome::Withheld {
+                reason: WithheldReason::Refused,
+                detail: "the plan was cancelled before the step took effect".to_owned(),
+            }),
+            IntendedEffect::StopProcess => {
+                let process = coordinated
+                    .slots
+                    .get(&slot)
+                    .and_then(|planned| planned.process)
+                    .ok_or(RestartError::InvalidPlan("a stop names a planned process"))?;
+                self.settle_stop(&process).await
+            }
+            IntendedEffect::StartProcess { executable } => {
+                let build = if executable == coordinated.target.digest && !plan.cancel_requested {
+                    &coordinated.target
+                } else {
+                    &coordinated.source
+                };
+                let selection = self
+                    .journal
+                    .state()
+                    .selection
+                    .clone()
+                    .ok_or(RestartError::InvalidPlan("a start follows a selection"))?;
+                self.settle_start(slot, build, &selection, restore || !plan.cancel_requested)
+                    .await
+            }
+            IntendedEffect::Coordinated(effect) => {
+                self.settle_coordinated(plan, slot, effect).await
+            }
+            IntendedEffect::OpenMaintenance
+            | IntendedEffect::AwaitRejoin
+            | IntendedEffect::CloseMaintenance => {
+                return Err(RestartError::InvalidPlan(
+                    "a coordinated plan holds a rolling step",
+                ));
+            }
+        };
+        let generation = plan.generation;
+        match outcome {
+            Ok(outcome) => {
+                let _: RecordSequence = self.journal.append(JournalEntry::StepFinished {
+                    generation,
+                    step: intent.step,
+                    outcome,
+                })?;
+                Ok(())
+            }
+            Err(recovery) => self.halt(generation, recovery),
+        }
+    }
+
+    async fn settle_stop(
+        &mut self,
+        process: &ProcessIdentity,
+    ) -> Result<StepOutcome, RecoveryRequired> {
+        let slot = process.slot;
+        let occupants = self
+            .executor
+            .occupants(slot)
+            .await
+            .map_err(|error| stop_failed(slot, &error))?;
+        if !occupants
+            .iter()
+            .any(|occupant| occupant.boot == process.boot)
+        {
+            if let Some(foreign) = occupants.first() {
+                return Err(RecoveryRequired {
+                    slot: Some(slot),
+                    cause: RecoveryCause::ForeignOccupant,
+                    choice: RecoveryChoice::RemoveForeignProcessThenResume,
+                    detail: format!("process {} uses the data directory", foreign.pid.0),
+                });
+            }
+            return Ok(StepOutcome::Stopped {
+                forced: false,
+                reconciled: true,
+            });
+        }
+        let report = self
+            .executor
+            .stop(process)
+            .await
+            .map_err(|error| stop_failed(slot, &error))?;
+        tracing::info!(
+            slot = slot.0,
+            pid = process.pid.0,
+            "Process {} of {slot} stopped for the coordinated plan.",
+            process.pid.0
+        );
+        Ok(StepOutcome::Stopped {
+            forced: report.forced,
+            reconciled: false,
+        })
+    }
+
+    async fn settle_start(
+        &mut self,
+        slot: NodeSlot,
+        build: &PinnedBuild,
+        selection: &Selection,
+        forward: bool,
+    ) -> Result<StepOutcome, RecoveryRequired> {
+        let failed = |detail: String| RecoveryRequired {
+            slot: Some(slot),
+            cause: RecoveryCause::TargetStartFailed,
+            choice: if forward {
+                RecoveryChoice::RepairForwardOrCoordinatedRestore
+            } else {
+                RecoveryChoice::FixThenResume
+            },
+            detail,
+        };
+        let occupants = self
+            .executor
+            .occupants(slot)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if let Some(running) = occupants
+            .iter()
+            .find(|occupant| occupant.executable == build.digest)
+        {
+            return Ok(StepOutcome::Started {
+                process: *running,
+                reconciled: true,
+            });
+        }
+        if let Some(foreign) = occupants.first() {
+            return Err(RecoveryRequired {
+                slot: Some(slot),
+                cause: RecoveryCause::ForeignOccupant,
+                choice: RecoveryChoice::RemoveForeignProcessThenResume,
+                detail: format!("process {} uses the data directory", foreign.pid.0),
+            });
+        }
+        let process = self
+            .executor
+            .start(slot, build, selection)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        tracing::info!(
+            slot = slot.0,
+            pid = process.pid.0,
+            "{slot} started process {} with build {}.",
+            process.pid.0,
+            build.digest
+        );
+        Ok(StepOutcome::Started {
+            process,
+            reconciled: false,
+        })
+    }
+
+    async fn settle_coordinated(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        slot: NodeSlot,
+        effect: CoordinatedEffect,
+    ) -> Result<StepOutcome, RecoveryRequired> {
+        let coordinated = &plan.plan;
+        let generation = plan.generation;
+        let progress = Progress::of(plan);
+        let outcome = match effect {
+            CoordinatedEffect::SampleLedger => self.sample(coordinated).await?,
+            CoordinatedEffect::BackUpSet => self
+                .executor
+                .back_up(coordinated, generation)
+                .await
+                .map(CoordinatedOutcome::BackedUp)
+                .map_err(|error| {
+                    set_halt(
+                        RecoveryCause::BackupFailed,
+                        RecoveryChoice::FixThenResumeOrCancel,
+                        error.to_string(),
+                    )
+                })?,
+            CoordinatedEffect::RehearseSet => self.rehearse(plan, &progress).await?,
+            CoordinatedEffect::PreflightVolume { .. } => self
+                .executor
+                .preflight(slot, &coordinated.target)
+                .await
+                .map(|report| CoordinatedOutcome::Preflighted { report })
+                .map_err(|error| RecoveryRequired {
+                    slot: Some(slot),
+                    cause: RecoveryCause::PreflightRefused,
+                    choice: RecoveryChoice::FixThenResumeOrCancel,
+                    detail: error.to_string(),
+                })?,
+            CoordinatedEffect::VerifySet { .. } => self.verify(plan, &progress).await?,
+            CoordinatedEffect::RestoreSet { .. } => self.restore(plan).await?,
+        };
+        Ok(StepOutcome::Coordinated(outcome))
+    }
+
+    async fn sample(
+        &mut self,
+        coordinated: &CoordinatedPlan,
+    ) -> Result<CoordinatedOutcome, RecoveryRequired> {
+        match self.executor.sample(&coordinated.canaries).await {
+            Ok(ledger) => Ok(CoordinatedOutcome::Sampled {
+                ledger: Some(ledger),
+            }),
+            Err(error) if coordinated.kind == CoordinatedKind::Restart => Err(set_halt(
+                RecoveryCause::ClusterUnreachable,
+                RecoveryChoice::FixThenResumeOrCancel,
+                format!("the canaries could not be read before the stop: {error}"),
+            )),
+            Err(error) => {
+                tracing::warn!("The later messages could not be read before the restore: {error}");
+                Ok(CoordinatedOutcome::Sampled { ledger: None })
+            }
+        }
+    }
+
+    async fn rehearse(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        progress: &Progress,
+    ) -> Result<CoordinatedOutcome, RecoveryRequired> {
+        let failed = |detail: String| {
+            set_halt(
+                RecoveryCause::RehearsalFailed,
+                RecoveryChoice::FixThenResumeOrCancel,
+                detail,
+            )
+        };
+        let backup = progress
+            .backup
+            .as_ref()
+            .ok_or_else(|| failed("a rehearsal follows the backup".to_owned()))?;
+        let floor = progress.later.clone().unwrap_or_default();
+        let report = self
+            .executor
+            .rehearse(&plan.plan, plan.generation, backup, &floor)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if !report.cutoff.covers(&floor) {
+            return Err(failed(
+                "the backup misses messages acknowledged before the stop".to_owned(),
+            ));
+        }
+        Ok(CoordinatedOutcome::Rehearsed(report))
+    }
+
+    async fn verify(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        progress: &Progress,
+    ) -> Result<CoordinatedOutcome, RecoveryRequired> {
+        let coordinated = &plan.plan;
+        let restart = coordinated.kind == CoordinatedKind::Restart;
+        let failed = |detail: String| {
+            set_halt(
+                RecoveryCause::VerificationFailed,
+                if restart {
+                    RecoveryChoice::RepairForwardOrCoordinatedRestore
+                } else {
+                    RecoveryChoice::FixThenResume
+                },
+                detail,
+            )
+        };
+        let expected = match (&coordinated.recovery, &progress.rehearsal) {
+            (Some(recovery), _) if !restart => recovery.cutoff.clone(),
+            (_, Some(rehearsal)) => rehearsal.cutoff.clone(),
+            (Some(_) | None, None) => {
+                return Err(failed("a verification follows a known cutoff".to_owned()));
+            }
+        };
+        self.executor
+            .verify(
+                coordinated,
+                &coordinated.target,
+                &progress.started,
+                &expected,
+            )
+            .await
+            .map(CoordinatedOutcome::Verified)
+            .map_err(|error| failed(error.to_string()))
+    }
+
+    async fn restore(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+    ) -> Result<CoordinatedOutcome, RecoveryRequired> {
+        let coordinated = &plan.plan;
+        let failed = |detail: String| {
+            set_halt(
+                RecoveryCause::RestoreFailed,
+                RecoveryChoice::FixThenResume,
+                detail,
+            )
+        };
+        let recovery = coordinated
+            .recovery
+            .as_ref()
+            .ok_or_else(|| failed("a restore names its backup".to_owned()))?;
+        for slot in coordinated.slots.keys() {
+            let occupants = self
+                .executor
+                .occupants(*slot)
+                .await
+                .map_err(|error| stop_failed(*slot, &error))?;
+            if let Some(occupant) = occupants.first() {
+                return Err(RecoveryRequired {
+                    slot: Some(*slot),
+                    cause: RecoveryCause::ForeignOccupant,
+                    choice: RecoveryChoice::RemoveForeignProcessThenResume,
+                    detail: format!(
+                        "process {} uses the data directory, a restore needs every slot stopped",
+                        occupant.pid.0
+                    ),
+                });
+            }
+        }
+        self.executor
+            .restore(coordinated, plan.generation, recovery)
+            .await
+            .map(CoordinatedOutcome::Restored)
+            .map_err(|error| failed(error.to_string()))
+    }
+
+    async fn reconcile(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        selection: Option<&Selection>,
+    ) -> Result<bool, RestartError> {
+        let Some(selection) = selection else {
+            return Err(RestartError::InvalidPlan("a start follows a selection"));
+        };
+        match self.executor.reconcile(selection).await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                self.halt(
+                    plan.generation,
+                    RecoveryRequired {
+                        slot: None,
+                        cause: RecoveryCause::SelectionUnresolved,
+                        choice: RecoveryChoice::ReconcileSelectionThenResume,
+                        detail: error.to_string(),
+                    },
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn select(
+        &mut self,
+        generation: PlanGeneration,
+        selection: Selection,
+    ) -> Result<(), RestartError> {
+        tracing::info!(
+            generation = generation.0,
+            epoch = selection.epoch.0,
+            "Selection epoch {} chooses build {} on {} disks.",
+            selection.epoch.0,
+            selection.build,
+            selection.disks
+        );
+        let _: RecordSequence = self.journal.append(JournalEntry::Selected {
+            generation,
+            selection,
+        })?;
+        Ok(())
+    }
+
+    fn intend(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+        slot: NodeSlot,
+        boot: Option<&ProcessIdentity>,
+        effect: IntendedEffect,
+    ) -> Result<(), RestartError> {
+        let disk = plan
+            .plan
+            .slots
+            .get(&slot)
+            .map(|planned| planned.root.disk)
+            .ok_or(RestartError::InvalidPlan("a step names a planned slot"))?;
+        let request =
+            RequestKey::generate().map_err(|error| RestartError::Request(error.to_string()))?;
+        let _: RecordSequence = self.journal.append(JournalEntry::StepIntended(StepIntent {
+            generation: plan.generation,
+            step: plan.next_step(),
+            request,
+            expected: ExpectedPrior::default(),
+            target: StepTarget {
+                slot,
+                disk,
+                boot: boot.map(|process| process.boot),
+            },
+            effect,
+        }))?;
+        Ok(())
+    }
+
+    fn halt(
+        &mut self,
+        generation: PlanGeneration,
+        recovery: RecoveryRequired,
+    ) -> Result<(), RestartError> {
+        tracing::error!(
+            generation = generation.0,
+            "Coordinated plan {generation} halted: {recovery}"
+        );
+        let _: RecordSequence = self.journal.append(JournalEntry::RecoveryRequired {
+            generation,
+            recovery,
+        })?;
+        Ok(())
+    }
+}
+
+impl Progress {
+    fn of(plan: &PlanState<CoordinatedPlan>) -> Self {
+        let mut progress = Self::default();
+        for step in &plan.steps {
+            let slot = step.intent.target.slot;
+            match &step.outcome {
+                Some(StepOutcome::Stopped { .. }) => {
+                    let _: bool = progress.stopped.insert(slot);
+                    let _: Option<ProcessIdentity> = progress.started.remove(&slot);
+                }
+                Some(StepOutcome::Started { process, .. }) => {
+                    let _: Option<ProcessIdentity> = progress.started.insert(slot, *process);
+                }
+                Some(StepOutcome::Coordinated(outcome)) => match outcome {
+                    CoordinatedOutcome::Sampled { ledger } => {
+                        progress.sampled = true;
+                        progress.later.clone_from(ledger);
+                    }
+                    CoordinatedOutcome::BackedUp(record) => progress.backup = Some(record.clone()),
+                    CoordinatedOutcome::Rehearsed(report) => {
+                        progress.rehearsal = Some(report.clone());
+                    }
+                    CoordinatedOutcome::Preflighted { .. } => {
+                        let _: bool = progress.preflighted.insert(slot);
+                    }
+                    CoordinatedOutcome::Verified(report) => {
+                        progress.verified = Some(report.clone());
+                    }
+                    CoordinatedOutcome::Restored(_) => progress.restored = true,
+                },
+                Some(
+                    StepOutcome::MaintenanceOpened { .. }
+                    | StepOutcome::Rejoined { .. }
+                    | StepOutcome::MaintenanceClosed { .. }
+                    | StepOutcome::Withheld { .. },
+                )
+                | None => {}
+            }
+        }
+        progress
+    }
+}
+
+impl Ledger {
+    /// Whether every message of `earlier` is here at the same offset with the same digest.
+    #[must_use]
+    pub fn covers(&self, earlier: &Self) -> bool {
+        earlier.partitions.iter().all(|before| {
+            self.partition(&before.canary).is_some_and(|now| {
+                before
+                    .entries
+                    .iter()
+                    .all(|entry| now.entries.contains(entry))
+            })
+        })
+    }
+
+    /// The messages here that `cutoff` does not hold.
+    #[must_use]
+    pub fn beyond(&self, cutoff: &Self) -> Vec<DiscardedWrite> {
+        self.partitions
+            .iter()
+            .flat_map(|later| {
+                let kept = cutoff.partition(&later.canary);
+                later
+                    .entries
+                    .iter()
+                    .filter(move |entry| !kept.is_some_and(|kept| kept.entries.contains(entry)))
+                    .map(|entry| DiscardedWrite {
+                        canary: later.canary.clone(),
+                        entry: *entry,
+                    })
+            })
+            .collect()
+    }
+
+    fn partition(&self, canary: &Canary) -> Option<&CanaryLedger> {
+        self.partitions
+            .iter()
+            .find(|partition| partition.canary == *canary)
+    }
+}
+
+impl CoordinatedEffect {
+    /// Whether the effect moves the plan forward, so a cancelled plan never dispatches it.
+    #[must_use]
+    pub const fn is_disruptive(self) -> bool {
+        match self {
+            Self::SampleLedger
+            | Self::BackUpSet
+            | Self::RehearseSet
+            | Self::PreflightVolume { .. }
+            | Self::RestoreSet { .. } => true,
+            Self::VerifySet { .. } => false,
+        }
+    }
+}
+
+impl CoordinatedOutcome {
+    /// Whether this outcome answers `effect`.
+    #[must_use]
+    pub const fn answers(&self, effect: CoordinatedEffect) -> bool {
+        matches!(
+            (self, effect),
+            (Self::Sampled { .. }, CoordinatedEffect::SampleLedger)
+                | (Self::BackedUp(_), CoordinatedEffect::BackUpSet)
+                | (Self::Rehearsed(_), CoordinatedEffect::RehearseSet)
+                | (
+                    Self::Preflighted { .. },
+                    CoordinatedEffect::PreflightVolume { .. }
+                )
+                | (Self::Verified(_), CoordinatedEffect::VerifySet { .. })
+                | (Self::Restored(_), CoordinatedEffect::RestoreSet { .. })
+        )
+    }
+}
+
+impl RecoveryRecord {
+    /// Read the record at `path`.
+    ///
+    /// # Errors
+    /// Returns [`RestartError::DamagedRecord`] when it is torn or damaged.
+    pub fn load(path: &Path) -> Result<Self, RestartError> {
+        let bytes = fs::read(path).map_err(|source| RestartError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        single_frame(&bytes)
+            .and_then(|payload| serde_json::from_slice(payload).ok())
+            .ok_or_else(|| RestartError::DamagedRecord(path.to_path_buf()))
+    }
+
+    /// Write the record to `path` by a synchronized rename.
+    ///
+    /// # Errors
+    /// Returns the write failure.
+    pub fn store(&self, path: &Path) -> Result<(), RestartError> {
+        let io_error = |source| RestartError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let frame = encode_frame(&serde_json::to_vec(self)?)
+            .map_err(|error| io_error(io::Error::other(error.to_string())))?;
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)
+            .map_err(io_error)?;
+        file.write_all(&frame).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        fs::rename(&temporary, path).map_err(io_error)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(io_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for Canary {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.splitn(3, '/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(stream), Some(topic), Some(partition))
+                if !stream.is_empty() && !topic.is_empty() =>
+            {
+                Ok(Self {
+                    stream: stream.to_owned(),
+                    topic: topic.to_owned(),
+                    partition: partition
+                        .parse()
+                        .map_err(|_| format!("the partition of {text} is no number"))?,
+                })
+            }
+            _ => Err(format!("{text} is not stream/topic/partition")),
+        }
+    }
+}
+
+impl fmt::Display for Canary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}/{}/{}",
+            self.stream, self.topic, self.partition
+        )
+    }
+}
+
+/// The recovery record of backup generation `generation` below `root`.
+#[must_use]
+pub fn recovery_record_path(root: &Path, generation: PlanGeneration) -> PathBuf {
+    root.join(format!("g{}{RECOVERY_SUFFIX}", generation.0))
+}
+
+/// The digest of every manifest of a backup, in slot order then object-store order.
+#[must_use]
+pub fn recovery_point(
+    slots: &BTreeMap<NodeSlot, BackupCopy>,
+    object_stores: &[BackupCopy],
+) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    for (slot, copy) in slots {
+        let _: &mut blake3::Hasher = hasher.update(&[slot.0]);
+        let _: &mut blake3::Hasher = hasher.update(&copy.manifest.0);
+    }
+    for copy in object_stores {
+        let _: &mut blake3::Hasher = hasher.update(&copy.manifest.0);
+    }
+    Digest(*hasher.finalize().as_bytes())
+}
+
+/// The selection the running set has: the source build on the disks the newest selection named.
+fn baseline_selection(plan: &PlanState<CoordinatedPlan>, current: Option<&Selection>) -> Selection {
+    let coordinated = &plan.plan;
+    Selection {
+        epoch: next_epoch(current),
+        plan: plan.generation,
+        disks: current.map_or(DiskSet::Original, |current| current.disks),
+        build: coordinated.source.digest,
+        slots: coordinated
+            .slots
+            .iter()
+            .map(|(slot, planned)| {
+                (
+                    *slot,
+                    SlotSelection {
+                        data_directory: planned.data_directory.clone(),
+                        root: planned.root,
+                        configuration: planned.source_configuration,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn forward_selection(
+    plan: &PlanState<CoordinatedPlan>,
+    current: Option<&Selection>,
+    target: &PinnedBuild,
+) -> Selection {
+    Selection {
+        epoch: next_epoch(current),
+        plan: plan.generation,
+        disks: current.map_or(DiskSet::Original, |current| current.disks),
+        build: target.digest,
+        slots: plan
+            .plan
+            .slots
+            .iter()
+            .map(|(slot, planned)| {
+                (
+                    *slot,
+                    SlotSelection {
+                        data_directory: planned.data_directory.clone(),
+                        root: planned.root,
+                        configuration: planned.target_configuration,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn restored_selection(
+    plan: &PlanState<CoordinatedPlan>,
+    current: Option<&Selection>,
+    recovery: &RecoveryRecord,
+) -> Selection {
+    Selection {
+        epoch: next_epoch(current),
+        plan: plan.generation,
+        disks: DiskSet::Restored {
+            backup: recovery.backup.recovery_point,
+        },
+        build: recovery.build.digest,
+        slots: recovery.slots.clone(),
+    }
+}
+
+fn next_epoch(current: Option<&Selection>) -> SelectionEpoch {
+    SelectionEpoch(current.map_or(1, |current| current.epoch.0.saturating_add(1)))
+}
+
+/// Whether this restart recorded a target choice that differs from the source it could return to.
+fn target_selected(selection: Option<&Selection>, plan: &PlanState<CoordinatedPlan>) -> bool {
+    selection.is_some_and(|current| {
+        current.plan == plan.generation
+            && current.same_choice(&forward_selection(plan, selection, &plan.plan.target))
+            && !current.same_choice(&baseline_selection(plan, selection))
+    })
+}
+
+/// A cancelled restart starts the source again on every slot it stopped, under the baseline.
+fn cancel_action(
+    plan: &PlanState<CoordinatedPlan>,
+    progress: &Progress,
+    selection: Option<&Selection>,
+    baseline: &Selection,
+) -> Action {
+    let pending: Vec<NodeSlot> = progress
+        .stopped
+        .iter()
+        .filter(|slot| !progress.started.contains_key(slot))
+        .copied()
+        .collect();
+    let Some(slot) = pending.first() else {
+        return Action::ApplyCancel;
+    };
+    if !selection.is_some_and(|current| current.same_choice(baseline)) {
+        return Action::Halt(RecoveryRequired {
+            slot: None,
+            cause: RecoveryCause::SelectionUnresolved,
+            choice: RecoveryChoice::ReconcileSelectionThenResume,
+            detail: "the newest selection is not the source the cancelled plan returns to"
+                .to_owned(),
+        });
+    }
+    Action::Step {
+        slot: *slot,
+        boot: None,
+        effect: IntendedEffect::StartProcess {
+            executable: plan.plan.source.digest,
+        },
+    }
+}
+
+fn report(
+    plan: &PlanState<CoordinatedPlan>,
+    selection: Option<&Selection>,
+) -> Result<RestartReport, RestartError> {
+    let progress = Progress::of(plan);
+    let verified = progress
+        .verified
+        .ok_or(RestartError::InvalidPlan("a plan ends verified"))?;
+    let selection = selection
+        .map(|selection| selection.epoch)
+        .ok_or(RestartError::InvalidPlan("a plan ends selected"))?;
+    let (recovery_point, cutoff) =
+        match (&plan.plan.recovery, &progress.backup, &progress.rehearsal) {
+            (Some(recovery), _, _) if plan.plan.kind == CoordinatedKind::Restore => {
+                (recovery.backup.recovery_point, recovery.cutoff.clone())
+            }
+            (_, Some(backup), Some(rehearsal)) => (backup.recovery_point, rehearsal.cutoff.clone()),
+            (Some(_) | None, _, _) => {
+                return Err(RestartError::InvalidPlan("a plan ends backed up"));
+            }
+        };
+    let later = progress.later;
+    let discarded = match (&later, plan.plan.kind) {
+        (Some(later), CoordinatedKind::Restore) => later.beyond(&cutoff),
+        (Some(_) | None, CoordinatedKind::Restart | CoordinatedKind::Restore) => Vec::new(),
+    };
+    Ok(RestartReport {
+        generation: plan.generation,
+        kind: plan.plan.kind,
+        selection,
+        verified,
+        recovery_point,
+        discarded,
+        later_known: later.is_some(),
+    })
+}
+
+fn stop_failed(slot: NodeSlot, error: &ExecutorError) -> RecoveryRequired {
+    RecoveryRequired {
+        slot: Some(slot),
+        cause: RecoveryCause::StopNotSafe,
+        choice: RecoveryChoice::FixThenResume,
+        detail: error.to_string(),
+    }
+}
+
+const fn set_halt(
+    cause: RecoveryCause,
+    choice: RecoveryChoice,
+    detail: String,
+) -> RecoveryRequired {
+    RecoveryRequired {
+        slot: None,
+        cause,
+        choice,
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod tests;

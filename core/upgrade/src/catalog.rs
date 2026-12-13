@@ -51,6 +51,10 @@ pub const STOPPED_REVISION_10_EVIDENCE: &str =
     "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
+/// The test that restarts three voters of one build together through the supervisor.
+pub const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify";
+/// The test that restarts revision 15 voters onto 16 together and restores the 15 backup.
+pub const COORDINATED_RESTORE_EVIDENCE: &str = "upgrade::restart::given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup";
 
 /// The candidate build as this source tree defines it.
 ///
@@ -129,6 +133,14 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             WireRevision(10) => (Some(12), &[STOPPED_REVISION_10_EVIDENCE]),
             WireRevision(12) => (Some(13), &[]),
             WireRevision(13) => (Some(14), &[]),
+            WireRevision(15) => (
+                Some(16),
+                &[
+                    STOPPED_CHAIN_EVIDENCE,
+                    STOPPED_VOTERS_EVIDENCE,
+                    COORDINATED_RESTORE_EVIDENCE,
+                ],
+            ),
             WireRevision(14..=16) => (
                 Some(from.wire.0 + 1),
                 &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
@@ -162,9 +174,15 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             ));
         }
     }
+    steps.push(coordinated_restart(
+        candidate_key.clone(),
+        candidate_key.clone(),
+        CANDIDATE_ACTIVATION_LEVEL.0,
+        &[SAME_BUILD_RESTART_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
+    ));
     steps.push(MigrationStep {
         from: candidate_key.clone(),
-        to: candidate_key.clone(),
+        to: candidate_key,
         mode: StepMode::Rolling,
         conditions: StepConditions {
             requires_replica_auth: false,
@@ -176,12 +194,6 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             evidence: vec![SAME_BUILD_ROLL_EVIDENCE.to_owned()],
         },
     });
-    steps.push(coordinated_restart(
-        candidate_key.clone(),
-        candidate_key,
-        1,
-        &[STOPPED_VOTERS_EVIDENCE],
-    ));
     let mut identities = historical;
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);

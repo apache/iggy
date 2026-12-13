@@ -1,0 +1,912 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use crate::ids::{BootIdentity, DiskIncarnation};
+use crate::selection::Contradiction;
+use crate::staging::{self, StagingRequest};
+use crate::supervisor::{ExecutorRefusal, KernelBoot, ProcessId, StartTicks};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+const SLOTS: u8 = 3;
+const CLUSTER: u128 = 7;
+
+#[test]
+fn given_an_installed_restore_when_retrying_should_finish_the_directory_update() {
+    let root = TempDir::new().expect("restore");
+    let source = root.path().join("source");
+    fs::create_dir(&source).expect("source");
+    fs::write(source.join("wal"), b"at cutoff").expect("data");
+    let backup = root.path().join("backup");
+    let staged = root.path().join("data.restore-g1");
+    let target = root.path().join("data");
+    let copy = |from: &Path, to: &Path| {
+        staging::stage(
+            &StagingRequest {
+                source: from.to_owned(),
+                generation: to.to_owned(),
+                reserve: 0,
+                quota: None,
+            },
+            |_| ControlFlow::Continue(()),
+        )
+        .expect("stage")
+    };
+    let record = copy(&source, &backup);
+    let pending = copy(&backup, &staged);
+    let kept = root.path().join("data.superseded-g1");
+    fs::create_dir(&kept).expect("old data");
+    fs::rename(staged, &target).expect("installed");
+    assert!(pending.manifest_path.exists());
+    let actual =
+        local::swap_in(&backup, record.digest, &target, PlanGeneration(1), 0).expect("resume");
+    assert_eq!(actual, kept);
+    assert!(!pending.manifest_path.exists());
+    assert_eq!(
+        fs::read(target.join("wal")).expect("restored"),
+        b"at cutoff"
+    );
+}
+
+#[tokio::test]
+async fn given_three_running_slots_when_restarting_should_back_up_rehearse_select_and_verify_the_target()
+ {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+
+    let outcome = controller.run().await.expect("run");
+
+    let RunOutcome::Completed(report) = outcome else {
+        panic!("not completed: {outcome:?}");
+    };
+    assert_eq!(report.selection, SelectionEpoch(2));
+    assert_eq!(report.verified.ledger, world.state().ledger());
+    assert_eq!(report.discarded, Vec::new());
+    let state = world.state();
+    assert_eq!(state.calls.first().map(String::as_str), Some("sample"));
+    let backup = position(&state.calls, "back_up");
+    let rehearsal = position(&state.calls, "rehearse");
+    let first_start = position(&state.calls, "start 0");
+    assert_eq!(
+        state.calls[..backup]
+            .iter()
+            .filter(|call| call.starts_with("stop"))
+            .count(),
+        3
+    );
+    assert!(
+        backup < rehearsal && rehearsal < first_start,
+        "{:?}",
+        state.calls
+    );
+    assert_eq!(state.running_builds(), all_slots(target().digest));
+    assert_eq!(state.selectors, all_slots(SelectionEpoch(2)));
+    let selection = controller
+        .journal()
+        .state()
+        .selection
+        .clone()
+        .expect("selection");
+    assert_eq!(
+        (selection.build, selection.disks),
+        (target().digest, DiskSet::Original)
+    );
+}
+
+#[tokio::test]
+async fn given_a_crash_at_every_executor_call_when_resuming_should_finish_with_the_same_world() {
+    let clean = completed_restart().await;
+    let mut crash = 0;
+    loop {
+        for moment in [Moment::Before, Moment::After] {
+            let world = World::new();
+            world.state().crash = Some((crash, moment));
+            let directory = TempDir::new().expect("journal");
+            let mut controller = controller_over(&world, directory.path());
+            let _: PlanGeneration = controller
+                .accept(Digest::of(b"assessment"), restart_plan(&world))
+                .expect("accept");
+            let crashed = world.crashed.clone();
+            tokio::select! {
+                outcome = controller.run() => {
+                    assert!(world.state().crash.is_some(), "the crash fired but the run returned {outcome:?}");
+                    assert_eq!(world.state().end_state(), clean, "call {crash} {moment:?}");
+                    return;
+                }
+                () = crashed.notified() => {}
+            }
+            drop(controller);
+            let mut resumed = controller_over(&world, directory.path());
+            let outcome = resumed.run().await.expect("resume");
+
+            assert!(
+                matches!(outcome, RunOutcome::Completed(_)),
+                "call {crash} {moment:?}: {outcome:?}"
+            );
+            assert_eq!(world.state().end_state(), clean, "call {crash} {moment:?}");
+        }
+        crash += 1;
+    }
+}
+
+#[tokio::test]
+async fn given_a_failed_backup_when_cancelling_should_start_the_source_on_the_untouched_disks() {
+    let world = World::new();
+    let _: bool = world.state().refuse.insert("back_up".to_owned());
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+
+    let halted = controller.run().await.expect("run");
+    let stopped = world.state().running_builds();
+    let _: PlanGeneration = controller.cancel().expect("cancel");
+    let cancelled = controller.run().await.expect("cancelled run");
+
+    assert!(
+        matches!(&halted, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::BackupFailed
+            && recovery.choice == RecoveryChoice::FixThenResumeOrCancel),
+        "{halted:?}"
+    );
+    assert!(stopped.is_empty(), "every slot stays stopped: {stopped:?}");
+    assert!(
+        matches!(cancelled, RunOutcome::Cancelled(_)),
+        "{cancelled:?}"
+    );
+    let state = world.state();
+    assert_eq!(state.running_builds(), all_slots(source().digest));
+    assert_eq!(state.selectors, all_slots(SelectionEpoch(1)));
+    assert_eq!(state.messages, World::new().state().messages);
+}
+
+#[tokio::test]
+async fn given_a_preflight_refused_on_one_disk_when_restarting_should_halt_naming_the_slot() {
+    let world = World::new();
+    let _: bool = world.state().refuse.insert("preflight 1".to_owned());
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+
+    let halted = controller.run().await.expect("run");
+
+    assert!(
+        matches!(&halted, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::PreflightRefused
+            && recovery.choice == RecoveryChoice::FixThenResumeOrCancel
+            && recovery.slot == Some(NodeSlot(1))),
+        "{halted:?}"
+    );
+    assert!(world.state().running_builds().is_empty());
+    assert_eq!(
+        controller
+            .journal()
+            .state()
+            .selection
+            .as_ref()
+            .map(|selection| selection.build),
+        Some(source().digest),
+        "the target is never selected before every disk passed"
+    );
+}
+
+#[tokio::test]
+async fn given_a_selected_target_when_a_start_fails_should_refuse_cancellation_and_repair_forward()
+{
+    let world = World::new();
+    let _: bool = world.state().refuse.insert("start 1".to_owned());
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+
+    let halted = controller.run().await.expect("run");
+    let cancel = controller.cancel();
+    let partial = world.state().running_builds();
+    let _: bool = world.state().refuse.remove("start 1");
+    controller.resume().expect("resume");
+    let repaired = controller.run().await.expect("repair forward");
+
+    assert!(
+        matches!(&halted, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::TargetStartFailed
+            && recovery.choice == RecoveryChoice::RepairForwardOrCoordinatedRestore),
+        "{halted:?}"
+    );
+    assert!(
+        matches!(cancel, Err(RestartError::CancelAfterSelection(_))),
+        "{cancel:?}"
+    );
+    assert_eq!(partial, BTreeMap::from([(NodeSlot(0), target().digest)]));
+    assert!(matches!(repaired, RunOutcome::Completed(_)), "{repaired:?}");
+    assert_eq!(world.state().running_builds(), all_slots(target().digest));
+}
+
+#[tokio::test]
+async fn given_a_contradictory_selector_when_starting_should_keep_every_process_stopped() {
+    let world = World::new();
+    world.state().foreign_selector = Some((NodeSlot(2), SelectionEpoch(9)));
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+
+    let halted = controller.run().await.expect("run");
+    let running = world.state().running_builds();
+    world.state().foreign_selector = None;
+    controller.resume().expect("resume");
+    let resumed = controller.run().await.expect("resume run");
+
+    assert!(
+        matches!(&halted, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::SelectionUnresolved
+            && recovery.choice == RecoveryChoice::ReconcileSelectionThenResume),
+        "{halted:?}"
+    );
+    assert!(
+        running.is_empty(),
+        "nothing starts on a contradiction: {running:?}"
+    );
+    assert!(matches!(resumed, RunOutcome::Completed(_)), "{resumed:?}");
+}
+
+#[tokio::test]
+async fn given_a_completed_restart_and_later_writes_when_restoring_should_report_what_was_discarded()
+ {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+    let _: RunOutcome = controller.run().await.expect("restart");
+    let at_backup = world.state().ledger();
+    let later = world.state().write(b"after the backup");
+
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"restore"), restore_plan(&world))
+        .expect("accept the restore");
+    let outcome = controller.run().await.expect("restore");
+
+    let RunOutcome::Completed(report) = outcome else {
+        panic!("not completed: {outcome:?}");
+    };
+    assert_eq!(report.kind, CoordinatedKind::Restore);
+    assert_eq!(report.verified.ledger, at_backup);
+    assert_eq!(
+        report.discarded,
+        vec![DiscardedWrite {
+            canary: canary(),
+            entry: later,
+        }]
+    );
+    assert!(report.later_known);
+    let state = world.state();
+    assert_eq!(state.ledger(), at_backup);
+    assert_eq!(state.running_builds(), all_slots(source().digest));
+    assert_eq!(state.selectors, all_slots(SelectionEpoch(3)));
+    let selection = controller
+        .journal()
+        .state()
+        .selection
+        .clone()
+        .expect("selection");
+    assert!(
+        matches!(selection.disks, DiskSet::Restored { .. }),
+        "{selection:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_a_backup_for_other_paths_when_restoring_should_refuse_before_stopping() {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(Digest::of(b"restart"), restart_plan(&world))
+        .expect("accept");
+    let _outcome = controller.run().await.expect("run");
+    let mut plan = restore_plan(&world);
+    plan.recovery
+        .as_mut()
+        .expect("recovery")
+        .slots
+        .get_mut(&NodeSlot(1))
+        .expect("slot")
+        .data_directory
+        .push("other");
+    assert!(controller.accept(Digest::of(b"restore"), plan).is_err());
+}
+
+#[tokio::test]
+async fn given_a_crash_at_every_restore_call_when_resuming_should_restore_the_same_cutoff() {
+    let mut crash = 0;
+    loop {
+        for moment in [Moment::Before, Moment::After] {
+            let world = World::new();
+            let directory = TempDir::new().expect("journal");
+            let mut controller = controller_over(&world, directory.path());
+            let _: PlanGeneration = controller
+                .accept(Digest::of(b"assessment"), restart_plan(&world))
+                .expect("accept");
+            let _: RunOutcome = controller.run().await.expect("restart");
+            let at_backup = world.state().ledger();
+            let _: LedgerEntry = world.state().write(b"after the backup");
+            let _: PlanGeneration = controller
+                .accept(Digest::of(b"restore"), restore_plan(&world))
+                .expect("accept the restore");
+            {
+                let mut state = world.state();
+                let calls = state.calls.len();
+                state.crash = Some((calls + crash, moment));
+            }
+            let crashed = world.crashed.clone();
+            tokio::select! {
+                outcome = controller.run() => {
+                    assert!(matches!(outcome, Ok(RunOutcome::Completed(_))), "{outcome:?}");
+                    return;
+                }
+                () = crashed.notified() => {}
+            }
+            drop(controller);
+            let mut resumed = controller_over(&world, directory.path());
+            let outcome = resumed.run().await.expect("resume");
+
+            let RunOutcome::Completed(report) = outcome else {
+                panic!("call {crash} {moment:?}: {outcome:?}");
+            };
+            assert_eq!(report.verified.ledger, at_backup, "call {crash} {moment:?}");
+            assert_eq!(world.state().ledger(), at_backup);
+            assert_eq!(world.state().running_builds(), all_slots(source().digest));
+        }
+        crash += 1;
+    }
+}
+
+/// An in-memory deployment: processes, one shared message history, backups and selectors.
+#[derive(Debug, Clone)]
+struct World {
+    state: Arc<Mutex<WorldState>>,
+    crashed: Arc<Notify>,
+}
+
+#[derive(Debug, Default)]
+struct WorldState {
+    running: BTreeMap<NodeSlot, ProcessIdentity>,
+    messages: Vec<LedgerEntry>,
+    backups: BTreeMap<PlanGeneration, Vec<LedgerEntry>>,
+    recovery: Option<RecoveryRecord>,
+    selectors: BTreeMap<NodeSlot, SelectionEpoch>,
+    foreign_selector: Option<(NodeSlot, SelectionEpoch)>,
+    refuse: BTreeSet<String>,
+    crash: Option<(usize, Moment)>,
+    calls: Vec<String>,
+    next_pid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndState {
+    running: BTreeMap<NodeSlot, Digest>,
+    messages: Vec<LedgerEntry>,
+    selectors: BTreeMap<NodeSlot, SelectionEpoch>,
+    backups: usize,
+}
+
+struct FakeExecutor {
+    world: World,
+}
+
+impl World {
+    fn new() -> Self {
+        let mut state = WorldState::default();
+        for slot in 0..SLOTS {
+            let process = state.spawn(NodeSlot(slot), source().digest);
+            let _: Option<ProcessIdentity> = state.running.insert(NodeSlot(slot), process);
+        }
+        for index in 0..5_u8 {
+            let _: LedgerEntry = state.write(&[index]);
+        }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            crashed: Arc::new(Notify::new()),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, WorldState> {
+        self.state.lock().expect("world")
+    }
+
+    /// Count the call, refuse it when told to, and crash before or after its effect.
+    async fn enter(&self, call: String) -> Result<Option<Moment>, ExecutorError> {
+        let (crash, refused) = {
+            let mut state = self.state();
+            let index = state.calls.len();
+            state.calls.push(call.clone());
+            let crash = state
+                .crash
+                .filter(|(at, _)| *at == index)
+                .map(|(_, moment)| moment);
+            if crash.is_some() {
+                state.crash = None;
+            }
+            let refused = state.refuse.contains(&call);
+            drop(state);
+            (crash, refused)
+        };
+        if refused {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::StartFailed,
+                detail: format!("{call} was refused"),
+            });
+        }
+        if crash == Some(Moment::Before) {
+            self.crash().await;
+        }
+        Ok(crash)
+    }
+
+    async fn leave(&self, crash: Option<Moment>) {
+        if crash == Some(Moment::After) {
+            self.crash().await;
+        }
+    }
+
+    async fn crash(&self) {
+        self.crashed.notify_one();
+        std::future::pending::<()>().await;
+    }
+}
+
+impl WorldState {
+    fn spawn(&mut self, slot: NodeSlot, executable: Digest) -> ProcessIdentity {
+        self.next_pid += 1;
+        ProcessIdentity {
+            slot,
+            pid: ProcessId(self.next_pid),
+            start: StartTicks(u64::from(self.next_pid)),
+            kernel_boot: KernelBoot(1),
+            boot: BootIdentity(u128::from(self.next_pid)),
+            executable,
+            configuration: Digest::of(b"configuration"),
+        }
+    }
+
+    fn write(&mut self, payload: &[u8]) -> LedgerEntry {
+        let entry = LedgerEntry {
+            offset: u64::try_from(self.messages.len()).expect("small"),
+            digest: Digest::of(payload),
+        };
+        self.messages.push(entry);
+        entry
+    }
+
+    fn ledger(&self) -> Ledger {
+        Ledger {
+            partitions: vec![CanaryLedger {
+                canary: canary(),
+                entries: self.messages.clone(),
+            }],
+        }
+    }
+
+    fn running_builds(&self) -> BTreeMap<NodeSlot, Digest> {
+        self.running
+            .iter()
+            .map(|(slot, process)| (*slot, process.executable))
+            .collect()
+    }
+
+    fn end_state(&self) -> EndState {
+        EndState {
+            running: self.running_builds(),
+            messages: self.messages.clone(),
+            selectors: self.selectors.clone(),
+            backups: self.backups.len(),
+        }
+    }
+}
+
+#[async_trait]
+impl RestartExecutor for FakeExecutor {
+    async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
+        Ok(self
+            .world
+            .state()
+            .running
+            .get(&slot)
+            .copied()
+            .into_iter()
+            .collect())
+    }
+
+    async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
+        let crash = self.world.enter(format!("stop {}", process.slot.0)).await?;
+        let _: Option<ProcessIdentity> = self.world.state().running.remove(&process.slot);
+        self.world.leave(crash).await;
+        Ok(StopReport { forced: false })
+    }
+
+    async fn sample(&mut self, _canaries: &[Canary]) -> Result<Ledger, ExecutorError> {
+        let crash = self.world.enter("sample".to_owned()).await?;
+        let ledger = {
+            let state = self.world.state();
+            if state.running.is_empty() {
+                return Err(ExecutorError::Uncertain("no node answered".to_owned()));
+            }
+            state.ledger()
+        };
+        self.world.leave(crash).await;
+        Ok(ledger)
+    }
+
+    async fn back_up(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+    ) -> Result<BackupRecord, ExecutorError> {
+        let crash = self.world.enter("back_up".to_owned()).await?;
+        let messages = {
+            let mut state = self.world.state();
+            if !state.running.is_empty() {
+                return Err(ExecutorError::Refused {
+                    kind: ExecutorRefusal::VolumeHeld,
+                    detail: "a slot still runs".to_owned(),
+                });
+            }
+            let messages = state.messages.clone();
+            let _: Option<Vec<LedgerEntry>> = state.backups.insert(generation, messages.clone());
+            messages
+        };
+        self.world.leave(crash).await;
+        let manifest = Digest::of(&serde_json::to_vec(&messages).expect("encode"));
+        let slots: BTreeMap<NodeSlot, BackupCopy> = plan
+            .slots
+            .iter()
+            .map(|(slot, planned)| {
+                (
+                    *slot,
+                    BackupCopy {
+                        source: planned.data_directory.clone(),
+                        generation: plan.backup.root.join(format!("node-{}", slot.0)),
+                        manifest,
+                        bytes: 1,
+                    },
+                )
+            })
+            .collect();
+        Ok(BackupRecord {
+            recovery_point: recovery_point(&slots, &[]),
+            slots,
+            object_stores: Vec::new(),
+        })
+    }
+
+    async fn rehearse(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+        backup: &BackupRecord,
+        _floor: &Ledger,
+    ) -> Result<RehearsalReport, ExecutorError> {
+        let crash = self.world.enter("rehearse".to_owned()).await?;
+        let cutoff = {
+            let mut state = self.world.state();
+            let messages = state
+                .backups
+                .get(&generation)
+                .cloned()
+                .ok_or_else(|| ExecutorError::Uncertain("no backup".to_owned()))?;
+            let cutoff = Ledger {
+                partitions: vec![CanaryLedger {
+                    canary: canary(),
+                    entries: messages,
+                }],
+            };
+            state.recovery = Some(RecoveryRecord {
+                generation,
+                backup: backup.clone(),
+                cutoff: cutoff.clone(),
+                build: plan.source.clone(),
+                slots: plan
+                    .slots
+                    .iter()
+                    .map(|(slot, planned)| {
+                        (
+                            *slot,
+                            SlotSelection {
+                                data_directory: planned.data_directory.clone(),
+                                root: planned.root,
+                                configuration: planned.source_configuration,
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+            cutoff
+        };
+        self.world.leave(crash).await;
+        Ok(RehearsalReport {
+            cutoff,
+            metadata: MetadataPosition(5),
+            growth: 0,
+        })
+    }
+
+    async fn preflight(
+        &mut self,
+        slot: NodeSlot,
+        _build: &PinnedBuild,
+    ) -> Result<String, ExecutorError> {
+        let crash = self.world.enter(format!("preflight {}", slot.0)).await?;
+        self.world.leave(crash).await;
+        Ok("Local metadata preflight passed.".to_owned())
+    }
+
+    async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
+        let crash = self
+            .world
+            .enter("reconcile".to_owned())
+            .await
+            .map_err(|error| SelectionError::Io {
+                path: PathBuf::from("selector"),
+                source: io::Error::other(error.to_string()),
+            })?;
+        let reconciliation = {
+            let mut state = self.world.state();
+            if let Some((slot, epoch)) = state.foreign_selector
+                && epoch > selection.epoch
+            {
+                return Err(Contradiction::NewerSelector {
+                    slot,
+                    found: epoch.0,
+                    recorded: selection.epoch.0,
+                }
+                .into());
+            }
+            let mut reconciliation = Reconciliation::default();
+            for slot in selection.slots.keys() {
+                if state.selectors.insert(*slot, selection.epoch) == Some(selection.epoch) {
+                    reconciliation.matched.push(*slot);
+                } else {
+                    reconciliation.rewritten.push(*slot);
+                }
+            }
+            reconciliation
+        };
+        self.world.leave(crash).await;
+        Ok(reconciliation)
+    }
+
+    async fn start(
+        &mut self,
+        slot: NodeSlot,
+        build: &PinnedBuild,
+        selection: &Selection,
+    ) -> Result<ProcessIdentity, ExecutorError> {
+        let crash = self.world.enter(format!("start {}", slot.0)).await?;
+        let process = {
+            let mut state = self.world.state();
+            if state.selectors.get(&slot) != Some(&selection.epoch)
+                || build.digest != selection.build
+            {
+                return Err(ExecutorError::Refused {
+                    kind: ExecutorRefusal::StartFailed,
+                    detail: format!("{slot} is outside the selection"),
+                });
+            }
+            let process = state.spawn(slot, build.digest);
+            let _: Option<ProcessIdentity> = state.running.insert(slot, process);
+            process
+        };
+        self.world.leave(crash).await;
+        Ok(process)
+    }
+
+    async fn verify(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        build: &PinnedBuild,
+        processes: &BTreeMap<NodeSlot, ProcessIdentity>,
+        expected: &Ledger,
+    ) -> Result<StartReport, ExecutorError> {
+        let crash = self.world.enter("verify".to_owned()).await?;
+        let ledger = {
+            let state = self.world.state();
+            let served = processes
+                .iter()
+                .all(|(slot, process)| state.running.get(slot) == Some(process))
+                && processes
+                    .values()
+                    .all(|process| process.executable == build.digest);
+            if !served || state.ledger() != *expected {
+                return Err(ExecutorError::Refused {
+                    kind: ExecutorRefusal::StartFailed,
+                    detail: "the started set does not serve the cutoff".to_owned(),
+                });
+            }
+            state.ledger()
+        };
+        self.world.leave(crash).await;
+        Ok(StartReport {
+            processes: processes.clone(),
+            wire: build.identity.key.wire.0,
+            ledger,
+        })
+    }
+
+    async fn restore(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        _generation: PlanGeneration,
+        recovery: &RecoveryRecord,
+    ) -> Result<RestoreOutcome, ExecutorError> {
+        let crash = self.world.enter("restore".to_owned()).await?;
+        {
+            let mut state = self.world.state();
+            let messages = state
+                .backups
+                .get(&recovery.generation)
+                .cloned()
+                .ok_or_else(|| ExecutorError::Uncertain("no backup".to_owned()))?;
+            state.messages = messages;
+        }
+        self.world.leave(crash).await;
+        Ok(RestoreOutcome {
+            superseded: BTreeMap::new(),
+        })
+    }
+}
+
+async fn completed_restart() -> EndState {
+    let world = World::new();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _: PlanGeneration = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("accept");
+    let outcome = controller.run().await.expect("run");
+    assert!(matches!(outcome, RunOutcome::Completed(_)), "{outcome:?}");
+    world.state().end_state()
+}
+
+fn controller_over(world: &World, directory: &Path) -> CoordinatedRestart<FakeExecutor> {
+    let (journal, _) = ControlJournal::open(directory).expect("journal");
+    CoordinatedRestart::new(
+        journal,
+        FakeExecutor {
+            world: world.clone(),
+        },
+        compiled_matrix().expect("matrix"),
+    )
+}
+
+fn restart_plan(world: &World) -> CoordinatedPlan {
+    plan(world, CoordinatedKind::Restart, source(), target(), None)
+}
+
+fn restore_plan(world: &World) -> CoordinatedPlan {
+    let recovery = world.state().recovery.clone().expect("a recovery record");
+    plan(
+        world,
+        CoordinatedKind::Restore,
+        target(),
+        recovery.build.clone(),
+        Some(recovery),
+    )
+}
+
+fn plan(
+    world: &World,
+    kind: CoordinatedKind,
+    source: PinnedBuild,
+    target: PinnedBuild,
+    recovery: Option<RecoveryRecord>,
+) -> CoordinatedPlan {
+    let running = world.state().running.clone();
+    CoordinatedPlan {
+        kind,
+        source,
+        target,
+        slots: (0..SLOTS)
+            .map(|slot| {
+                (
+                    NodeSlot(slot),
+                    PlannedSlot {
+                        data_directory: PathBuf::from(format!("/fake/node-{slot}")),
+                        root: RootIdentity {
+                            cluster: CLUSTER,
+                            node: slot,
+                            disk: DiskIncarnation(u128::from(slot) + 1),
+                        },
+                        process: running.get(&NodeSlot(slot)).copied(),
+                        source_configuration: Digest::of(b"configuration"),
+                        target_configuration: Digest::of(b"configuration"),
+                    },
+                )
+            })
+            .collect(),
+        backup: BackupSettings {
+            root: PathBuf::from("/fake/backup"),
+            rehearsal: PathBuf::from("/fake/rehearsal"),
+            object_stores: Vec::new(),
+            reserve: 0,
+            growth_allowance: 0,
+        },
+        canaries: vec![canary()],
+        assessment: None,
+        recovery,
+    }
+}
+
+fn source() -> PinnedBuild {
+    let identity = historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .max_by_key(|identity| identity.key.wire)
+        .expect("a historical build");
+    PinnedBuild {
+        executable: PathBuf::from("/fake/source"),
+        digest: Digest::of(b"source"),
+        identity,
+        proof: IdentityProof::Declared,
+        configuration: None,
+    }
+}
+
+fn target() -> PinnedBuild {
+    PinnedBuild {
+        executable: PathBuf::from("/fake/target"),
+        digest: Digest::of(b"target"),
+        identity: candidate_identity().expect("candidate"),
+        proof: IdentityProof::Reported,
+        configuration: None,
+    }
+}
+
+fn canary() -> Canary {
+    Canary {
+        stream: "canary".to_owned(),
+        topic: "ledger".to_owned(),
+        partition: 0,
+    }
+}
+
+fn all_slots<T: Copy>(value: T) -> BTreeMap<NodeSlot, T> {
+    (0..SLOTS).map(|slot| (NodeSlot(slot), value)).collect()
+}
+
+fn position(calls: &[String], call: &str) -> usize {
+    calls
+        .iter()
+        .position(|made| made == call)
+        .unwrap_or_else(|| panic!("{call} was never made: {calls:?}"))
+}

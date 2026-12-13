@@ -19,6 +19,8 @@ use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
+use crate::restart::{CoordinatedEffect, CoordinatedOutcome};
+use crate::selection::Selection;
 use crate::supervisor::ProcessIdentity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -133,6 +135,13 @@ pub enum JournalEntry<P> {
         /// The plan generation.
         generation: PlanGeneration,
     },
+    /// The plan chose the disks and the build every slot starts, above every earlier choice.
+    Selected {
+        /// The plan generation.
+        generation: PlanGeneration,
+        /// The choice.
+        selection: Selection,
+    },
     /// An operator assessment produced this digest of its inputs.
     Assessed {
         /// The digest.
@@ -204,6 +213,8 @@ pub enum IntendedEffect {
     AwaitRejoin,
     /// Close the maintenance window with its own request.
     CloseMaintenance,
+    /// A step of a coordinated restart or restore.
+    Coordinated(CoordinatedEffect),
 }
 
 /// What a step observed once its effect ran or was withheld.
@@ -253,6 +264,8 @@ pub enum StepOutcome {
         /// Human context without secrets.
         detail: String,
     },
+    /// What a coordinated step produced.
+    Coordinated(CoordinatedOutcome),
 }
 
 /// Why a step's effect did not happen.
@@ -383,6 +396,9 @@ pub struct JournalState<P> {
     pub plans: Vec<PlanState<P>>,
     /// Boots whose stop completed. A stop never names one again.
     pub ended_boots: BTreeSet<(NodeSlot, BootIdentity)>,
+    /// The newest selection of disks and build, kept across compaction.
+    #[serde(default)]
+    pub selection: Option<Selection>,
     /// The digest of the newest recorded operator assessment.
     #[serde(default)]
     pub assessment: Option<Digest>,
@@ -599,6 +615,22 @@ pub enum Conflict {
     /// Cancellation was not requested.
     #[error("cancellation of plan generation {0} was never requested")]
     CancelNotRequested(u64),
+    /// A selection does not rise above the newest one.
+    #[error("selection epoch {found} does not follow epoch {current}")]
+    SelectionEpoch {
+        /// The newest recorded epoch.
+        current: u64,
+        /// The epoch of the record.
+        found: u64,
+    },
+    /// A selection names another plan than the one recording it.
+    #[error("plan generation {generation} recorded a selection of plan {found}")]
+    SelectionPlan {
+        /// The plan recording the selection.
+        generation: u64,
+        /// The plan the selection names.
+        found: u64,
+    },
 }
 
 /// The single exclusively locked control journal of one deployment.
@@ -858,6 +890,7 @@ impl<P: PlanPayload> JournalState<P> {
             min_accepted_generation: PlanGeneration(1),
             plans: Vec::new(),
             ended_boots: BTreeSet::new(),
+            selection: None,
             assessment: None,
         }
     }
@@ -997,6 +1030,27 @@ impl<P: PlanPayload> JournalState<P> {
                 plan.terminal = Some(Terminal::Completed);
                 Ok(())
             }
+            JournalEntry::Selected {
+                generation,
+                selection,
+            } => {
+                let _: &mut PlanState<P> = self.open_plan_mut(*generation)?;
+                if selection.plan != *generation {
+                    return Err(Conflict::SelectionPlan {
+                        generation: generation.0,
+                        found: selection.plan.0,
+                    });
+                }
+                let current = self.selection.as_ref().map_or(0, |current| current.epoch.0);
+                if selection.epoch.0 <= current {
+                    return Err(Conflict::SelectionEpoch {
+                        current,
+                        found: selection.epoch.0,
+                    });
+                }
+                self.selection = Some(selection.clone());
+                Ok(())
+            }
             JournalEntry::Assessed { digest } => {
                 self.assessment = Some(*digest);
                 Ok(())
@@ -1131,6 +1185,7 @@ impl<P: PlanPayload> PlanState<P> {
         }
         let disruptive = match intent.effect {
             IntendedEffect::OpenMaintenance | IntendedEffect::StopProcess => true,
+            IntendedEffect::Coordinated(effect) => effect.is_disruptive(),
             IntendedEffect::StartProcess { .. }
             | IntendedEffect::AwaitRejoin
             | IntendedEffect::CloseMaintenance => false,
@@ -1182,7 +1237,8 @@ impl<P: PlanPayload> PlanState<P> {
             | StepOutcome::Started { .. }
             | StepOutcome::Rejoined { .. }
             | StepOutcome::MaintenanceClosed { .. }
-            | StepOutcome::Withheld { .. } => None,
+            | StepOutcome::Withheld { .. }
+            | StepOutcome::Coordinated(_) => None,
         })
     }
 
@@ -1201,6 +1257,9 @@ impl StepOutcome {
     /// Whether this outcome can be the result of `effect`.
     #[must_use]
     pub const fn answers(&self, effect: IntendedEffect) -> bool {
+        if let (Self::Coordinated(outcome), IntendedEffect::Coordinated(effect)) = (self, effect) {
+            return outcome.answers(effect);
+        }
         matches!(
             (self, effect),
             (
@@ -1384,6 +1443,15 @@ pub(crate) fn scan_frames(bytes: &[u8]) -> Frames<'_> {
         payloads,
         valid_bytes: offset,
         damaged: None,
+    }
+}
+
+/// The payload of a file that holds exactly one intact frame, `None` when it is torn or damaged.
+pub(crate) fn single_frame(bytes: &[u8]) -> Option<&[u8]> {
+    let frames = scan_frames(bytes);
+    match frames.payloads.as_slice() {
+        [payload] if frames.damaged.is_none() && frames.valid_bytes == bytes.len() => Some(payload),
+        _ => None,
     }
 }
 

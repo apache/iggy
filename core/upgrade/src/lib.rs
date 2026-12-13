@@ -35,7 +35,13 @@ pub mod journal;
 pub mod matrix;
 /// Build identities and the replica link rule between them.
 pub mod release;
+/// Coordinated restarts and restores of every slot at one recovery point.
+pub mod restart;
 /// The one-node-at-a-time rolling controller.
 pub mod rolling;
+/// The single durable selection of disks and build, and the selectors that carry it.
+pub mod selection;
+/// Byte-preserving staged copies of stopped trees into new generations.
+pub mod staging;
 /// The Linux local executor of exactly the configured processes and volumes.
 pub mod supervisor;

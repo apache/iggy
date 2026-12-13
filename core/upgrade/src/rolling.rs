@@ -402,6 +402,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             IntendedEffect::StartProcess { .. } => self.settle_start(intent).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
             IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
+            IntendedEffect::Coordinated(_) => Err(RollingError::InvalidPlan(
+                "a rolling plan holds a coordinated step".to_owned(),
+            )),
         }
     }
 
@@ -1805,7 +1808,7 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
                 progress.phase = Phase::Stopped;
                 progress.started = None;
             }
-            Some(StepOutcome::Withheld { .. }) | None => {}
+            Some(StepOutcome::Withheld { .. } | StepOutcome::Coordinated(_)) | None => {}
         }
     }
     progress

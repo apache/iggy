@@ -104,6 +104,7 @@ growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_
 activation=cluster::release_activation
 stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
 chain=cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record
+coordinated_restore=given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup
 
 build_server() (
   cd "$1"
@@ -120,6 +121,14 @@ build_tests() (
   cp "$executable" "$3"
 )
 
+build_restart_tests() (
+  cd "$1"
+  local executable
+  executable="$(CARGO_TARGET_DIR="$2" cargo test "${cargo_options[@]}" -p upgrade --test restart \
+    --no-run --message-format=json-render-diagnostics |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "restart" and .executable) | .executable')"
+  cp "$executable" "$3"
+)
 
 build_historical() {
   local revision="$1" ref="$2" tree="$scratch/$1"
@@ -188,6 +197,9 @@ run_case() {
   fi
   if [[ "$selector" == "$seed" ]]; then
     test_env+=("IGGY_SHARDING_CPU_ALLOCATION=1")
+  fi
+  if [[ "$test_binary" == upgrade-restart ]]; then
+    crate=core/upgrade
   fi
   (
     cd "$tree/core/integration" || exit 1
@@ -338,6 +350,7 @@ cp "$candidate_build/debug/iggy-server" "$candidate_target/iggy-server"
 # A second path lets the candidate restart onto itself past the distinct-executable check.
 cp "$candidate_target/iggy-server" "$candidate_target/iggy-server-copy"
 build_tests "$repo" "$candidate_build" "$candidate_target/integration"
+build_restart_tests "$repo" "$candidate_build" "$candidate_target/upgrade-restart"
 candidate_version="$("$candidate_target/iggy-server" --version)"
 candidate_wire="$(sed -n 's/^pub const REPLICA_WIRE_REVISION: u32 = \([0-9][0-9]*\);$/\1/p' "$repo/core/binary_protocol/src/version.rs")"
 test -n "$candidate_wire"
@@ -472,11 +485,13 @@ use_pair 17 candidate
 candidate_case 'Candidate preflight and restart of stopped revision 17 voters' "$stopped_voters" ignored evidence
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
+use_chain
+candidate_case 'Coordinated restart of revision 15 voters onto 16 and restore of the 15 backup' "$coordinated_restore" ignored evidence upgrade-restart
 
 wait_for_cases
 
-if [[ $evidence_cases != 6 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 6 cases passed" >&2
+if [[ $evidence_cases != 7 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 7 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (6 exact test executions: one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts and one candidate restart onto itself).'
+report 'Upgrade evidence passed (7 exact test executions: one history through revisions 14 to 17 and the candidate, four adjacent stopped restarts, one candidate restart onto itself and one supervised coordinated restart with restore).'
