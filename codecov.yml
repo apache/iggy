@@ -135,7 +135,6 @@ ignore:
   - "gateways/kafka/tools/**"
   - "core/harness_derive/**"
   - "examples/**"
-  - "web/**"
   - "**/tests/**"
   - "**/*Test.java"
   - "**/test/**"

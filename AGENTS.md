@@ -128,13 +128,13 @@ iggy/
 │   ├── message_bus/      In-process bus
 │   ├── shard/            Shard runtime
 │   ├── harness_derive/   #[iggy_harness] proc macro
+│   ├── web_ui/           Web UI (Dioxus, WASM, embedded by the server)
 │   └── metadata, partitions, server_common, configs_derive, clock, tools
 ├── foreign/              Java / .NET / Python / Go / C++ / Node.js / Swift SDKs
 ├── conformance/          Cross-SDK conformance corpus and agents
 ├── docs/                 Docs pages (MDX) of iggy.apache.org/docs
 ├── examples/             Per-SDK runnable examples
 ├── helm/                 Helm charts
-├── web/                  Web UI
 └── scripts/              CI + release + dev scripts
 ```
 
@@ -204,7 +204,7 @@ for target preparation and client-specific agent tools. Run
 | Miri                                          | CI `miri` (`binary_protocol` + `consensus`) |
 | `taplo`, `markdownlint-cli`, `shellcheck`     | pre-commit + CI                             |
 | `typos`                                       | pre-commit                                  |
-| `cargo about` + `license-checker-rseidelsohn` | `scripts/ci/third-party-licenses.sh`        |
+| `cargo about`                                 | `scripts/ci/third-party-licenses.sh`        |
 | HawkEye / `license-headers.sh`                | pre-commit + CI                             |
 | `uv`, `ruff`                                  | pre-commit (Python)                         |
 | `golangci-lint`                               | pre-push (Go)                               |

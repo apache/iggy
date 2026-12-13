@@ -23,8 +23,9 @@ use std::path::PathBuf;
 use std::{env, error};
 use vergen_git2::{Build, Cargo, Emitter, Git2, Rustc, Sysinfo};
 
-const WEB_ASSETS_PATH: &str = "web/build/static";
-const WEB_INDEX_FILE: &str = "web/build/static/index.html";
+const WEB_UI_CRATE_PATH: &str = "core/web_ui";
+const WEB_ASSETS_PATH: &str = "core/web_ui/dist/public";
+const WEB_INDEX_FILE: &str = "core/web_ui/dist/public/index.html";
 
 fn main() -> Result<(), Box<dyn error::Error>> {
     stub_libm_for_musl()?;
@@ -106,19 +107,20 @@ fn verify_web_assets_if_enabled() {
     let assets_dir = workspace_root().join(WEB_ASSETS_PATH);
     let index_file = workspace_root().join(WEB_INDEX_FILE);
 
-    println!("cargo:rerun-if-changed={}", assets_dir.display());
-
-    if !assets_dir.exists() || !index_file.exists() {
-        println!(
-            "cargo:info=Web UI assets not found at {}. \
-             To build them, run: npm --prefix web ci && npm --prefix web run build:static",
-            assets_dir.display()
-        );
+    if assets_dir.exists() && index_file.exists() {
+        println!("cargo:rerun-if-changed={}", assets_dir.display());
         return;
     }
 
+    // Cargo treats a missing watched path as changed and rebuilds the crate
+    // every time, so watch the UI crate, where the bundle appears once built.
     println!(
-        "cargo:info=Web UI assets verified at {}",
+        "cargo:rerun-if-changed={}",
+        workspace_root().join(WEB_UI_CRATE_PATH).display()
+    );
+    println!(
+        "cargo:warning=Web UI assets not found at {}, so /ui will return 404. \
+         To build them, run: ./scripts/build-web-ui.sh",
         assets_dir.display()
     );
 }

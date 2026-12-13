@@ -30,7 +30,7 @@ mod users;
 
 pub use changes::Changes;
 pub use layout::DashboardLayout;
-pub use messages::Messages;
+pub use messages::{MessageOrder, Messages};
 pub use not_found::NotFound;
 pub use overview::Overview;
 pub use settings::WebUiSettings;

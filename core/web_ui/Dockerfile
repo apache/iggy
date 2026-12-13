@@ -30,13 +30,18 @@ FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-trixie AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+# The tools are installed before the source is copied, so a source change
+# does not download them again.
+COPY Cargo.lock ./
+COPY scripts/ci/install-dx.sh scripts/ci/
+RUN ./scripts/ci/install-dx.sh /usr/local/bin
 COPY . .
 # build-web-ui.sh clears the dx staging directory in the target cache, so
 # concurrent builds take turns with it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=web-ui-cargo-git \
     --mount=type=cache,target=/build/target,id=web-ui-cargo-target,sharing=locked \
-    ./scripts/ci/install-dx.sh /usr/local/bin && NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
+    NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
 # Required by ASF release policy: convenience binaries that bundle
 # third-party code must ship the license text of every bundled crate.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry \

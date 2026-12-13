@@ -64,7 +64,7 @@ max_request_size = "2 MB"
 
 # Enables the embedded Web UI dashboard at '/ui'.
 # When set to `true` and the server is compiled with the 'iggy-web' feature,
-# the Svelte dashboard will be served at the '/ui' endpoint, providing a
+# the web UI will be served at the '/ui' endpoint, providing a
 # browser-based interface for managing streams, topics, and viewing messages.
 # If the server is compiled without 'iggy-web' feature and this is set to `true`,
 # a warning will be logged at startup but the server will continue to run.
