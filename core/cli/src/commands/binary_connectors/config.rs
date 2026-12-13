@@ -17,11 +17,12 @@
 
 use super::client::{ConnectorEndpoint, ConnectorKind};
 use super::{as_array, bool_field, str_field};
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use crate::commands::cli_command::{CliCommand, PRINT_TARGET, print_json};
 use anyhow::Context;
 use async_trait::async_trait;
 use comfy_table::Table;
 use iggy_common::Client;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use tracing::{Level, event};
 
@@ -164,11 +165,7 @@ impl CliCommand for GetConnectorConfigCmd {
             )
         })?;
 
-        let pretty = serde_json::to_string_pretty(&config)
-            .with_context(|| "problem formatting configuration as JSON")?;
-        event!(target: PRINT_TARGET, Level::INFO, "{pretty}");
-
-        Ok(())
+        print_json(&config)
     }
 }
 
@@ -236,9 +233,8 @@ impl CliCommand for GetConnectorPluginConfigCmd {
             )
         })?;
 
-        event!(target: PRINT_TARGET, Level::INFO, "{plugin}");
-
-        Ok(())
+        writeln!(io::stdout().lock(), "{plugin}")
+            .with_context(|| "problem writing plugin configuration")
     }
 }
 
@@ -313,11 +309,7 @@ impl CliCommand for CreateConnectorConfigCmd {
                 )
             })?;
 
-        let pretty = serde_json::to_string_pretty(&created)
-            .with_context(|| "problem formatting created configuration as JSON")?;
-        event!(target: PRINT_TARGET, Level::INFO, "{pretty}");
-
-        Ok(())
+        print_json(&created)
     }
 }
 
