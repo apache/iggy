@@ -533,6 +533,7 @@ fn given_three_voters_when_activating_rf3_should_fit_4679_partitions_and_refuse_
                     options: WireOptions::empty(),
                 },
                 derived_options: WireOptions::empty(),
+                initial_segments_count: iggy_common::MATERIALIZED_SEGMENTS_FLOOR,
                 partitions: (0..count)
                     .map(|partition_id| CreatedPartitionAssignment {
                         partition_id,

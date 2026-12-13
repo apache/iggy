@@ -53,7 +53,7 @@ use iggy_common::{
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
 
@@ -88,16 +88,24 @@ where
         reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
                   register is a client operation, so its prepare projection cannot fail"
     )]
+    #[expect(
+        clippy::panic,
+        reason = "wire validation rejects client 0, so a caller that passes it has a bug"
+    )]
     pub async fn submit_register_in_process(
         &self,
         client_id: u128,
         user_id: u32,
         registration: RegisterRequest,
     ) -> Result<BoundSession, MetadataSubmitError> {
-        assert!(client_id != 0, "client_id 0 is reserved for internal use");
-        if message_bus::is_server_internal_client(client_id) {
-            return Err(MetadataSubmitError::Unauthenticated);
+        match ClientKind::of(client_id) {
+            ClientKind::External => {}
+            ClientKind::Reserved => panic!("client_id 0 is reserved for internal use"),
+            ClientKind::Completion | ClientKind::Shared => {
+                return Err(MetadataSubmitError::Unauthenticated);
+            }
         }
+
         let consensus = self
             .consensus
             .as_ref()
