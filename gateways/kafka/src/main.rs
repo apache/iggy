@@ -269,6 +269,12 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
     "IGGY_KAFKA_HTTP_ADDR",
+    "IGGY_KAFKA_MAX_GROUPS",
+    "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+    "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+    "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+    "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+    "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
 ];
 
 /// The variables of the single-listener form, which `IGGY_KAFKA_LISTENERS` replaces as a whole.
@@ -456,6 +462,7 @@ fn load_config() -> Result<GatewayConfig, String> {
             .map_err(|e| format!("invalid IGGY_KAFKA_SHUTDOWN_DRAIN_TIMEOUT_SECS `{raw}`: {e}"))?;
         config.shutdown_drain_timeout = Duration::from_secs(secs);
     }
+    load_limits(&mut config)?;
     load_brokers(&mut config)?;
     // Not `parse_positive`: 0 is the default, and the right value for a single gateway.
     if let Some(raw) = env_var("IGGY_KAFKA_INSTANCE_ID") {
@@ -546,6 +553,39 @@ fn load_offsets_retention(raw: &str, log: CoordinatorLog) -> Result<Duration, St
         .checked_mul(60)
         .map(Duration::from_secs)
         .ok_or_else(|| format!("IGGY_KAFKA_OFFSETS_RETENTION_MINUTES {minutes} is too large"))
+}
+
+/// The consumer group caps and the topics one admin request can name, from the `IGGY_KAFKA_MAX_*`
+/// variables, in the range that [`GatewayConfig::check_limits`] accepts.
+fn load_limits(config: &mut GatewayConfig) -> Result<(), String> {
+    for (key, cap) in [
+        ("IGGY_KAFKA_MAX_GROUPS", &mut config.group.max_groups),
+        (
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            &mut config.group.max_members_per_group,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+            &mut config.group.max_total_members,
+        ),
+        (
+            "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+            &mut config.group.max_member_blob_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+            &mut config.group.max_group_roster_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+            &mut config.max_topics_per_admin_request,
+        ),
+    ] {
+        if let Some(raw) = env_var(key) {
+            *cap = parse_positive(key, &raw)?;
+        }
+    }
+    config.check_limits().map_err(|error| error.to_string())
 }
 
 /// This gateway's node id, the list of every gateway, and the endpoints named client networks are
@@ -1308,6 +1348,52 @@ mod tests {
         );
     }
 
+    /// The caps `load_limits` sets, in the order of its variables.
+    fn caps(config: &super::GatewayConfig) -> [usize; 6] {
+        [
+            config.group.max_groups,
+            config.group.max_members_per_group,
+            config.group.max_total_members,
+            config.group.max_member_blob_bytes,
+            config.group.max_group_roster_bytes,
+            config.max_topics_per_admin_request,
+        ]
+    }
+
+    const LIMIT_VARS: [&str; 6] = [
+        "IGGY_KAFKA_MAX_GROUPS",
+        "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+        "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+        "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+        "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+        "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+    ];
+
+    /// The README documents these defaults, so a change to one fails here first.
+    #[test]
+    #[serial]
+    fn given_limit_vars_when_loading_config_should_set_each_cap() {
+        let defaults = load_with(&[]).expect("defaults load");
+        let raised = load_with(&[
+            ("IGGY_KAFKA_MAX_GROUPS", "5000"),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", "2000"),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", "50000"),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", "1048576"),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", "16777216"),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", "4096"),
+        ])
+        .expect("raised caps load");
+
+        assert_eq!(
+            caps(&defaults),
+            [1000, 1000, 10_000, 64 * 1024, 4 * 1024 * 1024, 100]
+        );
+        assert_eq!(
+            caps(&raised),
+            [5000, 2000, 50_000, 1024 * 1024, 16 * 1024 * 1024, 4096]
+        );
+    }
+
     #[test]
     #[serial]
     fn given_an_invalid_offsets_retention_when_loading_config_should_refuse_and_name_it() {
@@ -1376,6 +1462,31 @@ mod tests {
                 error.contains(raw),
                 "`{raw}` rejection must quote the offending value, got: {error}"
             );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn given_an_invalid_limit_when_loading_config_should_refuse_and_name_it() {
+        for var in LIMIT_VARS {
+            for raw in ["0", "-1", "64KiB", ""] {
+                let error = load_with(&[(var, raw)])
+                    .err()
+                    .unwrap_or_else(|| panic!("{var}=`{raw}` must be refused"));
+                assert!(error.contains(var), "{var}=`{raw}`: {error}");
+            }
+        }
+
+        // The bounds guard refuses a request with more than 4096 array elements, and the SyncGroup
+        // of a group leader holds one assignment per member.
+        for var in [
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+        ] {
+            let at_bound = load_with(&[(var, "4096")]).expect("the largest cap loads");
+            assert!(caps(&at_bound).contains(&4096), "{var}");
+            let error = load_with(&[(var, "4097")]).expect_err("one more is refused");
+            assert!(error.contains(var) && error.contains("4096"), "{error}");
         }
     }
 

@@ -50,6 +50,19 @@ pub enum KafkaWireError {
     /// taxonomy on the wire-format crate's side).
     #[error("malformed request: {0}")]
     Malformed(String),
+    /// The bounds guard walked more array elements in one request than
+    /// `bounds_guard::MAX_REQUEST_ELEMENTS`. Its own variant, because a well-formed request of a
+    /// real client can reach it, where `Malformed` is a broken one.
+    #[error(
+        "malformed request: request element budget exceeded: {requested} more requested, \
+         {remaining} remaining"
+    )]
+    TooManyElements {
+        /// Elements of the array that passed the budget.
+        requested: usize,
+        /// Elements the budget had left before that array.
+        remaining: usize,
+    },
 }
 
 /// A result that fails with [`KafkaWireError`]. The record conversion of [`crate::records`] and
