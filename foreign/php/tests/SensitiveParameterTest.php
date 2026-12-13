@@ -33,6 +33,8 @@ final class SensitiveParameterTest extends TestCase
         return [
             'connection string' => ['fromConnectionString', 'connection_string'],
             'password' => ['loginUser', 'password'],
+            'join secret' => ['deriveJoinGrantVerifier', 'secret'],
+            'join verifier' => ['admitClusterNode', 'grant_verifier'],
             'raw binary payload' => ['sendBinaryRequest', 'payload'],
             'raw binary payload to a replica' => ['sendBinaryRequestToReplica', 'payload'],
             'stream key' => ['createStream', 'encryption_key'],

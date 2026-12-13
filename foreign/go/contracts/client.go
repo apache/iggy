@@ -512,3 +512,34 @@ type Client interface {
 	// retried on another replica.
 	SendBinaryRequestToReplica(ctx context.Context, code uint32, payload []byte, replicaID uint8) ([]byte, error)
 }
+
+// ClusterClient manages cluster membership and placement on a supported transport.
+// Read the membership revision with GetClusterMembersPage. For each new mutation,
+// ExpectedRevision must match that revision. Retry a request with the same
+// RequestID, arguments and ExpectedRevision to recover the original operation.
+type ClusterClient interface {
+	// GetClusterMembersPage reads a page of nodes and the cluster membership revision.
+	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
+	// GetClusterOperation reads the selected operation and one page of partition progress.
+	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
+	// AdmitClusterNode reserves a learner slot for a joining node.
+	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
+	// CancelClusterOperation requests cancellation of an operation that still allows it.
+	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
+	// MoveClusterPartition moves a partition to the specified replicas and primary.
+	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
+	// EvacuateClusterNode moves copies off a node before removing it.
+	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
+	// RedistributeClusterNodes balances partition copies across the selected nodes.
+	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)
+	// ReplaceClusterNode moves a node's copies to a spare before removal.
+	ReplaceClusterNode(ctx context.Context, request ReplaceClusterNode) (*ClusterMutation, error)
+	// MaintainClusterNode opens a maintenance window so the caller can assess whether the node may stop.
+	MaintainClusterNode(ctx context.Context, request MaintainClusterNode) (*ClusterMutation, error)
+	// PromoteMetadataVoters adds bound learners to the metadata voter set.
+	PromoteMetadataVoters(ctx context.Context, request PromoteMetadataVoters) (*ClusterMutation, error)
+	// RemoveMetadataVoter removes a node from the metadata voter set.
+	RemoveMetadataVoter(ctx context.Context, request RemoveMetadataVoter) (*ClusterMutation, error)
+	// ActivateRelease requests activation of a new release level.
+	ActivateRelease(ctx context.Context, request ActivateRelease) (*ClusterMutation, error)
+}

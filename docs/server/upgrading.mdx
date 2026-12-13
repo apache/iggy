@@ -148,6 +148,14 @@ Start every replica with the same revision 15 build and its original disk. Check
 
 The new server reads version 1 records. Older servers cannot read version 2 join, bootstrap or DNS formation records. To roll back, stop the entire cluster and restore the coordinated backup. Writes made after the backup will be lost.
 
+## Upgrade from replica wire revision 15 to 16
+
+Revision 16 checks the disk bound at admission when a promoted node releases a source copy at epoch zero. It can replay older release reports. Revision 15 cannot read the new reports, and the two revisions refuse each other's replica links.
+
+Finish membership changes, pause clients and stop all voters and learners together. Back up every data directory and any object-store roots at the same recovery point. Restart every replica with the same revision 16 build and its original disk. Check membership and test reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-16).
+
+To roll back, stop the entire cluster and restore the coordinated backup. This discards writes after the backup.
+
 ## Check the cutover
 
 Run producers and consumers against the new deployment before moving application traffic. Test resource creation, permissions, message payloads and headers, checkpoints, and reconnects. For a cluster, also test requests to different partition primaries and node failure. An accepted write and a processed message are different events. Select the required [durability policies](/docs/server/durability) and commit behavior explicitly.

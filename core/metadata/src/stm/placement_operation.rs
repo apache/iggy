@@ -23,6 +23,7 @@ use crate::stm::cluster::{ClusterState, MAX_CLUSTER_OPERATIONS, MovePhase, node_
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::{Partition, StreamsInner, find_partition};
+use iggy_binary_protocol::namespace::PACKED_NAMESPACE_MAX;
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::requests::cluster::{
     WireClusterAction, WireMovePartition, WirePlacementStep, WirePromoteMetadataVoters,
@@ -285,6 +286,17 @@ impl ClusterState {
             })
     }
 
+    /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
+    pub(crate) fn draining_nodes(&self) -> u32 {
+        self.leaving_nodes() | self.maintained_nodes() | self.departing_voters()
+    }
+
+    pub(crate) fn departing_voters(&self) -> u32 {
+        self.metadata_transition().map_or(0, |transition| {
+            node_mask(&transition.source.members) & !node_mask(&transition.target.members)
+        })
+    }
+
     /// Bit `n` for each node slot that a completed evacuation or replacement
     /// released. The static roster mask still sets such a slot, so a reader of
     /// the live roster clears these bits, as `taken_slots` does.
@@ -476,7 +488,11 @@ impl ClusterState {
                 }
                 let incarnation = recorded_disk(*node)?;
                 let _: StorageIncarnation = recorded_disk(*spare)?;
-                if partitions.stores_node(*spare, static_roster) {
+                if partitions
+                    .copies_per_node(static_roster)
+                    .get(usize::from(*spare))
+                    .is_some_and(|count| *count != 0)
+                {
                     return Err(ManageClusterResult::SpareInUse);
                 }
                 Ok(PlacementKind::Replace {
@@ -595,6 +611,53 @@ impl StreamsInner {
             })
     }
 
+    /// The committed partition groups strictly after `after` in namespace
+    /// order, yielding `(raw_namespace, members_mask)` without allocating per
+    /// partition.
+    pub fn placement_groups_after(
+        &self,
+        static_roster: u32,
+        after: Option<u64>,
+    ) -> impl Iterator<Item = (u64, u32)> {
+        let after_ns = after.map(IggyNamespace::from_raw);
+        let first_stream = if after.is_some_and(|cursor| cursor > PACKED_NAMESPACE_MAX) {
+            usize::MAX
+        } else {
+            after_ns.as_ref().map_or(0, IggyNamespace::stream_id)
+        };
+        let first_topic = after_ns.as_ref().map_or(0, IggyNamespace::topic_id);
+        let after_partition = after_ns.as_ref().map(IggyNamespace::partition_id);
+        self.items
+            .iter_from(first_stream)
+            .flat_map(move |(stream_id, stream)| {
+                let same_stream = stream_id == first_stream;
+                stream
+                    .topics
+                    .iter_from(if same_stream { first_topic } else { 0 })
+                    .flat_map(move |(topic_id, topic)| {
+                        let start = if same_stream && topic_id == first_topic {
+                            after_partition.map_or(0, |partition_id| {
+                                topic
+                                    .partitions
+                                    .partition_point(|partition| partition.id <= partition_id)
+                            })
+                        } else {
+                            0
+                        };
+                        topic.partitions[start..]
+                            .iter()
+                            .filter_map(move |partition| {
+                                let namespace =
+                                    IggyNamespace::try_new(stream_id, topic_id, partition.id)?;
+                                let members = partition
+                                    .members
+                                    .map_or(static_roster, |members| node_mask(members.nodes()));
+                                Some((namespace.inner(), members))
+                            })
+                    })
+            })
+    }
+
     /// The committed group of `namespace`.
     #[must_use]
     pub fn placement_group(
@@ -642,15 +705,7 @@ impl StreamsInner {
     /// Whether a committed group or a move in progress still names `node`.
     #[must_use]
     pub fn stores_node(&self, node: u8, static_roster: u32) -> bool {
-        let bit = node_mask(&[node]);
-        self.copies_per_node(static_roster)
-            .get(usize::from(node))
-            .is_some_and(|copies| *copies > 0)
-            || self.cluster.moves.values().any(|record| {
-                record.is_active()
-                    && (node_mask(&record.source.members) | node_mask(&record.target.members)) & bit
-                        != 0
-            })
+        self.cluster.stores_copies(node, static_roster, self)
     }
 
     /// Copies each node stores, by node id, read from the placement index so
@@ -983,11 +1038,12 @@ mod tests {
     use crate::stm::cluster::BootstrapPhase;
     use crate::stm::cluster::tests::{
         START_US, STATIC_ROSTER, apply_at, assert_refused, client, learner_fixture, movable,
-        partition, reply, report, resolved_request,
+        partition, promote, reply, report, resolved_request,
     };
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
     use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+    use iggy_common::IggyError;
 
     #[test]
     fn given_an_evacuation_when_starting_should_record_it_and_replay_the_request() {
@@ -1047,6 +1103,7 @@ mod tests {
                 racks: Vec::new(),
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
                 metadata_primary: Some(0),
+                revisions: (inner.revision, inner.cluster.revision),
             };
             let record = inner.cluster.placement(20).expect("the evacuation");
             plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
@@ -1094,6 +1151,57 @@ mod tests {
                 .moves_completed,
             1
         );
+    }
+
+    #[test]
+    fn given_a_promotion_and_departure_when_replaying_should_preserve_an_earlier_settlement() {
+        let mut promoting = learner_fixture();
+        reply(&promote(&mut promoting, 20, &[3], 0));
+        let evacuation = resolved_request(21, 20, evacuate(3));
+        assert_eq!(
+            promoting.cluster.admit_placement(&evacuation, &promoting),
+            Err(IggyError::ClusterOperationActive)
+        );
+        reply(&apply_at(&mut promoting, &evacuation, client(21)));
+        promoting
+            .cluster
+            .admit_placement(&evacuation, &promoting)
+            .unwrap();
+        let mut leaving = learner_fixture();
+        let revision = leaving.cluster.revision;
+        reply(&manage(&mut leaving, 20, revision, evacuate(3)));
+        let promotion = resolved_request(
+            21,
+            20,
+            WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                nodes: vec![3],
+                primary_node: 0,
+            }),
+        );
+        assert_eq!(
+            leaving.cluster.admit_placement(&promotion, &leaving),
+            Err(IggyError::ClusterOperationActive)
+        );
+        reply(&apply_at(&mut leaving, &promotion, client(21)));
+        let context = PlacementContext {
+            available: 15,
+            racks: Vec::new(),
+            primaries: [0; CLUSTER_NODE_SLOTS as usize],
+            metadata_primary: Some(0),
+            revisions: (leaving.revision, leaving.cluster.revision),
+        };
+        let record = leaving.cluster.placement(20).unwrap();
+        assert!(matches!(
+            plan_slice(&leaving, record, &context, &mut PlacementWalk::default(), 8),
+            PlacementPlan::Blocked(_)
+        ));
+        assert_eq!(leaving.cluster.bound_nodes().count(), 1);
+        assert_eq!(
+            advance(&mut leaving, 22, 20, 20, WirePlacementStep::Settle).code,
+            0
+        );
+        assert_eq!(leaving.cluster.released_slots(), 1 << 3);
+        assert_eq!(leaving.cluster.bound_nodes().count(), 0);
     }
 
     #[test]

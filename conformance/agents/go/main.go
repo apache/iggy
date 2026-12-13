@@ -45,7 +45,7 @@ const protocolVersion = 1
 var capabilities = []string{
 	"reader", "consumer", "resolve_operation", "abandon_operation", "raw_command",
 	"raw_command_replica", "describe_options", "metadata_changes", "connection_info",
-	"cluster_metadata", "wire_operation_ids",
+	"cluster_metadata", "cluster_scaling", "wire_operation_ids",
 }
 
 type request struct {

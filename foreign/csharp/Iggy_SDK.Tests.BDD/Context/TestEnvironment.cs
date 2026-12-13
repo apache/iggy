@@ -25,6 +25,7 @@ namespace Apache.Iggy.Tests.BDD.Context;
 public static class TestEnvironment
 {
     public static string TcpAddress => Require("IGGY_TCP_ADDRESS");
+    public static string LeaderTcpAddress => Require("IGGY_TCP_ADDRESS_LEADER");
     public static string RootUsername => Require("IGGY_ROOT_USERNAME");
     public static string RootPassword => Require("IGGY_ROOT_PASSWORD");
 

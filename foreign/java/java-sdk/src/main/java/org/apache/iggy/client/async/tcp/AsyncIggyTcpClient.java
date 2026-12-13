@@ -1676,15 +1676,17 @@ public class AsyncIggyTcpClient {
                                 }),
                         currentTarget,
                         remaining,
-                        pause)
+                        pause,
+                        pollRouter::hasSeenCluster)
                 .thenApply(LeaderAwareness.LeaderLookup::redirect);
     }
 
     private ClusterMetadata observeTopology(ClusterMetadata metadata) {
         if (!metadata.nodes().isEmpty()) {
-            rememberRoster(new LeaderAwareness.LeaderLookup(
-                    Optional.empty(), LeaderAwareness.nodeTargets(metadata, seedConnectionInfo)));
             pollRouter.observeTopology(metadata);
+            rememberRoster(new LeaderAwareness.LeaderLookup(
+                    Optional.empty(),
+                    LeaderAwareness.nodeTargets(metadata, pollRouter.hasSeenCluster() ? null : seedConnectionInfo)));
         }
         return metadata;
     }
