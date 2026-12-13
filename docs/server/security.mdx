@@ -48,7 +48,7 @@ iggy -t "$IGGY_TOKEN" stream list
 
 An automatic cleaner removes expired tokens at a configurable interval. A token stops working at its expiry, before the cleaner removes it. Deleting a token, or the cleaner removing it, ends the sessions opened with it and refuses the access tokens exchanged from it. Other tokens and sessions of the same user keep working. An access token exchanged from a personal access token never outlives it, and a refresh keeps that limit. A token created later under the same name is a new token.
 
-Broker API commands require an authenticated session or bearer credential, except for ping and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses and embedded `/ui` static assets are public. The UI's broker API calls still require authentication.
+Broker API commands require an authenticated session or bearer credential, except for ping, HTTP `/ready` and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses and embedded `/ui` static assets are public. The UI's broker API calls still require authentication.
 
 ## Authorization
 

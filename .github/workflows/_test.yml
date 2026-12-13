@@ -212,6 +212,23 @@ jobs:
           install-yamllint: ${{ matrix.task == 'validate' }}
           install-helmfmt: ${{ matrix.task == 'validate' }}
 
+      - name: Restore Helm smoke runtime binaries
+        id: helm-runtime
+        if: matrix.component == 'helm' && matrix.task == 'smoke' && matrix.prebuilt
+        uses: ./.github/actions/utils/download-runtime
+        with:
+          install-system-dependencies: "false"
+
+      - name: Build Helm smoke server image from verified binaries
+        if: steps.helm-runtime.outcome == 'success'
+        run: |
+          docker build -f core/server/Dockerfile --target runtime-prebuilt \
+            --build-arg PREBUILT_IGGY_SERVER=target/debug/iggy-server \
+            --build-arg PREBUILT_IGGY_CLI=target/debug/iggy \
+            --build-arg LICENSE_STAGE=license-skip \
+            -t iggy-server:helm-smoke .
+          echo "HELM_SMOKE_SERVER_IMAGE=iggy-server:helm-smoke" >> "$GITHUB_ENV"
+
       - name: Setup Helm smoke cluster
         if: matrix.component == 'helm' && matrix.task == 'smoke'
         run: scripts/ci/setup-helm-smoke-cluster.sh

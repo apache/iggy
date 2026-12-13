@@ -212,6 +212,14 @@ pub(in crate::http) async fn ping(State(_state): State<HttpState>) -> &'static s
     PONG
 }
 
+pub(in crate::http) async fn ready(State(state): State<HttpState>) -> StatusCode {
+    if state.shard.metadata_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 pub(in crate::http) async fn login_user(
     State(state): State<HttpState>,
     ConnectInfo(client_addr): ConnectInfo<crate::http::ClientAddr>,

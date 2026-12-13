@@ -135,8 +135,9 @@ pub async fn run(
         (ResourceType::Partition, ScenarioType::Hot) => {
             execute_partitions_hot(harness, transport, use_barrier).await
         }
-        // Partitions don't have names, so Cold scenario doesn't apply
-        (ResourceType::Partition, ScenarioType::Cold) => vec![],
+        (ResourceType::Partition, ScenarioType::Cold) => {
+            unreachable!("partitions have no name to duplicate")
+        }
         (ResourceType::ConsumerGroup, ScenarioType::Hot) => {
             execute_consumer_groups_hot(harness, transport, use_barrier).await
         }
@@ -145,11 +146,9 @@ pub async fn run(
         }
     };
 
-    if !results.is_empty() {
-        validate_results(&results, scenario_type);
-        validate_server_state(harness, transport, resource_type, scenario_type).await;
-        cleanup_resources(&root_client, resource_type).await;
-    }
+    validate_results(&results, scenario_type);
+    validate_server_state(harness, transport, resource_type, scenario_type).await;
+    cleanup_resources(&root_client, resource_type).await;
 }
 
 /// Signs `CONCURRENT_CLIENTS` connections in at once: hot as one user per

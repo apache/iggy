@@ -331,6 +331,7 @@ mod tests {
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
