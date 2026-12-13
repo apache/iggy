@@ -162,9 +162,11 @@ Peers, HTTP relays and redirected clients must resolve and reach every Pod name.
 
 ### Verify recovery
 
-Both Services publish only ready endpoints. Startup allows 30 probes at 10-second intervals. If local recovery takes longer, Kubernetes restarts the container and recovery starts over. Increase `server.statefulSet.startupProbeFailureThreshold` before restarting a voter with a large data directory.
+The headless Service sets `publishNotReadyAddresses: true` so peers can resolve [Pod DNS names](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods) during startup and recovery. The client Service routes traffic only to ready Pods. Redirected clients connect directly to Pod addresses and can reach a voter before it is ready.
 
-When `IGGY_HTTP_TLS_ENABLED=true`, all three probes use HTTPS. The local `/ping` probe lets peers discover each other through [Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods). Waiting for quorum in this probe could prevent the first connection. Helm `--wait` can return before `OnDelete` Pods start. Even after Pod readiness succeeds, login can still return HTTP 503.
+All three probes check `/ping` with a 5-second timeout and use HTTPS when `IGGY_HTTP_TLS_ENABLED=true`. Startup allows 30 probes at 10-second intervals. If local recovery takes longer, Kubernetes restarts the container and recovery starts over. Increase `server.statefulSet.startupProbeFailureThreshold` before restarting a voter with a large data directory.
+
+Helm `--wait` can return before `OnDelete` Pods start. Even after Pod readiness succeeds, login can still return HTTP 503.
 
 Before sending traffic, resuming writes or stopping another voter, verify the expected roster on the metadata primary. Each member must be a reachable, ready, committed voter. Check each Pod directly so the client Service cannot send the request to a different voter. For example, forward voter 0's HTTP port in one terminal.
 
@@ -286,8 +288,21 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
           del(.startupProbe, .livenessProbe, .readinessProbe) |
           .args = ["--storage-preflight", "--replica-id", $id])' |
       kubectl -n antithesis create -f -
-    kubectl -n antithesis wait "pod/$pod" --for=jsonpath='{.status.phase}'=Succeeded --timeout=5m
+    deadline=$((SECONDS + 300))
+    while true; do
+      phase=$(kubectl -n antithesis get pod "$pod" --request-timeout=10s -o jsonpath='{.status.phase}')
+      [[ $phase == Succeeded || $phase == Failed ]] && break
+      if (( SECONDS >= deadline )); then
+        echo "Timed out waiting for $pod (phase: $phase)" >&2
+        exit 1
+      fi
+      sleep 2
+    done
     kubectl -n antithesis logs "$pod"
+    if [[ $phase == Failed ]]; then
+      echo "Storage preflight failed for $pod" >&2
+      exit 1
+    fi
     kubectl -n antithesis delete pod "$pod"
   done
 )

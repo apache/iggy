@@ -194,11 +194,13 @@ class ChartPackages(unittest.TestCase):
             ):
                 svc = docs["Service", service]
                 self.assertEqual(svc["selector"], selector)
-                self.assertFalse(svc.get("publishNotReadyAddresses"))
                 self.assertEqual({port["name"] for port in svc["ports"]}, ports)
-            self.assertEqual(docs["Service", "iggy"]["type"], "ClusterIP")
+            client = docs["Service", "iggy"]
+            self.assertEqual(client["type"], "ClusterIP")
+            self.assertFalse(client.get("publishNotReadyAddresses"))
             headless = docs["Service", "iggy-headless"]
             self.assertEqual(headless["clusterIP"], "None")
+            self.assertIs(headless.get("publishNotReadyAddresses"), True)
             self.assertEqual(headless["ports"][0]["port"], 9191)
             (claim,) = spec["volumeClaimTemplates"]
             self.assertEqual(claim["metadata"], {"name": "iggy-server-data"})
@@ -221,8 +223,8 @@ class ChartPackages(unittest.TestCase):
                 self.assertEqual(
                     container[probe]["httpGet"], {"path": "/ping", "port": "http"}
                 )
+                self.assertEqual(container[probe].get("timeoutSeconds"), 5, probe)
             self.assertEqual(container["startupProbe"]["failureThreshold"], 30)
-            self.assertEqual(container["readinessProbe"]["timeoutSeconds"], 5)
             self.assertEqual(container["startupProbe"]["periodSeconds"], 10)
             env = {entry["name"]: entry for entry in container["env"]}
             self.assertEqual(len(env), len(container["env"]))

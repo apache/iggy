@@ -201,8 +201,11 @@ claim `iggy-server-data-iggy-0`. Peers and redirected clients must resolve
 and reach all Pod names. External clients without that access need
 Deployments with reachable advertised endpoints. Include the Pod names
 in the DNS SANs for CA-backed replica TLS.
-Both Services publish only ready endpoints. HTTP `/ping` and Helm `--wait`
-can succeed while login still returns 503. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
+
+The headless Service publishes Pod DNS records even before readiness so
+peers can reconnect during recovery. The client Service routes traffic
+only to ready Pods. HTTP `/ping` and Helm `--wait` can succeed while login
+still returns 503. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
 on every voter before sending traffic or stopping another voter.
 
 Keep the controller, names, ports, cluster identity and disk mapping fixed.

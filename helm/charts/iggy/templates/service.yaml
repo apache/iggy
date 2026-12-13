@@ -60,6 +60,7 @@ metadata:
     {{- include "iggy.labels" . | nindent 4 }}
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   ports:
     - name: tcp-replica
       port: {{ int $ports.tcpReplica }}

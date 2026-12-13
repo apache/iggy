@@ -312,30 +312,26 @@ spec:
             {{- toYaml . | nindent 12 }}
   {{- end }}
 
-  {{- $ping := dict "path" "/ping" "port" "http" }}
+  {{- $probe := dict "httpGet" (dict "path" "/ping" "port" "http") }}
   {{- if eq (get $env "IGGY_HTTP_TLS_ENABLED" | lower) "true" }}
-    {{- $_ := set $ping "scheme" "HTTPS" }}
+    {{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+  {{- end }}
+  {{- if $statefulSet.enabled }}
+    {{- $_ := set $probe "timeoutSeconds" 5 }}
   {{- end }}
           startupProbe:
-            httpGet:
-              {{- toYaml $ping | nindent 14 }}
+            {{- toYaml $probe | nindent 12 }}
             periodSeconds: 10
   {{- /* Allow two seed passes (initial bind and retry) at the default 10 s handshake grace. */}}
             failureThreshold: {{ if $statefulSet.enabled }}{{ $statefulSet.startupProbeFailureThreshold }}{{ else if $join.enabled }}{{ add 30 (mul 2 (len $join.seeds)) }}{{ else }}30{{ end }}
           livenessProbe:
-            httpGet:
-              {{- toYaml $ping | nindent 14 }}
+            {{- toYaml $probe | nindent 12 }}
   {{- if $statefulSet.enabled }}
             periodSeconds: 10
-            timeoutSeconds: 5
             failureThreshold: 6
   {{- end }}
           readinessProbe:
-            httpGet:
-              {{- toYaml $ping | nindent 14 }}
-  {{- if $statefulSet.enabled }}
-            timeoutSeconds: 5
-  {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
   {{- with .Values.server.nodeSelector }}
