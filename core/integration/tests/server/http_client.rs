@@ -40,7 +40,7 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 pub const LOGIN_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-const APPLIED_OP_HEADER: &str = "iggy-applied-op";
+pub(super) const APPLIED_OP_HEADER: &str = "iggy-applied-op";
 
 /// One authenticated HTTP session against the test server's shard-0 listener: a
 /// `reqwest` client, the listener base URL, and the bearer to send. The bearer
@@ -162,8 +162,7 @@ impl HttpClient {
             .expect("get request")
     }
 
-    /// Unauthenticated GET (no bearer): the public `/ping` probe and 401
-    /// assertions on protected routes.
+    /// Unauthenticated GET for public probes and 401 assertions.
     pub async fn get_anonymous(&self, path: &str) -> Response {
         self.client
             .get(self.url(path))
