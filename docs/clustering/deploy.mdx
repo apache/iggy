@@ -194,7 +194,7 @@ Each node shows the membership it is meant to have, the membership the metadata 
 
 ## Reset a replica
 
-`iggy-server --fresh` deletes the configured data directory before boot. In cluster mode this wipes **that replica only**: it rejoins the cluster and refills its state by transfer from the other replicas. Wiping a quorum of replicas at the same time **destroys committed data**, and a service unit that always passes `--fresh` re-transfers the whole dataset on every restart.
+`iggy-server --fresh` deletes the configured data directory before boot, including its [storage identity](/docs/server/storage-engine#storage-identity-and-revision). A static voter can recover data while metadata still names its old disk. Keep `--fresh` out of restart commands. Wiping a quorum of replicas at the same time **destroys committed data**.
 
 Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
 
@@ -210,7 +210,7 @@ A restarted voter rejoins only after every other voter of its groups answered it
 
 Every other live voter retires node 2 only while its own replica link to node 2 is down and the voters left still form a view-change quorum. It records the retirement in `retired.nodes` in its data directory before it answers, and logs `retires node 2 as lost`. Once every live voter retired it, the waiting voter adopts the retirement and logs `binds view ... without nodes [2]`.
 
-Retiring a voter gives up any operation that only it and writes the restarted node lost held, so use it only for a voter whose disk will not return. Every voter refuses a retired node until it restarts with an empty data directory. If its old disk comes back, that node logs that it was retired and asks for its data directory to be emptied. Start it with `--fresh`, or put an empty data directory at the same node ID and replica address, and it rejoins as an in-place replacement. Do not keep `--lost-voter` in a restart service command.
+Retiring a voter gives up any operation that only it and writes the restarted node lost held, so use it only for a voter whose disk will not return. Keep a retired node offline and preserve any returning disk separately. Retirement does not bind a new disk to the old slot. An empty directory gives the node a new identity, which can still conflict with the [recorded binding](/docs/server/storage-engine#storage-identity-and-revision). Do not keep `--lost-voter` in a restart service command.
 
 ## Metadata voters after a transition
 

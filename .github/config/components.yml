@@ -601,10 +601,15 @@ components:
   helm:
     paths:
       - "helm/**"
-      # The smoke builds the gateway image.
+      # The smoke builds both images.
+      - "core/server/Dockerfile"
+      - ".dockerignore"
       - "gateways/kafka/Dockerfile"
       - "gateways/kafka/Dockerfile.dockerignore"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - "scripts/ci/setup-helm-tools.sh"
       - "scripts/ci/setup-helm-smoke-cluster.sh"
+      - "scripts/ci/test-helm-packages.py"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
 

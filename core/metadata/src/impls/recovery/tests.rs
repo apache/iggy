@@ -55,6 +55,7 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod create_topic_receipts;
 mod reports;
 
 type TestStm = MuxStateMachine<()>;
@@ -194,22 +195,29 @@ fn make_client_prepare(
     user_id: u32,
     request: u64,
 ) -> Message<PrepareHeader> {
-    let registration = RegisterRequest {
-        credential: CredentialProof::account(1, 1),
-        bind_verifier: [0x5a; 32],
-    }
-    .to_bytes();
-    let body: &[u8] = if operation == Operation::Register {
-        &registration
+    let body = if operation == Operation::Register {
+        RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes()
     } else {
-        &[]
+        bytes::Bytes::new()
     };
+    make_client_prepare_with_body(op, operation, client, user_id, request, &body)
+}
+
+fn make_client_prepare_with_body(
+    op: u64,
+    operation: Operation,
+    client: u128,
+    user_id: u32,
+    request: u64,
+    body: &[u8],
+) -> Message<PrepareHeader> {
     let total_size = HEADER_SIZE + body.len();
     let mut buffer = Owned::<4096>::zeroed(total_size);
     buffer.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
-    let checksum_body = u128::from(iggy_common::calculate_checksum(
-        &buffer.as_slice()[HEADER_SIZE..],
-    ));
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..HEADER_SIZE],
     );
@@ -223,7 +231,7 @@ fn make_client_prepare(
     header.request = request;
     header.session = 1;
     header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
-    header.checksum_body = checksum_body;
+    header.checksum_body = u128::from(iggy_common::calculate_checksum(body));
     Message::try_from(buffer).unwrap()
 }
 
@@ -2186,6 +2194,7 @@ async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_sho
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
             ROOT_CLIENT,
