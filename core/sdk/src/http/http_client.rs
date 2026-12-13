@@ -19,7 +19,7 @@ use crate::diagnostic_events::diagnostic_event_channel;
 use crate::driver::{DeferredLease, MAX_DEFERRED_REQUESTS, fetch_error_is_uncertain};
 use crate::http::http_transport::HttpTransport;
 use crate::prelude::{Client, HttpClientConfig, IggyError, NonZeroIggyDuration};
-use crate::vsr::LIFECYCLE_RETRY_MAX_INTERVAL;
+use crate::vsr::REFUSAL_RETRY_MAX_INTERVAL;
 use async_broadcast::{Receiver, Sender};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -50,11 +50,11 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 /// The first pause before a request refused with [`IggyError::LifecycleBusy`] or
 /// [`IggyError::FreeSpaceReserveReached`] is sent again.
-const LIFECYCLE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const REFUSAL_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// No retry of a [`IggyError::LifecycleBusy`] or [`IggyError::FreeSpaceReserveReached`]
 /// refusal starts past this budget, which matches the time the binary transports wait for one
 /// reply.
-const LIFECYCLE_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+const REFUSAL_RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The query key of [`iggy_common::PollMessages::auto_commit`].
 const AUTO_COMMIT_QUERY_KEY: &str = "auto_commit";
@@ -319,7 +319,7 @@ impl HttpClient {
         self.fail_if_not_authenticated(path)
             .await
             .map_err(DecodeError::without_record)?;
-        let mut retry_interval = LIFECYCLE_RETRY_INTERVAL;
+        let mut retry_interval = REFUSAL_RETRY_INTERVAL;
         loop {
             // Another call can block the partition during the lane wait or a retry pause.
             if progress {
@@ -384,7 +384,7 @@ impl HttpClient {
                 return Err(DecodeError::without_record(error));
             }
             sleep(retry_interval).await;
-            retry_interval = (retry_interval * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
+            retry_interval = (retry_interval * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
 
@@ -624,8 +624,8 @@ impl HttpClient {
 
     /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal, and each 507 that carries
     /// [`IggyError::FreeSpaceReserveReached`], proves that nothing was applied, so the request is
-    /// sent again as a new one after a pause that doubles up to [`LIFECYCLE_RETRY_MAX_INTERVAL`],
-    /// until a retry would start past [`LIFECYCLE_RETRY_DEADLINE`]. A write whose outcome is
+    /// sent again as a new one after a pause that doubles up to [`REFUSAL_RETRY_MAX_INTERVAL`],
+    /// until a retry would start past [`REFUSAL_RETRY_DEADLINE`]. A write whose outcome is
     /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`], and so
     /// does a write answered with a 507 that is not the server's, as a proxy can send. The
     /// caller marks a write with `may_commit`, because a poll with `auto_commit` is a GET that
@@ -675,8 +675,8 @@ impl HttpClient {
     {
         let outcome_unknown = Arc::new(AtomicBool::new(false));
         let client = self.retrying_client(may_commit, &outcome_unknown);
-        let deadline = Instant::now() + LIFECYCLE_RETRY_DEADLINE;
-        let mut pause = LIFECYCLE_RETRY_INTERVAL;
+        let deadline = Instant::now() + REFUSAL_RETRY_DEADLINE;
+        let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
             // The token is copied into the request, so no pause or slow reply holds its lock.
             let request = {
@@ -711,7 +711,7 @@ impl HttpClient {
                 return Err(error);
             }
             sleep(pause).await;
-            pause = (pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL);
+            pause = (pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert_eq!(
             pauses(&requests),
-            [LIFECYCLE_RETRY_INTERVAL, LIFECYCLE_RETRY_INTERVAL * 2]
+            [REFUSAL_RETRY_INTERVAL, REFUSAL_RETRY_INTERVAL * 2]
         );
     }
 
@@ -1121,8 +1121,8 @@ mod tests {
         assert!(matches!(busy, Err(IggyError::LifecycleBusy)), "{busy:?}");
         let requests = server.requests();
         let pauses = pauses(&requests);
-        let doubling = iter::successors(Some(LIFECYCLE_RETRY_INTERVAL), |pause| {
-            Some((*pause * 2).min(LIFECYCLE_RETRY_MAX_INTERVAL))
+        let doubling = iter::successors(Some(REFUSAL_RETRY_INTERVAL), |pause| {
+            Some((*pause * 2).min(REFUSAL_RETRY_MAX_INTERVAL))
         });
         assert_eq!(
             pauses,
@@ -1130,9 +1130,9 @@ mod tests {
             "every pause doubles up to the cap"
         );
         let last = requests.last().unwrap().at;
-        assert!(last < LIFECYCLE_RETRY_DEADLINE, "{last:?}");
+        assert!(last < REFUSAL_RETRY_DEADLINE, "{last:?}");
         assert!(
-            last + LIFECYCLE_RETRY_MAX_INTERVAL >= LIFECYCLE_RETRY_DEADLINE,
+            last + REFUSAL_RETRY_MAX_INTERVAL >= REFUSAL_RETRY_DEADLINE,
             "another retry fit before the deadline: {last:?}"
         );
     }

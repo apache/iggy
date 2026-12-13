@@ -26,9 +26,10 @@ use iggy_common::{IggyError, eviction_reason_to_error};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Each retry of a [`IggyError::LifecycleBusy`] refusal is a new request that commits another
-/// refusal, so the pause between retries doubles up to this cap.
-pub const LIFECYCLE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(1);
+/// Each retry of a refused request is a new request, and a retry of an
+/// [`IggyError::LifecycleBusy`] refusal commits another refusal, so the pause between retries
+/// doubles up to this cap.
+pub const REFUSAL_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The id of every request without a session. A bound id is never 0, and a
 /// link sends one unbound request at a time, so no reply to an unbound

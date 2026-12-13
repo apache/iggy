@@ -140,11 +140,14 @@ pub trait MessageClient {
     /// message durability also requires recoverable stable-storage copies on
     /// the quorum.
     ///
-    /// While the free space on the data disk of the partition primary is below
-    /// `[node] free_space_reserve`, the primary refuses the send with
-    /// `FreeSpaceReserveReached` (4109) and stores nothing. Binary clients send
-    /// it again to the same primary until the request deadline, and then return
-    /// that error. HTTP clients send it again up to their configured retries.
+    /// When the free space on the data disk of the partition primary, minus the
+    /// space the batch needs, would be below `[node] free_space_reserve`, the
+    /// primary refuses the batch with `FreeSpaceReserveReached` (4109) and
+    /// stores nothing. Binary clients send it again to the same primary until
+    /// the request deadline, and then return that error. HTTP clients send it
+    /// again only when the 507 answer carries 4109, until a 30-second budget
+    /// ends. They report any other 507 as `TransientNotCommitted` (57), because
+    /// a proxy can answer 507 after the server stored the send.
     ///
     /// Binary clients refresh the partition context once after a definitive
     /// `HistoryUnavailable` (87) refusal. A refusal after an uncertain send
