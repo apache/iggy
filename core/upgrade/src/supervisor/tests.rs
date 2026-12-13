@@ -1,0 +1,319 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::catalog::candidate_identity;
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::process::ExitStatus;
+use tempfile::TempDir;
+
+const SLEEP: &str = "/bin/sleep";
+const TEXT_BUSY: i32 = 26;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_configured_slot_when_starting_should_prove_the_process_and_stop_it_gracefully() {
+    let root = TempDir::new().expect("root");
+    let mut supervisor = supervisor(root.path(), &[1]);
+    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+
+    let started = supervisor
+        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .expect("start");
+    let occupants = supervisor.occupants(NodeSlot(1)).expect("occupants");
+    let report = supervisor
+        .stop(&started, Duration::from_secs(10))
+        .expect("stop");
+
+    assert_eq!(started.executable, expected);
+    assert_eq!(
+        started.configuration,
+        supervisor
+            .configuration_digest(NodeSlot(1))
+            .expect("configuration")
+    );
+    assert_eq!(started.kernel_boot, kernel_boot().expect("kernel boot"));
+    assert_eq!(
+        started.boot,
+        boot_identity(started.kernel_boot, started.pid, started.start)
+    );
+    assert_eq!(occupants, vec![started]);
+    assert!(!report.forced);
+    assert_eq!(
+        supervisor.probe(&started).expect("probe"),
+        ProcessState::Exited
+    );
+    assert!(
+        supervisor
+            .occupants(NodeSlot(1))
+            .expect("occupants")
+            .is_empty(),
+        "the volume is free"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_recorded_lifetime_that_no_longer_matches_when_stopping_should_never_signal_the_occupant()
+{
+    let root = TempDir::new().expect("root");
+    let mut supervisor = supervisor(root.path(), &[1]);
+    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let running = supervisor
+        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .expect("start");
+    let reused_pid = ProcessIdentity {
+        start: StartTicks(running.start.0.saturating_sub(1)),
+        boot: boot_identity(
+            running.kernel_boot,
+            running.pid,
+            StartTicks(running.start.0.saturating_sub(1)),
+        ),
+        ..running
+    };
+    let other_machine_boot = ProcessIdentity {
+        kernel_boot: KernelBoot(running.kernel_boot.0 ^ 1),
+        boot: BootIdentity(running.boot.0 ^ 1),
+        ..running
+    };
+
+    let stale = supervisor.signal_stop(&reused_pid).expect("stale stop");
+    let rebooted = supervisor.kill(&other_machine_boot).expect("stale kill");
+
+    assert_eq!(stale, ProcessState::Exited);
+    assert_eq!(rebooted, ProcessState::Exited);
+    assert_eq!(
+        supervisor.probe(&running).expect("probe"),
+        ProcessState::Running
+    );
+    let _: StopReport = supervisor
+        .stop(&running, Duration::from_secs(10))
+        .expect("stop");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_new_supervisor_after_a_lost_stop_reply_when_reconciling_should_prove_the_lifetime_again()
+{
+    let root = TempDir::new().expect("root");
+    let mut first = supervisor(root.path(), &[1]);
+    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let running = first
+        .start(NodeSlot(1), Path::new(SLEEP), expected)
+        .expect("start");
+    let mut restarted = supervisor(root.path(), &[1]);
+
+    let adopted = restarted.probe(&running).expect("probe");
+    let report = restarted
+        .stop(&running, Duration::from_secs(10))
+        .expect("stop");
+    let after = restarted.probe(&running).expect("probe again");
+
+    assert_eq!(adopted, ProcessState::Running);
+    assert!(!report.forced);
+    assert_eq!(after, ProcessState::Exited);
+    assert!(
+        first
+            .wait_exit(&running, Duration::from_secs(10))
+            .expect("reap")
+    );
+    assert!(
+        restarted
+            .occupants(NodeSlot(1))
+            .expect("occupants")
+            .is_empty(),
+        "the volume is free"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_another_executable_or_a_held_volume_when_starting_should_refuse_before_any_spawn() {
+    let root = TempDir::new().expect("root");
+    let mut supervisor = supervisor(root.path(), &[1]);
+    let expected = digest_file(Path::new(SLEEP)).expect("digest");
+    let volume = supervisor
+        .launch(NodeSlot(1))
+        .expect("launch")
+        .data_directory
+        .clone();
+    let mut foreign = Command::new(SLEEP)
+        .arg("600")
+        .current_dir(&volume)
+        .spawn()
+        .expect("foreign process");
+    let foreign_pid = foreign.id();
+
+    let held = supervisor.start(NodeSlot(1), Path::new(SLEEP), expected);
+    foreign.kill().expect("kill foreign");
+    let _: ExitStatus = foreign.wait().expect("reap foreign");
+
+    assert!(
+        matches!(&held, Err(SupervisorError::VolumeHeld { pids, .. }) if pids.contains(&foreign_pid)),
+        "{held:?}"
+    );
+    let mismatch = supervisor.start(NodeSlot(1), Path::new(SLEEP), Digest::of(b"another build"));
+    assert!(
+        matches!(mismatch, Err(SupervisorError::ExecutableMismatch { .. })),
+        "{mismatch:?}"
+    );
+    assert!(
+        supervisor
+            .occupants(NodeSlot(1))
+            .expect("occupants")
+            .is_empty(),
+        "the volume is free"
+    );
+}
+
+#[test]
+fn given_an_executable_that_reports_the_right_build_when_its_bytes_differ_should_be_caught_by_the_digest()
+ {
+    let root = TempDir::new().expect("root");
+    let reported = serde_json::to_string(&reported_candidate()).expect("identity");
+    let selected = script(root.path(), "selected", &reported, "");
+    let impostor = script(root.path(), "impostor", &reported, "# another build\n");
+
+    let selected_identity = identify(&selected);
+    let impostor_identity = identify(&impostor);
+
+    assert_eq!(
+        selected_identity.release,
+        candidate_identity().expect("candidate")
+    );
+    assert_eq!(impostor_identity.release, selected_identity.release);
+    assert_ne!(impostor_identity.digest, selected_identity.digest);
+}
+
+#[test]
+fn given_an_executable_without_a_build_identity_when_identifying_should_refuse() {
+    let root = TempDir::new().expect("root");
+    let silent = script(root.path(), "silent", "not an identity", "");
+
+    let refused = loop {
+        match Supervisor::executable_identity(&silent) {
+            Err(SupervisorError::Spawn { source, .. })
+                if source.raw_os_error() == Some(TEXT_BUSY) => {}
+            other => break other,
+        }
+    };
+
+    assert!(
+        matches!(refused, Err(SupervisorError::BuildIdentity { .. })),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn given_nested_or_relative_paths_when_configuring_should_refuse() {
+    let root = TempDir::new().expect("root");
+    let outer = launch(root.path(), 1);
+    let inner = SlotLaunch {
+        slot: NodeSlot(2),
+        data_directory: outer.data_directory.join("nested"),
+        ..launch(root.path(), 2)
+    };
+    let relative = SlotLaunch {
+        executable: PathBuf::from("sleep"),
+        ..launch(root.path(), 3)
+    };
+
+    let nested = Supervisor::new([outer, inner]);
+    let unanchored = Supervisor::new([relative]);
+
+    assert!(
+        matches!(nested, Err(SupervisorError::OverlappingVolumes { .. })),
+        "{nested:?}"
+    );
+    assert!(
+        matches!(unanchored, Err(SupervisorError::NotAbsolute(_))),
+        "{unanchored:?}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn given_a_non_linux_host_when_creating_a_supervisor_should_refuse_process_control() {
+    assert!(matches!(
+        Supervisor::new([]),
+        Err(SupervisorError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor(root: &Path, slots: &[u8]) -> Supervisor {
+    Supervisor::new(slots.iter().map(|slot| launch(root, *slot))).expect("supervisor")
+}
+
+fn launch(root: &Path, slot: u8) -> SlotLaunch {
+    let data_directory = root.join(format!("node-{slot}"));
+    fs::create_dir_all(&data_directory).expect("data directory");
+    SlotLaunch {
+        slot: NodeSlot(slot),
+        executable: PathBuf::from(SLEEP),
+        data_directory: data_directory.clone(),
+        configuration: None,
+        arguments: vec!["600".to_owned()],
+        environment: BTreeMap::from([(
+            "IGGY_PATH".to_owned(),
+            data_directory.display().to_string(),
+        )]),
+        working_directory: data_directory,
+        log_file: root.join(format!("node-{slot}.log")),
+    }
+}
+
+fn reported_candidate() -> ReportedIdentity {
+    let candidate = candidate_identity().expect("candidate");
+    ReportedIdentity {
+        server: candidate.key.server.to_string(),
+        replica_wire_revision: candidate.key.wire.0,
+        protocol_minimum: candidate.protocol.minimum,
+        protocol_maximum: candidate.protocol.maximum,
+        storage_marker: candidate.storage_marker.0,
+        snapshot_min_readable: candidate.snapshots.min_readable,
+        snapshot_written: candidate.snapshots.written,
+        snapshot_activated: candidate.snapshots.activated,
+        activation_level: candidate.activation_level.0,
+        client_table_magic: candidate.client_table_magic,
+        state_manifest_magic: candidate.state_manifest_magic,
+    }
+}
+
+/// An executable shell script that prints `line` for any argument.
+fn script(directory: &Path, name: &str, line: &str, extra: &str) -> PathBuf {
+    let path = directory.join(name);
+    fs::write(
+        &path,
+        format!("#!/bin/sh\n{extra}printf '%s\\n' '{line}'\n"),
+    )
+    .expect("script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
+    path
+}
+
+/// The identity of `path`, retried while a concurrent fork still holds its write descriptor.
+fn identify(path: &Path) -> ExecutableIdentity {
+    loop {
+        match Supervisor::executable_identity(path) {
+            Err(SupervisorError::Spawn { source, .. })
+                if source.raw_os_error() == Some(TEXT_BUSY) => {}
+            other => return other.expect("identity"),
+        }
+    }
+}

@@ -243,6 +243,39 @@ fn given_an_eligible_pair_on_an_unsafe_deployment_when_assessing_should_block_wi
 }
 
 #[test]
+fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
+    let matrix = compiled_matrix().expect("catalog");
+    let candidate = crate::catalog::candidate_identity().expect("catalog").key;
+    let request = request(candidate.clone(), &[StepMode::Rolling]);
+    let mut observation = DeploymentObservation {
+        slots: slots(&candidate),
+        ..observation(15)
+    };
+    observation.slots[2].rack = Some(1);
+    observation.groups = vec![
+        group(1, &[0, 1, 2], &[0, 1, 2]),
+        group(2, &[0, 1], &[0, 1]),
+        group(3, &[0, 1, 2], &[0, 2]),
+    ];
+
+    let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
+
+    let named: Vec<(BlockerKind, String)> = assessment
+        .blockers
+        .iter()
+        .map(|blocker| (blocker.kind, blocker.subject.clone()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (BlockerKind::RackLoss, "group 1".to_owned()),
+            (BlockerKind::GroupTooSmall, "group 2".to_owned()),
+            (BlockerKind::GroupDegraded, "group 3".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn given_shuffled_pages_and_new_health_samples_when_reassessing_should_keep_the_digest() {
     let matrix = compiled_matrix().expect("catalog");
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);

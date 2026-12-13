@@ -196,6 +196,39 @@ Revisions 16 and 17 refuse each other's replica links. Finish membership changes
 
 To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
+## Plan and run upgrades with iggy-upgrade
+
+`iggy-upgrade` is a supervisor for the processes and volumes of one deployment on one host. It starts and stops `iggy-server` itself, so disable every service manager restart policy of those processes first. It reads a TOML deployment file that lists the control journal directory, the cluster user and the source of its password, and for every slot the node id, executable, data directory, configuration, environment, log file, TCP address and HTTP URL. The journal directory must lie outside every data directory. Passwords come from an environment variable or a file and never appear in output.
+
+```toml
+journal = "/var/lib/iggy-upgrade/journal"
+restart_policies_disabled = true
+
+[cluster]
+username = "iggy"
+password = { source = "file", path = "/etc/iggy-upgrade/password" }
+activation_level = 2
+
+[[slots]]
+slot = 0
+executable = "/opt/iggy/current/iggy-server"
+data_directory = "/var/lib/iggy/node-0"
+configuration = "/etc/iggy/node-0.toml"
+log_file = "/var/log/iggy/node-0.log"
+tcp = "10.0.0.10:8090"
+http = "http://10.0.0.10:3000"
+```
+
+Add one `[[slots]]` table per replica. Every command takes the file with `--deployment`.
+
+| Command | What it does |
+| --- | --- |
+| `assess --target <path>` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It changes nothing and journals the plan digest. |
+| `roll --target <path>` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
+| `status`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
+
+Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
+
 ## Check the cutover
 
 Run producers and consumers against the new deployment before moving application traffic. Test resource creation, permissions, message payloads and headers, checkpoints, and reconnects. For a cluster, also test requests to different partition primaries and node failure. An accepted write and a processed message are different events. Select the required [durability policies](/docs/server/durability) and commit behavior explicitly.

@@ -1,0 +1,1396 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
+use crate::ids::{
+    BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
+};
+use crate::supervisor::ProcessIdentity;
+use fs2::FileExt;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The version of the journal's file layout.
+pub const JOURNAL_FORMAT: u32 = 1;
+/// The largest record or checkpoint the journal writes or reads.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The file whose exclusive lock makes its holder the only writer.
+pub const LOCK_FILE: &str = "journal.lock";
+/// The file holding the newest complete checkpoint.
+pub const CHECKPOINT_FILE: &str = "checkpoint";
+const CHECKPOINT_STAGING_FILE: &str = "checkpoint.next";
+const RECORDS_PREFIX: &str = "records.";
+const LENGTH_BYTES: usize = 4;
+const DIGEST_BYTES: usize = 32;
+const FRAME_HEADER_BYTES: usize = LENGTH_BYTES + DIGEST_BYTES;
+
+/// What a plan record carries: the immutable inputs of one plan kind.
+pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {}
+
+impl<T> PlanPayload for T where T: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug
+{}
+
+/// The term of the executor that owns the journal. Every open raises it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OwnerTerm(pub u64);
+
+/// The number of one step inside a plan generation, rising from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StepNumber(pub u64);
+
+/// The position of one record in the journal, rising from 0 across checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RecordSequence(pub u64);
+
+/// One durable record: its position, the owner term that wrote it and what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "P: PlanPayload")]
+pub struct JournalRecord<P> {
+    /// The position of the record.
+    pub sequence: RecordSequence,
+    /// The owner term of the executor that wrote it.
+    pub term: OwnerTerm,
+    /// What the record says.
+    pub entry: JournalEntry<P>,
+}
+
+/// What one record says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+// Externally tagged: an internal tag buffers the record, and that buffer cannot carry u128 or integer map keys.
+#[serde(rename_all = "snake_case", bound = "P: PlanPayload")]
+#[strum(serialize_all = "snake_case")]
+pub enum JournalEntry<P> {
+    /// An executor took ownership with the next term.
+    OwnerClaimed {
+        /// The operating system process of the executor.
+        process: u32,
+    },
+    /// A plan with its immutable inputs was accepted under a new generation.
+    PlanAccepted {
+        /// The non-reusable generation of the plan.
+        generation: PlanGeneration,
+        /// The digest of the assessment inputs the plan executes.
+        digest: Digest,
+        /// The plan.
+        plan: P,
+    },
+    /// The intent of a step, written and synchronized before its effect.
+    StepIntended(StepIntent),
+    /// The observed result of the outstanding step.
+    StepFinished {
+        /// The plan generation.
+        generation: PlanGeneration,
+        /// The step the result belongs to.
+        step: StepNumber,
+        /// What was observed.
+        outcome: StepOutcome,
+    },
+    /// The operator asked to stop dispatching new disruptions.
+    CancelRequested {
+        /// The plan generation.
+        generation: PlanGeneration,
+    },
+    /// Every launched effect was reconciled and the plan ended cancelled.
+    CancellationApplied {
+        /// The plan generation.
+        generation: PlanGeneration,
+    },
+    /// The plan halted, and only the named recovery choice continues it.
+    RecoveryRequired {
+        /// The plan generation.
+        generation: PlanGeneration,
+        /// Why the plan halted and what clears it.
+        recovery: RecoveryRequired,
+    },
+    /// The operator resumed the plan after a recovery.
+    RecoveryCleared {
+        /// The plan generation.
+        generation: PlanGeneration,
+    },
+    /// Every step of the plan finished.
+    PlanCompleted {
+        /// The plan generation.
+        generation: PlanGeneration,
+    },
+    /// An operator assessment produced this digest of its inputs.
+    Assessed {
+        /// The digest.
+        digest: Digest,
+    },
+}
+
+/// The intent of one step, persisted before its effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepIntent {
+    /// The plan generation.
+    pub generation: PlanGeneration,
+    /// The step number, one above the previous step.
+    pub step: StepNumber,
+    /// The request identity, kept across every retry of the step.
+    pub request: RequestKey,
+    /// What the step expects to find before its effect.
+    pub expected: ExpectedPrior,
+    /// The slot, disk and boot the step acts on.
+    pub target: StepTarget,
+    /// The effect the step intends.
+    pub effect: IntendedEffect,
+}
+
+/// The state a step was planned against. A changed state withholds the effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExpectedPrior {
+    /// The membership revision the step was planned against.
+    pub revision: Option<MembershipRevision>,
+    /// The maintenance operation the step belongs to.
+    pub operation: Option<OperationId>,
+    /// The metadata primary whose evidence authorized the step.
+    pub observer: Option<NodeSlot>,
+    /// The metadata view of that evidence.
+    pub metadata_view: Option<u32>,
+    /// The applied metadata position of the primary sampled before a stop.
+    pub applied_floor: Option<MetadataPosition>,
+}
+
+/// The slot, disk and boot one step acts on. A coordinated step over every
+/// slot names the lowest slot of its plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTarget {
+    /// The slot.
+    pub slot: NodeSlot,
+    /// The disk bound to the slot.
+    pub disk: DiskIncarnation,
+    /// The boot the step acts on, required for a stop.
+    pub boot: Option<BootIdentity>,
+}
+
+/// The effect a step intends.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum IntendedEffect {
+    /// Open a maintenance window on the slot.
+    OpenMaintenance,
+    /// Stop the named boot gracefully.
+    StopProcess,
+    /// Start the slot on its disk with the executable of this digest.
+    StartProcess {
+        /// The digest of the executable bytes.
+        executable: Digest,
+    },
+    /// Wait until the restarted node rejoined every group.
+    AwaitRejoin,
+    /// Close the maintenance window with its own request.
+    CloseMaintenance,
+}
+
+/// What a step observed once its effect ran or was withheld.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum StepOutcome {
+    /// The server opened the window.
+    MaintenanceOpened {
+        /// The maintenance operation.
+        operation: OperationId,
+        /// The membership revision after opening.
+        revision: MembershipRevision,
+    },
+    /// The named boot ended.
+    Stopped {
+        /// Whether the grace period ran out and the process was killed.
+        forced: bool,
+        /// Whether a later observation, not the stop reply, proved the end.
+        reconciled: bool,
+    },
+    /// A new boot of the slot runs the selected executable.
+    Started {
+        /// The verified process.
+        process: ProcessIdentity,
+        /// Whether a later observation, not the start reply, proved the start.
+        reconciled: bool,
+    },
+    /// The restarted node serves every group again.
+    Rejoined {
+        /// The metadata primary that reported the node ready.
+        observer: NodeSlot,
+        /// The metadata view of that report.
+        metadata_view: u32,
+        /// The applied metadata position the node reached.
+        applied: MetadataPosition,
+    },
+    /// The server closed the window.
+    MaintenanceClosed {
+        /// The membership revision after closing.
+        revision: MembershipRevision,
+    },
+    /// The effect did not happen.
+    Withheld {
+        /// Why.
+        reason: WithheldReason,
+        /// Human context without secrets.
+        detail: String,
+    },
+}
+
+/// Why a step's effect did not happen.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum WithheldReason {
+    /// A fresh read no longer allowed the stop, so the dispatch was revoked.
+    AssessmentChanged,
+    /// The server refused the request at a stale membership revision.
+    RevisionChanged,
+    /// Another cluster operation holds the deployment.
+    OperationActive,
+    /// The slot runs a process the journal never started, which is never signaled.
+    ForeignOccupant,
+    /// The selected executable did not start or exited.
+    StartFailed,
+    /// The server refused the request for a reason a retry does not change.
+    Refused,
+}
+
+/// Why a plan halted and the one choice that continues it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRequired {
+    /// The slot the halt names, if any.
+    pub slot: Option<NodeSlot>,
+    /// Why the plan halted.
+    pub cause: RecoveryCause,
+    /// What the operator does next.
+    pub choice: RecoveryChoice,
+    /// Human context without secrets.
+    pub detail: String,
+}
+
+/// Why a plan halted.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RecoveryCause {
+    /// The server never allowed the planned stop within the budget.
+    StopNotSafe,
+    /// The restarted node did not rejoin within the budget.
+    NodeDidNotReturn,
+    /// Another voter became unavailable during the step.
+    AnotherNodeLost,
+    /// The slot reports another disk than the plan names.
+    WrongDisk,
+    /// The selected executable did not start or did not stay up.
+    TargetStartFailed,
+    /// A process the journal never started occupies the slot.
+    ForeignOccupant,
+    /// Another process still uses the slot's data directory.
+    VolumeHeld,
+    /// The server refused to open or close the window.
+    MaintenanceRefused,
+    /// The executable on disk no longer has the planned digest or identity.
+    ExecutableChanged,
+    /// No metadata primary answered within the budget, so the outcome of a request is unknown.
+    ClusterUnreachable,
+    /// The coordinated backup could not be taken or verified.
+    BackupFailed,
+    /// An isolated clone did not recover or serve the backup.
+    RehearsalFailed,
+    /// The target refused a stopped disk in its storage preflight.
+    PreflightRefused,
+    /// The durable selection is missing or contradicts a selector or a disk.
+    SelectionUnresolved,
+    /// A started slot did not prove the selected build, disk and data.
+    VerificationFailed,
+    /// The backup could not be swapped into place.
+    RestoreFailed,
+}
+
+/// The one action that continues a halted plan.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RecoveryChoice {
+    /// Bring the named node back on its own disk with the selected build, then resume.
+    RestoreNodeThenResume,
+    /// Clear the blocker the server names, then resume, or cancel the plan.
+    ClearBlockerThenResume,
+    /// Repair forward on the selected build, or stop everything for a coordinated restore.
+    RepairForwardOrCoordinatedRestore,
+    /// Stop the process the supervisor did not start, then resume.
+    RemoveForeignProcessThenResume,
+    /// Reattach the planned disk to the slot, then resume.
+    ReattachDiskThenResume,
+    /// Restore the planned executable, then resume.
+    RestoreExecutableThenResume,
+    /// Restore the connection to a metadata primary, then resume the same request.
+    RestoreConnectivityThenResume,
+    /// Fix the named cause and resume, or cancel to restart the source build on the untouched disks.
+    FixThenResumeOrCancel,
+    /// Fix the named cause, then resume the same step. Nothing else is safe.
+    FixThenResume,
+    /// Make the journal and the selectors agree, then resume. Every process stays stopped.
+    ReconcileSelectionThenResume,
+}
+
+/// Every plan the journal keeps and what each one did, folded from the records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "P: PlanPayload")]
+pub struct JournalState<P> {
+    /// The current owner term.
+    pub term: OwnerTerm,
+    /// The process of the current owner.
+    pub owner_process: Option<u32>,
+    /// The sequence the next record takes.
+    pub next_sequence: RecordSequence,
+    /// No plan below this generation is accepted, pruned history included.
+    pub min_accepted_generation: PlanGeneration,
+    /// The plans the journal keeps, oldest first.
+    pub plans: Vec<PlanState<P>>,
+    /// Boots whose stop completed. A stop never names one again.
+    pub ended_boots: BTreeSet<(NodeSlot, BootIdentity)>,
+    /// The digest of the newest recorded operator assessment.
+    #[serde(default)]
+    pub assessment: Option<Digest>,
+}
+
+/// One plan and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "P: PlanPayload")]
+pub struct PlanState<P> {
+    /// The generation.
+    pub generation: PlanGeneration,
+    /// The digest of the assessment inputs.
+    pub digest: Digest,
+    /// The plan.
+    pub plan: P,
+    /// The steps in order.
+    pub steps: Vec<StepState>,
+    /// Whether the operator asked to stop dispatching.
+    pub cancel_requested: bool,
+    /// The halt that waits for the operator.
+    pub recovery: Option<RecoveryRequired>,
+    /// How the plan ended.
+    pub terminal: Option<Terminal>,
+}
+
+/// One step: its intent and, once observed, its outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepState {
+    /// The intent.
+    pub intent: StepIntent,
+    /// The outcome, `None` while the effect may still be in flight.
+    pub outcome: Option<StepOutcome>,
+}
+
+/// How a plan ended.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Terminal {
+    /// Every step finished.
+    Completed,
+    /// Cancellation was requested and applied.
+    Cancelled,
+}
+
+/// Where a plan stands.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum PlanStatus {
+    /// Steps may dispatch.
+    Active,
+    /// No new disruption dispatches, launched work is still reconciled.
+    CancelRequested,
+    /// The plan halted until the operator takes the recovery choice.
+    RecoveryRequired,
+    /// Every step finished.
+    Completed,
+    /// Cancellation was applied.
+    Cancelled,
+}
+
+/// What opening the journal found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenReport {
+    /// The owner term this executor holds.
+    pub term: OwnerTerm,
+    /// Bytes of a torn last record that never became durable and were discarded.
+    pub discarded_torn_bytes: u64,
+}
+
+/// A journal that cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    /// A file operation failed.
+    #[error("cannot use the journal file {path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: io::Error,
+    },
+    /// Another executor holds the journal.
+    #[error("another executor holds the journal at {0}")]
+    Locked(PathBuf),
+    /// A record or checkpoint could not be encoded or decoded.
+    #[error("cannot encode or decode a journal record: {0}")]
+    Codec(#[from] serde_json::Error),
+    /// The checkpoint is damaged.
+    #[error("the journal checkpoint {0} is damaged")]
+    CorruptCheckpoint(PathBuf),
+    /// A damaged record has valid records after it, so it is no torn tail.
+    #[error("the record at byte {offset} of {path} is damaged and records follow it")]
+    CorruptRecord {
+        /// The records file.
+        path: PathBuf,
+        /// The byte offset of the damaged record.
+        offset: u64,
+    },
+    /// The checkpoint names a records file that does not exist.
+    #[error("the records file {0} that the checkpoint names is missing")]
+    MissingRecords(PathBuf),
+    /// The journal was written by another layout version.
+    #[error("the journal format is {found}, this build reads {expected}")]
+    Format {
+        /// The format found.
+        found: u32,
+        /// The format this build reads.
+        expected: u32,
+    },
+    /// A record or checkpoint is larger than the journal accepts.
+    #[error("a journal frame of {0} bytes exceeds the limit")]
+    FrameTooLarge(usize),
+    /// The records contradict each other or the request.
+    #[error("{0}")]
+    Conflict(#[from] Conflict),
+}
+
+/// A record that contradicts the history before it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Conflict {
+    /// The record is out of order.
+    #[error("record {found} follows record {expected} out of order")]
+    SequenceGap {
+        /// The sequence the record should carry.
+        expected: u64,
+        /// The sequence it carries.
+        found: u64,
+    },
+    /// The record comes from an older owner.
+    #[error("a record of owner term {found} arrived under term {current}")]
+    StaleTerm {
+        /// The record's term.
+        found: u64,
+        /// The current term.
+        current: u64,
+    },
+    /// The record names a term no claim introduced.
+    #[error("owner term {found} was never claimed after term {current}")]
+    UnclaimedTerm {
+        /// The record's term.
+        found: u64,
+        /// The current term.
+        current: u64,
+    },
+    /// The generation lies below the minimum the journal accepts.
+    #[error("generation {0} is below the minimum accepted generation")]
+    GenerationPruned(u64),
+    /// The generation was used before.
+    #[error("generation {0} was used before")]
+    GenerationReused(u64),
+    /// Another plan is still open.
+    #[error("plan generation {0} is still open")]
+    PlanOpen(u64),
+    /// No plan has the generation.
+    #[error("no plan has generation {0}")]
+    UnknownPlan(u64),
+    /// The plan already ended, so nothing more can be recorded for it.
+    #[error("plan generation {0} already ended")]
+    PlanEnded(u64),
+    /// The step number does not follow the previous one.
+    #[error("step {found} does not follow step {last}")]
+    StepOrder {
+        /// The previous step.
+        last: u64,
+        /// The step the record names.
+        found: u64,
+    },
+    /// The previous step still waits for its outcome.
+    #[error("step {0} still waits for its outcome")]
+    StepOutstanding(u64),
+    /// No step waits for the outcome the record carries.
+    #[error("step {0} waits for no outcome")]
+    NoOutstandingStep(u64),
+    /// The outcome does not answer the step's effect.
+    #[error("the outcome {outcome} does not answer the effect {effect}")]
+    OutcomeMismatch {
+        /// The effect.
+        effect: &'static str,
+        /// The outcome.
+        outcome: &'static str,
+    },
+    /// The request identity was used by an earlier step.
+    #[error("request {0} was used by an earlier step")]
+    RequestReused(RequestKey),
+    /// A stop names a boot that an earlier stop already ended.
+    #[error("{slot} boot {boot} already ended, a stop never names it again")]
+    EndedBoot {
+        /// The slot.
+        slot: NodeSlot,
+        /// The ended boot.
+        boot: u128,
+    },
+    /// A stop names no boot.
+    #[error("a stop must name the boot it ends")]
+    StopWithoutBoot,
+    /// No new disruption dispatches once cancellation was requested.
+    #[error("cancellation was requested, no new disruption dispatches")]
+    DispatchAfterCancel,
+    /// The plan waits for a recovery choice.
+    #[error("plan generation {0} waits for a recovery choice")]
+    RecoveryPending(u64),
+    /// No recovery waits.
+    #[error("plan generation {0} waits for no recovery")]
+    NoRecovery(u64),
+    /// Cancellation was already requested.
+    #[error("cancellation of plan generation {0} was already requested")]
+    CancelAlreadyRequested(u64),
+    /// Cancellation was not requested.
+    #[error("cancellation of plan generation {0} was never requested")]
+    CancelNotRequested(u64),
+}
+
+/// The single exclusively locked control journal of one deployment.
+#[derive(Debug)]
+pub struct ControlJournal<P> {
+    directory: PathBuf,
+    _lock: File,
+    records_index: u64,
+    records: File,
+    state: JournalState<P>,
+}
+
+impl<P: PlanPayload> ControlJournal<P> {
+    /// Open the journal in `directory` as its only writer and take the next owner term.
+    ///
+    /// A torn last record never became durable, so it is discarded. Any other
+    /// damage or contradiction refuses the open.
+    ///
+    /// # Errors
+    /// Returns [`JournalError::Locked`] when another executor holds the
+    /// journal, and the damage or conflict found otherwise.
+    pub fn open(directory: &Path) -> Result<(Self, OpenReport), JournalError> {
+        fs::create_dir_all(directory).map_err(io_at(directory))?;
+        let lock_path = directory.join(LOCK_FILE);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(io_at(&lock_path))?;
+        if lock.try_lock_exclusive().is_err() {
+            return Err(JournalError::Locked(directory.to_path_buf()));
+        }
+        let loaded = load(directory)?;
+        remove_stale_files(directory, loaded.records_index)?;
+        let records_path = records_path(directory, loaded.records_index);
+        let created = !records_path.exists();
+        let records = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&records_path)
+            .map_err(io_at(&records_path))?;
+        if created {
+            sync_directory(directory)?;
+        }
+        let discarded_torn_bytes = loaded.torn_bytes;
+        if discarded_torn_bytes > 0 {
+            records
+                .set_len(loaded.valid_bytes)
+                .map_err(io_at(&records_path))?;
+            records.sync_all().map_err(io_at(&records_path))?;
+            tracing::warn!(
+                journal = %directory.display(),
+                discarded_torn_bytes,
+                "The journal discarded a torn last record of {discarded_torn_bytes} bytes that never became durable."
+            );
+        }
+        let mut journal = Self {
+            directory: directory.to_path_buf(),
+            _lock: lock,
+            records_index: loaded.records_index,
+            records,
+            state: loaded.state,
+        };
+        let next_term = OwnerTerm(journal.state.term.0.saturating_add(1));
+        let _: RecordSequence = journal.append_as(
+            next_term,
+            JournalEntry::OwnerClaimed {
+                process: std::process::id(),
+            },
+        )?;
+        tracing::info!(
+            journal = %directory.display(),
+            term = next_term.0,
+            "The executor owns the journal under term {}.",
+            next_term.0
+        );
+        Ok((
+            journal,
+            OpenReport {
+                term: next_term,
+                discarded_torn_bytes,
+            },
+        ))
+    }
+
+    /// Read the journal in `directory` without taking ownership, for status.
+    ///
+    /// # Errors
+    /// Returns the damage or conflict found.
+    pub fn inspect(directory: &Path) -> Result<JournalState<P>, JournalError> {
+        load(directory).map(|loaded| loaded.state)
+    }
+
+    /// The folded state.
+    #[must_use]
+    pub const fn state(&self) -> &JournalState<P> {
+        &self.state
+    }
+
+    /// The owner term this executor holds.
+    #[must_use]
+    pub const fn term(&self) -> OwnerTerm {
+        self.state.term
+    }
+
+    /// The directory of the journal.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Append `entry` under this executor's term, synchronized before it returns.
+    ///
+    /// # Errors
+    /// Returns the conflict the entry causes or the write failure.
+    pub fn append(&mut self, entry: JournalEntry<P>) -> Result<RecordSequence, JournalError> {
+        self.append_as(self.state.term, entry)
+    }
+
+    /// Append `entry` under `term`. An actuator holding an older term is refused.
+    ///
+    /// # Errors
+    /// Returns [`Conflict::StaleTerm`] for an older term, the conflict the
+    /// entry causes or the write failure.
+    pub fn append_as(
+        &mut self,
+        term: OwnerTerm,
+        entry: JournalEntry<P>,
+    ) -> Result<RecordSequence, JournalError> {
+        let record = JournalRecord {
+            sequence: self.state.next_sequence,
+            term,
+            entry,
+        };
+        let mut next = self.state.clone();
+        next.apply(&record)?;
+        let frame = encode_frame(&serde_json::to_vec(&record)?)?;
+        let path = records_path(&self.directory, self.records_index);
+        self.records.write_all(&frame).map_err(io_at(&path))?;
+        self.records.sync_data().map_err(io_at(&path))?;
+        self.state = next;
+        Ok(record.sequence)
+    }
+
+    /// Accept `plan` under the next unused generation.
+    ///
+    /// # Errors
+    /// Returns [`Conflict::PlanOpen`] while another plan is open, or the write failure.
+    pub fn accept_plan(&mut self, digest: Digest, plan: P) -> Result<PlanGeneration, JournalError> {
+        let generation = self.state.next_generation();
+        let _: RecordSequence = self.append(JournalEntry::PlanAccepted {
+            generation,
+            digest,
+            plan,
+        })?;
+        Ok(generation)
+    }
+
+    /// Fold the records into a new checkpoint, drop ended plans and keep the
+    /// minimum accepted generation above them.
+    ///
+    /// # Errors
+    /// Returns the write failure. The previous checkpoint stays valid until
+    /// the new one and its directory entry are durable.
+    pub fn compact(&mut self) -> Result<(), JournalError> {
+        let pruned = self.state.pruned();
+        let next_index = self.records_index.saturating_add(1);
+        let next_records_path = records_path(&self.directory, next_index);
+        let next_records = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&next_records_path)
+            .map_err(io_at(&next_records_path))?;
+        next_records.sync_all().map_err(io_at(&next_records_path))?;
+        sync_directory(&self.directory)?;
+        let checkpoint = Checkpoint {
+            format: JOURNAL_FORMAT,
+            records: next_index,
+            state: pruned.clone(),
+        };
+        let staging = self.directory.join(CHECKPOINT_STAGING_FILE);
+        write_synced(&staging, &encode_frame(&serde_json::to_vec(&checkpoint)?)?)?;
+        let target = self.directory.join(CHECKPOINT_FILE);
+        fs::rename(&staging, &target).map_err(io_at(&target))?;
+        sync_directory(&self.directory)?;
+        let previous = records_path(&self.directory, self.records_index);
+        self.records = OpenOptions::new()
+            .append(true)
+            .open(&next_records_path)
+            .map_err(io_at(&next_records_path))?;
+        self.records_index = next_index;
+        self.state = pruned;
+        fs::remove_file(&previous).map_err(io_at(&previous))?;
+        sync_directory(&self.directory)
+    }
+}
+
+impl<P: PlanPayload> JournalState<P> {
+    /// The state of a journal that holds no record.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            term: OwnerTerm(0),
+            owner_process: None,
+            next_sequence: RecordSequence(0),
+            min_accepted_generation: PlanGeneration(1),
+            plans: Vec::new(),
+            ended_boots: BTreeSet::new(),
+            assessment: None,
+        }
+    }
+
+    /// The plan that has not ended, if any.
+    #[must_use]
+    pub fn open_plan(&self) -> Option<&PlanState<P>> {
+        self.plans.iter().find(|plan| plan.terminal.is_none())
+    }
+
+    /// The newest plan, ended or not.
+    #[must_use]
+    pub fn latest_plan(&self) -> Option<&PlanState<P>> {
+        self.plans.last()
+    }
+
+    /// The generation the next accepted plan takes.
+    #[must_use]
+    pub fn next_generation(&self) -> PlanGeneration {
+        let after_known = self
+            .plans
+            .iter()
+            .map(|plan| plan.generation.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        PlanGeneration(after_known.max(self.min_accepted_generation.0))
+    }
+
+    /// Apply one record after checking it against the history.
+    ///
+    /// # Errors
+    /// Returns the [`Conflict`] the record causes. The state is unchanged then
+    /// only for checks made before any change, so callers apply to a copy.
+    pub fn apply(&mut self, record: &JournalRecord<P>) -> Result<(), Conflict> {
+        if record.sequence != self.next_sequence {
+            return Err(Conflict::SequenceGap {
+                expected: self.next_sequence.0,
+                found: record.sequence.0,
+            });
+        }
+        if let JournalEntry::OwnerClaimed { process } = &record.entry {
+            if record.term <= self.term {
+                return Err(Conflict::StaleTerm {
+                    found: record.term.0,
+                    current: self.term.0,
+                });
+            }
+            if record.term.0 != self.term.0.saturating_add(1) {
+                return Err(Conflict::UnclaimedTerm {
+                    found: record.term.0,
+                    current: self.term.0,
+                });
+            }
+            self.term = record.term;
+            self.owner_process = Some(*process);
+        } else {
+            if record.term < self.term {
+                return Err(Conflict::StaleTerm {
+                    found: record.term.0,
+                    current: self.term.0,
+                });
+            }
+            if record.term > self.term {
+                return Err(Conflict::UnclaimedTerm {
+                    found: record.term.0,
+                    current: self.term.0,
+                });
+            }
+            self.apply_entry(&record.entry)?;
+        }
+        self.next_sequence = RecordSequence(self.next_sequence.0.saturating_add(1));
+        Ok(())
+    }
+
+    fn apply_entry(&mut self, entry: &JournalEntry<P>) -> Result<(), Conflict> {
+        match entry {
+            JournalEntry::OwnerClaimed { .. } => Ok(()),
+            JournalEntry::PlanAccepted {
+                generation,
+                digest,
+                plan,
+            } => self.accept(*generation, *digest, plan),
+            JournalEntry::StepIntended(intent) => {
+                let ended = self.ended_boots.clone();
+                self.open_plan_mut(intent.generation)?
+                    .intend(intent, &ended)
+            }
+            JournalEntry::StepFinished {
+                generation,
+                step,
+                outcome,
+            } => {
+                let plan = self.open_plan_mut(*generation)?;
+                let target = plan.finish(*step, outcome)?;
+                if let Some((slot, boot)) = target {
+                    let _: bool = self.ended_boots.insert((slot, boot));
+                }
+                Ok(())
+            }
+            JournalEntry::CancelRequested { generation } => {
+                let plan = self.open_plan_mut(*generation)?;
+                if plan.cancel_requested {
+                    return Err(Conflict::CancelAlreadyRequested(generation.0));
+                }
+                plan.cancel_requested = true;
+                Ok(())
+            }
+            JournalEntry::CancellationApplied { generation } => {
+                let plan = self.open_plan_mut(*generation)?;
+                if !plan.cancel_requested {
+                    return Err(Conflict::CancelNotRequested(generation.0));
+                }
+                plan.ensure_settled()?;
+                plan.terminal = Some(Terminal::Cancelled);
+                Ok(())
+            }
+            JournalEntry::RecoveryRequired {
+                generation,
+                recovery,
+            } => {
+                self.open_plan_mut(*generation)?.recovery = Some(recovery.clone());
+                Ok(())
+            }
+            JournalEntry::RecoveryCleared { generation } => {
+                let plan = self.open_plan_mut(*generation)?;
+                if plan.recovery.take().is_none() {
+                    return Err(Conflict::NoRecovery(generation.0));
+                }
+                Ok(())
+            }
+            JournalEntry::PlanCompleted { generation } => {
+                let plan = self.open_plan_mut(*generation)?;
+                if plan.cancel_requested {
+                    return Err(Conflict::DispatchAfterCancel);
+                }
+                plan.ensure_settled()?;
+                plan.terminal = Some(Terminal::Completed);
+                Ok(())
+            }
+            JournalEntry::Assessed { digest } => {
+                self.assessment = Some(*digest);
+                Ok(())
+            }
+        }
+    }
+
+    fn accept(
+        &mut self,
+        generation: PlanGeneration,
+        digest: Digest,
+        plan: &P,
+    ) -> Result<(), Conflict> {
+        if generation < self.min_accepted_generation {
+            return Err(Conflict::GenerationPruned(generation.0));
+        }
+        if self
+            .plans
+            .iter()
+            .any(|known| known.generation >= generation)
+        {
+            return Err(Conflict::GenerationReused(generation.0));
+        }
+        if let Some(open) = self.open_plan() {
+            return Err(Conflict::PlanOpen(open.generation.0));
+        }
+        self.plans.push(PlanState {
+            generation,
+            digest,
+            plan: plan.clone(),
+            steps: Vec::new(),
+            cancel_requested: false,
+            recovery: None,
+            terminal: None,
+        });
+        Ok(())
+    }
+
+    fn open_plan_mut(&mut self, generation: PlanGeneration) -> Result<&mut PlanState<P>, Conflict> {
+        let plan = self
+            .plans
+            .iter_mut()
+            .find(|plan| plan.generation == generation)
+            .ok_or(Conflict::UnknownPlan(generation.0))?;
+        if plan.terminal.is_some() {
+            return Err(Conflict::PlanEnded(generation.0));
+        }
+        Ok(plan)
+    }
+
+    /// The state with ended plans dropped and the minimum generation kept above them.
+    #[must_use]
+    pub fn pruned(&self) -> Self {
+        let above_ended = self
+            .plans
+            .iter()
+            .filter(|plan| plan.terminal.is_some())
+            .map(|plan| plan.generation.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            min_accepted_generation: PlanGeneration(
+                self.min_accepted_generation.0.max(above_ended),
+            ),
+            plans: self
+                .plans
+                .iter()
+                .filter(|plan| plan.terminal.is_none())
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+impl<P: PlanPayload> PlanState<P> {
+    /// Where the plan stands.
+    #[must_use]
+    pub const fn status(&self) -> PlanStatus {
+        match (self.terminal, &self.recovery, self.cancel_requested) {
+            (Some(Terminal::Completed), _, _) => PlanStatus::Completed,
+            (Some(Terminal::Cancelled), _, _) => PlanStatus::Cancelled,
+            (None, Some(_), _) => PlanStatus::RecoveryRequired,
+            (None, None, true) => PlanStatus::CancelRequested,
+            (None, None, false) => PlanStatus::Active,
+        }
+    }
+
+    /// The step whose outcome is still unknown.
+    #[must_use]
+    pub fn outstanding(&self) -> Option<&StepIntent> {
+        self.steps
+            .last()
+            .filter(|step| step.outcome.is_none())
+            .map(|step| &step.intent)
+    }
+
+    /// The number the next step takes.
+    #[must_use]
+    pub fn next_step(&self) -> StepNumber {
+        StepNumber(
+            self.steps
+                .last()
+                .map_or(1, |step| step.intent.step.0.saturating_add(1)),
+        )
+    }
+
+    fn intend(
+        &mut self,
+        intent: &StepIntent,
+        ended: &BTreeSet<(NodeSlot, BootIdentity)>,
+    ) -> Result<(), Conflict> {
+        if self.recovery.is_some() {
+            return Err(Conflict::RecoveryPending(self.generation.0));
+        }
+        if let Some(outstanding) = self.outstanding() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        let expected = self.next_step();
+        if intent.step != expected {
+            return Err(Conflict::StepOrder {
+                last: expected.0.saturating_sub(1),
+                found: intent.step.0,
+            });
+        }
+        if self
+            .steps
+            .iter()
+            .any(|step| step.intent.request == intent.request)
+        {
+            return Err(Conflict::RequestReused(intent.request));
+        }
+        let disruptive = match intent.effect {
+            IntendedEffect::OpenMaintenance | IntendedEffect::StopProcess => true,
+            IntendedEffect::StartProcess { .. }
+            | IntendedEffect::AwaitRejoin
+            | IntendedEffect::CloseMaintenance => false,
+        };
+        if self.cancel_requested && disruptive {
+            return Err(Conflict::DispatchAfterCancel);
+        }
+        if intent.effect == IntendedEffect::StopProcess {
+            let boot = intent.target.boot.ok_or(Conflict::StopWithoutBoot)?;
+            if ended.contains(&(intent.target.slot, boot)) {
+                return Err(Conflict::EndedBoot {
+                    slot: intent.target.slot,
+                    boot: boot.0,
+                });
+            }
+        }
+        self.steps.push(StepState {
+            intent: intent.clone(),
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    /// Record `outcome` for `step` and return the boot it ended, if any.
+    fn finish(
+        &mut self,
+        step: StepNumber,
+        outcome: &StepOutcome,
+    ) -> Result<Option<(NodeSlot, BootIdentity)>, Conflict> {
+        let last = self
+            .steps
+            .last_mut()
+            .filter(|last| last.intent.step == step && last.outcome.is_none())
+            .ok_or(Conflict::NoOutstandingStep(step.0))?;
+        if !outcome.answers(last.intent.effect) {
+            return Err(Conflict::OutcomeMismatch {
+                effect: last.intent.effect.into(),
+                outcome: outcome.into(),
+            });
+        }
+        last.outcome = Some(outcome.clone());
+        Ok(match outcome {
+            StepOutcome::Stopped { .. } => last
+                .intent
+                .target
+                .boot
+                .map(|boot| (last.intent.target.slot, boot)),
+            StepOutcome::MaintenanceOpened { .. }
+            | StepOutcome::Started { .. }
+            | StepOutcome::Rejoined { .. }
+            | StepOutcome::MaintenanceClosed { .. }
+            | StepOutcome::Withheld { .. } => None,
+        })
+    }
+
+    fn ensure_settled(&self) -> Result<(), Conflict> {
+        if self.recovery.is_some() {
+            return Err(Conflict::RecoveryPending(self.generation.0));
+        }
+        if let Some(outstanding) = self.outstanding() {
+            return Err(Conflict::StepOutstanding(outstanding.step.0));
+        }
+        Ok(())
+    }
+}
+
+impl StepOutcome {
+    /// Whether this outcome can be the result of `effect`.
+    #[must_use]
+    pub const fn answers(&self, effect: IntendedEffect) -> bool {
+        matches!(
+            (self, effect),
+            (
+                Self::MaintenanceOpened { .. },
+                IntendedEffect::OpenMaintenance
+            ) | (Self::Stopped { .. }, IntendedEffect::StopProcess)
+                | (Self::Started { .. }, IntendedEffect::StartProcess { .. })
+                | (Self::Rejoined { .. }, IntendedEffect::AwaitRejoin)
+                | (
+                    Self::MaintenanceClosed { .. },
+                    IntendedEffect::CloseMaintenance
+                )
+                | (Self::Withheld { .. }, _)
+        )
+    }
+}
+
+impl fmt::Display for OwnerTerm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "term {}", self.0)
+    }
+}
+
+impl fmt::Display for StepNumber {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "step {}", self.0)
+    }
+}
+
+impl fmt::Display for RecoveryRequired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.slot {
+            Some(slot) => write!(formatter, "{} on {slot}", self.cause)?,
+            None => write!(formatter, "{}", self.cause)?,
+        }
+        write!(formatter, ": {}. Next: {}.", self.detail, self.choice)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "P: PlanPayload")]
+struct Checkpoint<P> {
+    format: u32,
+    records: u64,
+    state: JournalState<P>,
+}
+
+struct Loaded<P> {
+    state: JournalState<P>,
+    records_index: u64,
+    valid_bytes: u64,
+    torn_bytes: u64,
+}
+
+/// The checkpoint, then every record of its records file applied in order.
+fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
+    let checkpoint_path = directory.join(CHECKPOINT_FILE);
+    let (mut state, records_index) = if checkpoint_path
+        .try_exists()
+        .map_err(io_at(&checkpoint_path))?
+    {
+        let bytes = fs::read(&checkpoint_path).map_err(io_at(&checkpoint_path))?;
+        let frames = scan_frames(&bytes);
+        let [payload] = frames.payloads.as_slice() else {
+            return Err(JournalError::CorruptCheckpoint(checkpoint_path));
+        };
+        if frames.damaged.is_some() || frames.valid_bytes != bytes.len() {
+            return Err(JournalError::CorruptCheckpoint(checkpoint_path));
+        }
+        let checkpoint: Checkpoint<P> = serde_json::from_slice(payload)?;
+        if checkpoint.format != JOURNAL_FORMAT {
+            return Err(JournalError::Format {
+                found: checkpoint.format,
+                expected: JOURNAL_FORMAT,
+            });
+        }
+        (checkpoint.state, checkpoint.records)
+    } else {
+        (JournalState::empty(), 0)
+    };
+    let path = records_path(directory, records_index);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && records_index == 0 => {
+            if directory.try_exists().map_err(io_at(directory))? {
+                for entry in fs::read_dir(directory).map_err(io_at(directory))? {
+                    if records_index_of(&entry.map_err(io_at(directory))?).is_some() {
+                        return Err(JournalError::MissingRecords(path));
+                    }
+                }
+            }
+            Vec::new()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(JournalError::MissingRecords(path));
+        }
+        Err(source) => return Err(JournalError::Io { path, source }),
+    };
+    let frames = scan_frames(&bytes);
+    if let Some(offset) = frames.damaged {
+        return Err(JournalError::CorruptRecord {
+            path,
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+        });
+    }
+    for payload in &frames.payloads {
+        let record: JournalRecord<P> = serde_json::from_slice(payload)?;
+        state.apply(&record)?;
+    }
+    let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);
+    let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok(Loaded {
+        state,
+        records_index,
+        valid_bytes,
+        torn_bytes: total.saturating_sub(valid_bytes),
+    })
+}
+
+pub(crate) struct Frames<'bytes> {
+    pub(crate) payloads: Vec<&'bytes [u8]>,
+    pub(crate) valid_bytes: usize,
+    pub(crate) damaged: Option<usize>,
+}
+
+/// Split `bytes` into verified frames. A bad frame that reaches the end is a
+/// torn tail and ends the valid prefix. A bad frame with bytes after it is damage.
+pub(crate) fn scan_frames(bytes: &[u8]) -> Frames<'_> {
+    let mut payloads = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(header) = bytes.get(offset..offset.saturating_add(FRAME_HEADER_BYTES)) else {
+            break;
+        };
+        let (length_bytes, digest_bytes) = header.split_at(LENGTH_BYTES);
+        let length = length_bytes
+            .try_into()
+            .map(u32::from_le_bytes)
+            .ok()
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(usize::MAX);
+        let start = offset.saturating_add(FRAME_HEADER_BYTES);
+        let end = start.saturating_add(length);
+        let payload = bytes.get(start..end);
+        if length <= MAX_FRAME_BYTES
+            && payload.is_none()
+            && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes[start..])
+                .is_err_and(|error| error.is_eof())
+        {
+            break;
+        }
+        let Some(payload) = payload.filter(|payload| {
+            length <= MAX_FRAME_BYTES && Digest::of(payload).0.as_slice() == digest_bytes
+        }) else {
+            return Frames {
+                payloads,
+                valid_bytes: offset,
+                damaged: Some(offset),
+            };
+        };
+        payloads.push(payload);
+        offset = end;
+    }
+    Frames {
+        payloads,
+        valid_bytes: offset,
+        damaged: None,
+    }
+}
+
+pub(crate) fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, JournalError> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(JournalError::FrameTooLarge(payload.len()));
+    }
+    let length =
+        u32::try_from(payload.len()).map_err(|_| JournalError::FrameTooLarge(payload.len()))?;
+    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES.saturating_add(payload.len()));
+    frame.extend_from_slice(&length.to_le_bytes());
+    frame.extend_from_slice(&Digest::of(payload).0);
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+fn records_path(directory: &Path, index: u64) -> PathBuf {
+    directory.join(format!("{RECORDS_PREFIX}{index}"))
+}
+
+fn records_index_of(entry: &fs::DirEntry) -> Option<u64> {
+    entry
+        .file_name()
+        .to_str()?
+        .strip_prefix(RECORDS_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// Remove what an interrupted checkpoint left: the staging file, records
+/// files the checkpoint already folded and an empty file of a rotation that
+/// never became current.
+fn remove_stale_files(directory: &Path, current: u64) -> Result<(), JournalError> {
+    let staging = directory.join(CHECKPOINT_STAGING_FILE);
+    let mut removed = if staging.exists() {
+        fs::remove_file(&staging).map_err(io_at(&staging))?;
+        true
+    } else {
+        false
+    };
+    for entry in fs::read_dir(directory).map_err(io_at(directory))? {
+        let entry = entry.map_err(io_at(directory))?;
+        let Some(index) = records_index_of(&entry) else {
+            continue;
+        };
+        let path = entry.path();
+        let empty = entry.metadata().map_err(io_at(&path))?.len() == 0;
+        if index < current || (index > current && empty) {
+            fs::remove_file(&path).map_err(io_at(&path))?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), JournalError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(io_at(path))?;
+    file.write_all(bytes).map_err(io_at(path))?;
+    file.sync_all().map_err(io_at(path))
+}
+
+fn sync_directory(directory: &Path) -> Result<(), JournalError> {
+    File::open(directory)
+        .and_then(|handle| handle.sync_all())
+        .map_err(io_at(directory))
+}
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> JournalError + '_ {
+    move |source| JournalError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[cfg(test)]
+mod tests;

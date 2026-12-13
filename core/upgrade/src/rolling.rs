@@ -1,0 +1,1653 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::assessment::{
+    Assessment, DeploymentObservation, GroupEvidence, SlotHealth, SlotObservation, SlotRole,
+};
+use crate::cluster_control::{
+    ClusterControl, ControlError, MemberRole, MembersView, MembershipRevision, NodeHealth,
+    OperationId, RequestKey, StopVerdict,
+};
+use crate::ids::{
+    ClusterLifetime, Digest, DiskIncarnation, GroupNamespace, MetadataPosition, NodeSlot,
+    PlanGeneration,
+};
+use crate::journal::{
+    ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, PlanState,
+    RecordSequence, RecoveryCause, RecoveryChoice, RecoveryRequired, StepIntent, StepOutcome,
+    StepTarget, Terminal, WithheldReason,
+};
+use crate::matrix::StepMode;
+use crate::release::ReleaseKey;
+use crate::supervisor::{
+    ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SelectedExecutable, SlotExecutor,
+};
+use iggy::prelude::ClusterOperationState;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// The file in the journal directory that asks a running controller to cancel.
+pub const CANCEL_MARKER: &str = "cancel.request";
+/// The namespace the assessment gives the metadata group.
+pub const METADATA_NAMESPACE: GroupNamespace = GroupNamespace(0);
+
+/// The immutable inputs of one rolling plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollingPlan {
+    /// The build line every slot runs before the plan.
+    pub source: ReleaseKey,
+    /// The executable every slot runs after the plan.
+    pub target: SelectedExecutable,
+    /// The slots in the order they stop, one at a time.
+    pub order: Vec<NodeSlot>,
+    /// Every metadata voter. Each must be ready before any stop.
+    pub voters: BTreeSet<NodeSlot>,
+    /// The disk each slot must keep.
+    pub disks: BTreeMap<NodeSlot, DiskIncarnation>,
+    /// The process lifetime of each slot when the plan was made.
+    pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
+}
+
+/// How long the controller waits for each condition and how often it looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollingPolicy {
+    /// The pause between two observations.
+    pub poll_interval: Duration,
+    /// How long a window may wait for the server to allow the stop.
+    pub stop_budget: Duration,
+    /// How long a restarted node may take to rejoin.
+    pub rejoin_budget: Duration,
+    /// How long an unanswered request is retried before the plan halts.
+    pub request_budget: Duration,
+}
+
+/// Where a call to [`RollingController::drive`] left the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollProgress {
+    /// Every slot runs the target and every window closed.
+    Completed,
+    /// Cancellation was applied after every launched effect was reconciled.
+    Cancelled,
+    /// The plan halted. Only the named choice continues it.
+    Halted(RecoveryRequired),
+}
+
+/// A plan the controller cannot accept or drive.
+#[derive(Debug, thiserror::Error)]
+pub enum RollingError {
+    /// The journal refused or failed.
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// No plan is open.
+    #[error("no rolling plan is open")]
+    NoOpenPlan,
+    /// The assessment does not allow the plan.
+    #[error("the assessment refuses this plan:\n{0}")]
+    NotExecutable(String),
+    /// The assessment selected another route than one rolling step from source to target.
+    #[error("the assessment selected another route than a rolling step from {from} to {target}")]
+    RouteMismatch {
+        /// The plan's source.
+        from: ReleaseKey,
+        /// The plan's target.
+        target: ReleaseKey,
+    },
+    /// The plan contradicts itself.
+    #[error("the plan is invalid: {0}")]
+    InvalidPlan(String),
+    /// A recorded step lacks what its kind needs.
+    #[error("the recorded step is incomplete: {0}")]
+    IncompleteStep(&'static str),
+    /// The cluster could not be observed while planning.
+    #[error(transparent)]
+    Cluster(#[from] ControlError),
+    /// The executor could not observe the deployment while planning.
+    #[error(transparent)]
+    Executor(#[from] ExecutorError),
+}
+
+/// What the controller saw before it planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Survey {
+    /// The metadata log lifetime.
+    pub lifetime: ClusterLifetime,
+    /// The members as the metadata primary reported them.
+    pub members: MembersView,
+    /// The single verified process of each slot that runs.
+    pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
+    /// The build line each running process reports.
+    pub releases: BTreeMap<NodeSlot, ReleaseKey>,
+}
+
+/// The one-node-at-a-time controller over the journal, the cluster and the executor.
+#[derive(Debug)]
+pub struct RollingController<C, E> {
+    journal: ControlJournal<RollingPlan>,
+    cluster: C,
+    executor: E,
+    policy: RollingPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Open(NodeSlot),
+    Stop(NodeSlot),
+    Start(NodeSlot),
+    Rejoin(NodeSlot),
+    Close(NodeSlot),
+    Finish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Untouched,
+    WindowOpen,
+    Stopped,
+    Started,
+    Rejoined,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotProgress {
+    phase: Phase,
+    operation: Option<OperationId>,
+    started: Option<ProcessIdentity>,
+    floor: Option<(NodeSlot, MetadataPosition)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    Open(Authorization),
+    Wait(String),
+    Halt(RecoveryCause, RecoveryChoice, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Authorization {
+    revision: MembershipRevision,
+    observer: NodeSlot,
+    metadata_view: u32,
+    floor: Option<MetadataPosition>,
+}
+
+struct Missing {
+    reason: String,
+    other_lost: Option<NodeSlot>,
+    wrong_disk: bool,
+}
+
+impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
+    /// A controller that owns `journal` and drives `cluster` and `executor` under `policy`.
+    #[must_use]
+    pub const fn new(
+        journal: ControlJournal<RollingPlan>,
+        cluster: C,
+        executor: E,
+        policy: RollingPolicy,
+    ) -> Self {
+        Self {
+            journal,
+            cluster,
+            executor,
+            policy,
+        }
+    }
+
+    /// The journal.
+    #[must_use]
+    pub const fn journal(&self) -> &ControlJournal<RollingPlan> {
+        &self.journal
+    }
+
+    /// The journal, the cluster and the executor, for an executor that outlives the plan.
+    #[must_use]
+    pub fn into_parts(self) -> (ControlJournal<RollingPlan>, C, E) {
+        (self.journal, self.cluster, self.executor)
+    }
+
+    /// Accept `plan` under a new generation once `assessment` selects exactly
+    /// one rolling step from its source to its target and nothing blocks it.
+    ///
+    /// # Errors
+    /// Returns [`RollingError::NotExecutable`] with the assessment's
+    /// explanation for a refused or blocked route, which covers an
+    /// incompatible pair, or the plan and journal conflict.
+    pub fn accept(
+        &mut self,
+        plan: RollingPlan,
+        assessment: &Assessment,
+    ) -> Result<PlanGeneration, RollingError> {
+        if !assessment.is_executable() {
+            return Err(RollingError::NotExecutable(assessment.explain()));
+        }
+        let single_roll = assessment.selected.as_ref().is_some_and(|route| {
+            matches!(route.steps.as_slice(), [step] if step.mode == StepMode::Rolling
+                && step.from == plan.source
+                && step.to == plan.target.identity.key)
+        });
+        if !single_roll {
+            return Err(RollingError::RouteMismatch {
+                from: plan.source,
+                target: plan.target.identity.key,
+            });
+        }
+        validate(&plan)?;
+        let generation = self.journal.accept_plan(assessment.digest, plan)?;
+        tracing::info!(
+            generation = generation.0,
+            "The rolling plan was accepted as {generation}."
+        );
+        Ok(generation)
+    }
+
+    /// Ask the open plan to stop dispatching. Launched work is still reconciled.
+    ///
+    /// # Errors
+    /// Returns [`RollingError::NoOpenPlan`] or the journal conflict.
+    pub fn request_cancel(&mut self) -> Result<(), RollingError> {
+        let generation = self.open_plan()?.generation;
+        let _: RecordSequence = self
+            .journal
+            .append(JournalEntry::CancelRequested { generation })?;
+        tracing::warn!(
+            generation = generation.0,
+            "Cancellation of {generation} was requested."
+        );
+        Ok(())
+    }
+
+    /// Run the open plan until it completes, cancels or halts. With `resume`
+    /// a pending recovery is cleared once, so the same authorized step runs again.
+    ///
+    /// # Errors
+    /// Returns [`RollingError::NoOpenPlan`] when no plan is open, or a journal failure.
+    pub async fn drive(&mut self, resume: bool) -> Result<RollProgress, RollingError> {
+        let mut may_clear = resume
+            && self
+                .journal
+                .state()
+                .open_plan()
+                .is_some_and(|plan| plan.recovery.is_some());
+        loop {
+            self.take_cancel_marker()?;
+            let Some(plan) = self.journal.state().open_plan().cloned() else {
+                return match self
+                    .journal
+                    .state()
+                    .latest_plan()
+                    .and_then(|plan| plan.terminal)
+                {
+                    Some(Terminal::Completed) => Ok(RollProgress::Completed),
+                    Some(Terminal::Cancelled) => Ok(RollProgress::Cancelled),
+                    None => Err(RollingError::NoOpenPlan),
+                };
+            };
+            if let Some(recovery) = &plan.recovery {
+                if !may_clear {
+                    return Ok(RollProgress::Halted(recovery.clone()));
+                }
+                may_clear = false;
+                let _: RecordSequence = self.journal.append(JournalEntry::RecoveryCleared {
+                    generation: plan.generation,
+                })?;
+                tracing::info!(
+                    generation = plan.generation.0,
+                    "The operator resumed {} after {recovery}",
+                    plan.generation
+                );
+                continue;
+            }
+            if let Some(intent) = plan.outstanding().cloned() {
+                tracing::info!(
+                    slot = intent.target.slot.0,
+                    step = intent.step.0,
+                    effect = %intent.effect,
+                    "Reconciling {} {} of {} whose outcome is unknown.",
+                    intent.step,
+                    intent.effect,
+                    intent.target.slot
+                );
+                self.settle(&intent).await?;
+                continue;
+            }
+            match next_action(&plan) {
+                Action::Open(slot) => self.open(slot).await?,
+                Action::Stop(slot) => self.stop(slot).await?,
+                Action::Start(slot) => self.start(slot).await?,
+                Action::Rejoin(slot) => self.rejoin(slot).await?,
+                Action::Close(slot) => self.close(slot).await?,
+                Action::Finish => self.finish_plan(&plan)?,
+            }
+        }
+    }
+
+    async fn settle(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        match intent.effect {
+            IntendedEffect::OpenMaintenance => self.settle_open(intent).await,
+            IntendedEffect::StopProcess => self.settle_stop(intent).await,
+            IntendedEffect::StartProcess { .. } => self.settle_start(intent).await,
+            IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
+            IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
+        }
+    }
+
+    fn finish_plan(&mut self, plan: &PlanState<RollingPlan>) -> Result<(), RollingError> {
+        let generation = plan.generation;
+        let entry = if plan.cancel_requested {
+            tracing::warn!(
+                generation = generation.0,
+                "Cancellation of {generation} was applied."
+            );
+            JournalEntry::CancellationApplied { generation }
+        } else {
+            tracing::info!(
+                generation = generation.0,
+                "Every slot of {generation} runs the target and every window closed."
+            );
+            JournalEntry::PlanCompleted { generation }
+        };
+        let _: RecordSequence = self.journal.append(entry)?;
+        Ok(())
+    }
+
+    async fn open(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let boot = current_process(&plan, slot)?.boot;
+        let deadline = Instant::now() + self.policy.stop_budget;
+        loop {
+            match self.open_gate(&plan, slot).await {
+                Gate::Open(authorization) => {
+                    let intent = self.intend(
+                        IntendedEffect::OpenMaintenance,
+                        authorization.expected(None),
+                        StepTarget {
+                            slot,
+                            disk: planned_disk(&plan, slot)?,
+                            boot: Some(boot),
+                        },
+                    )?;
+                    tracing::info!(
+                        slot = slot.0,
+                        revision = authorization.revision.0,
+                        "Opening a maintenance window on {slot} at {}.",
+                        authorization.revision
+                    );
+                    return self.settle_open(&intent).await;
+                }
+                Gate::Wait(reason) if Instant::now() < deadline => {
+                    tracing::debug!(
+                        slot = slot.0,
+                        "Waiting to open a window on {slot}: {reason}."
+                    );
+                    self.pause().await;
+                }
+                Gate::Wait(reason) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::StopNotSafe,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        reason,
+                    );
+                }
+                Gate::Halt(cause, choice, detail) => {
+                    return self.halt(Some(slot), cause, choice, detail);
+                }
+            }
+        }
+    }
+
+    async fn open_gate(&self, plan: &PlanState<RollingPlan>, slot: NodeSlot) -> Gate {
+        let members = match self.cluster.members().await {
+            Ok(members) => members,
+            Err(error) => return Gate::Wait(error.to_string()),
+        };
+        if let Some(gate) = disk_gate(plan, &members, slot) {
+            return gate;
+        }
+        if let Some(node) = unready_voter(plan, &members, None) {
+            return Gate::Wait(format!("{node} is not ready"));
+        }
+        if let Some(operation) = members.active_operation {
+            return Gate::Wait(format!("{operation} is active"));
+        }
+        Gate::Open(Authorization {
+            revision: members.revision,
+            observer: members.observer,
+            metadata_view: members.metadata_view,
+            floor: None,
+        })
+    }
+
+    async fn settle_open(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        let slot = intent.target.slot;
+        let revision = intent
+            .expected
+            .revision
+            .ok_or(RollingError::IncompleteStep("an open names its revision"))?;
+        let deadline = Instant::now() + self.policy.request_budget;
+        loop {
+            let failure = match self.cluster.operation_by_request(intent.request).await {
+                Ok(Some(view)) if view.maintenance && view.slot == slot => {
+                    return self.finish(
+                        intent,
+                        StepOutcome::MaintenanceOpened {
+                            operation: view.operation,
+                            revision: view.revision,
+                        },
+                    );
+                }
+                Ok(Some(view)) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::MaintenanceRefused,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        format!(
+                            "request {} started {} on another node",
+                            intent.request, view.operation
+                        ),
+                    );
+                }
+                Ok(None) => match self
+                    .cluster
+                    .open_maintenance(intent.request, revision, slot)
+                    .await
+                {
+                    Ok(mutation) => {
+                        tracing::info!(
+                            slot = slot.0,
+                            operation = mutation.operation.0,
+                            "The maintenance window {} on {slot} is open.",
+                            mutation.operation
+                        );
+                        return self.finish(
+                            intent,
+                            StepOutcome::MaintenanceOpened {
+                                operation: mutation.operation,
+                                revision: mutation.revision,
+                            },
+                        );
+                    }
+                    Err(ControlError::RevisionChanged) => {
+                        return self.withhold(
+                            intent,
+                            WithheldReason::RevisionChanged,
+                            "the revision moved",
+                        );
+                    }
+                    Err(ControlError::OperationActive) => {
+                        return self.withhold(
+                            intent,
+                            WithheldReason::OperationActive,
+                            "another operation is active",
+                        );
+                    }
+                    Err(error @ (ControlError::RequestMismatch | ControlError::Refused(_))) => {
+                        self.withhold(intent, WithheldReason::Refused, &error.to_string())?;
+                        return self.halt(
+                            Some(slot),
+                            RecoveryCause::MaintenanceRefused,
+                            RecoveryChoice::ClearBlockerThenResume,
+                            error.to_string(),
+                        );
+                    }
+                    Err(error) => error.to_string(),
+                },
+                Err(error) => error.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return self.halt(
+                    Some(slot),
+                    RecoveryCause::ClusterUnreachable,
+                    RecoveryChoice::RestoreConnectivityThenResume,
+                    failure,
+                );
+            }
+            self.pause().await;
+        }
+    }
+
+    async fn stop(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let operation =
+            slot_progress(&plan, slot)
+                .operation
+                .ok_or(RollingError::IncompleteStep(
+                    "a stop follows an open window",
+                ))?;
+        let process = current_process(&plan, slot)?;
+        let target = StepTarget {
+            slot,
+            disk: planned_disk(&plan, slot)?,
+            boot: Some(process.boot),
+        };
+        let deadline = Instant::now() + self.policy.stop_budget;
+        loop {
+            if self.executor.probe(&process).await? == ProcessState::Exited {
+                let expected = ExpectedPrior {
+                    operation: Some(operation),
+                    ..ExpectedPrior::default()
+                };
+                let intent = self.intend(IntendedEffect::StopProcess, expected, target)?;
+                return self.settle_stop(&intent).await;
+            }
+            match self.stop_gate(&plan, slot, operation).await {
+                Gate::Open(authorization) => {
+                    let intent = self.intend(
+                        IntendedEffect::StopProcess,
+                        authorization.expected(Some(operation)),
+                        target,
+                    )?;
+                    return self.settle_stop(&intent).await;
+                }
+                Gate::Wait(reason) if Instant::now() < deadline => {
+                    tracing::debug!(slot = slot.0, "Waiting to stop {slot}: {reason}.");
+                    self.pause().await;
+                }
+                Gate::Wait(reason) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::StopNotSafe,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        reason,
+                    );
+                }
+                Gate::Halt(cause, choice, detail) => {
+                    return self.halt(Some(slot), cause, choice, detail);
+                }
+            }
+        }
+    }
+
+    /// Fresh evidence from the current metadata primary that `slot` may stop now.
+    async fn stop_gate(
+        &self,
+        plan: &PlanState<RollingPlan>,
+        slot: NodeSlot,
+        operation: OperationId,
+    ) -> Gate {
+        let members = match self.cluster.members().await {
+            Ok(members) => members,
+            Err(error) => return Gate::Wait(error.to_string()),
+        };
+        let view = match self.cluster.operation(operation).await {
+            Ok(view) => view,
+            Err(ControlError::OperationNotFound) => {
+                return Gate::Halt(
+                    RecoveryCause::MaintenanceRefused,
+                    RecoveryChoice::ClearBlockerThenResume,
+                    format!("{operation} is gone"),
+                );
+            }
+            Err(error) => return Gate::Wait(error.to_string()),
+        };
+        if !(members.primary
+            && view.primary
+            && members.observer == view.observer
+            && members.metadata_view == view.metadata_view)
+        {
+            return Gate::Wait("the metadata primary changed between the reads".to_owned());
+        }
+        if view.state != ClusterOperationState::InProgress || !view.maintenance || view.slot != slot
+        {
+            return Gate::Halt(
+                RecoveryCause::MaintenanceRefused,
+                RecoveryChoice::ClearBlockerThenResume,
+                format!("{operation} is {} on {}", view.state, view.slot),
+            );
+        }
+        if let Some(gate) = disk_gate(plan, &members, slot) {
+            return gate;
+        }
+        if let Some(node) = unready_voter(plan, &members, Some(slot)) {
+            return Gate::Wait(format!("{node} is not ready, so no other voter may stop"));
+        }
+        if members.active_operation != Some(operation) {
+            return Gate::Wait("another operation is active".to_owned());
+        }
+        match view.stop {
+            Some(StopVerdict::Assessed {
+                slot: assessed,
+                safe: true,
+                revision,
+                ..
+            }) if assessed == slot && revision == members.revision && revision == view.revision => {
+            }
+            verdict => {
+                let blocker = view.blocker.map_or_else(String::new, |blocker| {
+                    format!(
+                        ", blocked by {} on group {:?} node {:?}",
+                        blocker.kind,
+                        blocker.group,
+                        blocker.node.map(|node| node.0)
+                    )
+                });
+                return Gate::Wait(format!(
+                    "the server allows no stop of {slot} at {} ({verdict:?}{blocker})",
+                    members.revision
+                ));
+            }
+        }
+        match self.cluster.node_evidence(members.observer).await {
+            Ok(primary) => Gate::Open(Authorization {
+                revision: members.revision,
+                observer: members.observer,
+                metadata_view: members.metadata_view,
+                floor: Some(primary.applied),
+            }),
+            Err(error) => Gate::Wait(error.to_string()),
+        }
+    }
+
+    async fn settle_stop(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let slot = intent.target.slot;
+        let process = current_process(&plan, slot)?;
+        if intent.target.boot != Some(process.boot) {
+            return Err(RollingError::IncompleteStep(
+                "a stop names the current boot",
+            ));
+        }
+        let operation = intent
+            .expected
+            .operation
+            .ok_or(RollingError::IncompleteStep("a stop names its window"))?;
+        let deadline = Instant::now() + self.policy.request_budget;
+        loop {
+            match self.executor.probe(&process).await {
+                Ok(ProcessState::Exited) => {
+                    let occupants = self.executor.occupants(slot).await?;
+                    if occupants.is_empty() {
+                        tracing::info!(
+                            slot = slot.0,
+                            pid = process.pid.0,
+                            "Process {} of {slot} is gone and its volume is free.",
+                            process.pid.0
+                        );
+                        return self.finish(
+                            intent,
+                            StepOutcome::Stopped {
+                                forced: false,
+                                reconciled: true,
+                            },
+                        );
+                    }
+                    return self.foreign(intent, &occupants);
+                }
+                Ok(ProcessState::Running) => {}
+                Err(ExecutorError::Uncertain(detail)) if Instant::now() < deadline => {
+                    tracing::warn!(
+                        slot = slot.0,
+                        "Cannot prove process {} of {slot} yet: {detail}.",
+                        process.pid.0
+                    );
+                    self.pause().await;
+                    continue;
+                }
+                Err(error) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::VolumeHeld,
+                        RecoveryChoice::RemoveForeignProcessThenResume,
+                        error.to_string(),
+                    );
+                }
+            }
+            match self.stop_gate(&plan, slot, operation).await {
+                Gate::Open(_) => {}
+                Gate::Wait(reason) | Gate::Halt(_, _, reason) => {
+                    tracing::warn!(
+                        slot = slot.0,
+                        "The stop of {slot} is revoked before its signal: {reason}."
+                    );
+                    return self.withhold(intent, WithheldReason::AssessmentChanged, &reason);
+                }
+            }
+            if self.dispatch_stop(intent, &process).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Signal the proven boot and record what became of it. `false` means
+    /// the reply was lost and the boot must be proven again.
+    async fn dispatch_stop(
+        &mut self,
+        intent: &StepIntent,
+        process: &ProcessIdentity,
+    ) -> Result<bool, RollingError> {
+        let slot = intent.target.slot;
+        tracing::info!(
+            slot = slot.0,
+            pid = process.pid.0,
+            "Stopping process {} of {slot} gracefully.",
+            process.pid.0
+        );
+        match self.executor.stop(process).await {
+            Ok(report) => {
+                let occupants = self.executor.occupants(slot).await?;
+                self.finish(
+                    intent,
+                    StepOutcome::Stopped {
+                        forced: report.forced,
+                        reconciled: false,
+                    },
+                )?;
+                if !occupants.is_empty() {
+                    self.halt(
+                        Some(slot),
+                        RecoveryCause::VolumeHeld,
+                        RecoveryChoice::RemoveForeignProcessThenResume,
+                        format!("processes {:?} still use the volume", pids(&occupants)),
+                    )?;
+                }
+                Ok(true)
+            }
+            Err(ExecutorError::Uncertain(detail)) => {
+                tracing::warn!(
+                    slot = slot.0,
+                    "The stop reply for {slot} was lost, proving the boot again: {detail}."
+                );
+                Ok(false)
+            }
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::IdentityMismatch,
+                detail,
+            }) => {
+                self.withhold(intent, WithheldReason::ForeignOccupant, &detail)?;
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::ForeignOccupant,
+                    RecoveryChoice::RemoveForeignProcessThenResume,
+                    detail,
+                )?;
+                Ok(true)
+            }
+            Err(error) => {
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::VolumeHeld,
+                    RecoveryChoice::RemoveForeignProcessThenResume,
+                    error.to_string(),
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn start(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let expected = ExpectedPrior {
+            operation: slot_progress(&plan, slot).operation,
+            ..ExpectedPrior::default()
+        };
+        let intent = self.intend(
+            IntendedEffect::StartProcess {
+                executable: plan.plan.target.digest,
+            },
+            expected,
+            StepTarget {
+                slot,
+                disk: planned_disk(&plan, slot)?,
+                boot: None,
+            },
+        )?;
+        self.settle_start(&intent).await
+    }
+
+    async fn settle_start(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let slot = intent.target.slot;
+        let selected = plan.plan.target.clone();
+        let deadline = Instant::now() + self.policy.request_budget;
+        loop {
+            let occupants = match self.executor.occupants(slot).await {
+                Ok(occupants) => occupants,
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return self.halt(
+                            Some(slot),
+                            RecoveryCause::VolumeHeld,
+                            RecoveryChoice::RemoveForeignProcessThenResume,
+                            error.to_string(),
+                        );
+                    }
+                    self.pause().await;
+                    continue;
+                }
+            };
+            match occupants.as_slice() {
+                [] => {}
+                [process] if process.executable == selected.digest => {
+                    tracing::info!(
+                        slot = slot.0,
+                        pid = process.pid.0,
+                        "{slot} already runs the selected executable as process {}.",
+                        process.pid.0
+                    );
+                    return self.finish(
+                        intent,
+                        StepOutcome::Started {
+                            process: *process,
+                            reconciled: true,
+                        },
+                    );
+                }
+                others => return self.foreign(intent, others),
+            }
+            match self.executor.start(slot, &selected).await {
+                Ok(process) => {
+                    return self.finish(
+                        intent,
+                        StepOutcome::Started {
+                            process,
+                            reconciled: false,
+                        },
+                    );
+                }
+                Err(ExecutorError::Uncertain(detail)) if Instant::now() < deadline => {
+                    tracing::warn!(
+                        slot = slot.0,
+                        "The start reply for {slot} was lost: {detail}."
+                    );
+                    self.pause().await;
+                }
+                Err(ExecutorError::Refused {
+                    kind: ExecutorRefusal::ExecutableChanged,
+                    detail,
+                }) => {
+                    self.withhold(intent, WithheldReason::StartFailed, &detail)?;
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::ExecutableChanged,
+                        RecoveryChoice::RestoreExecutableThenResume,
+                        detail,
+                    );
+                }
+                Err(ExecutorError::Refused {
+                    kind: ExecutorRefusal::VolumeHeld,
+                    ..
+                }) if Instant::now() < deadline => self.pause().await,
+                Err(error) => {
+                    self.withhold(intent, WithheldReason::StartFailed, &error.to_string())?;
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::TargetStartFailed,
+                        RecoveryChoice::RepairForwardOrCoordinatedRestore,
+                        error.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn rejoin(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let progress = slot_progress(&plan, slot);
+        let process = progress
+            .started
+            .ok_or(RollingError::IncompleteStep("a rejoin follows a start"))?;
+        let expected = ExpectedPrior {
+            operation: progress.operation,
+            observer: progress.floor.map(|(observer, _)| observer),
+            applied_floor: progress.floor.map(|(_, floor)| floor),
+            ..ExpectedPrior::default()
+        };
+        let intent = self.intend(
+            IntendedEffect::AwaitRejoin,
+            expected,
+            StepTarget {
+                slot,
+                disk: planned_disk(&plan, slot)?,
+                boot: Some(process.boot),
+            },
+        )?;
+        self.settle_rejoin(&intent).await
+    }
+
+    async fn settle_rejoin(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let slot = intent.target.slot;
+        let process = current_process(&plan, slot)?;
+        let deadline = Instant::now() + self.policy.rejoin_budget;
+        loop {
+            match self.executor.probe(&process).await {
+                Ok(ProcessState::Exited) => {
+                    let detail = format!(
+                        "process {} of {slot} exited before it rejoined",
+                        process.pid.0
+                    );
+                    self.withhold(intent, WithheldReason::StartFailed, &detail)?;
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::TargetStartFailed,
+                        RecoveryChoice::RepairForwardOrCoordinatedRestore,
+                        detail,
+                    );
+                }
+                Ok(ProcessState::Running) | Err(_) => {}
+            }
+            let missing = match self.rejoin_check(&plan, intent, &process).await {
+                Ok(outcome) => {
+                    tracing::info!(
+                        slot = slot.0,
+                        "{slot} rejoined every group on its own disk."
+                    );
+                    return self.finish(intent, outcome);
+                }
+                Err(missing) => missing,
+            };
+            if missing.wrong_disk {
+                return self.halt(
+                    Some(slot),
+                    RecoveryCause::WrongDisk,
+                    RecoveryChoice::ReattachDiskThenResume,
+                    missing.reason,
+                );
+            }
+            if Instant::now() >= deadline {
+                let (cause, subject) = missing
+                    .other_lost
+                    .map_or((RecoveryCause::NodeDidNotReturn, slot), |lost| {
+                        (RecoveryCause::AnotherNodeLost, lost)
+                    });
+                return self.halt(
+                    Some(subject),
+                    cause,
+                    RecoveryChoice::RestoreNodeThenResume,
+                    missing.reason,
+                );
+            }
+            tracing::debug!(
+                slot = slot.0,
+                "{slot} has not rejoined yet: {}.",
+                missing.reason
+            );
+            self.pause().await;
+        }
+    }
+
+    async fn rejoin_check(
+        &self,
+        plan: &PlanState<RollingPlan>,
+        intent: &StepIntent,
+        process: &ProcessIdentity,
+    ) -> Result<StepOutcome, Missing> {
+        let slot = intent.target.slot;
+        let missing = |reason: String| Missing {
+            reason,
+            other_lost: None,
+            wrong_disk: false,
+        };
+        let members = self
+            .cluster
+            .members()
+            .await
+            .map_err(|error| missing(error.to_string()))?;
+        let member = members
+            .member(slot)
+            .ok_or_else(|| missing(format!("the members list no {slot}")))?;
+        if member.disk != intent.target.disk {
+            return Err(Missing {
+                reason: format!(
+                    "{slot} reports disk {:032x}, the plan keeps {:032x}",
+                    member.disk.0, intent.target.disk.0
+                ),
+                other_lost: None,
+                wrong_disk: true,
+            });
+        }
+        if member.health != NodeHealth::Ready {
+            return Err(missing(format!("{slot} is {}", member.health)));
+        }
+        let evidence = self
+            .cluster
+            .node_evidence(slot)
+            .await
+            .map_err(|error| missing(error.to_string()))?;
+        if evidence.process_id != process.pid.0 {
+            return Err(missing(format!(
+                "process {} answered for {slot}, the supervisor started {}",
+                evidence.process_id, process.pid.0
+            )));
+        }
+        let floor = match (intent.expected.observer, intent.expected.applied_floor) {
+            (Some(observer), Some(floor)) if observer == members.observer => floor,
+            _ => {
+                self.cluster
+                    .node_evidence(members.observer)
+                    .await
+                    .map_err(|error| missing(error.to_string()))?
+                    .applied
+            }
+        };
+        if evidence.applied < floor {
+            return Err(missing(format!(
+                "{slot} applied metadata op {}, the primary had {}",
+                evidence.applied.0, floor.0
+            )));
+        }
+        if !evidence.partitions_settled() {
+            return Err(missing(format!(
+                "{slot} has {} copies awaiting load, {} recovering and {} untrusted",
+                evidence.awaiting_load, evidence.storage_recovering, evidence.untrusted_log
+            )));
+        }
+        if let Some(lost) = unready_voter(plan, &members, Some(slot)) {
+            return Err(Missing {
+                reason: format!("{lost} is not ready"),
+                other_lost: Some(lost),
+                wrong_disk: false,
+            });
+        }
+        Ok(StepOutcome::Rejoined {
+            observer: members.observer,
+            metadata_view: members.metadata_view,
+            applied: evidence.applied,
+        })
+    }
+
+    async fn close(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
+        let plan = self.open_plan()?;
+        let operation =
+            slot_progress(&plan, slot)
+                .operation
+                .ok_or(RollingError::IncompleteStep(
+                    "a close follows an open window",
+                ))?;
+        let process = current_process(&plan, slot)?;
+        if self.executor.probe(&process).await? == ProcessState::Exited {
+            return self.halt(
+                Some(slot),
+                RecoveryCause::NodeDidNotReturn,
+                RecoveryChoice::RestoreNodeThenResume,
+                format!(
+                    "process {} of {slot} exited while its window was open",
+                    process.pid.0
+                ),
+            );
+        }
+        let deadline = Instant::now() + self.policy.request_budget;
+        let members = loop {
+            match self.cluster.members().await {
+                Ok(members) => break members,
+                Err(error) if Instant::now() >= deadline => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::ClusterUnreachable,
+                        RecoveryChoice::RestoreConnectivityThenResume,
+                        error.to_string(),
+                    );
+                }
+                Err(_) => self.pause().await,
+            }
+        };
+        let intent = self.intend(
+            IntendedEffect::CloseMaintenance,
+            ExpectedPrior {
+                revision: Some(members.revision),
+                operation: Some(operation),
+                observer: Some(members.observer),
+                metadata_view: Some(members.metadata_view),
+                applied_floor: None,
+            },
+            StepTarget {
+                slot,
+                disk: planned_disk(&plan, slot)?,
+                boot: Some(process.boot),
+            },
+        )?;
+        self.settle_close(&intent).await
+    }
+
+    async fn settle_close(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+        let slot = intent.target.slot;
+        let operation = intent
+            .expected
+            .operation
+            .ok_or(RollingError::IncompleteStep("a close names its window"))?;
+        let revision = intent
+            .expected
+            .revision
+            .ok_or(RollingError::IncompleteStep("a close names its revision"))?;
+        let deadline = Instant::now() + self.policy.request_budget;
+        loop {
+            let failure = match self.cluster.operation(operation).await {
+                Ok(view) if view.state == ClusterOperationState::Cancelled => {
+                    tracing::info!(
+                        slot = slot.0,
+                        "The maintenance window {operation} on {slot} closed."
+                    );
+                    return self.finish(
+                        intent,
+                        StepOutcome::MaintenanceClosed {
+                            revision: view.revision,
+                        },
+                    );
+                }
+                Ok(view) if view.state != ClusterOperationState::InProgress => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::MaintenanceRefused,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        format!("{operation} is {}", view.state),
+                    );
+                }
+                Ok(_) => match self
+                    .cluster
+                    .cancel_operation(intent.request, revision, operation)
+                    .await
+                {
+                    Ok(_) | Err(ControlError::OperationNotFound) => {
+                        "the window was still open after its cancellation".to_owned()
+                    }
+                    Err(ControlError::RevisionChanged) => {
+                        return self.withhold(
+                            intent,
+                            WithheldReason::RevisionChanged,
+                            "the revision moved",
+                        );
+                    }
+                    Err(error @ (ControlError::RequestMismatch | ControlError::Refused(_))) => {
+                        self.withhold(intent, WithheldReason::Refused, &error.to_string())?;
+                        return self.halt(
+                            Some(slot),
+                            RecoveryCause::MaintenanceRefused,
+                            RecoveryChoice::ClearBlockerThenResume,
+                            error.to_string(),
+                        );
+                    }
+                    Err(error) => error.to_string(),
+                },
+                Err(ControlError::OperationNotFound) => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::MaintenanceRefused,
+                        RecoveryChoice::ClearBlockerThenResume,
+                        format!("{operation} is gone"),
+                    );
+                }
+                Err(error) => error.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return self.halt(
+                    Some(slot),
+                    RecoveryCause::ClusterUnreachable,
+                    RecoveryChoice::RestoreConnectivityThenResume,
+                    failure,
+                );
+            }
+            self.pause().await;
+        }
+    }
+
+    fn open_plan(&self) -> Result<PlanState<RollingPlan>, RollingError> {
+        self.journal
+            .state()
+            .open_plan()
+            .cloned()
+            .ok_or(RollingError::NoOpenPlan)
+    }
+
+    fn intend(
+        &mut self,
+        effect: IntendedEffect,
+        expected: ExpectedPrior,
+        target: StepTarget,
+    ) -> Result<StepIntent, RollingError> {
+        let plan = self.open_plan()?;
+        let intent = StepIntent {
+            generation: plan.generation,
+            step: plan.next_step(),
+            request: RequestKey::generate()?,
+            expected,
+            target,
+            effect,
+        };
+        let _: RecordSequence = self
+            .journal
+            .append(JournalEntry::StepIntended(intent.clone()))?;
+        Ok(intent)
+    }
+
+    fn finish(&mut self, intent: &StepIntent, outcome: StepOutcome) -> Result<(), RollingError> {
+        let _: RecordSequence = self.journal.append(JournalEntry::StepFinished {
+            generation: intent.generation,
+            step: intent.step,
+            outcome,
+        })?;
+        Ok(())
+    }
+
+    fn withhold(
+        &mut self,
+        intent: &StepIntent,
+        reason: WithheldReason,
+        detail: &str,
+    ) -> Result<(), RollingError> {
+        self.finish(
+            intent,
+            StepOutcome::Withheld {
+                reason,
+                detail: detail.to_owned(),
+            },
+        )
+    }
+
+    fn foreign(
+        &mut self,
+        intent: &StepIntent,
+        occupants: &[ProcessIdentity],
+    ) -> Result<(), RollingError> {
+        let detail = format!(
+            "processes {:?} the journal never started use the volume of {}",
+            pids(occupants),
+            intent.target.slot
+        );
+        self.withhold(intent, WithheldReason::ForeignOccupant, &detail)?;
+        self.halt(
+            Some(intent.target.slot),
+            RecoveryCause::ForeignOccupant,
+            RecoveryChoice::RemoveForeignProcessThenResume,
+            detail,
+        )
+    }
+
+    fn halt(
+        &mut self,
+        slot: Option<NodeSlot>,
+        cause: RecoveryCause,
+        choice: RecoveryChoice,
+        detail: String,
+    ) -> Result<(), RollingError> {
+        let generation = self.open_plan()?.generation;
+        let recovery = RecoveryRequired {
+            slot,
+            cause,
+            choice,
+            detail,
+        };
+        tracing::warn!(
+            generation = generation.0,
+            cause = %cause,
+            choice = %choice,
+            "The rolling plan {generation} halted: {recovery}"
+        );
+        let _: RecordSequence = self.journal.append(JournalEntry::RecoveryRequired {
+            generation,
+            recovery,
+        })?;
+        Ok(())
+    }
+
+    fn take_cancel_marker(&mut self) -> Result<(), RollingError> {
+        let marker = self.journal.directory().join(CANCEL_MARKER);
+        if !marker.exists() {
+            return Ok(());
+        }
+        if self
+            .journal
+            .state()
+            .open_plan()
+            .is_some_and(|plan| !plan.cancel_requested)
+        {
+            self.request_cancel()?;
+        }
+        fs::remove_file(&marker).map_err(|source| {
+            RollingError::Journal(JournalError::Io {
+                path: marker.clone(),
+                source,
+            })
+        })
+    }
+
+    async fn pause(&self) {
+        tokio::time::sleep(self.policy.poll_interval).await;
+    }
+}
+
+impl Default for RollingPolicy {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(250),
+            stop_budget: Duration::from_secs(120),
+            rejoin_budget: Duration::from_secs(300),
+            request_budget: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Authorization {
+    const fn expected(self, operation: Option<OperationId>) -> ExpectedPrior {
+        ExpectedPrior {
+            revision: Some(self.revision),
+            operation,
+            observer: Some(self.observer),
+            metadata_view: Some(self.metadata_view),
+            applied_floor: self.floor,
+        }
+    }
+}
+
+/// Read the deployment for planning: members from the metadata primary, the
+/// single verified process of each member and the build each one reports.
+///
+/// # Errors
+/// Returns the cluster or executor failure.
+pub async fn survey<C: ClusterControl, E: SlotExecutor>(
+    cluster: &C,
+    executor: &mut E,
+) -> Result<Survey, RollingError> {
+    let members = cluster.members().await?;
+    let lifetime = cluster.lifetime().await?;
+    let mut processes = BTreeMap::new();
+    let mut releases = BTreeMap::new();
+    for member in members
+        .members
+        .iter()
+        .filter(|member| member.role != MemberRole::None)
+    {
+        if let [process] = executor.occupants(member.slot).await?.as_slice() {
+            let release = executor.release_of(process).await?;
+            let _: Option<ProcessIdentity> = processes.insert(member.slot, *process);
+            let _: Option<ReleaseKey> = releases.insert(member.slot, release.key);
+        }
+    }
+    Ok(Survey {
+        lifetime,
+        members,
+        processes,
+        releases,
+    })
+}
+
+/// The assessment input of a surveyed deployment. Partition groups are not
+/// listed: the server's own per-copy verdict authorizes each stop.
+#[must_use]
+pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
+    let racks: BTreeSet<&String> = survey
+        .members
+        .members
+        .iter()
+        .filter_map(|member| member.rack.as_ref())
+        .collect();
+    let rack_index = |rack: &String| {
+        racks
+            .iter()
+            .position(|known| *known == rack)
+            .and_then(|index| u32::try_from(index).ok())
+    };
+    let mut slots = Vec::new();
+    let mut voters = BTreeSet::new();
+    let mut eligible = BTreeSet::new();
+    for member in survey
+        .members
+        .members
+        .iter()
+        .filter(|member| member.role != MemberRole::None)
+    {
+        let role = match member.role {
+            MemberRole::Learner => SlotRole::Learner,
+            MemberRole::Voter | MemberRole::None => SlotRole::Voter,
+        };
+        let process = survey.processes.get(&member.slot);
+        let health = match (process, member.health) {
+            (None, _) | (Some(_), NodeHealth::Unreachable) => SlotHealth::Unreachable,
+            (Some(_), NodeHealth::Ready) => SlotHealth::Ready,
+            (Some(_), NodeHealth::Reachable) => SlotHealth::Recovering,
+            (Some(_), NodeHealth::Unknown) => SlotHealth::Unknown,
+        };
+        if member.role == MemberRole::Voter {
+            let _: bool = voters.insert(member.slot);
+            if health == SlotHealth::Ready {
+                let _: bool = eligible.insert(member.slot);
+            }
+        }
+        let Some(release) = survey.releases.get(&member.slot) else {
+            continue;
+        };
+        slots.push(SlotObservation {
+            slot: member.slot,
+            disk: member.disk,
+            release: release.clone(),
+            executable: process.map_or(Digest([0; 32]), |process| process.executable),
+            configuration: process.map_or(Digest([0; 32]), |process| process.configuration),
+            role,
+            rack: member.rack.as_ref().and_then(rack_index),
+            health,
+        });
+    }
+    DeploymentObservation {
+        lifetime: survey.lifetime,
+        slots,
+        groups: vec![GroupEvidence {
+            namespace: METADATA_NAMESPACE,
+            voters,
+            eligible,
+            busy: None,
+        }],
+        pending_operations: survey
+            .members
+            .active_operation
+            .map(|operation| operation.to_string())
+            .into_iter()
+            .collect(),
+        volumes: Vec::new(),
+        recovery_point: None,
+    }
+}
+
+/// A rolling plan from `survey` to `target`. Without an explicit `order` the
+/// followers go first in slot order and the metadata primary last.
+///
+/// # Errors
+/// Returns [`RollingError::InvalidPlan`] when a member has no single verified
+/// process or the slots run different builds.
+pub fn rolling_plan(
+    survey: &Survey,
+    target: SelectedExecutable,
+    order: Option<Vec<NodeSlot>>,
+) -> Result<RollingPlan, RollingError> {
+    let members: Vec<_> = survey
+        .members
+        .members
+        .iter()
+        .filter(|member| member.role != MemberRole::None)
+        .collect();
+    let order = order.unwrap_or_else(|| {
+        let mut slots: Vec<NodeSlot> = members.iter().map(|member| member.slot).collect();
+        slots.sort_by_key(|slot| (*slot == survey.members.observer, *slot));
+        slots
+    });
+    let sources: BTreeSet<&ReleaseKey> = survey.releases.values().collect();
+    let [source] = sources.into_iter().collect::<Vec<_>>()[..] else {
+        return Err(RollingError::InvalidPlan(
+            "the slots do not run one build".to_owned(),
+        ));
+    };
+    let plan = RollingPlan {
+        source: source.clone(),
+        target,
+        voters: members
+            .iter()
+            .filter(|member| member.role == MemberRole::Voter)
+            .map(|member| member.slot)
+            .collect(),
+        disks: members
+            .iter()
+            .map(|member| (member.slot, member.disk))
+            .collect(),
+        processes: survey.processes.clone(),
+        order,
+    };
+    validate(&plan)?;
+    Ok(plan)
+}
+
+fn validate(plan: &RollingPlan) -> Result<(), RollingError> {
+    let unique: BTreeSet<&NodeSlot> = plan.order.iter().collect();
+    if unique.len() != plan.order.len() || plan.order.is_empty() {
+        return Err(RollingError::InvalidPlan(
+            "the order must name each slot once".to_owned(),
+        ));
+    }
+    for slot in &plan.order {
+        if !plan.disks.contains_key(slot) || !plan.processes.contains_key(slot) {
+            return Err(RollingError::InvalidPlan(format!(
+                "{slot} has no planned disk or verified process"
+            )));
+        }
+    }
+    if let Some(voter) = plan.voters.iter().find(|voter| !plan.order.contains(voter)) {
+        return Err(RollingError::InvalidPlan(format!(
+            "voter {voter} is not in the order"
+        )));
+    }
+    Ok(())
+}
+
+fn next_action(plan: &PlanState<RollingPlan>) -> Action {
+    let cancel = plan.cancel_requested;
+    for slot in &plan.plan.order {
+        match slot_progress(plan, *slot).phase {
+            Phase::Closed => {}
+            Phase::Untouched if cancel => return Action::Finish,
+            Phase::Untouched => return Action::Open(*slot),
+            Phase::WindowOpen if cancel => return Action::Close(*slot),
+            Phase::WindowOpen => return Action::Stop(*slot),
+            Phase::Stopped => return Action::Start(*slot),
+            Phase::Started => return Action::Rejoin(*slot),
+            Phase::Rejoined => return Action::Close(*slot),
+        }
+    }
+    Action::Finish
+}
+
+fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress {
+    let mut progress = SlotProgress {
+        phase: Phase::Untouched,
+        operation: None,
+        started: None,
+        floor: None,
+    };
+    for step in plan
+        .steps
+        .iter()
+        .filter(|step| step.intent.target.slot == slot)
+    {
+        match &step.outcome {
+            Some(StepOutcome::MaintenanceOpened { operation, .. }) => {
+                progress.phase = Phase::WindowOpen;
+                progress.operation = Some(*operation);
+            }
+            Some(StepOutcome::Stopped { .. }) => {
+                progress.phase = Phase::Stopped;
+                progress.floor = step
+                    .intent
+                    .expected
+                    .observer
+                    .zip(step.intent.expected.applied_floor);
+            }
+            Some(StepOutcome::Started { process, .. }) => {
+                progress.phase = Phase::Started;
+                progress.started = Some(*process);
+            }
+            Some(StepOutcome::Rejoined { .. }) => progress.phase = Phase::Rejoined,
+            Some(StepOutcome::MaintenanceClosed { .. }) => progress.phase = Phase::Closed,
+            Some(StepOutcome::Withheld {
+                reason: WithheldReason::StartFailed,
+                ..
+            }) if step.intent.effect == IntendedEffect::AwaitRejoin => {
+                // The started process exited, so the slot is down again and the next start repairs forward.
+                progress.phase = Phase::Stopped;
+                progress.started = None;
+            }
+            Some(StepOutcome::Withheld { .. }) | None => {}
+        }
+    }
+    progress
+}
+
+/// The process lifetime the journal says runs on `slot` now.
+fn current_process(
+    plan: &PlanState<RollingPlan>,
+    slot: NodeSlot,
+) -> Result<ProcessIdentity, RollingError> {
+    slot_progress(plan, slot)
+        .started
+        .or_else(|| plan.plan.processes.get(&slot).copied())
+        .ok_or(RollingError::IncompleteStep(
+            "every planned slot has a process",
+        ))
+}
+
+fn planned_disk(
+    plan: &PlanState<RollingPlan>,
+    slot: NodeSlot,
+) -> Result<DiskIncarnation, RollingError> {
+    plan.plan
+        .disks
+        .get(&slot)
+        .copied()
+        .ok_or(RollingError::IncompleteStep(
+            "every planned slot has a disk",
+        ))
+}
+
+fn disk_gate(plan: &PlanState<RollingPlan>, members: &MembersView, slot: NodeSlot) -> Option<Gate> {
+    let planned = plan.plan.disks.get(&slot)?;
+    match members.member(slot) {
+        None => Some(Gate::Wait(format!("the members list no {slot}"))),
+        Some(member) if member.disk != *planned => Some(Gate::Halt(
+            RecoveryCause::WrongDisk,
+            RecoveryChoice::ReattachDiskThenResume,
+            format!(
+                "{slot} reports disk {:032x}, the plan keeps {:032x}",
+                member.disk.0, planned.0
+            ),
+        )),
+        Some(_) => None,
+    }
+}
+
+/// The first voter other than `except` that the metadata primary does not report ready.
+fn unready_voter(
+    plan: &PlanState<RollingPlan>,
+    members: &MembersView,
+    except: Option<NodeSlot>,
+) -> Option<NodeSlot> {
+    plan.plan
+        .voters
+        .iter()
+        .copied()
+        .filter(|voter| Some(*voter) != except)
+        .find(|voter| {
+            members
+                .member(*voter)
+                .is_none_or(|member| member.health != NodeHealth::Ready)
+        })
+}
+
+fn pids(processes: &[ProcessIdentity]) -> Vec<u32> {
+    processes.iter().map(|process| process.pid.0).collect()
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,670 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::assessment::{AssessmentRequest, ControlProof, Supervision, assess};
+use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use crate::cluster_control::ServerBlocker;
+use crate::cluster_control::fake::{Call, Event, FakeWorld, Fault, Twist};
+use crate::ids::BootIdentity;
+use crate::journal::{PlanStatus, StepState};
+use crate::matrix::DeploymentProfile;
+use crate::release::{ActivationLevel, ReleaseIdentity, WireRevision};
+use iggy::prelude::ClusterOperationBlocker;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const SOURCE: Digest = Digest([1; 32]);
+const TARGET: Digest = Digest([2; 32]);
+const HISTORICAL: Digest = Digest([3; 32]);
+
+#[tokio::test(start_paused = true)]
+async fn given_three_voters_when_rolling_each_of_the_six_orders_should_restart_each_node_once_on_its_disk()
+ {
+    let orders = [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ];
+    for order in orders {
+        let order: Vec<NodeSlot> = order.into_iter().map(NodeSlot).collect();
+        let world = world(3);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), Some(order.clone())).await;
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        assert_eq!(progress, RollProgress::Completed, "order {order:?}");
+        assert_rolled(&world, &order);
+        let plan = controller
+            .journal()
+            .state()
+            .latest_plan()
+            .cloned()
+            .expect("plan");
+        assert_eq!(plan.status(), PlanStatus::Completed);
+        assert!(
+            plan.steps
+                .iter()
+                .all(|step| !matches!(step.outcome, Some(StepOutcome::Withheld { .. }))),
+            "order {order:?} withheld a step"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_another_voter_lost_after_the_window_opened_when_rolling_groups_of_three_five_and_seven_should_never_stop()
+ {
+    for voters in [3, 5, 7] {
+        let world = world(voters);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.twist(Call::Operation, 1, Twist::Lose(NodeSlot(3)));
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        let RollProgress::Halted(recovery) = progress else {
+            panic!("{voters} voters did not halt: {progress:?}");
+        };
+        assert_eq!(
+            recovery.cause,
+            RecoveryCause::StopNotSafe,
+            "{voters} voters"
+        );
+        assert_eq!(recovery.choice, RecoveryChoice::ClearBlockerThenResume);
+        assert!(
+            recovery.detail.contains("node 3 is not ready"),
+            "{}",
+            recovery.detail
+        );
+        let state = world.snapshot();
+        assert!(
+            state.events.is_empty(),
+            "{voters} voters dispatched {:?}",
+            state.events
+        );
+        assert!(state.active.is_some(), "the window must stay open");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_another_voter_unhealthy_before_the_window_when_rolling_groups_of_three_five_and_seven_should_open_nothing()
+ {
+    for voters in [3, 5, 7] {
+        let world = world(voters);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.apply(Twist::Lose(NodeSlot(voters)));
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        assert!(
+            matches!(&progress, RollProgress::Halted(recovery) if recovery.cause == RecoveryCause::StopNotSafe),
+            "{voters} voters: {progress:?}"
+        );
+        let state = world.snapshot();
+        assert!(state.events.is_empty(), "{voters} voters stopped a node");
+        assert!(
+            state.operations.is_empty(),
+            "{voters} voters opened a window"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_source_only_or_target_move_blocker_when_waiting_to_stop_should_halt_until_it_clears()
+ {
+    for kind in [
+        ClusterOperationBlocker::UniqueRepairSource,
+        ClusterOperationBlocker::AwaitingMoves,
+    ] {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.state().blocker = Some(ServerBlocker {
+            kind,
+            group: Some(4),
+            node: Some(NodeSlot(3)),
+        });
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        let RollProgress::Halted(recovery) = progress else {
+            panic!("{kind} did not halt: {progress:?}");
+        };
+        assert_eq!(recovery.cause, RecoveryCause::StopNotSafe);
+        assert!(
+            recovery.detail.contains(&kind.to_string()),
+            "{}",
+            recovery.detail
+        );
+        assert!(world.state().events.is_empty(), "{kind} let a stop through");
+        world.state().blocker = None;
+        let resumed = controller.drive(true).await.expect("resume");
+        assert_eq!(resumed, RollProgress::Completed, "{kind}");
+        assert_rolled(&world, &default_order(3));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_lost_reply_of_each_effect_when_reconciling_should_complete_without_repeating_it() {
+    for call in [Call::Open, Call::Stop, Call::Start, Call::Cancel] {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.fault(call, 1, Fault::LoseReply);
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        assert_eq!(progress, RollProgress::Completed, "{call:?}");
+        assert_rolled(&world, &default_order(3));
+        let steps = steps(&controller);
+        let reconciled = steps.iter().any(|step| {
+            matches!(
+                step.outcome,
+                Some(
+                    StepOutcome::Stopped {
+                        reconciled: true,
+                        ..
+                    } | StepOutcome::Started {
+                        reconciled: true,
+                        ..
+                    }
+                )
+            )
+        });
+        assert_eq!(
+            reconciled,
+            matches!(call, Call::Stop | Call::Start),
+            "{call:?}"
+        );
+        assert_eq!(
+            world.state().operations.len(),
+            3,
+            "{call:?} opened a second window"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_executor_crash_around_each_effect_when_restarting_the_controller_should_resume_the_same_step()
+ {
+    for call in [Call::Open, Call::Stop, Call::Start, Call::Cancel] {
+        for fault in [Fault::CrashBefore, Fault::CrashAfter] {
+            let world = world(3);
+            let directory = TempDir::new().expect("journal directory");
+            let mut controller = planned(&world, directory.path(), None).await;
+            world.fault(call, 2, fault);
+
+            tokio::select! {
+                progress = controller.drive(false) => panic!("{call:?} {fault:?} did not crash: {progress:?}"),
+                () = world.crashed() => {}
+            }
+            let outstanding = controller
+                .journal()
+                .state()
+                .open_plan()
+                .and_then(PlanState::outstanding)
+                .cloned()
+                .expect("the crash leaves the step outstanding");
+            drop(controller);
+            let mut restarted = controller_over(&world, directory.path());
+            let progress = restarted.drive(false).await.expect("resume");
+
+            assert_eq!(progress, RollProgress::Completed, "{call:?} {fault:?}");
+            assert_rolled(&world, &default_order(3));
+            let resumed = steps(&restarted)
+                .into_iter()
+                .find(|step| step.intent.step == outstanding.step)
+                .expect("the outstanding step");
+            assert_eq!(resumed.intent, outstanding, "{call:?} {fault:?}");
+            assert!(resumed.outcome.is_some());
+            assert_eq!(world.state().operations.len(), 3, "{call:?} {fault:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_halted_plan_when_the_controller_restarts_should_block_until_resumed() {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().blocker = Some(ServerBlocker {
+        kind: ClusterOperationBlocker::UniqueRepairSource,
+        group: Some(4),
+        node: None,
+    });
+    let halted = controller.drive(false).await.expect("drive");
+    drop(controller);
+    world.state().blocker = None;
+    let mut restarted = controller_over(&world, directory.path());
+
+    let blocked = restarted.drive(false).await.expect("blocked");
+    let resumed = restarted.drive(true).await.expect("resume");
+
+    assert_eq!(blocked, halted);
+    assert_eq!(resumed, RollProgress::Completed);
+    assert_rolled(&world, &default_order(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_reelection_between_assessment_and_stop_when_stopping_should_wait_for_the_new_primary_verdict()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.twist(Call::Operation, 2, Twist::Reelect);
+
+    let progress = controller.drive(false).await.expect("drive");
+
+    assert_eq!(progress, RollProgress::Completed);
+    assert_rolled(&world, &default_order(3));
+    let stops: Vec<StepState> = steps(&controller)
+        .into_iter()
+        .filter(|step| step.intent.effect == IntendedEffect::StopProcess)
+        .collect();
+    let [revoked, authorized, ..] = stops.as_slice() else {
+        panic!("too few stop steps: {stops:?}");
+    };
+    assert_eq!(revoked.intent.target.slot, NodeSlot(2));
+    assert_eq!(revoked.intent.expected.observer, Some(NodeSlot(1)));
+    assert!(matches!(
+        revoked.outcome,
+        Some(StepOutcome::Withheld {
+            reason: WithheldReason::AssessmentChanged,
+            ..
+        })
+    ));
+    assert_eq!(authorized.intent.target.slot, NodeSlot(2));
+    assert_eq!(authorized.intent.expected.observer, Some(NodeSlot(2)));
+    assert_eq!(authorized.intent.expected.metadata_view, Some(2));
+    assert!(matches!(
+        authorized.outcome,
+        Some(StepOutcome::Stopped { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_lost_stop_and_a_new_boot_on_the_slot_when_resuming_should_never_signal_the_new_boot()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Stop, 1, Fault::CrashAfter);
+    tokio::select! {
+        progress = controller.drive(false) => panic!("no crash: {progress:?}"),
+        () = world.crashed() => {}
+    }
+    drop(controller);
+    world.apply(Twist::ExternalRestart(NodeSlot(2)));
+    let intruder = world.state().nodes[&NodeSlot(2)]
+        .process
+        .expect("a new boot");
+    let mut restarted = controller_over(&world, directory.path());
+
+    let first = restarted.drive(false).await.expect("resume");
+    let second = restarted.drive(true).await.expect("resume again");
+
+    for progress in [first, second] {
+        let RollProgress::Halted(recovery) = progress else {
+            panic!("no halt: {progress:?}");
+        };
+        assert_eq!(recovery.cause, RecoveryCause::ForeignOccupant);
+        assert_eq!(
+            recovery.choice,
+            RecoveryChoice::RemoveForeignProcessThenResume
+        );
+    }
+    let state = world.snapshot();
+    assert_eq!(state.nodes[&NodeSlot(2)].process, Some(intruder));
+    let stopped: Vec<&Event> = state
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::Stopped(..)))
+        .collect();
+    assert_eq!(
+        stopped.len(),
+        1,
+        "only the recorded boot ended: {stopped:?}"
+    );
+    assert!(state.active.is_some(), "the window stays open");
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_restarted_node_on_another_disk_when_rejoining_should_halt_with_the_window_open() {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.twist(
+        Call::Start,
+        1,
+        Twist::SwapDisk(NodeSlot(2), DiskIncarnation(999)),
+    );
+
+    let progress = controller.drive(false).await.expect("drive");
+
+    let RollProgress::Halted(recovery) = progress else {
+        panic!("no halt: {progress:?}");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::WrongDisk);
+    assert_eq!(recovery.choice, RecoveryChoice::ReattachDiskThenResume);
+    assert_eq!(recovery.slot, Some(NodeSlot(2)));
+    let state = world.snapshot();
+    assert!(state.active.is_some());
+    assert_eq!(
+        state.events.len(),
+        2,
+        "one stop and one start: {:?}",
+        state.events
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_target_that_fails_to_start_when_restarting_should_halt_with_the_window_open_and_repair_forward()
+ {
+    for exits in [false, true] {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal directory");
+        let mut controller = planned(&world, directory.path(), None).await;
+        if exits {
+            world.state().start_exits = true;
+        } else {
+            world.fault(Call::Start, 1, Fault::Refuse);
+        }
+
+        let progress = controller.drive(false).await.expect("drive");
+
+        let RollProgress::Halted(recovery) = progress else {
+            panic!("no halt: {progress:?}");
+        };
+        assert_eq!(
+            recovery.cause,
+            RecoveryCause::TargetStartFailed,
+            "exits {exits}"
+        );
+        assert_eq!(
+            recovery.choice,
+            RecoveryChoice::RepairForwardOrCoordinatedRestore
+        );
+        {
+            let state = world.snapshot();
+            assert!(state.active.is_some(), "the window stays open");
+            assert!(
+                state
+                    .events
+                    .iter()
+                    .all(|event| !matches!(event, Event::Started(_, digest) if *digest != TARGET)),
+                "the source build is never started again"
+            );
+        }
+        world.state().start_exits = false;
+        let resumed = controller.drive(true).await.expect("resume");
+        assert_eq!(resumed, RollProgress::Completed, "exits {exits}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_node_that_did_not_return_when_another_is_lost_during_recovery_should_halt_on_the_lost_node()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().rejoin_reads = u32::MAX;
+
+    let first = controller.drive(false).await.expect("drive");
+    world
+        .state()
+        .nodes
+        .get_mut(&NodeSlot(2))
+        .expect("node 2")
+        .catching_up = 0;
+    world.apply(Twist::Lose(NodeSlot(3)));
+    let second = controller.drive(true).await.expect("resume");
+    world.state().rejoin_reads = 0;
+    world
+        .state()
+        .nodes
+        .get_mut(&NodeSlot(3))
+        .expect("node 3")
+        .lost = false;
+    let third = controller.drive(true).await.expect("resume again");
+
+    let RollProgress::Halted(did_not_return) = first else {
+        panic!("no halt: {first:?}");
+    };
+    assert_eq!(did_not_return.cause, RecoveryCause::NodeDidNotReturn);
+    assert_eq!(did_not_return.slot, Some(NodeSlot(2)));
+    assert_eq!(did_not_return.choice, RecoveryChoice::RestoreNodeThenResume);
+    let RollProgress::Halted(lost) = second else {
+        panic!("no halt: {second:?}");
+    };
+    assert_eq!(lost.cause, RecoveryCause::AnotherNodeLost);
+    assert_eq!(lost.slot, Some(NodeSlot(3)));
+    assert_eq!(third, RollProgress::Completed);
+    assert_rolled(&world, &default_order(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_window() {
+    let historical = historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .find(|identity| identity.key.wire == WireRevision(17))
+        .expect("wire revision 17");
+    let world = FakeWorld::new(
+        3,
+        HISTORICAL,
+        BTreeMap::from([
+            (HISTORICAL, historical.clone()),
+            (TARGET, candidate_identity().expect("candidate")),
+        ]),
+    );
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = controller_over(&world, directory.path());
+    let mut executor = world.clone();
+    let survey = survey(&world, &mut executor).await.expect("survey");
+    let assessment = assess(
+        &compiled_matrix().expect("catalog"),
+        &request(),
+        &deployment_observation(&survey),
+        &exclusive(),
+    )
+    .expect("assessment");
+    let plan = rolling_plan(&survey, target(), None).expect("plan");
+
+    let refused = controller.accept(plan, &assessment);
+
+    assert!(
+        matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.contains("no_route")),
+        "{refused:?}"
+    );
+    assert_eq!(survey.releases[&NodeSlot(1)], historical.key);
+    assert!(
+        controller.journal().state().plans.is_empty(),
+        "the journal accepted no plan"
+    );
+    let state = world.snapshot();
+    assert!(state.operations.is_empty() && state.events.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_cancel_requested_after_a_stop_when_driving_should_restart_the_node_and_stop_dispatching()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal directory");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Stop, 1, Fault::CrashAfter);
+    tokio::select! {
+        progress = controller.drive(false) => panic!("no crash: {progress:?}"),
+        () = world.crashed() => {}
+    }
+    drop(controller);
+    fs::write(directory.path().join(CANCEL_MARKER), b"").expect("cancel marker");
+    let mut restarted = controller_over(&world, directory.path());
+
+    let progress = restarted.drive(false).await.expect("drive");
+
+    assert_eq!(progress, RollProgress::Cancelled);
+    assert!(!directory.path().join(CANCEL_MARKER).exists());
+    let state = world.snapshot();
+    assert_eq!(
+        state.events,
+        vec![
+            Event::Stopped(NodeSlot(2), initial_boot(&restarted, NodeSlot(2))),
+            Event::Started(NodeSlot(2), TARGET),
+        ]
+    );
+    assert_eq!(state.active, None, "the window closed");
+    assert_eq!(
+        state.nodes[&NodeSlot(3)]
+            .process
+            .map(|process| process.executable),
+        Some(SOURCE)
+    );
+}
+
+fn world(voters: u8) -> FakeWorld {
+    let candidate = candidate_identity().expect("candidate");
+    FakeWorld::new(
+        voters,
+        SOURCE,
+        BTreeMap::from([(SOURCE, candidate.clone()), (TARGET, candidate)]),
+    )
+}
+
+async fn planned(
+    world: &FakeWorld,
+    directory: &Path,
+    order: Option<Vec<NodeSlot>>,
+) -> RollingController<FakeWorld, FakeWorld> {
+    let mut controller = controller_over(world, directory);
+    let mut executor = world.clone();
+    let survey = survey(world, &mut executor).await.expect("survey");
+    let assessment = assess(
+        &compiled_matrix().expect("catalog"),
+        &request(),
+        &deployment_observation(&survey),
+        &exclusive(),
+    )
+    .expect("assessment");
+    let plan = rolling_plan(&survey, target(), order).expect("plan");
+    let _: PlanGeneration = controller.accept(plan, &assessment).expect("accepted");
+    controller
+}
+
+fn controller_over(world: &FakeWorld, directory: &Path) -> RollingController<FakeWorld, FakeWorld> {
+    let (journal, _) = ControlJournal::open(directory).expect("journal");
+    RollingController::new(
+        journal,
+        world.clone(),
+        world.clone(),
+        RollingPolicy {
+            poll_interval: Duration::from_millis(10),
+            stop_budget: Duration::from_secs(2),
+            rejoin_budget: Duration::from_secs(2),
+            request_budget: Duration::from_secs(2),
+        },
+    )
+}
+
+fn request() -> AssessmentRequest {
+    AssessmentRequest {
+        target: target().identity.key,
+        profile: DeploymentProfile {
+            replica_auth: false,
+            activation_level: ActivationLevel(1),
+            installed_client_protocols: BTreeSet::new(),
+            accepted_modes: BTreeSet::from([StepMode::Rolling]),
+        },
+    }
+}
+
+const fn exclusive() -> ControlProof {
+    ControlProof {
+        supervision: Supervision::ExclusiveLocal,
+        restart_policies_disabled: true,
+    }
+}
+
+fn target() -> SelectedExecutable {
+    let identity: ReleaseIdentity = candidate_identity().expect("candidate");
+    SelectedExecutable {
+        path: PathBuf::from("/opt/iggy/target/iggy-server"),
+        digest: TARGET,
+        identity,
+    }
+}
+
+/// Followers first in slot order, the primary, slot 1, last.
+fn default_order(voters: u8) -> Vec<NodeSlot> {
+    (2..=voters).chain([1]).map(NodeSlot).collect()
+}
+
+fn steps(controller: &RollingController<FakeWorld, FakeWorld>) -> Vec<StepState> {
+    controller
+        .journal()
+        .state()
+        .latest_plan()
+        .map_or_else(Vec::new, |plan| plan.steps.clone())
+}
+
+fn initial_boot(
+    controller: &RollingController<FakeWorld, FakeWorld>,
+    slot: NodeSlot,
+) -> BootIdentity {
+    controller
+        .journal()
+        .state()
+        .latest_plan()
+        .and_then(|plan| plan.plan.processes.get(&slot))
+        .map(|process| process.boot)
+        .expect("a planned process")
+}
+
+/// Each slot stopped once in `order`, never two down at once, all on the
+/// target, each on its own disk, every window closed.
+fn assert_rolled(world: &FakeWorld, order: &[NodeSlot]) {
+    let state = world.snapshot();
+    let stopped: Vec<NodeSlot> = state
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Stopped(slot, _) => Some(*slot),
+            Event::Started(..) => None,
+        })
+        .collect();
+    assert_eq!(stopped, order);
+    assert_eq!(state.most_down, 1);
+    for (slot, node) in &state.nodes {
+        assert_eq!(
+            node.process.map(|process| process.executable),
+            Some(TARGET),
+            "{slot} runs the target"
+        );
+        assert_eq!(node.reported_disk, None, "{slot} keeps its disk");
+    }
+    assert_eq!(state.active, None);
+    assert!(
+        state
+            .operations
+            .values()
+            .all(|operation| operation.state == ClusterOperationState::Cancelled)
+    );
+}

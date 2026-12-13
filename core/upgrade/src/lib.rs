@@ -16,15 +16,26 @@
 // under the License.
 
 //! Cluster upgrades and migration between Apache Iggy releases: which route
-//! a deployment can take, the evidence each route needs.
+//! a deployment can take, the evidence each route needs, and the local
+//! executor that carries one out under a durable control journal.
 
 /// The read-only assessment: observations, blockers and the plan digest.
 pub mod assessment;
 /// The build lines and directed steps this build knows.
 pub mod catalog;
+/// The server operations the rolling controller needs, over the Rust SDK.
+pub mod cluster_control;
+/// The deployment file: slots, executables, volumes, journal and cluster access.
+pub mod deployment;
 /// Domain identifiers that keep lifetimes, positions and offsets apart.
 pub mod ids;
+/// The exclusively locked, checksummed control journal of one deployment.
+pub mod journal;
 /// The directed support matrix and its route search.
 pub mod matrix;
 /// Build identities and the replica link rule between them.
 pub mod release;
+/// The one-node-at-a-time rolling controller.
+pub mod rolling;
+/// The Linux local executor of exactly the configured processes and volumes.
+pub mod supervisor;

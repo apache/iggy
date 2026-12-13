@@ -1,0 +1,518 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::cluster_control::{ClusterEndpoint, Credentials};
+use crate::ids::NodeSlot;
+use crate::matrix::{DeploymentProfile, StepMode};
+use crate::release::ActivationLevel;
+use crate::rolling::RollingPolicy;
+use crate::supervisor::SlotLaunch;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// Everything the executor of one deployment may touch, read from a TOML file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deployment {
+    /// The directory of the control journal, outside every replaced volume.
+    pub journal: PathBuf,
+    /// Whether every service manager restart policy of the slots is disabled.
+    pub restart_policies_disabled: bool,
+    /// How the executor reaches the cluster.
+    pub cluster: ClusterAccess,
+    /// How long the controller waits for each condition.
+    #[serde(default)]
+    pub policy: PolicySettings,
+    /// The slots, exactly the processes and volumes the executor may act on.
+    pub slots: Vec<SlotSettings>,
+}
+
+/// How the executor reaches and describes the cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterAccess {
+    /// The user the executor signs in as.
+    pub username: String,
+    /// Where the password comes from. The password itself never appears in the file.
+    pub password: CredentialSource,
+    /// The longest wait for one call, in milliseconds.
+    #[serde(default = "default_call_timeout_ms")]
+    pub call_timeout_ms: u64,
+    /// Whether replica links authenticate.
+    #[serde(default)]
+    pub replica_auth: bool,
+    /// The release behavior level the deployment activated.
+    pub activation_level: u32,
+    /// The client protocol versions installed clients speak.
+    #[serde(default)]
+    pub installed_client_protocols: BTreeSet<u32>,
+}
+
+/// Where a secret comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialSource {
+    /// An environment variable of the executor.
+    Environment {
+        /// The variable name.
+        variable: String,
+    },
+    /// The first line of a file only the executor reads.
+    File {
+        /// The absolute path.
+        path: PathBuf,
+    },
+}
+
+/// The waits of the controller and the executor, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PolicySettings {
+    /// The pause between two observations.
+    pub poll_interval_ms: u64,
+    /// How long a window may wait for the server to allow the stop.
+    pub stop_budget_ms: u64,
+    /// How long a restarted node may take to rejoin.
+    pub rejoin_budget_ms: u64,
+    /// How long an unanswered request is retried.
+    pub request_budget_ms: u64,
+    /// How long a process may take to exit after the graceful signal.
+    pub stop_grace_ms: u64,
+}
+
+/// One slot: its process, files and addresses.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotSettings {
+    /// The node id of the slot.
+    pub slot: u8,
+    /// The absolute path of the executable the slot runs now.
+    pub executable: PathBuf,
+    /// The absolute path of the data directory.
+    pub data_directory: PathBuf,
+    /// The configuration file the environment names, if any.
+    #[serde(default)]
+    pub configuration: Option<PathBuf>,
+    /// The arguments.
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    /// The whole environment of the process. Values never appear in output.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    /// The working directory, the data directory when absent.
+    #[serde(default)]
+    pub working_directory: Option<PathBuf>,
+    /// The file that receives the process output.
+    pub log_file: PathBuf,
+    /// The TCP client address, `host:port`.
+    pub tcp: String,
+    /// The HTTP base URL, `http://host:port`.
+    pub http: String,
+}
+
+/// A deployment file that cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum DeploymentError {
+    /// The file could not be read.
+    #[error("cannot read {path}: {source}")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: io::Error,
+    },
+    /// The file is no valid deployment description.
+    #[error("cannot parse {path}: {source}")]
+    Parse {
+        /// The file.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: toml::de::Error,
+    },
+    /// Two slots share a node id.
+    #[error("slot {0} is listed twice")]
+    DuplicateSlot(u8),
+    /// The password source is empty or missing.
+    #[error("the password source {0} gives no password")]
+    MissingPassword(String),
+    /// The journal shares a directory tree with a slot volume, which a restore
+    /// could replace. Paths are compared after resolving links and dot segments.
+    #[error("the journal must live outside the data directory of slot {0}")]
+    JournalOnVolume(u8),
+}
+
+impl Deployment {
+    /// Read and check the deployment file at `path`.
+    ///
+    /// # Errors
+    /// Returns the read or parse failure, [`DeploymentError::DuplicateSlot`]
+    /// or [`DeploymentError::JournalOnVolume`].
+    pub fn load(path: &Path) -> Result<Self, DeploymentError> {
+        let text = fs::read_to_string(path).map_err(|source| DeploymentError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let deployment: Self = toml::from_str(&text).map_err(|source| DeploymentError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut seen = BTreeSet::new();
+        if let Some(duplicate) = deployment.slots.iter().find(|slot| !seen.insert(slot.slot)) {
+            return Err(DeploymentError::DuplicateSlot(duplicate.slot));
+        }
+        if let Some(shared) = deployment
+            .slots
+            .iter()
+            .find(|slot| shares_tree(&deployment.journal, &slot.data_directory))
+        {
+            return Err(DeploymentError::JournalOnVolume(shared.slot));
+        }
+        Ok(deployment)
+    }
+
+    /// The launch of every slot for the supervisor.
+    #[must_use]
+    pub fn launches(&self) -> Vec<SlotLaunch> {
+        self.slots.iter().map(SlotLaunch::from).collect()
+    }
+
+    /// The client endpoints of every slot.
+    #[must_use]
+    pub fn endpoints(&self) -> Vec<ClusterEndpoint> {
+        self.slots
+            .iter()
+            .map(|slot| ClusterEndpoint {
+                slot: NodeSlot(slot.slot),
+                tcp: slot.tcp.clone(),
+                http: Some(slot.http.clone()),
+            })
+            .collect()
+    }
+
+    /// The credentials, read from their source now.
+    ///
+    /// # Errors
+    /// Returns [`DeploymentError::MissingPassword`] when the source gives nothing.
+    pub fn credentials(&self) -> Result<Credentials, DeploymentError> {
+        let password = match &self.cluster.password {
+            CredentialSource::Environment { variable } => env::var(variable)
+                .map_err(|_| DeploymentError::MissingPassword(format!("variable {variable}")))?,
+            CredentialSource::File { path } => fs::read_to_string(path)
+                .map_err(|source| DeploymentError::Read {
+                    path: path.clone(),
+                    source,
+                })?
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        if password.is_empty() {
+            return Err(DeploymentError::MissingPassword(
+                self.cluster.password.to_string(),
+            ));
+        }
+        Ok(Credentials::new(self.cluster.username.clone(), password))
+    }
+
+    /// The longest wait for one cluster call.
+    #[must_use]
+    pub const fn call_timeout(&self) -> Duration {
+        Duration::from_millis(self.cluster.call_timeout_ms)
+    }
+
+    /// How long the executor lets a process exit after the graceful signal.
+    #[must_use]
+    pub const fn stop_grace(&self) -> Duration {
+        Duration::from_millis(self.policy.stop_grace_ms)
+    }
+
+    /// The deployment profile that admits only `modes`.
+    #[must_use]
+    pub fn profile(&self, modes: &[StepMode]) -> DeploymentProfile {
+        DeploymentProfile {
+            replica_auth: self.cluster.replica_auth,
+            activation_level: ActivationLevel(self.cluster.activation_level),
+            installed_client_protocols: self.cluster.installed_client_protocols.clone(),
+            accepted_modes: modes.iter().copied().collect(),
+        }
+    }
+}
+
+impl Default for PolicySettings {
+    fn default() -> Self {
+        let policy = RollingPolicy::default();
+        Self {
+            poll_interval_ms: millis(policy.poll_interval),
+            stop_budget_ms: millis(policy.stop_budget),
+            rejoin_budget_ms: millis(policy.rejoin_budget),
+            request_budget_ms: millis(policy.request_budget),
+            stop_grace_ms: 30_000,
+        }
+    }
+}
+
+impl From<PolicySettings> for RollingPolicy {
+    fn from(settings: PolicySettings) -> Self {
+        Self {
+            poll_interval: Duration::from_millis(settings.poll_interval_ms),
+            stop_budget: Duration::from_millis(settings.stop_budget_ms),
+            rejoin_budget: Duration::from_millis(settings.rejoin_budget_ms),
+            request_budget: Duration::from_millis(settings.request_budget_ms),
+        }
+    }
+}
+
+impl From<&SlotSettings> for SlotLaunch {
+    fn from(settings: &SlotSettings) -> Self {
+        Self {
+            slot: NodeSlot(settings.slot),
+            executable: settings.executable.clone(),
+            data_directory: settings.data_directory.clone(),
+            configuration: settings.configuration.clone(),
+            arguments: settings.arguments.clone(),
+            environment: settings.environment.clone(),
+            working_directory: settings
+                .working_directory
+                .clone()
+                .unwrap_or_else(|| settings.data_directory.clone()),
+            log_file: settings.log_file.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for SlotSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SlotSettings")
+            .field("slot", &self.slot)
+            .field("executable", &self.executable)
+            .field("data_directory", &self.data_directory)
+            .field("configuration", &self.configuration)
+            .field("arguments", &self.arguments)
+            .field("environment", &self.environment.keys().collect::<Vec<_>>())
+            .field("working_directory", &self.working_directory)
+            .field("log_file", &self.log_file)
+            .field("tcp", &self.tcp)
+            .field("http", &self.http)
+            .finish()
+    }
+}
+
+impl fmt::Display for CredentialSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Environment { variable } => write!(formatter, "variable {variable}"),
+            Self::File { path } => write!(formatter, "file {}", path.display()),
+        }
+    }
+}
+
+const fn default_call_timeout_ms() -> u64 {
+    10_000
+}
+
+/// Whether one path lies inside the other once links and dot segments are
+/// resolved, or reaches the other's directory through another mount of it.
+fn shares_tree(journal: &Path, volume: &Path) -> bool {
+    let (journal, volume) = (resolve(journal), resolve(volume));
+    journal.starts_with(&volume)
+        || volume.starts_with(&journal)
+        || reaches(&journal, &volume)
+        || reaches(&volume, &journal)
+}
+
+/// `path` with every existing prefix canonicalized and the rest folded lexically.
+fn resolve(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _: bool = resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(canonical) = fs::canonicalize(&resolved) {
+                    resolved = canonical;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Whether an existing ancestor of `inner` is the directory `outer` by device and inode.
+fn reaches(inner: &Path, outer: &Path) -> bool {
+    let Ok(target) = fs::metadata(outer) else {
+        return false;
+    };
+    inner
+        .ancestors()
+        .filter_map(|ancestor| fs::metadata(ancestor).ok())
+        .any(|found| (found.dev(), found.ino()) == (target.dev(), target.ino()))
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn given_a_deployment_file_when_loading_should_build_launches_without_printing_secrets() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("deployment.toml");
+        fs::write(&path, SAMPLE).expect("write");
+
+        let deployment = Deployment::load(&path).expect("load");
+        let launches = deployment.launches();
+        let printed = format!("{deployment:?}");
+
+        assert_eq!(launches.len(), 1);
+        assert_eq!(
+            launches[0].working_directory,
+            PathBuf::from("/var/lib/iggy/node-1")
+        );
+        assert_eq!(launches[0].environment["IGGY_ROOT_PASSWORD"], "root secret");
+        assert!(!printed.contains("root secret"), "{printed}");
+        assert_eq!(deployment.policy, PolicySettings::default());
+    }
+
+    #[test]
+    fn given_an_unknown_key_or_a_repeated_slot_when_loading_should_refuse() {
+        let directory = TempDir::new().expect("directory");
+        let unknown = directory.path().join("unknown.toml");
+        fs::write(&unknown, format!("surprise = true\n{SAMPLE}")).expect("write");
+        let repeated = directory.path().join("repeated.toml");
+        let slot = &SAMPLE[SAMPLE.find("[[slots]]").expect("slot table")..];
+        fs::write(&repeated, format!("{SAMPLE}\n{slot}")).expect("write");
+
+        let unknown_key = Deployment::load(&unknown);
+        let repeated_slot = Deployment::load(&repeated);
+
+        assert!(
+            matches!(unknown_key, Err(DeploymentError::Parse { .. })),
+            "{unknown_key:?}"
+        );
+        assert!(
+            matches!(repeated_slot, Err(DeploymentError::DuplicateSlot(1))),
+            "{repeated_slot:?}"
+        );
+    }
+
+    #[test]
+    fn given_a_journal_on_a_slot_volume_when_loading_should_refuse() {
+        let directory = TempDir::new().expect("directory");
+        let inside = directory.path().join("inside.toml");
+        fs::write(
+            &inside,
+            SAMPLE.replace(
+                "/var/lib/iggy-upgrade/journal",
+                "/var/lib/iggy/node-1/journal",
+            ),
+        )
+        .expect("write");
+        let around = directory.path().join("around.toml");
+        fs::write(
+            &around,
+            SAMPLE.replace("/var/lib/iggy-upgrade/journal", "/var/lib"),
+        )
+        .expect("write");
+
+        let journal_inside = Deployment::load(&inside);
+        let journal_around = Deployment::load(&around);
+
+        assert!(
+            matches!(journal_inside, Err(DeploymentError::JournalOnVolume(1))),
+            "{journal_inside:?}"
+        );
+        assert!(
+            matches!(journal_around, Err(DeploymentError::JournalOnVolume(1))),
+            "{journal_around:?}"
+        );
+    }
+
+    #[test]
+    fn given_a_journal_reached_through_a_link_or_dot_segments_when_loading_should_compare_resolved_paths()
+     {
+        let directory = TempDir::new().expect("directory");
+        let volume = directory.path().join("node-1");
+        fs::create_dir_all(volume.join("journal")).expect("volume");
+        let link = directory.path().join("upgrade");
+        std::os::unix::fs::symlink(&volume, &link).expect("link");
+        let sibling = directory.path().join("iggy-upgrade/journal");
+        let place = |name: &str, journal: &Path| {
+            let path = directory.path().join(name);
+            let text = SAMPLE
+                .replace("/var/lib/iggy-upgrade/journal", &journal.to_string_lossy())
+                .replace("/var/lib/iggy/node-1", &volume.to_string_lossy());
+            fs::write(&path, text).expect("write");
+            Deployment::load(&path)
+        };
+
+        let through_link = place("link.toml", &link.join("journal"));
+        let through_dots = place(
+            "dots.toml",
+            &directory.path().join("iggy-upgrade/../node-1/journal"),
+        );
+        let on_the_same_device = place("sibling.toml", &sibling);
+
+        assert!(
+            matches!(through_link, Err(DeploymentError::JournalOnVolume(1))),
+            "{through_link:?}"
+        );
+        assert!(
+            matches!(through_dots, Err(DeploymentError::JournalOnVolume(1))),
+            "{through_dots:?}"
+        );
+        assert!(on_the_same_device.is_ok(), "{on_the_same_device:?}");
+    }
+
+    const SAMPLE: &str = r#"
+journal = "/var/lib/iggy-upgrade/journal"
+restart_policies_disabled = true
+
+[cluster]
+username = "iggy"
+password = { source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }
+activation_level = 1
+
+[[slots]]
+slot = 1
+executable = "/opt/iggy/iggy-server"
+data_directory = "/var/lib/iggy/node-1"
+arguments = ["--replica-id", "1"]
+environment = { IGGY_ROOT_PASSWORD = "root secret" }
+log_file = "/var/log/iggy/node-1.log"
+tcp = "127.0.0.1:8090"
+http = "http://127.0.0.1:3000"
+"#;
+}
