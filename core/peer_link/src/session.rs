@@ -37,6 +37,7 @@ pub struct Session {
     client_id: u128,
     bind_secret: BindSecret,
     register_identifier: u128,
+    fence: u64,
     bound: Option<Bound>,
     next_request: u64,
     metadata_watermark: u64,
@@ -56,8 +57,19 @@ pub struct PeerSession {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bound {
+    pub(crate) client_id: u128,
     pub(crate) session: u64,
     pub(crate) user_id: u32,
+    pub(crate) fence: u64,
+    pub(crate) protocol: u32,
+}
+
+impl Bound {
+    pub(crate) const fn same_session(self, other: Self) -> bool {
+        self.client_id == other.client_id
+            && self.session == other.session
+            && self.fence == other.fence
+    }
 }
 
 impl Session {
@@ -66,6 +78,7 @@ impl Session {
             client_id: random_u128()?,
             bind_secret: random_secret()?,
             register_identifier: random_u128()?,
+            fence: 1,
             bound: None,
             next_request: 1,
             metadata_watermark: 0,
@@ -75,6 +88,10 @@ impl Session {
 
     pub(crate) const fn client_id(&self) -> u128 {
         self.client_id
+    }
+
+    pub(crate) const fn fence(&self) -> u64 {
+        self.fence
     }
 
     pub(crate) fn bind_secret(&self) -> BindSecret {
@@ -91,9 +108,26 @@ impl Session {
         self.bound
     }
 
-    pub(crate) const fn bind(&mut self, bound: Bound) {
+    pub(crate) const fn bind_at(
+        &mut self,
+        expected_fence: u64,
+        session: u64,
+        user_id: u32,
+        protocol: u32,
+    ) -> Option<Bound> {
+        if self.fence != expected_fence {
+            return None;
+        }
+        let bound = Bound {
+            client_id: self.client_id,
+            session,
+            user_id,
+            fence: self.fence,
+            protocol,
+        };
         self.bound = Some(bound);
         self.binds_behind = 0;
+        Some(bound)
     }
 
     /// A node took a bind of the session.
@@ -134,11 +168,13 @@ impl Session {
     /// Forgets `lost` and takes a new identity. A session other than `lost`
     /// stays, so a late failure of an old connection cannot end the session
     /// that replaced it.
-    pub(crate) fn reset(&mut self, lost: u64) -> Result<(), LinkError> {
-        if self.bound.is_none_or(|bound| bound.session != lost) {
+    pub(crate) fn reset(&mut self, lost_fence: u64, lost_session: u64) -> Result<(), LinkError> {
+        if self.fence != lost_fence || self.bound.is_none_or(|bound| bound.session != lost_session)
+        {
             return Ok(());
         }
         *self = Self {
+            fence: self.fence.saturating_add(1),
             next_request: self.next_request,
             ..Self::new()?
         };

@@ -41,6 +41,10 @@ final class TestEnvironment {
         return require("IGGY_TCP_ADDRESS");
     }
 
+    static String leaderAddress() {
+        return require("IGGY_TCP_ADDRESS_LEADER");
+    }
+
     static String rootUsername() {
         return require("IGGY_ROOT_USERNAME");
     }

@@ -68,7 +68,8 @@ runs:
       working-directory: foreign/csharp
       run: |
         # Run unit tests
-        dotnet test --project Iggy_SDK_Tests \
+        dotnet test --project Iggy_SDK_Tests --framework net8.0 --no-build --verbosity normal
+        dotnet test --project Iggy_SDK_Tests --framework net10.0 \
           --no-build \
           --verbosity normal \
           --coverage \

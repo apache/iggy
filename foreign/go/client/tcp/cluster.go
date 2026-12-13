@@ -19,7 +19,9 @@ package tcp
 
 import (
 	"context"
+	"encoding"
 
+	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
@@ -69,6 +71,96 @@ func (c *IggyTcpClient) GetClusterIdentity(ctx context.Context) (*iggcon.Cluster
 		return nil, err
 	}
 	return &identity, nil
+}
+
+func (c *IggyTcpClient) GetClusterMembersPage(ctx context.Context, query iggcon.PageQuery) (*iggcon.ClusterMembers, error) {
+	if ctx == nil {
+		return nil, ierror.ErrNilContext
+	}
+	body, err := query.AppendBinary(nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := c.do(ctx, rawRequest{code: command.GetClusterMembersCode, payload: body})
+	if err != nil {
+		return nil, err
+	}
+	return binaryserialization.DeserializeClusterMembers(response)
+}
+
+func (c *IggyTcpClient) GetClusterOperation(ctx context.Context, selector iggcon.ClusterOperationSelector, query iggcon.PageQuery) (*iggcon.ClusterOperation, error) {
+	if ctx == nil {
+		return nil, ierror.ErrNilContext
+	}
+	selection, err := selector.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	frame, err := query.AppendBinary(append(reserveHeader(nil), selection...))
+	if err != nil {
+		return nil, err
+	}
+	var protocol uint32
+	response, err := c.driveWithProtocol(ctx, command.GetClusterOperationCode, nil, frame, nil, nil, &protocol)
+	if err != nil {
+		return nil, err
+	}
+	return binaryserialization.DeserializeClusterOperation(response, protocol)
+}
+
+func (c *IggyTcpClient) AdmitClusterNode(ctx context.Context, request iggcon.AdmitClusterNode) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) CancelClusterOperation(ctx context.Context, request iggcon.CancelClusterOperation) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) MoveClusterPartition(ctx context.Context, request iggcon.MoveClusterPartition) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) EvacuateClusterNode(ctx context.Context, request iggcon.EvacuateClusterNode) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) RedistributeClusterNodes(ctx context.Context, request iggcon.RedistributeClusterNodes) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) ReplaceClusterNode(ctx context.Context, request iggcon.ReplaceClusterNode) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) MaintainClusterNode(ctx context.Context, request iggcon.MaintainClusterNode) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) PromoteMetadataVoters(ctx context.Context, request iggcon.PromoteMetadataVoters) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) RemoveMetadataVoter(ctx context.Context, request iggcon.RemoveMetadataVoter) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) ActivateRelease(ctx context.Context, request iggcon.ActivateRelease) (*iggcon.ClusterMutation, error) {
+	return c.manageCluster(ctx, request)
+}
+
+func (c *IggyTcpClient) manageCluster(ctx context.Context, request encoding.BinaryMarshaler) (*iggcon.ClusterMutation, error) {
+	if ctx == nil {
+		return nil, ierror.ErrNilContext
+	}
+	body, err := request.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	response, err := c.do(ctx, rawRequest{code: command.ManageClusterCode, payload: body})
+	if err != nil {
+		return nil, err
+	}
+	return binaryserialization.DeserializeClusterMutation(response)
 }
 
 func (c *IggyTcpClient) RetireGeoOrigin(ctx context.Context, origin string) error {

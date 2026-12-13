@@ -21,5 +21,6 @@
 )]
 
 pub mod auth;
+pub mod cluster_scaling;
 pub mod deferred_polling;
 pub mod server;

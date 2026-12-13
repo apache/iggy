@@ -40,6 +40,7 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyConnectionException;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
@@ -142,6 +143,32 @@ class PollRouterTest {
     }
 
     @Test
+    void shouldRetryAfterALostRosterReadAndAnotherTransientRefusal() throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        Coordinator coordinator = new Coordinator(group, timers);
+        Primary primary = new Primary(group);
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> primary);
+        try {
+            coordinator.rosterFailure = new IggyNotConnectedException("lost roster read");
+            coordinator.routeReady = CompletableFuture.failedFuture(
+                    IggyServerException.fromTcpResponse(AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED, new byte[0]));
+            var sent = sendMessage(coordinator, router);
+            assertThat(sent).isNotDone();
+            coordinator.rosterFailure = null;
+            timers.runLast();
+            assertThat(coordinator.routes).isEqualTo(1);
+            assertThat(sent).isNotDone();
+            coordinator.routeReady = CompletableFuture.completedFuture(null);
+            timers.runLast();
+            sent.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(primary.sentContexts).containsExactly(ROUTE_CONTEXT);
+        } finally {
+            shutdown(router, timers, group);
+        }
+    }
+
+    @Test
     void shouldReadBackTheDeferredLimitsThatItWritesAfterAPollBody() {
         var options = new DeferredPollOptions(Duration.ofMillis(1500), 3, 4096, Duration.ofSeconds(9));
         ByteBuf request = Unpooled.buffer().writeBytes(new byte[] {1, 2, 3});
@@ -198,9 +225,7 @@ class PollRouterTest {
             assertThat(primary.routes).isEqualTo(1);
             assertThat(primary.sentContexts).containsExactly(ROUTE_CONTEXT);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -230,9 +255,7 @@ class PollRouterTest {
             assertThat(primary.routes).isEqualTo(coordinatorIsLeader ? 0 : 1);
             assertThat(primary.sentContexts).isEmpty();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -260,9 +283,7 @@ class PollRouterTest {
             assertThat(primary.routes).isEqualTo(1);
             assertThat(primary.sentContexts).isEmpty();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -286,9 +307,7 @@ class PollRouterTest {
             assertServerError(sent, AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
             assertThat(primary.sentContexts).isEmpty();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -528,9 +547,7 @@ class PollRouterTest {
                     .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
                     .release();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -571,9 +588,7 @@ class PollRouterTest {
             nextReply.complete(emptyPoll(0));
             next.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).release();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -606,9 +621,7 @@ class PollRouterTest {
             fetch.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).release();
             await(() -> payload.refCnt() == 0, "the release of the fetch payload", TIMEOUT);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -641,9 +654,7 @@ class PollRouterTest {
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
             await(() -> payload.refCnt() == 0, "the release of the expired poll payload", TIMEOUT);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -672,9 +683,7 @@ class PollRouterTest {
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
             assertThat(fresh).allSatisfy(poll -> assertThat(poll).isNotDone());
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -703,9 +712,7 @@ class PollRouterTest {
             assertThat(late.refCnt()).isZero();
             assertThat(payload.refCnt()).isZero();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -732,9 +739,7 @@ class PollRouterTest {
             assertThat(exchange).isCancelled();
             assertThat(payload.refCnt()).isZero();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -771,9 +776,7 @@ class PollRouterTest {
             assertThat(pauses).containsExactly(0L, 50L, 100L, 200L);
             assertThat(primary.sentContexts).hasSize(6);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -801,9 +804,7 @@ class PollRouterTest {
             timers.scheduled.get(deadlineIndex).run();
             assertServerError(poll, AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -861,9 +862,7 @@ class PollRouterTest {
             assertServerError(result, capacity.getRawErrorCode());
             assertThat(payload.refCnt()).isZero();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -899,9 +898,7 @@ class PollRouterTest {
             }
             assertThat(payload.refCnt()).isZero();
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -923,9 +920,7 @@ class PollRouterTest {
             assertThat(primary.sentContexts).hasSize(2);
             assertThat(timers.delaysMillis).allMatch(delay -> delay > 1000L);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -950,6 +945,7 @@ class PollRouterTest {
                     .release();
             lost.replies.add(CompletableFuture.failedFuture(new IggyConnectionException("Connection reset")));
             coordinator.routePort = PRIMARY_PORT + 1;
+            coordinator.routeView++;
             next.routeReply = coordinator.sendRouted(
                     GET_PARTITION_ROUTE_CODE,
                     Unpooled.EMPTY_BUFFER,
@@ -965,9 +961,7 @@ class PollRouterTest {
             assertThat(next.routes).isEqualTo(1);
             assertThat(next.sentContexts).hasSize(1);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -993,9 +987,7 @@ class PollRouterTest {
 
             assertServerError(stored, AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
         } finally {
-            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
-            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            shutdown(router, timers, group);
         }
     }
 
@@ -1746,6 +1738,12 @@ class PollRouterTest {
         }
     }
 
+    private static void shutdown(PollRouter router, EventLoop timers, IoEventLoopGroup group) throws Exception {
+        router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+    }
+
     private static Thread start(String name, Runnable task) {
         Thread thread = new Thread(task, name);
         // A deadlocked thread must not keep the test JVM alive.
@@ -1828,6 +1826,7 @@ class PollRouterTest {
 
     private static final class Coordinator extends OfflineConnection {
         private final EventLoop timers;
+        private IggyNotConnectedException rosterFailure;
         private long watermark;
         private int routeView;
         // The node that a route read on this connection names as primary.
@@ -1871,7 +1870,7 @@ class PollRouterTest {
                 int commandCode, ByteBuf payload, long generation, long deadline, TransientFailoverState state) {
             payload.release();
             if (commandCode == CommandCode.System.GET_CLUSTER_METADATA.getValue()) {
-                return roster();
+                return rosterFailure == null ? roster() : CompletableFuture.failedFuture(rosterFailure);
             }
             assertThat(commandCode).isEqualTo(CommandCode.Messages.GET_PARTITION_ROUTE.getValue());
             routes++;

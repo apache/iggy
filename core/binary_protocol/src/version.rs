@@ -234,7 +234,24 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// It rejects DNS hosts when applying an `AdmitNode` prepare or restoring
 /// an admission from a format 26 metadata snapshot.
 /// Applying an admission stores a canonical IP or lowercase hostname in `ip`.
-pub const REPLICA_WIRE_REVISION: u32 = 15;
+///
+/// Revision 16 adds transition kind 29 for a source release that checks the bound admission before the static disk at epoch zero. Kind 4 keeps the original disk lookup on replay. The primary excludes conflicting promotions and departures at admission and defers settlement while the leaving node is being promoted.
+pub const REPLICA_WIRE_REVISION: u32 = 16;
+
+/// The highest mutually supported client version with epoch routing when available.
+#[must_use]
+pub const fn server_protocol(maximum: u32) -> u32 {
+    let version = if maximum < IGGY_PROTOCOL_VERSION {
+        maximum
+    } else {
+        IGGY_PROTOCOL_VERSION
+    };
+    if version < PLACEMENT_STATUS_PROTOCOL {
+        IGGY_PROTOCOL_VERSION_MIN
+    } else {
+        version | ROUTES_BY_EPOCH
+    }
+}
 
 /// Oldest protocol version this build accepts at login.
 ///

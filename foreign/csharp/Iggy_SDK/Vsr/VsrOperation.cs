@@ -115,6 +115,9 @@ internal static class VsrOperations
         CommandCodes.GET_CONSUMER_GROUPS_CODE,
         CommandCodes.SYNC_CONSUMER_GROUP_CODE,
         CommandCodes.GET_PARTITION_ROUTE_CODE,
+        CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE,
+        CommandCodes.GET_CLUSTER_MEMBERS_CODE,
+        CommandCodes.GET_CLUSTER_OPERATION_CODE,
     ];
 
     /// <summary>

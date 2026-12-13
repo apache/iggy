@@ -39,7 +39,7 @@ services:
         trap 'cargo llvm-cov report --lcov --output-path /reports/rust-bdd-coverage.lcov' EXIT
         TEST_ARGS=()
         case "$$BDD_FEATURE" in
-          deferred_polling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
+          deferred_polling|cluster_scaling) TEST_ARGS=(--test "$$BDD_FEATURE") ;;
         esac
         cargo test --locked -p bdd --features "$$BDD_RUST_FEATURES" "$${TEST_ARGS[@]}"
 
@@ -49,10 +49,13 @@ services:
     command:
       - sh
       - -c
-      - >-
-        uv run --project /workspace/bdd/python
-        pytest tests/ -v
-        --cov --cov-report=xml:/reports/python-bdd-coverage.xml
+      - |
+        case "$$BDD_FEATURE" in
+          deferred_polling)       TEST_PATH='tests/test_deferred_polling.py' ;;
+          cluster_scaling)       TEST_PATH='tests/test_cluster_scaling.py' ;;
+          *)                      TEST_PATH='tests/' ;;
+        esac
+        uv run --project /workspace/bdd/python pytest "$$TEST_PATH" -v --cov --cov-report=xml:/reports/python-bdd-coverage.xml
 
   php-bdd:
     volumes:
@@ -60,16 +63,20 @@ services:
     command:
       - bash
       - -lc
-      - >-
+      - |
+        set -e
         cd /workspace/foreign/php
-        && source <(cargo llvm-cov show-env --sh)
-        && export CARGO_TARGET_DIR=$CARGO_LLVM_COV_TARGET_DIR
-        && cargo llvm-cov clean --workspace
-        && cargo php install --yes
-        && ./scripts/test.sh --configuration /workspace/bdd/php/phpunit.xml.dist
-        && cargo llvm-cov report --lcov
-        --ignore-filename-regex='(\.cargo/|/rustc/|/core/)'
-        --output-path /reports/php-bdd-coverage.lcov
+        source <(cargo llvm-cov show-env --sh)
+        export CARGO_TARGET_DIR=$$CARGO_LLVM_COV_TARGET_DIR
+        cargo llvm-cov clean --workspace
+        cargo php install --yes
+        case "$$BDD_FEATURE" in
+          deferred_polling) GROUP='--group deferred-polling' ;;
+          cluster_scaling) GROUP='--group cluster-scaling' ;;
+          *)                GROUP='' ;;
+        esac
+        ./scripts/test.sh --configuration /workspace/bdd/php/phpunit.xml.dist $$GROUP
+        cargo llvm-cov report --lcov --ignore-filename-regex='(\.cargo/|/rustc/|/core/)' --output-path /reports/php-bdd-coverage.lcov
 
   go-bdd:
     volumes:
@@ -90,7 +97,13 @@ services:
     command:
       - sh
       - -c
-      - npx c8 --reporter=lcov --reports-dir=/reports/node-bdd-coverage npm run test:bdd
+      - |
+        case "$$BDD_FEATURE" in
+          deferred_polling)       TAGS='--tags @deferred-polling' ;;
+          cluster_scaling)       TAGS='--tags @cluster-scaling' ;;
+          *)                      TAGS='' ;;
+        esac
+        npx c8 --reporter=lcov --reports-dir=/reports/node-bdd-coverage npm run test:bdd -- $$TAGS
 
   csharp-bdd:
     volumes:
@@ -102,6 +115,7 @@ services:
         FILTER=""
         case "$$BDD_FEATURE" in
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
+          cluster_scaling)    FILTER='--filter-trait Category=cluster-scaling' ;;
         esac
         dotnet test $$FILTER --coverage --coverage-output-format cobertura --coverage-output csharp-bdd-coverage.cobertura.xml --results-directory /reports
 
@@ -114,5 +128,6 @@ services:
       - |
         case "$$BDD_FEATURE" in
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
+          cluster_scaling)    export CUCUMBER_FILTER_TAGS='@cluster-scaling' ;;
         esac
         gradle --no-daemon test jacocoTestReport && cp build/reports/jacoco/test/jacocoTestReport.xml /reports/java-bdd-coverage.xml

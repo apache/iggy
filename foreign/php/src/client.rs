@@ -31,20 +31,24 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    Client, ClusterClient, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
-    ConsumerOffsetClient, GeoMode, GeoTopicDurations, Identifier, IggyByteSize,
-    IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder, IggyDuration, IggyError,
-    IggyExpiry, IggyMessage as RustMessage, IggyTimestamp, MaxTopicSize, MessageClient,
-    MetadataChangesQuery, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, Client, ClusterClient,
+    ClusterRequestId, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
+    ConsumerOffsetClient, EvacuateClusterNode, GeoMode, GeoTopicDurations, Identifier,
+    IggyByteSize, IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder,
+    IggyDuration, IggyError, IggyExpiry, IggyMessage as RustMessage, IggyTimestamp,
+    JoinGrantSecret, MaintainClusterNode, MaxTopicSize, MessageClient, MetadataChangesQuery,
+    MoveClusterPartition, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
     Partitioning, PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy,
-    ReaderBuilder, StreamClient, StreamCreateOptions, StreamEncryptionKey, StreamUpdateOptions,
-    SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType, TopicUpdateOptions,
-    TransportProtocol, UserClient, UserCreateOptions, UserStatus, UserUpdateOptions,
+    PromoteMetadataVoters, ReaderBuilder, RedistributeClusterNodes, RemoveMetadataVoter,
+    ReplaceClusterNode, StreamClient, StreamCreateOptions, StreamEncryptionKey,
+    StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType,
+    TopicUpdateOptions, TransportProtocol, UserClient, UserCreateOptions, UserStatus,
+    UserUpdateOptions,
 };
 use iggy_common::ConnectionStringUtils;
 use tokio::sync::Mutex;
 
-use crate::cluster::{ClusterIdentity, ClusterMetadata, ConnectionInfo};
+use crate::cluster::{self, ClusterIdentity, ClusterMetadata, ConnectionInfo};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
@@ -239,6 +243,265 @@ impl IggyClient {
                 .map(ClusterIdentity::from)
                 .map_err(to_php_exception)
         })
+    }
+
+    /// Generates a nonzero request ID of 32 hexadecimal digits.
+    pub fn generate_cluster_request_id() -> PhpResult<String> {
+        ClusterRequestId::generate()
+            .map(|id| id.to_string())
+            .map_err(to_php_exception)
+    }
+
+    /// Generates a join secret. Call `exposeHex()` once to configure the joining node.
+    pub fn generate_join_grant_secret() -> PhpResult<cluster::JoinGrantSecret> {
+        JoinGrantSecret::generate()
+            .map(|inner| cluster::JoinGrantSecret { inner })
+            .map_err(to_php_exception)
+    }
+
+    /// Derives the verifier for a 32-digit hexadecimal cluster ID and a `JoinGrantSecret` or its 64-digit hexadecimal value.
+    pub fn derive_join_grant_verifier(cluster_id: &str, secret: &Zval) -> PhpResult<String> {
+        let id = iggy_common::parse_hex_u128(cluster_id)
+            .ok_or_else(|| to_php_exception("'cluster_id' must contain 32 hexadecimal digits"))?;
+        let verifier = if let Some(secret) = secret.extract::<&cluster::JoinGrantSecret>() {
+            secret.inner.verifier(id)
+        } else {
+            let text = secret
+                .str()
+                .ok_or_else(|| to_php_exception(IggyError::InvalidFormat))?;
+            JoinGrantSecret::from_str(text)
+                .map_err(to_php_exception)?
+                .verifier(id)
+        };
+        Ok(verifier.expose_hex())
+    }
+
+    /// Reads a page of members. Pass the returned revision as `$expected_revision` when changing membership.
+    #[php(defaults(descending = false))]
+    pub fn get_cluster_members_page(
+        &self,
+        order: Option<PageOrder>,
+        descending: bool,
+        limit: Option<&Zval>,
+        cursor: Option<&str>,
+    ) -> PhpResult<cluster::ClusterMembers> {
+        let query = page_query(order, descending, limit, cursor)?;
+        runtime()
+            .block_on(self.inner.get_cluster_members_page(&query))
+            .map(Into::into)
+            .map_err(to_php_exception)
+    }
+
+    /// Reads one page of group progress. Pass `'active'`, `['operation' => $operation_id]` or `['request' => $request_id]` as `$selector`. An operation ID is an unsigned integer or a decimal string. A request ID has 32 hexadecimal digits.
+    #[php(defaults(descending = false))]
+    pub fn get_cluster_operation(
+        &self,
+        selector: &Zval,
+        order: Option<PageOrder>,
+        descending: bool,
+        limit: Option<&Zval>,
+        cursor: Option<&str>,
+    ) -> PhpResult<cluster::ClusterOperation> {
+        let query = page_query(order, descending, limit, cursor)?;
+        let selector = cluster::selector(selector)?;
+        runtime()
+            .block_on(self.inner.get_cluster_operation(selector, &query))
+            .map(Into::into)
+            .map_err(to_php_exception)
+    }
+
+    /// Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
+    /// Retry with the same request ID, expected revision and arguments.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
+    pub fn admit_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        endpoint: &ZendHashTable,
+        grant_verifier: &str,
+        expires_at: &Zval,
+        requested_slot: Option<&Zval>,
+        rack: Option<String>,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = AdmitClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            endpoint: cluster::endpoint(endpoint)?,
+            grant_verifier: grant_verifier.parse().map_err(|_| {
+                to_php_exception("'grant_verifier' must contain 64 hexadecimal digits")
+            })?,
+            expires_at: IggyTimestamp::checked_from_micros(unsigned_argument(
+                expires_at,
+                "expires_at",
+            )?)
+            .ok_or_else(|| {
+                to_php_exception("'expires_at' must be a valid Unix timestamp in microseconds")
+            })?,
+            requested_slot: requested_slot
+                .filter(|value| !value.is_null())
+                .map(|slot| cluster::node(slot, "requested_slot"))
+                .transpose()?,
+            rack,
+        };
+        cluster_mutation(self.inner.admit_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn cancel_cluster_operation(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        operation_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = CancelClusterOperation {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            operation_id: unsigned_argument(operation_id, "operation_id")?,
+        };
+        cluster_mutation(self.inner.cancel_cluster_operation(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
+    pub fn move_cluster_partition(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        stream_id: &Zval,
+        topic_id: &Zval,
+        partition_id: &Zval,
+        target_nodes: &ZendHashTable,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = MoveClusterPartition {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            stream_id: unsigned_argument(stream_id, "stream_id")?,
+            topic_id: unsigned_argument(topic_id, "topic_id")?,
+            partition_id: unsigned_argument(partition_id, "partition_id")?,
+            target_nodes: cluster::nodes(target_nodes, "target_nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.move_cluster_partition(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn evacuate_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = EvacuateClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+        };
+        cluster_mutation(self.inner.evacuate_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn redistribute_cluster_nodes(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_ids: &ZendHashTable,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = RedistributeClusterNodes {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_ids: cluster::nodes(node_ids, "node_ids")?,
+        };
+        cluster_mutation(self.inner.redistribute_cluster_nodes(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn replace_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+        spare_node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = ReplaceClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+            spare_node_id: cluster::node(spare_node_id, "spare_node_id")?,
+        };
+        cluster_mutation(self.inner.replace_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn maintain_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = MaintainClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+        };
+        cluster_mutation(self.inner.maintain_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn promote_metadata_voters(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        nodes: &ZendHashTable,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = PromoteMetadataVoters {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            nodes: cluster::nodes(nodes, "nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.promote_metadata_voters(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn remove_metadata_voter(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node: &Zval,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = RemoveMetadataVoter {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node: cluster::node(node, "node")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.remove_metadata_voter(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn activate_release(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        source_level: &Zval,
+        target_level: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = ActivateRelease {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            source_level: unsigned_argument(source_level, "source_level")?,
+            target_level: unsigned_argument(target_level, "target_level")?,
+        };
+        cluster_mutation(self.inner.activate_release(&request))
     }
 
     /// Replays an exact retained operation. A committed rejection raises its original error
@@ -2025,6 +2288,21 @@ fn operation_id_from_decimal(value: &str) -> PhpResult<u64> {
     value
         .parse::<u64>()
         .map_err(|_| to_php_exception("'operation_id' exceeds the unsigned 64-bit range"))
+}
+
+fn cluster_request_id(text: &str) -> PhpResult<ClusterRequestId> {
+    text.parse().map_err(|_| {
+        to_php_exception("'request_id' must contain 32 hexadecimal digits and cannot be all zero")
+    })
+}
+
+fn cluster_mutation(
+    mutation: impl Future<Output = Result<iggy::prelude::ClusterMutation, IggyError>>,
+) -> PhpResult<cluster::ClusterMutation> {
+    runtime()
+        .block_on(mutation)
+        .map(Into::into)
+        .map_err(to_php_exception)
 }
 
 #[cfg(test)]

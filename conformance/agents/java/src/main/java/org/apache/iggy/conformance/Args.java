@@ -336,7 +336,7 @@ final class Args {
         return headers;
     }
 
-    private boolean flag(String field) {
+    boolean flag(String field) {
         if (!has(field)) {
             return false;
         }
@@ -377,7 +377,7 @@ final class Args {
         return new Keyed(entry.getKey(), entry.getValue());
     }
 
-    private JsonNode required(String field) {
+    JsonNode required(String field) {
         JsonNode value = node.get(field);
         if (value == null || value.isNull()) {
             throw new IllegalArgumentException("missing argument " + field);
@@ -399,7 +399,7 @@ final class Args {
     }
 
     /** A u64 as decimal text, as the orchestrator sends it, or as a number. */
-    private static BigInteger u64(JsonNode value, String field) {
+    static BigInteger u64(JsonNode value, String field) {
         if (value == null || !value.isString()) {
             return unsigned(value, Long.SIZE, field);
         }
