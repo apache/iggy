@@ -45,7 +45,11 @@ final class VsrLoginCodec {
      * protocol version through its current version, including patch components.
      * Versions outside this range, including newer patches, are rejected.
      */
-    static final int PROTOCOL_VERSION = 12 << 10 | 4; // 0.12.4
+    static final int PROTOCOL_VERSION = 12 << 10 | 5;
+
+    static final int MIN_PROTOCOL_VERSION = 12 << 10 | 3;
+    static final int PLACEMENT_PROTOCOL = 12 << 10 | 4;
+    static final int ROUTES_BY_EPOCH = 1 << 30;
 
     static final String SDK_NAME = "java-sdk";
 
@@ -120,7 +124,7 @@ final class VsrLoginCodec {
     }
 
     private static void writeVersionInfo(ByteBuf body) {
-        body.writeIntLE(PROTOCOL_VERSION);
+        body.writeIntLE(MIN_PROTOCOL_VERSION);
         writeShortField(body, SDK_NAME_FIELD);
         writeShortField(body, SDK_VERSION_FIELD);
     }

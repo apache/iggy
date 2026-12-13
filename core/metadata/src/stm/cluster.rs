@@ -23,7 +23,7 @@ use crate::stm::activation::{
     ActivationError, ActivationGroupKey, ActivationOperation, ActivationReceipt, ActivationRequest,
     ActivationState,
 };
-use crate::stm::placement_operation::{PlacementPhase, PlacementRecord};
+use crate::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use crate::stm::result::{
     ApplyReply, BindClusterNodeResult, ManageClusterResult, ReportClusterTransitionResult,
     result_code,
@@ -40,7 +40,9 @@ use consensus::{
     metadata_target_digest, target_view_after,
 };
 use iggy_binary_protocol::consensus::RESULT_COUNT_LEN;
-use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, PartitionStoreBlocker};
+use iggy_binary_protocol::primitives::cluster::{
+    CLUSTER_NODE_SLOTS, PartitionStoreBlocker, WireClusterTransitionKind,
+};
 use iggy_binary_protocol::requests::cluster::{
     BindClusterNodeRequest, ManageClusterRequest, ManageClusterResolvedRequest,
     ReportClusterTransitionRequest, WireAdmitNode, WireClusterAction, WireMovePartition,
@@ -1119,6 +1121,118 @@ impl ClusterState {
         Ok(operation_id)
     }
 
+    pub(crate) fn has_request(&self, request_id: u128) -> bool {
+        self.requests.contains_key(&request_id)
+            || self.activation.operation_of_request(request_id).is_some()
+    }
+
+    pub(crate) fn admit_placement(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        let request = &resolved.request;
+        if request.expected_revision != self.revision || self.has_request(request.request_id) {
+            return Ok(());
+        }
+        match &request.action {
+            WireClusterAction::EvacuateNode { node }
+            | WireClusterAction::ReplaceNode { node, .. } => {
+                let bit = node_mask(&[*node]);
+                let promoting = self
+                    .metadata_transition()
+                    .is_some_and(|transition| transition.promoted_nodes() & bit != 0);
+                if promoting
+                    || (self.metadata_voters(resolved.static_roster) & bit == 0
+                        && self.moves.values().any(|movement| {
+                            movement.phase == MovePhase::Staging
+                                && movement.incoming_nodes() & bit != 0
+                        }))
+                {
+                    return Err(IggyError::ClusterOperationActive);
+                }
+                if let WireClusterAction::ReplaceNode { spare, .. } = request.action
+                    && *node != spare
+                {
+                    if self.retired_static_slots() & node_mask(&[spare]) != 0 {
+                        return Err(IggyError::ClusterNodeStorageUnknown);
+                    }
+                    if self.stores_copies(spare, resolved.static_roster, partitions) {
+                        return Err(IggyError::ClusterSpareInUse);
+                    }
+                }
+            }
+            WireClusterAction::PromoteMetadataVoters(promotion)
+                if node_mask(&promotion.nodes) & self.leaving_nodes() != 0 =>
+            {
+                return Err(IggyError::ClusterOperationActive);
+            }
+            WireClusterAction::RedistributeNodes { nodes }
+                if node_mask(nodes) & self.retired_static_slots() != 0 =>
+            {
+                return Err(IggyError::ClusterNodeStorageUnknown);
+            }
+            WireClusterAction::AdmitNode(_)
+            | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::MovePartition(_)
+            | WireClusterAction::RedistributeNodes { .. }
+            | WireClusterAction::MaintainNode { .. }
+            | WireClusterAction::PromoteMetadataVoters(_)
+            | WireClusterAction::RemoveMetadataVoter { .. }
+            | WireClusterAction::ActivateRelease { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_move(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        movement: &WireMovePartition,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        let request = &resolved.request;
+        if self.has_request(request.request_id) || request.expected_revision != self.revision {
+            return Ok(());
+        }
+        let Ok(subject) = partitions.move_subject(movement, resolved.static_roster) else {
+            return Ok(());
+        };
+        let target = node_mask(&movement.target_nodes);
+        let incoming = target & !node_mask(&subject.source.members);
+        let excluded = self.draining_nodes();
+        if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
+            return Err(IggyError::ClusterOperationActive);
+        }
+        if self.active_placements().any(|placement| {
+            matches!(placement.kind, PlacementKind::Replace { node, spare, .. }
+                if target & node_mask(&[node]) != 0 && incoming & node_mask(&[spare]) != 0)
+        }) {
+            return Err(IggyError::ClusterSpareInUse);
+        }
+        if target & self.retired_static_slots() != 0
+            || movement.target_nodes.iter().any(|&node| {
+                let bit = node_mask(&[node]);
+                incoming & bit != 0
+                    && (self.removed_metadata_voter(node).is_some()
+                        || (resolved.static_roster & bit != 0
+                            && !self.is_metadata_voter(node)
+                            && !self
+                                .bound_nodes()
+                                .any(|admission| admission.slot.get() == node)))
+            })
+        {
+            return Err(IggyError::ClusterNodeStorageUnknown);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retired_static_slots(&self) -> u32 {
+        self.bound_nodes()
+            .fold(self.released_slots(), |slots, admission| {
+                slots & !node_mask(&[admission.slot.get()])
+            })
+    }
+
     /// Start moving the partition `movement` names to its target nodes, each
     /// check in the order of its own result.
     pub(crate) fn start_move(
@@ -1629,15 +1743,32 @@ impl MoveRecord {
         node_mask(&self.target.members) & !node_mask(&self.source.members)
     }
 
-    /// The disk source member `node` ran on. A static source configuration
-    /// stores none, so the disk the static node recorded stands for it.
-    fn source_incarnation(
+    /// Report a release using the source's disk lookup rule.
+    #[must_use]
+    pub const fn release_report(
         &self,
         node: u8,
-        static_bindings: &BTreeMap<u8, StorageIncarnation>,
-    ) -> Option<StorageIncarnation> {
+        incarnation: u128,
+    ) -> ReportClusterTransitionRequest {
         if self.source.epoch == 0 {
-            return static_bindings.get(&node).copied();
+            ReportClusterTransitionRequest::BoundSourceReleased {
+                operation_id: self.operation_id,
+                node,
+                incarnation,
+            }
+        } else {
+            ReportClusterTransitionRequest::Released {
+                operation_id: self.operation_id,
+                node,
+                incarnation,
+            }
+        }
+    }
+
+    /// Epoch zero carries no disks. An admission can bind a slot outside the original roster or replace a static disk.
+    fn source_incarnation(&self, node: u8, cluster: &ClusterState) -> Option<StorageIncarnation> {
+        if self.source.epoch == 0 {
+            return cluster.storage_incarnation(node, node_mask(&self.source.members));
         }
         let member = self
             .source
@@ -2006,7 +2137,14 @@ impl StateHandler for ReportClusterTransitionRequest {
                 operation_id,
                 node,
                 incarnation,
-            } => state.release_source_node(operation_id, node, incarnation, metadata_op),
+            }
+            | Self::BoundSourceReleased {
+                operation_id,
+                node,
+                incarnation,
+            } => {
+                state.release_source_node(operation_id, node, incarnation, self.kind(), metadata_op)
+            }
             Self::Staged {
                 operation_id,
                 namespace,
@@ -2307,6 +2445,7 @@ impl StreamsInner {
         operation_id: u64,
         node: u8,
         incarnation: u128,
+        kind: WireClusterTransitionKind,
         metadata_op: u64,
     ) -> Result<(), ReportClusterTransitionResult> {
         let movement = self
@@ -2316,10 +2455,13 @@ impl StreamsInner {
             .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
         let source_only = movement.source_only_nodes();
         let released = node_mask(&[node]);
-        if source_only & released == 0
-            || movement.source_incarnation(node, &self.cluster.static_bindings)
-                != Some(StorageIncarnation::from(incarnation))
+        let expected = if kind == WireClusterTransitionKind::Released && movement.source.epoch == 0
         {
+            self.cluster.static_binding(node)
+        } else {
+            movement.source_incarnation(node, &self.cluster)
+        };
+        if source_only & released == 0 || expected != Some(StorageIncarnation::from(incarnation)) {
             return Err(ReportClusterTransitionResult::TransitionMismatch);
         }
         match movement.phase {

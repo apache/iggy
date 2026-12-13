@@ -48,9 +48,11 @@ def pytest_configure(config: pytest.Config) -> None:
     The Docker image runs pytest from /app, where bdd/python/pyproject.toml is
     not the rootdir config, so markers declared there would never load.
     """
-    config.addinivalue_line(
-        "markers", "deferred-polling: shared deferred polling scenarios"
-    )
+    for marker in (
+        "cluster-scaling: shared cluster scaling scenarios",
+        "deferred-polling: shared deferred polling scenarios",
+    ):
+        config.addinivalue_line("markers", marker)
 
 
 def required_env(name: str) -> str:
@@ -72,6 +74,11 @@ def required_env(name: str) -> str:
 def root_credentials() -> tuple[str, str]:
     """Root username and password the server was started with."""
     return required_env("IGGY_ROOT_USERNAME"), required_env("IGGY_ROOT_PASSWORD")
+
+
+@pytest.fixture(scope="session")
+def leader_address() -> str:
+    return required_env("IGGY_TCP_ADDRESS_LEADER")
 
 
 @pytest.fixture(scope="session")

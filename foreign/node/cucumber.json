@@ -1,7 +1,7 @@
 {
   "default": {
     "loader": [
-      "@swc-node/register/esm-register"
+      "@swc-node/register/esm"
     ],
     "import": [
       "src/bdd/**/*.ts"

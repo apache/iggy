@@ -31,11 +31,12 @@ import {
   PollingStrategy, StreamEncryptionKey, type Client, type MetadataChangeGroup
 } from './iggy.js';
 import { changesView } from './metadata.js';
+import { clusterMethods } from './cluster.js';
 import type { Agent } from './main.js';
 
 type Call = { agent: Agent, client: Client, args: Args, saveAs?: string, signal: AbortSignal };
 
-type Method = { args: readonly string[], run: (call: Call) => Promise<unknown> };
+export type Method = { args: readonly string[], run: (call: Call) => Promise<unknown> };
 
 // The values of absent optional arguments, as conformance/README.md lists them.
 const DEFAULT_MAX_WAIT_MS = 0;
@@ -91,6 +92,7 @@ const saveAsOf = ({ saveAs }: Call): string => {
 };
 
 const METHODS: Record<string, Method> = {
+  ...clusterMethods,
   connect: {
     args: [],
     run: async ({ client, signal }) => { await client.connect({ signal }); return null; }

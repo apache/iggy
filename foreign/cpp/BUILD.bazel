@@ -194,6 +194,7 @@ cc_binary(
     testonly = True,
     srcs = [
         "tests/bdd/background_steps.cpp",
+        "tests/bdd/cluster_scaling_steps.cpp",
         "tests/bdd/deferred_polling_steps.cpp",
         "tests/bdd/world.hpp",
     ],
@@ -238,6 +239,7 @@ cc_test(
         ],
     }),
     data = [
+        "tests/fixtures/cluster_scaling.json",
         "tests/fixtures/list_pages.json",
         "tests/fixtures/metadata_changes.json",
         "tests/fixtures/resource_options.json",

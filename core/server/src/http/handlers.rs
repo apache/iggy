@@ -110,7 +110,7 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterIdentity,
+    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
     ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
     ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
     DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
@@ -2564,8 +2564,13 @@ async fn cluster_read_evidence(
     let query = PageQuery::from_http_query(page_pairs).map_err(ReadError::Rejected)?;
     let page = WirePageQuery::try_from(&query).map_err(ReadError::Rejected)?;
     gate_local_read(state, identity, consistency, code, rule).await?;
-    let evidence = evidence_on_shard_zero(&state.shard, identity.user_id, rule)
-        .map_err(ReadError::Rejected)?;
+    let evidence = evidence_on_shard_zero(
+        &state.shard,
+        identity.user_id,
+        rule,
+        code == GET_CLUSTER_OPERATION_CODE,
+    )
+    .map_err(ReadError::Rejected)?;
     Ok((page, evidence))
 }
 
@@ -2580,15 +2585,14 @@ pub(in crate::http) async fn admit_cluster_node(
     SendWrapper::new(manage_cluster(&state, &identity, &request)).await
 }
 
-/// `POST /cluster/operations/{operation_id}/cancel`: cancel a pending
-/// admission and revoke its grant.
-pub(in crate::http) async fn cancel_cluster_admission(
+/// `POST /cluster/operations/{operation_id}/cancel` cancels a cluster operation while its current phase permits cancellation.
+pub(in crate::http) async fn cancel_cluster_operation(
     State(state): State<HttpState>,
     identity: Authenticated,
     Path(operation_id): Path<u64>,
-    Json(cancellation): Json<CancelClusterAdmission>,
+    Json(cancellation): Json<CancelClusterOperation>,
 ) -> Result<Json<ClusterMutation>, WriteError> {
-    let request = ManageClusterRequest::from(&CancelClusterAdmission {
+    let request = ManageClusterRequest::from(&CancelClusterOperation {
         operation_id,
         ..cancellation
     });

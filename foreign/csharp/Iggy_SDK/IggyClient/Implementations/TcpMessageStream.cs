@@ -1533,6 +1533,30 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
                 token, retainedFrame: frame);
             if (attempt.Error is null)
             {
+                if (VsrOperations.ForCode(code) == VsrOperation.Register)
+                {
+                    try
+                    {
+                        var registered = LoginRegister.Deserialize(attempt.Response!.Memory.Span);
+                        var protocol = LoginRegister.Negotiate(registered.ServerProtocolVersion);
+                        connection.Protocol = LoginRegister.PROTOCOL_VERSION_MIN;
+                        if (protocol != LoginRegister.PROTOCOL_VERSION_MIN)
+                        {
+                            var binding = await BindSessionAsync(connection, frame.ClientId, registered.Session,
+                                token, protocol, LoginRegister.ReadBindSecret(body.Span));
+                            if (binding.Error is { } error)
+                            {
+                                ExceptionDispatchInfo.Throw(CallerError(error));
+                            }
+                            binding.Response!.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                        attempt.Response!.Dispose();
+                        throw;
+                    }
+                }
                 return attempt.Response!;
             }
             if (VsrOperations.ForCode(code) == VsrOperation.Register

@@ -1531,17 +1531,20 @@ internal static partial class BinaryMapper
         return sections;
     }
 
-    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload)
+    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload, bool byEpoch = false)
     {
-        if (payload.Length != PartitionRoute.ENCODED_SIZE)
+        var length = byEpoch ? PartitionRoute.EPOCH_ENCODED_SIZE : PartitionRoute.ENCODED_SIZE;
+        if (payload.Length != length)
         {
-            throw new MalformedResponseException($"Partition route requires exactly {PartitionRoute.ENCODED_SIZE} bytes.");
+            throw new MalformedResponseException($"Partition route requires exactly {length} bytes.");
         }
 
+        var tail = payload[^17..];
         return new PartitionRoute(BinaryPrimitives.ReadUInt64LittleEndian(payload),
-            BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[16..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[20..]), payload[24]);
+            BinaryPrimitives.ReadUInt64LittleEndian(tail),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[8..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[12..]), tail[16],
+            byEpoch ? BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]) : 0);
     }
 
     internal static ClusterNode MapClusterNode(ReadOnlySpan<byte> payload, ref int position)
