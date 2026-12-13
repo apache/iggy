@@ -456,7 +456,7 @@ jobs:
             });
 
             // Overall stats
-            const totalTasks = Object.values(groups).reduce((sum, g) => sum + g.length, 0);
+            const totalTasks = jobSummary.reduce((sum, {tasks}) => sum + tasks.length, 0);
             console.log('');
             console.log(`Total: ${affectedComponents.size} components affected, ${totalTasks} tasks to run`);
 

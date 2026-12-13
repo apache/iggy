@@ -491,6 +491,11 @@ class RuntimeSelection(unittest.TestCase):
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
 
+    def test_helm_task_count_includes_validation_and_smoke(self):
+        result, _ = self.detect(["helm/charts/iggy/values.yaml"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(", 2 tasks to run", result.stdout)
+
     def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
         for extra in ([], ["core/server/src/main.rs"]):
             with self.subTest(extra=extra):
