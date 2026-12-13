@@ -22,34 +22,32 @@ use iggy_common::TransportProtocol;
 use integration::iggy_harness;
 use test_case::test_matrix;
 
-// Test matrix for race condition scenarios
-// Tests all combinations of:
-// - Transport: TCP, HTTP, QUIC, WebSocket (4)
-// - Resource: User, Stream, Topic, Partition, ConsumerGroup (5)
-// - Path: Hot (unique names), Cold (duplicate names) (2)
-// - Barrier: On (synchronized), Off (unsynchronized) (2)
-// Total: 4 × 5 × 2 × 2 = 80 test cases
-// Note: Partition + Cold is skipped (partitions don't have names)
-
-// TODO: Websocket fails for the `cold` type, cold means that we are creating resources with the same name.
-// It fails with the error assertion, instead of `AlreadyExist`, we get generic `Error`.
 #[iggy_harness(server(
     quic.max_idle_timeout = "500s",
     quic.keep_alive_interval = "15s"
 ))]
 #[test_matrix(
     [tcp(), http(), quic(), websocket()],
-    [user(), stream(), topic(), partition(), consumer_group()],
-    [hot(), cold()],
+    [
+        (user(), hot()),
+        (user(), cold()),
+        (stream(), hot()),
+        (stream(), cold()),
+        (topic(), hot()),
+        (topic(), cold()),
+        (partition(), hot()),
+        (consumer_group(), hot()),
+        (consumer_group(), cold()),
+    ],
     [barrier_on(), barrier_off()]
 )]
 async fn matrix(
     harness: &TestHarness,
     transport: TransportProtocol,
-    resource_type: ResourceType,
-    path_type: ScenarioType,
+    scenario: (ResourceType, ScenarioType),
     use_barrier: bool,
 ) {
+    let (resource_type, path_type) = scenario;
     concurrent_scenario::run(harness, transport, resource_type, path_type, use_barrier).await;
 }
 
