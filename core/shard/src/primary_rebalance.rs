@@ -831,6 +831,15 @@ where
         !matches!(*self.primary_handoff.borrow(), PrimaryHandoff::Off)
     }
 
+    /// Local metadata readiness shared by peer and HTTP probes. It does not
+    /// attest to quorum or the state of individual partitions.
+    pub fn metadata_ready(&self) -> bool {
+        let metadata = self.plane.metadata();
+        metadata.consensus.as_ref().is_some_and(consensus_ready)
+            && metadata.applied_frontier().storage_verified()
+            && !self.is_leaving()
+    }
+
     /// Takes the sender of `vote` for a node that leaves, if it is the primary
     /// of the group and its vote gives the group to this node.
     ///
@@ -1705,12 +1714,8 @@ where
             | PrimaryRebalanceKind::SourceReply
             | PrimaryRebalanceKind::PrimaryTransfer => PrimaryRebalanceKind::PartitionReply,
         };
-        reply.ready = u8::from(
-            header.kind == PrimaryRebalanceKind::MetadataProbe
-                && consensus_ready(consensus)
-                && self.plane.metadata().applied_frontier().storage_verified()
-                && !self.is_leaving(),
-        );
+        reply.ready =
+            u8::from(header.kind == PrimaryRebalanceKind::MetadataProbe && self.metadata_ready());
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self

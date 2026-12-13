@@ -208,7 +208,7 @@ The creation operation and `storage.birth` distinguish a copy this disk never bu
 
 The pending value in `storage.revision` is the maximum `u64`. See [Release compatibility](/docs/server/upgrading#release-compatibility) for the restart sequence and refused-copy procedures.
 
-Use an existing valid access token for HTTP `/cluster/metadata` during recovery. This node cannot issue a new token until storage verification finishes. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. HTTP also serves `/ping`.
+Use an existing valid access token for HTTP `/cluster/metadata` during recovery. This node cannot issue a new token until storage verification finishes. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. During storage verification, HTTP `/ping` returns 200 and `/ready` returns 503.
 
 Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 
