@@ -1066,34 +1066,42 @@ mod tests {
         second.unwrap();
     }
 
-    /// A 507 refuses a send before the server stores it, so the client sends it again.
+    /// The server's 507 refuses a send before it stores it, so the client sends it again.
     #[tokio::test(start_paused = true)]
     async fn given_a_send_refused_below_the_free_space_reserve_when_space_returns_should_resend_it()
     {
-        let server = ScriptedServer::start(vec![
-            Reply::topic(&[(PARTITION_ID, CURRENT)]),
-            Reply::error(507, &IggyError::FreeSpaceReserveReached),
-            Reply::empty(201),
-        ])
-        .await;
+        let retries = HttpClientConfig::default().retries as usize;
+        let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
+        replies.extend(
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached))
+                .take(retries + 2),
+        );
+        replies.push(Reply::empty(201));
+        let server = ScriptedServer::start(replies).await;
         let client = server.client();
 
         let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
 
         let requests = server.requests();
-        assert_eq!(lines(&requests), [TOPIC_LINE, SEND_LINE, SEND_LINE]);
-        assert_eq!(requests[2].context(), Some(CURRENT));
+        assert_eq!(
+            requests.len(),
+            retries + 4,
+            "more resends than the retry count"
+        );
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request.line == SEND_LINE && request.context() == Some(CURRENT))
+        );
         sent.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn given_a_send_refused_below_the_free_space_reserve_when_retries_run_out_should_return_4109()
+    async fn given_a_send_refused_below_the_free_space_reserve_until_the_deadline_should_return_4109()
      {
-        let retries = HttpClientConfig::default().retries as usize;
         let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
         replies.extend(
-            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached))
-                .take(retries + 1),
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached)).take(60),
         );
         let server = ScriptedServer::start(replies).await;
         let client = server.client();
@@ -1102,12 +1110,60 @@ mod tests {
 
         assert_eq!(refused.map(drop), Err(IggyError::FreeSpaceReserveReached));
         let requests = server.requests();
-        assert_eq!(requests.len(), retries + 2);
+        assert!(requests.len() < 60, "the deadline ends the resends");
+        let sends = &requests[1..];
+        let span = sends.last().unwrap().at.checked_sub(sends[0].at).unwrap();
+        // The pauses double up to one second, and none starts past the 30 s budget.
+        assert!(span < Duration::from_secs(30), "{span:?}");
         assert!(
-            requests[1..]
-                .iter()
-                .all(|request| request.line == SEND_LINE)
+            span + Duration::from_secs(1) >= Duration::from_secs(30),
+            "{span:?}"
         );
+    }
+
+    /// A proxy can answer 507 after the server stored the send, and only the server's refusal
+    /// with error 4109 proves that nothing was stored. The 201 after the 507 would answer a
+    /// resend, which must not happen.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_send_answered_with_a_507_that_is_not_the_servers_should_report_an_unknown_outcome()
+     {
+        let not_the_servers = [
+            (
+                "a proxy's HTML page",
+                Reply::text(
+                    507,
+                    "<html><body><h1>507 Insufficient Storage</h1></body></html>",
+                ),
+            ),
+            ("no body", Reply::empty(507)),
+            // The server answers 58 with a 503, never with a 507.
+            (
+                "a server error other than 4109",
+                Reply::error(507, &IggyError::TransientNotAccepted),
+            ),
+        ];
+        for (case, not_the_servers_507) in not_the_servers {
+            let server = ScriptedServer::start(vec![
+                Reply::topic(&[(PARTITION_ID, CURRENT)]),
+                not_the_servers_507,
+                Reply::empty(201),
+            ])
+            .await;
+            let client = server.client();
+
+            let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+            assert_eq!(
+                sent.map(drop),
+                Err(IggyError::TransientNotCommitted),
+                "a send answered with a 507 with {case} must report an unknown outcome"
+            );
+            assert_eq!(
+                lines(&server.requests()),
+                [TOPIC_LINE, SEND_LINE],
+                "a send answered with a 507 with {case} must not be sent again"
+            );
+        }
     }
 
     #[tokio::test]
