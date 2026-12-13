@@ -160,9 +160,9 @@ To roll back, stop the entire cluster and restore the coordinated backup. This d
 
 ## Upgrade from replica wire revision 16 to 17
 
-Revision 17 records the initial segment count in the replicated create-topic body. It keeps the revision 16 storage marker and snapshot formats. A revision 16 build can open the directory but cannot replay a new create-topic entry. Shadow adopt and restore entries embed the same body.
+When a client creates a topic, revision 17 records the initial segment count in the replicated request. Shadow adoption and restoration omit the count and keep their previous frame sizes. The storage marker and snapshot formats are unchanged, so revision 16 can open the directory but cannot replay a new `CreateTopic` entry.
 
-Stop all replicas before the first revision 17 start. Back up the complete data directory of each replica and all object-store roots together. Tiered segments can exist only in the object store. Restart all replicas with the same revision 17 build.
+Revisions 16 and 17 refuse each other's replica links. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together. Tiered segments can exist only in the object store. Restart all replicas with the same revision 17 build and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17).
 
 To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 

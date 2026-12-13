@@ -435,7 +435,7 @@ Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, 
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 17 records the initial segment count in the replicated `CreateTopicWithAssignments` body. Older entries omit the count and replay with zero segments per partition. Revision 16 cannot replay the new body. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17).
+Revision 17 records the initial segment count in `CreateTopicWithAssignments` for client requests. Older entries omit the count and replay with zero segments per partition. `AdoptTopic` and `RestoreTopic` still omit the count because they use only the status code. Revision 16 cannot replay entries that include the count. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-16-to-17).
 
 Revision 16 checks the disk bound at admission when a promoted node releases a source copy at epoch zero. Revision 15 cannot replay this release report. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-15-to-16).
 

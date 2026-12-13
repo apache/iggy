@@ -68,8 +68,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireIdentifier, WireName, WireOptions};
 use iggy_common::{
     CompressionAlgorithm, GeoMode, GeoTopicDurations, IggyByteSize, IggyDuration, IggyExpiry,
-    IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR, MaxTopicSize, TopicCreateOptions, TopicReadCache,
-    TopicType,
+    IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
 };
 use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
@@ -1273,7 +1272,7 @@ fn restored_topic(
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
-        initial_segments_count: MATERIALIZED_SEGMENTS_FLOOR,
+        initial_segments_count: 0,
     })
 }
 
@@ -1373,6 +1372,7 @@ fn log_report(report: &RecoveryReport, key: &str) {
 )]
 mod tests {
     use super::*;
+    use crate::dispatch::test_support::assert_shadow_topic_at_frame_limit;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_object_store::MemoryStore;
@@ -1691,6 +1691,29 @@ mod tests {
                 (9, "geo_tiered", true),
             ]
         );
+    }
+
+    #[compio::test]
+    async fn given_a_one_kib_frame_when_restoring_should_fit_one_partition() {
+        const TOPIC_NAME_LEN: usize = 102;
+        let topic = RetiredTopic {
+            topic_name: "t".repeat(TOPIC_NAME_LEN),
+            partition_count: 1,
+            ..object(3, "orders", 10)
+        };
+        let stream = ShadowTopicRequest::RestoreStream {
+            source: restored_source(&topic.origin, RETIRED, topic.key.stream_id),
+            name: WireName::new(&topic.stream_name).unwrap(),
+        };
+        let restore = next_restoration(
+            &StreamsInner::new(),
+            RETIRED,
+            &topic.origin,
+            std::slice::from_ref(&topic),
+        )
+        .unwrap()
+        .unwrap();
+        Box::pin(assert_shadow_topic_at_frame_limit(stream, restore)).await;
     }
 
     #[test]

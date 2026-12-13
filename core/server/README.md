@@ -111,7 +111,7 @@ Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of
 
 To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
-Revision 17 records the initial segment count in the replicated create-topic body. It keeps the revision 16 storage marker and snapshot formats. A revision 16 build can open the directory but cannot replay a new create-topic entry. Shadow adopt and restore entries embed the same body. Before the first start on revision 17, stop all replicas. [Back up all replica directories and object-store roots together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17).
+Revision 17 records the initial segment count when a client creates a topic. Shadow adoption and restoration keep their revision 16 layout. Before the first start on revision 17, stop all replicas and [back up all replica directories and object-store roots together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1637,9 +1637,7 @@ Registration, password changes and client-table receipts use the new replicated 
 
 A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15 or 16 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 17. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
 
-Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
-
-A revision 16 build cannot replay a revision 17 create-topic entry or a shadow adopt or restore entry that embeds it. For rollback, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before you start revision 16.
+Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 
 A node that reopens a format 21 through 24 snapshot keeps it until the next checkpoint advances past its operation. State transfer can ship the older snapshot in the meantime. Once a release activation request commits, its WAL record can prevent rollback even before the metadata checkpoint reaches format 26.
 

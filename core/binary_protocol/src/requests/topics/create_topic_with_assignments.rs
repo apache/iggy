@@ -56,7 +56,8 @@ pub struct CreateTopicWithAssignmentsRequest {
     /// which is the count those builds recorded, so a replay of an old entry
     /// reproduces its committed reply instead of projecting the current build's
     /// floor. Zero is encoded as an absent section, keeping those bodies
-    /// byte-identical.
+    /// byte-identical. Shadow adoption and restoration use only the status
+    /// code and leave this zero to preserve their frame size.
     pub initial_segments_count: u32,
 }
 

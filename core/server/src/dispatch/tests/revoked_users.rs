@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::dispatch::test_support::journaled_shard;
 
 #[compio::test]
 async fn given_deleted_user_when_id_reused_should_reject_retained_session() {
@@ -133,16 +134,6 @@ async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) 
         "committed {operation:?} must invalidate an already authenticated connection"
     );
     assert_eq!(metadata.client_table.borrow().ended_sessions().count(), 1);
-}
-
-async fn journaled_shard(bus: &SpyBus, directory: &std::path::Path) -> TestShard {
-    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
-    shard.plane.metadata_mut().journal = Some(
-        PrepareJournal::open(&directory.join("journal.wal"), 0)
-            .await
-            .unwrap(),
-    );
-    shard
 }
 
 fn connected_sessions() -> Rc<RefCell<SessionManager>> {

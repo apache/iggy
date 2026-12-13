@@ -108,8 +108,7 @@ use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireIdentifier, WireName, WireOptions,
 };
 use iggy_common::{
-    CompressionAlgorithm, GeoMode, IggyByteSize, IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR,
-    TopicCreateOptions, TopicReadCache,
+    CompressionAlgorithm, GeoMode, IggyByteSize, IggyTimestamp, TopicCreateOptions, TopicReadCache,
 };
 use iggy_object_store::{
     ObjectPrefix, TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode,
@@ -1915,7 +1914,7 @@ fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAss
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
-        initial_segments_count: MATERIALIZED_SEGMENTS_FLOOR,
+        initial_segments_count: 0,
     })
 }
 
