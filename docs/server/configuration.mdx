@@ -391,8 +391,11 @@ Valid `cpu_allocation` syntaxes:
 - `"all"`: one shard per available CPU core
 - a number, e.g. `4`: four shards on the first four CPUs in the process's allowed set when `pin_cores` is enabled
 - a range, e.g. `"5..8"`: three shards on cores 5, 6, 7
-- `"numa:auto"`: all NUMA nodes and cores, NUMA-aware
+- `"numa:auto"`: all NUMA nodes, with `cores=0` and `no_ht=true`
+- `"numa:cores=4;no_ht=true"`: four cores on each NUMA node, one thread per core
 - `"numa:nodes=0,1;cores=4;no_ht=true"`: NUMA nodes 0 and 1, four cores each, no hyperthreads
+
+Omit `nodes` to select all NUMA nodes. A `cores` value of `0` uses the first selected node's core count for every selected node.
 
 ### `[metadata]`
 
