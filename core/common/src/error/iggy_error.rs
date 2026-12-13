@@ -969,12 +969,12 @@ pub enum IggyError {
     /// Only the root user may do that, and it can never make itself inactive.
     #[error("Cannot modify root user")]
     CannotModifyRootUser = 4108,
-    /// The data disk of the partition primary has less free space than
-    /// `[node] free_space_reserve`, so the primary refuses new messages.
-    /// Nothing was written, so a resend is safe. The refusal lasts until space
-    /// is freed or the reserve is lowered.
+    /// The free space on the data disk of the partition primary, minus the
+    /// space this batch needs, would be below `[node] free_space_reserve`, so
+    /// the primary refuses the batch. Nothing was written, so a resend is safe.
+    /// The refusal lasts until space is freed or the reserve is lowered.
     #[error(
-        "Free space on the data disk is below [node] free_space_reserve; retry after backoff on the same replica"
+        "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
     )]
     FreeSpaceReserveReached = 4109,
     /// The topic has no consumer group with this id. Holds the group and the

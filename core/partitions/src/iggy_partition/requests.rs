@@ -1254,7 +1254,7 @@ where
                 consensus,
                 message.header(),
                 IggyError::FreeSpaceReserveReached.as_code(),
-                "data disk is below its free-space reserve",
+                "the batch would take the data disk below its free-space reserve",
                 reply.take(),
             )
             .await;
@@ -1795,7 +1795,7 @@ where
                 self.deny_queued_request(
                     header,
                     IggyError::FreeSpaceReserveReached.as_code(),
-                    "data disk fell below its free-space reserve",
+                    "the batch would now take the data disk below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
                 )

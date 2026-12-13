@@ -299,14 +299,20 @@ policy. Rust and Python use their configured retry schedule rather than
 
 A 503 answer to a write means that nothing was admitted, so the write can be sent
 again. A 507 answer to a send, body `id` 4109 (`FreeSpaceReserveReached`), means
-the same: the free space on the data disk of the partition primary is below
-`[node] free_space_reserve`. It carries `Retry-After: 1`, and the Rust, Python,
-C# and Java SDKs send it again as they do a 503. Python resends it through the
-Rust `HttpClient`. A 502 or 504 answer to a write means that its outcome is
-unknown, and the write can still commit. The body `id` 57 (`TransientNotCommitted`) or the body
-`code`, such as `produce_timeout`, names the cause. Read the state before writing
-again, because a resend is a new request that can apply twice. The Rust, C# and
-Java SDKs never resend such a write, and the Rust SDK reports it as 57.
+the same: the free space on the data disk of the partition primary would fall
+below `[node] free_space_reserve` once the batch is written. It carries
+`Retry-After: 1`. The Rust, Python, C# and Java SDKs send it again until their
+retry budget ends: 30 seconds in Rust, Python and C#, and the request timeout in
+Java, 30 seconds when none is set. Python resends it through the Rust
+`HttpClient`. A 507 without that body is not the server's, because a proxy can
+answer 507 after the server stored the send. The SDKs never resend it. Rust,
+Python and Java report it as 57, and C# throws
+`VsrRequestOutcomeUnknownException`. A 502 or 504 answer to a write means that
+its outcome is unknown, and the write can still commit. The body `id` 57
+(`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
+the cause. Read the state before writing again, because a resend is a new
+request that can apply twice. The Rust, C# and Java SDKs never resend such a
+write, and the Rust SDK reports it as 57.
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with

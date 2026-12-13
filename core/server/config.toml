@@ -2262,12 +2262,15 @@ handshake_grace = "10 s"
 # no declaration.
 #advertised_address = "broker-1.example.com"
 
-# Free space this node keeps on the disk of its data directory. While less is
-# free, the node refuses new messages for the partitions it leads with
-# FreeSpaceReserveReached (4109), HTTP 507 over HTTP, and accepts them again
-# once space returns. Nothing of a refused send is stored, so binary SDK
-# clients send it again to the same node until the request deadline, and then
-# return 4109. HTTP clients send it again as they do after a 503.
+# Free space this node keeps on the disk of its data directory. The node
+# refuses a batch of new messages for a partition it leads when less would be
+# free once the batch is written, so a large batch can be refused while a
+# smaller one still fits. The refusal is FreeSpaceReserveReached (4109), HTTP
+# 507 over HTTP, and the node accepts the batch again once space returns.
+# Nothing of a refused send is stored, so binary SDK clients send it again to
+# the same node until the request deadline, and then return 4109. HTTP clients
+# send it again only when the 507 carries 4109, because a proxy can answer 507
+# after the node stored the send.
 # Retention, segment deletion and consumer offsets keep working, so the node
 # can still free space. Without the reserve a full disk fails a WAL write and
 # stops the node.
