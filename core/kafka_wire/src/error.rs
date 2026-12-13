@@ -57,7 +57,12 @@ pub enum KafkaWireError {
         "malformed request: request element budget exceeded: {requested} more requested, \
          {remaining} remaining"
     )]
-    TooManyElements { requested: usize, remaining: usize },
+    TooManyElements {
+        /// Elements of the array that passed the budget.
+        requested: usize,
+        /// Elements the budget had left before that array.
+        remaining: usize,
+    },
 }
 
 /// A result that fails with [`KafkaWireError`]. The record conversion of [`crate::records`] and

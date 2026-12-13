@@ -217,34 +217,41 @@ impl RequestFault {
     }
 }
 
-/// Whether `names` contains more than `cap` distinct strings.
-#[must_use]
-pub fn exceeds_topic_cap<'a>(names: impl IntoIterator<Item = &'a str>, cap: usize) -> bool {
-    names.into_iter().collect::<HashSet<_>>().len() > cap
-}
-
 /// Client-facing text for a request over `cap` distinct topics.
 #[must_use]
 pub fn topic_cap_message(api_name: &str, cap: usize) -> String {
     format!("this gateway addresses at most {cap} distinct topics per {api_name} request")
 }
 
-/// Names in `names` that occur more than once.
+/// The names of one request, counted in one pass: how many differ, for the topic cap, and which
+/// occur more than once.
 ///
 /// Real Kafka refuses a duplicate resource name with `INVALID_REQUEST` (42) rather than
-/// silently picking a winner. Shared by `CreateTopics`, `CreatePartitions`, `DescribeConfigs`
-/// and `AlterConfigs`. `CreatePartitions` answers once per repeated name, as Kafka's
+/// silently picking a winner. Shared by `CreateTopics`, `CreatePartitions`, `AlterConfigs` and
+/// `IncrementalAlterConfigs`. `CreatePartitions` answers once per repeated name, as Kafka's
 /// `ControllerApis.createPartitions` does, the others once per occurrence.
-#[must_use]
-pub fn find_duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> HashSet<&'a str> {
-    let mut seen = HashSet::new();
-    let mut duplicates = HashSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            let _: bool = duplicates.insert(name);
+#[derive(Debug, Default)]
+pub struct RequestedNames<'a> {
+    /// How many different names the request holds.
+    pub distinct: usize,
+    /// The names that occur more than once.
+    pub duplicates: HashSet<&'a str>,
+}
+
+impl<'a> FromIterator<&'a str> for RequestedNames<'a> {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(names: I) -> Self {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for name in names {
+            if !seen.insert(name) {
+                let _: bool = duplicates.insert(name);
+            }
+        }
+        Self {
+            distinct: seen.len(),
+            duplicates,
         }
     }
-    duplicates
 }
 
 /// A resource `AlterConfigs` or `IncrementalAlterConfigs` can filter down to the ones naming a
@@ -286,15 +293,12 @@ pub fn topic_cap_and_duplicates<R: TopicResource>(
     resources: &[R],
     cap: usize,
 ) -> (bool, HashSet<&str>) {
-    let names: Vec<&str> = resources
+    let names: RequestedNames = resources
         .iter()
         .filter(|resource| resource.kafka_resource_type() == RESOURCE_TYPE_TOPIC)
         .map(TopicResource::kafka_resource_name)
         .collect();
-    (
-        exceeds_topic_cap(names.iter().copied(), cap),
-        find_duplicate_names(names.iter().copied()),
-    )
+    (names.distinct > cap, names.duplicates)
 }
 
 /// The resources of one `DescribeConfigs` request, counted in one pass: its distinct topics, the
@@ -327,7 +331,7 @@ impl<'a> From<&'a [DescribeConfigsResource]> for DescribedResources<'a> {
                 RESOURCE_TYPE_TOPIC => {
                     let name = resource.resource_name.as_str();
                     if !topics.insert(name) {
-                        duplicate_names.insert(name);
+                        let _: bool = duplicate_names.insert(name);
                     }
                 }
                 RESOURCE_TYPE_BROKER => brokers += 1,
@@ -2255,14 +2259,17 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicate_names_finds_a_name_repeated_across_two_resources() {
-        let duplicates = find_duplicate_names(["orders", "payments", "orders"]);
-        assert_eq!(duplicates, HashSet::from(["orders"]));
+    fn requested_names_count_a_name_repeated_across_two_resources_once() {
+        let names: RequestedNames = ["orders", "payments", "orders"].into_iter().collect();
+        assert_eq!(names.distinct, 2);
+        assert_eq!(names.duplicates, HashSet::from(["orders"]));
     }
 
     #[test]
-    fn find_duplicate_names_is_empty_when_every_name_is_unique() {
-        assert!(find_duplicate_names(["orders", "payments"]).is_empty());
+    fn requested_names_hold_no_duplicate_when_every_name_is_unique() {
+        let names: RequestedNames = ["orders", "payments"].into_iter().collect();
+        assert_eq!(names.distinct, 2);
+        assert!(names.duplicates.is_empty());
     }
 
     #[test]

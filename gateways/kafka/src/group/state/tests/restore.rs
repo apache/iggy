@@ -44,23 +44,32 @@ fn snapshot(members: &[(&str, &[u8], &[u8])]) -> GroupSnapshot {
 }
 
 /// The caps apply when a member joins, so a group stored by a gateway with higher caps comes back
-/// whole. Each cap it is over here is named, since its next rebalance refuses its members. Each
-/// member counts 8 bytes of `consumer`, 5 of `range` and 12 of metadata against the member cap,
-/// and 8 bytes of member id and the 12 of metadata against the roster cap.
+/// whole. The member count and each byte cap that it is over here are named. Each member counts 8
+/// bytes of `consumer`, 5 of `range` and 12 of metadata against the member cap, and 8 bytes of
+/// member id and the 12 of metadata against the roster cap.
 #[test]
 fn given_a_group_over_a_cap_of_this_gateway_when_restoring_should_keep_it_and_name_the_cap() {
     let stored = snapshot(&[
         ("member-a", b"subscription", &[0; 26]),
         ("member-b", b"subscription", b""),
     ]);
+    let few_members = GroupCoordinatorConfig {
+        max_members_per_group: 1,
+        ..config()
+    };
+    let mut groups = Groups::new();
+    restore_groups(
+        &mut groups,
+        &few_members,
+        &[(GROUP.to_string(), stored.clone())],
+        Instant::now(),
+    );
+    let group = groups.get(&group_id()).expect("restored past the cap");
+    assert_eq!(group.members.len(), 2);
+    assert!(group.over_member_count(&few_members));
+    assert_eq!(group.byte_caps_exceeded(&few_members), [] as [&str; 0]);
+
     let cases = [
-        (
-            GroupCoordinatorConfig {
-                max_members_per_group: 1,
-                ..config()
-            },
-            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
-        ),
         (
             GroupCoordinatorConfig {
                 max_member_blob_bytes: 25,
@@ -86,7 +95,8 @@ fn given_a_group_over_a_cap_of_this_gateway_when_restoring_should_keep_it_and_na
         );
         let group = groups.get(&group_id()).expect("restored past the cap");
         assert_eq!(group.members.len(), 2, "{variable}");
-        assert_eq!(group.caps_exceeded(&caps), [variable]);
+        assert!(!group.over_member_count(&caps), "{variable}");
+        assert_eq!(group.byte_caps_exceeded(&caps), [variable]);
     }
 
     let at_the_caps = GroupCoordinatorConfig {
@@ -103,7 +113,57 @@ fn given_a_group_over_a_cap_of_this_gateway_when_restoring_should_keep_it_and_na
         Instant::now(),
     );
     let group = groups.get(&group_id()).expect("restored");
-    assert_eq!(group.caps_exceeded(&at_the_caps), [] as [&str; 0]);
+    assert!(!group.over_member_count(&at_the_caps));
+    assert_eq!(group.byte_caps_exceeded(&at_the_caps), [] as [&str; 0]);
+}
+
+/// Past the member count, the members of a restored group can rejoin, and only a new member is
+/// refused. Past the roster cap, a member that rejoins with the same subscription is refused too,
+/// because the member list stays over the cap.
+#[test]
+fn given_a_restored_group_over_a_cap_when_a_member_rejoins_should_refuse_only_what_the_cap_stops() {
+    let now = Instant::now();
+    let stored = snapshot(&[
+        ("member-a", b"subscription", b""),
+        ("member-b", b"subscription", b""),
+    ]);
+    let rejoin = JoinRequest {
+        protocols: vec![(
+            StrBytes::from_static_str("range"),
+            Bytes::from_static(b"subscription"),
+        )],
+        ..request("member-a", &["range"])
+    };
+
+    let few_members = GroupCoordinatorConfig {
+        max_members_per_group: 1,
+        ..config()
+    };
+    let mut groups = Groups::new();
+    restore_groups(
+        &mut groups,
+        &few_members,
+        &[(GROUP.to_string(), stored.clone())],
+        now,
+    );
+    let rejoined = join_step(&mut groups, &few_members, &rejoin, now);
+    assert_eq!(error_of_or_none(&rejoined), None, "parks for the rebalance");
+    let newcomer = join_step(&mut groups, &few_members, &request("", &["range"]), now);
+    assert_eq!(error_of(&newcomer), ERROR_GROUP_MAX_SIZE_REACHED);
+
+    let small_roster = GroupCoordinatorConfig {
+        max_group_roster_bytes: 39,
+        ..config()
+    };
+    let mut groups = Groups::new();
+    restore_groups(
+        &mut groups,
+        &small_roster,
+        &[(GROUP.to_string(), stored)],
+        now,
+    );
+    let refused = join_step(&mut groups, &small_roster, &rejoin, now);
+    assert_eq!(error_of(&refused), ERROR_GROUP_MAX_SIZE_REACHED);
 }
 
 /// Restored groups can take a gateway over its group and member caps. Both are named, and a new

@@ -94,7 +94,11 @@ pub async fn handle(
     ) {
         Ok(req) => req,
         Err(error) => {
-            log_undecoded_admin_request("IncrementalAlterConfigs", &error);
+            log_undecoded_admin_request(
+                "IncrementalAlterConfigs",
+                "one INVALID_REQUEST result for a resource with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 API_NAME,

@@ -558,13 +558,17 @@ impl GroupState {
         overflows
     }
 
-    /// The variables of the caps that this group exceeds as it stands. The member count only
-    /// stops new members, and the member and roster caps stop the next join or sync of a member.
-    fn caps_exceeded(&self, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
+    /// Whether the group has more members than `config` admits. Only a new member is refused
+    /// then: the members that the group has can rejoin.
+    fn over_member_count(&self, config: &GroupCoordinatorConfig) -> bool {
+        self.members.len() > config.max_members_per_group
+    }
+
+    /// The variables of the byte caps that this group exceeds as it stands. These stop a rejoin
+    /// too: a `JoinGroup` or an assignment over the member cap is refused, and so is a `JoinGroup`
+    /// that leaves the member list over the roster cap.
+    fn byte_caps_exceeded(&self, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
         let mut exceeded = Vec::new();
-        if self.members.len() > config.max_members_per_group {
-            exceeded.push("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP");
-        }
         let over_member_cap = self.members.values().any(|member| {
             let joined = join_bytes(
                 &self.protocol_type,
@@ -1179,8 +1183,9 @@ fn duration_millis(value: Duration) -> u32 {
 /// members joined after the snapshot was stored.
 ///
 /// The caps apply when a member joins, so a restored group keeps every member, past the caps
-/// here too. A gateway with lower caps than the one that stored the group warns, since the next
-/// rebalance of the group then refuses its members.
+/// here too. A gateway with lower caps than the one that stored the group warns. Past the member
+/// count, the group admits no new member. Past a byte cap, a rejoin or a sync can be refused, so
+/// the next rebalance of the group can fail.
 pub fn restore_groups(
     groups: &mut Groups,
     config: &GroupCoordinatorConfig,
@@ -1193,14 +1198,26 @@ pub fn restore_groups(
             continue;
         }
         if let Some(group) = GroupState::restore(snapshot, now, config.max_rebalance_timeout) {
-            let exceeded = group.caps_exceeded(config);
+            if group.over_member_count(config) {
+                tracing::warn!(
+                    group_id = group_id.as_str(),
+                    members = group.members.len(),
+                    max_members_per_group = config.max_members_per_group,
+                    "a group restored from the coordinator log has more members than \
+                     IGGY_KAFKA_MAX_MEMBERS_PER_GROUP admits on this gateway. Its members can \
+                     rejoin, but a new member gets GROUP_MAX_SIZE_REACHED until the group is \
+                     below the cap. Give every gateway the same caps"
+                );
+            }
+            let exceeded = group.byte_caps_exceeded(config);
             if !exceeded.is_empty() {
                 tracing::warn!(
                     group_id = group_id.as_str(),
                     members = group.members.len(),
                     caps = ?exceeded,
-                    "a group restored from the coordinator log is over the caps of this gateway, \
-                     so its next rebalance refuses its members. Give every gateway the same caps"
+                    "a group restored from the coordinator log is over the byte caps of this \
+                     gateway. A JoinGroup or an assignment that is still over them is refused, so \
+                     the next rebalance of the group can fail. Give every gateway the same caps"
                 );
             }
             let _: Option<GroupState> = groups.insert(group_id, group);

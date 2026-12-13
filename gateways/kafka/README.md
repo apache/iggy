@@ -1242,12 +1242,19 @@ Kafka accepts. When a limit refuses a request, the gateway log names the variabl
 
 The group caps are admission limits. The gateway checks them as a group or a member joins, and
 as a group leader sends the assignments. A member stays until its session expires, so the caps
-bound the memory of the groups that the gateway admits.
+bound the memory of the groups that the gateway holds at one time.
 
 Each member keeps its subscription and its assignment, at most 2 x the member cap. With the
 coordinator log, the gateway also keeps a copy of each stored generation, so a member takes at
 most 4 x the member cap. At the defaults, 10,000 members take at most about 1.2 GiB without the
 log, and about 2.4 GiB with it.
+
+This bound is for a steady state, in which groups leave no faster than the gateway removes them
+from the coordinator log. A group that empties frees its member slots at once, and new members
+can take them. Its stored generation stays until the gateway writes its removal to Iggy. The
+gateway writes removals every 5 seconds, and again at the next try while Iggy refuses a write.
+Until then, each member of the group keeps up to 2 x the member cap. So add 2 x the member cap
+for each member of a group that left and is not removed yet.
 
 A gateway that takes over groups from another gateway restores them with all their members. It
 does not check its caps then, so its groups can go past the caps and past this bound. Size
@@ -1256,10 +1263,13 @@ can take over. Past these caps, a new group or member gets `COORDINATOR_NOT_AVAI
 the client tries again until enough groups leave.
 
 Give every gateway the same caps, and raise a cap on every gateway before clients rely on it. A
-gateway with lower caps that takes over a group refuses its members at the next rebalance. A
-JoinGroup or an assignment over the member cap gets `INVALID_REQUEST` (42), and a member list
-over the roster cap gets `GROUP_MAX_SIZE_REACHED` (81). The Java client stops on both. If a
-restored group is over the caps, the gateway warns.
+gateway with lower caps can take over a group that is over them. Past
+`IGGY_KAFKA_MAX_MEMBERS_PER_GROUP`, the members of the group can rejoin, but a new member gets
+`GROUP_MAX_SIZE_REACHED` (81) until the group is below the cap. The byte caps also stop a member
+that rejoins. A JoinGroup or an assignment over the member cap gets `INVALID_REQUEST` (42). A
+JoinGroup that leaves the member list over the roster cap gets `GROUP_MAX_SIZE_REACHED` (81). The
+Java client stops on both, so the next rebalance of the group can fail. If a restored group is
+over the caps, the gateway warns.
 
 The member cap counts the metadata of every protocol in one JoinGroup, with the protocol names,
 the protocol type and the instance id. A Java consumer sends its subscription once for each
@@ -1296,8 +1306,11 @@ repeated name in CreatePartitions keeps its `INVALID_REQUEST` (42).
 
 One request holds at most 4096 array elements, and no variable raises this. The gateway counts
 them before it reads the request, so a request with nested entries reaches fewer topics than the
-cap. For example, an AlterConfigs request with one entry for each topic reaches 2048 topics. A
-request with more elements gets one `INVALID_REQUEST` (42), and the gateway warns.
+cap. For example, an AlterConfigs request with one entry for each topic reaches 2048 topics. The
+gateway warns about a request with more elements and does not read it. CreateTopics,
+DescribeConfigs, AlterConfigs and IncrementalAlterConfigs answer with one `INVALID_REQUEST` (42)
+result for a resource with an empty name. CreatePartitions and DeleteTopics answer with an empty
+result list, because their responses have no error code outside the results.
 
 A DescribeConfigs response holds at most `IGGY_KAFKA_MAX_FRAME_SIZE` bytes. With documentation
 and synonyms, the answer for one topic takes about 6 KB. The gateway answers the resources in

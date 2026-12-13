@@ -212,9 +212,10 @@ async fn incremental_alter_configs_over_the_cap_is_rejected_even_with_the_bridge
 
     // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
     let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
-    let response = incremental_alter_on(&raised, None, resources).await;
+    let admitted = incremental_alter_on(&raised, None, resources).await;
+    assert_eq!(admitted.responses.len(), OVER_CAP);
     assert!(
-        response
+        admitted
             .responses
             .iter()
             .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
@@ -304,13 +305,61 @@ async fn describe_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
 
     // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
     let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
-    let response = describe(&raised).await;
+    let admitted = describe(&raised).await;
+    assert_eq!(admitted.results.len(), OVER_CAP);
     assert!(
-        response
+        admitted
             .results
             .iter()
             .all(|result| result.error_code == ERROR_NOT_CONTROLLER)
     );
+}
+
+/// With an 8 KiB frame, the cap message of 100 refusals is more text than the frame holds. The
+/// refusals carry the message while it fits, and the response stays within the frame.
+#[tokio::test]
+async fn describe_configs_over_the_cap_should_fit_a_small_frame() {
+    const TOPICS: usize = 100;
+    const MAX_FRAME_SIZE: usize = 8 * 1024;
+    let resources = (0..TOPICS)
+        .map(|i| {
+            DescribeConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from(format!("t{i:02}")))
+                .with_configuration_keys(None)
+        })
+        .collect();
+    let request = DescribeConfigsRequest::default()
+        .with_resources(resources)
+        .with_include_synonyms(false)
+        .with_include_documentation(false);
+    let state = GatewayState::new(
+        None,
+        MAX_FRAME_SIZE,
+        0,
+        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+    )
+    .with_max_topics_per_admin_request(TOPICS - 1);
+    for (version, header) in [(1, 4), (4, 5)] {
+        let outcome = describe_configs::handle(&state, version, encode(&request, version)).await;
+        let body = outcome.expect_response("DescribeConfigs answers");
+        let frame = header + body.len();
+        assert!(frame <= MAX_FRAME_SIZE, "v{version}: {frame} bytes");
+        let response: DescribeConfigsResponse = decode(body, version);
+        assert_eq!(response.results.len(), TOPICS);
+        assert!(
+            response
+                .results
+                .iter()
+                .all(|result| result.error_code == ERROR_POLICY_VIOLATION)
+        );
+        let with_message = response
+            .results
+            .iter()
+            .take_while(|result| result.error_message.is_some())
+            .count();
+        assert!(with_message > 0 && with_message < TOPICS, "v{version}");
+    }
 }
 
 #[tokio::test]
@@ -351,9 +400,10 @@ async fn alter_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
 
     // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
     let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
-    let response = alter(&raised).await;
+    let admitted = alter(&raised).await;
+    assert_eq!(admitted.responses.len(), OVER_CAP);
     assert!(
-        response
+        admitted
             .responses
             .iter()
             .all(|r| r.error_code == ERROR_NOT_CONTROLLER)

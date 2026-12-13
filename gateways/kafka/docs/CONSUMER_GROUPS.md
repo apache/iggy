@@ -483,12 +483,20 @@ is *retained*: a member's subscription and assignment outlive the connection tha
 coordinator log the stored generation adds a copy, so 4 x. At the defaults the worst case is
 about 1.2 GiB of opaque bytes without the log, and about 2.4 GiB with it.
 
+This bound counts the groups that the coordinator holds. A group that empties frees its member
+slots at once. The log keeps its stored generation until the sweep appends its removal, every
+`SWEEP_EVERY` (5 s). While the append fails, each later sweep tries again. Until then, each member
+of that group still adds up to 2 x `max_member_blob_bytes`, and a new member can already hold its
+slot.
+
 The caps are admission limits: the coordinator checks them as a group or a member joins and as
 the leader syncs. `restore_groups` restores the groups of a coordinator log with every member.
 So a gateway that takes over groups can go past its caps and past this bound. It warns for each
 restored group over a cap. If the groups take it past `max_groups` or `max_total_members`, it
-also warns. The next rebalance of a group over a cap refuses its members, so every
-gateway needs the same caps.
+also warns. Past `max_members_per_group`, a restored group admits no new member, but its members
+can rejoin. Past `max_member_blob_bytes` or `max_group_roster_bytes`, the coordinator refuses a
+rejoin or a sync that is still over the cap. So the next rebalance of the group can fail, and
+every gateway needs the same caps.
 
 A group id is capped at 246 bytes. Kafka checks only that a group id is not empty, so the
 protocol string limit of 32,767 bytes applies there. The Iggy offset key is `kafka.cg.<group>`,

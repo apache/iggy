@@ -54,6 +54,8 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
     respond_or_close, unsupported_version_response,
 };
+use crate::protocol::header::response_header_version;
+use crate::protocol::wire_len::kafka_compact_prefix;
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_CONFIGS,
@@ -77,7 +79,11 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     }) {
         Ok(req) => req,
         Err(error) => {
-            log_undecoded_admin_request("DescribeConfigs", &error);
+            log_undecoded_admin_request(
+                "DescribeConfigs",
+                "one INVALID_REQUEST result for a resource with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "DescribeConfigs",
@@ -91,24 +97,22 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     let cap = state.max_topics_per_admin_request;
     let described = DescribedResources::from(req.resources.as_slice());
     if described.answers() > cap {
-        let message = StrBytes::from(describe_cap_message(cap));
         tracing::warn!(
             answers = described.answers(),
             max = cap,
             "DescribeConfigs request asks for too many resources; rejecting. \
              IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
+        let mut budget = ResponseBudget::new(
+            api_version,
+            state.max_frame_size,
+            &req.resources,
+            describe_cap_message(cap),
+        );
         let results = req
             .resources
             .iter()
-            .map(|resource| {
-                resource_error(
-                    resource,
-                    ERROR_POLICY_VIOLATION,
-                    Some(message.clone()),
-                    Vec::new(),
-                )
-            })
+            .map(|resource| budget.refuse(resource))
             .collect();
         return respond_or_close(
             encode_message(&response(results), api_version, 256),
@@ -134,7 +138,12 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
         config: ConfigContext::of(bridge, state.max_frame_size),
     };
     let deadline = Instant::now() + REQUEST_DEADLINE;
-    let budget = ResponseBudget::new(api_version, state.max_frame_size, &req.resources);
+    let budget = ResponseBudget::new(
+        api_version,
+        state.max_frame_size,
+        &req.resources,
+        frame_cap_message(state.max_frame_size),
+    );
     let results = describe_all(
         bridge,
         &broker,
@@ -238,81 +247,86 @@ async fn describe_all(
 
 /// Keeps a `DescribeConfigs` response within `max_frame_size`, as the gateway keeps its other
 /// responses. The bounds guard prices a resource at 64 bytes, but the entries of one topic or
-/// broker take kilobytes with documentation and synonyms. Each resource holds back the size of
-/// its refusal, so the response still fits once the budget refuses the rest. Results are kept in
-/// request order while they fit. The first one that does not fit is refused, and every later one
-/// with it.
+/// broker take kilobytes with documentation and synonyms. Each resource holds back the size of a
+/// refusal without a message. The guard admits a request only when 64 bytes for each resource,
+/// plus its name, fit the frame, so these refusals always fit, and the response still fits once
+/// the budget refuses the rest. Results are kept in request order while they fit. The first one
+/// that does not fit is refused, and every later one with it. A refusal carries `message` while
+/// the message fits.
 struct ResponseBudget {
     version: i16,
     max_frame_size: usize,
-    /// What the results may still add beyond the refusals held back for them.
+    /// What the response may still add beyond the results kept so far and the refusals held back
+    /// for the rest.
     left: usize,
     refused: usize,
     message: StrBytes,
 }
 
 impl ResponseBudget {
-    /// The response header, and room for the results array prefix to grow from the empty one.
-    const FRAME_ROOM: usize = 5 + 4;
-
-    fn new(version: i16, max_frame_size: usize, resources: &[DescribeConfigsResource]) -> Self {
-        let message = StrBytes::from(format!(
-            "this gateway answers at most {max_frame_size} bytes per DescribeConfigs response; \
-             ask for fewer resources"
-        ));
-        let mut budget = Self {
-            version,
-            max_frame_size,
-            left: 0,
-            refused: 0,
-            message,
-        };
-        let fixed = encoded_size(&response(Vec::new()), version).saturating_add(Self::FRAME_ROOM);
+    fn new(
+        version: i16,
+        max_frame_size: usize,
+        resources: &[DescribeConfigsResource],
+        message: String,
+    ) -> Self {
         let held_back = resources
             .iter()
-            .map(|resource| budget.refusal_size(resource))
+            .map(|resource| encoded_size(&compact_refusal(resource), version))
             .fold(0_usize, usize::saturating_add);
-        budget.left = max_frame_size
-            .saturating_sub(fixed)
+        let left = max_frame_size
+            .saturating_sub(frame_overhead(version, resources.len()))
             .saturating_sub(held_back);
-        budget
+        Self {
+            version,
+            max_frame_size,
+            left,
+            refused: 0,
+            message: StrBytes::from(message),
+        }
     }
 
     const fn is_spent(&self) -> bool {
         self.refused > 0
     }
 
-    /// `result` when what it adds beyond the refusal held back for `resource` still fits, else
-    /// the refusal, which spends the budget.
+    /// `result` when it fits in the room of the refusal held back for `resource` and what is left,
+    /// else a refusal, which spends the budget.
     fn fit(
         &mut self,
         resource: &DescribeConfigsResource,
         result: DescribeConfigsResult,
     ) -> DescribeConfigsResult {
-        let added = encoded_size(&result, self.version).saturating_sub(self.refusal_size(resource));
-        if added <= self.left {
-            self.left -= added;
+        let room = self.left.saturating_add(self.compact_size(resource));
+        let size = encoded_size(&result, self.version);
+        if size <= room {
+            self.left = room - size;
             return result;
         }
         self.refuse(resource)
     }
 
+    /// `POLICY_VIOLATION` for `resource`. The refusal held back for it stays, and the message
+    /// goes in when what is left holds it too.
     fn refuse(&mut self, resource: &DescribeConfigsResource) -> DescribeConfigsResult {
         self.refused += 1;
-        self.refusal(resource)
-    }
-
-    fn refusal(&self, resource: &DescribeConfigsResource) -> DescribeConfigsResult {
-        resource_error(
+        let refusal = resource_error(
             resource,
             ERROR_POLICY_VIOLATION,
             Some(self.message.clone()),
             Vec::new(),
-        )
+        );
+        let message_size =
+            encoded_size(&refusal, self.version).saturating_sub(self.compact_size(resource));
+        if message_size <= self.left {
+            self.left -= message_size;
+            return refusal;
+        }
+        compact_refusal(resource)
     }
 
-    fn refusal_size(&self, resource: &DescribeConfigsResource) -> usize {
-        encoded_size(&self.refusal(resource), self.version)
+    fn compact_size(&self, resource: &DescribeConfigsResource) -> usize {
+        encoded_size(&compact_refusal(resource), self.version)
     }
 
     fn report(&self) {
@@ -325,6 +339,34 @@ impl ResponseBudget {
             );
         }
     }
+}
+
+/// Client-facing text for a result that the response had no room for.
+fn frame_cap_message(max_frame_size: usize) -> String {
+    format!(
+        "this gateway answers at most {max_frame_size} bytes per DescribeConfigs response; ask \
+         for fewer resources"
+    )
+}
+
+/// `POLICY_VIOLATION` for `resource` without a message, the smallest result it can have.
+fn compact_refusal(resource: &DescribeConfigsResource) -> DescribeConfigsResult {
+    resource_error(resource, ERROR_POLICY_VIOLATION, None, Vec::new())
+}
+
+/// The frame of a response with `results` results, less the results themselves: the header, the
+/// throttle time and the length prefix of the results array. `send_response` writes the header
+/// and the body as one frame, and `read_frame` compares that length to `max_frame_size`.
+fn frame_overhead(version: i16, results: usize) -> usize {
+    let (header, prefix_growth) = if response_header_version(API_KEY_DESCRIBE_CONFIGS, version) >= 1
+    {
+        (5, kafka_compact_prefix(results) - kafka_compact_prefix(0))
+    } else {
+        (4, 0)
+    };
+    encoded_size(&response(Vec::new()), version)
+        .saturating_add(header)
+        .saturating_add(prefix_growth)
 }
 
 /// The encoded size of `value` at `version`. `usize::MAX` when it does not encode, so it never
@@ -601,6 +643,31 @@ mod tests {
             .collect()
     }
 
+    /// The frame that `send_response` writes for `results`: a header of 4 bytes before v4 and 5
+    /// from v4, then the body.
+    fn frame_len(version: i16, results: Vec<DescribeConfigsResult>) -> usize {
+        let header = if version >= 4 { 5 } else { 4 };
+        header + encoded_size(&response(results), version)
+    }
+
+    fn frame_budget(
+        version: i16,
+        max_frame_size: usize,
+        resources: &[DescribeConfigsResource],
+    ) -> ResponseBudget {
+        ResponseBudget::new(
+            version,
+            max_frame_size,
+            resources,
+            frame_cap_message(max_frame_size),
+        )
+    }
+
+    const DOCUMENTED: Shown = Shown {
+        documentation: true,
+        synonyms: true,
+    };
+
     /// The bounds guard prices a resource at 64 bytes, but a broker result with documentation and
     /// synonyms takes kilobytes. The results that fit stay, in request order, the rest get
     /// `POLICY_VIOLATION`, and the response fits the frame.
@@ -608,15 +675,15 @@ mod tests {
     fn given_results_past_the_frame_size_should_refuse_the_rest_and_fit_the_frame() {
         let defaults = TopicDefaults::default();
         let broker = context(&defaults);
-        let shown = Shown {
-            documentation: true,
-            synonyms: true,
-        };
         let resources = vec![broker_resource("2", None); 64];
         let max_frame_size = 16 * 1024;
         for version in [1, 4] {
-            let budget = ResponseBudget::new(version, max_frame_size, &resources);
-            let results = budgeted(budget, &resources, &broker, shown);
+            let results = budgeted(
+                frame_budget(version, max_frame_size, &resources),
+                &resources,
+                &broker,
+                DOCUMENTED,
+            );
             let answered = results
                 .iter()
                 .take_while(|result| result.error_code == ERROR_NONE)
@@ -628,12 +695,111 @@ mod tests {
             assert!(results[answered..].iter().all(|result| {
                 result.error_code == ERROR_POLICY_VIOLATION && result.configs.is_empty()
             }));
-            let frame = encoded_size(&response(results), version) + 5;
+            let frame = frame_len(version, results);
             assert!(frame <= max_frame_size, "v{version}: {frame} bytes");
 
-            let roomy = ResponseBudget::new(version, 8 * 1024 * 1024, &resources);
-            let results = budgeted(roomy, &resources, &broker, shown);
+            let roomy = frame_budget(version, 8 * 1024 * 1024, &resources);
+            let results = budgeted(roomy, &resources, &broker, DOCUMENTED);
             assert!(results.iter().all(|result| result.error_code == ERROR_NONE));
+        }
+    }
+
+    /// A response that fills the frame to the byte is sent. One byte less refuses the result, and
+    /// the refusal fits.
+    #[test]
+    fn given_a_result_that_fills_the_frame_exactly_should_keep_it() {
+        let defaults = TopicDefaults::default();
+        let broker = context(&defaults);
+        let resources = [broker_resource("2", None)];
+        for version in [1, 4] {
+            let exact = frame_len(version, vec![describe_broker(&broker, &resources[0], BARE)]);
+            let results = budgeted(
+                frame_budget(version, exact, &resources),
+                &resources,
+                &broker,
+                BARE,
+            );
+            assert_eq!(results[0].error_code, ERROR_NONE, "v{version}");
+
+            let short = exact - 1;
+            let results = budgeted(
+                frame_budget(version, short, &resources),
+                &resources,
+                &broker,
+                BARE,
+            );
+            assert_eq!(results[0].error_code, ERROR_POLICY_VIOLATION, "v{version}");
+            let frame = frame_len(version, results);
+            assert!(frame <= short, "v{version}: {frame} bytes");
+        }
+    }
+
+    /// A small result gives back the room held for its refusal, so a large result after it can
+    /// still fill the frame to the byte.
+    #[test]
+    fn given_a_small_result_before_a_large_one_should_keep_both_when_they_fill_the_frame() {
+        let defaults = TopicDefaults::default();
+        let broker = context(&defaults);
+        let resources = [broker_resource("", None), broker_resource("2", None)];
+        for version in [1, 4] {
+            let answers = resources
+                .iter()
+                .map(|resource| describe_broker(&broker, resource, DOCUMENTED))
+                .collect();
+            let exact = frame_len(version, answers);
+            let results = budgeted(
+                frame_budget(version, exact, &resources),
+                &resources,
+                &broker,
+                DOCUMENTED,
+            );
+            assert!(
+                results.iter().all(|result| result.error_code == ERROR_NONE),
+                "v{version}"
+            );
+        }
+    }
+
+    /// With an 8 KiB frame, the message of 100 refusals is more text than the frame holds. The
+    /// budget holds back refusals without a message, so results still fit, and the refusals carry
+    /// the message only while it fits.
+    #[test]
+    fn given_more_refusal_text_than_the_frame_holds_should_fit_the_frame() {
+        let defaults = TopicDefaults::default();
+        let broker = context(&defaults);
+        let resources = vec![broker_resource("2", None); 100];
+        let max_frame_size = 8 * 1024;
+        for version in [1, 4] {
+            let results = budgeted(
+                frame_budget(version, max_frame_size, &resources),
+                &resources,
+                &broker,
+                DOCUMENTED,
+            );
+            let answered = results
+                .iter()
+                .take_while(|result| result.error_code == ERROR_NONE)
+                .count();
+            assert!(answered > 0, "v{version}");
+            let refusals = &results[answered..];
+            assert!(
+                refusals
+                    .iter()
+                    .all(|result| result.error_code == ERROR_POLICY_VIOLATION)
+            );
+            let with_message = refusals
+                .iter()
+                .take_while(|result| result.error_message.is_some())
+                .count();
+            assert!(with_message > 0, "v{version}");
+            assert!(with_message < refusals.len(), "v{version}");
+            assert!(
+                refusals[with_message..]
+                    .iter()
+                    .all(|result| result.error_message.is_none())
+            );
+            let frame = frame_len(version, results);
+            assert!(frame <= max_frame_size, "v{version}: {frame} bytes");
         }
     }
 

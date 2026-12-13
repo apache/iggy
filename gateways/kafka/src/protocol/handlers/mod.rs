@@ -344,11 +344,16 @@ pub(crate) fn respond_or_close<E: Display>(
     }
 }
 
-/// Logs why an admin request did not decode. A request with more array elements than the bounds
-/// guard admits is a warning: a raised `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` lets a real
-/// client send one, and no variable raises the budget of the guard. Anything else stays at debug,
-/// because the client controls it and the operator cannot act on it.
-pub(crate) fn log_undecoded_admin_request(api_name: &str, error: &KafkaProtocolError) {
+/// Logs why an admin request did not decode, and `answer`, what the API sends back for it. A
+/// request with more array elements than the bounds guard admits is a warning: a raised
+/// `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` lets a real client send one, and no variable raises
+/// the budget of the guard. Anything else stays at debug, because the client controls it and the
+/// operator cannot act on it.
+pub(crate) fn log_undecoded_admin_request(
+    api_name: &str,
+    answer: &str,
+    error: &KafkaProtocolError,
+) {
     if matches!(
         error,
         KafkaProtocolError::Wire(KafkaWireError::TooManyElements { .. })
@@ -357,9 +362,9 @@ pub(crate) fn log_undecoded_admin_request(api_name: &str, error: &KafkaProtocolE
             %error,
             max_elements = MAX_REQUEST_ELEMENTS,
             "{api_name} request holds more array elements than one request can carry, counting \
-             topics, partitions, replicas, configuration entries and keys together; refusing it \
-             with INVALID_REQUEST. No variable raises this limit, so the client must name fewer \
-             topics per request"
+             topics, partitions, replicas, configuration entries and keys together; answering it \
+             with {answer}. No variable raises this limit, so the client must name fewer topics \
+             per request"
         );
     } else {
         tracing::debug!(%error, "Failed to decode {api_name} request");

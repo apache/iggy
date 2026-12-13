@@ -985,6 +985,7 @@ async fn create_topics_rejects_more_than_the_topic_cap() {
         .await
         .with_max_topics_per_admin_request(101);
     let results = send_all(&raised, &topics, true).await;
+    assert_eq!(results.len(), topics.len());
     assert!(
         results
             .iter()

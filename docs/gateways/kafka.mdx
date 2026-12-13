@@ -155,7 +155,7 @@ Some gateway limits are lower than the Kafka values, so the gateway refuses some
 
 When a limit refuses a request, the gateway log names the variable that raises it. These variables need a gateway release newer than 0.2.0. If one of them is set, gateway 0.2.0 does not start. The [limits reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#limits-4530) compares each limit with the Kafka value.
 
-The group caps apply as a group or a member joins. A gateway that takes over groups from another gateway keeps all their members, also past its caps. So give every gateway the same values, and raise a cap on every gateway before clients rely on it. Otherwise the next rebalance of a group that a gateway took over refuses its members.
+The group caps apply as a group or a member joins. A gateway that takes over groups from another gateway keeps all their members, also past its caps. So give every gateway the same values, and raise a cap on every gateway before clients rely on it. Past the member count of a gateway, such a group admits no new member, but its members can rejoin. Past a byte cap, the gateway can refuse a rejoin or an assignment, so the next rebalance of the group can fail.
 
 ## Run several gateways
 

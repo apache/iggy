@@ -101,7 +101,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            log_undecoded_admin_request("DeleteTopics", &error);
+            log_undecoded_admin_request(
+                "DeleteTopics",
+                "an empty result list, since its response has no error code outside the results",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "DeleteTopics",
@@ -204,8 +208,9 @@ fn authorize(
     )
 }
 
-/// Every topic name that appears more than once in `topic_names` - mirrors
-/// `create_topics::find_duplicate_names`.
+/// Every topic name that appears more than once in `topic_names`, as in
+/// `topic_config::RequestedNames`. The cap of this API counts every name, so it needs no distinct
+/// count.
 fn find_duplicate_names(topic_names: &[TopicName]) -> HashSet<TopicName> {
     let mut seen = HashSet::with_capacity(topic_names.len());
     let mut duplicates = HashSet::new();

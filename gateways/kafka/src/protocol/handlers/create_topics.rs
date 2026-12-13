@@ -48,14 +48,12 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_topics_shape;
 use crate::protocol::handlers::topic_config::keys::{ConfigContext, topic_entries};
 use crate::protocol::handlers::topic_config::{
-    find_duplicate_names, log_compaction, log_retention_below_segment, plan_create,
-    topic_cap_message,
+    RequestedNames, log_compaction, log_retention_below_segment, plan_create, topic_cap_message,
 };
 use crate::protocol::handlers::{
     another_controller, clamp_request_timeout, decode_guarded, encode_message,
     handle_versioned_request, is_supported_version, log_undecoded_admin_request, may_manage_topics,
-    respond_or_close,
-    unsupported_version_response,
+    respond_or_close, unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -103,7 +101,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            log_undecoded_admin_request("CreateTopics", &error);
+            log_undecoded_admin_request(
+                "CreateTopics",
+                "one INVALID_REQUEST result for a topic with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreateTopics",
@@ -122,16 +124,14 @@ pub async fn handle(
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
 
-    let topic_names: Vec<&str> = req.topics.iter().map(|topic| topic.name.as_str()).collect();
-    let duplicate_names = find_duplicate_names(topic_names.iter().copied());
+    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
 
     // A repeated name counts once, as in the other admin APIs, so a request over the cap
     // creates nothing even when the names it repeats are left out.
-    let distinct_topics: HashSet<&str> = topic_names.iter().copied().collect();
     let cap = state.max_topics_per_admin_request;
-    if distinct_topics.len() > cap {
+    if names.distinct > cap {
         tracing::warn!(
-            distinct_topics = distinct_topics.len(),
+            distinct_topics = names.distinct,
             max = cap,
             "CreateTopics request addresses too many distinct topics; rejecting. \
              IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
@@ -164,7 +164,7 @@ pub async fn handle(
         bridge,
         &state.partition_growth,
         &req.topics,
-        &duplicate_names,
+        &names.duplicates,
         &request,
         deadline,
     )
@@ -1085,15 +1085,15 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicate_names_finds_a_name_repeated_across_two_requested_topics() {
+    fn requested_names_count_a_name_repeated_across_two_requested_topics_once() {
         let topics = [creatable_topic(1, 1), creatable_topic(1, 1)];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        let duplicates = find_duplicate_names(names);
-        assert_eq!(duplicates, HashSet::from(["orders"]));
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 1);
+        assert_eq!(names.duplicates, HashSet::from(["orders"]));
     }
 
     #[test]
-    fn find_duplicate_names_is_empty_when_every_name_is_unique() {
+    fn requested_names_hold_no_duplicate_when_every_name_is_unique() {
         let topics = [
             creatable_topic(1, 1),
             CreatableTopic::default()
@@ -1101,8 +1101,9 @@ mod tests {
                 .with_num_partitions(1)
                 .with_replication_factor(1),
         ];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        assert!(find_duplicate_names(names).is_empty());
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 2);
+        assert!(names.duplicates.is_empty());
     }
 
     #[test]
