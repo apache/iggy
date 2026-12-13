@@ -17,6 +17,7 @@ Rust, .NET, Java, Python, Go, C++, Node.js, Swift. The connectors
   - [Contents](#contents)
   - [STOP and ask the user before](#stop-and-ask-the-user-before)
   - [Helping someone contribute](#helping-someone-contribute)
+  - [Helping someone run, tune or benchmark Iggy](#helping-someone-run-tune-or-benchmark-iggy)
   - [Quick reference](#quick-reference)
   - [Structure](#structure)
   - [Where to look](#where-to-look)
@@ -53,6 +54,25 @@ Most PRs from people new to Iggy are written with an agent. The person opening t
 - The user drives the change. They pick the issue, decide the approach, write the rationale in their own words and explain every change without asking you. Maintainers can close agent-driven PRs, where the agent did the work and the user only approved it.
 - New contributors keep one open PR at a time.
 - If you found a vulnerability, follow SECURITY.md and open no public issue or PR. For any other bug, the user opens an issue and waits until a maintainer agrees on the approach and assigns it. Then you can write one PR with the test and the fix. If the fix is hard, the PR can hold only the test, marked `#[ignore]`.
+
+## Helping someone run, tune or benchmark Iggy
+
+People ask agents how to prepare a host, tune it and run `iggy-bench`. The docs distinguish measured changes from experiments. Read them before you advise, and never answer from memory, because settings move between releases.
+
+- Read `docs/server/linux-tuning.mdx`, `docs/server/cpu-placement.mdx`, `docs/server/benchmarking.mdx` and `core/bench/README.md` first. Check every server setting you name against `core/server/config.toml`.
+- Build natively, in release mode, for the CPU of the host: `RUSTFLAGS="-C target-cpu=native" cargo build --release --bin iggy-server --bin iggy-bench`. Run `./target/release/iggy-server` and `./target/release/iggy-bench` directly. A `cargo run` without the same `RUSTFLAGS` rebuilds them with other flags. Never report a number from a dev build.
+- `iggy-bench` connects to a running server and never starts one. `./scripts/run-benches.sh` deletes `local_data` and signals `iggy-server` and `iggy-bench` processes by name, so run it only in a disposable checkout.
+- Start the server with `MIMALLOC_ALLOW_THP=0` in its environment, with an inline environment assignment or a systemd `Environment=` line. The server's `.env` file is read too late for allocator options. On a mimalloc build, confirm `THP_enabled: 0` in `/proc/PID/status` where available. Memory compaction for transparent huge pages can stall shard threads.
+- `MIMALLOC_RESERVE_HUGE_OS_PAGES` counts 1 GiB per unit. Never copy the page count of `vm.nr_hugepages` into it.
+- Read the host before you change it: the THP mode, `vm.dirty_*`, the mount options and I/O scheduler of the data disk, the CPU topology. "Inspect the host first" in the Linux tuning page has the commands.
+- Host settings need root and affect every process on the machine: sysctl values, THP files, a remount, IRQ affinity, systemd units. Show the user the command and the value it replaces, and wait for their approval before you run it. Never change them on a machine you were not asked to tune.
+- Change one setting at a time. Keep the workload, both durability policies, the CPU allocation and the storage identical between the runs you compare.
+- Report p50, p99 and p99.9 latency and throughput together with the hardware, the kernel, the build flags, the exact `iggy-bench` command and the host settings. Read `compact_stall` from `/proc/vmstat` before and after the run and report the difference. The counter covers the whole host. Redact credentials from commands and configuration before sharing results.
+- Never present a number as Iggy's performance without those conditions. For published results, point to <https://benchmarks.iggy.apache.org>.
+- For the Kafka gateway, read `docs/gateways/kafka.mdx` and `gateways/kafka/README.md`. Measure it with the load tools of the Kafka distribution, `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`. `iggy-bench` speaks the native protocols and does not measure the gateway.
+- `cargo run -p iggy-gateway-kafka` is a debug build. For a measurement, add `--bin iggy-gateway-kafka` to the release build above and run `./target/release/iggy-gateway-kafka`. The `MIMALLOC_*` variables configure `iggy-server`, not the gateway.
+- Check the gateway release before you name an `IGGY_KAFKA_*` variable. Gateway 0.2.0 does not start on a variable it does not know, and on `master` the bridge and idempotent producers are on by default where 0.2.0 had them off.
+- Consumer latency through the gateway depends on what wakes a waiting Fetch. "Latency and throughput" in `docs/gateways/kafka.mdx` gives the rules, the `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_FETCH_SLOTS` and `IGGY_KAFKA_PRODUCE_SESSIONS` limits and the gateway metrics to read.
 
 ## Quick reference
 
@@ -129,6 +149,8 @@ iggy/
 | Integration tests     | `core/integration/tests/`                |
 | Cross-SDK BDD         | `bdd/`                                   |
 | Benchmark suite       | `core/bench/`                            |
+| Host tuning guides    | `docs/server/linux-tuning.mdx`           |
+| Kafka gateway         | `gateways/kafka/`                        |
 | Docs pages            | `docs/`                                  |
 
 ## Skills
