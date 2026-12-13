@@ -83,8 +83,8 @@ mod route {
     use dioxus::prelude::*;
 
     use crate::pages::{
-        Changes, DashboardLayout, Messages, NotFound, Overview, SignIn, SignOut, StreamPage,
-        Streams, TopicPage, Users, WebUiSettings,
+        Changes, DashboardLayout, MessageOrder, Messages, NotFound, Overview, SignIn, SignOut,
+        StreamPage, Streams, TopicPage, Users, WebUiSettings,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Routable)]
@@ -105,8 +105,8 @@ mod route {
             StreamPage { stream_id: u32 },
             #[route("/dashboard/streams/:stream_id/topics/:topic_id")]
             TopicPage { stream_id: u32, topic_id: u32 },
-            #[route("/dashboard/streams/:stream_id/topics/:topic_id/partitions/:partition_id/messages?:offset")]
-            Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64> },
+            #[route("/dashboard/streams/:stream_id/topics/:topic_id/partitions/:partition_id/messages?:offset&:direction")]
+            Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64>, direction: MessageOrder },
             #[route("/dashboard/settings/users")]
             Users {},
             #[route("/dashboard/settings/webUI")]
@@ -162,6 +162,61 @@ fn App() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::pages::MessageOrder;
+
+    const MESSAGES: &str = "/dashboard/streams/1/topics/2/partitions/3/messages";
+
+    fn messages(offset: Option<u64>, direction: MessageOrder) -> Route {
+        Route::Messages {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            offset,
+            direction,
+        }
+    }
+
+    #[test]
+    fn given_svelte_messages_link_when_routing_should_keep_offset_and_order() {
+        assert_eq!(
+            format!("{MESSAGES}?offset=0&direction=asc")
+                .parse::<Route>()
+                .ok(),
+            Some(messages(Some(0), MessageOrder::OldestFirst))
+        );
+        assert_eq!(
+            format!("{MESSAGES}?offset=40&direction=desc")
+                .parse::<Route>()
+                .ok(),
+            Some(messages(Some(40), MessageOrder::NewestFirst))
+        );
+    }
+
+    #[test]
+    fn given_messages_link_without_a_known_order_when_routing_should_show_newest_first() {
+        for query in ["", "?offset=7", "?direction=sideways"] {
+            let route = format!("{MESSAGES}{query}").parse::<Route>().ok();
+            assert!(
+                matches!(
+                    route,
+                    Some(Route::Messages {
+                        direction: MessageOrder::NewestFirst,
+                        ..
+                    })
+                ),
+                "{query}: {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_message_order_when_written_to_a_link_should_parse_back() {
+        for direction in [MessageOrder::NewestFirst, MessageOrder::OldestFirst] {
+            let route = messages(Some(5), direction);
+            assert_eq!(route.to_string().parse::<Route>().ok(), Some(route));
+        }
+    }
 
     #[test]
     fn given_svelte_logout_path_when_routing_should_sign_out() {
