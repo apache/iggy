@@ -26,11 +26,12 @@
 use crate::format::Direction;
 use crate::sync::Unpoisoned;
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, command_name,
+    BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
+    command_name,
 };
 use iggy_binary_protocol::{
     Command, GenericHeader, HEADER_SIZE, Operation, ReplyHeader, RequestHeader, read_size_field,
-    result_code, result_section_len,
+    result_code, result_section_len, routes_by_epoch,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
@@ -120,6 +121,14 @@ pub struct Frame {
     /// For a reply, whether its header marks a final committed result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub committed: Option<bool>,
+    /// For a `Register` or `BindSession` request, the raw `protocol_version` u32
+    /// from the leading `ClientVersionInfo` prefix, including capability bits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<u32>,
+    /// For a `Register` or `BindSession` request, whether bit 30 (`ROUTES_BY_EPOCH`)
+    /// is set in `client_version`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes_by_epoch: Option<bool>,
     pub size: u32,
     /// Milliseconds since the listener started.
     pub at_ms: u64,
@@ -696,6 +705,8 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         status: None,
         result: None,
         committed: None,
+        client_version: None,
+        routes_by_epoch: None,
         size: read_size_field(header).unwrap_or_default(),
         at_ms: u64::try_from(link.state.started.locked().elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome: Outcome::Forwarded,
@@ -728,6 +739,12 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
                 frame.request = Some(request.request);
                 frame.client = Some(request.client.to_string());
                 frame.session = Some(request.session);
+                if let Some(version) =
+                    request_client_version(request.operation, code, &bytes[HEADER_SIZE..])
+                {
+                    frame.client_version = Some(version);
+                    frame.routes_by_epoch = Some(routes_by_epoch(version));
+                }
             }
         }
         Command::Reply => {
@@ -764,6 +781,14 @@ fn request_code(request: &RequestHeader) -> u32 {
         Operation::NonReplicated => u32::from_le_bytes(request.reserved),
         operation => operation.to_command_code().unwrap_or_default(),
     }
+}
+
+fn request_client_version(operation: Operation, code: u32, body: &[u8]) -> Option<u32> {
+    if operation != Operation::Register && code != BIND_SESSION_CODE {
+        return None;
+    }
+    let prefix: [u8; 4] = body.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(prefix))
 }
 
 fn name_of(code: u32) -> String {
@@ -813,6 +838,8 @@ mod tests {
             status: None,
             result: None,
             committed,
+            client_version: None,
+            routes_by_epoch: None,
             size: 256,
             at_ms: 0,
             outcome: Outcome::Forwarded,
@@ -1035,5 +1062,38 @@ mod tests {
     fn given_consensus_command_names_when_converting_should_use_snake_case() {
         assert_eq!(snake_case("PingClient"), "ping_client");
         assert_eq!(snake_case("Eviction"), "eviction");
+    }
+
+    #[test]
+    fn given_register_and_bind_session_bodies_when_decoding_version_should_report_epoch_bit() {
+        let capable =
+            iggy_binary_protocol::IGGY_PROTOCOL_VERSION | iggy_binary_protocol::ROUTES_BY_EPOCH;
+        let legacy = iggy_binary_protocol::IGGY_PROTOCOL_VERSION;
+        assert_eq!(
+            request_client_version(
+                Operation::Register,
+                LOGIN_REGISTER_CODE,
+                &capable.to_le_bytes()
+            ),
+            Some(capable)
+        );
+        assert!(routes_by_epoch(capable));
+        assert_eq!(
+            request_client_version(
+                Operation::NonReplicated,
+                BIND_SESSION_CODE,
+                &legacy.to_le_bytes()
+            ),
+            Some(legacy)
+        );
+        assert!(!routes_by_epoch(legacy));
+        assert_eq!(
+            request_client_version(Operation::CreateStream, 202, &capable.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            request_client_version(Operation::Register, LOGIN_REGISTER_CODE, &[1, 2, 3]),
+            None
+        );
     }
 }

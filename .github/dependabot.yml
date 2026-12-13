@@ -80,7 +80,6 @@ updates:
   - package-ecosystem: "uv"
     directories:
       - "/foreign/python"
-      - "/bdd/python"
       - "/examples/python"
     schedule:
       interval: "weekly"
@@ -182,7 +181,6 @@ updates:
   - package-ecosystem: "gomod"
     directories:
       - "/foreign/go"
-      - "/bdd/go"
       - "/examples/go"
       - "/conformance/agents/go"
     schedule:
@@ -242,7 +240,6 @@ updates:
   - package-ecosystem: "gradle"
     directories:
       - "/foreign/java"
-      - "/bdd/java"
       - "/examples/java"
       - "/conformance/agents/java"
     schedule:
@@ -281,13 +278,6 @@ updates:
       - "/core/ai/mcp"
       - "/core/bench/dashboard/server"
       - "/web"
-      - "/bdd"
-      - "/bdd/csharp"
-      - "/bdd/go"
-      - "/bdd/java"
-      - "/bdd/node"
-      - "/bdd/python"
-      - "/bdd/rust"
       - "/foreign/python"
       - "/foreign/python/.devcontainer"
       - "/foreign/java/external-processors/iggy-connector-flink/docker"

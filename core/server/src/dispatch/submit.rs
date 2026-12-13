@@ -274,9 +274,13 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ClusterEvidence {
                 user_id,
                 rule,
+                with_placement,
                 reply,
             } => {
-                answer_submit(&reply, evidence_on_shard_zero(&shard, user_id, rule));
+                answer_submit(
+                    &reply,
+                    evidence_on_shard_zero(&shard, user_id, rule, with_placement),
+                );
             }
         }
     });
@@ -356,7 +360,10 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     {
         return;
     }
-    if relay_cluster_transition(shard, report).await || !shard.store_heir_ready(report) {
+    if relay_cluster_transition(shard, report).await
+        || !shard.store_heir_ready(report)
+        || !shard.placement_step_current(report)
+    {
         return;
     }
     if let Err(error) = shard
@@ -365,6 +372,9 @@ async fn report_cluster_transition<B, MJ, S, SB>(
         .submit_report_cluster_transition_in_process(report)
         .await
     {
+        if matches!(error, MetadataSubmitError::InProgress) {
+            shard.discard_placement_step(report);
+        }
         trace!(
             ?error,
             kind = ?report.kind(),
@@ -928,6 +938,7 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
         ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
         | ReportClusterTransitionRequest::Released { node, .. }
+        | ReportClusterTransitionRequest::BoundSourceReleased { node, .. }
         | ReportClusterTransitionRequest::MetadataStaged { node, .. }
         | ReportClusterTransitionRequest::ActivationCrossed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {

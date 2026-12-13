@@ -324,8 +324,8 @@ enum Requests {
 
     /// `[protocol_version:u32][sdk_name][sdk_version]`, the prefix of both
     /// login-register request shapes.
-    static func versionInfo(into writer: inout ByteWriter) throws {
-        writer.write(ProtocolVersion.current.packed)
+    static func versionInfo(into writer: inout ByteWriter, version: ProtocolVersion = .minimum) throws {
+        writer.write(version.declaration)
         try writer.writeName(IggyVersion.sdkName)
         try writer.writeName(IggyVersion.sdkVersion)
     }
@@ -366,12 +366,14 @@ enum Requests {
     }
 
     /// `[ClientVersionInfo][client_id:u128LE][session:u64LE][metadata_watermark:u64LE][bind_secret:32]`
-    static func bindSession(clientID: UInt128Value, session: UInt64, metadataWatermark: UInt64, bindSecret: [UInt8]) throws -> [UInt8] {
+    static func bindSession(
+        clientID: UInt128Value, session: UInt64, metadataWatermark: UInt64, bindSecret: [UInt8], version: ProtocolVersion = .minimum
+    ) throws -> [UInt8] {
         guard bindSecret.count == bindSecretSize else {
             throw IggyError(.invalidFormat, context: "bind secret must be exactly \(bindSecretSize) bytes")
         }
         var writer = ByteWriter()
-        try versionInfo(into: &writer)
+        try versionInfo(into: &writer, version: version)
         writer.write(clientID)
         writer.write(session)
         writer.write(metadataWatermark)

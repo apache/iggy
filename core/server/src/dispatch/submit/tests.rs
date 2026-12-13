@@ -276,6 +276,7 @@ impl CreateFixture {
             },
             derived_options: WireOptions::empty(),
             partitions,
+            initial_segments_count: 1,
         };
         Self {
             shard: Rc::new(shard),
@@ -1758,6 +1759,13 @@ fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refu
     };
     assert!(reports_for_itself(&release(BACKUP), BACKUP));
     assert!(!reports_for_itself(&release(2), BACKUP));
+    let bound_release = |node| ReportClusterTransitionRequest::BoundSourceReleased {
+        operation_id: 9,
+        node,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&bound_release(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&bound_release(2), BACKUP));
 
     let placement = ReportClusterTransitionRequest::AdvancePlacement {
         operation_id: 9,

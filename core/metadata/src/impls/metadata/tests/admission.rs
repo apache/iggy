@@ -18,6 +18,7 @@
 use super::*;
 use crate::stm::cluster::BootstrapPhase;
 use iggy_common::StorageIncarnation;
+use message_bus::RESERVED_CLIENT_ID;
 
 /// A view change or a boot re-pipeline rebuilds a pending expired-token
 /// delete without its in-process sender. Committing it must not send a

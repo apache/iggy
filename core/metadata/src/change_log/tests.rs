@@ -452,6 +452,7 @@ fn create_topic(topic_name: &str, partitions: u32) -> CreateTopicWithAssignments
         },
         derived_options: WireOptions::empty(),
         partitions: assignments(partitions, 1),
+        initial_segments_count: 1,
     }
 }
 

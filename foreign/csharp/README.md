@@ -28,18 +28,13 @@ The package installation and API examples target server/SDK 0.9.0. For source bu
 from the same checkout. The SDK targets .NET 8 and .NET 10. Repository examples require .NET 10.
 `0.9.0` includes the independent message and consumer-offset durability options.
 
-This checkout uses binary protocol 0.12.4. Servers and applicable SDKs must deploy together. Mixed versions and
-rolling upgrades are unsupported. This checkout refuses incompatible data directories
-without modification. `--fresh` deletes existing data in the configured directory.
-See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
-Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the
-parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry
-ends it. A new session must not replay an unresolved mutation from the old one.
-GetPartitionRoute (105) discovers partition primaries. Commands 14, 103, 104 and 123 are retired.
-Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default.
-Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted
-offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's
-202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
+This checkout uses binary protocol 0.12.5. Servers and applicable SDKs must deploy together. Mixed versions and rolling upgrades are unsupported. This checkout refuses incompatible data directories without modification. `--fresh` deletes existing data in the configured directory. See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
+
+Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry ends it. A new session must not replay an unresolved mutation from the old one.
+
+The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes. Commands 14, 103, 104 and 123 are retired.
+
+Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default. Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's 202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
 
 ### Supported Protocols
 

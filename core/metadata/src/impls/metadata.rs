@@ -45,8 +45,8 @@ use compio::BufResult;
 use compio::io::AsyncWriteAtExt;
 use consensus::{
     CLIENTS_TABLE_MAX, ClientTable, ClientTableSnapshot, CommitReply, FatalReason, Pipeline,
-    PipelineEntry, PrepareRollback, RESERVED_CLIENT_ID, Sequencer, VsrConsensus,
-    build_reply_message, build_reply_message_with, build_result_rejection_reply, fatal,
+    PipelineEntry, PrepareRollback, Sequencer, VsrConsensus, build_reply_message,
+    build_reply_message_with, build_result_rejection_reply, fatal,
 };
 use futures::channel::oneshot;
 use futures::lock::Mutex;
@@ -86,7 +86,7 @@ use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
 };
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::Frozen;
@@ -1826,14 +1826,7 @@ where
     let reply = build_reply_message_with(&header, apply.reply_body_len(), |dst| {
         apply.write_reply_body(dst);
     });
-    if table_mutations_allowed
-        && header.client != RESERVED_CLIENT_ID
-        && !message_bus::is_auto_commit_client(header.client)
-        && !matches!(
-            header.operation,
-            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-        )
-    {
+    if table_mutations_allowed && caches_commit_reply(header.client, header.operation) {
         let outcome =
             client_table
                 .borrow_mut()
@@ -3732,6 +3725,16 @@ fn log_commit_reply_outcome(outcome: CommitReply, client_id: u128, op: u64) {
     }
 }
 
+pub(crate) const fn caches_commit_reply(client_id: u128, operation: Operation) -> bool {
+    match ClientKind::of(client_id) {
+        ClientKind::Reserved | ClientKind::Shared => false,
+        ClientKind::Completion | ClientKind::External => !matches!(
+            operation,
+            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
+        ),
+    }
+}
+
 /// Refusal reply for a replayed request whose committed answer carried a
 /// secret the cache cannot reproduce; `None` when the cached reply is safe to
 /// replay verbatim.
@@ -3822,42 +3825,18 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::TransientNotAccepted
+            | IggyError::Unauthorized
+            | IggyError::ClusterOperationActive
+            | IggyError::ClusterNodeStorageUnknown
+            | IggyError::ClusterSpareInUse
+            | IggyError::ClusterVoterCertificateUnpinned
+            | IggyError::InvalidReplicationFactor
             | IggyError::FeatureUnavailable
             | IggyError::InvalidConfiguration
+            | IggyError::TooBigMessagePayload
             | IggyError::PartitionsLimitReached
             | IggyError::PersonalAccessTokensLimitReached(..)
     )
-}
-
-/// Headers that `keep` selects among the ops prepared after `commit_min`,
-/// oldest first. Refuses while one of those ops is missing from the pipeline:
-/// it could be a create that the caller has to count.
-fn pending_headers<B, P>(
-    consensus: &VsrConsensus<B, P>,
-    keep: impl Fn(&PrepareHeader) -> bool,
-) -> Result<Vec<PrepareHeader>, IggyError>
-where
-    B: MessageBus,
-    P: Pipeline<Entry = PipelineEntry>,
-{
-    consensus.with_pipeline(|pipeline| {
-        let committed = consensus.commit_min();
-        let sequence = consensus.sequencer().current_sequence();
-        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
-            return Err(IggyError::TransientNotAccepted);
-        }
-        let mut headers = Vec::new();
-        for op in committed.saturating_add(1)..=sequence {
-            let header = pipeline
-                .entry_by_op(op)
-                .ok_or(IggyError::TransientNotAccepted)?
-                .header;
-            if keep(&header) {
-                headers.push(header);
-            }
-        }
-        Ok(headers)
-    })
 }
 
 /// `requested` more partitions on top of the `held` ones, committed or in

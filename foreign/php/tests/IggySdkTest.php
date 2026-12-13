@@ -55,6 +55,15 @@ final class IggySdkTest extends TestCase
         assert_true(true, 'ping completed without throwing');
     }
 
+    #[TestDox('A client can ping the server before it signs in')]
+    public function testPingBeforeSignIn(): void
+    {
+        $client = new IggyClient(server_address());
+        $client->connect();
+        $client->ping();
+        assert_true(true, 'ping completed without throwing');
+    }
+
     #[TestDox('The TCP constructor returns an IggyClient instance')]
     public function testClientNotNull(): void
     {

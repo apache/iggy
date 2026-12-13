@@ -73,6 +73,7 @@ impl<'de> Deserialize<'de> for StorageIncarnation {
 }
 
 /// Exactly 32 hex digits, without the sign `u128::from_str_radix` accepts.
+#[must_use]
 pub fn parse_hex_u128(text: &str) -> Option<u128> {
     if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

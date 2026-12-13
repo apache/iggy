@@ -17,7 +17,6 @@
 
 [workspace]
 members = [
-    "bdd/rust",
     "core/ai/mcp",
     "core/bench",
     "core/bench/dashboard/frontend",
@@ -93,13 +92,13 @@ warnings = "deny"
 [workspace.dependencies]
 actix-cors = "0.7.2"
 actix-files = "0.7.3"
-# The benchmark dashboard does not use Actix's cookie support.
+# The benchmark dashboard does not use Actix cookies. Keep HTTP/2 disabled
+# to avoid h2 0.3.27 (RUSTSEC-2026-0258).
 actix-web = { version = "4.18.1", default-features = false, features = [
     "compat",
     "compress-brotli",
     "compress-gzip",
     "compress-zstd",
-    "http2",
     "macros",
     "unicode",
     "ws",
@@ -165,7 +164,6 @@ crossbeam = "0.8.5"
 crossfire = "3.1.22"
 ctor = "1.0.13"
 ctrlc = { version = "3.5", features = ["termination"] }
-cucumber = "0.23"
 cyper = { version = "0.9.0", features = ["rustls", "stream"], default-features = false }
 cyper-axum = { version = "0.9.0" }
 cyper-core = { version = "0.9.0", default-features = false }

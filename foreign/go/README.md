@@ -332,11 +332,9 @@ confirms replication, while `persisted` also waits for the required replicas
 to persist the message data. An empty confirmation list is a valid success
 but does not by itself prove that new messages were appended.
 
-In a cluster, sends, polls, and consumer offset operations use the authoritative
-partition route (`GetPartitionRoute`, command 105). Metadata and membership
-operations use the metadata primary. Every replica link binds the same session,
-so partition routing preserves consumer-group membership. Route aliases share
-view and refusal fences; route and topic caches have bounded capacity.
+This SDK uses binary client protocol 0.12.5. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+In a cluster, sends, polls, and consumer offset operations use the authoritative partition route. Metadata and membership operations use the metadata primary. Every replica link binds the same session, so partition routing preserves consumer-group membership. Route aliases share view and refusal fences. Route and topic caches have bounded capacity.
 
 Use SDKs and servers from the same protocol generation and fresh storage for
 this wire-contract cutover. The server refuses the previous storage format;
@@ -403,6 +401,9 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`.
 A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
+The server refuses the join of a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000), also for a group that the caller names.
+The reader reports it as `ierror.ErrConsumerGroupNameNotFound` (5003), as the Rust SDK does, and the error still wraps the refusal of the server.
+If the group disappears later, the join after the lost membership fails the same way, and `Next` returns that error in a `reader.ReadError`.
 A join or a leave with an unknown outcome blocks the metadata writes of the client, also the writes of the application.
 So the reader abandons such a join at once, and `Close` abandons such a leave.
 If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error.

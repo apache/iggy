@@ -58,7 +58,7 @@ RELEASE_PATHS=(
   "docker-compose.yml"
   "justfile"
   "rust-toolchain.toml"
-  "bdd"
+  "conformance"
   "core"
   "examples"
   "foreign"
