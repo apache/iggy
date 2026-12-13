@@ -49,6 +49,8 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
     let api = use_api();
     let navigator = navigator();
     let mut inspecting = use_signal(|| None::<Rc<IggyMessage>>);
+    // Built once, so each row's props compare equal and the row is skipped.
+    let inspect = use_callback(move |message| inspecting.set(Some(message)));
     // The page gets new props without a remount, so browser Back or Forward
     // would otherwise leave a message from another page open.
     let _: Effect = use_effect(use_reactive!(|(
@@ -170,7 +172,7 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                                 MessageRow {
                                     key: "{message.header.offset}",
                                     message: Rc::clone(message),
-                                    on_inspect: move |message| inspecting.set(Some(message)),
+                                    on_inspect: inspect,
                                 }
                             }
                         }
