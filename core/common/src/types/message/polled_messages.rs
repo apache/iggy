@@ -19,6 +19,7 @@ use crate::{
     Checkpoint, IggyMessage, IggyMessageHeader, PollingKind, PollingStrategy, ReaderStamp,
     error::IggyError,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::batch::{
@@ -27,6 +28,7 @@ use iggy_binary_protocol::batch::{
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::responses::messages::PollMessagesResponseHeader;
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 use std::ops::Range;
 use tracing::error;
 
@@ -64,6 +66,71 @@ pub struct PolledMessages {
 }
 
 impl PolledMessages {
+    /// Encode HTTP replies one chunk at a time, even for one large payload.
+    /// Each chunk includes at most one final set of headers past the target.
+    #[doc(hidden)]
+    pub fn into_json_chunks(self) -> impl Iterator<Item = io::Result<Vec<u8>>> {
+        // A non-final cut must end on a Base64 triple to avoid interior padding.
+        const PAYLOAD_CHUNK: usize = 48 * 1024;
+        const TARGET: usize = PAYLOAD_CHUNK / 3 * 4;
+        let mut index = 0;
+        let mut offset = 0;
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let mut encode = || -> io::Result<Vec<u8>> {
+                let mut chunk = Vec::new();
+                if index == 0 && offset == 0 {
+                    chunk.extend_from_slice(br#"{"context":"#);
+                    serde_json::to_writer(&mut chunk, &self.context)?;
+                    write!(
+                        &mut chunk,
+                        r#","partition_id":{},"current_offset":{},"count":{},"messages":["#,
+                        self.partition_id, self.current_offset, self.count
+                    )?;
+                }
+                while let Some(message) = self.messages.get(index) {
+                    if offset == 0 {
+                        if index != 0 {
+                            chunk.push(b',');
+                        }
+                        chunk.extend_from_slice(br#"{"header":"#);
+                        serde_json::to_writer(&mut chunk, &message.header)?;
+                        chunk.extend_from_slice(br#","payload":""#);
+                    }
+                    let end = (offset + PAYLOAD_CHUNK).min(message.payload.len());
+                    let input = &message.payload[offset..end];
+                    let start = chunk.len();
+                    chunk.resize(start + input.len().div_ceil(3) * 4, 0);
+                    let written = STANDARD
+                        .encode_slice(input, &mut chunk[start..])
+                        .map_err(io::Error::other)?;
+                    debug_assert_eq!(written, chunk.len() - start);
+                    if end < message.payload.len() {
+                        offset = end;
+                        return Ok(chunk);
+                    }
+                    chunk.extend_from_slice(br#"","user_headers":"#);
+                    serde_json::to_writer(&mut chunk, &message.json_headers())?;
+                    chunk.push(b'}');
+                    offset = 0;
+                    index += 1;
+                    if chunk.len() >= TARGET && index < self.messages.len() {
+                        return Ok(chunk);
+                    }
+                }
+                chunk.extend_from_slice(b"]}");
+                done = true;
+                Ok(chunk)
+            };
+            let result = encode();
+            done |= result.is_err();
+            Some(result)
+        })
+    }
+
     /// A batch without messages, of partition 0 at offset 0.
     #[must_use]
     pub fn empty() -> Self {
@@ -487,6 +554,27 @@ mod tests {
             u32::try_from(offsets.len()).unwrap(),
             offsets.iter().copied().map(message_at).collect(),
         )
+    }
+
+    #[test]
+    fn streamed_poll_json_matches_serde_for_empty_and_multichunk_payloads() {
+        let empty = batch(&[]);
+        assert_eq!(
+            empty.into_json_chunks().next().unwrap().unwrap(),
+            EMPTY_BATCH_JSON.as_bytes()
+        );
+        let mut reply = batch(&[1, 2, 3, 4]);
+        reply.messages[0].payload = Bytes::from_static(b"first");
+        reply.messages[1].payload = Bytes::from(vec![0xff; 1_000_001]);
+        reply.messages[1].user_headers = Some(Bytes::from_static(b"raw"));
+        let expected = serde_json::to_vec(&reply).unwrap();
+        let mut actual = Vec::new();
+        for chunk in reply.into_json_chunks() {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() < 128 * 1024);
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, expected);
     }
 
     fn empty_reply(start: &PollingStrategy) -> PolledMessages {

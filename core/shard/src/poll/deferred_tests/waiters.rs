@@ -483,7 +483,8 @@ async fn expired_or_cancelled_waiter_discards_queued_read_without_progress() {
             .poll_completions
             .try_reserve_deferred(namespace(), id, reservation)
             .unwrap()
-            .complete(result);
+            .complete(result)
+            .await;
         owner.bus.now.set(DEADLINE);
         if cancel {
             drop(replies);

@@ -35,9 +35,13 @@ pub(super) async fn advance_over(
 ) -> AdvanceTieredFloor {
     let log = directory.join(format!("{start:020}.log"));
     let size = std::fs::metadata(&log).unwrap().len();
-    let hashes = hash_segment_file(&log.to_string_lossy(), size)
-        .await
-        .unwrap();
+    let hashes = hash_segment_file(
+        &log.to_string_lossy(),
+        size,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .unwrap();
     AdvanceTieredFloor {
         start,
         up_to,

@@ -21,26 +21,33 @@
 //! yield. Execution returns facts about that snapshot. Only the partition
 //! owner validates its history and accepts progress.
 
+mod reply;
+
+pub use reply::{ReservedPollReply, extend_reply};
+
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
 use crate::iggy_index_reader::IggyIndexReader;
 use crate::journal::{
-    MessageLookup, SPARSE_CHUNK_PIN_DIVISOR, push_selected_batch_fragments, select_batch_slice,
-    unpin_sparse_source,
+    BodyPosition, MessageLookup, SPARSE_CHUNK_PIN_DIVISOR, push_selected_batch_fragments,
+    select_batch_slice, unpin_sparse_source,
 };
 use crate::placed_read::PlacedReadPlan;
 use crate::read_runtime::ReadRuntime;
+use crate::remote_blocks::{LocalFile, LocalSegment, LocalSegmentId, NextSegment};
 use crate::remote_segments::{
     IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments,
 };
 use crate::{Fragment, PollFragments, PollingConsumer};
-use compio::io::AsyncReadAtExt;
+use futures::future::Either;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchRef};
 use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE;
 use iggy_binary_protocol::{WireError, batch};
 use iggy_common::{ConsumerKind, IggyError};
 use iggy_object_store::{ObjectPrefix, SegmentKey, SegmentObject};
-use server_common::iobuf::{Frozen, Owned};
-use server_common::poll::PollHistoryId;
+use server_common::MESSAGE_ALIGN;
+use server_common::disk_io::{ByteBudget, BytePermit, DataFile, DiskIo};
+use server_common::iobuf::Frozen;
+use server_common::poll::{IMMEDIATE_REPLY_BYTES, PollHistoryId};
 use server_common::send_messages::{BatchIntegrity, COMMAND_HEADER_SIZE, frozen_batch_header};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -49,6 +56,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
+
+/// Leave one aligned page for framing so a 256 KiB batch fits in one turn.
+pub const REPLY_COPY_STRIDE: usize = 256 * 1024 + MESSAGE_ALIGN;
+
+/// Keep room for another reader unless the first message alone needs it.
+pub const REPLY_TARGET: usize = IMMEDIATE_REPLY_BYTES / 2;
 
 /// Byte cap for materializing a sealed segment's sparse index into its shared
 /// read-state handle. Index density is one entry per flush, never per message:
@@ -90,16 +103,15 @@ pub enum PartitionDirResolution {
 /// (`SegmentedLog::invalidate_sealed_read_state`): it recreates the same paths,
 /// so a clone surviving in a suspended walk must re-open by path and observe
 /// the fresh files rather than serve replaced data.
-/// The active segment uses the [`Self::fd`] slot only: it grows under the
-/// reader, so a size-derived memo on it would go stale, and its slot sits
-/// outside the sealed LRU (`SegmentedLog::reset_read_state` drops it wherever
-/// a segment changes sealed-ness).
-#[derive(Debug, Default)]
+/// The active segment can reuse a descriptor and positions in the committed
+/// prefix. Its growing index is never loaded whole. Rotation drops the handle.
+#[derive(Debug)]
 pub struct SealedSegmentReadState {
     /// Read-only descriptor; compio `File` clones share the kernel fd, so a hit
     /// avoids the per-poll `openat` (an `io_uring` op prone to io-wq punts) and
     /// preserves kernel readahead. `None` until the first poll opens it.
-    pub(crate) fd: RefCell<Option<compio::fs::File>>,
+    pub(crate) fd: RefCell<Option<DataFile>>,
+    pub(crate) identity: Cell<LocalSegmentId>,
     /// Sparse offset/timestamp index reloaded from the `.index` file the
     /// segment dropped at rotation, so a poll resolves the start byte in
     /// O(log n) instead of scanning the whole segment from byte 0 (the stall).
@@ -114,20 +126,25 @@ pub struct SealedSegmentReadState {
     /// `SEALED_READ_STATE_CAP` budget never counts. Set on touch, cleared on
     /// evict; plain `Cell`, all access is same-thread (`Rc` handle).
     pub(crate) tracked: Cell<bool>,
-    /// One-slot memo of the last file-backed offset resolution, so a
-    /// sequentially advancing consumer re-polling the same segment resolves
-    /// inside `[offset, valid_until)` with zero index-file reads. Only the
-    /// too-large-to-materialize index path consults it (a resident
-    /// [`Self::index`] already resolves in memory). Sealed segments are
-    /// immutable, so the memo cannot go stale; the one exception is an install
-    /// or a converge recreating the same paths, which wipes this slot with the
-    /// others.
-    /// Timestamp polls bypass it.
-    pub(crate) offset_cursor: Cell<Option<SealedOffsetCursor>>,
+    /// One hint per segment. Install and converge clear it with the descriptor.
+    pub(crate) offset_cursor: Cell<Option<OffsetCursor>>,
     /// The last failed read of the segment's objects, kept until its backoff
     /// runs out. A client that retries meanwhile gets the same answer at once,
     /// and the store gets no request.
     pub(crate) remote_failure: Cell<Option<RemoteFailure>>,
+}
+
+impl Default for SealedSegmentReadState {
+    fn default() -> Self {
+        Self {
+            fd: RefCell::new(None),
+            identity: Cell::new(LocalSegmentId::next()),
+            index: RefCell::new(None),
+            tracked: Cell::new(false),
+            offset_cursor: Cell::new(None),
+            remote_failure: Cell::new(None),
+        }
+    }
 }
 
 /// See [`SealedSegmentReadState::remote_failure`].
@@ -149,25 +166,22 @@ pub const REMOTE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// See [`SealedSegmentReadState::offset_cursor`].
 #[derive(Debug, Clone, Copy)]
-pub struct SealedOffsetCursor {
-    /// Offset of the resolved index entry (interval floor, inclusive).
-    pub(crate) offset: u64,
-    /// The successor index entry's offset (interval ceiling, exclusive);
-    /// `u64::MAX` when the resolved entry is the segment's last.
-    pub(crate) valid_until: u64,
-    /// Start byte the whole interval resolves to.
-    pub(crate) position: u64,
-    /// Timestamp of the resolved index entry.
-    pub(crate) timestamp: u64,
+pub enum OffsetCursor {
+    /// A sparse entry and its successor's offset, for file-backed lookups.
+    Indexed { entry: IggyIndex, valid_until: u64 },
+    /// Resume at this batch for exactly the next offset. A different reader
+    /// can replace the hint without changing what either poll returns.
+    Next { offset: u64, position: u64 },
 }
 
 pub type SealedSegmentHandle = Rc<SealedSegmentReadState>;
 
 /// Owned, borrow-free inputs for the disk tier of a poll (see module docs). A
 /// sealed segment reuses its cached [`SealedSegmentReadState`] (read fd + sparse
-/// index); the active segment reuses the cached fd but resolves from its
-/// resident index, because sealed segments drop that index at rotation.
+/// index). The active segment's resident index covers flushes since boot.
 pub struct DiskReadPlan {
+    pub(crate) disk_io: DiskIo,
+    pub(crate) cache: Option<Rc<crate::ReadCache>>,
     pub(crate) partition_dir: PartitionDirResolution,
     /// Where remote segments are read from, `None` on a shard without a
     /// store.
@@ -182,9 +196,8 @@ pub struct DiskReadPlan {
     /// (see `build_poll_plan`); `start_position` is the byte offset into the
     /// first one.
     pub(crate) segments: Vec<DiskSegment>,
-    /// The segment after the last of [`Self::segments`] when its bytes are in
-    /// the store, which the walk does not read and readahead may.
-    pub(crate) next_remote: Option<RemoteRange>,
+    /// One segment beyond the walk, reserved for readahead.
+    pub(crate) next_segment: Option<DiskSegment>,
     /// The snapshot stops before the partition's last segment, because the
     /// segments it holds already cover what the poll can return. A walk that
     /// runs out of them anyway has more to read, never a tail to splice.
@@ -208,7 +221,7 @@ pub struct DiskReadPlan {
     /// chunk holding no complete batch, so a count-derived estimate below this
     /// buys nothing and costs the re-read it triggers.
     pub(crate) widest_batch_bytes: u64,
-    /// How the partition's reads of remote segments use the shard's cache.
+    /// How local and remote segments use the shard's cache.
     pub(crate) read_settings: ReadPolicy,
 }
 
@@ -218,15 +231,17 @@ pub struct DiskSegment {
     /// Shared read state, cloned from the owning partition at plan time. See
     /// [`SealedSegmentReadState`].
     pub(crate) read_state: SealedSegmentHandle,
-    /// Whether the segment was sealed when the plan was built. Only a sealed
-    /// segment resolves its start byte from the shared sparse index; the active
-    /// one grows under the reader and uses its resident index instead.
+    /// Only a sealed segment can keep the whole index on its shared handle.
     pub(crate) sealed: bool,
     /// Where the segment's bytes were when the plan was built.
     pub(crate) source: SegmentSource,
 }
 
 impl DiskSegment {
+    fn local(&self) -> LocalSegment {
+        LocalSegment::new(self.read_state.identity.get(), self.persisted, self.sealed)
+    }
+
     /// Where the segment's `.index` is in `partition_dir`, or where the
     /// fetched one goes.
     fn index_path(&self, partition_dir: &str) -> String {
@@ -250,7 +265,7 @@ pub enum SegmentSource {
 
 /// A segment's bytes as the walk opened them.
 enum SegmentBytes<'a> {
-    File(compio::fs::File),
+    File(LocalFile, Option<NextSegment<'a>>),
     Remote {
         remote: &'a RemoteSegments,
         range: RemoteRange,
@@ -258,8 +273,8 @@ enum SegmentBytes<'a> {
         /// The plan named the local `.log`, which was gone by the time the
         /// walk opened it.
         replanned: bool,
-        /// The segment after this one, when its bytes are in the same store.
-        next: Option<&'a RemoteRange>,
+        /// The next segment a sequential read can prefetch.
+        next: Option<NextSegment<'a>>,
     },
 }
 
@@ -297,7 +312,7 @@ impl SegmentBytes<'_> {
     /// The fault of bytes that are not a segment's batches.
     const fn unreadable(&self) -> DiskFault {
         match self {
-            Self::File(_) => DiskFault::Unreadable,
+            Self::File(..) => DiskFault::Unreadable,
             Self::Remote { .. } => DiskFault::Tiered,
         }
     }
@@ -306,8 +321,9 @@ impl SegmentBytes<'_> {
     /// which are not a segment's batches, so that the next poll asks the
     /// store for them again.
     fn forget(&self, position: u64, len: usize) {
-        if let Self::Remote { remote, range, .. } = self {
-            remote.forget_cached(range, position, len);
+        match self {
+            Self::Remote { remote, range, .. } => remote.forget_cached(range, position, len),
+            Self::File(file, _) => file.forget(position, len),
         }
     }
 }
@@ -354,6 +370,8 @@ pub struct PollReadResult {
     pub(crate) context: PollContext,
     /// Selected message bytes, which remain unaccepted until owner validation.
     pub(crate) fragments: PollFragments,
+    /// An empty poll has no record fragment to carry the frame head's charge.
+    pub(crate) empty_permit: Option<Arc<BytePermit>>,
     /// Partition message frontier captured at planning, not consumer progress.
     pub(crate) commit_offset: u64,
     /// Inclusive offset of the last selected message, or `None` for no match.
@@ -464,42 +482,6 @@ impl PollReadResult {
         Ok((self, limited))
     }
 
-    /// Memory this result keeps alive, counting every backing allocation once
-    /// however many fragments slice it.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        self.fragments
-            .capacity()
-            .saturating_mul(size_of::<crate::Fragment>())
-            .saturating_add(charge_allocations(&mut HashSet::new(), &self.fragments))
-    }
-
-    /// Copy the selection into one exact-size allocation and drop the borrowed
-    /// buffers. A reply that slices a few bytes out of segment-sized journal
-    /// buffers pins all of them, so the copy trades one pass over the reply for
-    /// a charge that tracks the reply itself. Fragment boundaries survive, which
-    /// keeps batch framing intact.
-    #[must_use]
-    pub fn compacted(mut self) -> Self {
-        let mut buffer = Owned::with_capacity(self.encoded_bytes());
-        for fragment in &self.fragments {
-            buffer.extend_from_slice(fragment.as_slice());
-        }
-        let compacted = Frozen::from(buffer);
-        let mut start = 0;
-        self.fragments = self
-            .fragments
-            .iter()
-            .map(|fragment| {
-                let end = start + fragment.len();
-                let piece = Fragment::slice(compacted.clone(), start, end);
-                start = end;
-                piece
-            })
-            .collect();
-        self
-    }
-
     /// Messages the read selected.
     #[must_use]
     pub const fn message_count(&self) -> u32 {
@@ -567,15 +549,35 @@ impl PollReadResult {
 
 /// Owned, point-in-time snapshot of the resident journal tail for the disk-tier
 /// straddle. `entries` are op-ascending `Frozen` clones (refcount bumps).
+#[derive(Default)]
 pub struct ResidentTailSnapshot {
-    pub(crate) oldest_resident: Option<u64>,
+    /// Lowest next offset from which this run can safely continue a disk poll.
+    pub(crate) continuation_offset: Option<u64>,
     pub(crate) entries: Vec<Frozen<4096>>,
+    /// The first flushed batch that the snapshot still holds. The cache
+    /// needs the full persisted length even when the walk ends earlier.
+    pub(crate) window_position: Option<BodyPosition>,
+    pub(crate) limited: bool,
+    pub(crate) served_bytes: Option<Rc<Cell<u64>>>,
 }
 
 impl ResidentTailSnapshot {
+    fn select(&self, query: MessageLookup) -> Option<crate::PollQueryResult<4096>> {
+        let selection = crate::journal::select_resident(&self.entries, query)?;
+        if let Some(served) = &self.served_bytes {
+            let bytes = selection
+                .0
+                .iter()
+                .map(|fragment| fragment.len() as u64)
+                .sum::<u64>();
+            served.set(served.get().saturating_add(bytes));
+        }
+        Some(selection)
+    }
+
     /// Offset query to continue a disk match into the resident tail, or `None`
     /// when the tail cannot contiguously extend it. The snapshot is
-    /// point-in-time, so the gate (`oldest_resident <= last + 1`) is race-free:
+    /// point-in-time, so the gate (`continuation_offset <= last + 1`) is race-free:
     /// a commit after the snapshot cannot have evicted the run. Without it,
     /// splicing the next resident op over an evicted run silently skips offsets.
     fn straddle_continuation(
@@ -586,7 +588,7 @@ impl ResidentTailSnapshot {
     ) -> Option<MessageLookup> {
         (remaining > 0
             && self
-                .oldest_resident
+                .continuation_offset
                 .is_some_and(|oldest| oldest <= last_offset + 1))
         .then_some(MessageLookup::Offset {
             offset: last_offset + 1,
@@ -609,6 +611,34 @@ pub struct PollPlan {
 }
 
 impl PollPlan {
+    /// Charge the snapshot before detaching its task. The read grows this
+    /// reservation for each selection it keeps across the next suspension.
+    #[must_use]
+    pub fn reserve_snapshot(&self, budget: &ByteBudget) -> Option<BytePermit> {
+        let entries = match &self.tier {
+            PollTier::Disk { resident_tail, .. } => &resident_tail.entries,
+            PollTier::Placed { placed, .. } => &placed.resident,
+            PollTier::Resident { .. } | PollTier::Empty => return budget.try_acquire(0),
+        };
+        let slots = entries
+            .capacity()
+            .saturating_mul(size_of::<Frozen<MESSAGE_ALIGN>>());
+        let bytes = entries
+            .iter()
+            .map(Frozen::allocation_bytes)
+            .fold(slots, usize::saturating_add);
+        if bytes <= IMMEDIATE_REPLY_BYTES {
+            return budget.try_acquire(bytes);
+        }
+        // A maximum-size prepare still needs a control block and a vector
+        // slot. Allow it to run alone until selection releases the snapshot.
+        if entries.len() != 1 || bytes > IMMEDIATE_REPLY_BYTES + 2 * MESSAGE_ALIGN {
+            return None;
+        }
+        let mut permit = budget.try_acquire(0)?;
+        permit.try_grow(bytes, true).then_some(permit)
+    }
+
     /// Whether this snapshot needs disk I/O on a detached read task.
     /// Resident reads execute and complete synchronously on the owner.
     #[must_use]
@@ -629,12 +659,15 @@ impl PollPlan {
         }
     }
 
-    /// Read the object store with what `settings` returns, which only a plan
-    /// that reads the store asks for. They become the partition's, so the
-    /// reads still to come of its older plans use them too.
+    /// Apply the partition's policy to direct and remote reads. Older plans
+    /// of the same incarnation also see changes before their next read.
     pub fn read_store_with(&self, settings: impl FnOnce() -> crate::PartitionReadSettings) {
         let policy = match &self.tier {
-            PollTier::Disk { disk, .. } if disk.reads_remote() => &disk.read_settings,
+            PollTier::Disk { disk, .. }
+                if disk.disk_io == DiskIo::Direct || disk.reads_remote() =>
+            {
+                &disk.read_settings
+            }
             PollTier::Placed { placed, .. } => &placed.read_settings,
             PollTier::Disk { .. } | PollTier::Empty | PollTier::Resident { .. } => return,
         };
@@ -676,6 +709,22 @@ impl PollPlan {
         max_bytes: usize,
         max_selected_bytes: usize,
     ) -> PollReadResult {
+        self.execute_read(max_bytes, max_selected_bytes, None).await
+    }
+
+    /// Read a detached immediate poll under the reservation acquired by
+    /// [`Self::reserve_snapshot`]. The owner converts it into the reply charge.
+    pub async fn execute_immediate(self, permit: &mut BytePermit) -> PollReadResult {
+        self.execute_read(REPLY_TARGET, REPLY_TARGET, Some(permit))
+            .await
+    }
+
+    async fn execute_read(
+        self,
+        max_bytes: usize,
+        max_selected_bytes: usize,
+        permit: Option<&mut BytePermit>,
+    ) -> PollReadResult {
         let mut read_error = None;
         let mut truncated = false;
         let (fragments, last_matching_offset, message_count) = match self.tier {
@@ -684,13 +733,19 @@ impl PollPlan {
                 fragments,
                 last_matching_offset,
                 message_count,
-            } => (fragments, last_matching_offset, message_count),
+                truncated: limited,
+            } => {
+                truncated = limited;
+                (fragments, last_matching_offset, message_count)
+            }
             PollTier::Placed { placed, query } => {
-                match placed.read(query, max_bytes, max_selected_bytes).await {
+                match placed
+                    .read(query, max_bytes, max_selected_bytes, permit)
+                    .await
+                {
                     Ok(read) => {
                         truncated = read.truncated;
-                        crate::journal::select_resident(&read.batches, query)
-                            .unwrap_or_else(|| (PollFragments::new(), None, 0))
+                        crate::journal::select_resident(&read.batches, query).unwrap_or_default()
                     }
                     // Fail closed, as a disk read does: an answer without
                     // the batch that failed would skip its messages.
@@ -705,17 +760,20 @@ impl PollPlan {
                 query,
                 resident_tail,
             } => match disk
-                .read_disk_with_limit(query, max_bytes, max_selected_bytes)
+                .read_disk_with_limit(
+                    query,
+                    max_bytes,
+                    max_selected_bytes,
+                    resident_tail.window_position,
+                    permit,
+                )
                 .await
             {
-                // Disk walked cleanly and matched nothing: the query offset is
-                // below disk retention too, so the match (if any) is journal-
-                // resident. Serve the journal forward (retention-recovery) from
-                // the resident-tail snapshot with the ORIGINAL query (offset or
-                // timestamp); no contiguity gate, this is not a straddle.
+                // A clean walk below retention can restart in the resident
+                // tail with the original query, without a contiguity check.
                 DiskReadOutcome::Empty => {
-                    crate::journal::select_resident(&resident_tail.entries, query)
-                        .unwrap_or_else(|| (PollFragments::new(), None, 0))
+                    truncated = resident_tail.limited;
+                    resident_tail.select(query).unwrap_or_default()
                 }
                 // Disk read stopped on a fault before any match. Fail-closed:
                 // falling forward to the journal here would splice the next
@@ -736,7 +794,7 @@ impl PollPlan {
                     // A limited prefix stops here. Splicing the journal onto
                     // it would both skip the offsets still on disk and spend
                     // bytes past the limit that stopped it.
-                    let remaining = if limited {
+                    let remaining = if limited || faulted {
                         0
                     } else {
                         query.count().saturating_sub(matched)
@@ -749,10 +807,9 @@ impl PollPlan {
                                 query.ceiling(),
                             )
                         })
-                        .and_then(|query| {
-                            crate::journal::select_resident(&resident_tail.entries, query)
-                        });
+                        .and_then(|query| resident_tail.select(query));
                     if let Some((journal_fragments, journal_last, journal_count)) = continuation {
+                        truncated = resident_tail.limited && journal_count < remaining;
                         fragments.extend(journal_fragments);
                         (
                             fragments,
@@ -760,7 +817,7 @@ impl PollPlan {
                             matched + journal_count,
                         )
                     } else {
-                        truncated = limited || faulted;
+                        truncated = limited || faulted || (remaining > 0 && resident_tail.limited);
                         (fragments, last_matching_offset, matched)
                     }
                 }
@@ -769,6 +826,7 @@ impl PollPlan {
         PollReadResult {
             context: self.context,
             commit_offset: self.commit_offset,
+            empty_permit: None,
             fragments,
             last_matching_offset,
             message_count,
@@ -784,13 +842,14 @@ impl PollPlan {
     /// Panics if [`Self::needs_off_pump_io`] is true.
     #[must_use]
     pub fn execute_resident(self) -> PollReadResult {
-        let (fragments, last_matching_offset, message_count) = match self.tier {
-            PollTier::Empty => (PollFragments::new(), None, 0),
+        let (fragments, last_matching_offset, message_count, truncated) = match self.tier {
+            PollTier::Empty => (PollFragments::new(), None, 0, false),
             PollTier::Resident {
                 fragments,
                 last_matching_offset,
                 message_count,
-            } => (fragments, last_matching_offset, message_count),
+                truncated,
+            } => (fragments, last_matching_offset, message_count, truncated),
             PollTier::Disk { .. } | PollTier::Placed { .. } => {
                 unreachable!("execute_resident on a tier that reads; needs_off_pump_io guards this")
             }
@@ -798,10 +857,11 @@ impl PollPlan {
         PollReadResult {
             context: self.context,
             commit_offset: self.commit_offset,
+            empty_permit: None,
             fragments,
             last_matching_offset,
             message_count,
-            truncated: false,
+            truncated,
             read_error: None,
         }
     }
@@ -813,6 +873,7 @@ pub enum PollTier {
         fragments: PollFragments<4096>,
         last_matching_offset: Option<u64>,
         message_count: u32,
+        truncated: bool,
     },
     Disk {
         disk: DiskReadPlan,
@@ -916,9 +977,6 @@ struct DiskWalk {
     max_selected_bytes: usize,
     selected_bytes: usize,
     retained_bytes: usize,
-    /// Allocations already in `retained_bytes`, so slices of one chunk or one
-    /// sparse copy are charged once.
-    charged: HashSet<usize>,
     /// Set only after a match, so a limited walk always has a prefix to serve.
     limited: bool,
     /// Byte offset into the segment being walked; reset at each boundary.
@@ -935,6 +993,7 @@ struct DiskWalk {
     /// The index entry the walk starts from, until the batch at its position
     /// proves to be the one it names.
     unproven_entry: Option<IggyIndex>,
+    resume: Option<OffsetCursor>,
     #[cfg(feature = "poll-diagnostics")]
     requested_bytes: u64,
     #[cfg(feature = "poll-diagnostics")]
@@ -966,14 +1025,32 @@ impl DiskWalk {
     /// Charge the fragments that one chunk pushed from `first` on: the
     /// allocations they keep alive and their descriptors to `retained_bytes`,
     /// their bytes to `selected_bytes`.
-    fn charge_chunk_fragments(&mut self, first: usize, chunk: &Frozen<4096>) {
+    fn charge_chunk_fragments(
+        &mut self,
+        first: usize,
+        chunk: &Frozen<4096>,
+        previous_match: (u32, Option<u64>),
+        permit: Option<&mut BytePermit>,
+    ) {
         // Detached from the pump, so the ratio alone bounds the copy.
         unpin_sparse_source(&mut self.fragments, first, chunk, usize::MAX);
         let added = &self.fragments[first..];
-        self.retained_bytes = self
-            .retained_bytes
-            .saturating_add(charge_allocations(&mut self.charged, added))
+        // Each read returns a fresh chunk. Only fragments of the same
+        // chunk can share storage, including a compacted sparse selection.
+        let charge = charge_allocations(added)
             .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
+        if permit.is_some_and(|permit| !permit.try_grow(charge, false)) {
+            // Keep the paid prefix. For a first match, return immediately
+            // so the owner can pack it without another suspension.
+            if previous_match.0 > 0 {
+                self.fragments.truncate(first);
+                (self.matched, self.last_matching_offset) = previous_match;
+            }
+            self.limited = true;
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(charge);
+        self.limited = self.matched > 0 && self.retained_bytes > self.max_bytes;
         self.selected_bytes = self
             .selected_bytes
             .saturating_add(added.iter().map(Fragment::len).sum());
@@ -988,11 +1065,11 @@ impl DiskWalk {
             last_matching_offset: None,
             batch_read_floor: 0,
             unproven_entry: None,
+            resume: None,
             max_bytes: usize::MAX,
             max_selected_bytes: usize::MAX,
             selected_bytes: 0,
             retained_bytes: 0,
-            charged: HashSet::new(),
             limited: false,
             #[cfg(feature = "poll-diagnostics")]
             requested_bytes: 0,
@@ -1056,20 +1133,22 @@ impl DiskReadPlan {
     /// next chunk.
     #[cfg(test)]
     pub(crate) async fn read_disk(self, query: MessageLookup) -> DiskReadOutcome {
-        self.read_disk_with_limit(query, usize::MAX, usize::MAX)
+        self.read_disk_with_limit(query, usize::MAX, usize::MAX, None, None)
             .await
     }
 
     async fn read_disk_with_limit(
-        self,
+        mut self,
         query: MessageLookup,
         max_bytes: usize,
         max_selected_bytes: usize,
+        window_position: Option<BodyPosition>,
+        mut permit: Option<&mut BytePermit>,
     ) -> DiskReadOutcome {
         let count = query.count();
-        if count == 0 || self.segments.is_empty() {
+        let Some(first) = self.segments.first().filter(|_| count > 0) else {
             return DiskReadOutcome::Empty;
-        }
+        };
         let partition_dir = match &self.partition_dir {
             PartitionDirResolution::Resolved(dir) => dir.as_str(),
             // Simulated in-memory persistence: no files exist. Until a flush
@@ -1100,41 +1179,13 @@ impl DiskReadPlan {
             }
         };
 
-        // `start_position` applies to the first snapshotted segment; each later
-        // segment is walked from byte 0 (reset at the end of every iteration).
-        //
-        // A sealed first segment dropped its resident index at rotation, so
-        // `disk_poll_start` fell back to byte 0. Reload the sparse index (once,
-        // then cached) and resolve the start byte so the walk skips straight to
-        // the target instead of scanning the whole segment - the poll stall. A
-        // miss or load failure keeps `start_position` (the pre-existing
-        // full-scan fallback). An active first segment keeps its
-        // resident-index-resolved `start_position` untouched.
-        let resolved = match self.resolve_start(query, partition_dir, max_bytes).await {
-            Ok(resolved) => resolved,
+        let mut walk = match self
+            .start_walk(first, query, partition_dir, max_bytes)
+            .await
+        {
+            Ok(walk) => walk,
             Err(fault) => return DiskReadOutcome::Faulted(fault),
         };
-        let position = resolved.map_or(self.start_position, |entry| entry.position);
-        // The index is sparse, so the entry it resolved can sit a whole flush
-        // group before the requested offset. The walk has to read that run to
-        // reach the first match, and sizing the read from the requested count
-        // alone would cross it in floor-sized reads.
-        let entry_offset = resolved
-            .map(|entry| entry.offset)
-            .or(self.start_index_offset);
-        let skipped = match (entry_offset, query) {
-            (Some(entry_offset), MessageLookup::Offset { offset, .. }) => {
-                u32::try_from(offset.saturating_sub(entry_offset)).unwrap_or(u32::MAX)
-            }
-            _ => 0,
-        };
-        let mut walk = DiskWalk::starting_at(position, skipped);
-        // An entry that names a later batch would start the walk past messages
-        // the poll asked for. Boot checks a local index, but not damage after
-        // boot, and a fetch checks only that a remote entry stays inside its
-        // segment. So the walk proves the entry it starts from.
-        walk.unproven_entry = resolved;
-        walk.max_bytes = max_bytes;
         walk.max_selected_bytes = max_selected_bytes;
         // Set when an open/read retry exhausts. The walk breaks immediately so
         // later segments are never read into the result (which would leave a
@@ -1145,20 +1196,34 @@ impl DiskReadPlan {
             if walk.matched >= count {
                 break;
             }
-            let persisted = segment.persisted;
-            if persisted == 0 || walk.position >= persisted {
-                // Benign skip: nothing persisted for this segment yet, or the
-                // start position is already past it. Not a fault.
+            let persisted = match window_position {
+                Some(limit) if segment.start_offset == limit.segment_start => {
+                    self.cut = false;
+                    limit.position
+                }
+                Some(limit) if segment.start_offset > limit.segment_start => break,
+                _ => segment.persisted,
+            };
+            if walk.position >= persisted {
+                // A sealed index must name a batch in the disk prefix.
+                // Skipping straight to the memory window would hide a gap.
+                if let Some(entry) = walk.unproven_entry {
+                    error!(
+                        target: "iggy.partitions.diag",
+                        plane = "partitions",
+                        namespace_raw = self.namespace_raw,
+                        offset = entry.offset,
+                        position = entry.position,
+                        persisted,
+                        "disk poll: an index entry points past the disk prefix"
+                    );
+                    return DiskReadOutcome::Faulted(DiskFault::Unreadable);
+                }
                 walk.position = 0;
                 continue;
             }
-            let next = self
-                .segments
-                .get(at + 1)
-                .map_or(self.next_remote.as_ref(), |next| match &next.source {
-                    SegmentSource::Remote(range) => Some(range),
-                    SegmentSource::Local => None,
-                });
+            let next = self.readahead_target(at, partition_dir);
+            let identity = segment.read_state.identity.get();
             let bytes = match self.open_segment(segment, next, partition_dir).await {
                 Ok(bytes) => bytes,
                 Err(kind) => {
@@ -1170,10 +1235,25 @@ impl DiskReadPlan {
             };
 
             match self
-                .walk_segment(&bytes, query, count, persisted, &mut walk)
+                .walk_segment(
+                    &bytes,
+                    query,
+                    count,
+                    persisted,
+                    &mut walk,
+                    permit.as_deref_mut(),
+                )
                 .await
             {
-                SegmentWalk::Done => walk.position = 0,
+                SegmentWalk::Done => {
+                    if let Some(resume) = walk.resume.take()
+                        && matches!(bytes, SegmentBytes::File(..))
+                        && identity == segment.read_state.identity.get()
+                    {
+                        segment.read_state.offset_cursor.set(Some(resume));
+                    }
+                    walk.position = 0;
+                }
                 SegmentWalk::Limited => break,
                 SegmentWalk::Faulted(kind) => {
                     fault = Some(kind);
@@ -1182,10 +1262,77 @@ impl DiskReadPlan {
             }
         }
 
-        // The three ratios a read-sizing change is judged on: bytes asked of
-        // the file API, bytes actually served, and the reads it took to get
-        // them. Per poll, so a short run answers whether a sized first read
-        // pays for itself before anything becomes a permanent counter.
+        self.outcome(walk, fault, count)
+    }
+
+    async fn start_walk(
+        &self,
+        first: &DiskSegment,
+        query: MessageLookup,
+        partition_dir: &str,
+        max_bytes: usize,
+    ) -> Result<DiskWalk, DiskFault> {
+        if let MessageLookup::Offset { offset, .. } = query
+            && let Some(OffsetCursor::Next {
+                offset: next,
+                position,
+            }) = first.read_state.offset_cursor.get()
+            && next == offset
+            && position < first.persisted
+        {
+            let mut walk = DiskWalk::starting_at(position, 0);
+            walk.max_bytes = max_bytes;
+            return Ok(walk);
+        }
+        let resolved = self
+            .resolve_index_start(first, query, partition_dir, max_bytes)
+            .await?;
+        let position = resolved.map_or(self.start_position, |entry| entry.position);
+        // A sparse entry can precede the first match by an entire flush
+        // group. Include those skipped messages when sizing the first read.
+        let entry_offset = resolved
+            .map(|entry| entry.offset)
+            .or(self.start_index_offset)
+            .unwrap_or(first.start_offset);
+        let skipped = match query {
+            MessageLookup::Offset { offset, .. } => {
+                u32::try_from(offset.saturating_sub(entry_offset)).unwrap_or(u32::MAX)
+            }
+            MessageLookup::Timestamp { .. } => 0,
+        };
+        let mut walk = DiskWalk::starting_at(position, skipped);
+        // An index can change after boot. Verify the batch before advancing.
+        walk.unproven_entry = resolved;
+        walk.max_bytes = max_bytes;
+        Ok(walk)
+    }
+
+    fn readahead_target<'a>(
+        &'a self,
+        at: usize,
+        partition_dir: &'a str,
+    ) -> Option<NextSegment<'a>> {
+        self.segments
+            .get(at + 1)
+            .or(self.next_segment.as_ref())
+            .and_then(|next| match &next.source {
+                SegmentSource::Remote(range) => self
+                    .remote
+                    .as_deref()
+                    .map(|remote| NextSegment::Remote(remote, range)),
+                SegmentSource::Local if self.disk_io == DiskIo::Direct => {
+                    Some(NextSegment::Local {
+                        directory: partition_dir,
+                        start_offset: next.start_offset,
+                        segment: next.local(),
+                    })
+                }
+                SegmentSource::Local => None,
+            })
+    }
+
+    /// What a finished walk amounts to.
+    fn outcome(&self, walk: DiskWalk, fault: Option<DiskFault>, count: u32) -> DiskReadOutcome {
         #[cfg(feature = "poll-diagnostics")]
         tracing::debug!(
             target: "iggy.partitions.poll_diagnostics",
@@ -1197,12 +1344,6 @@ impl DiskReadPlan {
             matched = walk.matched,
             "disk poll read accounting"
         );
-
-        self.outcome(walk, fault, count)
-    }
-
-    /// What a finished walk amounts to.
-    fn outcome(&self, walk: DiskWalk, fault: Option<DiskFault>, count: u32) -> DiskReadOutcome {
         // Segments past the snapshot hold what the walk did not reach, so
         // neither the journal tail nor an empty reply may follow it.
         let unfinished = self.cut && fault.is_none() && walk.matched < count;
@@ -1245,6 +1386,7 @@ impl DiskReadPlan {
         count: u32,
         persisted: u64,
         walk: &mut DiskWalk,
+        mut permit: Option<&mut BytePermit>,
     ) -> SegmentWalk {
         let mut chunk_len = self.next_chunk_len(walk, count);
         // The smallest read that holds the batch at the position, once a read
@@ -1288,6 +1430,7 @@ impl DiskReadPlan {
                 return SegmentWalk::Faulted(DiskFault::Unreadable);
             }
             let fragments_before_chunk = walk.fragments.len();
+            let previous_match = (walk.matched, walk.last_matching_offset);
             let ChunkWalk {
                 consumed,
                 needed,
@@ -1306,9 +1449,13 @@ impl DiskReadPlan {
                 },
                 self.namespace_raw,
             );
-            walk.charge_chunk_fragments(fragments_before_chunk, &chunk);
-            if walk.matched > 0 && walk.retained_bytes > walk.max_bytes {
-                walk.limited = true;
+            walk.charge_chunk_fragments(
+                fragments_before_chunk,
+                &chunk,
+                previous_match,
+                permit.as_deref_mut(),
+            );
+            if walk.limited {
                 return SegmentWalk::Limited;
             }
             if corrupt {
@@ -1364,7 +1511,7 @@ impl DiskReadPlan {
     async fn open_segment<'a>(
         &'a self,
         segment: &'a DiskSegment,
-        next: Option<&'a RemoteRange>,
+        next: Option<NextSegment<'a>>,
         partition_dir: &str,
     ) -> Result<SegmentBytes<'a>, DiskFault> {
         if let SegmentSource::Remote(range) = &segment.source {
@@ -1380,8 +1527,21 @@ impl DiskReadPlan {
             });
         }
         let path = format!("{partition_dir}/{:0>20}.log", segment.start_offset);
+        let local = segment.local();
         match self.resolve_segment_file(segment, &path).await {
-            Ok(file) => Ok(SegmentBytes::File(file)),
+            Ok(file) => {
+                let file = match (self.disk_io, self.object_prefix) {
+                    (DiskIo::Direct, Some(prefix)) => LocalFile::new(
+                        file,
+                        self.cache.clone(),
+                        prefix,
+                        local,
+                        self.read_settings.clone(),
+                    ),
+                    _ => LocalFile::uncached(file),
+                };
+                Ok(SegmentBytes::File(file, next))
+            }
             Err(std::io::ErrorKind::NotFound) => {
                 let (remote, range) = self.evicted_source(segment).ok_or(DiskFault::Retryable)?;
                 Ok(SegmentBytes::Remote {
@@ -1433,11 +1593,18 @@ impl DiskReadPlan {
         query: MessageLookup,
         walk: &mut DiskWalk,
     ) -> Result<Frozen<4096>, DiskFault> {
+        // Keep the original local offset through a split batch. Only a
+        // subsequent poll establishes that a reader kept going after a seek.
+        let poll_offset = match (query, bytes, walk.last_matching_offset) {
+            (MessageLookup::Offset { offset, .. }, SegmentBytes::File(..), _)
+            | (MessageLookup::Offset { offset, .. }, _, None) => Some(offset),
+            (_, _, Some(last)) => last.checked_add(1),
+            (MessageLookup::Timestamp { .. }, _, None) => None,
+        };
         match bytes {
-            SegmentBytes::File(file) => self
-                .read_chunk_with_retry(file, len, walk)
-                .await
-                .ok_or(DiskFault::Retryable),
+            SegmentBytes::File(file, next) => {
+                Self::read_chunk_with_retry(file, len, walk, *next, poll_offset).await
+            }
             SegmentBytes::Remote {
                 remote,
                 range,
@@ -1450,36 +1617,24 @@ impl DiskReadPlan {
                     walk.requested_bytes += len as u64;
                     walk.chunk_reads += 1;
                 }
-                // A consumer's next poll can read some of the same bytes
-                // again, and its later offset tells it apart from another
-                // poll of the same messages.
-                let poll_offset = match (walk.last_matching_offset, query) {
-                    (Some(last), _) => last.checked_add(1),
-                    (None, MessageLookup::Offset { offset, .. }) => Some(offset),
-                    (None, MessageLookup::Timestamp { .. }) => None,
-                };
                 let settings = self.read_settings.current();
-                let cached = remote.holds(range, walk.position, len, &settings);
+                let fetch =
+                    match remote.read(range, walk.position, len, *next, poll_offset, &settings) {
+                        Either::Left(cached) => return cached.await,
+                        Either::Right(fetch) => fetch,
+                    };
                 let read = async {
-                    remote
-                        .read(range, walk.position, len, *next, poll_offset, &settings)
-                        .await
-                        .map_err(|fault| {
-                            // A `.log` that was gone without an eviction was
-                            // retired, and so was its object. The next poll
-                            // plans against the segments that are left.
-                            if *replanned {
-                                DiskFault::Retryable
-                            } else {
-                                fault
-                            }
-                        })
+                    fetch.await.map_err(|fault| {
+                        // A `.log` that was gone without an eviction was
+                        // retired, and so was its object. The next poll
+                        // plans against the segments that are left.
+                        if *replanned {
+                            DiskFault::Retryable
+                        } else {
+                            fault
+                        }
+                    })
                 };
-                // A failure of the store stands in the way of requests to it,
-                // and bytes in memory need none.
-                if cached {
-                    return read.await;
-                }
                 self.wait_for_store(remote.runtime(), state, read).await
             }
         }
@@ -1570,12 +1725,13 @@ impl DiskReadPlan {
         &self,
         segment: &DiskSegment,
         path: &str,
-    ) -> Result<compio::fs::File, std::io::ErrorKind> {
+    ) -> Result<DataFile, std::io::ErrorKind> {
         let handle = &segment.read_state;
         // Borrow only to clone the `Option<File>` out, never across the await.
         if let Some(cached) = handle.fd.borrow().clone() {
             return Ok(cached);
         }
+        let identity = handle.identity.get();
         let file = self
             .open_segment_with_retry(path, self.evicted_source(segment).is_some())
             .await?;
@@ -1587,70 +1743,38 @@ impl DiskReadPlan {
         // concurrent poll of the same segment may have filled the slot while
         // this open was in flight; overwriting with an equivalent fd (same
         // inode) is harmless, as is filling a slot the pump orphaned mid-poll.
-        if !segment.sealed || handle.tracked.get() {
+        if identity == handle.identity.get() && (!segment.sealed || handle.tracked.get()) {
             *handle.fd.borrow_mut() = Some(file.clone());
         }
         Ok(file)
-    }
-
-    /// [`Self::resolve_sealed_start`] of the first segment, refusing an entry
-    /// past the end of it. The walk skips a segment that ends before its start
-    /// position, so such an entry would hide every message of the segment.
-    async fn resolve_start(
-        &self,
-        query: MessageLookup,
-        partition_dir: &str,
-        max_bytes: usize,
-    ) -> Result<Option<IggyIndex>, DiskFault> {
-        let Some(first) = self.segments.first() else {
-            return Ok(None);
-        };
-        let resolved = self
-            .resolve_sealed_start(first, query, partition_dir, max_bytes)
-            .await?;
-        if let Some(entry) = resolved
-            && entry.position >= first.persisted
-        {
-            error!(
-                target: "iggy.partitions.diag",
-                plane = "partitions",
-                namespace_raw = self.namespace_raw,
-                offset = entry.offset,
-                position = entry.position,
-                persisted = first.persisted,
-                "disk poll: an index entry points past the end of its segment"
-            );
-            return Err(DiskFault::Unreadable);
-        }
-        Ok(resolved)
     }
 
     /// Resolve the start byte for the poll's target segment from its sparse
     /// index. An index at or under [`SEALED_INDEX_RESIDENT_MAX_BYTES`] loads
     /// whole on the first sealed poll and is cached on the shared handle; a
     /// larger one is binary-searched on file every poll and never materialized
-    /// (see the constant). Returns `None` (keep the byte-0 fallback) for the
-    /// active segment, a below-range query, or an IO failure on a local
-    /// segment.
+    /// (see the constant). A recovered active segment starts without resident
+    /// entries for its old prefix. Binary search that prefix on disk too.
     ///
     /// A remote segment never takes the byte-0 fallback, which would pull the
     /// whole object through ranged GETs on every poll. Without a usable local
     /// `.index` it fetches the `.index` object, and fails the poll when it
     /// cannot.
-    async fn resolve_sealed_start(
+    async fn resolve_index_start(
         &self,
         segment: &DiskSegment,
         query: MessageLookup,
         partition_dir: &str,
         max_bytes: usize,
     ) -> Result<Option<IggyIndex>, DiskFault> {
-        // The active segment grows under the reader, so neither the shared
-        // sparse index nor the offset memo can describe it; its own resident
-        // index already resolved `start_position`.
-        if !segment.sealed {
+        if !segment.sealed
+            && (self.start_index_offset.is_some()
+                || !matches!(query, MessageLookup::Offset { offset, .. } if offset > segment.start_offset))
+        {
             return Ok(None);
         }
         let handle = &segment.read_state;
+        let identity = handle.identity.get();
         // Cache hit: resolve under a short borrow, never across the await.
         let cached = handle
             .index
@@ -1663,23 +1787,22 @@ impl DiskReadPlan {
         // No resident index, so this is the file-backed path a sequential
         // consumer would otherwise binary-search on disk every poll: answer
         // from the memoized interval when the query lands inside it.
-        if let (MessageLookup::Offset { offset, .. }, Some(cursor)) =
-            (query, handle.offset_cursor.get())
-            && offset >= cursor.offset
-            && offset < cursor.valid_until
+        if let (
+            MessageLookup::Offset { offset, .. },
+            Some(OffsetCursor::Indexed { entry, valid_until }),
+        ) = (query, handle.offset_cursor.get())
+            && offset >= entry.offset
+            && offset < valid_until
         {
-            return Ok(Some(IggyIndex::new(
-                cursor.offset,
-                cursor.timestamp,
-                cursor.position,
-            )));
+            return Ok(Some(entry));
         }
         let path = segment.index_path(partition_dir);
         let Some((reader, entry_count)) = self.open_index(segment, partition_dir, &path).await?
         else {
             return Ok(None);
         };
-        if entry_count.saturating_mul(IGGY_INDEX_SIZE as u64) <= SEALED_INDEX_RESIDENT_MAX_BYTES
+        if segment.sealed
+            && entry_count.saturating_mul(IGGY_INDEX_SIZE as u64) <= SEALED_INDEX_RESIDENT_MAX_BYTES
             && entry_count
                 .saturating_mul(IGGY_INDEX_SIZE as u64)
                 .saturating_mul(2)
@@ -1693,7 +1816,9 @@ impl DiskReadPlan {
                 }
             };
             let resolved = resolve_index_position(&index, query);
-            *handle.index.borrow_mut() = Some(index);
+            if identity == handle.identity.get() {
+                *handle.index.borrow_mut() = Some(index);
+            }
             return Ok(resolved);
         }
         let looked_up = match query {
@@ -1702,14 +1827,19 @@ impl DiskReadPlan {
                     .offset_lower_bound_with_successor(entry_count, offset)
                     .await
                 {
-                    Ok(resolved) => Ok(resolved.map(|(entry, successor_offset)| {
-                        handle.offset_cursor.set(Some(SealedOffsetCursor {
-                            offset: entry.offset,
-                            valid_until: successor_offset.unwrap_or(u64::MAX),
-                            position: entry.position,
-                            timestamp: entry.timestamp,
-                        }));
-                        entry
+                    Ok(resolved) => Ok(resolved.and_then(|(entry, successor_offset)| {
+                        // A concurrent flush can have extended the active index
+                        // past the committed end the poll snapshotted.
+                        if !segment.sealed && entry.position >= segment.persisted {
+                            return None;
+                        }
+                        if segment.sealed && identity == handle.identity.get() {
+                            handle.offset_cursor.set(Some(OffsetCursor::Indexed {
+                                entry,
+                                valid_until: successor_offset.unwrap_or(u64::MAX),
+                            }));
+                        }
+                        Some(entry)
                     })),
                     Err(error) => Err(error),
                 }
@@ -1802,10 +1932,10 @@ impl DiskReadPlan {
         &self,
         path: &str,
         missing_is_final: bool,
-    ) -> Result<compio::fs::File, std::io::ErrorKind> {
+    ) -> Result<DataFile, std::io::ErrorKind> {
         let mut last = std::io::ErrorKind::Other;
         for attempt in 0..3u8 {
-            match compio::fs::File::open(path).await {
+            match DataFile::open(path, self.disk_io).await {
                 Ok(file) => return Ok(file),
                 Err(error) if missing_is_final && error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(error.kind());
@@ -1838,41 +1968,29 @@ impl DiskReadPlan {
         )
     )]
     async fn read_chunk_with_retry(
-        &self,
-        file: &compio::fs::File,
+        file: &LocalFile,
         len: usize,
         walk: &mut DiskWalk,
-    ) -> Option<Frozen<4096>> {
+        next: Option<NextSegment<'_>>,
+        poll_offset: Option<u64>,
+    ) -> Result<Frozen<4096>, DiskFault> {
+        const RETRIES: u8 = 2;
         let position = walk.position;
-        for attempt in 0..3u8 {
+        let mut retries = RETRIES;
+        loop {
             #[cfg(feature = "poll-diagnostics")]
             {
                 walk.requested_bytes += len as u64;
                 walk.chunk_reads += 1;
             }
-            // `with_capacity` (len == 0, capacity == len) instead of `zeroed`:
-            // `read_exact_at` fills the whole capacity in place and advances the
-            // length via `SetLen`, so the `zeroed` memset of up to 1MiB per
-            // chunk was pure waste - every byte is overwritten by the read.
-            let buffer = Owned::<4096>::with_capacity(len);
-            let compio::BufResult(read, buffer) = file.read_exact_at(buffer, position).await;
-            match read {
-                Ok(()) => return Some(Frozen::from(buffer)),
-                Err(error) => {
-                    warn!(
-                        target: "iggy.partitions.diag",
-                        plane = "partitions",
-                        namespace_raw = self.namespace_raw,
-                        position,
-                        attempt,
-                        %error,
-                        "disk poll: segment read failed"
-                    );
-                    compio::time::sleep(std::time::Duration::from_millis(10)).await;
+            match file.read(position, len, next, poll_offset).await {
+                Err(DiskFault::Retryable) if retries > 0 => {
+                    retries -= 1;
+                    compio::time::sleep(Duration::from_millis(10)).await;
                 }
+                result => return result,
             }
         }
-        None
     }
 }
 
@@ -1916,8 +2034,6 @@ pub fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
     })
 }
 
-/// Bytes of the allocations `fragments` keep alive that `charged` did not
-/// count yet, so slices of one allocation charge it once.
 /// The widest chunk that `budget` bytes hold while the walk processes it: the
 /// read buffer itself, plus a sparse copy of its selection, which is made only
 /// below `1 / SPARSE_CHUNK_PIN_DIVISOR` of the chunk. The walk charges the
@@ -1926,15 +2042,20 @@ const fn chunk_read_room(budget: usize) -> usize {
     budget / (SPARSE_CHUNK_PIN_DIVISOR + 1) * SPARSE_CHUNK_PIN_DIVISOR
 }
 
-fn charge_allocations<'a>(
-    charged: &mut HashSet<usize>,
-    fragments: impl IntoIterator<Item = &'a Fragment>,
-) -> usize {
-    fragments
-        .into_iter()
-        .filter(|fragment| charged.insert(fragment.allocation_id()))
-        .map(Fragment::allocation_bytes)
-        .fold(0, usize::saturating_add)
+/// Keep the common case of one backing allocation off the heap.
+fn charge_allocations(fragments: &[Fragment]) -> usize {
+    let Some((first, rest)) = fragments.split_first() else {
+        return 0;
+    };
+    let mut bytes = first.allocation_bytes();
+    let mut others = HashSet::new();
+    for fragment in rest {
+        let id = fragment.allocation_id();
+        if id != first.allocation_id() && others.insert(id) {
+            bytes = bytes.saturating_add(fragment.allocation_bytes());
+        }
+    }
+    bytes
 }
 
 /// Walk stamped `[256B BatchHeader][blob]` batches in one disk
@@ -2008,6 +2129,20 @@ fn walk_disk_chunk(
                 &batch,
                 selection,
             );
+            if walk.matched == count
+                && let Some(offset) = selection.last_matching_offset.checked_add(1)
+            {
+                // A poll ending inside the batch must read its suffix next.
+                let resume = if selection.end == batch.blob().len() {
+                    cursor + total_size
+                } else {
+                    cursor
+                };
+                walk.resume = Some(OffsetCursor::Next {
+                    offset,
+                    position: walk.position + resume as u64,
+                });
+            }
         }
 
         cursor += total_size;
@@ -2038,6 +2173,8 @@ struct ChunkWalk {
     reason = "test code stops at the first broken assumption"
 )]
 mod tests {
+    mod direct;
+
     use super::*;
     use bytes::Bytes;
     use compio::io::AsyncWriteAtExt;
@@ -2100,6 +2237,7 @@ mod tests {
                     },
                     commit_offset: 99,
                     tier: PollTier::Resident {
+                        truncated: false,
                         fragments,
                         last_matching_offset: Some(43),
                         message_count: 2,
@@ -2131,7 +2269,7 @@ mod tests {
 
     /// Write a sealed-segment index file too large to materialize
     /// (`entry_count * IGGY_INDEX_SIZE > SEALED_INDEX_RESIDENT_MAX_BYTES`), so
-    /// `resolve_sealed_start` takes the file-backed lookup path the offset
+    /// `resolve_index_start` takes the file-backed lookup path the offset
     /// cursor memoizes. Entry `i` maps offset `i * 10` to position `i * 100`.
     async fn write_oversized_index(dir: &std::path::Path, start_offset: u64) -> u64 {
         let entry_count =
@@ -2167,7 +2305,9 @@ mod tests {
             remote: None,
             object_prefix: None,
             index_fetches: IndexFetchFence::detached(),
-            next_remote: None,
+            disk_io: DiskIo::Buffered,
+            cache: None,
+            next_segment: None,
             cut: false,
             deadline: None,
             bytes_per_message,
@@ -2259,29 +2399,18 @@ mod tests {
         let file = compio::fs::File::create(directory.path().join("empty.log"))
             .await
             .unwrap();
-        let plan = DiskReadPlan {
-            partition_dir: PartitionDirResolution::NoFiles,
-            remote: None,
-            object_prefix: None,
-            index_fetches: IndexFetchFence::detached(),
-            next_remote: None,
-            cut: false,
-            deadline: None,
-            bytes_per_message: None,
-            widest_batch_bytes: 0,
-            read_settings: ReadPolicy::default(),
-            segments: Vec::new(),
-            start_position: 0,
-            start_index_offset: None,
-            namespace_raw: 0,
-            validate_checksum: true,
-        };
         let mut walk = DiskWalk::starting_at(0, 0);
-        assert!(
-            plan.read_chunk_with_retry(&file, 64, &mut walk)
-                .await
-                .is_none()
-        );
+        assert!(matches!(
+            DiskReadPlan::read_chunk_with_retry(
+                &LocalFile::uncached(DataFile::Buffered(file)),
+                64,
+                &mut walk,
+                None,
+                None
+            )
+            .await,
+            Err(DiskFault::Retryable)
+        ));
         assert_eq!(walk.chunk_reads, 3);
         assert_eq!(walk.requested_bytes, 192);
         assert_eq!(walk.matched, 0);
@@ -2309,7 +2438,7 @@ mod tests {
         let mut walk = DiskWalk::starting_at(0, 0);
         assert!(matches!(
             plan.walk_segment(
-                &SegmentBytes::File(file.clone()),
+                &SegmentBytes::File(LocalFile::uncached(DataFile::Buffered(file.clone())), None),
                 MessageLookup::Offset {
                     offset: 0,
                     count: BATCH_COUNT,
@@ -2317,7 +2446,8 @@ mod tests {
                 },
                 BATCH_COUNT,
                 length as u64 * u64::from(BATCH_COUNT),
-                &mut walk
+                &mut walk,
+                None
             )
             .await,
             SegmentWalk::Done
@@ -2357,7 +2487,10 @@ mod tests {
                 walk.position = 0;
                 assert!(matches!(
                     plan.walk_segment(
-                        &SegmentBytes::File(file.clone()),
+                        &SegmentBytes::File(
+                            LocalFile::uncached(DataFile::Buffered(file.clone())),
+                            None
+                        ),
                         MessageLookup::Offset {
                             offset: 0,
                             count: 2,
@@ -2366,6 +2499,7 @@ mod tests {
                         2,
                         records.len() as u64,
                         &mut walk,
+                        None,
                     )
                     .await,
                     SegmentWalk::Done
@@ -2443,7 +2577,9 @@ mod tests {
             remote: None,
             object_prefix: None,
             index_fetches: IndexFetchFence::detached(),
-            next_remote: None,
+            disk_io: DiskIo::Buffered,
+            cache: None,
+            next_segment: None,
             cut: false,
             deadline: None,
             bytes_per_message: None,
@@ -2460,29 +2596,29 @@ mod tests {
         // First poll pays the on-file lookup and memoizes entry 2's interval
         // [20, 30): offset 25 resolves to entry 2 (offset 20 -> position 200).
         let first = plan
-            .resolve_sealed_start(&segment, offset_query(25), &partition_dir, usize::MAX)
+            .resolve_index_start(&segment, offset_query(25), &partition_dir, usize::MAX)
             .await;
         // The entry offset rides along so the caller can size its first read
         // to cover the run between that entry and the requested offset.
         assert_eq!(first, Ok(Some(IggyIndex::new(20, 3, 200))));
-        let cursor = handle.offset_cursor.get().expect("cursor memoized");
-        assert_eq!(
-            (cursor.offset, cursor.valid_until, cursor.position),
-            (20, 30, 200),
-        );
+        assert!(matches!(
+            handle.offset_cursor.get(),
+            Some(OffsetCursor::Indexed { entry, valid_until: 30 })
+                if entry == IggyIndex::new(20, 3, 200)
+        ));
 
         // Delete the index file: an in-interval re-poll must still resolve
         // (proof the cursor answered with zero index-file reads)...
         std::fs::remove_dir_all(&dir).expect("remove dir");
         let in_interval = plan
-            .resolve_sealed_start(&segment, offset_query(29), &partition_dir, usize::MAX)
+            .resolve_index_start(&segment, offset_query(29), &partition_dir, usize::MAX)
             .await;
         assert_eq!(in_interval, Ok(Some(IggyIndex::new(20, 3, 200))));
 
         // ...while an offset past the interval misses the cursor, reaches for
         // the (now gone) file, and falls back to the byte-0 scan.
         let past_interval = plan
-            .resolve_sealed_start(&segment, offset_query(30), &partition_dir, usize::MAX)
+            .resolve_index_start(&segment, offset_query(30), &partition_dir, usize::MAX)
             .await;
         assert_eq!(past_interval, Ok(None));
     }
@@ -2516,6 +2652,7 @@ mod tests {
                 auto_commit: true,
             },
             tier: PollTier::Resident {
+                truncated: false,
                 fragments: placeholder_fragments(),
                 last_matching_offset: Some(last_selected_offset),
                 message_count: 1,
@@ -2585,10 +2722,7 @@ mod tests {
                         count,
                         ceiling: 9,
                     },
-                    resident_tail: ResidentTailSnapshot {
-                        entries: Vec::new(),
-                        oldest_resident: None,
-                    },
+                    resident_tail: ResidentTailSnapshot::default(),
                     disk: DiskReadPlan {
                         partition_dir: PartitionDirResolution::Resolved(
                             directory.path().display().to_string(),
@@ -2596,7 +2730,9 @@ mod tests {
                         remote: None,
                         object_prefix: None,
                         index_fetches: IndexFetchFence::detached(),
-                        next_remote: None,
+                        disk_io: DiskIo::Buffered,
+                        cache: None,
+                        next_segment: None,
                         cut: false,
                         deadline: None,
                         bytes_per_message: None,
@@ -2679,11 +2815,12 @@ mod tests {
         let mut walk = DiskWalk::starting_at(0, 0);
         walk.max_bytes = 1 << 20;
         plan.walk_segment(
-            &SegmentBytes::File(file.clone()),
+            &SegmentBytes::File(LocalFile::uncached(DataFile::Buffered(file.clone())), None),
             offset_query(0),
             1,
             bytes.len() as u64,
             &mut walk,
+            None,
         )
         .await;
         assert_eq!(walk.matched, 1);
@@ -2723,10 +2860,7 @@ mod tests {
                     count: BATCHES,
                     ceiling: u64::from(BATCHES) - 1,
                 },
-                resident_tail: ResidentTailSnapshot {
-                    entries: Vec::new(),
-                    oldest_resident: None,
-                },
+                resident_tail: ResidentTailSnapshot::default(),
                 disk: DiskReadPlan {
                     partition_dir: PartitionDirResolution::Resolved(
                         directory.path().display().to_string(),
@@ -2734,7 +2868,9 @@ mod tests {
                     remote: None,
                     object_prefix: None,
                     index_fetches: IndexFetchFence::detached(),
-                    next_remote: None,
+                    disk_io: DiskIo::Buffered,
+                    cache: None,
+                    next_segment: None,
                     cut: false,
                     deadline: None,
                     bytes_per_message: None,
@@ -2952,10 +3088,7 @@ mod tests {
                     count,
                     ceiling: u64::MAX,
                 },
-                resident_tail: ResidentTailSnapshot {
-                    entries: Vec::new(),
-                    oldest_resident: None,
-                },
+                resident_tail: ResidentTailSnapshot::default(),
                 disk: DiskReadPlan {
                     partition_dir: PartitionDirResolution::Resolved(
                         directory.display().to_string(),
@@ -2963,7 +3096,9 @@ mod tests {
                     remote: None,
                     object_prefix: None,
                     index_fetches: IndexFetchFence::detached(),
-                    next_remote: None,
+                    disk_io: DiskIo::Buffered,
+                    cache: None,
+                    next_segment: None,
                     cut: false,
                     deadline: None,
                     bytes_per_message: None,
@@ -2998,6 +3133,7 @@ mod tests {
             },
             commit_offset: 0,
             tier: PollTier::Resident {
+                truncated: false,
                 fragments,
                 last_matching_offset: None,
                 message_count: 0,

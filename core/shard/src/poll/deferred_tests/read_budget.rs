@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use server_common::disk_io::DiskIo;
 
 /// Fills the read budget with reservations the size of a fixture read, so
 /// that dropping one makes room for exactly one such read.
@@ -147,7 +148,8 @@ async fn disk_reads_reserve_three_parts_of_their_max_bytes_or_one_chunk() {
         let mut owner = owner(&["first"]).await;
         let per_read = READ_BUDGET_PARTS * part;
         let reads = owner.deferred_polls.config.borrow().max_inflight_bytes / per_read;
-        owner.poll_completions = PollCompletionLane::new(reads + 1, &owner.metrics);
+        owner.poll_completions =
+            PollCompletionLane::new(reads + 1, &owner.metrics, DiskIo::Buffered);
         evict_messages_for_disk_dispatch(&owner, namespace());
         let mut replies = Vec::with_capacity(reads + 1);
         for _ in 0..=reads {
@@ -206,7 +208,7 @@ async fn disk_read_reserves_at_most_max_read_bytes() {
         (ceiling, max_read_bytes),
         (u32::MAX, max_read_bytes),
     ];
-    owner.poll_completions = PollCompletionLane::new(cases.len(), &owner.metrics);
+    owner.poll_completions = PollCompletionLane::new(cases.len(), &owner.metrics, DiskIo::Buffered);
     evict_messages_for_disk_dispatch(&owner, namespace());
     let mut replies = Vec::with_capacity(cases.len());
     for (max_bytes, reserved) in cases {
@@ -239,7 +241,7 @@ async fn disk_read_reserves_at_most_max_read_bytes() {
 #[compio::test]
 async fn refused_large_read_keeps_smaller_reads_behind_it_waiting() {
     let mut owner = owner(&["first"]).await;
-    owner.poll_completions = PollCompletionLane::new(2, &owner.metrics);
+    owner.poll_completions = PollCompletionLane::new(2, &owner.metrics, DiskIo::Buffered);
     evict_messages_for_disk_dispatch(&owner, namespace());
     let config = *owner.deferred_polls.config.borrow();
     // Room for a fixture read, but not for one at `max_read_bytes`.

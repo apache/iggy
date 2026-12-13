@@ -19,7 +19,9 @@ use super::eviction::{KEEP_NOTHING, confirm, evict};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
-use crate::poll_plan::{DiskFault, PollPlan, PollReadResult, PollTier, RemoteFailure};
+use crate::poll_plan::{
+    DiskFault, PollPlan, PollReadResult, PollTier, RemoteFailure, SegmentSource,
+};
 use crate::{
     LIMIT_BLOCKS_MIN, PartitionReadSettings, ReadCache, ReadCacheSettings, RemoteObjects,
     RemoteSegments, SegmentLocation,
@@ -180,16 +182,20 @@ pub(super) fn attach(
     partition.set_remote_segments(Rc::new(RemoteSegments::new(objects, layout())));
 }
 
-/// Like [`attach`], with a cache of the blocks of the `.log` objects that
-/// polls read, and no readahead.
-fn attach_cached(partition: &mut IggyPartition<IggyMessageBus>, objects: Rc<dyn RemoteObjects>) {
-    let cache = ReadCache::new(ReadCacheSettings {
+fn cache_settings() -> ReadCacheSettings {
+    ReadCacheSettings {
         cache_bytes: 1024 * 1024,
         block_bytes: 4096,
         read_ahead: 0,
         read_ahead_fetches: 4,
         read_ahead_fetch_bytes: 1024 * 1024,
-    });
+    }
+}
+
+/// Like [`attach`], with a cache of the blocks of the `.log` objects that
+/// polls read, and no readahead.
+fn attach_cached(partition: &mut IggyPartition<IggyMessageBus>, objects: Rc<dyn RemoteObjects>) {
+    let cache = ReadCache::new(cache_settings());
     let remote = RemoteSegments::new(Rc::clone(&objects), layout()).with_cache(objects, &cache);
     partition.set_remote_segments(Rc::new(remote));
 }
@@ -836,6 +842,42 @@ async fn given_bytes_in_the_read_cache_when_a_failure_of_the_store_is_remembered
         local[0]
     );
     assert_eq!(outage.gets.get(), gets);
+}
+
+#[compio::test]
+async fn given_a_full_read_budget_when_the_poll_deadline_passes_should_return_only_cache_hits() {
+    let (_directory, mut partition, outage, local) = Box::pin(partition_on_outage()).await;
+    let cache = ReadCache::with_demand_limit(cache_settings(), 1);
+    let remote = Rc::new(RemoteSegments::new(outage.clone(), layout()).with_cache(outage, &cache));
+    partition.set_remote_segments(Rc::clone(&remote));
+    assert_eq!(
+        Box::pin(polled(&mut partition, PollingStrategy::offset(0))).await,
+        local[0]
+    );
+    let second = plan(&mut partition, PollingStrategy::offset(SEALED[1]));
+    let PollTier::Disk { disk, .. } = &second.tier else {
+        panic!("expected an evicted segment");
+    };
+    let SegmentSource::Remote(range) = &disk.segments[0].source else {
+        panic!("expected a remote log");
+    };
+    remote.forget_cached(range, 0, 1);
+    let mut pending = Box::pin(remote.read(range, 0, 1, None, None, &PartitionReadSettings::SHARD));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    assert!(cache.take_metrics().block_bytes_in_flight > 0);
+
+    let result = plan(&mut partition, PollingStrategy::offset(0))
+        .with_deadline(Instant::now())
+        .execute()
+        .now_or_never()
+        .expect("a complete cache hit must not wait behind the outstanding fetch");
+    assert!(result.truncated);
+    let (last, bytes) = accepted(&mut partition, result);
+    assert_eq!(last, Some(SEALED[1] - 1));
+    assert!(local[0].1.starts_with(&bytes));
+    assert_eq!(cache.take_metrics().block_misses, 0);
+    pending.await.unwrap();
+    assert_eq!(cache.take_metrics().block_bytes_in_flight, 0);
 }
 
 #[compio::test]

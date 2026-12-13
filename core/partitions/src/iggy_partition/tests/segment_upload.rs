@@ -30,6 +30,7 @@ use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
 };
+use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported};
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -66,6 +67,38 @@ fn flip_last_byte(path: &str) {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(path, bytes).unwrap();
+}
+
+#[compio::test]
+async fn given_direct_io_when_uploading_a_padded_sealed_segment_should_send_only_the_recorded_bytes()
+ {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    partition.set_disk_io(DiskIo::Direct);
+    let next = partition.next_segment_upload().unwrap();
+    let expected = std::fs::read(&next.log_path).unwrap();
+    let file = compio::fs::OpenOptions::new()
+        .write(true)
+        .open(&next.log_path)
+        .await
+        .unwrap();
+    let padded = next.record.size.next_multiple_of(BLOCK_SIZE as u64);
+    assert!(padded > next.record.size);
+    file.set_len(padded).await.unwrap();
+    file.sync_all().await.unwrap();
+    DiskIo::Direct.drop_cached(&file).await.unwrap();
+
+    let store = MemoryStore::new();
+    upload(&store, &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    assert_eq!(object(&store, &log_key).await, expected);
+    let data = DataFile::open(&next.log_path, DiskIo::Direct)
+        .await
+        .unwrap();
+    assert_eq!(data.cached_pages().unwrap(), 0);
 }
 
 #[compio::test]

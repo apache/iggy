@@ -36,7 +36,7 @@ use crate::dispatch::submit::submit_client_request_on_owner;
 use crate::dispatch::{ClientDrain, ConsumerProgress, InFlight, ProgressKeys};
 use crate::namespace::{resolve_partition_namespace, resolve_partition_request_namespace};
 use crate::reply_frame::{
-    build_consumer_offset_body, build_polled_messages_reply, current_metadata_commit,
+    PollRecords, build_consumer_offset_body, build_polled_messages_reply, current_metadata_commit,
 };
 use crate::shell::{ShellBus, ShellShard};
 use crate::wire::request_body;
@@ -1183,6 +1183,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1192,7 +1193,10 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            PollRecords {
+                fragments,
+                empty_permit,
+            },
             encryptor.as_deref(),
         ),
         Some(PartitionReadReply::Rejected(error)) => Err(error),
@@ -1300,6 +1304,7 @@ where
         Some(PartitionReadReply::Poll {
             context,
             fragments,
+            empty_permit,
             current_offset,
             encryptor,
             ..
@@ -1309,7 +1314,10 @@ where
             partition_id,
             current_offset,
             context,
-            fragments,
+            PollRecords {
+                fragments,
+                empty_permit,
+            },
             encryptor.as_deref(),
         )
         .map_err(|error| {

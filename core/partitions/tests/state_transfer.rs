@@ -32,10 +32,13 @@ async fn given_segment_read_error_when_loading_artifact_should_classify_the_os_e
         checksum: 0,
     };
 
-    let error =
-        load_verified_segment_artifact(directory.path().to_str().expect("UTF-8 path"), &entry)
-            .await
-            .expect_err("a directory holds no segment bytes");
+    let error = load_verified_segment_artifact(
+        directory.path().to_str().expect("UTF-8 path"),
+        &entry,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .expect_err("a directory holds no segment bytes");
 
     assert!(
         matches!(&error, SegmentLoadError::Stale(source) if source.raw_os_error().is_some()),

@@ -109,6 +109,9 @@ where
             let quiet_until = partitions
                 .sent_report(namespace)
                 .and_then(|(partition, sent)| {
+                    if let Some(window) = partition.log.journal().inner.take_window_metrics() {
+                        self.metrics.record_poll_window(&window);
+                    }
                     self.pace_placing_primary(*namespace, partition);
                     self.note_fresh_proofs(*namespace, partition);
                     self.stage_manifest_pass(*namespace, partition, manifest_now);

@@ -18,16 +18,18 @@
 use super::{IggyPartition, PendingConsumerOffsetCommit, walked_segments};
 use crate::journal::MessageLookup;
 use crate::poll_plan::{
-    DiskReadPlan, DiskSegment, PeerSegmentRun, PollContext, PollPlan, PollTier,
+    DiskReadPlan, DiskSegment, PeerSegmentRun, PollContext, PollPlan, PollTier, REPLY_TARGET,
     ResidentTailSnapshot, SegmentSource,
 };
+use crate::remote_blocks::LocalSegment;
 use crate::remote_segments::RemoteRange;
 use crate::segment::{Segment, SegmentLocation};
-use crate::{Partition, PollQueryResult, PollingArgs, PollingConsumer};
+use crate::{Partition, PollingArgs, PollingConsumer};
 use iggy_common::PollingKind;
 use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -95,15 +97,28 @@ where
     /// cache goes, and what its GETs in flight fetch is not kept.
     pub(crate) fn forget_reads(&self) {
         self.read_policy.end();
+        let prefix = self
+            .read_prefix()
+            .unwrap_or_else(|| crate::object_prefix(self.namespace(), self.created_revision()));
+        if let Some(cache) = self.log.read_cache() {
+            cache.forget_partition(prefix);
+        }
         if let Some(remote) = &self.remote_segments {
-            let prefix = self
-                .read_prefix()
-                .unwrap_or_else(|| crate::object_prefix(self.namespace(), self.created_revision()));
             remote.forget_reader(prefix);
             if let Some(copy) = &self.peer_copy {
                 copy.remote().forget_reader(prefix);
             }
         }
+    }
+
+    /// Stop outstanding reads from repopulating the replaced partition's
+    /// cache, even when the new files use the same paths and offsets.
+    pub(crate) fn invalidate_segment_reads(&mut self) {
+        let settings = self.read_policy.current();
+        self.forget_reads();
+        self.read_policy = crate::remote_segments::ReadPolicy::default();
+        self.read_policy.set(&settings);
+        self.log.invalidate_sealed_read_state();
     }
 
     /// [`Self::build_poll_plan_within`] whose reads of the store use the
@@ -166,6 +181,8 @@ where
                 let start_offset = match kind {
                     PollingKind::Offset => args.value,
                     PollingKind::First => 0,
+                    // A reader resolves Last to the first returned offset.
+                    // A short reply must keep the start of the requested run.
                     PollingKind::Last => commit_offset.saturating_sub(u64::from(args.count) - 1),
                     PollingKind::Next => self
                         .get_consumer_offset(consumer)
@@ -211,45 +228,56 @@ where
             };
         }
 
-        let serve_journal_first = match query {
-            MessageLookup::Offset { offset, .. } => self
-                .log
-                .journal()
-                .inner
-                .oldest_resident_offset()
-                .is_some_and(|oldest| offset >= oldest),
-            MessageLookup::Timestamp { .. } => !self.has_persisted_segment_bytes(),
-        };
-
-        if serve_journal_first {
-            let tier = match self.journal_get_sync(&query) {
-                Some((fragments, last_matching_offset, message_count)) => PollTier::Resident {
-                    fragments,
-                    last_matching_offset,
-                    message_count,
-                },
-                None => PollTier::Empty,
-            };
-            return PollPlan {
-                commit_offset,
-                context,
-                tier,
-            };
-        }
-
-        let tier = self.disk_poll_tier(
-            &mut context,
-            query,
-            args.count,
-            validate_checksum,
-            byte_budget,
-            read_settings,
-        );
+        let tier = self
+            .resident_poll_tier(query, byte_budget)
+            .unwrap_or_else(|| {
+                self.disk_poll_tier(
+                    &mut context,
+                    query,
+                    args.count,
+                    validate_checksum,
+                    byte_budget,
+                    read_settings,
+                )
+            });
         PollPlan {
             commit_offset,
             context,
             tier,
         }
+    }
+
+    fn resident_poll_tier(&self, query: MessageLookup, byte_budget: usize) -> Option<PollTier> {
+        let journal = &self.log.journal().inner;
+        let serve_journal_first = match query {
+            MessageLookup::Offset { offset, .. } => {
+                let hit = journal
+                    .window_floor()
+                    .is_some_and(|oldest| offset >= oldest);
+                if !hit && self.disk_io() == DiskIo::Direct {
+                    journal.note_poll_below_floor();
+                }
+                hit
+            }
+            MessageLookup::Timestamp { .. } => !self.has_persisted_segment_bytes(),
+        };
+
+        if !serve_journal_first {
+            return None;
+        }
+        Some(
+            match journal.get_sync(&query, byte_budget.min(REPLY_TARGET)) {
+                Some(((fragments, last_matching_offset, message_count), truncated)) => {
+                    PollTier::Resident {
+                        fragments,
+                        last_matching_offset,
+                        message_count,
+                        truncated,
+                    }
+                }
+                None => PollTier::Empty,
+            },
+        )
     }
 
     /// The admission inputs of a poll by `consumer`. A group poll also gets
@@ -345,18 +373,20 @@ where
             }),
             _ => None,
         };
-        let segments = self.log.segments()[start_segment..start_segment + walked]
-            .iter()
-            .zip(self.log.sealed_read_state()[start_segment..].iter())
-            .map(|(segment, read_state)| DiskSegment {
+        let snapshot = |slot: usize| {
+            let segment = &self.log.segments()[slot];
+            DiskSegment {
                 start_offset: segment.start_offset,
                 persisted: segment.size.as_bytes_u64(),
-                read_state: Rc::clone(read_state),
+                read_state: Rc::clone(&self.log.sealed_read_state()[slot]),
                 sealed: segment.sealed,
                 source: remote_range(segment).map_or(SegmentSource::Local, SegmentSource::Remote),
-            })
+            }
+        };
+        let segments = (start_segment..start_segment + walked)
+            .map(snapshot)
             .collect();
-        let next_remote = self
+        let next_segment = self
             .log
             .segments()
             .get(start_segment + walked)
@@ -367,14 +397,22 @@ where
                         .is_some_and(|copy| copy.holds(next.start_offset, next.end_offset))
                 }) && (remote.is_some() || self.peer_copy.is_none())
             })
-            .and_then(remote_range);
+            .filter(|next| {
+                next.location == SegmentLocation::Remote || self.disk_io() == DiskIo::Direct
+            })
+            .map(|_| snapshot(start_segment + walked));
         let disk = DiskReadPlan {
+            disk_io: self.disk_io(),
+            cache: self.log.read_cache(),
             partition_dir: self.partition_dir_resolution(),
             remote: remote.or_else(|| self.remote_segments.clone()),
-            object_prefix,
+            object_prefix: object_prefix.or_else(|| {
+                (self.disk_io() == DiskIo::Direct)
+                    .then(|| crate::object_prefix(self.namespace(), self.created_revision()))
+            }),
             index_fetches: self.index_fetches.fence(),
             segments,
-            next_remote,
+            next_segment,
             cut,
             deadline: None,
             start_position,
@@ -389,7 +427,7 @@ where
         // borrow) so the straddle splice runs off-task on owned data with no
         // partition reference. Point-in-time, so immune to a concurrent commit
         // evicting the run just past the disk match.
-        let resident_tail = self.resident_tail_snapshot();
+        let resident_tail = self.resident_tail_snapshot(query, byte_budget, start_segment, walked);
         PollTier::Disk {
             disk,
             query,
@@ -419,19 +457,20 @@ where
         }
     }
 
-    /// Synchronous in-memory journal poll, for the resident tier. Never awaits
-    /// (see [`PartitionJournal::get_sync`](crate::journal::PartitionJournal::get_sync)), so it is
-    /// safe under a partition borrow.
-    pub(crate) fn journal_get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
-        self.log.journal().inner.get_sync(query)
-    }
-
     /// The first offset a poll may read: past the trim point of the
     /// long-term log on a partition that keeps one, the first offset
     /// otherwise.
     fn first_retained_offset(&self) -> u64 {
         if !self.keeps_long_term_log() {
-            return 0;
+            // A deleted segment can still have bodies in the repair ring.
+            return if self.disk_io() == DiskIo::Direct {
+                self.log
+                    .segments()
+                    .first()
+                    .map_or(0, |segment| segment.start_offset)
+            } else {
+                0
+            };
         }
         self.long_term_trim_point()
             .map_or(0, |trim_point| trim_point.saturating_add(1))
@@ -521,10 +560,16 @@ where
             .log
             .segments()
             .iter()
-            .filter(|segment| {
+            .zip(self.log.sealed_read_state())
+            .filter(|(segment, _)| {
                 segment.location == SegmentLocation::Local && segment.size.as_bytes_u64() > 0
             })
-            .map(|segment| crate::placed_read::PlacedSegment {
+            .map(|(segment, state)| crate::placed_read::PlacedSegment {
+                local: LocalSegment::new(
+                    state.identity.get(),
+                    segment.size.as_bytes_u64(),
+                    segment.sealed,
+                ),
                 start_offset: segment.start_offset,
                 end_offset: segment.end_offset,
                 max_timestamp: segment.max_timestamp,
@@ -532,10 +577,18 @@ where
                 holds_placed: segment.holds_placed,
             })
             .collect();
+        let (resident, resident_limited) = self
+            .log
+            .journal()
+            .inner
+            .resident_message_snapshot(query.filter(|_| self.disk_io() == DiskIo::Direct));
         crate::placed_read::PlacedReadPlan {
+            cache: self.log.read_cache(),
+            disk_io: self.disk_io(),
             partition_dir: self.partition_dir_resolution(),
             segments,
-            resident: self.log.journal().inner.resident_message_entries(),
+            resident,
+            resident_limited,
             remote: self.remote_segments.clone(),
             deadline: None,
             prefix: crate::object_prefix(self.namespace(), self.created_revision()),
@@ -550,11 +603,79 @@ where
     /// message entry clones) for the disk-tier straddle continuation. Taken
     /// synchronously under the partition borrow so the splice runs off-task on
     /// owned data; see [`ResidentTailSnapshot`].
-    fn resident_tail_snapshot(&self) -> ResidentTailSnapshot {
+    fn resident_tail_snapshot(
+        &self,
+        query: MessageLookup,
+        byte_budget: usize,
+        start: usize,
+        walked: usize,
+    ) -> ResidentTailSnapshot {
         let journal = &self.log.journal().inner;
-        ResidentTailSnapshot {
-            oldest_resident: journal.oldest_resident_offset(),
-            entries: journal.resident_message_entries(),
+        if self.disk_io() == DiskIo::Buffered {
+            return ResidentTailSnapshot {
+                continuation_offset: journal.oldest_resident_offset(),
+                entries: journal.resident_message_entries(),
+                ..ResidentTailSnapshot::default()
+            };
         }
+        let segments = &self.log.segments()[start..start + walked];
+        let handover = if matches!(query, MessageLookup::Offset { .. }) {
+            journal.window_position().filter(|position| {
+                segments.iter().any(|segment| {
+                    segment.start_offset == position.segment_start
+                        && position.position < segment.size.as_bytes_u64()
+                })
+            })
+        } else {
+            None
+        };
+        let budget = byte_budget.min(REPLY_TARGET);
+        let capture = |position: Option<crate::BodyPosition>| {
+            if position.is_none() && start + walked < self.log.segments().len() {
+                return None;
+            }
+            let mut remaining = query.count();
+            if let MessageLookup::Offset { offset, .. } = query {
+                let floor = if position.is_some() {
+                    journal.window_floor()
+                } else {
+                    journal.oldest_resident_offset()
+                }?;
+                // Linked segments may skip offsets. Count only the messages
+                // in the segments the disk walk visits before the handover.
+                for segment in segments
+                    .iter()
+                    .filter(|segment| segment.size.as_bytes_u64() > 0)
+                {
+                    let end = segment.end_offset.saturating_add(1).min(floor);
+                    let messages = end.saturating_sub(offset.max(segment.start_offset));
+                    remaining =
+                        remaining.saturating_sub(u32::try_from(messages).unwrap_or(u32::MAX));
+                }
+            }
+            if position.is_some()
+                && journal.window_exceeds_budget(remaining, query.ceiling(), budget)
+            {
+                return None;
+            }
+            let snapshot = journal.window_snapshot(query, position, remaining, budget);
+            (snapshot.window_position.is_none() || !snapshot.limited).then_some(snapshot)
+        };
+        // If the flushed prefix pins too much, serve it from disk and
+        // reserve the snapshot for messages that have no segment copy.
+        let Some(mut snapshot) = handover.and_then(|position| capture(Some(position))) else {
+            return capture(None).unwrap_or_default();
+        };
+        // A linked segment can start above the next offset. Its predecessor
+        // proves how far the disk walk must get before crossing that gap.
+        if let Some(position) = snapshot.window_position
+            && position.position == 0
+            && let Some(previous) = segments.iter().rev().find(|segment| {
+                segment.start_offset < position.segment_start && segment.size.as_bytes_u64() > 0
+            })
+        {
+            snapshot.continuation_offset = Some(previous.end_offset.saturating_add(1));
+        }
+        snapshot
     }
 }

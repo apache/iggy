@@ -287,7 +287,7 @@ async fn read_crossing_readiness_deadline_finishes_within_request_budget() {
         owner.service_deferred_polls().await;
         pending(&replies);
         owner.bus.now.set(completed_at);
-        completion.complete(result);
+        completion.complete(result).await;
         let completion = owner.poll_completions.try_recv().unwrap();
         owner.on_poll_completed(*completion).await;
         if completed_at < REQUEST_DEADLINE {

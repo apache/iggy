@@ -28,6 +28,7 @@ use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
 use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use server_common::{DISK_USAGE, DiskCharge, unreserved_bytes};
 
+use super::direct::Tail;
 use super::{
     JournalState, PartitionPrepareJournal, SegmentReference, StoredPrepare, encode_record_into,
     invalid, segment_path,
@@ -125,6 +126,7 @@ pub(super) struct SegmentState {
 /// reservation `reserved_end` is 0, so all its writes take new space.
 pub(super) struct SegmentFile<F> {
     file: F,
+    tail: Tail,
     reserved_end: u64,
     write_back: WriteBackCursor,
 }
@@ -133,6 +135,7 @@ impl<F> SegmentFile<F> {
     fn new(file: F, reserved_end: u64) -> Self {
         Self {
             file,
+            tail: Tail::default(),
             reserved_end,
             write_back: WriteBackCursor::default(),
         }
@@ -334,7 +337,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let path = self
             .segment_directory()?
             .join(format!("{start_offset:020}.log"));
-        let file = self.storage.open(&path, OpenMode::Read).await?;
+        let file = self.storage.open_data(&path, OpenMode::Read).await?;
         let header = file.read(0, BATCH_HEADER_SIZE).await?;
         if header.len() != BATCH_HEADER_SIZE {
             return Err(invalid("segment is shorter than its first batch header"));
@@ -373,6 +376,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if next_offset == segments.tail.position.next_offset {
             return Ok(());
         }
+        let previous = segments.tail;
         segments.reset_position(
             SegmentPosition {
                 start_offset: next_offset,
@@ -387,6 +391,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             ..self.state
         };
         self.poisoned = true;
+        self.seal_direct_segment(previous.key(), previous.position.length)
+            .await?;
         self.unlink_passed_tail_name(next_offset, false).await?;
         self.open_segment_file(
             segments.tail.generation,
@@ -486,7 +492,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let public = self
             .segment_directory()?
             .join(format!("{:020}.log", initial.start_offset));
-        match self.storage.open(&public, OpenMode::Read).await {
+        match self.storage.open_data(&public, OpenMode::Read).await {
             Ok(file) if file.length().await? != initial.length => {
                 return Err(invalid(
                     "installed segment size differs from its checkpoint",
@@ -530,7 +536,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             } else {
                 None
             };
-            Some((prepare, reference))
+            Some((prepare, header.operation, reference))
         } else {
             None
         };
@@ -611,7 +617,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             };
             let mut file = self
                 .storage
-                .open(&reference.path(&self.directory), OpenMode::Create)
+                .open_data(&reference.path(&self.directory), OpenMode::Create)
                 .await?;
             let charge = DISK_USAGE.charge((prepare.len() - size_of::<PrepareHeader>()) as u64);
             file.write_frozen(0, prepare.slice(size_of::<PrepareHeader>()..))
@@ -664,18 +670,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &mut self,
         prepares: &[Frozen<4096>],
         records: &[(u64, StoredPrepare, usize)],
+        reserved: Option<SegmentState>,
     ) -> io::Result<()> {
-        if self.state.segment_storage.is_none() {
+        let (Some(previous), Some(reserved)) = (self.state.segment_storage, reserved) else {
             return Ok(());
-        }
+        };
+        let mut key = previous.tail.key();
+        let mut length = previous.tail.position.length;
         let mut bodies = records
             .iter()
             .filter_map(|(_, record, index)| record.reference.map(|reference| (reference, *index)))
             .peekable();
-        if bodies.peek().is_none() {
-            return Ok(());
-        }
         while let Some((first, index)) = bodies.next() {
+            let next = (first.generation, first.start_offset);
+            if next != key {
+                self.seal_direct_segment(key, length).await?;
+                key = next;
+            }
             let mut buffers = Vec::with_capacity(records.len().min(IOV_MAX));
             buffers.push(prepares[index].slice(size_of::<PrepareHeader>()..));
             let mut end = first.position + first.length;
@@ -693,8 +704,34 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 buffers.push(prepares[next_index].slice(size_of::<PrepareHeader>()..));
                 let _: Option<(SegmentReference, usize)> = bodies.next();
             }
-            let (_charge, file) = self.charged_segment_writing_file(first, end).await?;
-            file.write_frozen_vectored(first.position, buffers).await?;
+            let (_charge, segment) = self.charged_segment_writing_file(first, end).await?;
+            if segment.file.is_direct() {
+                segment
+                    .tail
+                    .append(&mut segment.file, first.position, &buffers)
+                    .await?;
+            } else {
+                segment
+                    .file
+                    .write_frozen_vectored(first.position, buffers)
+                    .await?;
+            }
+            length = end;
+        }
+        // A RollSegment record can leave the new tail empty. Its predecessor
+        // still needs an exact durable length before the WAL names that tail.
+        if key != reserved.tail.key() {
+            self.seal_direct_segment(key, length).await?;
+        }
+        Ok(())
+    }
+
+    async fn seal_direct_segment(&mut self, key: (u64, u64), length: u64) -> io::Result<()> {
+        if let Some(segment) = self.segment_files.get_mut(&key)
+            && segment.file.is_direct()
+            && length != 0
+        {
+            segment.tail.seal(&segment.file, length).await?;
         }
         Ok(())
     }
@@ -705,12 +742,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         prepare: &Frozen<4096>,
     ) -> io::Result<()> {
         let end = reference.position + (prepare.len() - size_of::<PrepareHeader>()) as u64;
-        let (_charge, file) = self.charged_segment_writing_file(reference, end).await?;
-        file.write_frozen(
-            reference.position,
-            prepare.slice(size_of::<PrepareHeader>()..),
-        )
-        .await?;
+        let (_charge, segment) = self.charged_segment_writing_file(reference, end).await?;
+        segment.tail = Tail::default();
+        segment
+            .file
+            .write_frozen(
+                reference.position,
+                prepare.slice(size_of::<PrepareHeader>()..),
+            )
+            .await?;
         Ok(())
     }
 
@@ -721,7 +761,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &mut self,
         reference: SegmentReference,
         end: u64,
-    ) -> io::Result<(DiskCharge<'static>, &mut S::File)> {
+    ) -> io::Result<(DiskCharge<'static>, &mut SegmentFile<S::File>)> {
         let preallocate_size = self
             .state
             .segment_storage
@@ -744,7 +784,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             end,
             segment.reserved_end,
         ));
-        Ok((charge, &mut segment.file))
+        Ok((charge, segment))
     }
 
     /// Returns whether a write-back started.
@@ -777,7 +817,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// barrier and clear both flags once the pair has completed.
     pub(super) async fn segment_barrier(&self) -> io::Result<()> {
         if self.segment_files_dirty {
-            for SegmentFile { file, .. } in self.segment_files.values() {
+            for SegmentFile { file, tail, .. } in self.segment_files.values() {
+                // A direct seal already synced the bytes and the exact length.
+                if tail.is_sealed() {
+                    continue;
+                }
                 // Keep the writing handle: reopening after an errseq writeback error
                 // could turn a failed body barrier into a successful acknowledgment.
                 file.sync().await?;
@@ -807,7 +851,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// in the cache, clean and unwritten, and that sync succeeds over them. So
     /// every kept record and body is written again, the bytes this open
     /// verified at the positions it found them, and the sync covers writes of
-    /// its own. A crash on the way leaves every file as it was.
+    /// its own.
     pub(super) async fn sync_kept_tail(&mut self, published_length: u64) -> io::Result<()> {
         for index in 0..self.recovered_prepares.len() {
             let prepare = &self.recovered_prepares[index];
@@ -835,17 +879,48 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     None,
                 )
                 .await?;
-                self.segment_files
+                let segment = self
+                    .segment_files
                     .get_mut(&(reference.generation, reference.start_offset))
-                    .ok_or_else(|| invalid("kept segment handle is absent"))?
-                    .file
-                    .write(reference.position, body)
-                    .await?;
+                    .ok_or_else(|| invalid("kept segment handle is absent"))?;
+                segment.file.write(reference.position, body).await?;
                 self.segment_files_dirty = true;
                 // The names of a segment the kept records rolled into.
                 self.segment_links_dirty = true;
             }
             self.file.write_aligned(entry.position, record).await?;
+        }
+        // A crash between an aligned rewrite and its truncate leaves padding
+        // even on sealed files. The last verified reference gives each end.
+        // recover_segment_files already cut the active tail.
+        let mut checked = self
+            .state
+            .segment_storage
+            .map(|segments| segments.tail.key());
+        for reference in self
+            .entries
+            .values()
+            .rev()
+            .take_while(|entry| entry.position >= published_length)
+            .filter_map(|entry| entry.reference)
+        {
+            let key = (reference.generation, reference.start_offset);
+            if checked == Some(key) {
+                continue;
+            }
+            checked = Some(key);
+            let segment = self
+                .segment_files
+                .get(&key)
+                .ok_or_else(|| invalid("kept segment handle is absent"))?;
+            let end = reference.position + reference.length;
+            let length = segment.file.length().await?;
+            if length < end {
+                return Err(invalid("rewritten segment lost verified bytes"));
+            }
+            if length > end {
+                segment.file.truncate(end).await?;
+            }
         }
         self.sync().await
     }
@@ -983,14 +1058,24 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 ));
             }
             if length > cursor.position.length {
-                tracing::warn!(
-                    group = self.state.group,
-                    incarnation = self.state.incarnation,
-                    start_offset = cursor.position.start_offset,
-                    durable_bytes = cursor.position.length,
-                    discarded_bytes = length - cursor.position.length,
-                    "discarding unpublished segment bytes beyond the durable WAL frontier"
-                );
+                if segment.file.is_direct()
+                    && length - cursor.position.length < super::PARTITION_WAL_BLOCK_SIZE as u64
+                {
+                    tracing::debug!(
+                        group = self.state.group,
+                        discarded_bytes = length - cursor.position.length,
+                        "cutting segment tail padding"
+                    );
+                } else {
+                    tracing::warn!(
+                        group = self.state.group,
+                        incarnation = self.state.incarnation,
+                        start_offset = cursor.position.start_offset,
+                        durable_bytes = cursor.position.length,
+                        discarded_bytes = length - cursor.position.length,
+                        "discarding unpublished segment bytes beyond the durable WAL frontier"
+                    );
+                }
                 segment.file.truncate(cursor.position.length).await?;
                 self.segment_files_dirty = true;
             }
@@ -1118,7 +1203,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let key = (cursor.generation, cursor.position.start_offset);
         if !self.segment_files.contains_key(&key) {
             let path = cursor.path(&self.directory);
-            match self.storage.open(&path, OpenMode::ReadWrite).await {
+            match self.storage.open_data(&path, OpenMode::ReadWrite).await {
                 Ok(file) => {
                     let _: Option<SegmentFile<S::File>> =
                         self.segment_files.insert(key, SegmentFile::new(file, 0));
@@ -1140,6 +1225,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment lost durably published bytes"));
         }
         segment.file.truncate(cursor.position.length).await?;
+        segment.tail = Tail::default();
         segment.write_back.truncate(cursor.position.length);
         // Truncating frees the reservation past the new length, reserved
         // blocks included, so what it covered no longer holds.
@@ -1167,7 +1253,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         let retained = segment_path(&self.directory, generation, start_offset);
         if self.storage.exists(&retained).await? {
-            let file = self.storage.open(&retained, OpenMode::ReadWrite).await?;
+            let file = self
+                .storage
+                .open_data(&retained, OpenMode::ReadWrite)
+                .await?;
             // Nothing recorded survives a reopen, and only the file can tell.
             let reserved_end = match preallocate_size {
                 Some(size) => file.preallocate(&retained, size).await,
@@ -1184,7 +1273,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             && self.storage.exists(&public).await?
             && self
                 .storage
-                .open(&public, OpenMode::Read)
+                .open_data(&public, OpenMode::Read)
                 .await?
                 .length()
                 .await?
@@ -1201,7 +1290,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         } else {
             OpenMode::ReadWrite
         };
-        let file = self.storage.open(&public, mode).await?;
+        let file = self.storage.open_data(&public, mode).await?;
         self.storage.hard_link(&public, &retained).await?;
         // A tail opened with bytes already in it, as `enable_segment_storage`
         // opens one, is reserved too, so its writes are not charged again.
@@ -1883,7 +1972,7 @@ mod tests {
             &directory.path().join("prepares-7"),
             42,
             7,
-            DiskStorage,
+            DiskStorage::default(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: true,

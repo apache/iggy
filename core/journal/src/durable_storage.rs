@@ -25,6 +25,7 @@ use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::{Stream, stream};
+use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, covering_extent};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::{run_blocking, truncate_file};
 use server_common::iobuf::{Frozen, Owned};
@@ -77,6 +78,26 @@ pub struct StorageEntry {
 pub trait DurableStorage {
     /// Handle of one file this storage opened.
     type File: DurableFile;
+
+    /// Open a segment body or partition WAL. Other files use [`Self::open`].
+    ///
+    /// # Errors
+    /// Returns any error opening the file in the configured mode.
+    fn open_data(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+    ) -> impl Future<Output = io::Result<Self::File>> {
+        self.open(path, mode)
+    }
+
+    /// View used to recover cached data before a switch to direct I/O.
+    fn buffered_recovery(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     /// Process-local identity for exclusive writer ownership.
     ///
@@ -156,6 +177,27 @@ pub trait DurableStorage {
 /// An open file of a [`DurableStorage`]. Writes become durable only through
 /// [`Self::sync`].
 pub trait DurableFile {
+    /// Return the number of cached pages at seal.
+    ///
+    /// # Errors
+    /// Returns an error if the filesystem cannot report residency.
+    fn cached_pages(&self) -> io::Result<u64> {
+        Ok(0)
+    }
+
+    /// Hand off a synchronized inode from buffered recovery to direct I/O.
+    ///
+    /// # Errors
+    /// Fails if cached pages remain.
+    fn evict_after_sync(&self) -> impl Future<Output = io::Result<()>> {
+        async { Ok(()) }
+    }
+
+    /// Direct handles require block-aligned operations and can return a short final block.
+    fn is_direct(&self) -> bool {
+        false
+    }
+
     /// Best-effort reservation that must not change bytes or logical length.
     /// Backends without physical allocation may ignore this hint. Returns how
     /// much of the file the reservation covers, 0 when it reserved nothing.
@@ -225,7 +267,7 @@ pub trait DurableFile {
         async move { self.write(offset, bytes.as_slice().to_vec()).await }
     }
     /// # Errors
-    /// Returns an error if the requested range cannot be read completely.
+    /// Returns a read error. A direct read can return a short final block at EOF.
     fn read_aligned(
         &self,
         offset: u64,
@@ -250,9 +292,19 @@ pub trait DurableFile {
     /// # Errors
     /// Returns the underlying filesystem error.
     fn length(&self) -> impl Future<Output = io::Result<u64>>;
+    /// Direct handles synchronize the new length and prior data before returning.
+    ///
     /// # Errors
     /// Returns the underlying filesystem error.
     fn truncate(&self, length: u64) -> impl Future<Output = io::Result<()>>;
+    /// Trim a direct segment at roll. A clean page left behind is harmless
+    /// because no later append targets the sealed file.
+    ///
+    /// # Errors
+    /// Fails if the trim or its durability barrier fails.
+    fn truncate_sealed(&self, length: u64) -> impl Future<Output = io::Result<()>> {
+        self.truncate(length)
+    }
     /// # Errors
     /// Returns an error unless prior writes and the file length are durable.
     fn sync(&self) -> impl Future<Output = io::Result<()>>;
@@ -260,10 +312,24 @@ pub trait DurableFile {
 
 /// [`DurableStorage`] on the local filesystem through compio.
 #[derive(Clone, Copy, Default)]
-pub struct DiskStorage;
+pub struct DiskStorage {
+    disk_io: DiskIo,
+}
+
+impl DiskStorage {
+    /// Select the mode for data files only.
+    #[must_use]
+    pub const fn new(disk_io: DiskIo) -> Self {
+        Self { disk_io }
+    }
+}
 
 impl DurableStorage for DiskStorage {
-    type File = File;
+    type File = DataFile;
+
+    fn buffered_recovery(&self) -> Option<Self> {
+        (self.disk_io == DiskIo::Direct).then(Self::default)
+    }
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<std::path::PathBuf>> {
         let absolute = if path.is_absolute() {
@@ -286,7 +352,11 @@ impl DurableStorage for DiskStorage {
         Ok(Some(normalized))
     }
 
-    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
+    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
+        Self::default().open_data(path, mode).await
+    }
+
+    async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
         let mut options = OpenOptions::new();
         let _: &mut OpenOptions = options
             .read(mode != OpenMode::CreateWriteOnly)
@@ -299,7 +369,7 @@ impl DurableStorage for DiskStorage {
                 .create(true)
                 .truncate(matches!(mode, OpenMode::Create | OpenMode::CreateWriteOnly));
         }
-        let opened = options.open(path).await;
+        let opened = DataFile::open_with(path, options, self.disk_io).await;
         // A failed read fails only its own request. See `NoteDescriptorExhaustion`.
         // A caller that opens read-only to sync notes the result itself.
         if mode == OpenMode::Read {
@@ -445,6 +515,161 @@ impl DurableStorage for DiskStorage {
     }
 }
 
+impl DurableFile for DataFile {
+    fn cached_pages(&self) -> io::Result<u64> {
+        self.cached_pages()
+    }
+
+    async fn evict_after_sync(&self) -> io::Result<()> {
+        match self {
+            Self::Buffered(file) => DiskIo::Direct.drop_cached(file).await,
+            Self::Direct(_) => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+
+    async fn preallocate(&self, path: &Path, length: u64) -> u64 {
+        match self {
+            Self::Buffered(file) => file.preallocate(path, length).await,
+            Self::Direct(file) => file.preallocate(path, length).await,
+        }
+    }
+
+    fn start_write_back(&self, range: Range<u64>) -> bool {
+        matches!(self, Self::Buffered(file) if file.start_write_back(range))
+    }
+
+    fn drop_cached(&self, range: Range<u64>) {
+        if let Self::Buffered(file) = self {
+            file.drop_cached(range);
+        }
+    }
+
+    fn read_ahead(&self, range: Range<u64>) {
+        if let Self::Buffered(file) = self {
+            file.read_ahead(range);
+        }
+    }
+
+    async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.read_vec(offset, length).await
+    }
+
+    async fn write(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Buffered(file) => file.write(offset, bytes).await,
+            Self::Direct(_) => write_positioned(self, offset, &bytes).await,
+        }
+    }
+
+    async fn write_frozen(&mut self, offset: u64, bytes: Frozen<4096>) -> io::Result<()> {
+        match self {
+            Self::Buffered(file) => file.write_frozen(offset, bytes).await,
+            Self::Direct(_) => write_positioned(self, offset, bytes.as_slice()).await,
+        }
+    }
+
+    async fn write_frozen_vectored(
+        &mut self,
+        offset: u64,
+        buffers: Vec<Frozen<4096>>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Buffered(file) => file.write_frozen_vectored(offset, buffers).await,
+            Self::Direct(_) => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    async fn write_aligned(&mut self, offset: u64, bytes: Owned<4096>) -> io::Result<()> {
+        match self {
+            Self::Buffered(file) => file.write_aligned(offset, bytes).await,
+            Self::Direct(file) => file.write_aligned(offset, bytes).await,
+        }
+    }
+
+    async fn read_aligned(&self, offset: u64, length: usize) -> io::Result<Owned<4096>> {
+        self.read_aligned(offset, length).await
+    }
+
+    async fn read_aligned_tail(
+        &self,
+        offset: u64,
+        mut bytes: Owned<4096>,
+        start: usize,
+    ) -> io::Result<Owned<4096>> {
+        if let Self::Buffered(file) = self {
+            return file.read_aligned_tail(offset, bytes, start).await;
+        }
+        let tail = self
+            .read_range(offset, bytes.as_slice().len() - start)
+            .await?;
+        bytes.as_mut_slice()[start..].copy_from_slice(tail.as_slice());
+        Ok(bytes)
+    }
+
+    async fn length(&self) -> io::Result<u64> {
+        self.length().await
+    }
+
+    async fn truncate(&self, length: u64) -> io::Result<()> {
+        self.truncate(length).await
+    }
+
+    async fn truncate_sealed(&self, length: u64) -> io::Result<()> {
+        match self {
+            Self::Direct(file) => file.truncate_sealed(length).await,
+            Self::Buffered(_) => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    async fn sync(&self) -> io::Result<()> {
+        self.sync().await
+    }
+}
+
+/// Rewriting a kept body may share both boundary blocks with other prepares.
+/// Only a live append may leave padding beyond the logical end.
+///
+/// # Errors
+/// Reject short reads of existing bytes and propagate write or truncate failures.
+pub async fn write_positioned<F: DurableFile>(
+    file: &mut F,
+    offset: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let (start, skip, length) = covering_extent(offset, bytes.len())?;
+    let old_len = file.length().await?;
+    let write_end = offset + bytes.len() as u64;
+    let mut extent = Owned::zeroed(length);
+    // Only the two boundary blocks can hold bytes outside the rewrite.
+    let first = (skip != 0 && start < old_len).then_some(0);
+    let last = (write_end < old_len && skip + bytes.len() < length)
+        .then_some(length - BLOCK_SIZE)
+        .filter(|&position| first != Some(position));
+    for position in first.into_iter().chain(last) {
+        let block = start + position as u64;
+        let existing = file.read_aligned(block, BLOCK_SIZE).await?;
+        let count = existing.as_slice().len();
+        if (count as u64) < (old_len - block).min(BLOCK_SIZE as u64) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        extent.as_mut_slice()[position..position + count].copy_from_slice(existing.as_slice());
+    }
+    extent.as_mut_slice()[skip..skip + bytes.len()].copy_from_slice(bytes);
+    file.write_aligned(start, extent).await?;
+    let end = old_len.max(write_end);
+    if start + length as u64 > end {
+        file.truncate(end).await?;
+    }
+    Ok(())
+}
+
 impl DurableFile for File {
     async fn preallocate(&self, path: &Path, length: u64) -> u64 {
         server_common::fs_utils::preallocate_file(self, path, length).await
@@ -551,15 +776,14 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
 )]
 mod tests {
     use super::{
-        DiskStorage, DurableFile, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry,
-        run_blocking,
+        DiskStorage, DurableStorage, FILE_DIRECTORY_BUFFER, OpenMode, StorageEntry, run_blocking,
     };
-    use compio::fs::File;
     use futures::TryStreamExt;
     use futures::channel::oneshot;
     use futures::future::{Either, select};
     use nix::errno::Errno;
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    use server_common::disk_io::DataFile;
     use server_common::fatal::descriptors_exhausted;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -574,34 +798,34 @@ mod tests {
     struct DefaultStorage;
 
     impl DurableStorage for DefaultStorage {
-        type File = File;
+        type File = DataFile;
 
-        async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
-            DiskStorage.open(path, mode).await
+        async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<DataFile> {
+            DiskStorage::default().open(path, mode).await
         }
         async fn create_directories(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.create_directories(path).await
+            DiskStorage::default().create_directories(path).await
         }
         async fn sync_directory(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.sync_directory(path).await
+            DiskStorage::default().sync_directory(path).await
         }
         async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-            DiskStorage.rename(source, target).await
+            DiskStorage::default().rename(source, target).await
         }
         async fn remove_file(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.remove_file(path).await
+            DiskStorage::default().remove_file(path).await
         }
         async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-            DiskStorage.hard_link(source, target).await
+            DiskStorage::default().hard_link(source, target).await
         }
         async fn exists(&self, path: &Path) -> io::Result<bool> {
-            DiskStorage.exists(path).await
+            DiskStorage::default().exists(path).await
         }
         async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-            DiskStorage.entries(path).await
+            DiskStorage::default().entries(path).await
         }
         async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-            DiskStorage.remove_tree(path).await
+            DiskStorage::default().remove_tree(path).await
         }
     }
 
@@ -621,13 +845,13 @@ mod tests {
     #[test]
     fn given_relative_and_dotted_paths_when_resolving_a_writer_should_return_the_absolute_path() {
         assert_eq!(
-            DiskStorage
+            DiskStorage::default()
                 .writer_identity(Path::new("/data/./streams/../partition"))
                 .unwrap(),
             Some(PathBuf::from("/data/partition"))
         );
         assert_eq!(
-            DiskStorage
+            DiskStorage::default()
                 .writer_identity(Path::new("streams/../partition"))
                 .unwrap(),
             Some(std::env::current_dir().unwrap().join("partition"))
@@ -655,7 +879,7 @@ mod tests {
         setrlimit(Resource::RLIMIT_NOFILE, STANDARD_STREAMS, hard_limit).unwrap();
         let mut outcomes = Vec::new();
         for mode in [OpenMode::Read, OpenMode::ReadWrite] {
-            let error = DiskStorage.open(&path, mode).await.unwrap_err();
+            let error = DiskStorage::default().open(&path, mode).await.unwrap_err();
             outcomes.push((error.raw_os_error(), descriptors_exhausted()));
         }
         setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit).unwrap();
@@ -666,8 +890,11 @@ mod tests {
     #[compio::test]
     async fn given_a_missing_directory_when_syncing_should_return_the_error() {
         let directory = tempfile::tempdir().unwrap();
-        DiskStorage.sync_directory(directory.path()).await.unwrap();
-        let error = DiskStorage
+        DiskStorage::default()
+            .sync_directory(directory.path())
+            .await
+            .unwrap();
+        let error = DiskStorage::default()
             .sync_directory(&directory.path().join("missing"))
             .await
             .unwrap_err();
@@ -685,16 +912,24 @@ mod tests {
         let missing = directory.path().join("missing");
 
         for error in [
-            DiskStorage.exists(&below_file).await.unwrap_err(),
-            DiskStorage
+            DiskStorage::default()
+                .exists(&below_file)
+                .await
+                .unwrap_err(),
+            DiskStorage::default()
                 .exists_following_links(&below_file)
                 .await
                 .unwrap_err(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
         }
-        assert!(!DiskStorage.exists(&missing).await.unwrap());
-        assert!(!DiskStorage.exists_following_links(&missing).await.unwrap());
+        assert!(!DiskStorage::default().exists(&missing).await.unwrap());
+        assert!(
+            !DiskStorage::default()
+                .exists_following_links(&missing)
+                .await
+                .unwrap()
+        );
     }
 
     #[compio::test]
@@ -707,11 +942,11 @@ mod tests {
         std::fs::write(tree.join("nested/deeper/leaf"), b"leaf").unwrap();
         std::fs::write(&sibling, b"keep").unwrap();
 
-        DiskStorage.remove_tree(&tree).await.unwrap();
+        DiskStorage::default().remove_tree(&tree).await.unwrap();
 
         assert!(!tree.exists());
         assert_eq!(std::fs::read(&sibling).unwrap(), b"keep");
-        DiskStorage
+        DiskStorage::default()
             .remove_tree(&tree)
             .await
             .expect("a missing tree counts as removed");
@@ -728,7 +963,7 @@ mod tests {
         std::fs::write(target.join("file"), b"keep").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        DiskStorage.remove_tree(&link).await.unwrap();
+        DiskStorage::default().remove_tree(&link).await.unwrap();
 
         assert!(std::fs::symlink_metadata(&link).is_err());
         assert_eq!(std::fs::read(target.join("file")).unwrap(), b"keep");
@@ -741,7 +976,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("file");
         std::fs::write(&file, []).unwrap();
-        let error = DiskStorage
+        let error = DiskStorage::default()
             .remove_tree(&file.join("child"))
             .await
             .unwrap_err();
@@ -752,7 +987,10 @@ mod tests {
         let tree = directory.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(tree.join("leaf"), []).unwrap();
-        let dot_error = DiskStorage.remove_tree(&tree.join(".")).await.unwrap_err();
+        let dot_error = DiskStorage::default()
+            .remove_tree(&tree.join("."))
+            .await
+            .unwrap_err();
         assert_eq!(dot_error.kind(), io::ErrorKind::InvalidInput);
         assert!(!tree.join("leaf").exists());
     }
@@ -761,7 +999,7 @@ mod tests {
     /// bytes.
     #[compio::test]
     async fn given_a_file_that_cannot_sync_when_syncing_should_return_the_error() {
-        let file = DiskStorage
+        let file = DiskStorage::default()
             .open(Path::new("/dev/null"), OpenMode::ReadWrite)
             .await
             .unwrap();
@@ -779,13 +1017,28 @@ mod tests {
         std::fs::write(&target, []).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        assert!(DiskStorage.exists_following_links(&target).await.unwrap());
-        assert!(DiskStorage.exists_following_links(&link).await.unwrap());
+        assert!(
+            DiskStorage::default()
+                .exists_following_links(&target)
+                .await
+                .unwrap()
+        );
+        assert!(
+            DiskStorage::default()
+                .exists_following_links(&link)
+                .await
+                .unwrap()
+        );
 
         std::fs::remove_file(&target).unwrap();
 
-        assert!(DiskStorage.exists(&link).await.unwrap());
-        assert!(!DiskStorage.exists_following_links(&link).await.unwrap());
+        assert!(DiskStorage::default().exists(&link).await.unwrap());
+        assert!(
+            !DiskStorage::default()
+                .exists_following_links(&link)
+                .await
+                .unwrap()
+        );
     }
 
     #[compio::test]
@@ -799,11 +1052,14 @@ mod tests {
         // More cancellations than available workers expose permits retained by
         // a worker whose receiver has gone away.
         for _ in 0..8 {
-            let entries = DiskStorage.regular_files(directory.path()).await.unwrap();
+            let entries = DiskStorage::default()
+                .regular_files(directory.path())
+                .await
+                .unwrap();
             drop(entries);
         }
 
-        let paths: Vec<_> = DiskStorage
+        let paths: Vec<_> = DiskStorage::default()
             .regular_files(directory.path())
             .await
             .unwrap()
@@ -821,7 +1077,7 @@ mod tests {
         std::fs::create_dir(directory.path().join("2")).unwrap();
         std::os::unix::fs::symlink(&regular_file, directory.path().join("3")).unwrap();
 
-        let paths: Vec<_> = DiskStorage
+        let paths: Vec<_> = DiskStorage::default()
             .regular_files(directory.path())
             .await
             .unwrap()
@@ -870,7 +1126,7 @@ mod tests {
         let original = directory.path().join("original");
         let renamed = directory.path().join("renamed");
         std::fs::write(&original, b"original contents").unwrap();
-        let file = DiskStorage
+        let file = DiskStorage::default()
             .open(&original, OpenMode::ReadWrite)
             .await
             .unwrap();

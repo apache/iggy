@@ -18,8 +18,8 @@
 //! Poll reads complete under the partition owner's control.
 //!
 //! 1. The owner snapshots the history identity and read resources.
-//! 2. Resident reads complete inline. Disk reads reserve completion capacity
-//!    before detached I/O and return through the owner's completion lane.
+//! 2. Disk reads and large reply copies reserve completion capacity before
+//!    detaching. Other resident reads complete inline.
 //! 3. The owner checks the reply connection, history, and recovery state, admits
 //!    any automatic commit, and updates progress before releasing the reply.
 //!
@@ -49,7 +49,9 @@ use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::PollMetadata;
-use partitions::{IggyPartition, PollCompletion, PollPlan, PollReadResult, PollingConsumer};
+use partitions::{
+    IggyPartition, PollCompletion, PollPlan, PollReadResult, PollingConsumer, ReservedPollReply,
+};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -437,30 +439,20 @@ where
             PartitionRead::Poll { consumer, args, .. }
             | PartitionRead::PollOnPrimary { consumer, args, .. }
             | PartitionRead::UnboundPollOnPrimary { consumer, args, .. } => {
-                match partitions.build_poll_snapshot_within(&namespace, consumer, &args, usize::MAX)
-                {
+                match partitions.build_poll_snapshot_within(
+                    &namespace,
+                    consumer,
+                    &args,
+                    self.poll_completions.reply_limit(),
+                ) {
                     None => PartitionReadReply::NotFound,
                     Some(plan) if plan.needs_off_pump_io() => {
                         self.dispatch_disk_poll(namespace, plan, reply, attachment);
                         return;
                     }
                     Some(plan) => {
-                        #[cfg(feature = "poll-diagnostics")]
-                        tracing::debug!(
-                            target: "iggy.shard.poll_diagnostics",
-                            namespace_raw = namespace.inner(),
-                            phase = "dispatch",
-                            tier = "resident",
-                            "partition poll dispatch"
-                        );
-                        self.on_poll_completed(PollCompleted {
-                            namespace,
-                            result: plan.execute_resident(),
-                            target: PollTarget::Immediate { reply, attachment },
-                            #[cfg(feature = "poll-diagnostics")]
-                            queued_at: None,
-                        })
-                        .await;
+                        self.dispatch_resident_poll(namespace, plan, reply, attachment)
+                            .await;
                         return;
                     }
                 }
@@ -542,6 +534,46 @@ where
             .unwrap_or(PartitionReadReply::NotFound)
     }
 
+    async fn dispatch_resident_poll(
+        &self,
+        namespace: IggyNamespace,
+        plan: PollPlan,
+        reply: Sender<PartitionReadReply>,
+        attachment: Option<PollAttachment>,
+    ) {
+        #[cfg(feature = "poll-diagnostics")]
+        tracing::debug!(
+            target: "iggy.shard.poll_diagnostics",
+            namespace_raw = namespace.inner(),
+            phase = "dispatch",
+            tier = "resident",
+            "partition poll dispatch"
+        );
+        let Some(reserved) = self
+            .poll_completions
+            .reserve_reply(plan.execute_resident(), &reply)
+        else {
+            return;
+        };
+        let ReservedPollReply::Ready(result) = reserved else {
+            if let Some(completion) = self
+                .poll_completions
+                .try_reserve(namespace, reply, attachment)
+            {
+                self.bus.spawn(completion.complete_reserved(reserved));
+            }
+            return;
+        };
+        self.on_poll_completed(PollCompleted {
+            namespace,
+            result,
+            target: PollTarget::Immediate { reply, attachment },
+            #[cfg(feature = "poll-diagnostics")]
+            queued_at: None,
+        })
+        .await;
+    }
+
     /// Starts the read of a poll that needs I/O off the pump. The result comes
     /// back to the pump through the completion lane. The poll is rejected when
     /// the lane cannot take it.
@@ -577,6 +609,7 @@ where
         let Some(completion) = self
             .poll_completions
             .try_reserve(namespace, reply, attachment)
+            .and_then(|completion| completion.reserve_snapshot(&plan, cold.as_ref()))
         else {
             return;
         };
@@ -1339,6 +1372,7 @@ where
             Ok(PollCompletion {
                 context,
                 fragments,
+                empty_permit,
                 current_offset,
                 replication,
                 encryptor,
@@ -1352,6 +1386,7 @@ where
                     .try_send(PartitionReadReply::Poll {
                         context,
                         fragments,
+                        empty_permit,
                         current_offset,
                         encryptor,
                         next_offset,
@@ -1456,11 +1491,11 @@ fn group_owner_rejection(
 async fn read_poll(
     namespace: IggyNamespace,
     plan: PollPlan,
-    completion: completion::PollCompletionSender,
+    mut completion: completion::PollCompletionSender,
     cold: Option<completion::ColdPollPermit>,
 ) {
     let poll_started = std::time::Instant::now();
-    let result = plan.execute().await;
+    let result = completion.execute(plan).await;
     drop(cold);
     let elapsed = poll_started.elapsed();
     if elapsed > std::time::Duration::from_secs(1) {
@@ -1470,5 +1505,5 @@ async fn read_poll(
             "slow partition poll; gather side may have timed out"
         );
     }
-    completion.complete(result);
+    completion.complete(result).await;
 }

@@ -303,14 +303,26 @@ async fn given_a_segment_file_when_hashed_from_disk_should_match_its_bytes() {
     std::fs::write(&path, &bytes).unwrap();
     let path = path.to_string_lossy().into_owned();
 
-    let whole = hash_segment_file(&path, bytes.len() as u64).await.unwrap();
+    let whole = hash_segment_file(
+        &path,
+        bytes.len() as u64,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .unwrap();
     assert_eq!(whole, hashes_of(&bytes));
-    let prefix = hash_segment_file(&path, 1000).await.unwrap();
+    let prefix = hash_segment_file(&path, 1000, server_common::disk_io::DiskIo::Buffered)
+        .await
+        .unwrap();
     assert_eq!(prefix, hashes_of(&bytes[..1000]));
     assert!(
-        hash_segment_file(&path, bytes.len() as u64 + 1)
-            .await
-            .is_err()
+        hash_segment_file(
+            &path,
+            bytes.len() as u64 + 1,
+            server_common::disk_io::DiskIo::Buffered
+        )
+        .await
+        .is_err()
     );
 }
 

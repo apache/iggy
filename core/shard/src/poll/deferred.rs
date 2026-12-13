@@ -1684,7 +1684,7 @@ where
         self.bus.spawn(async move {
             let result = plan.execute_with_limit(max_bytes, max_selected_bytes).await;
             drop(cold);
-            completion.complete(result);
+            completion.complete(result).await;
         });
     }
 

@@ -16,15 +16,18 @@
 // under the License.
 
 use super::message_header::{IGGY_MESSAGE_HEADER_SIZE, IggyMessageHeader};
+use super::user_headers::HeaderEntry;
 use crate::Sizeable;
 use crate::error::IggyError;
 use crate::utils::byte_size::IggyByteSize;
 use crate::utils::timestamp::IggyTimestamp;
 use crate::wire_conversions::{user_headers_from_wire, user_headers_to_wire};
 use crate::{HeaderKey, HeaderValue};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bon::bon;
 use bytes::{BufMut, Bytes, BytesMut};
 use iggy_binary_protocol::WireUserHeaders;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
@@ -593,37 +596,37 @@ impl TryFrom<Bytes> for IggyMessage {
     }
 }
 
+impl IggyMessage {
+    pub(super) fn json_headers(&self) -> impl Serialize {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Headers {
+            Entries(Vec<HeaderEntry>),
+            Raw(String),
+        }
+        self.user_headers.as_ref().map_or_else(
+            || Headers::Entries(Vec::new()),
+            |raw| match self.user_headers_map() {
+                Ok(Some(map)) => Headers::Entries(
+                    map.into_iter()
+                        .map(|(key, value)| HeaderEntry { key, value })
+                        .collect(),
+                ),
+                _ => Headers::Raw(STANDARD.encode(raw)),
+            },
+        )
+    }
+}
+
 impl Serialize for IggyMessage {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        use super::user_headers::HeaderEntry;
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use serde::ser::SerializeStruct;
-
         let mut state = serializer.serialize_struct("IggyMessage", 3)?;
         state.serialize_field("header", &self.header)?;
-
-        let base64_payload = STANDARD.encode(&self.payload);
-        state.serialize_field("payload", &base64_payload)?;
-
-        if let Some(raw_bytes) = self.user_headers.as_ref() {
-            if let Ok(Some(map)) = self.user_headers_map() {
-                let entries: Vec<HeaderEntry> = map
-                    .into_iter()
-                    .map(|(key, value)| HeaderEntry { key, value })
-                    .collect();
-                state.serialize_field("user_headers", &entries)?;
-            } else {
-                let base64_headers = STANDARD.encode(raw_bytes);
-                state.serialize_field("user_headers", &base64_headers)?;
-            }
-        } else {
-            let empty: Vec<HeaderEntry> = Vec::new();
-            state.serialize_field("user_headers", &empty)?;
-        }
-
+        state.serialize_field("payload", &STANDARD.encode(&self.payload))?;
+        state.serialize_field("user_headers", &self.json_headers())?;
         state.end()
     }
 }
@@ -633,7 +636,6 @@ impl<'de> Deserialize<'de> for IggyMessage {
     where
         D: Deserializer<'de>,
     {
-        use super::user_headers::HeaderEntry;
         use serde::de::{self, MapAccess, Visitor};
         use std::fmt;
 
@@ -661,7 +663,6 @@ impl<'de> Deserialize<'de> for IggyMessage {
                             header = Some(map.next_value()?);
                         }
                         "payload" => {
-                            use base64::{Engine as _, engine::general_purpose::STANDARD};
                             let payload_str: String = map.next_value()?;
                             let decoded = STANDARD.decode(payload_str.as_bytes()).map_err(|e| {
                                 de::Error::custom(format!("Failed to decode base64: {e}"))
@@ -672,7 +673,6 @@ impl<'de> Deserialize<'de> for IggyMessage {
                             // Try as array of HeaderEntry first, fall back to base64 string
                             let value: serde_json::Value = map.next_value()?;
                             if let Some(base64_str) = value.as_str() {
-                                use base64::{Engine as _, engine::general_purpose::STANDARD};
                                 let decoded =
                                     STANDARD.decode(base64_str.as_bytes()).map_err(|e| {
                                         de::Error::custom(format!(

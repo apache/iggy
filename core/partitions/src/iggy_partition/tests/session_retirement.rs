@@ -401,7 +401,7 @@ async fn retire_session_fence_is_durable_before_metadata_can_finalize() {
             &directory.path().join("prepares-0"),
             namespace.inner(),
             0,
-            journal::durable_storage::DiskStorage,
+            journal::durable_storage::DiskStorage::default(),
         )
         .await
         .unwrap();
@@ -1121,7 +1121,7 @@ async fn checkpoint_receipts_survive_deferred_completion_and_state_transfer() {
             &directory.join("prepares-0"),
             reopened.namespace().inner(),
             reopened.created_revision(),
-            journal::durable_storage::DiskStorage,
+            journal::durable_storage::DiskStorage::default(),
         )
         .await
         .unwrap();
