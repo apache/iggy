@@ -16,16 +16,15 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{
-    WireDecode, WireEncode, bounded_capacity, read_bytes, read_u8, read_u32_le, read_u64_le,
-    read_u128_le,
-};
+use crate::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, decode_batch_slice};
+use crate::codec::{WireDecode, WireEncode, bounded_capacity, read_u8, read_u32_le, read_u64_le};
 use bytes::{BufMut, Bytes, BytesMut};
+use twox_hash::XxHash3_64;
 
 /// The most messages one request carries.
 pub const MAX_IMPORT_REQUEST_MESSAGES: usize = 65_536;
 /// The most stored offsets of one kind one request or reply carries.
-pub const MAX_IMPORT_OFFSETS: usize = 65_536;
+pub const MAX_IMPORT_OFFSETS: usize = 262_144;
 
 const HEAD_SIZE: usize = 8 + 8 + 4 + 4 + 4 + 1;
 const MESSAGES_KIND: u8 = 1;
@@ -34,7 +33,7 @@ const READ_OFFSETS_KIND: u8 = 3;
 const READ_GROUP_COUNTER_KIND: u8 = 4;
 const READ_END_KIND: u8 = 5;
 const FENCE_KIND: u8 = 6;
-const MESSAGE_HEAD_SIZE: usize = 8 + 16 + 8 + 8 + 4 + 4;
+const MESSAGE_HEAD_SIZE: usize = BATCH_MESSAGE_HEADER_SIZE;
 const OFFSET_SIZE: usize = 4 + 8;
 
 /// `ImportPartition`, code 704: one migration import step for one partition.
@@ -45,14 +44,14 @@ const OFFSET_SIZE: usize = 4 + 8;
 ///
 /// ```text
 /// [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1]
-///   1 Messages:         [count:4] count x message
+///   1 Messages:         [count:4] native batches totalling count messages
 ///   2 Offsets:          offsets
 ///   3 ReadOffsets:      nothing
 ///   4 ReadGroupCounter: nothing
 ///   5 ReadEnd:          nothing
 ///   6 Fence:            [next_offset:8]
-/// message: [offset:8][id:16][timestamp:8][origin_timestamp:8]
-///          [headers_len:4][headers][payload_len:4][payload]
+/// batch: [batch header:256] followed by checksummed message frames
+/// frame: [message header:48][payload][user_headers]
 /// offsets: consumers, groups, external groups
 /// table: [count:4] count x [id:4][offset:8]
 /// ```
@@ -238,15 +237,78 @@ impl WireImportedMessage {
     }
 }
 
+fn batches(
+    mut messages: &[WireImportedMessage],
+) -> impl Iterator<Item = (&[WireImportedMessage], u64)> {
+    std::iter::from_fn(move || {
+        let first = messages.first()?;
+        let mut origin = first.origin_timestamp;
+        let mut latest = origin;
+        let mut count = 1;
+        for message in &messages[1..] {
+            let earliest = origin.min(message.origin_timestamp);
+            latest = latest.max(message.origin_timestamp);
+            if message.timestamp != first.timestamp
+                || latest - earliest > u64::from(u32::MAX)
+                || first.offset.checked_add(count as u64) != Some(message.offset)
+            {
+                break;
+            }
+            origin = earliest;
+            count += 1;
+        }
+        let (batch, rest) = messages.split_at(count);
+        messages = rest;
+        Some((batch, origin))
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "each count, message length and timestamp delta is bounded by the import frame and batch range"
+)]
+fn encode_batches(buf: &mut BytesMut, partition_id: u32, messages: &[WireImportedMessage]) {
+    for (batch, origin) in batches(messages) {
+        let start = buf.len();
+        let body = start + BATCH_HEADER_SIZE;
+        buf.resize(body, 0);
+        for (index, message) in batch.iter().enumerate() {
+            let frame = buf.len();
+            buf.put_u64_le(0);
+            buf.put_u128_le(message.id);
+            buf.put_u32_le(index as u32);
+            buf.put_u32_le((message.origin_timestamp - origin) as u32);
+            buf.put_u32_le(message.user_headers.len() as u32);
+            buf.put_u32_le(message.payload.len() as u32);
+            buf.put_u64_le(0);
+            buf.put_slice(&message.payload);
+            buf.put_slice(&message.user_headers);
+            let checksum = XxHash3_64::oneshot(&buf[frame + 8..]);
+            buf[frame..frame + 8].copy_from_slice(&checksum.to_le_bytes());
+        }
+        let mut header = BatchHeader::new(
+            u64::from(partition_id),
+            origin,
+            (buf.len() - start) as u64,
+            batch.len() as u32,
+        );
+        header.base_offset = batch[0].offset;
+        header.base_timestamp = batch[0].timestamp;
+        header.batch_checksum = header.checksum_for_blob(&buf[body..]);
+        header.encode_into(&mut buf[start..body]);
+    }
+}
+
 impl WireEncode for ImportPartitionRequest {
     fn encoded_size(&self) -> usize {
         HEAD_SIZE
             + match &self.step {
                 WireImportPartitionStep::Messages(messages) => {
-                    4 + messages
-                        .iter()
-                        .map(WireImportedMessage::encoded_size)
-                        .sum::<usize>()
+                    4 + batches(messages).count() * BATCH_HEADER_SIZE
+                        + messages
+                            .iter()
+                            .map(WireImportedMessage::encoded_size)
+                            .sum::<usize>()
                 }
                 WireImportPartitionStep::Offsets(offsets) => offsets.encoded_size(),
                 WireImportPartitionStep::Fence { .. } => 8,
@@ -271,16 +333,7 @@ impl WireEncode for ImportPartitionRequest {
             WireImportPartitionStep::Messages(messages) => {
                 buf.put_u8(MESSAGES_KIND);
                 buf.put_u32_le(messages.len() as u32);
-                for message in messages {
-                    buf.put_u64_le(message.offset);
-                    buf.put_u128_le(message.id);
-                    buf.put_u64_le(message.timestamp);
-                    buf.put_u64_le(message.origin_timestamp);
-                    buf.put_u32_le(message.user_headers.len() as u32);
-                    buf.put_slice(&message.user_headers);
-                    buf.put_u32_le(message.payload.len() as u32);
-                    buf.put_slice(&message.payload);
-                }
+                encode_batches(buf, self.partition_id, messages);
             }
             WireImportPartitionStep::Offsets(offsets) => {
                 buf.put_u8(OFFSETS_KIND);
@@ -321,7 +374,7 @@ impl ImportPartitionRequest {
         }
         let kind = read_u8(buf, HEAD_SIZE - 1)?;
         let (step, consumed) = match kind {
-            MESSAGES_KIND => decode_messages(&messages(), HEAD_SIZE)?,
+            MESSAGES_KIND => decode_messages(&messages(), HEAD_SIZE, read_u32_le(buf, 24)?)?,
             OFFSETS_KIND => {
                 let (offsets, size) = WireStoredOffsets::decode(buf, HEAD_SIZE)?;
                 (WireImportPartitionStep::Offsets(offsets), size)
@@ -445,59 +498,64 @@ impl WireDecode for ImportPartitionResponse {
 fn decode_messages(
     bytes: &Bytes,
     start: usize,
+    partition_id: u32,
 ) -> Result<(WireImportPartitionStep, usize), WireError> {
     let count = read_u32_le(bytes, start)? as usize;
-    let mut offset = start + 4;
+    let mut position = start + 4;
     if count == 0
         || count > MAX_IMPORT_REQUEST_MESSAGES
-        || count > bytes.len().saturating_sub(offset) / MESSAGE_HEAD_SIZE
+        || count > bytes.len().saturating_sub(position) / MESSAGE_HEAD_SIZE
     {
         return Err(WireError::Validation(
             "invalid imported message count".into(),
         ));
     }
-    let buf = bytes.as_ref();
     let mut messages = Vec::with_capacity(count);
-    for _ in 0..count {
-        let message_offset = read_u64_le(buf, offset)?;
-        let id = read_u128_le(buf, offset + 8)?;
-        if message_offset == u64::MAX
-            || messages
-                .last()
-                .is_some_and(|previous: &WireImportedMessage| {
-                    previous.offset.checked_add(1) != Some(message_offset)
-                })
+    let mut next = None;
+    while messages.len() < count {
+        let batch = decode_batch_slice(&bytes[position..])?;
+        let header = batch.header;
+        if header.partition_id != u64::from(partition_id)
+            || header.producer.is_some()
+            || header.linked.is_some()
+            || header.message_count == 0
+            || header.message_count as usize > count - messages.len()
+            || next.is_some_and(|expected| header.base_offset != expected)
         {
-            return Err(WireError::Validation(
-                "invalid imported message offset".into(),
-            ));
+            return Err(WireError::Validation("invalid import batch".into()));
         }
-        let headers_len = read_u32_le(buf, offset + 40)? as usize;
-        if headers_len > crate::MAX_MESSAGE_USER_HEADERS_SIZE {
-            return Err(WireError::Validation(
-                "imported user headers are too large".into(),
-            ));
+        for (index, message) in batch.iter().enumerate() {
+            if message.header.offset_delta as usize != index
+                || message.payload.len() > crate::MAX_MESSAGE_PAYLOAD_SIZE
+                || message.user_headers.len() > crate::MAX_MESSAGE_USER_HEADERS_SIZE
+            {
+                return Err(WireError::Validation("invalid import frame".into()));
+            }
+            let offset = header
+                .base_offset
+                .checked_add(index as u64)
+                .filter(|offset| *offset < u64::MAX)
+                .ok_or_else(|| WireError::Validation("invalid imported message offset".into()))?;
+            let origin_timestamp = header
+                .origin_timestamp
+                .checked_add(u64::from(message.header.timestamp_delta))
+                .ok_or_else(|| WireError::Validation("invalid import timestamp".into()))?;
+            next = Some(offset + 1);
+            messages.push(WireImportedMessage {
+                offset,
+                id: message.header.id,
+                timestamp: header.base_timestamp,
+                origin_timestamp,
+                user_headers: bytes.slice_ref(message.user_headers),
+                payload: bytes.slice_ref(message.payload),
+            });
         }
-        let user_headers = bytes.slice_ref(read_bytes(buf, offset + 44, headers_len)?);
-        let payload_at = offset + 44 + headers_len;
-        let payload_len = read_u32_le(buf, payload_at)? as usize;
-        if payload_len > crate::MAX_MESSAGE_PAYLOAD_SIZE {
-            return Err(WireError::Validation(
-                "imported payload is too large".into(),
-            ));
-        }
-        let payload = bytes.slice_ref(read_bytes(buf, payload_at + 4, payload_len)?);
-        messages.push(WireImportedMessage {
-            offset: message_offset,
-            id,
-            timestamp: read_u64_le(buf, offset + 24)?,
-            origin_timestamp: read_u64_le(buf, offset + 32)?,
-            user_headers,
-            payload,
-        });
-        offset = payload_at + 4 + payload_len;
+        position += header.total_size();
     }
-    Ok((WireImportPartitionStep::Messages(messages), offset - start))
+    Ok((
+        WireImportPartitionStep::Messages(messages),
+        position - start,
+    ))
 }
 
 #[cfg(test)]
@@ -529,6 +587,49 @@ mod tests {
             frame
                 .as_ptr_range()
                 .contains(&messages[1].user_headers.as_ptr())
+        );
+    }
+
+    #[test]
+    fn given_a_corrupt_native_batch_when_importing_should_refuse_the_message() {
+        let mut encoded = requests().remove(0).to_bytes().to_vec();
+        encoded[HEAD_SIZE + 4 + BATCH_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE] ^= 1;
+        assert!(matches!(
+            ImportPartitionRequest::decode_from(&encoded),
+            Err(WireError::InvalidMessageChecksum { .. })
+        ));
+    }
+
+    #[test]
+    fn given_distinct_batch_times_when_importing_should_preserve_each_timestamp() {
+        let mut input = requests().remove(0);
+        let WireImportPartitionStep::Messages(messages) = &mut input.step else {
+            panic!("expected messages")
+        };
+        messages[1].timestamp += 1;
+        messages[1].origin_timestamp = u64::MAX;
+        let encoded = input.to_bytes();
+        assert_eq!(encoded.len(), input.encoded_size());
+        assert_eq!(ImportPartitionRequest::decode_bytes(&encoded), Ok(input));
+    }
+
+    #[test]
+    fn given_the_configured_offset_ceiling_when_reading_all_tables_should_fit_the_reply() {
+        let full: Vec<_> = (0..262_144)
+            .map(|id| WireStoredOffset {
+                id,
+                offset: u64::from(id),
+            })
+            .collect();
+        let reply = ImportPartitionResponse::Offsets(WireStoredOffsets {
+            consumers: full.clone(),
+            groups: full.clone(),
+            external_groups: full,
+        });
+        assert!(reply.encoded_size() < crate::MAX_RECORD_REPLY_SIZE);
+        assert_eq!(
+            ImportPartitionResponse::decode_from(&reply.to_bytes()),
+            Ok(reply)
         );
     }
 

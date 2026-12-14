@@ -631,7 +631,7 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         .route_layer(from_fn_with_state(state, forward::forward_to_primary))
 }
 
-async fn migration_unavailable() -> error::CustomError {
+async fn migration_unavailable(_identity: extractor::Identity) -> error::CustomError {
     IggyError::FeatureUnavailable.into()
 }
 

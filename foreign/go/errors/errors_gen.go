@@ -3322,6 +3322,17 @@ func (e ClusterStoreAuthorityUnknown) Is(target error) bool {
 	return ok
 }
 
+type ClusterAttestationMismatch struct{}
+
+func (e ClusterAttestationMismatch) Error() string {
+	return "migration attestation does not match the requested operation or challenge"
+}
+func (e ClusterAttestationMismatch) Code() Code { return 15060 }
+func (e ClusterAttestationMismatch) Is(target error) bool {
+	_, ok := target.(ClusterAttestationMismatch)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3623,6 +3634,7 @@ var (
 	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
 	ErrClusterActivationCancellationClosed        = ClusterActivationCancellationClosed{}
 	ErrClusterStoreAuthorityUnknown               = ClusterStoreAuthorityUnknown{}
+	ErrClusterAttestationMismatch                 = ClusterAttestationMismatch{}
 )
 
 type Code uint32
@@ -3928,6 +3940,7 @@ const (
 	ClusterActivationLevelMismatchCode             Code = 15054
 	ClusterActivationCancellationClosedCode        Code = 15055
 	ClusterStoreAuthorityUnknownCode               Code = 15056
+	ClusterAttestationMismatchCode                 Code = 15060
 )
 
 func (c Code) String() string {
@@ -4532,6 +4545,8 @@ func (c Code) String() string {
 		return "ClusterActivationCancellationClosed"
 	case ClusterStoreAuthorityUnknownCode:
 		return "ClusterStoreAuthorityUnknown"
+	case ClusterAttestationMismatchCode:
+		return "ClusterAttestationMismatch"
 	default:
 		return "Unknown error code"
 	}
@@ -5139,6 +5154,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterActivationCancellationClosed
 	case ClusterStoreAuthorityUnknownCode:
 		return ErrClusterStoreAuthorityUnknown
+	case ClusterAttestationMismatchCode:
+		return ErrClusterAttestationMismatch
 	default:
 		return ErrError
 	}

@@ -724,6 +724,38 @@ fn build_fixture() -> Value {
         existing: true,
     };
 
+    let errors = json!({
+        "epoch_routes_required": IggyError::EpochRoutesRequired.as_code(),
+        "reply_needs_newer_protocol": IggyError::ReplyNeedsNewerProtocol.as_code(),
+        "revision_changed": IggyError::ClusterRevisionChanged.as_code(),
+        "request_mismatch": IggyError::ClusterRequestMismatch.as_code(),
+        "operation_active": IggyError::ClusterOperationActive.as_code(),
+        "operation_not_found": IggyError::ClusterOperationNotFound.as_code(),
+        "node_conflict": IggyError::ClusterNodeConflict.as_code(),
+        "history_full": IggyError::ClusterHistoryFull.as_code(),
+        "admission_refused": IggyError::ClusterAdmissionRefused.as_code(),
+        "invalid_admission_expiry": IggyError::ClusterInvalidAdmissionExpiry.as_code(),
+        "move_target_unchanged": IggyError::ClusterMoveTargetUnchanged.as_code(),
+        "move_primary_not_in_target": IggyError::ClusterMovePrimaryNotInTarget.as_code(),
+        "node_storage_unknown": IggyError::ClusterNodeStorageUnknown.as_code(),
+        "configuration_epoch_exhausted": IggyError::ClusterConfigurationEpochExhausted.as_code(),
+        "placement_stale": IggyError::ClusterPlacementStale.as_code(),
+        "node_unknown": IggyError::ClusterNodeUnknown.as_code(),
+        "placement_refused": IggyError::ClusterPlacementRefused.as_code(),
+        "spare_in_use": IggyError::ClusterSpareInUse.as_code(),
+        "operation_finished": IggyError::ClusterOperationFinished.as_code(),
+        "not_metadata_voter": IggyError::ClusterNotMetadataVoter.as_code(),
+        "not_bound_learner": IggyError::ClusterNotBoundLearner.as_code(),
+        "metadata_group_too_small": IggyError::ClusterMetadataGroupTooSmall.as_code(),
+        "metadata_primary_not_in_target": IggyError::ClusterMetadataPrimaryNotInTarget.as_code(),
+        "node_holds_copies": IggyError::ClusterNodeHoldsCopies.as_code(),
+        "store_claim_held": IggyError::ClusterStoreClaimHeld.as_code(),
+        "store_objects_held": IggyError::ClusterStoreObjectsHeld.as_code(),
+        "activation_level_mismatch": IggyError::ClusterActivationLevelMismatch.as_code(),
+        "activation_cancellation_closed": IggyError::ClusterActivationCancellationClosed.as_code(),
+        "store_authority_unknown": IggyError::ClusterStoreAuthorityUnknown.as_code(),
+        "attestation_mismatch": IggyError::ClusterAttestationMismatch.as_code()
+    });
     json!({
         "protocol": {
             "min": IGGY_PROTOCOL_VERSION_MIN,
@@ -740,37 +772,7 @@ fn build_fixture() -> Value {
                 "attest_migration": ATTEST_MIGRATION_CODE,
                 "import_partition": IMPORT_PARTITION_CODE
             },
-            "errors": {
-                "epoch_routes_required": IggyError::EpochRoutesRequired.as_code(),
-                "reply_needs_newer_protocol": IggyError::ReplyNeedsNewerProtocol.as_code(),
-                "revision_changed": IggyError::ClusterRevisionChanged.as_code(),
-                "request_mismatch": IggyError::ClusterRequestMismatch.as_code(),
-                "operation_active": IggyError::ClusterOperationActive.as_code(),
-                "operation_not_found": IggyError::ClusterOperationNotFound.as_code(),
-                "node_conflict": IggyError::ClusterNodeConflict.as_code(),
-                "history_full": IggyError::ClusterHistoryFull.as_code(),
-                "admission_refused": IggyError::ClusterAdmissionRefused.as_code(),
-                "invalid_admission_expiry": IggyError::ClusterInvalidAdmissionExpiry.as_code(),
-                "move_target_unchanged": IggyError::ClusterMoveTargetUnchanged.as_code(),
-                "move_primary_not_in_target": IggyError::ClusterMovePrimaryNotInTarget.as_code(),
-                "node_storage_unknown": IggyError::ClusterNodeStorageUnknown.as_code(),
-                "configuration_epoch_exhausted": IggyError::ClusterConfigurationEpochExhausted.as_code(),
-                "placement_stale": IggyError::ClusterPlacementStale.as_code(),
-                "node_unknown": IggyError::ClusterNodeUnknown.as_code(),
-                "placement_refused": IggyError::ClusterPlacementRefused.as_code(),
-                "spare_in_use": IggyError::ClusterSpareInUse.as_code(),
-                "operation_finished": IggyError::ClusterOperationFinished.as_code(),
-                "not_metadata_voter": IggyError::ClusterNotMetadataVoter.as_code(),
-                "not_bound_learner": IggyError::ClusterNotBoundLearner.as_code(),
-                "metadata_group_too_small": IggyError::ClusterMetadataGroupTooSmall.as_code(),
-                "metadata_primary_not_in_target": IggyError::ClusterMetadataPrimaryNotInTarget.as_code(),
-                "node_holds_copies": IggyError::ClusterNodeHoldsCopies.as_code(),
-                "store_claim_held": IggyError::ClusterStoreClaimHeld.as_code(),
-                "store_objects_held": IggyError::ClusterStoreObjectsHeld.as_code(),
-                "activation_level_mismatch": IggyError::ClusterActivationLevelMismatch.as_code(),
-                "activation_cancellation_closed": IggyError::ClusterActivationCancellationClosed.as_code(),
-                "store_authority_unknown": IggyError::ClusterStoreAuthorityUnknown.as_code()
-            }
+            "errors": errors
         },
         "join_grant": {
             "context": "apache.iggy join grant v1",

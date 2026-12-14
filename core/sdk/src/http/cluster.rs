@@ -452,7 +452,7 @@ mod tests {
         ] {
             assert_eq!(
                 client.attest_migration(node, &mismatch).await,
-                Err(IggyError::ClusterRequestMismatch)
+                Err(IggyError::ClusterAttestationMismatch)
             );
         }
     }

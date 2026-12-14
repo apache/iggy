@@ -949,7 +949,8 @@
     "15053": "cluster_activation_requires_auth",
     "15054": "cluster_activation_level_mismatch",
     "15055": "cluster_activation_cancellation_closed",
-    "15056": "cluster_store_authority_unknown"
+    "15056": "cluster_store_authority_unknown",
+    "15060": "cluster_attestation_mismatch"
   },
   "vectors": {
     "cluster.members.request": "0000640000000000",

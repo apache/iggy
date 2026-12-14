@@ -1019,6 +1019,10 @@ impl ClusterOperationResponse {
                 metadata.encode(buf);
             }
         }
+        debug_assert_eq!(
+            self.activation.is_some(),
+            self.kind == WireClusterOperationKind::ReleaseActivation
+        );
         if let Some(activation) = &self.activation {
             activation.encode(buf);
         }

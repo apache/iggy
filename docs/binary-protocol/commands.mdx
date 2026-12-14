@@ -712,7 +712,7 @@ The ImportCatalog kind selects one step. A topic carries a CreateTopic request w
 4 Users:  [count:4] count x [user_id:4][create_len:4][CreateUser request]
 ```
 
-Send AttestMigration (703) to the specific voter whose decision you need. Use a fresh nonzero challenge. Check the operation, challenge, voter, disk and keyed digest on the reply.
+Send AttestMigration (703) to the specific voter whose decision you need. Use a fresh nonzero challenge. Check the operation, challenge, voter and disk on the reply. Verify the keyed BLAKE3 digest with that voter's key over the ASCII domain `iggy/migration/attestation/v1`, one zero byte and every reply byte from `operation_id` through the end of `challenge`, in wire order. Exclude the MAC itself.
 
 ```text
 request: [operation_id:8][challenge:32]
@@ -720,13 +720,13 @@ reply:   [operation_id:8][slot:1][disk:16][boot:16][decision_op:8][decision_chec
          [configuration_epoch:8][decision_digest:32][challenge:32][mac:32]
 ```
 
-ImportPartition (704) transfers one partition at a time. A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 65,536 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
+ImportPartition (704) transfers one partition at a time. A message batch has 1 to 65,536 contiguous offsets. Each offset table has its own count and up to 262,144 entries in strictly increasing ID order. The three ID spaces are independent. The group counter belongs to the topic even when it has no partitions.
 
 ```text
 request: [operation_id:8][generation:8][stream_id:4][topic_id:4][partition_id:4][kind:1][step]
-1 Messages: [count:4] count x message
-  message:  [offset:8][id:16][timestamp_us:8][origin_timestamp_us:8]
-            [headers_len:4][headers][payload_len:4][payload]
+1 Messages: [count:4] native batches containing count messages in total
+  batch: [batch header:256] followed by the declared message frames
+  frame: [message header:48][payload][user_headers]
 2 Offsets:  [consumers table][groups table][external groups table]
   table:    [count:4] count x [id:4][offset:8]
 3 ReadOffsets, 4 ReadGroupCounter, 5 ReadEnd: empty
@@ -739,6 +739,8 @@ reply: [kind:1][result]
 4 GroupCounter: [next_consumer_group_id:8]
 5 End: [next_offset:8]
 ```
+
+Use the native batch layout with the source offsets and timestamps. Each batch must name the requested partition and omit producer and linked state. The receiver verifies the batch checksum, every frame checksum and the contiguous offsets before submitting any messages.
 
 A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
 

@@ -653,7 +653,13 @@ impl MigrationAttestation {
             return Err(IggyError::InvalidIdentifier);
         }
         if self.operation_id != request.operation_id || self.challenge != request.challenge {
-            return Err(IggyError::ClusterRequestMismatch);
+            tracing::warn!(
+                requested_operation_id = request.operation_id,
+                answering_operation_id = self.operation_id,
+                challenge_matches = self.challenge == request.challenge,
+                "migration attestation does not match the request"
+            );
+            return Err(IggyError::ClusterAttestationMismatch);
         }
         Ok(self)
     }

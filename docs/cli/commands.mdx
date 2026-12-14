@@ -286,6 +286,8 @@ iggy client get 42
 
 Every subcommand but `metadata` needs the `manage_servers` permission.
 
+The server in this build returns `FeatureUnavailable` for migration commands. These examples require a server that implements migration.
+
 ```bash
 iggy cluster metadata
 

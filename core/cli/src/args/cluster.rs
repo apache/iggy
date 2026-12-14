@@ -136,6 +136,8 @@ pub enum ClusterAction {
     ActivateRelease(ClusterActivateReleaseArgs),
     /// Export this cluster to another cluster
     ///
+    /// A server without migration support returns FeatureUnavailable.
+    ///
     /// Examples
     ///  iggy cluster migration begin 000000000000000000000000000000bb 1
     ///  iggy cluster migration seal 12

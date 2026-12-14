@@ -1338,6 +1338,9 @@ pub enum IggyError {
     /// The frozen inventory requires a store root for which no node holds a claim.
     #[error("No node claims the store root required for release activation")]
     ClusterStoreAuthorityUnknown = 15056,
+    /// Migration attestation does not match the requested operation or challenge.
+    #[error("Migration attestation does not match the requested operation or challenge")]
+    ClusterAttestationMismatch = 15060,
 }
 
 impl IggyError {
