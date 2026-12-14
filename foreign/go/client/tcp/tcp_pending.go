@@ -119,8 +119,13 @@ type frameReservation struct {
 	slotReleased bool
 }
 
+// operationFramePool reuses the bytes of the frames that operations own. A
+// frame hands its bytes back when its last holder releases it.
+var operationFramePool = sync.Pool{New: func() any { return new([]byte) }}
+
 type operationFrame struct {
 	data        []byte
+	pooled      *[]byte // pooled is the pool entry data came from, nil for a frame that owns plain bytes
 	refs        atomic.Int32
 	reservation *frameReservation
 	// uncancellable keeps the link from cancelling the request when its
@@ -137,10 +142,29 @@ func newOperationFrame(data []byte, reservation *frameReservation) *operationFra
 
 func (f *operationFrame) acquire() *operationFrame { f.refs.Add(1); return f }
 
+// putFrameBytes returns frame bytes to the pool they came from, unless they
+// have grown past maxPooledBufSize.
+func putFrameBytes(pooled *[]byte, data []byte) {
+	if cap(data) > maxPooledBufSize {
+		return
+	}
+	*pooled = data[:0]
+	operationFramePool.Put(pooled)
+}
+
+// recycle hands pooled bytes back once no holder is left.
+func (f *operationFrame) recycle() {
+	if f.pooled != nil {
+		putFrameBytes(f.pooled, f.data)
+		f.pooled = nil
+	}
+}
+
 func (f *operationFrame) release() {
 	if f.refs.Add(-1) != 0 {
 		return
 	}
+	f.recycle()
 	f.data = nil
 	if reservation := f.reservation; reservation != nil {
 		owner := reservation.owner
@@ -586,6 +610,7 @@ func (t *laneTicket) prove(outcome error) {
 // and callers use release(), so the last reference returns bytes exactly once.
 func (f *operationFrame) releaseRegistryLocked(r *operationRegistry) {
 	if f.refs.Add(-1) == 0 {
+		f.recycle()
 		f.data = nil
 		r.releaseSlotLocked(f.reservation)
 		r.bytes -= f.reservation.size

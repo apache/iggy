@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/contracts"
@@ -64,6 +65,13 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 
 	s.compressPayloads()
 
+	const frameChecksumSize = 8 // u64 checksum that leads each message frame
+
+	// One reservation holds the whole request, so encoding never regrows b.
+	// It also covers the scratch the batch checksum is hashed in, which sits
+	// past the request and is never sent.
+	b = slices.Grow(b, s.encodedSize()+batch.ChecksumMetaSize+frameChecksumSize*len(s.Messages))
+
 	metadataStart := len(b)
 	b = binary.LittleEndian.AppendUint32(b, 0)
 	var err error
@@ -91,7 +99,6 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 	b = append(b, zeroBatchHeader[:]...)
 
 	blobStart := len(b)
-	frameChecksums := make([]byte, 0, len(s.Messages)*8)
 	for i := range s.Messages {
 		message := &s.Messages[i]
 		// The id sits under the frame checksum, so it must exist before the
@@ -123,10 +130,9 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 		b = append(b, message.Payload...)
 		b = append(b, message.UserHeaders...)
 
-		checksum := xxh3.Hash(b[frameStart+8:])
+		checksum := xxh3.Hash(b[frameStart+frameChecksumSize:])
 		binary.LittleEndian.PutUint64(b[frameStart:], checksum)
 		message.Header.Checksum = checksum
-		frameChecksums = binary.LittleEndian.AppendUint64(frameChecksums, checksum)
 	}
 
 	batchHeader := batch.Header{
@@ -134,9 +140,39 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 		BatchLength:     uint64(batch.HeaderSize + len(b) - blobStart),
 		MessageCount:    uint32(len(s.Messages)),
 	}
-	batchHeader.BatchChecksum = batchHeader.Checksum(frameChecksums)
+	// The batch checksum hashes the header meta fields and then every frame
+	// checksum. Those sit at the head of each frame, apart from one another,
+	// so they are gathered into the spare capacity past the request instead
+	// of into a buffer of their own.
+	scratch := batchHeader.AppendChecksumMeta(b[len(b):])
+	frame := blobStart
+	for i := range s.Messages {
+		scratch = append(scratch, b[frame:frame+frameChecksumSize]...)
+		frame += batch.MessageHeaderSize + len(s.Messages[i].Payload) + len(s.Messages[i].UserHeaders)
+	}
+	batchHeader.BatchChecksum = xxh3.Hash(scratch)
 	batchHeader.EncodeInto(b[headerStart:blobStart])
 	return b, nil
+}
+
+// encodedSize is the number of bytes AppendBinary appends. It is read after
+// compression has settled every payload length.
+func (s *SendMessages) encodedSize() int {
+	const (
+		metadataLengthSize = 4 // u32 length of the metadata that follows it
+		kindAndLengthSize  = 2 // u8 kind and u8 length ahead of an identifier or partitioning value
+		messagesCountSize  = 4 // u32 message count that ends the metadata
+	)
+	size := metadataLengthSize +
+		kindAndLengthSize + s.StreamId.Length() +
+		kindAndLengthSize + s.TopicId.Length() +
+		kindAndLengthSize + len(s.Partitioning.Value) +
+		messagesCountSize +
+		batch.HeaderSize
+	for i := range s.Messages {
+		size += batch.MessageHeaderSize + len(s.Messages[i].Payload) + len(s.Messages[i].UserHeaders)
+	}
+	return size
 }
 
 // compressPayloads compresses each payload in place. The header length is

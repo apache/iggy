@@ -177,7 +177,11 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 				return nil, err
 			}
 		}
-		frozen := append([]byte(nil), frame...)
+		// The operation owns a copy of the frame, because each attempt stamps it
+		// and a replay sends it again. The copy comes from a pool and returns
+		// to it when the last holder releases the frame.
+		pooled := operationFramePool.Get().(*[]byte)
+		frozen := append((*pooled)[:0], frame...)
 		c.mtx.Lock()
 		fence := c.sessionFence
 		err := epoch.err()
@@ -193,6 +197,8 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		}
 		c.mtx.Unlock()
 		if err != nil {
+			// No operation took the copy.
+			putFrameBytes(pooled, frozen)
 			if c.sessionRecovers(ctx, err) {
 				if ticket != nil {
 					ticket.releaseOperation()
@@ -210,6 +216,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		} else {
 			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: append([]byte(nil), query...), fence: fence, frame: newOperationFrame(frozen, nil), replica: replica}
 		}
+		operation.frame.pooled = pooled
 		operation.budget = budget
 		operation.replyProtocol = replyProtocol
 		operation.frame.uncancellable = committing

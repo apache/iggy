@@ -413,6 +413,41 @@ func TestSerialize_SendMessagesSkipsCompressionBelowTheFloor(t *testing.T) {
 	}
 }
 
+// TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer pins the encoder's promise: a buffer that has held a request has room for the next one and for the scratch its batch checksum is hashed in
+func TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer(t *testing.T) {
+	numericId, _ := iggcon.NewIdentifier(uint32(1))
+	namedId, _ := iggcon.NewIdentifier("test_stream_id")
+	key, err := iggcon.EntityIdString("test_messages_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := func(count int) []iggcon.IggyMessage {
+		out := make([]iggcon.IggyMessage, count)
+		for i := range out {
+			out[i] = iggcon.IggyMessage{
+				Header:      iggcon.MessageHeader{OriginTimestamp: uint64(1000 + i)},
+				Payload:     bytes.Repeat([]byte{byte(i)}, 64+i%32),
+				UserHeaders: bytes.Repeat([]byte{0xAB}, i%8),
+			}
+		}
+		return out
+	}
+	for name, request := range map[string]*SendMessages{
+		"one message":           {StreamId: numericId, TopicId: numericId, Partitioning: iggcon.PartitionId(1), Messages: messages(1)},
+		"a batch of a thousand": {StreamId: namedId, TopicId: namedId, Partitioning: key, Messages: messages(1000)},
+	} {
+		var buf []byte
+		// AllocsPerRun discards its warm-up run, which is the one that grows the buffer
+		if allocs := testing.AllocsPerRun(100, func() {
+			if buf, err = request.AppendBinary(buf[:0]); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Errorf("%s: %v allocations, want none", name, allocs)
+		}
+	}
+}
+
 func createDefaultMessageHeaders() []iggcon.HeaderEntry {
 	return []iggcon.HeaderEntry{
 		{Key: iggcon.HeaderKey{Kind: iggcon.String, Value: []byte("HeaderKey1")}, Value: iggcon.HeaderValue{Kind: iggcon.String, Value: []byte("Value 1")}},

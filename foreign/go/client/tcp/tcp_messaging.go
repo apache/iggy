@@ -71,7 +71,12 @@ func (c *IggyTcpClient) SendMessages(
 		Compression: c.MessageCompression, StreamId: streamId, TopicId: topicId,
 		Partitioning: resolved, Messages: messages,
 	}
-	payload, err := request.MarshalBinary()
+	// The request is encoded into a pooled buffer. Each attempt copies it into
+	// the frame it sends, so nothing holds the buffer once this call returns.
+	bp := acquireRequestBuf()
+	defer releaseRequestBuf(bp)
+	payload, err := request.AppendBinary((*bp)[:0])
+	*bp = payload
 	if err != nil {
 		return nil, err
 	}
