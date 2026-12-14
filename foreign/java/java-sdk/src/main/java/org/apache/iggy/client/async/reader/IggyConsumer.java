@@ -26,6 +26,7 @@ import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -180,6 +181,15 @@ public final class IggyConsumer {
     /** The partitions of the reader. */
     public List<Long> partitions() {
         return reader.partitions();
+    }
+
+    /**
+     * The offset this consumer last stored on the server for {@code partitionId}, or empty until a store of it
+     * succeeded. Under {@code OnRead}, it is also the last offset of each batch that the consumer took from its reader.
+     * See {@link PartitionReader#lastStoredOffset}.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return reader.lastStoredOffset(partitionId);
     }
 
     /**

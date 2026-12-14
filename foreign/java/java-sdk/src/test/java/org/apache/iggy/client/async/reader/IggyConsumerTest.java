@@ -126,6 +126,23 @@ class IggyConsumerTest {
                 .hasCauseInstanceOf(IggyClientException.class);
     }
 
+    /** Under OnRead the read stored its whole batch, and the shutdown moves it back to the last message handed over. */
+    @Test
+    void shouldReportTheStoreOfTheWholeBatchAndThenTheStoreOfTheShutdownUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        CompletableFuture<ReceivedMessage> first = consumer.next();
+        transport.nextRead().answer(section(1, 0, 1, 2, 3));
+        offset(first);
+
+        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
+
+        offset(consumer.next());
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
+    }
+
     @Test
     void shouldKeepTheMessageWhenNextIsCancelledBeforeTheReadCompletes() throws Exception {
         FakeTransport transport = new FakeTransport(false);

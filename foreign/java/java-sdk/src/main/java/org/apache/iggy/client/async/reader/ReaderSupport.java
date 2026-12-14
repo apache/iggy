@@ -149,6 +149,18 @@ final class ReaderSupport {
         return stored.map(info -> info.storedOffset().add(BigInteger.ONE)).orElse(BigInteger.ZERO);
     }
 
+    static void takeLookup(Partition partition, Optional<ConsumerOffsetInfo> stored) {
+        partition.startUnresolved = false;
+        partition.startFoundNoOffset = stored.isEmpty();
+        if (stored.isPresent()) {
+            partition.position = PollingStrategy.next();
+            partition.fromRead = false;
+        } else if (partition.position.kind() == PollingKind.Offset) {
+            // The first read stores from the start offset on, so the close moves back before it.
+            partition.baseline = partition.position.value();
+        }
+    }
+
     /** Polls {@code strategy} without a store. A {@code Last} poll asks for the count of the reader. */
     static CompletableFuture<PolledMessages> checkPoll(
             ReaderTransport transport, PollOptions options, long id, PollingStrategy strategy, Duration maxWait) {

@@ -91,6 +91,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
 import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
 import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
+import static org.apache.iggy.client.async.reader.ReaderSupport.takeLookup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -152,7 +153,7 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
-    private final ReaderTransport transport;
+    private final ReaderTransportWithOffsetTracker transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
     private final PollOptions options;
@@ -219,7 +220,7 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.transport = transport;
+        this.transport = new ReaderTransportWithOffsetTracker(transport, options.commit());
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -395,6 +396,16 @@ public final class PartitionReader implements AutoCloseable {
      */
     public List<Long> partitions() {
         return partitionIds;
+    }
+
+    /**
+     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a seek
+     * or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of each
+     * read, which the server stored with the read, so it can be ahead of the batches handed over. A store by another
+     * member or session does not change it.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return transport.getStoredOffset(partitionId);
     }
 
     /**
@@ -805,6 +816,7 @@ public final class PartitionReader implements AutoCloseable {
                 partition.position = PollingStrategy.next();
             }
         }
+        transport.recordMove(partition.id, target);
     }
 
     private void endSeek(Partition partition, Seek seek, Throwable error) {
@@ -1064,18 +1076,6 @@ public final class PartitionReader implements AutoCloseable {
                         : CompletableFuture.completedFuture(null));
     }
 
-    private static void takeLookup(Partition partition, Optional<ConsumerOffsetInfo> stored) {
-        partition.startUnresolved = false;
-        partition.startFoundNoOffset = stored.isEmpty();
-        if (stored.isPresent()) {
-            partition.position = PollingStrategy.next();
-            partition.fromRead = false;
-        } else if (partition.position.kind() == PollingKind.Offset) {
-            // The first read stores from the start offset on, so the close moves back before it.
-            partition.baseline = partition.position.value();
-        }
-    }
-
     /**
      * Polls the first message at a position that a fetch does not take, apart from the reads of the groups. The
      * partition then reads from that message, so under {@code OnRead} the close moves back before it. Without a
@@ -1163,13 +1163,14 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        sent.whenCompleteAsync(
+        CompletableFuture<List<FetchedMessages>> recorded = transport.trackRead(sent);
+        recorded.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);
                     release(prepared.keySet(), sections, error);
                 },
                 loop);
-        return sent;
+        return recorded;
     }
 
     /**
