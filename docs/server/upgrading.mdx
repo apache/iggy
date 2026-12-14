@@ -214,16 +214,35 @@ slot = 0
 executable = "/opt/iggy/current/iggy-server"
 data_directory = "/var/lib/iggy/node-0"
 configuration = "/etc/iggy/node-0.toml"
+arguments = ["--replica-id", "0"]
+environment = { IGGY_CONFIG_PATH = "/etc/iggy/node-0.toml", IGGY_PATH = "/var/lib/iggy/node-0" }
+working_directory = "/var/lib/iggy/node-0"
 log_file = "/var/log/iggy/node-0.log"
 tcp = "10.0.0.10:8090"
 http = "http://10.0.0.10:3000"
 ```
 
-Add one `[[slots]]` table per replica. Every command takes the file with `--deployment`.
+Add one `[[slots]]` table per replica. Pass the file before the subcommand, for example `iggy-upgrade --deployment deployment.toml status`. The supervisor clears the inherited environment. Set the server arguments and environment explicitly, including the replica ID, data directory and configuration path for each slot. The TCP endpoint must accept plain TCP. HTTP uses the system trust configuration.
+
+| Setting | Meaning |
+| --- | --- |
+| `cluster.activation_level` | Level already activated on the deployment. Check its release activation status before planning. |
+| `cluster.replica_auth` | Whether replica authentication is enabled. Defaults to false. |
+| `cluster.installed_client_protocols` | Packed protocol versions used by installed clients. Include every version to check compatibility. |
+| `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
+| `cluster.call_timeout_ms` | Timeout for one cluster call. Defaults to 10000 ms. |
+| `policy.poll_interval_ms` | Delay between observations. Defaults to 250 ms. |
+| `policy.stop_budget_ms`, `policy.rejoin_budget_ms` | Time to obtain a safe stop and to wait for rejoin. Defaults to 120000 and 300000 ms. |
+| `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request and grace period before forced termination. Defaults to 60000 and 30000 ms. |
+| `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
+
+A halted plan keeps the maintenance window open. Check `status`, correct the reported cause and use `resume`. If the restarted process exits before the window closes, resume with the original disk available so the supervisor can start the selected executable again. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+
+A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
 
 | Command | What it does |
 | --- | --- |
-| `assess --target <path>` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It changes nothing and journals the plan digest. |
+| `assess --target <path>` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It leaves server processes alone. It can create the journal, claim ownership and record the assessment digest. |
 | `roll --target <path>` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
 | `status`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
 

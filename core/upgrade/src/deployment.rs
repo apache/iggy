@@ -190,7 +190,88 @@ impl Deployment {
         {
             return Err(DeploymentError::JournalOnVolume(shared.slot));
         }
+        deployment.validate(path)?;
         Ok(deployment)
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), DeploymentError> {
+        let invalid = |detail: String| DeploymentError::Read {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, detail),
+        };
+        if self.slots.is_empty() {
+            return Err(invalid("no slots configured".into()));
+        }
+        let policy = self.policy;
+        for (name, value) in [
+            ("poll_interval_ms", policy.poll_interval_ms),
+            ("stop_budget_ms", policy.stop_budget_ms),
+            ("rejoin_budget_ms", policy.rejoin_budget_ms),
+            ("request_budget_ms", policy.request_budget_ms),
+            ("stop_grace_ms", policy.stop_grace_ms),
+            ("call_timeout_ms", self.cluster.call_timeout_ms),
+        ] {
+            if value == 0
+                || std::time::Instant::now()
+                    .checked_add(Duration::from_millis(value))
+                    .is_none()
+            {
+                return Err(invalid(format!("invalid {name} {value}")));
+            }
+        }
+        let mut endpoints = BTreeSet::new();
+        for row in &self.slots {
+            for (url, tcp) in [
+                (format!("tcp://{}", row.tcp), true),
+                (row.http.clone(), false),
+            ] {
+                let address = reqwest::Url::parse(&url).map_err(|error| {
+                    invalid(format!("invalid endpoint of slot {} ({error})", row.slot))
+                })?;
+                let host = address
+                    .host_str()
+                    .ok_or_else(|| invalid(format!("missing host for slot {}", row.slot)))?;
+                let port = address
+                    .port_or_known_default()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| {
+                        invalid(format!("missing or zero port for slot {}", row.slot))
+                    })?;
+                if (!tcp && !matches!(address.scheme(), "http" | "https"))
+                    || (tcp && !matches!(address.path(), "" | "/"))
+                    || !endpoints.insert((host.to_owned(), port))
+                {
+                    return Err(invalid(format!(
+                        "duplicate or invalid endpoint on slot {}",
+                        row.slot
+                    )));
+                }
+            }
+            for (index, arg) in row.arguments.iter().enumerate() {
+                let id = if arg == "--replica-id" {
+                    row.arguments.get(index + 1).map_or("", String::as_str)
+                } else if let Some(id) = arg.strip_prefix("--replica-id=") {
+                    id
+                } else {
+                    continue;
+                };
+                if id.parse::<u8>().ok() != Some(row.slot) {
+                    return Err(invalid(format!(
+                        "--replica-id does not match slot {}",
+                        row.slot
+                    )));
+                }
+            }
+            if let Some(file) = row.environment.get("IGGY_CONFIG_PATH")
+                && row.configuration.as_deref() != Some(Path::new(file))
+            {
+                return Err(invalid(format!(
+                    "IGGY_CONFIG_PATH differs from configuration for slot {}",
+                    row.slot
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The launch of every slot for the supervisor.
@@ -220,15 +301,39 @@ impl Deployment {
         let password = match &self.cluster.password {
             CredentialSource::Environment { variable } => env::var(variable)
                 .map_err(|_| DeploymentError::MissingPassword(format!("variable {variable}")))?,
-            CredentialSource::File { path } => fs::read_to_string(path)
-                .map_err(|source| DeploymentError::Read {
+            CredentialSource::File { path } => {
+                let file = fs::File::open(path).map_err(|source| DeploymentError::Read {
                     path: path.clone(),
                     source,
-                })?
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
+                })?;
+                if file
+                    .metadata()
+                    .map_err(|source| DeploymentError::Read {
+                        path: path.clone(),
+                        source,
+                    })?
+                    .mode()
+                    & 0o077
+                    != 0
+                {
+                    return Err(DeploymentError::Read {
+                        path: path.clone(),
+                        source: io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "password file must be private",
+                        ),
+                    });
+                }
+                std::io::read_to_string(file)
+                    .map_err(|source| DeploymentError::Read {
+                        path: path.clone(),
+                        source,
+                    })?
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            }
         };
         if password.is_empty() {
             return Err(DeploymentError::MissingPassword(

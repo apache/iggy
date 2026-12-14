@@ -567,6 +567,7 @@ async fn expect_messages(cluster: &Cluster, rounds: u32) {
 /// An executable that reports `identity` as its build.
 fn identity_script(directory: &Path, identity: &ReleaseIdentity) -> PathBuf {
     let reported = ReportedIdentity {
+        format: 1,
         server: identity.key.server.to_string(),
         replica_wire_revision: identity.key.wire.0,
         protocol_minimum: identity.protocol.minimum,

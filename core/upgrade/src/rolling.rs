@@ -32,7 +32,7 @@ use crate::journal::{
     StepTarget, Terminal, WithheldReason,
 };
 use crate::matrix::StepMode;
-use crate::release::ReleaseKey;
+use crate::release::{ReleaseIdentity, ReleaseKey};
 use crate::supervisor::{
     ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SelectedExecutable, SlotExecutor,
 };
@@ -133,7 +133,33 @@ pub struct Survey {
     /// The single verified process of each slot that runs.
     pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
     /// The build line each running process reports.
-    pub releases: BTreeMap<NodeSlot, ReleaseKey>,
+    pub releases: BTreeMap<NodeSlot, ReleaseIdentity>,
+}
+
+impl Survey {
+    /// Assess local ownership of voters and learners before accepting an upgrade.
+    #[must_use]
+    pub fn control_proof(
+        &self,
+        restart_policies_disabled: bool,
+    ) -> crate::assessment::ControlProof {
+        let mut active = self
+            .members
+            .members
+            .iter()
+            .filter(|member| member.role != MemberRole::None)
+            .peekable();
+        let exclusive = active.peek().is_some()
+            && active.all(|member| self.processes.contains_key(&member.slot));
+        crate::assessment::ControlProof {
+            supervision: if exclusive {
+                crate::assessment::Supervision::ExclusiveLocal
+            } else {
+                crate::assessment::Supervision::External
+            },
+            restart_policies_disabled,
+        }
+    }
 }
 
 /// The one-node-at-a-time controller over the journal, the cluster and the executor.
@@ -342,7 +368,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
     async fn settle(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
         match intent.effect {
             IntendedEffect::OpenMaintenance => self.settle_open(intent).await,
-            IntendedEffect::StopProcess => self.settle_stop(intent).await,
+            IntendedEffect::StopProcess => self.settle_stop(intent, true).await,
             IntendedEffect::StartProcess { .. } => self.settle_start(intent).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
             IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
@@ -364,6 +390,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             );
             JournalEntry::PlanCompleted { generation }
         };
+        self.journal.compact()?;
         let _: RecordSequence = self.journal.append(entry)?;
         Ok(())
     }
@@ -546,7 +573,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     ..ExpectedPrior::default()
                 };
                 let intent = self.intend(IntendedEffect::StopProcess, expected, target)?;
-                return self.settle_stop(&intent).await;
+                return self.settle_stop(&intent, false).await;
             }
             match self.stop_gate(&plan, slot, operation).await {
                 Gate::Open(authorization) => {
@@ -555,7 +582,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                         authorization.expected(Some(operation)),
                         target,
                     )?;
-                    return self.settle_stop(&intent).await;
+                    return self.settle_stop(&intent, false).await;
                 }
                 Gate::Wait(reason) if Instant::now() < deadline => {
                     tracing::debug!(slot = slot.0, "Waiting to stop {slot}: {reason}.");
@@ -656,7 +683,11 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         }
     }
 
-    async fn settle_stop(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+    async fn settle_stop(
+        &mut self,
+        intent: &StepIntent,
+        mut uncertain: bool,
+    ) -> Result<(), RollingError> {
         let plan = self.open_plan()?;
         let slot = intent.target.slot;
         let process = current_process(&plan, slot)?;
@@ -712,6 +743,18 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             }
             match self.stop_gate(&plan, slot, operation).await {
                 Gate::Open(_) => {}
+                Gate::Wait(_) if uncertain && Instant::now() < deadline => {
+                    self.pause().await;
+                    continue;
+                }
+                Gate::Wait(reason) | Gate::Halt(_, _, reason) if uncertain => {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::NodeDidNotReturn,
+                        RecoveryChoice::RestoreNodeThenResume,
+                        reason,
+                    );
+                }
                 Gate::Wait(reason) | Gate::Halt(_, _, reason) => {
                     tracing::warn!(
                         slot = slot.0,
@@ -720,9 +763,22 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     return self.withhold(intent, WithheldReason::AssessmentChanged, &reason);
                 }
             }
+            let proof = self.cluster.node_evidence(slot).await?;
+            if proof.process_id != process.pid.0 {
+                return self.halt(
+                    Some(slot),
+                    RecoveryCause::ForeignOccupant,
+                    RecoveryChoice::RemoveForeignProcessThenResume,
+                    format!(
+                        "the server on {slot} reports pid {}, expected {}",
+                        proof.process_id, process.pid.0
+                    ),
+                );
+            }
             if self.dispatch_stop(intent, &process).await? {
                 return Ok(());
             }
+            uncertain = true;
         }
     }
 
@@ -835,7 +891,12 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             };
             match occupants.as_slice() {
                 [] => {}
-                [process] if process.executable == selected.digest => {
+                [process]
+                    if process.executable == selected.digest
+                        && plan.plan.processes.get(&slot).is_some_and(|planned| {
+                            planned.configuration == process.configuration
+                        }) =>
+                {
                     tracing::info!(
                         slot = slot.0,
                         pid = process.pid.0,
@@ -1017,17 +1078,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         if member.health != NodeHealth::Ready {
             return Err(missing(format!("{slot} is {}", member.health)));
         }
-        let evidence = self
-            .cluster
-            .node_evidence(slot)
-            .await
-            .map_err(|error| missing(error.to_string()))?;
-        if evidence.process_id != process.pid.0 {
-            return Err(missing(format!(
-                "process {} answered for {slot}, the supervisor started {}",
-                evidence.process_id, process.pid.0
-            )));
-        }
         let floor = match (intent.expected.observer, intent.expected.applied_floor) {
             (Some(observer), Some(floor)) if observer == members.observer => floor,
             _ => {
@@ -1038,6 +1088,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     .applied
             }
         };
+        let evidence = self
+            .cluster
+            .rejoin_evidence(slot, floor)
+            .await
+            .map_err(|error| missing(error.to_string()))?;
+        if evidence.process_id != process.pid.0 {
+            return Err(missing(format!(
+                "process {} answered for {slot}, the supervisor started {}",
+                evidence.process_id, process.pid.0
+            )));
+        }
         if evidence.applied < floor {
             return Err(missing(format!(
                 "{slot} applied metadata op {}, the primary had {}",
@@ -1073,17 +1134,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     "a close follows an open window",
                 ))?;
         let process = current_process(&plan, slot)?;
-        if self.executor.probe(&process).await? == ProcessState::Exited {
-            return self.halt(
-                Some(slot),
-                RecoveryCause::NodeDidNotReturn,
-                RecoveryChoice::RestoreNodeThenResume,
-                format!(
-                    "process {} of {slot} exited while its window was open",
-                    process.pid.0
-                ),
-            );
-        }
         let deadline = Instant::now() + self.policy.request_budget;
         let members = loop {
             match self.cluster.members().await {
@@ -1119,6 +1169,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
 
     async fn settle_close(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
         let slot = intent.target.slot;
+        let process = current_process(&self.open_plan()?, slot)?;
+        if self.executor.probe(&process).await? == ProcessState::Exited {
+            return self.withhold(
+                intent,
+                WithheldReason::StartFailed,
+                "the process exited before its maintenance window closed",
+            );
+        }
         let operation = intent
             .expected
             .operation
@@ -1299,14 +1357,20 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
 
     fn take_cancel_marker(&mut self) -> Result<(), RollingError> {
         let marker = self.journal.directory().join(CANCEL_MARKER);
-        if !marker.exists() {
-            return Ok(());
-        }
-        if self
-            .journal
-            .state()
-            .open_plan()
-            .is_some_and(|plan| !plan.cancel_requested)
+        let marker_text = match fs::read_to_string(&marker) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(JournalError::Io {
+                    path: marker,
+                    source,
+                }
+                .into());
+            }
+        };
+        if let Some(plan) = self.journal.state().open_plan()
+            && !plan.cancel_requested
+            && marker_text == format!("{} {}", plan.generation.0, self.journal.term().0)
         {
             self.request_cancel()?;
         }
@@ -1367,7 +1431,7 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
         if let [process] = executor.occupants(member.slot).await?.as_slice() {
             let release = executor.release_of(process).await?;
             let _: Option<ProcessIdentity> = processes.insert(member.slot, *process);
-            let _: Option<ReleaseKey> = releases.insert(member.slot, release.key);
+            let _: Option<ReleaseIdentity> = releases.insert(member.slot, release);
         }
     }
     Ok(Survey {
@@ -1426,7 +1490,7 @@ pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
         slots.push(SlotObservation {
             slot: member.slot,
             disk: member.disk,
-            release: release.clone(),
+            release: release.key.clone(),
             executable: process.map_or(Digest([0; 32]), |process| process.executable),
             configuration: process.map_or(Digest([0; 32]), |process| process.configuration),
             role,
@@ -1476,7 +1540,20 @@ pub fn rolling_plan(
         slots.sort_by_key(|slot| (*slot == survey.members.observer, *slot));
         slots
     });
-    let sources: BTreeSet<&ReleaseKey> = survey.releases.values().collect();
+    if survey
+        .releases
+        .values()
+        .any(|release| release.key == target.identity.key && *release != target.identity)
+    {
+        return Err(RollingError::InvalidPlan(
+            "the target reports different formats for the same release".into(),
+        ));
+    }
+    let sources: BTreeSet<_> = survey
+        .releases
+        .values()
+        .map(|release| &release.key)
+        .collect();
     let [source] = sources.into_iter().collect::<Vec<_>>()[..] else {
         return Err(RollingError::InvalidPlan(
             "the slots do not run one build".to_owned(),
@@ -1503,7 +1580,8 @@ pub fn rolling_plan(
 
 fn validate(plan: &RollingPlan) -> Result<(), RollingError> {
     let unique: BTreeSet<&NodeSlot> = plan.order.iter().collect();
-    if unique.len() != plan.order.len() || plan.order.is_empty() {
+    if unique.len() != plan.order.len() || plan.order.is_empty() || unique.len() != plan.disks.len()
+    {
         return Err(RollingError::InvalidPlan(
             "the order must name each slot once".to_owned(),
         ));
@@ -1574,7 +1652,11 @@ fn slot_progress(plan: &PlanState<RollingPlan>, slot: NodeSlot) -> SlotProgress 
             Some(StepOutcome::Withheld {
                 reason: WithheldReason::StartFailed,
                 ..
-            }) if step.intent.effect == IntendedEffect::AwaitRejoin => {
+            }) if matches!(
+                step.intent.effect,
+                IntendedEffect::AwaitRejoin | IntendedEffect::CloseMaintenance
+            ) =>
+            {
                 // The started process exited, so the slot is down again and the next start repairs forward.
                 progress.phase = Phase::Stopped;
                 progress.started = None;

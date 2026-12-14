@@ -26,11 +26,9 @@ use strum::IntoEnumIterator;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt};
-use upgrade::assessment::{
-    Assessment, AssessmentError, AssessmentRequest, ControlProof, Supervision, assess,
-};
+use upgrade::assessment::{Assessment, AssessmentError, AssessmentRequest, assess};
 use upgrade::catalog::compiled_matrix;
-use upgrade::cluster_control::{ControlError, MemberRole, SdkClusterControl};
+use upgrade::cluster_control::{ControlError, SdkClusterControl};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence};
@@ -41,11 +39,16 @@ use upgrade::rolling::{
 };
 use upgrade::supervisor::{LocalExecutor, SelectedExecutable, Supervisor, SupervisorError};
 
-const REFUSED: u8 = 2;
+const REFUSED: u8 = 4;
 const HALTED: u8 = 3;
 
 #[derive(Debug, Parser)]
-#[command(name = "iggy-upgrade", version, about)]
+#[command(
+    name = "iggy-upgrade",
+    version,
+    about,
+    after_help = "Exit codes: 0 success, 1 failure, 2 usage, 3 halted, 4 refused or cancelled execution."
+)]
 struct Cli {
     /// The deployment file: slots, executables, data directories, journal and cluster access.
     #[arg(long, short)]
@@ -56,7 +59,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Explain every route to the target build and what blocks it. Changes nothing.
+    /// Explain routes and record the assessment without changing server processes.
     Assess(AssessArguments),
     /// Plan and run a rolling upgrade to the target build, one node at a time.
     Roll(RollArguments),
@@ -135,7 +138,7 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(code) => code,
         Err(error) => {
-            tracing::error!("The upgrade command failed: {error}");
+            eprintln!("The upgrade command failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -175,8 +178,11 @@ async fn assess_target(
     match ControlJournal::<RollingPlan>::open(&deployment.journal) {
         Ok((mut journal, _)) => {
             let _: RecordSequence = journal.append(JournalEntry::Assessed { digest })?;
-            print(&format!("Assessment digest {digest} was journaled."))?;
+            if !arguments.json {
+                print(&format!("Assessment digest {digest} was journaled."))?;
+            }
         }
+        Err(JournalError::Locked(_)) if arguments.json => {}
         Err(JournalError::Locked(_)) => print(&format!(
             "Assessment digest {digest}. A running plan holds the journal, so it was not journaled."
         ))?,
@@ -218,7 +224,7 @@ async fn roll(deployment: &Deployment, arguments: RollArguments) -> Result<ExitC
         RollingPolicy::from(deployment.policy),
     );
     let _: PlanGeneration = controller.accept(plan, &assessed.assessment)?;
-    report(controller.drive(false).await?)
+    report(controller.drive(false).await?, false)
 }
 
 fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
@@ -238,14 +244,18 @@ fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError>
 async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
     let mut controller = controller(deployment, journal)?;
-    report(controller.drive(true).await?)
+    report(controller.drive(true).await?, false)
 }
 
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let journal = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
         Ok((journal, _)) => journal,
         Err(JournalError::Locked(directory)) => {
-            fs::write(directory.join(CANCEL_MARKER), b"")?;
+            let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
+            let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
+            let temp = directory.join(format!("{CANCEL_MARKER}.{}", std::process::id()));
+            fs::write(&temp, format!("{} {}", plan.generation.0, state.term.0))?;
+            fs::rename(temp, directory.join(CANCEL_MARKER))?;
             print("A running controller holds the journal. It cancels before its next step.")?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -260,7 +270,7 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     {
         controller.request_cancel()?;
     }
-    report(controller.drive(false).await?)
+    report(controller.drive(false).await?, true)
 }
 
 fn controller(
@@ -297,27 +307,14 @@ async fn assessed(
     target: &Path,
     modes: &[StepMode],
 ) -> Result<Assessed, CommandError> {
-    let reported = Supervisor::executable_identity(target)?;
+    let reported = Supervisor::inspect_executable(target, deployment.call_timeout()).await?;
     let selected = SelectedExecutable {
         path: reported.path,
         digest: reported.digest,
         identity: reported.release,
     };
     let survey = survey(cluster, executor).await?;
-    let exclusive = survey
-        .members
-        .members
-        .iter()
-        .filter(|member| member.role != MemberRole::None)
-        .all(|member| survey.processes.contains_key(&member.slot));
-    let control = ControlProof {
-        supervision: if exclusive {
-            Supervision::ExclusiveLocal
-        } else {
-            Supervision::External
-        },
-        restart_policies_disabled: deployment.restart_policies_disabled,
-    };
+    let control = survey.control_proof(deployment.restart_policies_disabled);
     let request = AssessmentRequest {
         target: selected.identity.key.clone(),
         profile: deployment.profile(modes),
@@ -335,7 +332,7 @@ async fn assessed(
     })
 }
 
-fn report(progress: RollProgress) -> Result<ExitCode, CommandError> {
+fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandError> {
     match progress {
         RollProgress::Completed => {
             print("Every slot runs the target build and every window closed.")?;
@@ -343,7 +340,11 @@ fn report(progress: RollProgress) -> Result<ExitCode, CommandError> {
         }
         RollProgress::Cancelled => {
             print("The plan was cancelled after the step in flight was reconciled.")?;
-            Ok(ExitCode::SUCCESS)
+            Ok(if cancelling {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(REFUSED)
+            })
         }
         RollProgress::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;

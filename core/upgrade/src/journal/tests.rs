@@ -456,6 +456,7 @@ fn given_a_record_that_contradicts_terminal_history_on_disk_when_opening_should_
         .append(JournalEntry::PlanCompleted { generation })
         .expect("complete");
     let forged = JournalRecord {
+        format: JOURNAL_FORMAT,
         sequence: journal.state().next_sequence,
         term: journal.term(),
         entry: JournalEntry::<String>::CancellationApplied { generation },

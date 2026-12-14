@@ -233,6 +233,7 @@ fn given_nested_or_relative_paths_when_configuring_should_refuse() {
         ..launch(root.path(), 3)
     };
 
+    fs::create_dir_all(&inner.data_directory).unwrap();
     let nested = Supervisor::new([outer, inner]);
     let unanchored = Supervisor::new([relative]);
 
@@ -281,6 +282,7 @@ fn launch(root: &Path, slot: u8) -> SlotLaunch {
 fn reported_candidate() -> ReportedIdentity {
     let candidate = candidate_identity().expect("candidate");
     ReportedIdentity {
+        format: 1,
         server: candidate.key.server.to_string(),
         replica_wire_revision: candidate.key.wire.0,
         protocol_minimum: candidate.protocol.minimum,

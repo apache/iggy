@@ -42,7 +42,7 @@ pub const STORAGE_RECOVERING_GAUGE: &str = "partitions_storage_recovering";
 pub const UNTRUSTED_LOG_GAUGE: &str = "partitions_untrusted_log";
 const METRICS_PATH: &str = "/metrics";
 const STATS_PATH: &str = "/stats";
-const LOCAL_READ_PATH: &str = "/streams?limit=1";
+const LOCAL_READ_PATH: &str = "/cluster/members?consistency=serializable&limit=1";
 const LOGIN_PATH: &str = "/users/login";
 
 /// The membership revision a change names as its expected revision.
@@ -261,6 +261,14 @@ pub trait ClusterControl: Send + Sync {
     ) -> Result<MutationView, ControlError>;
     /// What `slot` reports about itself, read directly from that node.
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError>;
+    /// Read recovery gauges once the local applied position reaches the required floor.
+    async fn rejoin_evidence(
+        &self,
+        slot: NodeSlot,
+        _floor: MetadataPosition,
+    ) -> Result<NodeEvidence, ControlError> {
+        self.node_evidence(slot).await
+    }
 }
 
 /// Where one node serves clients.
@@ -429,6 +437,22 @@ impl SdkClusterControl {
             .ok_or_else(|| ControlError::NoPrimary(format!("{} has no endpoint", members.observer)))
     }
 
+    async fn answers_as_primary(&self, endpoint: &ClusterEndpoint) -> bool {
+        let Some(base) = endpoint.http.as_ref() else {
+            return false;
+        };
+        let Ok(response) = self.get(endpoint.slot, base, LOCAL_READ_PATH).await else {
+            return false;
+        };
+        response
+            .json::<ClusterMembers>()
+            .await
+            .is_ok_and(|members| {
+                members.observation.observer.get() == endpoint.slot.0
+                    && members.observation.observer_role == ClusterObserverRole::Primary
+            })
+    }
+
     async fn read_members(&self, session: &TcpClient) -> Result<ClusterMembers, ControlError> {
         let mut query = PageQuery::default();
         let mut first = self
@@ -584,7 +608,9 @@ impl ClusterControl for SdkClusterControl {
                         read.observation.observer, read.observation.observer_role
                     );
                 }
-                Err(ControlError::OperationNotFound) => {
+                Err(ControlError::OperationNotFound)
+                    if self.answers_as_primary(&endpoint).await =>
+                {
                     return Err(ControlError::OperationNotFound);
                 }
                 Err(error) => {
@@ -622,7 +648,11 @@ impl ClusterControl for SdkClusterControl {
                 Ok(read) => {
                     last = format!("node {} is no primary", read.observation.observer);
                 }
-                Err(ControlError::OperationNotFound) => return Ok(None),
+                Err(ControlError::OperationNotFound)
+                    if self.answers_as_primary(&endpoint).await =>
+                {
+                    return Ok(None);
+                }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
                     last = error.to_string();
@@ -690,18 +720,20 @@ impl ClusterControl for SdkClusterControl {
     }
 
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
+        self.rejoin_evidence(slot, MetadataPosition(0)).await
+    }
+
+    async fn rejoin_evidence(
+        &self,
+        slot: NodeSlot,
+        floor: MetadataPosition,
+    ) -> Result<NodeEvidence, ControlError> {
         let base = self
             .endpoints
             .iter()
             .find(|endpoint| endpoint.slot == slot)
             .and_then(|endpoint| endpoint.http.clone())
             .ok_or_else(|| ControlError::Evidence(format!("{slot} has no HTTP address")))?;
-        let stats: Stats = self
-            .get(slot, &base, STATS_PATH)
-            .await?
-            .json()
-            .await
-            .map_err(ControlError::from)?;
         let local = self.get(slot, &base, LOCAL_READ_PATH).await?;
         let applied = local
             .headers()
@@ -709,6 +741,30 @@ impl ClusterControl for SdkClusterControl {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| ControlError::Evidence(format!("{slot} sent no {APPLIED_OP_HEADER}")))?;
+        if applied < floor.0 {
+            return Err(ControlError::Evidence(format!(
+                "{slot} applied metadata op {applied}, the primary had {}",
+                floor.0
+            )));
+        }
+        let observed = local
+            .json::<ClusterMembers>()
+            .await
+            .map_err(ControlError::from)?
+            .observation
+            .observer
+            .get();
+        if observed != slot.0 {
+            return Err(ControlError::Evidence(format!(
+                "expected {slot}, endpoint reports node {observed}"
+            )));
+        }
+        let stats: Stats = self
+            .get(slot, &base, STATS_PATH)
+            .await?
+            .json()
+            .await
+            .map_err(ControlError::from)?;
         let metrics = self
             .get(slot, &base, METRICS_PATH)
             .await?
@@ -898,13 +954,17 @@ pub fn gauge_sum(metrics: &str, name: &str) -> Option<i64> {
         }
         let value = line.rsplit(' ').next().unwrap_or_default();
         let sample = value.parse::<i64>().ok().or_else(|| {
-            value.parse::<f64>().ok().map(|float| {
-                if float < 0.0 {
-                    -1
-                } else {
-                    i64::from(float > 0.0)
-                }
-            })
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|float| float.is_finite())
+                .map(|float| {
+                    if float < 0.0 {
+                        -1
+                    } else {
+                        i64::from(float > 0.0)
+                    }
+                })
         })?;
         found = true;
         if sample < 0 {

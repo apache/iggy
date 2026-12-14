@@ -241,6 +241,7 @@ components:
     depends_on:
       - "rust-workspace"
       - "rust-binary-protocol"
+      - "rust-sdk"
     paths:
       - "core/upgrade/**"
 

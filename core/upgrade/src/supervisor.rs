@@ -237,6 +237,15 @@ pub enum SupervisorError {
         #[source]
         source: io::Error,
     },
+    /// The launch inputs could not be encoded.
+    #[error("cannot encode launch inputs: {0}")]
+    Encode(#[source] serde_json::Error),
+    /// A process identifier is outside the kernel range.
+    #[error("invalid process id {0}")]
+    InvalidPid(u32),
+    /// The requested wait exceeds the kernel time range.
+    #[error("invalid process wait {0:?}")]
+    InvalidTimeout(Duration),
     /// The process did not exit even after it was killed.
     #[error("process {pid} of {slot} did not exit")]
     StopFailed {
@@ -328,7 +337,8 @@ impl Supervisor {
                 }
             }
             let launch = SlotLaunch {
-                data_directory: canonical(&launch.data_directory),
+                data_directory: fs::canonicalize(&launch.data_directory)
+                    .map_err(io_at(&launch.data_directory))?,
                 ..launch
             };
             let _: Option<SlotLaunch> = by_slot.insert(launch.slot, launch);
@@ -370,26 +380,39 @@ impl Supervisor {
     }
 
     /// The digest of the launch inputs of `slot`: configuration file bytes,
-    /// arguments, environment and working directory. Secrets enter only the digest.
+    /// arguments, non-secret environment settings and working directory.
     ///
     /// # Errors
     /// Returns the failure to read the configuration file.
     pub fn configuration_digest(&self, slot: NodeSlot) -> Result<Digest, SupervisorError> {
-        let launch = self.launch(slot)?;
+        Self::launch_digest(self.launch(slot)?)
+    }
+
+    fn launch_digest(launch: &SlotLaunch) -> Result<Digest, SupervisorError> {
         let file = launch
             .configuration
             .as_deref()
             .map(digest_file)
             .transpose()?;
+        let environment = launch
+            .environment
+            .iter()
+            .filter(|(key, _)| {
+                !["PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY"]
+                    .iter()
+                    .any(|needle| key.contains(needle))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         let inputs = LaunchDigestInputs {
             configuration: file,
             arguments: &launch.arguments,
-            environment: &launch.environment,
+            environment: &environment,
             working_directory: &launch.working_directory,
         };
         serde_json::to_vec(&inputs)
             .map(|bytes| Digest::of(&bytes))
-            .map_err(|_| SupervisorError::Parse(launch.working_directory.clone()))
+            .map_err(SupervisorError::Encode)
     }
 
     /// Start `slot` with `executable`, whose bytes must have `expected`, on its own disk.
@@ -437,13 +460,14 @@ impl Supervisor {
             .open(&launch.log_file)
             .map_err(io_at(&launch.log_file))?;
         let log_copy = log.try_clone().map_err(io_at(&launch.log_file))?;
+        let lease = lock_volume(launch, slot)?;
         let mut command = Command::new(executable);
         let _: &mut Command = command
             .args(&launch.arguments)
             .env_clear()
             .envs(&launch.environment)
             .current_dir(&launch.working_directory)
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(lease))
             .stdout(log)
             .stderr(log_copy)
             .process_group(0);
@@ -585,6 +609,8 @@ impl Supervisor {
     ///
     /// # Errors
     /// As for [`Self::signal_stop`], or [`SupervisorError::StopFailed`].
+    ///
+    /// This blocks the calling thread for up to two grace periods. Use `LocalExecutor` in asynchronous code.
     pub fn stop(
         &mut self,
         recorded: &ProcessIdentity,
@@ -614,12 +640,16 @@ impl Supervisor {
     /// # Errors
     /// Returns the failure to read the process tables.
     pub fn occupants(&self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, SupervisorError> {
-        let configuration = self.configuration_digest(slot)?;
         let mut identities = Vec::new();
         for pid in self.volume_holders(slot)? {
-            if let Some(identity) = self.identify(slot, pid, configuration) {
-                identities.push(identity);
-            }
+            let launch = self.launch(slot)?;
+            let Some(configuration) = observed_configuration(launch, pid)? else {
+                return Err(SupervisorError::IdentityMismatch { slot, pid: pid.0 });
+            };
+            let identity = self
+                .identify(slot, pid, configuration)
+                .ok_or(SupervisorError::IdentityMismatch { slot, pid: pid.0 })?;
+            identities.push(identity);
         }
         Ok(identities)
     }
@@ -635,7 +665,7 @@ impl Supervisor {
         let proc_root = Path::new("/proc");
         let mut holders = Vec::new();
         for entry in fs::read_dir(proc_root).map_err(io_at(proc_root))? {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.map_err(io_at(proc_root))?;
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -645,14 +675,25 @@ impl Supervisor {
                 continue;
             };
             let base = entry.path();
-            let uses =
-                |link: &Path| fs::read_link(link).is_ok_and(|target| target.starts_with(volume));
-            let in_volume = uses(&base.join("cwd"))
-                || fs::read_dir(base.join("fd")).is_ok_and(|descriptors| {
-                    descriptors
-                        .filter_map(Result::ok)
-                        .any(|descriptor| uses(&descriptor.path()))
-                });
+            let in_volume = match holds_volume(&base, volume) {
+                Ok(held) => held,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let command = fs::read_to_string(base.join("comm")).map_err(io_at(&base))?;
+                    let name = command.trim_end();
+                    let executable = self
+                        .launch(slot)?
+                        .executable
+                        .file_name()
+                        .and_then(|file_name| file_name.to_str())
+                        .unwrap_or("iggy-server");
+                    if name == "iggy-server" || executable.starts_with(name) {
+                        return Err(io_at(&base)(error));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(io_at(&base)(error)),
+            };
             if in_volume && stat_of(ProcessId(pid)).is_some_and(|stat| !stat.zombie) {
                 holders.push(ProcessId(pid));
             }
@@ -667,23 +708,67 @@ impl Supervisor {
     /// Returns [`SupervisorError::BuildIdentity`] when the executable reports
     /// nothing usable, or the failure to read it.
     pub fn executable_identity(executable: &Path) -> Result<ExecutableIdentity, SupervisorError> {
+        Self::report_identity(executable, None, Duration::from_secs(10))
+    }
+
+    /// Inspect a candidate off the asynchronous worker, with a bounded wait for the identity response.
+    ///
+    /// # Errors
+    /// Returns the launch, timeout or identity error from the probe.
+    pub async fn inspect_executable(
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<ExecutableIdentity, SupervisorError> {
+        let target = path.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::report_identity(&target, None, timeout))
+            .await
+            .map_err(|error| io_at(path)(io::Error::other(error)))?
+    }
+
+    fn report_identity(
+        executable: &Path,
+        expected: Option<Digest>,
+        timeout: Duration,
+    ) -> Result<ExecutableIdentity, SupervisorError> {
         if !executable.is_absolute() {
             return Err(SupervisorError::NotAbsolute(executable.to_path_buf()));
         }
         let digest = digest_file(executable)?;
-        let output = Command::new(executable)
-            .arg(BUILD_IDENTITY_FLAG)
-            .env_clear()
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|source| SupervisorError::Spawn {
+        if let Some(expected) = expected
+            && expected != digest
+        {
+            return Err(SupervisorError::ExecutableMismatch {
                 path: executable.to_path_buf(),
-                source,
-            })?;
+                expected,
+                found: digest,
+            });
+        }
         let refuse = |detail: String| SupervisorError::BuildIdentity {
             path: executable.to_path_buf(),
             detail,
         };
+        let spawn = |source| SupervisorError::Spawn {
+            path: executable.to_path_buf(),
+            source,
+        };
+        let mut child = Command::new(executable)
+            .arg(BUILD_IDENTITY_FLAG)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(spawn)?;
+        let deadline = Instant::now() + timeout;
+        while child.try_wait().map_err(spawn)?.is_none() {
+            if Instant::now() >= deadline {
+                let _killed = child.kill();
+                let _waited = child.wait();
+                return Err(refuse("timed out reporting build identity".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().map_err(spawn)?;
         if !output.status.success() {
             return Err(refuse(format!("exit status {}", output.status)));
         }
@@ -833,12 +918,29 @@ impl SlotExecutor for LocalExecutor {
                 forced = true;
                 deadline = Instant::now() + self.grace;
             }
-            tokio::time::sleep(self.poll_interval).await;
+            if let Some(held) = self.supervisor.held.get(&recorded.slot) {
+                let handle = held
+                    .pidfd
+                    .try_clone()
+                    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
+                let pid = recorded.pid;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ready =
+                    tokio::task::spawn_blocking(move || wait_readable(&handle, remaining, pid))
+                        .await
+                        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
+            } else {
+                tokio::time::sleep(self.poll_interval).await;
+            }
         }
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
-        Ok(self.supervisor.occupants(slot)?)
+        let launch = self.supervisor.launch(slot)?.clone();
+        tokio::task::spawn_blocking(move || Supervisor::new([launch])?.occupants(slot))
+            .await
+            .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+            .map_err(ExecutorError::from)
     }
 
     async fn start(
@@ -846,7 +948,7 @@ impl SlotExecutor for LocalExecutor {
         slot: NodeSlot,
         selected: &SelectedExecutable,
     ) -> Result<ProcessIdentity, ExecutorError> {
-        let reported = Supervisor::executable_identity(&selected.path)?;
+        let reported = checked_executable(selected.path.clone(), selected.digest).await?;
         if (reported.digest, &reported.release) != (selected.digest, &selected.identity) {
             return Err(SupervisorError::ExecutableMismatch {
                 path: selected.path.clone(),
@@ -871,7 +973,8 @@ impl SlotExecutor for LocalExecutor {
             }
             .into());
         }
-        let reported = Supervisor::executable_identity(&proc_path(process.pid, "exe"))?;
+        let reported =
+            checked_executable(proc_path(process.pid, "exe"), process.executable).await?;
         if reported.digest != process.executable {
             return Err(SupervisorError::ExecutableMismatch {
                 path: proc_path(process.pid, "exe"),
@@ -884,8 +987,123 @@ impl SlotExecutor for LocalExecutor {
     }
 }
 
+async fn checked_executable(
+    path: PathBuf,
+    expected: Digest,
+) -> Result<ExecutableIdentity, ExecutorError> {
+    tokio::task::spawn_blocking(move || {
+        Supervisor::report_identity(&path, Some(expected), Duration::from_secs(10))
+    })
+    .await
+    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+    .map_err(ExecutorError::from)
+}
+
+fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
+    let uses = |path: &Path| match fs::read_link(path) {
+        Ok(target) => Ok(target.starts_with(volume)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if uses(&base.join("cwd"))? || uses(&base.join("exe"))? {
+        return Ok(true);
+    }
+    for descriptor in fs::read_dir(base.join("fd"))? {
+        if uses(&descriptor?.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn lock_volume(launch: &SlotLaunch, slot: NodeSlot) -> Result<File, SupervisorError> {
+    // Storage identity publication locks the directory itself during the first boot.
+    // The inherited descriptor keeps this independent lock alive if the controller exits.
+    let mut name = launch.data_directory.as_os_str().to_os_string();
+    name.push(".iggy-upgrade.lock");
+    let path = PathBuf::from(name);
+    let lease = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(io_at(&path))?;
+    lease.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => SupervisorError::VolumeHeld {
+            slot,
+            pids: Vec::new(),
+        },
+        std::fs::TryLockError::Error(source) => SupervisorError::Io {
+            path: launch.data_directory.clone(),
+            source,
+        },
+    })?;
+
+    Ok(lease)
+}
+
+fn observed_configuration(
+    launch: &SlotLaunch,
+    pid: ProcessId,
+) -> Result<Option<Digest>, SupervisorError> {
+    let read = |leaf| {
+        let path = proc_path(pid, leaf);
+        fs::read(&path).map_err(io_at(&path))
+    };
+    let cmdline = read("cmdline")?;
+    let args = cmdline
+        .strip_suffix(&[0])
+        .unwrap_or(&cmdline)
+        .split(|byte| *byte == 0)
+        .skip(1);
+    if !args.eq(launch.arguments.iter().map(String::as_bytes)) {
+        return Ok(None);
+    }
+    let cwd = proc_path(pid, "cwd");
+    if fs::read_link(&cwd).map_err(io_at(&cwd))?
+        != fs::canonicalize(&launch.working_directory).map_err(io_at(&launch.working_directory))?
+    {
+        return Ok(None);
+    }
+    let environ = read("environ")?;
+    let vars: Vec<_> = environ
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let mut observed = launch.clone();
+    if let Some(path) = vars
+        .iter()
+        .find_map(|var| var.strip_prefix(b"IGGY_CONFIG_PATH="))
+    {
+        let Ok(path) = std::str::from_utf8(path) else {
+            return Ok(None);
+        };
+        observed.configuration = Some(PathBuf::from(path));
+        let _prior = observed
+            .environment
+            .insert("IGGY_CONFIG_PATH".into(), path.into());
+    }
+    if !observed
+        .environment
+        .iter()
+        .all(|(key, value)| vars.contains(&format!("{key}={value}").as_bytes()))
+    {
+        return Ok(None);
+    }
+    Supervisor::launch_digest(&observed).map(Some)
+}
+
 impl From<SupervisorError> for ExecutorError {
     fn from(error: SupervisorError) -> Self {
+        if let SupervisorError::Io { source, .. } | SupervisorError::Signal { source, .. } = &error
+            && matches!(
+                source.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        {
+            return Self::Uncertain(error.to_string());
+        }
         let kind = match &error {
             SupervisorError::IdentityMismatch { .. } => ExecutorRefusal::IdentityMismatch,
             SupervisorError::VolumeHeld { .. } | SupervisorError::AlreadyRunning { .. } => {
@@ -901,6 +1119,9 @@ impl From<SupervisorError> for ExecutorError {
             | SupervisorError::OverlappingVolumes { .. }
             | SupervisorError::Signal { .. }
             | SupervisorError::StopFailed { .. }
+            | SupervisorError::Encode(_)
+            | SupervisorError::InvalidPid(_)
+            | SupervisorError::InvalidTimeout(_)
             | SupervisorError::Parse(_) => ExecutorRefusal::Unavailable,
         };
         Self::Refused {
@@ -1007,13 +1228,10 @@ fn pidfd_of(_pid: ProcessId) -> Result<OwnedFd, SupervisorError> {
 
 #[cfg(target_os = "linux")]
 fn pidfd_of(pid: ProcessId) -> Result<OwnedFd, SupervisorError> {
-    let raw = i32::try_from(pid.0).map_err(|_| SupervisorError::Parse(proc_path(pid, "stat")))?;
-    let pid_handle =
-        Pid::from_raw(raw).ok_or_else(|| SupervisorError::Parse(proc_path(pid, "stat")))?;
-    pidfd_open(pid_handle, PidfdFlags::empty()).map_err(|error| SupervisorError::Signal {
-        pid: pid.0,
-        source: error.into(),
-    })
+    let raw = i32::try_from(pid.0).map_err(|_| SupervisorError::InvalidPid(pid.0))?;
+    let pid_handle = Pid::from_raw(raw).ok_or(SupervisorError::InvalidPid(pid.0))?;
+    pidfd_open(pid_handle, PidfdFlags::empty())
+        .map_err(|error| io_at(&proc_path(pid, "stat"))(error.into()))
 }
 
 /// Whether the process behind `pidfd` exited within `timeout`.
@@ -1023,7 +1241,7 @@ fn wait_readable(
     pid: ProcessId,
 ) -> Result<bool, SupervisorError> {
     let timespec =
-        Timespec::try_from(timeout).map_err(|_| SupervisorError::Parse(proc_path(pid, "stat")))?;
+        Timespec::try_from(timeout).map_err(|_| SupervisorError::InvalidTimeout(timeout))?;
     let mut descriptors = [PollFd::new(pidfd, PollFlags::IN)];
     match poll(&mut descriptors, Some(&timespec)) {
         Ok(ready) => Ok(ready > 0),
@@ -1051,10 +1269,6 @@ fn exited(held: &mut Held) -> Result<bool, SupervisorError> {
 
 fn proc_path(pid: ProcessId, leaf: &str) -> PathBuf {
     Path::new("/proc").join(pid.0.to_string()).join(leaf)
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> SupervisorError + '_ {

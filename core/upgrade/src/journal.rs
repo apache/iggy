@@ -20,7 +20,6 @@ use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
 use crate::supervisor::ProcessIdentity;
-use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -65,6 +64,8 @@ pub struct RecordSequence(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "P: PlanPayload")]
 pub struct JournalRecord<P> {
+    /// Format of this journal record.
+    pub format: u32,
     /// The position of the record.
     pub sequence: RecordSequence,
     /// The owner term of the executor that wrote it.
@@ -469,8 +470,8 @@ pub enum JournalError {
     /// The checkpoint is damaged.
     #[error("the journal checkpoint {0} is damaged")]
     CorruptCheckpoint(PathBuf),
-    /// A damaged record has valid records after it, so it is no torn tail.
-    #[error("the record at byte {offset} of {path} is damaged and records follow it")]
+    /// A full journal frame failed validation, even if it is the last frame.
+    #[error("the complete journal record at byte {offset} of {path} is damaged")]
     CorruptRecord {
         /// The records file.
         path: PathBuf,
@@ -611,7 +612,18 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns [`JournalError::Locked`] when another executor holds the
     /// journal, and the damage or conflict found otherwise.
     pub fn open(directory: &Path) -> Result<(Self, OpenReport), JournalError> {
+        let missing: Vec<_> = directory
+            .ancestors()
+            .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+            .collect();
         fs::create_dir_all(directory).map_err(io_at(directory))?;
+        for path in missing.into_iter().rev() {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            sync_directory(parent)?;
+        }
         let lock_path = directory.join(LOCK_FILE);
         let lock = OpenOptions::new()
             .create(true)
@@ -620,9 +632,13 @@ impl<P: PlanPayload> ControlJournal<P> {
             .write(true)
             .open(&lock_path)
             .map_err(io_at(&lock_path))?;
-        if lock.try_lock_exclusive().is_err() {
-            return Err(JournalError::Locked(directory.to_path_buf()));
-        }
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => JournalError::Locked(directory.to_path_buf()),
+            std::fs::TryLockError::Error(source) => JournalError::Io {
+                path: lock_path.clone(),
+                source,
+            },
+        })?;
         let loaded = load(directory)?;
         remove_stale_files(directory, loaded.records_index)?;
         let records_path = records_path(directory, loaded.records_index);
@@ -721,6 +737,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         entry: JournalEntry<P>,
     ) -> Result<RecordSequence, JournalError> {
         let record = JournalRecord {
+            format: JOURNAL_FORMAT,
             sequence: self.state.next_sequence,
             term,
             entry,
@@ -1224,6 +1241,16 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
         (JournalState::empty(), 0)
     };
     let path = records_path(directory, records_index);
+    if directory.try_exists().map_err(io_at(directory))? {
+        for entry in fs::read_dir(directory).map_err(io_at(directory))? {
+            let entry = entry.map_err(io_at(directory))?;
+            if records_index_of(&entry).is_some_and(|index| index > records_index)
+                && entry.metadata().map_err(io_at(&entry.path()))?.len() > 0
+            {
+                return Err(JournalError::MissingRecords(checkpoint_path));
+            }
+        }
+    }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound && records_index == 0 => {
@@ -1250,6 +1277,12 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
     }
     for payload in &frames.payloads {
         let record: JournalRecord<P> = serde_json::from_slice(payload)?;
+        if record.format != JOURNAL_FORMAT {
+            return Err(JournalError::Format {
+                found: record.format,
+                expected: JOURNAL_FORMAT,
+            });
+        }
         state.apply(&record)?;
     }
     let valid_bytes = u64::try_from(frames.valid_bytes).unwrap_or(u64::MAX);
