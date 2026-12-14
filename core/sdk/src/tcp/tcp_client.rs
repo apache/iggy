@@ -149,14 +149,10 @@ impl TcpClient {
         self.driver.links().uses_ipc()
     }
 
-    /// The number of TCP links that started to serve the connection that
-    /// moved to the shared memory link, from its move on, and the first link
-    /// of each connect and of each reconnect after all connections of the
-    /// client closed. That connection serves on
-    /// a new TCP link after its shared memory link closed, until it moves
-    /// again. So a count that grows between two calls shows that the
-    /// connection used TCP in between, also when [`Self::uses_ipc`] returns
-    /// true at both calls.
+    /// Counts TCP starts on the connection that moved to shared memory,
+    /// bootstrap TCP links and roster changes that remove or replace the
+    /// owner of the link. A change means traffic may have used TCP even
+    /// when [`Self::uses_ipc`] returns true at both observations.
     #[cfg(feature = "ipc")]
     #[must_use]
     pub fn tcp_link_starts(&self) -> u64 {

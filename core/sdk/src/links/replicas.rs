@@ -222,9 +222,8 @@ struct Table {
     /// The links that left the table while requests can still hold them.
     /// [`Self::clear`] returns the live ones, so a disconnect closes them.
     retired: Vec<RetiredLink>,
-    /// The TCP links that started to serve: a link of the slot of
-    /// [`Self::ipc_replica`] at its install, and the bootstrap link of a
-    /// sweep.
+    /// Counts bootstrap links, TCP starts on the IPC slot and roster changes
+    /// that remove that slot. Each can interrupt a measurement over IPC.
     tcp_link_starts: u64,
 }
 
@@ -558,9 +557,7 @@ impl ReplicaLinks {
             })
     }
 
-    /// The TCP links that started to serve since the links were created, see
-    /// [`Table::tcp_link_starts`]. The slot of the shared memory link serves
-    /// on a new TCP link after that link closed, until it moves again.
+    /// See [`Table::tcp_link_starts`].
     #[cfg(any(test, feature = "ipc"))]
     pub(crate) fn tcp_link_starts(&self) -> u64 {
         self.shared.table().tcp_link_starts
@@ -1284,6 +1281,9 @@ impl LinksShared {
             .ipc_replica
             .is_some_and(|id| !table.slots.contains_key(&id))
         {
+            // The replacement can serve on TCP and move to IPC between two
+            // observations, before it has a claim of its own.
+            table.tcp_link_starts = table.tcp_link_starts.saturating_add(1);
             table.ipc_replica = None;
             self.ipc_released.notify_waiters();
         }
@@ -1398,10 +1398,14 @@ impl LinksShared {
                 }
             };
             let (link, served, ended) = self
-                .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES)
+                .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES, &mut retry)
                 .await;
             let runs = self.slot_down(id, &link);
-            if runs && matches!(link.transport(), Transport::SharedMemory) && !link.evicted() {
+            if runs
+                && let Link::Mux(mux) = link.as_ref()
+                && matches!(mux.transport(), Transport::SharedMemory)
+                && !mux.evicted()
+            {
                 // A stable link ends an outage, as a stable TCP link does. A
                 // short one says nothing about the TCP path, so neither it nor
                 // the dial below adds to `retry`. With a `reestablish_after`
@@ -1605,6 +1609,7 @@ impl LinksShared {
         id: u8,
         link: Arc<Link>,
         upgrade: bool,
+        retry: &mut u32,
     ) -> (Arc<Link>, Duration, HoldEnd) {
         let up_since = Instant::now();
         let upgraded = tokio::select! {
@@ -1612,6 +1617,9 @@ impl LinksShared {
             ended = self.hold(&link) => return (link, up_since.elapsed(), ended),
             Some(upgraded) = self.upgrade(id, &link), if upgrade => upgraded,
         };
+        if up_since.elapsed() >= self.policy.reestablish_after {
+            *retry = 0;
+        }
         // The requests in flight on the TCP link still get their replies, and
         // the link closes when the last of them drops it. A hold must not see
         // it again: the table no longer has it, so a hold would close it.

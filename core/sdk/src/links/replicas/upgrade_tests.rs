@@ -1033,12 +1033,18 @@ async fn given_max_retries_when_the_dial_after_a_shared_memory_close_fails_shoul
     assert_eq!(dials[2], closed_at + first_pause);
 }
 
-/// The first dial fails, so the retry count is one when the slot moves. The
-/// shared memory link then lives for `reestablish_after`, which ends that
-/// outage, so the next outage gets every retry again.
 #[tokio::test(start_paused = true)]
 async fn given_a_stable_shared_memory_link_when_dials_fail_after_its_close_should_spend_every_retry_again()
  {
+    check_retries_after_stable_link(ScriptedUpgrade::Link, REESTABLISH_AFTER).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_stable_tcp_before_a_short_ipc_link_when_dials_fail_should_get_every_retry() {
+    check_retries_after_stable_link(ScriptedUpgrade::LinkAfter(IPC_RETRY_INTERVAL), AT_ONCE).await;
+}
+
+async fn check_retries_after_stable_link(upgrade: ScriptedUpgrade, ipc_lifetime: Duration) {
     const MAX_RETRIES: u32 = 1;
     let cluster = FakeCluster::new(2);
     cluster.down.lock().unwrap().insert(endpoint(1));
@@ -1046,7 +1052,7 @@ async fn given_a_stable_shared_memory_link_when_dials_fail_after_its_close_shoul
         max_retries: Some(MAX_RETRIES),
         ..policy()
     };
-    let links = upgrading_with(&cluster, 1, [ScriptedUpgrade::Link], limited);
+    let links = upgrading_with(&cluster, 1, [upgrade], limited);
     links.connect().await.unwrap();
     eventually("slot 1 fails its first dial", || {
         cluster.dials_to(&endpoint(1)).len() == 1
@@ -1057,7 +1063,7 @@ async fn given_a_stable_shared_memory_link_when_dials_fail_after_its_close_shoul
         is_shared_memory(&links, 1)
     })
     .await;
-    sleep(REESTABLISH_AFTER).await;
+    sleep(ipc_lifetime).await;
     cluster.down.lock().unwrap().insert(endpoint(1));
     let closed_at = Instant::now();
 
@@ -1297,6 +1303,7 @@ async fn given_a_slot_on_shared_memory_when_a_roster_read_drops_its_replica_shou
     })
     .await;
 
+    let starts = links.tcp_link_starts();
     {
         let mut nodes = cluster.nodes.lock().unwrap();
         nodes.retain(|node| node.replica_id != 1);
@@ -1313,6 +1320,10 @@ async fn given_a_slot_on_shared_memory_when_a_roster_read_drops_its_replica_shou
 
     assert!(links.uses_ipc());
     assert_eq!(links.ready_replicas(), [0, 2]);
+    assert!(
+        links.tcp_link_starts() > starts,
+        "the owner change invalidates a batch"
+    );
 }
 
 /// The new node can join before the old one leaves, so the slot of the new
