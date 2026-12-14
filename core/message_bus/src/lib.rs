@@ -89,6 +89,7 @@ pub mod framing;
 pub mod installer;
 pub mod lifecycle;
 pub mod replica;
+pub mod resolver;
 pub(crate) mod socket_opts;
 pub mod transports;
 
@@ -680,6 +681,11 @@ pub struct ReplicaLinkMetrics {
 ///
 /// A bus impl must preserve this divergence - see each method.
 pub trait MessageBus {
+    /// Largest frame accepted by the receiver, including its header.
+    fn max_message_size(&self) -> usize {
+        framing::MAX_MESSAGE_SIZE
+    }
+
     /// Process-wide monotonic microseconds, on the same timeline as `sleep`.
     /// Virtual-time implementations must override both methods together.
     fn monotonic_micros(&self) -> u64 {
@@ -1978,6 +1984,10 @@ impl IggyMessageBus {
 /// planes sharing one bus) type-checks without duplicating the bus or
 /// taking it by value.
 impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
+    fn max_message_size(&self) -> usize {
+        (**self).max_message_size()
+    }
+
     fn send_to_client(
         &self,
         client_id: u128,
@@ -2057,6 +2067,10 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
 }
 
 impl MessageBus for IggyMessageBus {
+    fn max_message_size(&self) -> usize {
+        self.config().max_message_size
+    }
+
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "must be ready on the first poll: consensus relies on it for reentrancy, \
@@ -2217,6 +2231,10 @@ pub const fn client_id_owning_shard(client_id: u128) -> u16 {
     (client_id >> 112) as u16
 }
 
+/// Server-originated operations have no session or cached receipt. Wire
+/// validation rejects this id, so no external client can claim it.
+pub const RESERVED_CLIENT_ID: u128 = 0;
+
 /// Reserved client id stamped on server-generated auto-commit
 /// `StoreConsumerOffset` ops (a poll's `auto_commit` replicated for failover).
 ///
@@ -2236,16 +2254,53 @@ pub const fn server_internal_client_id(key: u64) -> u128 {
     SERVER_INTERNAL_CLIENT_HIGH | key as u128
 }
 
+/// What a consensus client id stands for, read from its value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientKind {
+    /// `0` ([`RESERVED_CLIENT_ID`]): operations the server prepares with no request.
+    /// Wire validation rejects this id, so no real client carries it.
+    Reserved,
+    /// A real client. A client picks its own random id, and the server mints the id of an HTTP
+    /// session.
+    External,
+    /// Server completions, one id per key ([`server_internal_client_id`]), so that the
+    /// retries of one completion share it. Key `u64::MAX` is the exception: its id is
+    /// `u128::MAX`, which is `Shared`.
+    Completion,
+    /// `u128::MAX` ([`AUTO_COMMIT_CLIENT_ID`]): server requests with no client of their own.
+    /// Unrelated requests share it.
+    Shared,
+}
+
+impl ClientKind {
+    /// Classify `client_id` by the range its value falls in.
+    #[must_use]
+    pub const fn of(client_id: u128) -> Self {
+        match client_id {
+            RESERVED_CLIENT_ID => Self::Reserved,
+            1..SERVER_INTERNAL_CLIENT_HIGH => Self::External,
+            SERVER_INTERNAL_CLIENT_HIGH..AUTO_COMMIT_CLIENT_ID => Self::Completion,
+            AUTO_COMMIT_CLIENT_ID => Self::Shared,
+        }
+    }
+}
+
 /// Recognize the reserved high half shared by completions and auto-commits.
 #[must_use]
 pub const fn is_server_internal_client(client_id: u128) -> bool {
-    client_id & SERVER_INTERNAL_CLIENT_HIGH == SERVER_INTERNAL_CLIENT_HIGH
+    match ClientKind::of(client_id) {
+        ClientKind::Completion | ClientKind::Shared => true,
+        ClientKind::Reserved | ClientKind::External => false,
+    }
 }
 
 /// Whether `client_id` is the reserved [`AUTO_COMMIT_CLIENT_ID`] sentinel.
 #[must_use]
 pub const fn is_auto_commit_client(client_id: u128) -> bool {
-    client_id == AUTO_COMMIT_CLIENT_ID
+    match ClientKind::of(client_id) {
+        ClientKind::Shared => true,
+        ClientKind::Completion | ClientKind::Reserved | ClientKind::External => false,
+    }
 }
 
 /// Map an `async_channel::TrySendError` onto the bus-level [`SendError`].
@@ -2341,6 +2396,40 @@ mod tests {
         assert!(is_server_internal_client(AUTO_COMMIT_CLIENT_ID));
         assert!(!is_server_internal_client(0));
         assert!(!is_server_internal_client(SERVER_INTERNAL_CLIENT_HIGH - 1));
+    }
+
+    #[test]
+    fn given_boundary_client_ids_when_classified_should_name_their_kind() {
+        let cases: [(u128, ClientKind); 8] = [
+            (0, ClientKind::Reserved),
+            (1, ClientKind::External),
+            (u128::from(u64::MAX), ClientKind::External),
+            // Highest id that shard `u16::MAX - 1` can mint.
+            (
+                0xFFFE_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ClientKind::External,
+            ),
+            // One below the internal range.
+            (
+                0xFFFF_FFFF_FFFF_FFFE_FFFF_FFFF_FFFF_FFFF,
+                ClientKind::External,
+            ),
+            (
+                0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000,
+                ClientKind::Completion,
+            ),
+            (
+                0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFE,
+                ClientKind::Completion,
+            ),
+            (
+                0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ClientKind::Shared,
+            ),
+        ];
+        for (client_id, kind) in cases {
+            assert_eq!(ClientKind::of(client_id), kind, "{client_id:#034x}");
+        }
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
@@ -2615,7 +2704,9 @@ mod tests {
         DirectoryPeer {
             certificate: None,
             slot,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
             storage_incarnation: StorageIncarnation::from(incarnation),
         }
     }
@@ -2634,9 +2725,9 @@ mod tests {
         let events = logged_events(|| {
             bus.set_directory_peers(vec![
                 directory_peer(SELF_ID, BOUND),
-                roster_peer,
+                roster_peer.clone(),
                 directory_peer(6, 0),
-                admitted,
+                admitted.clone(),
             ]);
         });
 

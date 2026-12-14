@@ -475,7 +475,7 @@ class PartitionReaderLeaveTest {
     }
 
     /** The next read of {@code partition}. A read of other partitions stays without a reply. */
-    private static Read nextReadOf(FakeTransport transport, long partition) throws InterruptedException {
+    static Read nextReadOf(FakeTransport transport, long partition) throws InterruptedException {
         Read read = transport.nextRead();
         while (!read.targets().containsKey(partition)) {
             read = transport.nextRead();

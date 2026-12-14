@@ -390,15 +390,19 @@ func TestExchange_ResumesBeforeReplayingANonReplicatedRequest(t *testing.T) {
 
 	assert.Equal(t, 2, server.connections())
 	recorded := server.recorded()
-	require.Len(t, recorded, 5)
-
+	require.GreaterOrEqual(t, len(recorded), 5)
 	assert.Equal(t, uint32(command.PingCode), recorded[2].code(), "the dropped attempt")
 	assert.Equal(t, uint32(command.BindSessionCode), recorded[3].code(),
 		"the replay resumes before it repeats the request")
-	assert.Equal(t, uint32(command.PingCode), recorded[4].code())
-
-	assert.Equal(t, recorded[2].header, recorded[4].header)
-	assert.Equal(t, recorded[2].clientID(), recorded[4].clientID(),
+	afterBind := recorded[4:]
+	if afterBind[0].code() == uint32(command.GetClusterMetadataCode) {
+		afterBind = afterBind[1:]
+	}
+	require.Len(t, afterBind, 1)
+	replay := afterBind[0]
+	assert.Equal(t, uint32(command.PingCode), replay.code())
+	assert.Equal(t, recorded[2].header, replay.header)
+	assert.Equal(t, recorded[2].clientID(), replay.clientID(),
 		"a replacement connection preserves the client identity")
 	assert.Equal(t, uint64(128), client.session.SessionID())
 }

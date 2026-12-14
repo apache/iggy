@@ -1649,8 +1649,7 @@ async fn given_a_published_record_that_breaks_the_chain_when_reopening_should_re
     }
 }
 
-/// Without segment references in the frontier, a record that points into
-/// a segment is not one this WAL can have written.
+/// A clear flag rules out segment references only in the published prefix.
 #[compio::test]
 async fn given_a_frontier_without_segment_references_when_reopening_a_referenced_record_should_refuse_it()
  {
@@ -1676,7 +1675,10 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
     let Err(refused) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
         panic!("reopened");
     };
-    assert_eq!(refused.to_string(), "unknown partition WAL record kind");
+    assert_eq!(
+        refused.to_string(),
+        "partition WAL frontier forbids segment references in the published prefix"
+    );
 }
 
 /// A referenced prepare is read back from its segment, so its header

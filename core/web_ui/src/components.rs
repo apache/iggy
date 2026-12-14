@@ -22,11 +22,29 @@ use web_sys::wasm_bindgen::JsCast;
 
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::models::UserInfoDetails;
 use crate::settings::UiSettings;
 use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
     use_context()
+}
+
+/// The signed-in user's details, loaded by the dashboard layout. `None`
+/// while loading, `Some(None)` when they could not be read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurrentUser(pub Resource<Option<UserInfoDetails>>);
+
+impl CurrentUser {
+    /// Whether to offer the metadata change log, `None` while loading. If
+    /// the details could not be read, the page opens and the server decides.
+    pub fn can_read_metadata_changes(self) -> Option<bool> {
+        self.0.read().as_ref().map(|details| {
+            details
+                .as_ref()
+                .is_none_or(UserInfoDetails::can_read_metadata_changes)
+        })
+    }
 }
 
 /// Bumped by the refresh timer and the Refresh button.
@@ -350,6 +368,21 @@ fn focused_element() -> Option<HtmlElement> {
         .active_element()?
         .dyn_into::<HtmlElement>()
         .ok()
+}
+
+/// Signs the user out here and on the server.
+pub fn sign_out(session: Signal<Option<Session>>) {
+    if session.peek().is_none() {
+        return;
+    }
+    let client = ApiClient::new(session.peek().as_ref());
+    end_session(session);
+    // Logout does not revoke the bearer, so the token stays valid on the
+    // server until `expiry` whether or not this call succeeds. The caller
+    // unmounts once the session is gone, so the task must outlive it.
+    let _: Task = spawn_forever(async move {
+        let _: Option<()> = client.logout().await.ok();
+    });
 }
 
 /// Drops a session the server no longer accepts. The dashboard layout then

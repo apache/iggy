@@ -83,6 +83,19 @@ class AsyncTcpConnectionConcurrencyTest {
     private static final int TRANSIENT_NOT_COMMITTED = 57;
     private static final long OPERATION_ID = 9;
 
+    @Test
+    void shouldFailTheResponseFutureWhenTheDecoderThrowsAnError() {
+        var frame = Unpooled.buffer().writeByte(1);
+        var failure = new OutOfMemoryError("Cannot allocate the response");
+        var result = AsyncTcpConnection.mapResponse(CompletableFuture.completedFuture(frame), response -> {
+            response.release();
+            throw failure;
+        });
+
+        assertThat(result).isCompletedExceptionally();
+        assertThatThrownBy(result::join).hasCause(failure);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void shouldReleaseRetainedFramesOnlyWhenClosingTheirSessionOwner(boolean followsSession) throws Exception {

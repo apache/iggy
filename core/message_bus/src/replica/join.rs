@@ -27,10 +27,13 @@ use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_common::ReplicaEndpoint;
 use iggy_common::{JoinGrantSecret, StorageIncarnation};
+use server_common::replica_endpoint::{
+    EndpointError, MAX_ENDPOINT_LEN, decode_endpoint, encode_endpoint,
+};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -40,19 +43,16 @@ pub(crate) const JOIN_SECRET_LEN: usize = 32;
 pub const JOIN_BLOCK_LEN: usize = 32;
 /// Most members a join answer lists, the cluster size limit.
 pub const MAX_JOIN_MEMBERS: usize = CLUSTER_NODE_SLOTS as usize;
-/// Family, 16 address bytes, port.
-pub const ENDPOINT_LEN: usize = 1 + 16 + 2;
-/// Secret, slot, endpoint.
-pub(crate) const BIND_REQUEST_LEN: usize = JOIN_SECRET_LEN + 1 + ENDPOINT_LEN;
-const MEMBER_LEN: usize = 1 + 16 + ENDPOINT_LEN;
-const ACCEPTED_FIXED_LEN: usize = 1 + 1 + ENDPOINT_LEN + 8 + 1;
+/// Secret, slot and the longest endpoint.
+pub(crate) const MAX_BIND_REQUEST_LEN: usize = JOIN_SECRET_LEN + 1 + MAX_ENDPOINT_LEN;
+const MEMBER_HEADER_LEN: usize = 1 + 16;
+const MAX_MEMBER_LEN: usize = MEMBER_HEADER_LEN + MAX_ENDPOINT_LEN;
+const MAX_ACCEPTED_HEADER_LEN: usize = 1 + 1 + MAX_ENDPOINT_LEN + 8 + 1;
 pub(crate) const MAX_JOIN_ANSWER_LEN: usize =
-    ACCEPTED_FIXED_LEN + MAX_JOIN_MEMBERS * MEMBER_LEN + JoinVoters::MAX_LEN;
+    MAX_ACCEPTED_HEADER_LEN + MAX_JOIN_MEMBERS * MAX_MEMBER_LEN + JoinVoters::MAX_LEN;
 /// Header replica byte of a join hello and finish. No slot is ever this high.
 pub const JOIN_DIALER_ID: u8 = u8::MAX;
 
-const FAMILY_V4: u8 = 4;
-const FAMILY_V6: u8 = 6;
 const ANSWER_PENDING: u8 = 0;
 const ANSWER_ACCEPTED: u8 = 1;
 const ANSWER_REFUSED: u8 = 2;
@@ -73,7 +73,7 @@ pub struct JoinRequest {
     /// Storage incarnation of the joiner's disk.
     pub storage_incarnation: StorageIncarnation,
     /// Replica address the joiner listens on.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
 }
 
 /// A seed's answer to one bind request.
@@ -95,7 +95,7 @@ pub struct JoinAcceptance {
     /// The slot the joiner is bound to.
     pub slot: u8,
     /// The replica address bound to the slot.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
     /// Revision of the cluster directory that `members` reflects.
     pub directory_revision: u64,
     /// Every current member of the directory, at most [`MAX_JOIN_MEMBERS`].
@@ -105,6 +105,8 @@ pub struct JoinAcceptance {
 /// The committed group a newly admitted disk follows without a vote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinVoters {
+    /// Formation members whose static slots were released before this admission.
+    pub released_slots: u32,
     /// Encoded formation record for the active metadata configuration.
     pub formation: Vec<u8>,
     /// Configuration epoch of the metadata voters.
@@ -114,19 +116,20 @@ pub struct JoinVoters {
 }
 
 impl JoinVoters {
-    const MEMBER_BYTES: usize = MEMBER_LEN + 1 + 32;
+    const MEMBER_BYTES: usize = MAX_MEMBER_LEN + 1 + 32;
     /// Maximum encoded length of the voter directory and formation record.
     pub const MAX_LEN: usize =
-        9 + MAX_JOIN_MEMBERS * Self::MEMBER_BYTES + iggy_binary_protocol::MAX_RECORD_SIZE;
+        4 + 9 + MAX_JOIN_MEMBERS * Self::MEMBER_BYTES + iggy_binary_protocol::MAX_RECORD_SIZE;
 
     /// Append the voter configuration to a join answer.
     pub fn encode(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.released_slots.to_le_bytes());
         bytes.extend_from_slice(&self.epoch.to_le_bytes());
         bytes.push(u8::try_from(self.members.len()).unwrap_or(u8::MAX));
         for peer in &self.members {
             bytes.push(peer.slot);
             bytes.extend_from_slice(&u128::from(peer.storage_incarnation).to_le_bytes());
-            bytes.extend_from_slice(&encode_endpoint(peer.endpoint));
+            encode_endpoint(bytes, &peer.endpoint);
             bytes.push(u8::from(peer.certificate.is_some()));
             bytes.extend_from_slice(&peer.certificate.unwrap_or_default());
         }
@@ -136,30 +139,40 @@ impl JoinVoters {
     /// # Errors
     /// Refuses malformed voters and repeated slots, disks or endpoints.
     pub fn decode(bytes: &[u8]) -> Result<Self, JoinWireError> {
-        let (epoch, entries) = bytes
-            .split_first_chunk::<8>()
+        let (releases, bytes) = bytes
+            .split_first_chunk()
             .ok_or(JoinWireError::Configuration)?;
-        let epoch = u64::from_le_bytes(*epoch);
-        let (&count, entries) = entries.split_first().ok_or(JoinWireError::Configuration)?;
-        let (entries, formation) = entries
-            .split_at_checked(usize::from(count) * Self::MEMBER_BYTES)
-            .ok_or(JoinWireError::Configuration)?;
-        if epoch == 0
-            || count == 0
-            || usize::from(count) > MAX_JOIN_MEMBERS
-            || formation.len() > iggy_binary_protocol::MAX_RECORD_SIZE
-        {
+        Self::decode_members(bytes, Some(u32::from_le_bytes(*releases)))
+    }
+
+    /// The original IP-only record had no release mask.
+    ///
+    /// # Errors
+    /// Refuses malformed or non-IP voter entries.
+    pub fn decode_v1(bytes: &[u8]) -> Result<Self, JoinWireError> {
+        Self::decode_members(bytes, None)
+    }
+
+    fn decode_members(mut bytes: &[u8], releases: Option<u32>) -> Result<Self, JoinWireError> {
+        let header = take::<9>(&mut bytes)?;
+        let epoch = u64::from_le_bytes(array(header));
+        let count = usize::from(header[8]);
+        if epoch == 0 || count == 0 || count > MAX_JOIN_MEMBERS {
             return Err(JoinWireError::Configuration);
         }
-        let (entries, _) = entries.as_chunks::<{ Self::MEMBER_BYTES }>();
-        let mut members = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let mut members = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = take::<MEMBER_HEADER_LEN>(&mut bytes)?;
             let slot = checked_slot(entry[0])?;
             let storage_incarnation =
-                StorageIncarnation::from(u128::from_le_bytes(array(&entry[1..17])));
-            let endpoint = decode_endpoint(&entry[17..MEMBER_LEN])?;
-            let digest = array(&entry[MEMBER_LEN + 1..]);
-            let certificate = match entry[MEMBER_LEN] {
+                StorageIncarnation::from(u128::from_le_bytes(array(&entry[1..])));
+            let endpoint = decode_endpoint(&mut bytes)?;
+            if releases.is_none() && endpoint.socket().is_none() {
+                return Err(JoinWireError::Configuration);
+            }
+            let fingerprint = take::<33>(&mut bytes)?;
+            let digest = array(&fingerprint[1..]);
+            let certificate = match fingerprint[0] {
                 0 if digest == [0; 32] => None,
                 1 => Some(digest),
                 _ => return Err(JoinWireError::Configuration),
@@ -180,23 +193,27 @@ impl JoinVoters {
                 storage_incarnation,
             });
         }
+        if bytes.len() > iggy_binary_protocol::MAX_RECORD_SIZE {
+            return Err(JoinWireError::Configuration);
+        }
         Ok(Self {
+            released_slots: releases.unwrap_or_default(),
             epoch,
             members,
-            formation: formation.to_vec(),
+            formation: bytes.to_vec(),
         })
     }
 }
 
 /// One current member of the cluster directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryMember {
     /// Replica id of the member.
     pub slot: u8,
     /// Storage incarnation the member is bound to.
     pub storage_incarnation: StorageIncarnation,
     /// Replica address of the member.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
 }
 
 /// Why a seed will not bind the joiner.
@@ -355,12 +372,9 @@ pub enum JoinWireError {
     /// The reserved tail of a [`JoinHello`] block is not zero.
     #[error("join hello block has nonzero reserved bytes")]
     NonzeroReserved,
-    /// An endpoint has an address family byte other than 4 or 6.
-    #[error("unknown endpoint address family {0}")]
-    AddressFamily(u8),
-    /// An IPv4 endpoint has nonzero bytes after its four address bytes.
-    #[error("IPv4 endpoint with nonzero padding")]
-    AddressPadding,
+    /// An endpoint failed to decode.
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
     /// An answer starts with an unknown kind byte.
     #[error("unknown join answer kind {0}")]
     AnswerKind(u8),
@@ -379,35 +393,28 @@ pub enum JoinWireError {
 }
 
 #[must_use]
-pub(crate) fn encode_bind_request(request: &JoinRequest) -> Zeroizing<[u8; BIND_REQUEST_LEN]> {
-    let mut body = Zeroizing::new([0u8; BIND_REQUEST_LEN]);
-    body[..JOIN_SECRET_LEN].copy_from_slice(request.secret.expose_bytes());
-    body[JOIN_SECRET_LEN] = request.slot;
-    body[JOIN_SECRET_LEN + 1..].copy_from_slice(&encode_endpoint(request.endpoint));
+pub(crate) fn encode_bind_request(request: &JoinRequest) -> Zeroizing<Vec<u8>> {
+    let mut body = Zeroizing::new(Vec::with_capacity(MAX_BIND_REQUEST_LEN));
+    body.extend_from_slice(request.secret.expose_bytes());
+    body.push(request.slot);
+    encode_endpoint(&mut body, &request.endpoint);
     body
 }
 
-/// The operation and incarnation come from the MAC-covered `hello`. Any slot
-/// byte decodes, the seed compares it with the reserved one.
 pub(crate) fn decode_bind_request(
     hello: JoinHello,
-    body: &[u8],
+    mut body: &[u8],
 ) -> Result<JoinRequest, JoinWireError> {
-    let Some((secret, placement)) = body
-        .split_first_chunk::<JOIN_SECRET_LEN>()
-        .filter(|_| body.len() == BIND_REQUEST_LEN)
-    else {
-        return Err(JoinWireError::Length {
-            expected: BIND_REQUEST_LEN,
-            actual: body.len(),
-        });
-    };
+    let secret = take::<JOIN_SECRET_LEN>(&mut body)?;
+    let slot = take::<1>(&mut body)?[0];
+    let endpoint = decode_endpoint(&mut body)?;
+    exact(body, 0)?;
     Ok(JoinRequest {
         operation_id: hello.operation_id,
-        slot: placement[0],
+        slot,
         secret: JoinGrantSecret::from(secret),
         storage_incarnation: StorageIncarnation::from(hello.storage_incarnation),
-        endpoint: decode_endpoint(&placement[1..])?,
+        endpoint,
     })
 }
 
@@ -426,21 +433,29 @@ pub(crate) fn encode_decision(decision: &JoinDecision) -> Result<Vec<u8>, JoinWi
                 .ok()
                 .filter(|&count| usize::from(count) <= MAX_JOIN_MEMBERS)
                 .ok_or(JoinWireError::MemberCount(u8::MAX))?;
-            let mut body =
-                Vec::with_capacity(ACCEPTED_FIXED_LEN + acceptance.members.len() * MEMBER_LEN);
+            if let Some(voters) = &acceptance.configuration
+                && (voters.members.is_empty()
+                    || voters.members.len() > MAX_JOIN_MEMBERS
+                    || voters.formation.len() > iggy_binary_protocol::MAX_RECORD_SIZE)
+            {
+                return Err(JoinWireError::Configuration);
+            }
+            let mut body = Vec::with_capacity(
+                MAX_ACCEPTED_HEADER_LEN + acceptance.members.len() * MAX_MEMBER_LEN,
+            );
             body.push(if acceptance.configuration.is_some() {
                 ANSWER_CONFIGURED
             } else {
                 ANSWER_ACCEPTED
             });
             body.push(checked_slot(acceptance.slot)?);
-            body.extend_from_slice(&encode_endpoint(acceptance.endpoint));
+            encode_endpoint(&mut body, &acceptance.endpoint);
             body.extend_from_slice(&acceptance.directory_revision.to_le_bytes());
             body.push(count);
             for member in &acceptance.members {
                 body.push(checked_slot(member.slot)?);
                 body.extend_from_slice(&u128::from(member.storage_incarnation).to_le_bytes());
-                body.extend_from_slice(&encode_endpoint(member.endpoint));
+                encode_endpoint(&mut body, &member.endpoint);
             }
             if let Some(configuration) = &acceptance.configuration {
                 configuration.encode(&mut body);
@@ -465,39 +480,19 @@ pub(crate) fn decode_decision(body: &[u8]) -> Result<JoinDecision, JoinWireError
     }
 }
 
-fn decode_acceptance(body: &[u8]) -> Result<JoinDecision, JoinWireError> {
-    if body.len() < ACCEPTED_FIXED_LEN {
-        return Err(JoinWireError::Length {
-            expected: ACCEPTED_FIXED_LEN,
-            actual: body.len(),
-        });
-    }
-    let slot = checked_slot(body[1])?;
-    let endpoint = decode_endpoint(&body[2..2 + ENDPOINT_LEN])?;
-    let directory_revision = u64::from_le_bytes(array(&body[2 + ENDPOINT_LEN..10 + ENDPOINT_LEN]));
-    let count = body[ACCEPTED_FIXED_LEN - 1];
+fn decode_acceptance(mut body: &[u8]) -> Result<JoinDecision, JoinWireError> {
+    let [kind, slot] = *take::<2>(&mut body)?;
+    let slot = checked_slot(slot)?;
+    let endpoint = decode_endpoint(&mut body)?;
+    let directory_revision = u64::from_le_bytes(*take(&mut body)?);
+    let count = take::<1>(&mut body)?[0];
     if usize::from(count) > MAX_JOIN_MEMBERS {
         return Err(JoinWireError::MemberCount(count));
     }
-    let listed = &body[ACCEPTED_FIXED_LEN..];
-    let size = usize::from(count) * MEMBER_LEN;
-    let (listed, configuration) = if body[0] == ANSWER_CONFIGURED {
-        let (directory, voters) = listed
-            .split_at_checked(size)
-            .ok_or(JoinWireError::Configuration)?;
-        let voters = JoinVoters::decode(voters)?;
-        if voters.members.iter().any(|voter| voter.slot == slot) {
-            return Err(JoinWireError::Configuration);
-        }
-        (directory, Some(voters))
-    } else {
-        exact(listed, size)?;
-        (listed, None)
-    };
     let mut members = Vec::with_capacity(usize::from(count));
     let mut seen = 0u32;
-    let (entries, _) = listed.as_chunks::<MEMBER_LEN>();
-    for entry in entries {
+    for _ in 0..count {
+        let entry = take::<MEMBER_HEADER_LEN>(&mut body)?;
         let member_slot = checked_slot(entry[0])?;
         if seen & (1 << member_slot) != 0 {
             return Err(JoinWireError::DuplicateMember(member_slot));
@@ -505,12 +500,20 @@ fn decode_acceptance(body: &[u8]) -> Result<JoinDecision, JoinWireError> {
         seen |= 1 << member_slot;
         members.push(DirectoryMember {
             slot: member_slot,
-            storage_incarnation: StorageIncarnation::from(u128::from_le_bytes(array(
-                &entry[1..17],
-            ))),
-            endpoint: decode_endpoint(&entry[17..])?,
+            storage_incarnation: StorageIncarnation::from(u128::from_le_bytes(array(&entry[1..]))),
+            endpoint: decode_endpoint(&mut body)?,
         });
     }
+    let configuration = if kind == ANSWER_CONFIGURED {
+        let voters = JoinVoters::decode(body)?;
+        if voters.members.iter().any(|voter| voter.slot == slot) {
+            return Err(JoinWireError::Configuration);
+        }
+        Some(voters)
+    } else {
+        exact(body, 0)?;
+        None
+    };
     Ok(JoinDecision::Accepted(JoinAcceptance {
         configuration,
         slot,
@@ -587,43 +590,13 @@ pub enum JoinFrameError {
     Mac,
 }
 
-/// The [`ENDPOINT_LEN`] wire form of `endpoint`: family byte, address
-/// bytes padded with zeros to 16, little-endian port.
-#[must_use]
-pub fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
-    let mut bytes = [0u8; ENDPOINT_LEN];
-    match endpoint.ip() {
-        IpAddr::V4(address) => {
-            bytes[0] = FAMILY_V4;
-            bytes[1..5].copy_from_slice(&address.octets());
-        }
-        IpAddr::V6(address) => {
-            bytes[0] = FAMILY_V6;
-            bytes[1..17].copy_from_slice(&address.octets());
-        }
-    }
-    bytes[17..].copy_from_slice(&endpoint.port().to_le_bytes());
-    bytes
-}
-
-/// The endpoint that [`encode_endpoint`] wrote.
-///
-/// # Errors
-/// Refuses a wrong length, address family or nonzero IPv4 padding.
-pub fn decode_endpoint(bytes: &[u8]) -> Result<SocketAddr, JoinWireError> {
-    exact(bytes, ENDPOINT_LEN)?;
-    let port = u16::from_le_bytes([bytes[17], bytes[18]]);
-    let ip = match bytes[0] {
-        FAMILY_V4 => {
-            if bytes[5..17].iter().any(|&byte| byte != 0) {
-                return Err(JoinWireError::AddressPadding);
-            }
-            IpAddr::V4(Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]))
-        }
-        FAMILY_V6 => IpAddr::V6(Ipv6Addr::from(array::<16>(&bytes[1..]))),
-        family => return Err(JoinWireError::AddressFamily(family)),
-    };
-    Ok(SocketAddr::new(ip, port))
+fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> Result<&'a [u8; N], JoinWireError> {
+    let (value, rest) = bytes.split_first_chunk().ok_or(JoinWireError::Length {
+        expected: N,
+        actual: bytes.len(),
+    })?;
+    *bytes = rest;
+    Ok(value)
 }
 
 const fn checked_slot(slot: u8) -> Result<u8, JoinWireError> {
@@ -654,6 +627,11 @@ mod tests {
     use super::*;
     use crate::replica::auth::{ChannelBinding, LinkPlacement, NONCE_LEN};
 
+    use std::net::SocketAddr;
+
+    const IP_ENDPOINT_LEN: usize = 1 + 16 + 2;
+    const MEMBER_LEN: usize = MEMBER_HEADER_LEN + IP_ENDPOINT_LEN;
+    const ACCEPTED_FIXED_LEN: usize = 1 + 1 + IP_ENDPOINT_LEN + 8 + 1;
     const SECRET_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const CLUSTER: u128 = 0xCAFE;
     const HELLO: JoinHello = JoinHello {
@@ -687,7 +665,9 @@ mod tests {
                     DirectoryMember {
                         slot,
                         storage_incarnation: StorageIncarnation::from(u128::from(slot) + 100),
-                        endpoint: SocketAddr::from(([10, 0, 0, slot], 8071)),
+                        endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                            .try_into()
+                            .unwrap(),
                     }
                 })
                 .collect(),
@@ -766,7 +746,7 @@ mod tests {
         assert_eq!(
             &encoded[JOIN_SECRET_LEN..],
             &[
-                3, FAMILY_V4, 10, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x87, 0x1f
+                3, 4, 10, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x87, 0x1f
             ],
             "slot, then family, address and port 8071 little endian"
         );
@@ -788,18 +768,18 @@ mod tests {
             body[index] = byte;
             body
         };
-        let short = encoded[..BIND_REQUEST_LEN - 1].to_vec();
-        let short_error = JoinWireError::Length {
-            expected: BIND_REQUEST_LEN,
-            actual: BIND_REQUEST_LEN - 1,
-        };
+        let short = encoded[..encoded.len() - 1].to_vec();
+        let short_error = JoinWireError::Endpoint(EndpointError::Truncated);
         for (body, error) in [
             (short, short_error),
             (
                 with(JOIN_SECRET_LEN + 1, 5),
-                JoinWireError::AddressFamily(5),
+                JoinWireError::Endpoint(EndpointError::Family(5)),
             ),
-            (with(JOIN_SECRET_LEN + 7, 1), JoinWireError::AddressPadding),
+            (
+                with(JOIN_SECRET_LEN + 7, 1),
+                JoinWireError::Endpoint(EndpointError::Padding),
+            ),
         ] {
             assert_eq!(decode_bind_request(HELLO, &body).err(), Some(error));
         }
@@ -810,7 +790,10 @@ mod tests {
     #[test]
     fn given_every_decision_when_round_tripping_should_decode_the_same_decision() {
         let mut configured = acceptance(2);
+        configured.endpoint = "new.cluster.local:9090".parse().unwrap();
+        configured.members[0].endpoint = "seed.cluster.local:9090".parse().unwrap();
         configured.configuration = Some(JoinVoters {
+            released_slots: 1,
             formation: vec![1, 2],
             epoch: 7,
             members: configured
@@ -819,7 +802,7 @@ mod tests {
                 .rev()
                 .map(|member| DirectoryPeer {
                     slot: member.slot,
-                    endpoint: member.endpoint,
+                    endpoint: member.endpoint.clone(),
                     storage_incarnation: member.storage_incarnation,
                     certificate: Some([member.slot; 32]),
                 })
@@ -838,7 +821,16 @@ mod tests {
             assert!(body.len() <= MAX_JOIN_ANSWER_LEN);
             assert_eq!(decode_decision(&body), Ok(decision));
         }
-        let directory = JoinDecision::Accepted(acceptance(MAX_JOIN_MEMBERS));
+        let mut full = acceptance(MAX_JOIN_MEMBERS);
+        let label = "a".repeat(63);
+        let longest: ReplicaEndpoint = format!("{label}.{label}.{label}.{}:9090", "b".repeat(61))
+            .parse()
+            .unwrap();
+        for member in &mut full.members {
+            member.endpoint = longest.clone();
+        }
+        full.endpoint = longest;
+        let directory = JoinDecision::Accepted(full);
         assert_eq!(
             encode_decision(&directory).expect("encodes").len() + JoinVoters::MAX_LEN,
             MAX_JOIN_ANSWER_LEN
@@ -917,7 +909,7 @@ mod tests {
                 with(ACCEPTED_FIXED_LEN - 1, 33),
                 JoinWireError::MemberCount(33),
             ),
-            (truncated, length(2 * MEMBER_LEN, 2 * MEMBER_LEN - 1)),
+            (truncated, JoinWireError::Endpoint(EndpointError::Truncated)),
             (with(1, 32), JoinWireError::Slot(32)),
             (
                 with(ACCEPTED_FIXED_LEN + MEMBER_LEN, 0),
@@ -953,7 +945,7 @@ mod tests {
         let read = async |mut bytes: &[u8], sender, max_body| {
             read_join_frame(&mut bytes, &auth, &transcript, sender, max_body).await
         };
-        let body = read(&wire, JoinFrameSender::Joiner, BIND_REQUEST_LEN).await;
+        let body = read(&wire, JoinFrameSender::Joiner, MAX_BIND_REQUEST_LEN).await;
         assert_eq!(body.expect("read").as_slice(), b"body");
         let wrong_sender = read(&wire, JoinFrameSender::Seed, 64).await;
         assert!(matches!(wrong_sender, Err(JoinFrameError::Mac)));

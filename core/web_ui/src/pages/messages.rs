@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use dioxus::prelude::*;
 
@@ -29,6 +31,40 @@ use super::inspector::MessageInspector;
 
 const PAGE_SIZE: u32 = 20;
 const PAYLOAD_PREVIEW_CHARS: usize = 60;
+
+/// The order of the rows, as the `direction` query value that the Svelte UI
+/// wrote, so its links keep their order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MessageOrder {
+    #[default]
+    NewestFirst,
+    OldestFirst,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown message order {0:?}, expected \"desc\" or \"asc\"")]
+pub struct UnknownMessageOrder(String);
+
+impl FromStr for MessageOrder {
+    type Err = UnknownMessageOrder;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "desc" => Ok(Self::NewestFirst),
+            "asc" => Ok(Self::OldestFirst),
+            _ => Err(UnknownMessageOrder(value.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for MessageOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NewestFirst => "desc",
+            Self::OldestFirst => "asc",
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct MessagesPage {
@@ -45,10 +81,18 @@ struct MessagesPage {
 /// `offset` is the first offset of the page. `None` follows the newest page,
 /// so reloading picks up new messages.
 #[component]
-pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64>) -> Element {
+pub fn Messages(
+    stream_id: u32,
+    topic_id: u32,
+    partition_id: u32,
+    offset: Option<u64>,
+    direction: MessageOrder,
+) -> Element {
     let api = use_api();
     let navigator = navigator();
     let mut inspecting = use_signal(|| None::<Rc<IggyMessage>>);
+    // Built once, so each row's props compare equal and the row is skipped.
+    let inspect = use_callback(move |message| inspecting.set(Some(message)));
     // The page gets new props without a remount, so browser Back or Forward
     // would otherwise leave a message from another page open.
     let _: Effect = use_effect(use_reactive!(|(
@@ -97,8 +141,8 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
         })
     }));
 
-    let mut show = move |target: Option<u64>| {
-        if target == offset {
+    let mut show = move |target: Option<u64>, order: MessageOrder| {
+        if target == offset && order == direction {
             // A second click would restart the poll in flight and fetch the
             // same page again.
             if !page.pending() {
@@ -110,8 +154,15 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                 topic_id,
                 partition_id,
                 offset: target,
+                direction: order,
             });
         }
+    };
+    // Oldest first starts at the beginning of the partition, and newest first
+    // at its end, so either order is one click from both ends.
+    let (toggle_label, toggle_target) = match direction {
+        MessageOrder::NewestFirst => ("Show oldest first", (Some(0), MessageOrder::OldestFirst)),
+        MessageOrder::OldestFirst => ("Show newest first", (None, MessageOrder::NewestFirst)),
     };
 
     let header = rsx! {
@@ -143,16 +194,21 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                         button {
                             class: "secondary",
                             disabled: !has_older,
-                            onclick: move |_| show(Some(first_offset.saturating_sub(u64::from(PAGE_SIZE)))),
+                            onclick: move |_| show(Some(first_offset.saturating_sub(u64::from(PAGE_SIZE))), direction),
                             "Older"
                         }
                         button {
                             class: "secondary",
                             disabled: !has_newer,
-                            onclick: move |_| show(Some(shown_last_offset + 1)),
+                            onclick: move |_| show(Some(shown_last_offset + 1), direction),
                             "Newer"
                         }
-                        button { class: "secondary", onclick: move |_| show(None), "Latest" }
+                        button { class: "secondary", onclick: move |_| show(None, direction), "Latest" }
+                        button {
+                            class: "secondary",
+                            onclick: move |_| show(toggle_target.0, toggle_target.1),
+                            "{toggle_label}"
+                        }
                     }
                     table {
                         thead {
@@ -166,11 +222,11 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                             }
                         }
                         tbody {
-                            for message in loaded.messages.iter().rev() {
+                            for message in in_order(&loaded.messages, direction) {
                                 MessageRow {
                                     key: "{message.header.offset}",
                                     message: Rc::clone(message),
-                                    on_inspect: move |message| inspecting.set(Some(message)),
+                                    on_inspect: inspect,
                                 }
                             }
                         }
@@ -185,7 +241,7 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                     span { class: "muted",
                         "Topic {loaded.topic_name} has no messages from offset {loaded.requested_offset}."
                     }
-                    button { class: "secondary", onclick: move |_| show(None), "Latest" }
+                    button { class: "secondary", onclick: move |_| show(None, direction), "Latest" }
                 }
             },
         },
@@ -205,6 +261,16 @@ pub fn Messages(stream_id: u32, topic_id: u32, partition_id: u32, offset: Option
                 on_close: move |()| inspecting.set(None),
             }
         }
+    }
+}
+
+fn in_order(
+    messages: &[Rc<IggyMessage>],
+    order: MessageOrder,
+) -> Box<dyn Iterator<Item = &Rc<IggyMessage>> + '_> {
+    match order {
+        MessageOrder::NewestFirst => Box::new(messages.iter().rev()),
+        MessageOrder::OldestFirst => Box::new(messages.iter()),
     }
 }
 

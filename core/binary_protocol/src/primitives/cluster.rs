@@ -260,6 +260,8 @@ wire_code_enum! {
         FinishActivation = 27,
         /// Order the metadata group's release activation barrier.
         OrderMetadataActivationBarrier = 28,
+        /// Release a copy using the bound disk of an epoch-zero source.
+        BoundSourceReleased = 29,
     }
 }
 
@@ -333,7 +335,7 @@ pub mod choices {
 pub struct WireNodeEndpoint {
     /// Node name, 1 to 255 bytes.
     pub name: WireName,
-    /// The replica plane address, a literal IP.
+    /// The replica host, a literal IP or DNS name.
     pub ip: WireName,
     /// TCP port for clients.
     pub tcp: u16,

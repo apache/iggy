@@ -844,6 +844,7 @@ fn random_create_topic(inner: &mut StreamsInner, stream: Option<usize>, random: 
                     members: members.clone(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
         step,
     );
@@ -1210,6 +1211,7 @@ fn routed_catalog() -> StreamsInner {
                     members: vec![1, 2],
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
     );
     inner

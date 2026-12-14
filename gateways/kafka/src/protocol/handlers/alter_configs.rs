@@ -45,8 +45,8 @@ use crate::protocol::handlers::topic_config::{
     null_values, plan_replace, topic_cap_and_duplicates, topic_cap_message, write_alter,
 };
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, is_supported_version, respond_or_close,
-    unsupported_version_response,
+    decode_guarded, encode_message, is_supported_version, log_undecoded_admin_request,
+    respond_or_close, unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -77,7 +77,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            tracing::debug!(%error, "Failed to decode AlterConfigs request");
+            log_undecoded_admin_request(
+                "AlterConfigs",
+                "one INVALID_REQUEST result for a resource with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "AlterConfigs",
@@ -94,10 +98,15 @@ pub async fn handle(
             "AlterConfigs",
         );
     }
-    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources);
+    let cap = state.max_topics_per_admin_request;
+    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
     if exceeds_cap {
-        let message = StrBytes::from(topic_cap_message("AlterConfigs"));
-        tracing::warn!("AlterConfigs request addresses too many distinct topics; rejecting");
+        let message = StrBytes::from(topic_cap_message("AlterConfigs", cap));
+        tracing::warn!(
+            max = cap,
+            "AlterConfigs request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
+        );
         let responses = req
             .resources
             .iter()

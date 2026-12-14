@@ -529,16 +529,15 @@ impl MetadataTransitionDriver {
                     .bound_nodes()
                     .find(|admission| admission.slot.get() == *slot)
                     .and_then(|admission| {
-                        Some((
-                            admission.endpoint.replica_endpoint()?,
-                            admission.certificate,
-                        ))
+                        Some((admission.endpoint.replica_target()?, admission.certificate))
                     })
                     .or_else(|| {
                         self.static_endpoints
                             .iter()
-                            .find(|peer| peer.slot == *slot)
-                            .map(|peer| (peer.endpoint, peer.certificate))
+                            .find(|peer| {
+                                peer.slot == *slot && cluster.released_slots() & (1 << slot) == 0
+                            })
+                            .map(|peer| (peer.endpoint.clone(), peer.certificate))
                     })?;
                 Some(BootstrapEndpoint {
                     slot: *slot,
@@ -618,7 +617,7 @@ mod tests {
             bootstrap
                 .endpoints
                 .iter()
-                .map(|endpoint| (endpoint.slot, endpoint.endpoint))
+                .map(|endpoint| (endpoint.slot, endpoint.endpoint.clone()))
                 .collect::<Vec<_>>(),
             vec![(0, address(0)), (7, address(7)), (31, address(31))]
         );
@@ -855,7 +854,9 @@ mod tests {
         }
     }
 
-    fn address(node: u8) -> SocketAddr {
+    fn address(node: u8) -> iggy_common::ReplicaEndpoint {
         SocketAddr::from(([10, 0, 0, node], 8090))
+            .try_into()
+            .unwrap()
     }
 }

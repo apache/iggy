@@ -316,17 +316,34 @@ for (const [name, value] of rustOperations)
     `Node requestOperation(${name}) differs from Rust request_operation`
   );
 
-const protocolVersion =
-  rustProtocolVersion.match(/pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version\(([0-9]+), ([0-9]+), ([0-9]+)\);/);
-assert.ok(protocolVersion, 'placement status protocol version is missing');
-const nodePackedVersion = nodeRegister.match(
-  /export const IGGY_PROTOCOL_VERSION =\s*\(([0-9]+) << 20\) \| \(([0-9]+) << 10\) \| ([0-9]+);/
-);
-assert.ok(nodePackedVersion, 'Node packed protocol version source changed');
-assert.deepEqual(
-  [Number(nodePackedVersion[1]), Number(nodePackedVersion[2]), Number(nodePackedVersion[3])],
-  [Number(protocolVersion[1]), Number(protocolVersion[2]), Number(protocolVersion[3])],
-  'Node protocol major.minor.patch differs from the Rust placement status protocol'
+const checkPackedProtocol = (rustName, nodeName) => {
+  const rustMatch = rustProtocolVersion.match(
+    new RegExp(`pub const ${rustName}: u32 = pack_protocol_version\\(([0-9]+), ([0-9]+), ([0-9]+)\\);`)
+  );
+  assert.ok(rustMatch, `Rust ${rustName} is missing`);
+  const nodeMatch = nodeRegister.match(
+    new RegExp(`export const ${nodeName} =\\s*\\(([0-9]+) << 20\\) \\| \\(([0-9]+) << 10\\) \\| ([0-9]+);`)
+  );
+  assert.ok(nodeMatch, `Node ${nodeName} source changed`);
+  assert.deepEqual(
+    [Number(nodeMatch[1]), Number(nodeMatch[2]), Number(nodeMatch[3])],
+    [Number(rustMatch[1]), Number(rustMatch[2]), Number(rustMatch[3])],
+    `Node ${nodeName} differs from Rust ${rustName}`
+  );
+};
+
+checkPackedProtocol('IGGY_PROTOCOL_VERSION_MIN', 'IGGY_PROTOCOL_VERSION_MIN');
+checkPackedProtocol('PLACEMENT_STATUS_PROTOCOL', 'PLACEMENT_STATUS_PROTOCOL');
+checkPackedProtocol('RELEASE_ACTIVATION_PROTOCOL', 'RELEASE_ACTIVATION_PROTOCOL');
+checkPackedProtocol('RELEASE_ACTIVATION_PROTOCOL', 'IGGY_PROTOCOL_VERSION');
+
+const rustRoutesBit = rustProtocolVersion.match(/pub const ROUTES_BY_EPOCH: u32 = 1 << ([0-9]+);/);
+const nodeRoutesBit = nodeRegister.match(/export const ROUTES_BY_EPOCH = 1 << ([0-9]+);/);
+assert.ok(rustRoutesBit && nodeRoutesBit, 'ROUTES_BY_EPOCH bit shift is missing');
+assert.equal(
+  Number(nodeRoutesBit[1]),
+  Number(rustRoutesBit[1]),
+  'Node ROUTES_BY_EPOCH differs from Rust'
 );
 
 console.log('Node VSR protocol mirror matches Rust sources');

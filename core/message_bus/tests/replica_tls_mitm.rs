@@ -114,7 +114,7 @@ async fn tls_relay_mitm_is_rejected_by_channel_binding() {
     start_connector(
         &bus0,
         0,
-        vec![(1, relay_addr)],
+        vec![(1, relay_addr.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )

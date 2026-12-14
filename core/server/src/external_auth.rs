@@ -457,15 +457,13 @@ fn check_account_policy(
 #[cfg(test)]
 #[expect(
     unused_results,
-    clippy::let_underscore_must_use,
-    clippy::let_underscore_untyped,
-    reason = "test code discards the results that it does not assert on and drops the values that \
-              it does not check with `let _`"
+    reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, create_reader_request, prepare_message};
     use iggy_binary_protocol::{Operation, WireEncode};
+    use message_bus::transports::tls::install_default_crypto_provider;
     use metadata::impls::metadata::StreamsFrontend as _;
     use metadata::stm::StateMachine as _;
 
@@ -623,7 +621,7 @@ mod tests {
 
     #[test]
     fn given_enabled_config_with_https_url_when_probing_runtime_should_accept() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_crypto_provider();
         let config = ExternalAuthConfig {
             enabled: true,
             url: "https://auth.example.com/verify".to_owned(),
@@ -634,7 +632,7 @@ mod tests {
 
     #[test]
     fn given_enabled_config_with_http_url_when_probing_runtime_should_accept() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_crypto_provider();
         let config = ExternalAuthConfig {
             enabled: true,
             url: "http://localhost:8080/auth".to_owned(),

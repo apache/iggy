@@ -80,6 +80,8 @@ final class RawCommandTest extends TestCase
         $throwable = assert_throws(static fn () => $client->sendBinaryRequest($code, ''));
 
         assert_instance_of(IggyException::class, $throwable);
+        assert_same(self::INVALID_COMMAND_CODE, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     #[TestDox('An unknown command code is rejected by the server')]
@@ -90,6 +92,8 @@ final class RawCommandTest extends TestCase
         $throwable = assert_throws(static fn () => $client->sendBinaryRequest(self::UNKNOWN_CODE, ''));
 
         assert_instance_of(IggyException::class, $throwable);
+        assert_same(self::INVALID_COMMAND_CODE, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     #[TestDox('A raw get-stats command sent to the server replica returns a non-empty response')]
@@ -113,6 +117,7 @@ final class RawCommandTest extends TestCase
 
         assert_instance_of(IggyException::class, $throwable);
         assert_same(6, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid identifier'), $throwable->getMessage());
     }
 
     #[TestDox('A replicated command sent to a replica is rejected before reaching the server')]
@@ -126,6 +131,7 @@ final class RawCommandTest extends TestCase
 
         assert_instance_of(IggyException::class, $throwable);
         assert_same(3, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     public static function sessionControlCodes(): array

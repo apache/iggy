@@ -33,7 +33,6 @@ use crate::stm::snapshot::Snapshotable;
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
 use crate::stm::stream::{Streams, Topic, TruncatePartitionRequest};
-use iggy_binary_protocol::WireOptions;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
@@ -43,6 +42,7 @@ use iggy_binary_protocol::requests::partitions::{
 };
 use iggy_binary_protocol::requests::streams::{CreateStreamRequest, UpdateStreamResolvedRequest};
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
+use iggy_binary_protocol::{PrepareHeader, WireOptions};
 use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache, TopicType};
 
 const PEER: &str = "dc-b";
@@ -117,6 +117,7 @@ fn adoption(stream_id: u32, partitions: u32) -> ShadowTopicRequest {
             },
             derived_options: WireOptions::empty(),
             partitions: assignments(partitions),
+            initial_segments_count: 1,
         }),
         retention: RETENTION,
         geo_mode: GeoMode::Geo,
@@ -225,6 +226,7 @@ fn restoration(created_revision: u64, partitions: u32) -> ShadowTopicRequest {
             },
             derived_options: WireOptions::empty(),
             partitions: assignments(partitions),
+            initial_segments_count: 1,
         }),
     }
 }
@@ -281,6 +283,7 @@ fn given_a_stream_and_topic_of_a_retired_cluster_when_restored_should_keep_their
         },
         derived_options: WireOptions::empty(),
         partitions: assignments(1),
+        initial_segments_count: 1,
     };
     assert_eq!(apply(&mut inner, 4, &next).code, 0);
     assert_eq!(inner.revision, RETIRED_REVISION + 1);
@@ -766,6 +769,7 @@ fn given_a_shadow_topic_stored_with_replicated_offsets_when_replayed_or_restored
                 },
                 derived_options: WireOptions::empty(),
                 partitions: assignments(1),
+                initial_segments_count: 1,
             }),
             retention: RETENTION,
             geo_mode,
@@ -990,6 +994,7 @@ fn given_a_shadow_stream_when_a_client_creates_a_topic_should_refuse_it() {
         },
         derived_options: WireOptions::empty(),
         partitions: assignments(1),
+        initial_segments_count: 1,
     };
     assert_eq!(apply(&mut inner, 4, &create).code, read_only());
     assert_eq!(

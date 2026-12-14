@@ -34,6 +34,7 @@ use iggy::prelude::StreamCreateOptions;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iggy::prelude::{
@@ -44,7 +45,7 @@ use secrecy::SecretString;
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -65,6 +66,33 @@ mod iggy_server;
 use certs::TestPki;
 use iggy_server::{PortGuard, TestServer, raw_client};
 
+// Wait for an actual server reply before advancing the client clock. Otherwise
+// a slow socket could time out before the write even reached Iggy.
+async fn with_reply_gate<T>(
+    replies: &watch::Sender<Option<Arc<Notify>>>,
+    hold: bool,
+    request: impl Future<Output = T>,
+) -> T {
+    if !hold {
+        replies.send(None).expect("resume replies");
+        return request.await;
+    }
+
+    let reply_ready = Arc::new(Notify::new());
+    replies
+        .send(Some(Arc::clone(&reply_ready)))
+        .expect("hold replies");
+    tokio::pin!(request);
+    tokio::select! {
+        () = reply_ready.notified() => {}
+        _ = &mut request => panic!("write ended before the relay held a reply"),
+    }
+    tokio::time::pause();
+    let result = request.await;
+    tokio::time::resume();
+    result
+}
+
 #[tokio::test]
 #[serial]
 async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lanes() {
@@ -78,13 +106,13 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
     let mut config = server.test_config();
     let upstream = config.address.clone();
     config.address = listener.local_addr().expect("relay address").to_string();
-    let (replies, allowed) = watch::channel(true);
+    let (replies, gate) = watch::channel(None::<Arc<Notify>>);
     let mut relays = JoinSet::new();
     relays.spawn(async move {
         let mut connections = JoinSet::new();
         while let Ok((inbound, _)) = listener.accept().await {
             let outbound = TcpStream::connect(&upstream).await.expect("upstream");
-            let mut allowed = allowed.clone();
+            let mut gate = gate.clone();
             connections.spawn(async move {
                 let (mut requests, mut replies) = inbound.into_split();
                 let (mut responses, mut writes) = outbound.into_split();
@@ -93,7 +121,13 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                     () = async {
                         let mut buffer = [0; RELAY_BUFFER_SIZE];
                         while let Ok(count) = responses.read(&mut buffer).await {
-                            if count == 0 || allowed.wait_for(|allowed| *allowed).await.is_err() {
+                            if count == 0 {
+                                break;
+                            }
+                            if let Some(held) = gate.borrow().as_ref() {
+                                held.notify_one();
+                            }
+                            if gate.wait_for(Option::is_none).await.is_err() {
                                 break;
                             }
                             if replies.write_all(&buffer[..count]).await.is_err() {
@@ -114,8 +148,7 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
         .expect("seed the topic the second write is refused for");
     // The first topic write commits successfully; the second commits an already-exists rejection.
     for (delayed, next) in [("delayed", "next"), ("rejected", "after_rejection")] {
-        replies.send(false).expect("hold replies");
-        let result = bridge.create_kafka_topic(delayed, 1).await;
+        let result = with_reply_gate(&replies, true, bridge.create_kafka_topic(delayed, 1)).await;
         assert!(matches!(result, Err(BridgeError::Timeout)), "{result:?}");
         assert!(
             raw.get_topic(&stream, &Identifier::named(delayed).expect("topic name"))
@@ -134,17 +167,19 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
             "recovery must wait for proof while replies are withheld"
         );
         if delayed == "delayed" {
+            tokio::time::pause();
             let recovery = bridge
                 .create_kafka_topic("blocked_deadline", 1)
                 .await
                 .unwrap_err();
+            tokio::time::resume();
             assert_eq!(
                 recovery.to_kafka_error_code(),
                 ERROR_REQUEST_TIMED_OUT,
                 "{recovery:?}"
             );
         }
-        replies.send(true).expect("resume replies");
+        replies.send(None).expect("resume replies");
         assert!(matches!(
             bridge
                 .create_kafka_topic(next, 1)
@@ -178,9 +213,10 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                 .produce_turn(Producer::Connection(1), deadline)
                 .await
                 .expect("produce turn");
-            replies.send(!hold).expect("reply gate");
-            bridge
-                .send_records(
+            with_reply_gate(
+                &replies,
+                hold,
+                bridge.send_records(
                     turn,
                     (),
                     &target,
@@ -190,8 +226,9 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                         messages: vec![IggyMessage::from_str(payload).expect("message")],
                     },
                     deadline,
-                )
-                .await
+                ),
+            )
+            .await
         };
         assert!(
             returned.is_some(),
@@ -216,12 +253,14 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
         "the held send may have landed although the client got an error"
     );
     for (offset, hold) in [(0, false), (1, true), (2, false)] {
-        replies.send(!hold).expect("reply gate");
         let calls = OffsetCalls::new(Instant::now() + CALL_DEADLINE);
-        let result = bridge
-            .commit_group_offsets("recovery", &[(&target, 0, offset)], &calls)
-            .await
-            .remove(0);
+        let result = with_reply_gate(
+            &replies,
+            hold,
+            bridge.commit_group_offsets("recovery", &[(&target, 0, offset)], &calls),
+        )
+        .await
+        .remove(0);
         if hold {
             assert!(
                 matches!(

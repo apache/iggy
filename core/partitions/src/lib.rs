@@ -193,7 +193,7 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use free_space::{FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;

@@ -669,6 +669,7 @@ struct Watch {
     notifier: Rc<dyn Fn()>,
     /// The state of the last push, so that a sweep pushes only a change.
     last: Option<ServedState>,
+    last_flush: u64,
 }
 
 /// The copy of a partition of another shard that local waits evaluate.
@@ -732,6 +733,31 @@ struct Mirrors {
 }
 
 #[derive(Default)]
+struct PendingPush {
+    first: Option<IggyNamespace>,
+    rest: BTreeSet<IggyNamespace>,
+}
+
+impl PendingPush {
+    fn insert(&mut self, namespace: IggyNamespace) -> bool {
+        let Some(first) = &mut self.first else {
+            self.first = Some(namespace);
+            return true;
+        };
+        if namespace == *first {
+            return false;
+        }
+        let inserted = self.rest.insert(namespace.max(*first));
+        *first = namespace.min(*first);
+        inserted
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &IggyNamespace> {
+        self.first.iter().chain(&self.rest)
+    }
+}
+
+#[derive(Default)]
 struct State {
     next_id: u64,
     waiters: BTreeMap<u64, Waiter>,
@@ -747,7 +773,8 @@ struct State {
     watches: BTreeMap<IggyNamespace, Watch>,
     /// The watched partitions to push at the next flush, by watching shard.
     /// A flush reads the current state, so the latest state wins.
-    pushes: BTreeMap<u16, BTreeSet<IggyNamespace>>,
+    pushes: BTreeMap<u16, PendingPush>,
+    flush_id: u64,
     watch_cursor: Option<IggyNamespace>,
     status_cursor: Option<IggyNamespace>,
     closed: bool,
@@ -2250,6 +2277,7 @@ where
                         groups: BTreeSet::new(),
                         notifier,
                         last: None,
+                        last_flush: 0,
                     })
                 }
             };
@@ -2307,7 +2335,19 @@ where
         {
             let mut state = self.deferred_polls.state.borrow_mut();
             let state = &mut *state;
+            if state.pushes.is_empty() {
+                return;
+            }
             let mut disconnected = Vec::new();
+            let flush_id = (state.pushes.len() > 1).then(|| {
+                state.flush_id = state.flush_id.checked_add(1).unwrap_or_else(|| {
+                    for watch in state.watches.values_mut() {
+                        watch.last_flush = 0;
+                    }
+                    1
+                });
+                state.flush_id
+            });
             state.pushes.retain(|watcher, namespaces| {
                 let Some(sender) = self.senders.get(usize::from(*watcher)) else {
                     return false;
@@ -2319,27 +2359,28 @@ where
                 if lane.len() >= room {
                     return true;
                 }
-                let states: Vec<_> = namespaces
-                    .iter()
-                    .filter_map(|namespace| {
-                        let watch = state.watches.get_mut(namespace)?;
-                        let seq = watch
-                            .watchers
-                            .iter()
-                            .find(|candidate| candidate.shard == *watcher)?
-                            .seq;
-                        let served = self.served_state(*namespace, &watch.groups);
-                        watch.last.clone_from(&served);
-                        Some(WatchedState {
-                            namespace: *namespace,
-                            seq,
-                            state: served,
-                        })
-                    })
-                    .collect();
-                if states.is_empty() {
-                    return false;
-                }
+                let states = if namespaces.rest.is_empty() {
+                    let Some(namespace) = namespaces.first else {
+                        return false;
+                    };
+                    let Some(watched) =
+                        self.watched_state(&mut state.watches, namespace, *watcher, flush_id)
+                    else {
+                        return false;
+                    };
+                    vec![watched]
+                } else {
+                    let mut updates = namespaces.iter().filter_map(|namespace| {
+                        self.watched_state(&mut state.watches, *namespace, *watcher, flush_id)
+                    });
+                    let Some(first) = updates.next() else {
+                        return false;
+                    };
+                    let mut states = Vec::with_capacity(1 + namespaces.rest.len().min(8));
+                    states.push(first);
+                    states.extend(updates);
+                    states
+                };
                 let pushed = states.len() as u64;
                 let update = LifecycleFrame::ReadinessUpdate {
                     from: self.id,
@@ -2370,6 +2411,40 @@ where
             }
         }
         self.unwatch_partitions(idle);
+    }
+
+    fn watched_state(
+        &self,
+        watches: &mut BTreeMap<IggyNamespace, Watch>,
+        namespace: IggyNamespace,
+        shard_id: u16,
+        flush_id: Option<u64>,
+    ) -> Option<WatchedState> {
+        let watch = watches.get_mut(&namespace)?;
+        let seq = watch
+            .watchers
+            .iter()
+            .find(|candidate| candidate.shard == shard_id)?
+            .seq;
+        let served = match flush_id {
+            Some(id) if watch.last_flush == id => watch.last.clone(),
+            Some(id) => {
+                let served = self.served_state(namespace, &watch.groups);
+                watch.last.clone_from(&served);
+                watch.last_flush = id;
+                served
+            }
+            None => {
+                let served = self.served_state(namespace, &watch.groups);
+                watch.last.clone_from(&served);
+                served
+            }
+        };
+        Some(WatchedState {
+            namespace,
+            seq,
+            state: served,
+        })
     }
 
     /// A tick sweeps `MAINTENANCE_BUDGET` watched partitions and as many

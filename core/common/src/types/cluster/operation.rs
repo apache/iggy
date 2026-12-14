@@ -36,11 +36,9 @@ impl ClusterRequestId {
     /// # Errors
     /// `InvalidConfiguration` when the system random source fails.
     pub fn generate() -> Result<Self, IggyError> {
-        let random = ring::rand::SystemRandom::new();
         loop {
             let mut bytes = [0u8; 16];
-            ring::rand::SecureRandom::fill(&random, &mut bytes)
-                .map_err(|_| IggyError::InvalidConfiguration)?;
+            getrandom::fill(&mut bytes).map_err(|_| IggyError::InvalidConfiguration)?;
             let identifier = u128::from_le_bytes(bytes);
             if identifier != 0 {
                 return Ok(Self(identifier));
@@ -121,7 +119,7 @@ pub struct AdmitClusterNode {
 /// placement operation that still runs. The server refuses the id of any other
 /// operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelClusterAdmission {
+pub struct CancelClusterOperation {
     /// Identity of the request, kept across its retries.
     pub request_id: ClusterRequestId,
     /// The `revision` of the membership read this request follows.

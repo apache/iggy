@@ -131,6 +131,7 @@ fn config_env_listing_includes_vector_index_templates() {
     let names = list_config_env_vars("iggy-server");
     let names: HashSet<_> = names.iter().map(String::as_str).collect();
 
+    assert!(names.contains("IGGY_CLUSTER_NODES_<N>_HOSTNAME"));
     assert!(
         names
             .iter()

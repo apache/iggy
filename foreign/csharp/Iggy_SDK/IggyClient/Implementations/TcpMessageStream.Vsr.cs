@@ -95,6 +95,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     };
 
     private readonly ConsensusSession _consensusSession = new();
+    private uint _sessionProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
     private readonly ConsumerGroupClientState _groupState = new();
 
     /// <inheritdoc />
@@ -203,6 +204,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             {
                 EnsureSignInOwner(owner);
                 _consensusSession.Bind(response.Session, LoginRegister.ReadBindSecret(message), continues);
+                _sessionProtocol = LoginRegister.Negotiate(response.ServerProtocolVersion);
                 owner = _consensusSession.Generation;
                 bound = true;
                 SetConnectionState(ConnectionState.Authenticated);
@@ -300,12 +302,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             {
                 ExceptionDispatchInfo.Throw(CallerError(error));
             }
-            using var response = attempt.Response!;
-            var bound = LoginRegister.Deserialize(response.Memory.Span);
-            if (bound.Session != session)
-            {
-                throw VsrError.Exception(VsrError.SESSION_MISMATCH, "Bind reply changed the logical session.");
-            }
+            attempt.Response!.Dispose();
             lock (_pollRoutingGate)
             {
                 EnsureSignInOwner(owner);
@@ -320,23 +317,67 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     }
 
     /// <summary>
-    ///     Sends one BindSession for the session on <paramref name="connection" />, stamped with the metadata
-    ///     watermark. The caller decides what a refusal or another session in the reply means.
+    ///     A recovering replica can accept TCP before it can bind the session. Retry transient refusals
+    ///     on the same connection because closing it would lose the replica when reconnection is disabled.
     /// </summary>
-    private ValueTask<VsrAttempt> BindSessionAsync(VsrConnection connection, UInt128 clientId, ulong session,
-        CancellationToken token)
+    private async ValueTask<VsrAttempt> BindSessionAsync(VsrConnection connection, UInt128 clientId, ulong session,
+        CancellationToken token, uint? initialProtocol = null, byte[]? secret = null)
     {
         var identity = new byte[ConsumerSessionSize];
         BinaryPrimitives.WriteUInt128LittleEndian(identity, clientId);
         BinaryPrimitives.WriteUInt64LittleEndian(identity.AsSpan(ConsumerSessionEpochOffset), session);
+        uint protocol;
         lock (_pollRoutingGate)
         {
+            protocol = initialProtocol ?? _sessionProtocol;
             BinaryPrimitives.WriteUInt64LittleEndian(identity.AsSpan(ConsumerSessionWatermarkOffset), _metadataWatermark);
         }
         var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
-        return connection.SendAttemptAsync(CommandCodes.BIND_SESSION_CODE,
-            LoginRegister.SerializeBindSession(identity, _consensusSession.BindSecret), deadline, deadline,
-            true, token, retryTransient: false);
+        secret ??= _consensusSession.BindSecret;
+        uint? refused = null;
+        var probe = true;
+        while (true)
+        {
+            var attempt = await connection.SendAttemptAsync(CommandCodes.BIND_SESSION_CODE,
+                LoginRegister.SerializeBindSession(identity, secret, protocol), deadline, deadline,
+                true, token);
+            if (attempt.Error is IggyInvalidStatusCodeException { StatusCode: VsrError.INCOMPATIBLE_PROTOCOL_VERSION }
+                && protocol != LoginRegister.PROTOCOL_VERSION_MIN && refused is null)
+            {
+                refused = protocol;
+                protocol = LoginRegister.PROTOCOL_VERSION_MIN;
+                probe = true;
+                continue;
+            }
+            if (attempt.Error is not null)
+            {
+                return attempt;
+            }
+
+            try
+            {
+                var bound = LoginRegister.Deserialize(attempt.Response!.Memory.Span);
+                if (bound.Session != session)
+                {
+                    throw VsrError.Exception(VsrError.SESSION_MISMATCH, "Bind reply changed the logical session.");
+                }
+                var negotiated = LoginRegister.Negotiate(bound.ServerProtocolVersion);
+                if (probe && negotiated != protocol && negotiated != refused)
+                {
+                    attempt.Response.Dispose();
+                    protocol = negotiated;
+                    probe = false;
+                    continue;
+                }
+                connection.Protocol = protocol;
+                return attempt;
+            }
+            catch
+            {
+                attempt.Response!.Dispose();
+                throw;
+            }
+        }
     }
 
     /// <summary>

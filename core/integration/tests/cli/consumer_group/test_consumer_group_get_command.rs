@@ -25,8 +25,15 @@ use iggy::prelude::Client;
 use iggy::prelude::IggyExpiry;
 use iggy::prelude::StreamCreateOptions;
 use iggy::prelude::TopicCreateOptions;
+use iggy::prelude::{Consumer, IggyMessage, Partitioning};
+use integration::harness::{wait_for_consumer_group_assignment, wait_for_topic_messages_count};
 use predicates::str::{contains, starts_with};
 use serial_test::parallel;
+use std::str::FromStr;
+use std::time::Duration;
+
+const ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(10);
+const MESSAGES_COUNT: u64 = 10;
 
 struct TestConsumerGroupGetCmd {
     stream_id: u32,
@@ -189,6 +196,165 @@ impl IggyCmdTestCase for TestConsumerGroupGetCmd {
     }
 }
 
+struct TestConsumerGroupGetLagCmd {
+    group: TestConsumerGroupGetCmd,
+    stored_offset: Option<u64>,
+    owner: Option<u32>,
+    commit_budget: Duration,
+}
+
+impl TestConsumerGroupGetLagCmd {
+    fn new(stored_offset: Option<u64>, commit_budget: Duration) -> Self {
+        Self {
+            group: TestConsumerGroupGetCmd::new(
+                0,
+                "stream".to_owned(),
+                0,
+                "topic".to_owned(),
+                0,
+                "group".to_owned(),
+                TestStreamId::Named,
+                TestTopicId::Named,
+                TestConsumerGroupId::Named,
+            ),
+            stored_offset,
+            owner: None,
+            commit_budget,
+        }
+    }
+}
+
+#[async_trait]
+impl IggyCmdTestCase for TestConsumerGroupGetLagCmd {
+    async fn prepare_server_state(&mut self, client: &dyn Client) {
+        self.group.prepare_server_state(client).await;
+        let stream_id = self.group.stream_id.try_into().unwrap();
+        let topic_id = self.group.topic_id.try_into().unwrap();
+        let mut messages = (1..=MESSAGES_COUNT)
+            .map(|id| IggyMessage::from_str(&format!("Test message {id}")).expect("test message"))
+            .collect::<Vec<_>>();
+        client
+            .send_messages(
+                &stream_id,
+                &topic_id,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .expect("send messages");
+
+        let Some(stored_offset) = self.stored_offset else {
+            wait_for_topic_messages_count(
+                client,
+                &stream_id,
+                &topic_id,
+                MESSAGES_COUNT,
+                self.commit_budget,
+            )
+            .await;
+            return;
+        };
+
+        let group_id = self.group.group_id.try_into().unwrap();
+        client
+            .join_consumer_group(&stream_id, &topic_id, &group_id)
+            .await
+            .expect("join consumer group");
+        let group = wait_for_consumer_group_assignment(
+            client,
+            &stream_id,
+            &topic_id,
+            &group_id,
+            1,
+            ASSIGNMENT_TIMEOUT,
+        )
+        .await;
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.partitions.contains(&0))
+            .expect("partition 0 should have an owner");
+        self.owner = Some(member.id);
+        client
+            .store_consumer_offset(
+                &Consumer::group(group_id),
+                &stream_id,
+                &topic_id,
+                Some(0),
+                stored_offset,
+            )
+            .await
+            .expect("store group offset");
+    }
+
+    fn get_command(&self) -> IggyCmdCommand {
+        self.group.get_command()
+    }
+
+    fn verify_command(&self, command_state: Assert) {
+        let assertion = command_state.success();
+        let stdout = std::str::from_utf8(&assertion.get_output().stdout)
+            .expect("CLI output should be UTF-8");
+        let current_offset = MESSAGES_COUNT - 1;
+        let expected = self.stored_offset.map_or_else(
+            || format!("0 | - | {current_offset} | - | {MESSAGES_COUNT}"),
+            |stored_offset| {
+                let owner = self
+                    .owner
+                    .expect("assignment observed before storing offset");
+                let lag = current_offset - stored_offset;
+                format!("0 | {owner} | {current_offset} | {stored_offset} | {lag}")
+            },
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq(expected.split_whitespace())),
+            "missing partition row {expected:?}\n{stdout}"
+        );
+    }
+
+    async fn verify_server_state(&self, client: &dyn Client) {
+        if self.owner.is_some() {
+            client
+                .leave_consumer_group(
+                    &self.group.stream_id.try_into().unwrap(),
+                    &self.group.topic_id.try_into().unwrap(),
+                    &self.group.group_id.try_into().unwrap(),
+                )
+                .await
+                .expect("leave consumer group");
+        }
+        self.group.verify_server_state(client).await;
+    }
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_show_message_count_as_lag_without_stored_offset() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestConsumerGroupGetLagCmd::new(
+            None,
+            iggy_cmd_test.backup_commit_budget(),
+        ))
+        .await;
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_show_lag_with_stored_offset() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestConsumerGroupGetLagCmd::new(
+            Some(3),
+            iggy_cmd_test.backup_commit_budget(),
+        ))
+        .await;
+}
+
 #[tokio::test]
 #[parallel]
 pub async fn should_be_successful() {
@@ -264,6 +430,11 @@ pub async fn should_help_match() {
         vec!["consumer-group", "get", "--help"],
         format!(
             r"Get details of a single consumer group with given ID for given stream ID and topic ID
+
+Shows each partition, its member, current and stored offsets, and lag.
+Lag is the current offset minus the stored offset, with a minimum of zero.
+Without a stored offset (-), lag is the partition's reported message count.
+Partition statistics can be stale.
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID

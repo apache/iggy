@@ -228,7 +228,34 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// the primary that wrote it after its publication time, which an earlier
 /// build cannot decode.
 /// Revision 14 adds activation transition kinds 25 through 28, replica command 37 for authenticated readiness, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 26 and activated partitions use checkpoint format 10. Revisions 13 and 14 refuse links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 14;
+///
+/// Revision 15 adds DNS endpoints to join requests, answers and voter records.
+/// Reconfigured voters also carry released slots. Revision 14 cannot read them.
+/// It rejects DNS hosts when applying an `AdmitNode` prepare or restoring
+/// an admission from a format 26 metadata snapshot.
+/// Applying an admission stores a canonical IP or lowercase hostname in `ip`.
+///
+/// Revision 16 adds transition kind 29 for a source release that checks the bound admission before the static disk at epoch zero. Kind 4 keeps the original disk lookup on replay. The primary excludes conflicting promotions and departures at admission and defers settlement while the leaving node is being promoted.
+///
+/// Revision 17 records the initial segment count in `CreateTopicWithAssignments`
+/// so journal replay reproduces the original reply. Older entries omit the count
+/// and replay with zero. Older builds reject the new section as an empty member list.
+pub const REPLICA_WIRE_REVISION: u32 = 17;
+
+/// The highest mutually supported client version with epoch routing when available.
+#[must_use]
+pub const fn server_protocol(maximum: u32) -> u32 {
+    let version = if maximum < IGGY_PROTOCOL_VERSION {
+        maximum
+    } else {
+        IGGY_PROTOCOL_VERSION
+    };
+    if version < PLACEMENT_STATUS_PROTOCOL {
+        IGGY_PROTOCOL_VERSION_MIN
+    } else {
+        version | ROUTES_BY_EPOCH
+    }
+}
 
 /// Oldest protocol version this build accepts at login.
 ///

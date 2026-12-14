@@ -207,7 +207,7 @@ async fn create_stream_checked(client: &IggyClient) -> u32 {
 /// Creates the topic, checks it in the topic list and returns its ID.
 async fn create_topic_checked(client: &IggyClient) -> u32 {
     // 9. Create the topic
-    let topic = client
+    let created_topic = client
         .create_topic(
             &Identifier::named(STREAM_NAME).unwrap(),
             TOPIC_NAME,
@@ -220,8 +220,8 @@ async fn create_topic_checked(client: &IggyClient) -> u32 {
         .await
         .unwrap();
 
-    let topic_id = topic.id;
-    assert_eq!(topic.name, TOPIC_NAME);
+    let topic_id = created_topic.id;
+    assert_initial_topic(&created_topic);
 
     // 10. Get topics and validate that created topic exists
     let topics = client
@@ -250,33 +250,34 @@ async fn create_topic_checked(client: &IggyClient) -> u32 {
     topic_id
 }
 
-/// The topic details by ID and by name match the created topic. Returns the details.
-async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetails {
-    // 11. Get topic details by ID. The owning shards materialize fresh
-    // partitions asynchronously after the commit, but the reply reports the
-    // deterministic initial state (one empty segment) for a committed
-    // partition immediately, so no convergence loop is needed here.
-    let topic = client
-        .get_topic(
-            &Identifier::named(STREAM_NAME).unwrap(),
-            &Identifier::named(TOPIC_NAME).unwrap(),
-        )
-        .await
-        .unwrap()
-        .expect("Failed to get topic");
-    assert_eq!(topic.id, topic_id);
+// Both replies must report one empty segment even before the shard opens it.
+fn assert_initial_topic(topic: &TopicDetails) {
     assert_eq!(topic.name, TOPIC_NAME);
     assert_eq!(topic.partitions_count, PARTITIONS_COUNT);
     assert_eq!(topic.partitions.len(), PARTITIONS_COUNT as usize);
     assert_eq!(topic.size, 0);
     assert_eq!(topic.messages_count, 0);
-    for (id, topic_partition) in topic.partitions.iter().enumerate() {
-        assert_eq!(topic_partition.id, u32::try_from(id).unwrap());
-        assert_eq!(topic_partition.segments_count, 1);
-        assert_eq!(topic_partition.size, 0);
-        assert_eq!(topic_partition.current_offset, 0);
-        assert_eq!(topic_partition.messages_count, 0);
+    for (id, partition) in topic.partitions.iter().enumerate() {
+        assert_eq!(partition.id, u32::try_from(id).unwrap());
+        assert_eq!(partition.segments_count, 1);
+        assert_eq!(partition.size, 0);
+        assert_eq!(partition.current_offset, 0);
+        assert_eq!(partition.messages_count, 0);
     }
+}
+
+async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetails {
+    // 11. Get topic details by ID
+    let topic = client
+        .get_topic(
+            &Identifier::named(STREAM_NAME).unwrap(),
+            &Identifier::numeric(topic_id).unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("Failed to get topic");
+    assert_eq!(topic.id, topic_id);
+    assert_initial_topic(&topic);
 
     // 12. Get topic details by name
     let topic = client
@@ -288,7 +289,7 @@ async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetail
         .unwrap()
         .expect("Failed to get topic");
     assert_eq!(topic.id, topic_id);
-    assert_eq!(topic.name, TOPIC_NAME);
+    assert_initial_topic(&topic);
     topic
 }
 

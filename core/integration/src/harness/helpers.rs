@@ -59,7 +59,7 @@ const BACKUP_COMMIT_BROADCASTS: u32 = 6;
 /// When the group cannot be read or does not exist, when two members own the
 /// same partition, or when the assignment does not converge within `budget`.
 pub async fn wait_for_consumer_group_assignment(
-    client: &impl ConsumerGroupClient,
+    client: &(impl ConsumerGroupClient + ?Sized),
     stream_id: &Identifier,
     topic_id: &Identifier,
     group_id: &Identifier,

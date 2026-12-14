@@ -226,7 +226,7 @@ async fn call_system_command(
             .await
             .map(|_| ()),
         MANAGE_CLUSTER_CODE => client
-            .cancel_cluster_admission(&CancelClusterAdmission {
+            .cancel_cluster_operation(&CancelClusterOperation {
                 request_id: ClusterRequestId::generate().unwrap(),
                 expected_revision: 0,
                 operation_id: 1,

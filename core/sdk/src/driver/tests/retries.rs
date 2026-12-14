@@ -434,6 +434,74 @@ async fn given_a_partition_moved_to_a_new_voter_when_sending_should_refresh_the_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_two_new_primaries_during_one_send_when_the_epoch_changes_should_refresh_again() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    *fixture.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        configuration_epoch: 1,
+        primary_replica: REPLICAS,
+        ..ROUTE
+    });
+    let next = REPLICAS + 1;
+    let (result, ()) = tokio::join!(fixture.send_messages(), async {
+        eventually("the first primary is missing from the roster", || {
+            fixture.cluster.count(GET_CLUSTER_METADATA_CODE) > reads
+        })
+        .await;
+        fixture
+            .cluster
+            .nodes
+            .lock()
+            .unwrap()
+            .push(node(next, &ip(next), PORT, false));
+        *fixture.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            configuration_epoch: 2,
+            primary_replica: next,
+            ..ROUTE
+        });
+    });
+    result.unwrap();
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 2);
+    assert_eq!(endpoints(&fixture.sends()), [endpoint(next)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_roster_read_when_the_link_recovers_should_resume_both_hop_paths() {
+    for explicit in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.cluster.hold(BIND_SESSION_CODE);
+        fixture.cluster.drop_connections(&endpoint(PRIMARY));
+        eventually("the replica is detached", || {
+            !fixture.driver.links.ready_replicas().contains(&PRIMARY)
+        })
+        .await;
+        let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+        fixture
+            .cluster
+            .script(&endpoint(0), GET_CLUSTER_METADATA_CODE, [Answer::Silence]);
+        let request = async {
+            if explicit {
+                fixture
+                    .driver
+                    .send_to_replica(GET_STREAMS_CODE, Bytes::from_static(PAYLOAD), PRIMARY)
+                    .await
+            } else {
+                fixture.send_messages().await
+            }
+        };
+        let (result, ()) = tokio::join!(request, async {
+            eventually("discovery is waiting on a reply", || {
+                fixture.cluster.count(GET_CLUSTER_METADATA_CODE) > reads
+            })
+            .await;
+            fixture.cluster.release(BIND_SESSION_CODE);
+        });
+        result.unwrap();
+        assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_replica_the_roster_does_not_name_when_reading_should_fail_after_one_roster_read() {
     let f = Fixture::new().await;
     let rosters = f.cluster.count(GET_CLUSTER_METADATA_CODE);
@@ -604,4 +672,113 @@ async fn given_a_store_without_position_when_5009_should_return_without_retry() 
     ));
     assert_eq!(f.cluster.count(STORE_CONSUMER_OFFSET_CODE), 2);
     assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_the_only_voter_retires_when_lookup_is_refused_should_discover_its_successor() {
+    let cluster = FakeCluster::new(1);
+    let links = connected(&cluster, 1).await;
+    let driver = OperationDriver::new(links);
+    let reads = cluster.count(GET_CLUSTER_METADATA_CODE);
+    *cluster.nodes.lock().unwrap() = vec![node(PRIMARY, &ip(PRIMARY), PORT, true)];
+    *cluster.route.lock().unwrap() = Some(ROUTE);
+    cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(Answer::Refuse(IggyError::NotPrimary), ENDLESS),
+    );
+    let key = PartitionKey {
+        stream_id: Identifier::numeric(1).unwrap(),
+        topic_id: Identifier::numeric(2).unwrap(),
+        partition_id: PARTITION_ID,
+    };
+    let deadline = Instant::now() + TEST_BUDGET;
+    let lineage = driver.session.epoch().lineage;
+    assert_eq!(
+        driver.route(&key, lineage, deadline).await,
+        Err(IggyError::TransientNotAccepted)
+    );
+    eventually("successor connects", || {
+        driver.links.ready_replicas() == [PRIMARY]
+    })
+    .await;
+    assert_eq!(driver.route(&key, lineage, deadline).await.unwrap(), ROUTE);
+    assert_eq!(cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_concurrent_discovery_when_one_waiter_expires_should_share_the_read() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    fixture.cluster.hold(GET_CLUSTER_METADATA_CODE);
+    let now = Instant::now();
+    let (long, short, ()) = tokio::join!(
+        fixture.driver.discover(now + TEST_BUDGET, None),
+        fixture
+            .driver
+            .discover(now + Duration::from_millis(5), None),
+        async {
+            sleep(Duration::from_millis(20)).await;
+            fixture.cluster.release(GET_CLUSTER_METADATA_CODE);
+        }
+    );
+    assert!(long);
+    assert!(!short);
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stale_roster_when_the_primary_stays_missing_should_refresh_again_after_backoff() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    *fixture.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        configuration_epoch: 1,
+        primary_replica: REPLICAS,
+        ..ROUTE
+    });
+    let started = Instant::now();
+    let (result, ()) = tokio::join!(fixture.send_messages(), async {
+        eventually("the first roster contains no destination", || {
+            fixture.cluster.count(GET_CLUSTER_METADATA_CODE) > reads
+        })
+        .await;
+        fixture
+            .cluster
+            .nodes
+            .lock()
+            .unwrap()
+            .push(node(REPLICAS, &ip(REPLICAS), PORT, false));
+    });
+    result.unwrap();
+    assert!(started.elapsed() >= RETRY_BACKOFF_MAX);
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 2);
+    assert_eq!(endpoints(&fixture.sends()), [endpoint(REPLICAS)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_metadata_calls_when_the_same_link_is_lost_should_share_one_backup_read() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    let hop = Hop {
+        link: fixture.driver.links.link(Target::MetadataPrimary).unwrap(),
+        route: None,
+    };
+    let call = Call::new(
+        GET_STREAMS_CODE,
+        Bytes::new(),
+        RequestTarget::Metadata,
+        Instant::now() + TEST_BUDGET,
+    );
+    fixture.cluster.hold(GET_CLUSTER_METADATA_CODE);
+    tokio::join!(
+        fixture.driver.refresh(&call, &hop, Failure::LostLink),
+        fixture.driver.refresh(&call, &hop, Failure::LostLink),
+        async {
+            sleep(Duration::from_millis(20)).await;
+            fixture.cluster.release(GET_CLUSTER_METADATA_CODE);
+        }
+    );
+    let requests = fixture.cluster.received(GET_CLUSTER_METADATA_CODE);
+    assert_eq!(requests.len(), reads + 1);
+    assert_ne!(requests[reads].endpoint, endpoint(0));
 }

@@ -23,6 +23,8 @@ mod error;
 /// The HTTP bodies of the commands. The crate root re-exports their types.
 pub mod http;
 mod macros;
+#[doc(hidden)]
+pub mod partition_route;
 mod traits;
 mod types;
 mod utils;

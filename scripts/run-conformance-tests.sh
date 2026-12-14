@@ -296,7 +296,7 @@ else
       (cd conformance/agents/java && ./gradlew --no-daemon -q installDist)
       AGENT="conformance/agents/java/build/install/iggy-conformance-agent/bin/iggy-conformance-agent" ;;
     swift)
-      # Without a local Swift, the agent builds and runs in the Swift image of the BDD tests.
+      # Without a local Swift, the agent builds and runs in the Swift image of the Linux CI lanes.
       if command -v swift > /dev/null; then
         swift build --package-path conformance/agents/swift/agent -Xswiftc -warnings-as-errors
         AGENT="conformance/agents/swift/agent/.build/debug/iggy-agent"
@@ -326,7 +326,7 @@ else
       AGENT=$(shell_quote "$WORK_DIR/cpp-agent/iggy-agent") ;;
     php)
       # The extension builds for one version of PHP. Without the PHP headers, it builds in Docker,
-      # and the agent runs there with the PHP of the BDD tests.
+      # and the agent runs there with PHP 8.3, the lowest PHP that the SDK supports.
       if command -v "${PHP_CONFIG:-php-config}" > /dev/null; then
         # The configuration of the extension holds its macOS linker flags.
         cargo build --manifest-path foreign/php/Cargo.toml --config foreign/php/.cargo/config.toml
@@ -341,12 +341,25 @@ else
   esac
 fi
 
+no_quorum_client="$NO_QUORUM_ADDRESS"
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--transport" || "$argument" == --transport=* ]]; then
+    case "${argument#--transport=}" in
+      http) no_quorum_client="$HOST:13003" ;;
+      quic) no_quorum_client="$HOST:18083" ;;
+      websocket) no_quorum_client="$HOST:18073" ;;
+    esac
+  fi
+  previous="$argument"
+done
+
 mkdir -p "$REPORTS_DIR"
 status=0
 "$CONFORMANCE" run \
   --tests conformance/tests \
   --server "$SINGLE_ADDRESS" \
-  --no-quorum "$NO_QUORUM_ADDRESS" \
+  --no-quorum "$no_quorum_client" \
   --leader "$LEADER_ADDRESS" \
   --follower "$FOLLOWER_ADDRESS" \
   --cluster-proxy-host "$PROXY_HOST" \

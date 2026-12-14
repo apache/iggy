@@ -19,8 +19,7 @@ use crate::session::ConsensusSession;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{
-    ClientVersionInfo, HEADER_SIZE, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN,
-    ROUTES_BY_EPOCH, version::PLACEMENT_STATUS_PROTOCOL,
+    ClientVersionInfo, HEADER_SIZE, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH,
 };
 use iggy_common::{
     AutoLogin, BinaryOperationLineage, ConsumerGroupClientState, Credentials, IdKind, Identifier,
@@ -136,19 +135,6 @@ impl SessionOwner {
             sign_in: Mutex::default(),
             auto_login,
             producer_ids: Mutex::default(),
-        }
-    }
-
-    pub(crate) const fn server_protocol(maximum: u32) -> u32 {
-        let version = if maximum < IGGY_PROTOCOL_VERSION {
-            maximum
-        } else {
-            IGGY_PROTOCOL_VERSION
-        };
-        if version < PLACEMENT_STATUS_PROTOCOL {
-            IGGY_PROTOCOL_VERSION_MIN
-        } else {
-            version | ROUTES_BY_EPOCH
         }
     }
 
