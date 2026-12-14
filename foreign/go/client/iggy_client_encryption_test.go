@@ -258,3 +258,124 @@ func TestPartitionReaderRefusesAClientWithAnEncryptor(t *testing.T) {
 		t.Fatalf("NewPartitionReader: %v, want ErrFeatureUnavailable", err)
 	}
 }
+
+type epochKey struct{}
+
+// sessionTransport refuses a send that started before the last sign-in, as the
+// TCP client does, and counts the sends that reach it. A send that was not
+// started before starts in the current sign-in.
+type sessionTransport struct {
+	messageTransport
+	epoch int
+	sends int
+}
+
+func (s *sessionTransport) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithValue(ctx, epochKey{}, s.epoch), func() {}
+}
+
+func (s *sessionTransport) SendMessages(ctx context.Context, streamId, topicId iggcon.Identifier,
+	partitioning iggcon.Partitioning, messages []iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	if epoch, ok := ctx.Value(epochKey{}).(int); ok && epoch != s.epoch {
+		return nil, ierror.ErrUnauthenticated
+	}
+	s.sends++
+	return s.messageTransport.SendMessages(ctx, streamId, topicId, partitioning, messages)
+}
+
+// hookEncryptor runs before each call of Encrypt.
+type hookEncryptor struct {
+	iggcon.Encryptor
+	calls  int
+	before func()
+}
+
+func (h *hookEncryptor) Encrypt(data []byte) ([]byte, error) {
+	h.calls++
+	if h.before != nil {
+		h.before()
+	}
+	return h.Encryptor.Encrypt(data)
+}
+
+func TestEncryptorSendStartsBeforeEncryption(t *testing.T) {
+	transport := &sessionTransport{}
+	encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { transport.epoch++ }}
+	client := IggyClient{Client: transport, encryptor: encryptor}
+
+	_, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
+		iggcon.PartitionId(0), []iggcon.IggyMessage{testMessage(t, "payload", false)})
+	if !errors.Is(err, ierror.ErrUnauthenticated) {
+		t.Fatalf("SendMessages after a sign-in during encryption: %v, want ErrUnauthenticated", err)
+	}
+	if transport.sends != 0 {
+		t.Fatalf("the send went out under the new sign-in")
+	}
+}
+
+func TestEncryptorSendStopsWhenTheContextEnds(t *testing.T) {
+	tests := []struct {
+		name        string
+		cancelFirst bool
+		wantCalls   int
+	}{
+		{"before the batch", true, 0},
+		{"between messages", false, 1},
+	}
+	for _, test := range tests {
+		transport := &messageTransport{}
+		ctx, cancel := context.WithCancel(context.Background())
+		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: cancel}
+		if test.cancelFirst {
+			cancel()
+		}
+		client := IggyClient{Client: transport, encryptor: encryptor}
+		messages := []iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)}
+
+		_, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), messages)
+		cancel()
+		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
+			t.Fatalf("%s: %v, want ErrTransientNotAccepted", test.name, err)
+		}
+		if encryptor.calls != test.wantCalls {
+			t.Fatalf("%s: Encrypt ran %d times, want %d", test.name, encryptor.calls, test.wantCalls)
+		}
+		if transport.sent != nil {
+			t.Fatalf("%s: the batch was sent", test.name)
+		}
+	}
+}
+
+// inPlaceEncryptor flips the bits of its input and returns the same slice.
+type inPlaceEncryptor struct{ iggcon.Encryptor }
+
+func (inPlaceEncryptor) Encrypt(data []byte) ([]byte, error) {
+	for i := range data {
+		data[i] ^= 0xff
+	}
+	return data, nil
+}
+
+// failingTransport fails every send.
+type failingTransport struct{ iggcon.Client }
+
+func (failingTransport) SendMessages(context.Context, iggcon.Identifier, iggcon.Identifier, iggcon.Partitioning,
+	[]iggcon.IggyMessage,
+) (*iggcon.SendMessagesResponse, error) {
+	return nil, ierror.ErrInvalidConfiguration
+}
+
+func TestEncryptorThatWritesInPlaceKeepsTheMessages(t *testing.T) {
+	client := IggyClient{Client: failingTransport{}, encryptor: inPlaceEncryptor{}}
+	messages := []iggcon.IggyMessage{testMessage(t, "payload", true)}
+	original := testMessage(t, "payload", true)
+
+	if _, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
+		iggcon.PartitionId(0), messages); err == nil {
+		t.Fatal("SendMessages succeeded through a failing transport")
+	}
+	if !bytes.Equal(messages[0].Payload, original.Payload) || !bytes.Equal(messages[0].UserHeaders, original.UserHeaders) {
+		t.Fatal("the encryptor changed the caller's message")
+	}
+}

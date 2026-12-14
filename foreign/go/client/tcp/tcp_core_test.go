@@ -885,3 +885,44 @@ func partitionDetailsBody(id uint32, members, inSyncMembers []uint8) []byte {
 	body = append(body, uint8(len(inSyncMembers)))
 	return append(body, inSyncMembers...)
 }
+
+// A sign-in between OperationContext and the send ends the call, so the send
+// does not go out under the new session.
+func TestSendMessages_StartedBeforeASignInEndsWithoutAWrite(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		return replyFrame(vsr.OperationSendMessages, nil)
+	})
+	ctx, cancel := client.OperationContext(context.Background())
+	defer cancel()
+
+	client.mtx.Lock()
+	client.endSignInEpochLocked(nil)
+	client.mtx.Unlock()
+
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	_, err = client.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+		iggcon.PartitionId(1), []iggcon.IggyMessage{message})
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
+	for _, read := range server.recorded() {
+		assert.NotEqual(t, vsr.OperationSendMessages, read.operation(), "the send was written")
+	}
+}
+
+// A send whose context ended before it starts is not written.
+func TestSendMessages_WithAnEndedContextIsNotAccepted(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		return replyFrame(vsr.OperationSendMessages, nil)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	_, err = client.SendMessages(ctx, numericIdentifier(t, 3), numericIdentifier(t, 2),
+		iggcon.PartitionId(1), []iggcon.IggyMessage{message})
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	assert.Empty(t, server.recorded())
+}

@@ -302,6 +302,14 @@ func (c *IggyTcpClient) operationContext(ctx context.Context) (context.Context, 
 	return context.WithValue(timed, operationScope{}, c.epoch.Load()), cancel
 }
 
+// OperationContext starts a call before the client gets it, for a wrapper
+// that has work to do first, such as encrypting the messages. A call made with
+// the returned context keeps the sign-in that was current here and the request
+// timeout that starts here. Call cancel once the call returns.
+func (c *IggyTcpClient) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.operationContext(ctx)
+}
+
 // deferredContext bounds a deferred poll or a fetch by its
 // own request timeout instead of the default operation budget.
 func (c *IggyTcpClient) deferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

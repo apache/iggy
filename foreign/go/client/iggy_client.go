@@ -18,6 +18,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -85,6 +86,16 @@ type IggyClient struct {
 	encryptor iggcon.Encryptor
 }
 
+var (
+	_ iggcon.Client = IggyClient{}
+	_ iggcon.Client = (*IggyClient)(nil)
+)
+
+// operationStarter is a client of the protocol that can start a call before it gets it.
+type operationStarter interface {
+	OperationContext(ctx context.Context) (context.Context, context.CancelFunc)
+}
+
 // Unwrap is the client of the protocol, which a reader.PartitionReader reads through.
 // It is nil for a client with an encryptor, whose messages the reader would not decrypt.
 func (c *IggyClient) Unwrap() iggcon.Client {
@@ -116,7 +127,7 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 
 // SendMessages sends messages as the client of the protocol does. With an
 // encryptor, it sends encrypted copies and leaves messages unchanged.
-func (c *IggyClient) SendMessages(
+func (c IggyClient) SendMessages(
 	ctx context.Context,
 	streamId iggcon.Identifier,
 	topicId iggcon.Identifier,
@@ -126,23 +137,40 @@ func (c *IggyClient) SendMessages(
 	if c.encryptor == nil {
 		return c.Client.SendMessages(ctx, streamId, topicId, partitioning, messages)
 	}
-	encrypted := make([]iggcon.IggyMessage, len(messages))
-	for i, message := range messages {
-		payload, err := c.encryptor.Encrypt(message.Payload)
+	if ctx == nil {
+		return nil, ierror.ErrNilContext
+	}
+	// The call starts before encryption, so a sign-in during encryption ends it
+	// instead of moving it to the new session, and encryption counts against
+	// its timeout.
+	if starter, ok := c.Client.(operationStarter); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = starter.OperationContext(ctx)
+		defer cancel()
+	}
+	encrypted := make([]iggcon.IggyMessage, 0, len(messages))
+	for _, message := range messages {
+		// The client of the protocol returns this for a send whose context
+		// ends before it is written.
+		if ctx.Err() != nil {
+			return nil, ierror.ErrTransientNotAccepted
+		}
+		// The encryptor gets copies, so it cannot change the caller's messages.
+		payload, err := c.encryptor.Encrypt(bytes.Clone(message.Payload))
 		if err != nil {
 			return nil, err
 		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
 		if len(message.UserHeaders) > 0 {
-			userHeaders, err := c.encryptor.Encrypt(message.UserHeaders)
+			userHeaders, err := c.encryptor.Encrypt(bytes.Clone(message.UserHeaders))
 			if err != nil {
 				return nil, err
 			}
 			message.UserHeaders = userHeaders
 			message.Header.UserHeaderLength = uint32(len(userHeaders))
 		}
-		encrypted[i] = message
+		encrypted = append(encrypted, message)
 	}
 	return c.Client.SendMessages(ctx, streamId, topicId, partitioning, encrypted)
 }
@@ -150,7 +178,7 @@ func (c *IggyClient) SendMessages(
 // PollMessages polls messages as the client of the protocol does. With an
 // encryptor, it refuses CommitOnRead with ierror.ErrInvalidConfiguration, and
 // returns the messages decrypted or fails with ierror.ErrCannotDecryptData.
-func (c *IggyClient) PollMessages(
+func (c IggyClient) PollMessages(
 	ctx context.Context,
 	streamId iggcon.Identifier,
 	topicId iggcon.Identifier,

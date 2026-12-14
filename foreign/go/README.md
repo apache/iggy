@@ -516,8 +516,14 @@ err = consumer.Shutdown(ctx)
 
 ```go
 encryptor, err := iggcon.NewAes256GcmEncryptor(key)
+if err != nil {
+    log.Fatal(err)
+}
 iggyClient, err := client.NewIggyClient(client.WithTcp(tcp.WithServerAddress(address)),
     client.WithEncryptor(encryptor))
+if err != nil {
+    log.Fatal(err)
+}
 ```
 
 A message that does not decrypt fails the poll with `errors.ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `errors.ErrInvalidConfiguration`, because the server would store the offset of a batch before the client decrypts it. A `reader.PartitionReader` and a `reader.IggyConsumer` cannot read through a client with an encryptor and fail with `errors.ErrFeatureUnavailable`.
