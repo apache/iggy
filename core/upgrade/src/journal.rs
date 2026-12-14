@@ -863,7 +863,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         }
         halted.terminal = Some(Terminal::Cancelled);
         next.accept(generation, digest, plan)?;
-        self.publish_checkpoint(next)?;
+        self.publish_checkpoint(next.pruned())?;
         Ok(generation)
     }
 

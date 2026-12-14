@@ -291,6 +291,8 @@ Finish membership changes, pause clients and prevent reconnects before starting 
 
 Pause clients before taking the sample and keep them paused through verification. Otherwise a final cutoff can differ from the live sample. The serialized canary ledger is limited to 8 MiB. If it is larger, use smaller canary partitions. The supervisor checks this before stopping any slot.
 
+Rehearsal requires the target copies to serve the exact stopped history. On the live set, verification also accepts new messages after that history and reports their count. A missing or changed message in the original history still blocks completion.
+
 Use `--source-release` for a source without build identity and `--target-configuration` for a different configuration file on the target. Include every object-store root in the backup and specify a `--canary` for each partition to sample.
 
 Keep the executable and original configuration for each recovery point. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
@@ -298,6 +300,8 @@ Keep the executable and original configuration for each recovery point. The supe
 Local copies preserve permissions, ownership, internal relative links and hard links. The supervisor refuses absolute symlinks, links outside the tree and, on Linux, extended attributes and ACLs it cannot preserve. Reserve the full logical size of sparse files because the destination can allocate more blocks than the original.
 
 Restore swaps directories by renaming them within the parent filesystem. A data directory that is itself a mount point cannot be swapped. The backup directory holds the recovery record `g<N>.recovery`. Select it with `restore --backup <dir> --generation <N>`.
+
+Disable automatic restarts before restoring a backup. Once the supervisor records its first stop or directory swap intent, the restore can only resume. It cannot be cancelled even if no process was running at the start. The supervisor checks for new occupants before replacing a data directory.
 
 After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue an interrupted restore with `restore --resume`. Keep superseded directories until the restored cluster has been verified.
 

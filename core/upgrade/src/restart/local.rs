@@ -31,13 +31,13 @@ use crate::selection::{
 };
 use crate::staging::{self, StagingError, StagingRequest};
 use crate::supervisor::{
-    ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SlotLaunch, StopReport,
-    Supervisor, SupervisorError, digest_file,
+    BOOT_LOG_BOUNDARY, ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SlotLaunch,
+    StopReport, Supervisor, SupervisorError, digest_file,
 };
 use async_trait::async_trait;
 use iggy::prelude::{
     Client, Consumer, Identifier, IdentityInfo, IggyError, MessageClient, PollOptions,
-    PollingStrategy, TcpClient, TcpClientConfig, UserClient,
+    PollingStrategy, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, UserClient,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
@@ -75,6 +75,10 @@ pub struct RestartSettings {
     pub credentials: Credentials,
     /// How long a process may take to exit after the graceful signal.
     pub grace: Duration,
+    /// Maximum duration of one call to a canary or process endpoint.
+    pub call_timeout: Duration,
+    /// Whether all competing restart policies are disabled.
+    pub restart_policies_disabled: bool,
     /// How often a wait polls.
     pub poll_interval: Duration,
     /// How long a started set may take to serve.
@@ -114,13 +118,24 @@ struct Observations {
 }
 
 impl Observations {
-    async fn disconnect(self) {
+    async fn disconnect(self, timeout: Duration) {
         for client in self.clients.into_values() {
-            if let Err(error) = client.disconnect().await {
-                tracing::debug!("The canary client did not disconnect cleanly: {error}");
+            match tokio::time::timeout(timeout, client.disconnect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!("The canary client did not disconnect cleanly: {error}");
+                }
+                Err(_) => tracing::debug!("The canary client timed out on disconnect"),
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum LedgerCheck<'ledger> {
+    Stable,
+    Exact(&'ledger Ledger),
+    Prefix(&'ledger Ledger),
 }
 
 impl LocalRestartExecutor {
@@ -201,6 +216,11 @@ impl LocalRestartExecutor {
         recovery: RecoveryRecord,
         reserve: u64,
     ) -> Result<CoordinatedPlan, RestartError> {
+        if !self.settings.restart_policies_disabled {
+            return Err(RestartError::InvalidPlan(
+                "disable automatic restarts before restoring a backup",
+            ));
+        }
         if self.settings.launches.len() != recovery.slots.len() {
             return Err(RestartError::InvalidPlan(
                 "the restore and deployment must cover the same slots",
@@ -330,7 +350,7 @@ impl LocalRestartExecutor {
             observed.push(SlotObservation {
                 slot: *slot,
                 disk: planned.root.disk,
-                release: source.identity.key.clone(),
+                release: Some(source.identity.key.clone()),
                 executable: planned
                     .process
                     .map_or(source.digest, |process| process.executable),
@@ -484,7 +504,7 @@ impl LocalRestartExecutor {
     }
 
     /// Wait until every process serves, logged the build's wire revision and
-    /// the canaries read the same twice, or exactly `expected`.
+    /// the canaries match the required history.
     async fn await_set(
         &self,
         supervisor: &mut Supervisor,
@@ -492,7 +512,7 @@ impl LocalRestartExecutor {
         build: &PinnedBuild,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         canaries: &[Canary],
-        expected: Option<&Ledger>,
+        check: LedgerCheck<'_>,
     ) -> Result<Ledger, ExecutorError> {
         let deadline = Instant::now() + self.settings.boot_budget;
         let wire = build.identity.key.wire.0;
@@ -511,17 +531,20 @@ impl LocalRestartExecutor {
                 )
                 .await
             {
-                Ok(ledger) => match expected {
-                    Some(expected) if ledger == *expected => break Ok(ledger),
-                    Some(expected) => {
+                Ok(ledger) => match check {
+                    LedgerCheck::Exact(expected) if ledger == *expected => break Ok(ledger),
+                    LedgerCheck::Prefix(expected) if ledger.starts_with(expected) => {
+                        break Ok(ledger);
+                    }
+                    LedgerCheck::Exact(expected) | LedgerCheck::Prefix(expected) => {
                         last_failure = format!(
                             "the canaries served {} messages, the cutoff holds {}",
                             message_count(&ledger),
                             message_count(expected)
                         );
                     }
-                    None if previous.as_ref() == Some(&ledger) => break Ok(ledger),
-                    None => previous = Some(ledger),
+                    LedgerCheck::Stable if previous.as_ref() == Some(&ledger) => break Ok(ledger),
+                    LedgerCheck::Stable => previous = Some(ledger),
                 },
                 Err(Observation::Fatal(detail)) => {
                     break Err(refused(ExecutorRefusal::StartFailed, detail));
@@ -533,7 +556,7 @@ impl LocalRestartExecutor {
             }
             sleep(self.settings.poll_interval).await;
         };
-        observed.disconnect().await;
+        observed.disconnect(self.settings.call_timeout).await;
         result
     }
 
@@ -610,6 +633,7 @@ impl LocalRestartExecutor {
         let identity: IdentityInfo = self
             .http
             .post(format!("{base}{LOGIN_PATH}"))
+            .timeout(self.settings.call_timeout)
             .json(&Login {
                 username: &self.settings.credentials.username,
                 password: self.settings.credentials.password(),
@@ -628,6 +652,7 @@ impl LocalRestartExecutor {
         let stats: ProcessStats = self
             .http
             .get(format!("{base}{STATS_PATH}"))
+            .timeout(self.settings.call_timeout)
             .bearer_auth(token)
             .send()
             .await
@@ -683,6 +708,15 @@ impl LocalRestartExecutor {
         Ok(Ledger { partitions })
     }
 
+    async fn canary_call<T>(
+        &self,
+        call: impl Future<Output = Result<T, IggyError>>,
+    ) -> Result<T, IggyError> {
+        tokio::time::timeout(self.settings.call_timeout, call)
+            .await
+            .map_err(|_| IggyError::TaskTimeout)?
+    }
+
     async fn read_from(
         &self,
         endpoint: &ClusterEndpoint,
@@ -694,14 +728,18 @@ impl LocalRestartExecutor {
             Entry::Vacant(vacant) => {
                 let client = TcpClient::create(Arc::new(TcpClientConfig {
                     server_address: endpoint.tcp.clone(),
+                    reconnection: TcpClientReconnectionConfig {
+                        enabled: false,
+                        ..TcpClientReconnectionConfig::default()
+                    },
                     ..TcpClientConfig::default()
                 }))?;
-                client.connect().await?;
-                let _: IdentityInfo = client
-                    .login_user(
+                self.canary_call(client.connect()).await?;
+                let _: IdentityInfo = self
+                    .canary_call(client.login_user(
                         &self.settings.credentials.username,
                         self.settings.credentials.password(),
-                    )
+                    ))
                     .await?;
                 vacant.insert(client)
             }
@@ -715,8 +753,8 @@ impl LocalRestartExecutor {
                 let next = entries
                     .last()
                     .map_or(0, |entry: &LedgerEntry| entry.offset + 1);
-                let polled = client
-                    .poll_messages(
+                let polled = self
+                    .canary_call(client.poll_messages(
                         &stream,
                         &topic,
                         canary.partition,
@@ -726,7 +764,7 @@ impl LocalRestartExecutor {
                             count: POLL_PAGE,
                             ..PollOptions::default()
                         },
-                    )
+                    ))
                     .await?;
                 if polled.messages.is_empty() {
                     break;
@@ -840,7 +878,7 @@ impl RestartExecutor for LocalRestartExecutor {
             .read_ledger(canaries, &mut observed)
             .await
             .map_err(ExecutorError::Uncertain);
-        observed.disconnect().await;
+        observed.disconnect(self.settings.call_timeout).await;
         result
     }
 
@@ -947,7 +985,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 &plan.source,
                 &source_processes,
                 &plan.canaries,
-                None,
+                LedgerCheck::Stable,
             )
             .await;
         isolated.stop_clones(&mut source_set)?;
@@ -980,7 +1018,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 &plan.target,
                 &target_processes,
                 &plan.canaries,
-                Some(&cutoff),
+                LedgerCheck::Exact(&cutoff),
             )
             .await;
         isolated.stop_clones(&mut target_set)?;
@@ -1092,13 +1130,14 @@ impl RestartExecutor for LocalRestartExecutor {
                 build,
                 processes,
                 &plan.canaries,
-                Some(expected),
+                LedgerCheck::Prefix(expected),
             )
             .await?;
         Ok(StartReport {
             processes: processes.clone(),
             wire: build.identity.key.wire.0,
-            ledger,
+            additional_messages: message_count(&ledger).saturating_sub(message_count(expected)),
+            ledger: expected.clone(),
         })
     }
 
@@ -1108,6 +1147,23 @@ impl RestartExecutor for LocalRestartExecutor {
         generation: PlanGeneration,
         recovery: &RecoveryRecord,
     ) -> Result<RestoreOutcome, ExecutorError> {
+        if !self.settings.restart_policies_disabled {
+            return Err(refused(
+                ExecutorRefusal::Unavailable,
+                "disable automatic restarts before restoring a backup".into(),
+            ));
+        }
+        let check_stopped = |slot| {
+            let holders = self.control.volume_holders(slot)?;
+            if holders.is_empty() {
+                Ok(())
+            } else {
+                Err(refused(
+                    ExecutorRefusal::VolumeHeld,
+                    format!("{slot} is in use by {holders:?} during restore"),
+                ))
+            }
+        };
         let mut superseded = BTreeMap::new();
         for (slot, choice) in &recovery.slots {
             let copy = recovery.backup.slots.get(slot).ok_or_else(|| {
@@ -1122,6 +1178,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 &choice.data_directory,
                 generation,
                 plan.backup.reserve,
+                || check_stopped(*slot),
             )?;
             let _: Option<PathBuf> = superseded.insert(*slot, kept);
         }
@@ -1133,6 +1190,7 @@ impl RestartExecutor for LocalRestartExecutor {
                 &copy.source,
                 generation,
                 plan.backup.reserve,
+                || self.control.slots().try_for_each(check_stopped),
             )?;
             object_stores.push(kept);
         }
@@ -1430,7 +1488,13 @@ fn verify_originals(plan: &CoordinatedPlan, backup: &BackupRecord) -> Result<(),
                 format!("the backup has no copy of {slot}"),
             )
         })?;
-        let (manifest, _) = staging::verify_generation(&copy.generation)?;
+        let (manifest, digest) = staging::verify_generation(&copy.generation)?;
+        if digest != copy.manifest {
+            return Err(refused(
+                ExecutorRefusal::Unavailable,
+                format!("the backup of {slot} changed during rehearsal"),
+            ));
+        }
         staging::verify_tree(&planned.data_directory, &manifest).map_err(|error| {
             refused(
                 ExecutorRefusal::Unavailable,
@@ -1455,12 +1519,6 @@ fn back_up_tree(
         },
         |_| ControlFlow::Continue(()),
     )?;
-    staging::verify_tree(source, &staged.manifest).map_err(|error| {
-        refused(
-            ExecutorRefusal::Unavailable,
-            format!("{} changed while it was copied: {error}", source.display()),
-        )
-    })?;
     Ok(BackupCopy {
         source: source.to_path_buf(),
         generation: generation.to_path_buf(),
@@ -1509,6 +1567,7 @@ pub(super) fn swap_in(
     target: &Path,
     generation: PlanGeneration,
     reserve: u64,
+    check_stopped: impl FnOnce() -> Result<(), ExecutorError>,
 ) -> Result<PathBuf, ExecutorError> {
     let (backup_manifest, digest) = staging::verify_generation(copy)?;
     if digest != manifest {
@@ -1562,6 +1621,7 @@ pub(super) fn swap_in(
             )
         })
     };
+    check_stopped()?;
     if target.exists() && !kept.exists() {
         rename(target, &kept)?;
     }
@@ -1655,12 +1715,17 @@ fn logged_wire(log: &Path) -> Option<u32> {
             .read_to_end(&mut bytes)
             .ok()?;
         let text = strip_escapes(&String::from_utf8_lossy(&bytes));
-        if let Some(position) = text.rfind(WIRE_LOG_FIELD) {
-            return text[position + WIRE_LOG_FIELD.len()..]
+        let boundary = text.rfind(BOOT_LOG_BOUNDARY);
+        let boot = &text[boundary.unwrap_or(0)..];
+        if let Some(position) = boot.rfind(WIRE_LOG_FIELD) {
+            return boot[position + WIRE_LOG_FIELD.len()..]
                 .split(|character: char| !character.is_ascii_digit())
                 .next()?
                 .parse()
                 .ok();
+        }
+        if boundary.is_some() {
+            return None;
         }
         end = start;
     }
@@ -1695,4 +1760,24 @@ fn message_count(ledger: &Ledger) -> usize {
 
 const fn refused(kind: ExecutorRefusal, detail: String) -> ExecutorError {
     ExecutorError::Refused { kind, detail }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn given_a_new_boot_when_waiting_for_the_wire_revision_should_ignore_the_previous_boot() {
+        let directory = TempDir::new().expect("log directory");
+        let log = directory.path().join("server.log");
+        let previous = format!(
+            "{WIRE_LOG_FIELD}15\n{BOOT_LOG_BOUNDARY}\n{}",
+            ".".repeat(65_536)
+        );
+        fs::write(&log, &previous).expect("old boot");
+        assert_eq!(logged_wire(&log), None);
+        fs::write(&log, format!("{previous}\n{WIRE_LOG_FIELD}16\n")).expect("new boot");
+        assert_eq!(logged_wire(&log), Some(16));
+    }
 }

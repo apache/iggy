@@ -51,13 +51,45 @@ fn given_an_installed_restore_when_retrying_should_finish_the_directory_update()
         .expect("stage")
     };
     let record = copy(&source, &backup);
+    let late_occupant = local::swap_in(
+        &backup,
+        record.digest,
+        &target,
+        PlanGeneration(1),
+        0,
+        || {
+            assert!(staged.exists(), "the occupant check must follow staging");
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::VolumeHeld,
+                detail: "new occupant".to_owned(),
+            })
+        },
+    );
+    assert!(
+        matches!(
+            late_occupant,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::VolumeHeld,
+                ..
+            })
+        ),
+        "{late_occupant:?}"
+    );
+    assert!(!target.exists());
     let pending = copy(&backup, &staged);
     let kept = root.path().join("data.superseded-g1");
     fs::create_dir(&kept).expect("old data");
     fs::rename(staged, &target).expect("installed");
     assert!(pending.manifest_path.exists());
-    let actual =
-        local::swap_in(&backup, record.digest, &target, PlanGeneration(1), 0).expect("resume");
+    let actual = local::swap_in(
+        &backup,
+        record.digest,
+        &target,
+        PlanGeneration(1),
+        0,
+        || Ok(()),
+    )
+    .expect("resume");
     assert_eq!(actual, kept);
     assert!(!pending.manifest_path.exists());
     assert_eq!(
@@ -749,7 +781,7 @@ impl RestartExecutor for FakeExecutor {
                 && processes
                     .values()
                     .all(|process| process.executable == build.digest);
-            if !served || state.ledger() != *expected {
+            if !served || !state.ledger().starts_with(expected) {
                 return Err(ExecutorError::Refused {
                     kind: ExecutorRefusal::StartFailed,
                     detail: "the started set does not serve the cutoff".to_owned(),
@@ -761,7 +793,8 @@ impl RestartExecutor for FakeExecutor {
         Ok(StartReport {
             processes: processes.clone(),
             wire: build.identity.key.wire.0,
-            ledger,
+            additional_messages: ledger.beyond(expected).len(),
+            ledger: expected.clone(),
         })
     }
 
@@ -932,6 +965,8 @@ async fn given_a_halted_restart_when_restoring_its_backup_should_replace_the_pla
     let next = controller.accept(Digest::of(b"restore"), restore).unwrap();
     drop(controller);
     let mut reopened = controller_over(&world, directory.path());
+    assert_eq!(reopened.journal().state().plans.len(), 1);
+    assert_eq!(reopened.journal().state().min_accepted_generation, next);
     assert_eq!(
         reopened.journal().state().open_plan().unwrap().generation,
         next
@@ -970,4 +1005,72 @@ async fn given_a_failed_backup_when_source_verification_fails_should_not_report_
         matches!(controller.run().await.unwrap(),RunOutcome::Halted(recovery) if recovery.cause==RecoveryCause::VerificationFailed)
     );
     assert!(controller.journal().state().open_plan().is_some());
+}
+
+#[tokio::test]
+async fn given_an_interrupted_stop_or_swap_when_cancelling_a_restore_should_refuse_after_intent() {
+    for failed in ["stop 0", "restore"] {
+        let world = World::new();
+        let directory = TempDir::new().expect("journal");
+        let mut controller = controller_over(&world, directory.path());
+        let _restart = controller
+            .accept(Digest::of(b"assessment"), restart_plan(&world))
+            .expect("restart");
+        assert!(matches!(
+            controller.run().await.expect("run"),
+            RunOutcome::Completed(_)
+        ));
+        if failed == "restore" {
+            world.state().running.clear();
+        }
+        let _refused = world.state().refuse.insert(failed.to_owned());
+        let _restore = controller
+            .accept(Digest::of(b"restore"), restore_plan(&world))
+            .expect("restore");
+        assert!(matches!(
+            controller.run().await.expect("run"),
+            RunOutcome::Halted(_)
+        ));
+        drop(controller);
+
+        let mut reopened = controller_over(&world, directory.path());
+        let result = reopened.cancel();
+        assert!(
+            matches!(result, Err(RestartError::CancelAfterStop(_))),
+            "{failed} gave {result:?}"
+        );
+        let _allowed = world.state().refuse.remove(failed);
+        reopened.resume().expect("resume");
+        assert!(matches!(
+            reopened.run().await.expect("restore"),
+            RunOutcome::Completed(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn given_new_messages_after_a_halted_verification_when_resuming_should_keep_the_cutoff() {
+    let world = World::new();
+    let cutoff = world.state().ledger();
+    let directory = TempDir::new().expect("journal");
+    let mut controller = controller_over(&world, directory.path());
+    let _verification = world.state().refuse.insert("verify".to_owned());
+    let _restart = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .expect("restart");
+    assert!(matches!(
+        controller.run().await.expect("run"),
+        RunOutcome::Halted(_)
+    ));
+    let _write = world.state().write(b"after restart");
+    let _allowed = world.state().refuse.remove("verify");
+    controller.resume().expect("resume");
+    let RunOutcome::Completed(report) = controller.run().await.expect("run") else {
+        panic!("the additional message blocked verification");
+    };
+    assert_eq!(report.verified.ledger, cutoff);
+    assert_eq!(report.verified.additional_messages, 1);
+    let mut changed = world.state().ledger();
+    changed.partitions[0].entries[0].digest = Digest::of(b"changed");
+    assert!(!changed.starts_with(&cutoff));
 }

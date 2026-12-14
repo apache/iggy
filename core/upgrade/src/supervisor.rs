@@ -25,7 +25,7 @@ use rustix::process::{Signal, getegid, geteuid};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -39,6 +39,7 @@ pub const KERNEL_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 pub const BUILD_IDENTITY_FLAG: &str = "--build-identity";
 /// The index of `starttime` among the `/proc/<pid>/stat` fields after the command name.
 const STAT_START_INDEX: usize = 19;
+pub(crate) const BOOT_LOG_BOUNDARY: &str = "[iggy-upgrade] starting server";
 const DEFAULT_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 const BOOT_DOMAIN: &[u8] = b"iggy-upgrade boot identity";
 
@@ -545,12 +546,16 @@ impl Supervisor {
         }
         let configuration = self.configuration_digest(slot)?;
         let owner = fs::metadata(&launch.data_directory).map_err(io_at(&launch.data_directory))?;
-        let log = OpenOptions::new()
+        let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&launch.log_file)
             .map_err(io_at(&launch.log_file))?;
         let log_copy = log.try_clone().map_err(io_at(&launch.log_file))?;
+        // Persist the boundary before spawn so a resumed controller can adopt the child and read only this boot.
+        writeln!(log, "\n{BOOT_LOG_BOUNDARY}")
+            .and_then(|()| log.sync_data())
+            .map_err(io_at(&launch.log_file))?;
         let mut command = Command::new(executable);
         let _: &mut Command = command
             .args(&launch.arguments)

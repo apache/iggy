@@ -206,7 +206,7 @@ impl ControlJournal<CoordinatedPlan> {
         selection.build = roll.plan.target.digest;
         if self.state().selection.as_ref() != Some(&selection) {
             selection.epoch = next_epoch(Some(&selection));
-            let mut state = self.state().clone();
+            let mut state = self.state().pruned();
             state.selection = Some(selection.clone());
             self.publish_checkpoint(state)?;
         }
@@ -331,8 +331,11 @@ pub struct StartReport {
     pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
     /// The replica wire revision every slot logged at boot.
     pub wire: u32,
-    /// The messages every canary served.
+    /// The verified cutoff for each canary.
     pub ledger: Ledger,
+    /// Messages the live set served after that cutoff.
+    #[serde(default)]
+    pub additional_messages: usize,
 }
 
 /// What a restore swapped.
@@ -463,8 +466,8 @@ pub enum RestartError {
         "plan generation {0} selected the target, so cancellation is refused: resume to repair forward or restore the backup"
     )]
     CancelAfterSelection(u64),
-    /// A restore stopped the cluster, so it can only be resumed.
-    #[error("plan generation {0} already stopped the cluster for its restore, resume it")]
+    /// The restore may already have stopped a process or swapped a directory.
+    #[error("plan generation {0} began stopping or replacing disks for its restore, resume it")]
     CancelAfterStop(u64),
     /// The plan is malformed.
     #[error("the plan is invalid: {0}")]
@@ -691,17 +694,24 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     ///
     /// # Errors
     /// Returns [`RestartError::CancelAfterSelection`] once the target is
-    /// selected, [`RestartError::CancelAfterStop`] once a restore stopped the
-    /// cluster, or the journal failure.
+    /// selected, [`RestartError::CancelAfterStop`] once a restore has recorded
+    /// a stop or a swap intent, or the journal failure.
     pub fn cancel(&mut self) -> Result<PlanGeneration, RestartError> {
         let state = self.journal.state();
         let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?;
         let generation = plan.generation;
-        let progress = Progress::of(plan);
         if target_selected(state.selection.as_ref(), plan) {
             return Err(RestartError::CancelAfterSelection(generation.0));
         }
-        if plan.plan.kind == CoordinatedKind::Restore && !progress.stopped.is_empty() {
+        if plan.plan.kind == CoordinatedKind::Restore
+            && plan.steps.iter().any(|step| {
+                matches!(
+                    step.intent.effect,
+                    IntendedEffect::StopProcess
+                        | IntendedEffect::Coordinated(CoordinatedEffect::RestoreSet { .. })
+                )
+            })
+        {
             return Err(RestartError::CancelAfterStop(generation.0));
         }
         let (requested, halted) = (plan.cancel_requested, plan.recovery.is_some());
@@ -1566,6 +1576,18 @@ impl Ledger {
             self.partition(&before.canary)
                 .is_some_and(|now| before.missing_from(Some(now)).next().is_none())
         })
+    }
+
+    fn starts_with(&self, cutoff: &Self) -> bool {
+        self.partitions.len() == cutoff.partitions.len()
+            && self
+                .partitions
+                .iter()
+                .zip(&cutoff.partitions)
+                .all(|(served, required)| {
+                    served.canary == required.canary
+                        && served.entries.starts_with(&required.entries)
+                })
     }
 
     /// The messages here that `cutoff` does not hold.

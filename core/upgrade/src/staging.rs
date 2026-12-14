@@ -424,9 +424,9 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
         path: root.join(path),
         detail,
     };
-    let root_meta = fs::symlink_metadata(root).map_err(io_at(root))?;
+    let root_meta = entry_metadata(root)?;
     if !root_meta.is_dir()
-        || owner(root, &root_meta)? != manifest.source.owner
+        || (root_meta.uid(), root_meta.gid()) != manifest.source.owner
         || root_meta.mode() & MODE_BITS != manifest.source.mode
     {
         return Err(mismatch("", "root owner or permissions differ".into()));
@@ -443,9 +443,9 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
     let mut inodes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for entry in &manifest.entries {
         let path = root.join(&entry.path);
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| mismatch(&entry.path, format!("missing: {error}")))?;
-        if owner(&path, &metadata)? != entry.owner {
+        let metadata =
+            entry_metadata(&path).map_err(|error| mismatch(&entry.path, error.to_string()))?;
+        if (metadata.uid(), metadata.gid()) != entry.owner {
             return Err(mismatch(&entry.path, "owner differs".into()));
         }
         if metadata.mode() & MODE_BITS != entry.mode && !metadata.file_type().is_symlink() {
@@ -962,7 +962,8 @@ fn describes(manifest: &Manifest, inventory: &Inventory) -> bool {
             })
 }
 
-fn owner(path: &Path, metadata: &fs::Metadata) -> Result<(u32, u32), StagingError> {
+fn entry_metadata(path: &Path) -> Result<fs::Metadata, StagingError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_at(path))?;
     #[cfg(target_os = "linux")]
     match rustix::fs::llistxattr_query(path) {
         Ok(0) | Err(rustix::io::Errno::NOTSUP) => {}
@@ -974,12 +975,12 @@ fn owner(path: &Path, metadata: &fs::Metadata) -> Result<(u32, u32), StagingErro
         }
         Err(error) => return Err(io_at(path)(error.into())),
     }
-    Ok((metadata.uid(), metadata.gid()))
+    Ok(metadata)
 }
 
 fn apply_owner(path: &Path, expected: (u32, u32)) -> Result<(), StagingError> {
-    let metadata = fs::symlink_metadata(path).map_err(io_at(path))?;
-    if owner(path, &metadata)? != expected {
+    let metadata = entry_metadata(path)?;
+    if (metadata.uid(), metadata.gid()) != expected {
         lchown(path, Some(expected.0), Some(expected.1)).map_err(io_at(path))?;
     }
     Ok(())
@@ -1012,12 +1013,12 @@ fn record_space(inventory: &Inventory) -> Result<u64, StagingError> {
 
 /// Every entry in path order. A file with several names is copied once and linked.
 fn scan(root: &Path) -> Result<Inventory, StagingError> {
-    let metadata = fs::metadata(root).map_err(io_at(root))?;
+    let metadata = entry_metadata(root)?;
     let mut entries = Vec::new();
     let mut first_names: BTreeMap<(u64, u64), String> = BTreeMap::new();
     for relative in scan_paths(root)? {
         let path = root.join(&relative);
-        let found = fs::symlink_metadata(&path).map_err(io_at(&path))?;
+        let found = entry_metadata(&path)?;
         let mode = found.mode() & MODE_BITS;
         let kind = if found.is_dir() {
             ScannedKind::Directory
@@ -1047,7 +1048,7 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             return Err(StagingError::UnsupportedEntry(path));
         };
         entries.push(ScannedEntry {
-            owner: owner(&path, &found)?,
+            owner: (found.uid(), found.gid()),
             path: relative,
             mode,
             kind,
@@ -1058,7 +1059,7 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             path: root.to_path_buf(),
             device: metadata.dev(),
             inode: metadata.ino(),
-            owner: owner(root, &metadata)?,
+            owner: (metadata.uid(), metadata.gid()),
             mode: metadata.mode() & MODE_BITS,
         },
         entries,

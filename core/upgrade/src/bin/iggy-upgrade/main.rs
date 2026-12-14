@@ -828,6 +828,12 @@ fn coordinated_controller(
     if let Some(open) = journal.state().open_plan()
         && let Some(recovery) = &open.plan.recovery
     {
+        if !deployment.restart_policies_disabled {
+            return Err(RestartError::InvalidPlan(
+                "disable automatic restarts before resuming the restore",
+            )
+            .into());
+        }
         check_directories(deployment, &recovery.slots)?;
     }
     let policy = RollingPolicy::from(deployment.policy);
@@ -836,6 +842,8 @@ fn coordinated_controller(
         endpoints: deployment.endpoints(),
         credentials: deployment.credentials()?,
         grace: deployment.stop_grace(),
+        call_timeout: deployment.call_timeout(),
+        restart_policies_disabled: deployment.restart_policies_disabled,
         poll_interval: policy.poll_interval,
         boot_budget: policy.rejoin_budget.max(Duration::from_secs(1)),
     })?;
@@ -928,6 +936,12 @@ fn coordinated_report(outcome: RunOutcome) -> Result<ExitCode, CommandError> {
                 "Coordinated {} {} completed. Every slot runs selection epoch {} at recovery point {}.",
                 report.kind, report.generation, report.selection.0, report.recovery_point
             ))?;
+            if report.verified.additional_messages > 0 {
+                print(&format!(
+                    "Verification also read {} canary messages after the cutoff.",
+                    report.verified.additional_messages
+                ))?;
+            }
             if report.kind == CoordinatedKind::Restore {
                 if !report.later_known {
                     print(

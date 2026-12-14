@@ -128,6 +128,30 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
         cluster.ledger(&mut controller).await,
         expected(&[(0, "before"), (1, "after")])
     );
+    let plan = controller
+        .journal()
+        .state()
+        .latest_plan()
+        .expect("plan")
+        .plan
+        .clone();
+    let verified = controller
+        .executor_mut()
+        .verify(&plan, &build, &report.verified.processes, &record.cutoff)
+        .await
+        .expect("verify with later traffic");
+    assert_eq!(verified.ledger, record.cutoff);
+    assert_eq!(verified.additional_messages, MESSAGES_PER_ROUND as usize);
+
+    let mut settings = cluster.settings();
+    settings.restart_policies_disabled = false;
+    let refused = LocalRestartExecutor::new(settings)
+        .expect("executor")
+        .restore_plan(&backup, record, 0);
+    assert!(
+        matches!(refused, Err(upgrade::restart::RestartError::InvalidPlan(_))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -194,6 +218,13 @@ async fn given_a_stopped_set_when_staging_every_disk_should_read_back_the_same_l
     let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
     let before = cluster.ledger(&mut controller).await;
     cluster.stop_all();
+    let sample = tokio::time::timeout(
+        Duration::from_secs(35),
+        controller.executor_mut().sample(&[canary()]),
+    )
+    .await
+    .expect("stopped nodes must not reconnect indefinitely");
+    assert!(sample.is_err(), "{sample:?}");
     let copies = cluster.root.path().join("copies");
     fs::create_dir_all(&copies).expect("copies");
     let mut copy_launches = Vec::new();
@@ -276,6 +307,7 @@ impl Cluster {
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
                 http: Some(format!("http://{}", node.http)),
+                metrics_path: "/metrics".to_owned(),
             })
             .collect();
         let mut supervisor = Supervisor::new(launches.clone()).expect("supervisor");
@@ -300,6 +332,8 @@ impl Cluster {
             endpoints: self.endpoints.clone(),
             credentials: Credentials::new(ROOT.to_owned(), ROOT.to_owned()),
             grace: STOP_GRACE,
+            call_timeout: Duration::from_secs(10),
+            restart_policies_disabled: true,
             poll_interval: POLL,
             boot_budget: BOOT_BUDGET,
         }
