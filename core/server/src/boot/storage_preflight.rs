@@ -32,10 +32,12 @@ use iggy_common::StorageIncarnation;
 use iggy_object_store::{FsStore, IdentityRead, StoreIdentity};
 use metadata::change_log::ChangeLogCapacities;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::inspect_recovery;
+use metadata::impls::recovery::{UnprovenAssignments, inspect_recovery};
 use metadata::stm::cluster::{AdmissionState, ClusterState};
 use metadata::stm::placement_operation::{PlacementKind, PlacementPhase};
 use metadata::stm::snapshot::Snapshot;
+use metadata::stm::stream::StreamsInner;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Check the local metadata of a stopped replica and report its observed boundary.
@@ -118,33 +120,71 @@ async fn inspect_stopped_replica(
         | TieredStorageBackend::Gcs
         | TieredStorageBackend::MockS3 => "unverified",
     };
+    let mut hints = inspection
+        .mux_stm
+        .streams()
+        .read(|inner| unproven_report(inspection.unproven, inner));
+    if let Some(repair) = inspection.wal_repair {
+        hints.push('\n');
+        hints.push_str(&repair);
+    }
     let partitions = Box::pin(inspect_partition_copies(
         &config,
         &topology,
         inspection.mux_stm.streams(),
         disk,
     ))
-    .await?;
+    .await
+    .inspect_err(|_| {
+        if !hints.is_empty() {
+            eprintln!("{hints}");
+        }
+    })?;
 
     let checkpoint = inspection
         .snapshot
         .as_ref()
         .map_or(0, Snapshot::sequence_number);
     let applied = inspection.applied_op;
-    let unproven = inspection
-        .last_journaled_op
+    let unproven = unproven_range(inspection.last_journaled_op, applied);
+    Ok(format!(
+        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.{hints}\n{partitions}",
+        topology.self_replica_id,
+        String::from_utf8_lossy(marker).trim_end(),
+    ))
+}
+
+fn unproven_range(last_journaled_op: Option<u64>, applied: u64) -> String {
+    last_journaled_op
         .filter(|last| *last > applied)
         .map_or_else(String::new, |last| {
             format!(
                 ", unproven WAL ops {} through {last} not applied",
                 applied + 1
             )
-        });
-    Ok(format!(
-        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.\n{partitions}",
-        topology.self_replica_id,
-        String::from_utf8_lossy(marker).trim_end(),
-    ))
+        })
+}
+
+fn unproven_report(hints: UnprovenAssignments, state: &StreamsInner) -> String {
+    let (namespaces, unresolved) = hints.local(state);
+    let mut report = String::new();
+    for op in unresolved {
+        let _written = write!(
+            report,
+            "\nUnproven WAL op {op} has partition assignments that could not be resolved against committed metadata."
+        );
+    }
+    for (namespace, op) in namespaces {
+        let _written = write!(
+            report,
+            "\nUnproven WAL op {op} may assign stream {} topic {} partition {} (namespace {}) to this replica. This assignment was not inspected.",
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+            namespace.inner()
+        );
+    }
+    report
 }
 
 /// Refuse a disk that metadata retired from slot `node` or that differs from its bound disk.
@@ -155,14 +195,8 @@ fn check_disk_binding(
     admitted_by: Option<u64>,
     path: &Path,
 ) -> Result<(), ServerError> {
-    if let Some((operation_id, reason)) = retirement(cluster, node, disk) {
-        return Err(ServerError::StoragePreflightDiskRetired {
-            path: path.to_owned(),
-            node,
-            disk,
-            operation_id,
-            reason,
-        });
+    if let Some(error) = retirement(cluster, node, disk, path) {
+        return Err(error);
     }
     // The join record proves a bind that this disk has not applied yet.
     let lagging = admitted_by.is_some_and(|operation_id| {
@@ -187,15 +221,24 @@ fn check_disk_binding(
     Ok(())
 }
 
-/// The committed operation that retired `disk` from slot `node`, with its reason.
+/// A retained placement names its operation. After pruning, only the
+/// released admission and the metadata position of its release remain.
 fn retirement(
     cluster: &ClusterState,
     node: u8,
     disk: StorageIncarnation,
-) -> Option<(u64, &'static str)> {
+    path: &Path,
+) -> Option<ServerError> {
     if !disk.is_bound() {
         return None;
     }
+    let retired = |operation_id, reason| ServerError::StoragePreflightDiskRetired {
+        path: path.to_owned(),
+        node,
+        disk,
+        operation_id,
+        reason,
+    };
     let removed = cluster.removed_metadata_voter(node).filter(|record| {
         let source = &record.source;
         let departed = source
@@ -207,7 +250,10 @@ fn retirement(
         departed == Some(disk)
     });
     if let Some(record) = removed {
-        return Some((record.operation_id, "the node left the metadata group"));
+        return Some(retired(
+            record.operation_id,
+            "the node left the metadata group",
+        ));
     }
     if let Some(record) = cluster.placements.values().find(|record| {
         record.phase == PlacementPhase::Completed
@@ -218,7 +264,7 @@ fn retirement(
         } else {
             "a replacement of the node completed"
         };
-        return Some((record.operation_id, reason));
+        return Some(retired(record.operation_id, reason));
     }
     if cluster.node_disk(node) == Some(disk) {
         return None;
@@ -231,11 +277,12 @@ fn retirement(
                 && admission.bound_incarnation == disk
                 && admission.state == AdmissionState::Released
         })
-        .map(|admission| {
-            (
-                admission.updated_op,
-                "a completed placement released the admission of the disk",
-            )
+        .map(|admission| ServerError::StoragePreflightReleasedAdmission {
+            path: path.to_owned(),
+            node,
+            disk,
+            retired_at: admission.updated_op,
+            admission_id: admission.operation_id,
         })
 }
 
@@ -274,8 +321,21 @@ mod tests {
     use super::*;
     use crate::STORAGE_FORMAT;
     use crate::boot::STORAGE_FORMAT_FILE;
-    use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
-    use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode};
+    use bytes::Bytes;
+    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::cluster::{
+        ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+        WireClusterAction, WireMovePartition, WirePlacementStep,
+    };
+    use iggy_binary_protocol::requests::partitions::{
+        CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+    };
+    use iggy_binary_protocol::requests::topics::{
+        CreateTopicRequest, CreateTopicWithAssignmentsRequest,
+    };
+    use iggy_binary_protocol::{
+        Command, Operation, PrepareHeader, WireEncode, WireIdentifier, WireName, WireOptions,
+    };
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId};
     use journal::Journal as _;
     use journal::prepare_journal::PrepareJournal;
@@ -288,7 +348,7 @@ mod tests {
     };
     use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
     use server_common::Message;
-    use server_common::sharding::METADATA_GROUP;
+    use server_common::sharding::{IggyNamespace, METADATA_GROUP};
     use std::collections::{BTreeMap, BTreeSet};
 
     const DISK_0: u128 = 0x10;
@@ -426,15 +486,21 @@ mod tests {
             })
         ));
         let _: Option<PlacementRecord> = cluster.placements.remove(&8);
+        let error = check_disk_binding(&cluster, 3, disk, Some(5), path).unwrap_err();
         assert!(matches!(
-            check_disk_binding(&cluster, 3, disk, Some(5), path),
-            Err(ServerError::StoragePreflightDiskRetired {
+            error,
+            ServerError::StoragePreflightReleasedAdmission {
                 node: 3,
-                operation_id: 9,
-                reason: "a completed placement released the admission of the disk",
+                retired_at: 9,
+                admission_id: 5,
                 ..
-            })
+            }
         ));
+        assert!(
+            error
+                .to_string()
+                .contains("retired at metadata op 9, admitted by operation 5")
+        );
     }
 
     #[test]
@@ -633,6 +699,106 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_unproven_creates_and_moves_when_preflighting_should_report_only_local_hints() {
+        let (directory, config, _disk) = stopped_node().await;
+        let assignment = |partition, members| CreatedPartitionAssignment {
+            partition_id: partition,
+            consensus_group_id: 700 + u64::from(partition),
+            initial_view: 0,
+            members,
+        };
+        let create = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(1),
+                partitions_count: 2,
+                name: WireName::new("prepared").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![assignment(0, vec![0]), assignment(1, vec![1])],
+            initial_segments_count: 1,
+        };
+        let add = CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(2),
+                partitions_count: 1,
+            },
+            partitions: vec![assignment(0, Vec::new())],
+        };
+        let movement = ManageClusterResolvedRequest {
+            static_roster: 3,
+            request: ManageClusterRequest {
+                request_id: 7,
+                expected_revision: 1,
+                action: WireClusterAction::MovePartition(WireMovePartition {
+                    stream_id: 1,
+                    topic_id: 2,
+                    partition_id: 3,
+                    target_nodes: vec![0],
+                    primary_node: 0,
+                }),
+            },
+        };
+        let placement = ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: 9,
+            expected_revision: 1,
+            step: WirePlacementStep::Move {
+                namespace: IggyNamespace::new(1, 2, 4).inner(),
+                partition_incarnation: 7,
+                from: 1,
+                to: 0,
+                primary: 0,
+            },
+        };
+        journal_prepares(
+            directory.path(),
+            &[
+                (0, Operation::CreateTopicWithAssignments, create.to_bytes()),
+                (
+                    0,
+                    Operation::CreatePartitionsWithAssignments,
+                    add.to_bytes(),
+                ),
+                (0, Operation::ManageClusterResolved, movement.to_bytes()),
+                (0, Operation::ReportClusterTransition, placement.to_bytes()),
+                (
+                    0,
+                    Operation::CreatePartitionsWithAssignments,
+                    add.to_bytes(),
+                ),
+            ],
+        )
+        .await;
+        let before = every_file(directory.path());
+        let report = inspect_stopped_replica(config, Some(0)).await.unwrap();
+        assert!(
+            report.contains("applied op 0, unproven WAL ops 1 through 5 not applied"),
+            "{report}"
+        );
+        for partition in [3, 4] {
+            let namespace = IggyNamespace::new(1, 2, partition).inner();
+            assert!(
+                report.contains(&format!("partition {partition} (namespace {namespace})")),
+                "{report}"
+            );
+        }
+        assert!(
+            report
+                .contains("Unproven WAL op 1 has partition assignments that could not be resolved"),
+            "{report}"
+        );
+        assert!(!report.contains("namespace 700"), "{report}");
+        assert_eq!(
+            report.matches("This assignment was not inspected.").count(),
+            2,
+            "{report}"
+        );
+        assert!(report.contains("Partition copies assigned: 0."), "{report}");
+        assert_eq!(every_file(directory.path()), before);
+    }
+
+    #[compio::test]
     async fn given_a_filesystem_store_claim_when_preflighting_should_check_its_owner_read_only() {
         let directory = tempfile::tempdir().unwrap();
         let config = TieredStorageConfig {
@@ -688,6 +854,20 @@ mod tests {
 
     /// Journal `reports` as chained ops 1 and up, each with its commit stamp.
     async fn journal_reports(directory: &Path, reports: &[(u64, ReportClusterTransitionRequest)]) {
+        let prepares: Vec<_> = reports
+            .iter()
+            .map(|(commit, report)| {
+                (
+                    *commit,
+                    Operation::ReportClusterTransition,
+                    report.to_bytes(),
+                )
+            })
+            .collect();
+        journal_prepares(directory, &prepares).await;
+    }
+
+    async fn journal_prepares(directory: &Path, prepares: &[(u64, Operation, Bytes)]) {
         let metadata = directory.join(METADATA_DIR);
         std::fs::create_dir_all(&metadata).unwrap();
         let journal = PrepareJournal::open(&metadata.join(METADATA_JOURNAL_FILE), 0)
@@ -695,16 +875,15 @@ mod tests {
             .unwrap();
         let header_size = size_of::<PrepareHeader>();
         let mut parent = 0;
-        for (op, (commit, report)) in (1..).zip(reports) {
-            let body = report.to_bytes();
+        for (op, (commit, operation, body)) in (1..).zip(prepares) {
             let size = header_size + body.len();
             let mut message = Message::<PrepareHeader>::new(size);
-            message.as_mut_slice()[header_size..].copy_from_slice(&body);
+            message.as_mut_slice()[header_size..].copy_from_slice(body);
             *bytemuck::checked::from_bytes_mut::<PrepareHeader>(
                 &mut message.as_mut_slice()[..header_size],
             ) = PrepareHeader {
                 command: Command::Prepare,
-                operation: Operation::ReportClusterTransition,
+                operation: *operation,
                 size: u32::try_from(size).unwrap(),
                 op,
                 commit: *commit,
@@ -712,7 +891,7 @@ mod tests {
                 timestamp: op,
                 retry_capacity: u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap(),
                 group: METADATA_GROUP,
-                checksum_body: u128::from(iggy_common::calculate_checksum(&body)),
+                checksum_body: u128::from(iggy_common::calculate_checksum(body)),
                 ..PrepareHeader::default()
             };
             let message = consensus::seal_prepare_checksum(message);

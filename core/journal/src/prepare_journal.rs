@@ -644,30 +644,11 @@ impl PrepareJournal {
         Ok(journal.iter_headers_from(0))
     }
 
-    /// Read the prefix boot would recover, leaving a repairable tail untouched.
-    ///
-    /// # Errors
-    /// Returns an error if the WAL is unreadable or has irreparable corruption.
-    pub async fn open_read_only(
-        path: &Path,
-        snapshot_op: u64,
-        slot_count: usize,
-    ) -> Result<Self, JournalError> {
-        if slot_count == 0 {
-            return Err(JournalError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "journal slot_count must be non-zero",
-            )));
-        }
-        let storage = FileStorage::open_read_only(path).await?;
-        Self::scan(storage, snapshot_op, slot_count, TailHandling::Inspect).await
-    }
-
     async fn scan(
         storage: FileStorage,
         snapshot_op: u64,
         slot_count: usize,
-        tail: TailHandling,
+        mut tail: TailHandling<'_>,
     ) -> Result<Self, JournalError> {
         let file_len = storage.file_len();
         let mut headers: Vec<Option<PrepareHeader>> = vec![None; slot_count];
@@ -794,8 +775,8 @@ impl PrepareJournal {
             pos += entry_size;
         }
 
-        // If there are leftover bytes less than a header, truncate them
-        if pos < storage.file_len() {
+        // A whole header at this position already produced its own diagnostic.
+        if pos < file_len && file_len - pos < HEADER_SIZE as u64 {
             tail.damaged(&storage, pos, "leftover bytes shorter than a header")
                 .await?;
         }
@@ -2493,7 +2474,8 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
-        let inspected = PrepareJournal::open_read_only(&path, 0, 4).await.unwrap();
+        let (inspected, repair) = PrepareJournal::open_read_only(&path, 0, 4).await.unwrap();
+        assert!(repair.unwrap().contains(&format!("byte {good_len} ")));
         assert_eq!(inspected.last_op(), Some(2));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(inspected);

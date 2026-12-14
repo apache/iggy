@@ -1922,3 +1922,4 @@ pub mod tests;
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
 pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use replication::{ReplicatedOperation, checked_batch_last_offset};

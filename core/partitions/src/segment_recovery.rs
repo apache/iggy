@@ -1263,6 +1263,7 @@ async fn plan_walked_segment(
             );
         }
         WalkedBounds {
+            verified: None,
             start_timestamp: 0,
             end_timestamp: 0,
             end_offset: start_offset,
@@ -1290,6 +1291,7 @@ async fn plan_walked_segment(
     segment.current_position = bounds.messages_size;
 
     Ok(PlannedSegment {
+        verified: bounds.verified,
         segment,
         messages_path,
         index_path,
@@ -1580,6 +1582,8 @@ impl PartitionIdentity<'_> {
 /// Pass A output for one segment: the recovered metadata plus what pass C
 /// must make true on disk once the whole chain is accepted.
 struct PlannedSegment {
+    /// Verified counts for the exact served prefix, only after a byte-zero walk.
+    verified: Option<WalkedBatches>,
     segment: Segment,
     messages_path: String,
     index_path: String,
@@ -1609,6 +1613,7 @@ impl PlannedSegment {
             namespace.partition_id(),
         );
         Self {
+            verified: None,
             segment: record.remote_segment(max_size),
             messages_path: config.get_messages_path(
                 stream_id,
@@ -1689,8 +1694,22 @@ impl ProbeBudget {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WalkedBatches {
+    batches: u64,
+    messages: u64,
+}
+
+impl WalkedBatches {
+    fn record(&mut self, messages: u32) {
+        self.batches += 1;
+        self.messages += u64::from(messages);
+    }
+}
+
 /// Readable bounds recovered for one segment holding data.
 struct WalkedBounds {
+    verified: Option<WalkedBatches>,
     start_timestamp: u64,
     end_timestamp: u64,
     end_offset: u64,
@@ -1701,6 +1720,7 @@ struct WalkedBounds {
 
 /// What the batch chain walked from one index entry proves.
 struct AnchoredWalk {
+    walked: WalkedBatches,
     /// Timestamp of the first non-empty batch proved by this walk.
     start_timestamp: Option<u64>,
     end_offset: u64,
@@ -2678,6 +2698,7 @@ async fn recover_indexed_bounds(
     )
     .await?;
     Ok(Some(WalkedBounds {
+        verified: (last.position == 0).then_some(walk.walked),
         start_timestamp: first.timestamp,
         end_timestamp: walk.end_timestamp,
         end_offset: walk.end_offset,
@@ -2839,6 +2860,7 @@ async fn recover_by_full_walk(
         && let Some(start_timestamp) = full_walk.start_timestamp
     {
         return Ok(Some(WalkedBounds {
+            verified: Some(full_walk.walked),
             start_timestamp,
             end_timestamp: full_walk.end_timestamp,
             end_offset: full_walk.end_offset,
@@ -2905,6 +2927,7 @@ async fn recover_by_walking_log(
     cause: RewriteCause,
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let mut position = 0u64;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
@@ -2915,19 +2938,11 @@ async fn recover_by_walking_log(
         let Some(header) = header_at(identity, scanner, messages_path, position).await? else {
             break;
         };
-        let extent = position.saturating_add(header.total_size() as u64);
-        if extent > messages_size {
-            break;
-        }
-        let verifies = batch_verifies(
-            identity,
-            scanner,
-            messages_path,
-            position,
-            header.total_size(),
-        )
-        .await?;
-        if !verifies {
+        let total_size = header.total_size();
+        let extent = position.saturating_add(total_size as u64);
+        if extent > messages_size
+            || !batch_verifies(identity, scanner, messages_path, position, total_size).await?
+        {
             break;
         }
         if header.partition_id != identity.partition_id as u64 {
@@ -2973,6 +2988,7 @@ async fn recover_by_walking_log(
                 last_indexed_position = Some(position);
             }
         }
+        walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
             yield_to_reactor().await;
@@ -3003,6 +3019,7 @@ async fn recover_by_walking_log(
         &rebuilt_index,
     );
     Ok(Some(WalkedBounds {
+        verified: Some(walked),
         start_timestamp,
         end_timestamp,
         end_offset,
@@ -3064,6 +3081,7 @@ async fn recover_placed_by_walking_log(
 ) -> Result<Option<WalkedBounds>, PartitionRecoveryError> {
     let read_failure = |source: io::Error| scan_read_failure(identity, messages_path, &source);
     let mut position = 0u64;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = start_offset;
     let mut end_timestamp = 0;
@@ -3115,6 +3133,7 @@ async fn recover_placed_by_walking_log(
             );
             last_indexed_position = Some(position);
         }
+        walked.record(header.message_count);
         position += PLACED_BATCH_SIZE as u64;
         if scanner.take_refilled() {
             yield_to_reactor().await;
@@ -3143,6 +3162,7 @@ async fn recover_placed_by_walking_log(
         return Ok(None);
     };
     Ok(Some(WalkedBounds {
+        verified: Some(walked),
         start_timestamp,
         end_timestamp,
         end_offset,
@@ -3176,6 +3196,7 @@ async fn walk_chain_from_anchor(
     anchor: IggyIndex,
 ) -> Result<AnchoredWalk, PartitionRecoveryError> {
     let mut position = anchor.position;
+    let mut walked = WalkedBatches::default();
     let mut start_timestamp = None;
     let mut end_offset = anchor.offset;
     let mut end_timestamp = anchor.timestamp;
@@ -3260,12 +3281,14 @@ async fn walk_chain_from_anchor(
         // a real discontinuity after it into the benign anchor-mismatch break
         // above, which truncates instead of refusing.
         expectation_from_log = true;
+        walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
             yield_to_reactor().await;
         }
     }
     Ok(AnchoredWalk {
+        walked,
         start_timestamp,
         end_offset,
         end_timestamp,

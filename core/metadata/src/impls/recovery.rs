@@ -51,6 +51,9 @@ use server_common::sharding::METADATA_GROUP;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod unproven;
+pub use unproven::UnprovenAssignments;
+
 /// The metadata write-ahead log under [`super::METADATA_DIR`].
 pub const METADATA_JOURNAL_FILE: &str = "journal.wal";
 
@@ -636,6 +639,10 @@ pub struct RecoveryInspection<M> {
     pub applied_op: u64,
     /// Highest durable op above the snapshot within the replay limit.
     pub last_journaled_op: Option<u64>,
+    /// Candidate local assignments beyond `applied_op`, never applied to the recovered state.
+    pub unproven: UnprovenAssignments,
+    /// The repair boot would make to a torn final entry, if present.
+    pub wal_repair: Option<String>,
 }
 
 /// Apply a stopped replica's committed WAL prefix in memory, writing nothing.
@@ -666,7 +673,8 @@ where
         restore_state_machine(snapshot.as_ref(), |_| {}, change_log_capacities)?;
 
     let path = dir.join(METADATA_JOURNAL_FILE);
-    let journal = PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
+    let (journal, wal_repair) =
+        PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
     let solo = match &identity {
         MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
         MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
@@ -729,6 +737,14 @@ where
     )
     .await?
     .unwrap_or(snapshot_op);
+    let node = match &identity {
+        MetadataRecoveryIdentity::Voter(voter)
+        | MetadataRecoveryIdentity::AdmittedLearner(voter, _) => voter.replica_id,
+        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.replica_id,
+    };
+    let unproven =
+        UnprovenAssignments::collect(&journal, &headers, node, applied_op, last_journaled_op)
+            .await?;
     Ok(RecoveryInspection {
         snapshot,
         log_id,
@@ -736,6 +752,8 @@ where
         mux_stm,
         applied_op,
         last_journaled_op,
+        unproven,
+        wal_repair,
     })
 }
 

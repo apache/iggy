@@ -1359,7 +1359,7 @@ where
             .as_slice()
             .get(std::mem::size_of::<RoutedRequestHeader>()..total_size)
             .ok_or(IggyError::InvalidCommand)?;
-        Self::parse_consumer_offset_payload(operation, body)
+        PendingConsumerOffsetCommit::parse_consumer_offset_payload(operation, body)
     }
 
     /// Send `header`'s deny reply with `status` on `ReplyHeader.status` (empty
@@ -1419,11 +1419,6 @@ where
         }
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only the two consumer offset `Operation`s named here restage an offset commit, \
-                  and every other operation of the protocol is refused as `InvalidCommand`"
-    )]
     pub(super) fn restage_consumer_offset_from_journal(
         &self,
         op: u64,
@@ -1444,6 +1439,17 @@ where
         let body = bytes
             .get(size_of::<PrepareHeader>()..header.size as usize)
             .ok_or(IggyError::InvalidCommand)?;
+        PendingConsumerOffsetCommit::decode(header, body)
+    }
+}
+
+impl PendingConsumerOffsetCommit {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two consumer offset `Operation`s named here restage an offset commit, \
+                  and every other operation of the protocol is refused as `InvalidCommand`"
+    )]
+    pub(super) fn decode(header: &PrepareHeader, body: &[u8]) -> Result<Self, IggyError> {
         let (payload, owner_generation) =
             split_prepared_offset(body).map_err(|_| IggyError::InvalidCommand)?;
         let (kind, consumer_id, offset, _) =
@@ -1452,29 +1458,16 @@ where
             Operation::StoreConsumerOffset => {
                 let offset = offset.ok_or(IggyError::InvalidCommand)?;
                 if is_auto_commit_client(header.client) {
-                    PendingConsumerOffsetCommit::upsert_auto_commit(kind, consumer_id, offset)
+                    Self::upsert_auto_commit(kind, consumer_id, offset)
                 } else {
-                    PendingConsumerOffsetCommit::upsert(kind, consumer_id, offset)
+                    Self::upsert(kind, consumer_id, offset)
                 }
             }
-            Operation::DeleteConsumerOffset => {
-                PendingConsumerOffsetCommit::delete(kind, consumer_id)
-            }
+            Operation::DeleteConsumerOffset => Self::delete(kind, consumer_id),
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
         Ok(pending)
-    }
-
-    pub(super) fn parse_staged_consumer_offset_commit(
-        operation: Operation,
-        message: &Message<PrepareHeader>,
-    ) -> Result<(ConsumerKind, u32, Option<u64>, AckLevel, u64), IggyError> {
-        let (payload, owner_generation) =
-            split_prepared_offset(message.body()).map_err(|_| IggyError::InvalidCommand)?;
-        let (kind, consumer_id, offset, ack) =
-            Self::parse_consumer_offset_payload(operation, payload)?;
-        Ok((kind, consumer_id, offset, ack, owner_generation))
     }
 
     #[expect(

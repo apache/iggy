@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -189,32 +189,44 @@ impl ReadOnlyStorage {
         if bytes == 0 {
             return Ok(true);
         }
-        let overlay = self.overlay.borrow();
-        match overlay.entries.get(&key) {
-            None if key == original => Ok(!key.ancestors().skip(1).any(|ancestor| {
-                matches!(
-                    overlay.entries.get(ancestor),
-                    Some(Entry::Directory | Entry::Removed)
-                )
-            })),
-            Some(Entry::File(inode)) => {
-                let file = inode.borrow();
-                if file.origin_length < bytes
-                    || file
-                        .writes
-                        .first()
-                        .is_some_and(|(offset, _)| *offset < bytes)
-                {
-                    return Ok(false);
-                }
-                if file.origin.as_deref() == Some(original.as_path()) {
-                    return Ok(true);
-                }
-                let disk = std::fs::metadata(&original)?;
-                Ok(file.disk_identity == Some((disk.dev(), disk.ino())))
+        let inode = match self.find(&key)? {
+            Found::File(inode) => inode,
+            Found::DiskFile => {
+                // A rename onto another hard link is a no-op. That name can still
+                // be absent from entries after a cut through the retained name.
+                let disk = std::fs::metadata(&key)?;
+                let identity = (disk.dev(), disk.ino());
+                let Some(inode) = self.overlay.borrow().inodes.get(&identity).cloned() else {
+                    return Ok(key == original && disk.len() >= bytes);
+                };
+                inode
             }
-            None | Some(Entry::Removed | Entry::Directory) => Ok(false),
+            Found::Absent | Found::Directory => return Ok(false),
+        };
+        let file = inode.borrow();
+        if file.origin_length < bytes
+            || file
+                .writes
+                .first()
+                .is_some_and(|(offset, _)| *offset < bytes)
+        {
+            return Ok(false);
         }
+        if file.origin.as_deref() == Some(original.as_path()) {
+            return Ok(true);
+        }
+        self.check_inside(&original)?;
+        let disk = std::fs::metadata(&original)?;
+        if file.disk_identity == Some((disk.dev(), disk.ino())) {
+            return Ok(true);
+        }
+        let Some(origin) = file.origin.as_deref() else {
+            return Ok(false);
+        };
+        // A backup can copy the WAL and public names of one segment into
+        // separate files. Recovery republishes the retained name.
+        self.check_inside(origin)?;
+        matching_prefix(origin, &original, bytes)
     }
 
     /// Every recorded change that leaves a path other than the disk holds
@@ -802,6 +814,26 @@ impl fmt::Display for PlannedChange {
             }
         }
     }
+}
+
+fn matching_prefix(retained: &Path, verified: &Path, mut bytes: u64) -> io::Result<bool> {
+    let mut retained = std::fs::File::open(retained)?;
+    let mut verified = std::fs::File::open(verified)?;
+    if retained.metadata()?.len() < bytes || verified.metadata()?.len() < bytes {
+        return Ok(false);
+    }
+    let mut left = vec![0; 64 * 1024];
+    let mut right = vec![0; left.len()];
+    while bytes > 0 {
+        let count = usize::try_from(bytes).unwrap_or(usize::MAX).min(left.len());
+        retained.read_exact(&mut left[..count])?;
+        verified.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
+        bytes -= count as u64;
+    }
+    Ok(true)
 }
 
 /// `path` made absolute, with `.` and `..` resolved without touching the disk.

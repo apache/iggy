@@ -15,30 +15,61 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{JournalError, MAX_ENTRY_SIZE, find_complete_entry, truncate_or_fail};
+use super::{JournalError, MAX_ENTRY_SIZE, PrepareJournal, find_complete_entry, truncate_or_fail};
 use crate::file_storage::FileStorage;
 use std::io;
+use std::path::Path;
 
-#[derive(Clone, Copy)]
-pub(super) enum TailHandling {
+impl PrepareJournal {
+    /// Return the prefix boot would recover and any repair it would make to the tail.
+    ///
+    /// # Errors
+    /// Returns an error if the WAL is unreadable or has irreparable corruption.
+    pub async fn open_read_only(
+        path: &Path,
+        snapshot_op: u64,
+        slot_count: usize,
+    ) -> Result<(Self, Option<String>), JournalError> {
+        if slot_count == 0 {
+            return Err(JournalError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal slot_count must be non-zero",
+            )));
+        }
+        let storage = FileStorage::open_read_only(path).await?;
+        let mut repair = None;
+        let journal = Self::scan(
+            storage,
+            snapshot_op,
+            slot_count,
+            TailHandling::Inspect(&mut repair),
+        )
+        .await?;
+        Ok((journal, repair))
+    }
+}
+
+pub(super) enum TailHandling<'a> {
     Repair,
-    Inspect,
+    Inspect(&'a mut Option<String>),
     #[cfg(test)]
     Refuse,
 }
 
-impl TailHandling {
+impl TailHandling<'_> {
     pub(super) async fn damaged(
-        self,
+        &mut self,
         storage: &FileStorage,
         pos: u64,
         reason: &'static str,
     ) -> Result<(), JournalError> {
         match self {
             Self::Repair => truncate_or_fail(storage, pos, reason).await,
-            Self::Inspect => {
+            Self::Inspect(report) => {
                 let trailing = repairable_tail_len(storage, pos, reason).await?;
-                tracing::warn!(path=%storage.path().display(), pos, trailing,reason,"boot will truncate the torn WAL tail");
+                **report = Some(format!(
+                    "Boot will truncate the metadata WAL at byte {pos} ({trailing} trailing bytes): {reason}."
+                ));
                 Ok(())
             }
             #[cfg(test)]

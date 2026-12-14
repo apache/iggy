@@ -412,3 +412,59 @@ async fn given_a_wal_tail_relink_when_verifying_segments_should_require_the_same
     assert!(storage.preserves_prefix(&public, &public, 6).unwrap());
     assert!(!storage.preserves_prefix(&public, &public, 7).unwrap());
 }
+
+#[compio::test]
+async fn given_a_wal_cut_through_a_hard_link_when_republishing_should_check_the_unopened_alias() {
+    let root = tempdir().unwrap();
+    let retained = root.path().join("retained");
+    let public = root.path().join("0.log");
+    let staging = root.path().join("0.log.staging");
+    std::fs::write(&retained, b"0123456789").unwrap();
+    std::fs::hard_link(&retained, &public).unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    let mut file = storage.open(&retained, OpenMode::ReadWrite).await.unwrap();
+    file.truncate(8).await.unwrap();
+    storage.hard_link(&retained, &staging).await.unwrap();
+    storage.rename(&staging, &public).await.unwrap();
+    assert!(storage.preserves_prefix(&public, &public, 8).unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 9).unwrap());
+    file.write(6, b"AB".to_vec()).await.unwrap();
+    assert!(storage.preserves_prefix(&public, &public, 6).unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 7).unwrap());
+    let alias = storage.open(&public, OpenMode::Read).await.unwrap();
+    assert_eq!(alias.length().await.unwrap(), 8);
+    assert_eq!(alias.read(0, 8).await.unwrap(), b"012345AB");
+    assert_eq!(std::fs::read(&public).unwrap(), b"0123456789");
+}
+
+#[compio::test]
+async fn given_copied_wal_links_when_republishing_should_compare_only_the_served_bytes() {
+    let root = tempdir().unwrap();
+    let retained = root.path().join("retained");
+    let public = root.path().join("0.log");
+    let staging = root.path().join("0.log.staging");
+    let mut data = vec![42; 168_366];
+    let size = data.len() as u64;
+    std::fs::write(&retained, &data).unwrap();
+    assert_eq!(std::fs::copy(&retained, &public).unwrap(), size);
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    storage.hard_link(&retained, &staging).await.unwrap();
+    storage.rename(&staging, &public).await.unwrap();
+    assert!(storage.preserves_prefix(&public, &public, size).unwrap());
+    assert!(
+        !storage
+            .preserves_prefix(&public, &public, size + 1)
+            .unwrap()
+    );
+
+    *data.last_mut().unwrap() ^= 1;
+    std::fs::write(&public, &data).unwrap();
+    assert!(
+        storage
+            .preserves_prefix(&public, &public, size - 1)
+            .unwrap()
+    );
+    assert!(!storage.preserves_prefix(&public, &public, size).unwrap());
+    std::fs::write(&public, &data[..128]).unwrap();
+    assert!(!storage.preserves_prefix(&public, &public, size).unwrap());
+}

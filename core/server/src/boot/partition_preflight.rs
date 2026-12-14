@@ -18,8 +18,9 @@
 use super::recovery::{refuse_retired_durability, refuse_unreadable_topics};
 use super::topology::TcpTopology;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, decode_partition_superblock, keeps_chain,
-    partition_initialization_path, partition_retirement_fence, validate_recorded_group,
+    GroupPlacement, StorageDates, decode_partition_superblock, history_record_pending, keeps_chain,
+    partition_initialization_path, partition_retirement_fence, prepare_history_missing,
+    validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -43,6 +44,7 @@ use partitions::inspection::{
 };
 use partitions::segment_chain::CHAIN_FILE;
 use partitions::state_machine::StateMachines;
+use partitions::state_transfer::materialization_is_missing;
 use partitions::{
     CREATED_REVISION_FILE, PartitionPathLayout, PartitionPersistence, PartitionsConfig,
     SegmentFiles, SegmentInspection, inspect_segments, install_backup, object_prefix,
@@ -61,7 +63,8 @@ use std::sync::Arc;
 pub(super) struct PartitionsReport {
     intact: usize,
     refused: usize,
-    rebuildable: Vec<(IggyNamespace, Vec<String>)>,
+    repairable: Vec<(IggyNamespace, Vec<String>)>,
+    awaiting: Vec<(IggyNamespace, RefusalReason)>,
     deferred: Vec<(IggyNamespace, &'static str)>,
     fenced: Vec<IggyNamespace>,
     unmaterialized: Vec<IggyNamespace>,
@@ -85,7 +88,8 @@ struct CopyFigures {
 
 enum Verdict {
     Intact(CopyFigures),
-    Rebuildable(Vec<String>, CopyFigures),
+    Repairable(Vec<String>, CopyFigures),
+    AwaitingHistory(RefusalReason),
     Deferred(&'static str),
     Fenced,
     Unmaterialized,
@@ -219,10 +223,11 @@ pub(super) async fn inspect_partition_copies(
                 report.intact += 1;
                 report.add(figures);
             }
-            Ok(Verdict::Rebuildable(changes, figures)) => {
-                report.rebuildable.push((copy.namespace, changes));
+            Ok(Verdict::Repairable(changes, figures)) => {
+                report.repairable.push((copy.namespace, changes));
                 report.add(figures);
             }
+            Ok(Verdict::AwaitingHistory(reason)) => report.awaiting.push((copy.namespace, reason)),
             Ok(Verdict::Deferred(reason)) => report.deferred.push((copy.namespace, reason)),
             Ok(Verdict::Fenced) => report.fenced.push(copy.namespace),
             Ok(Verdict::Unmaterialized) => report.unmaterialized.push(copy.namespace),
@@ -260,22 +265,34 @@ impl Preflight<'_> {
             self.topology.replica_count,
         )
         .map_err(|error| RefusalReason::Layout(io::Error::other(error)))?;
-        let replicated = placement.replica_count() > 1;
-        let rebuild = |reason: &dyn fmt::Display| {
-            Ok(Verdict::Rebuildable(
-                vec![format!("needs history from a peer: {reason}")],
-                CopyFigures::default(),
-            ))
+        let replicated =
+            placement.replica_count() > 1 || placement.stages(self.topology.self_replica_id);
+        let result = self
+            .inspect_history(copy, machines, &placement, initialized, replicated)
+            .await;
+        classify_history(result, replicated)
+    }
+
+    async fn inspect_history(
+        &self,
+        copy: &OwnedCopy,
+        machines: &mut StateMachines,
+        placement: &GroupPlacement,
+        initialized: bool,
+        replicated: bool,
+    ) -> Result<Verdict, RefusalReason> {
+        let pending = replicated
+            && history_record_pending(self.config, copy.namespace, copy.metadata.created_revision)
+                .await
+                .map_err(|source| RefusalReason::HistoryRecord(Box::new(source)))?;
+        let located = match self.locate(copy, initialized).await? {
+            Located::Settled(Verdict::Unmaterialized) if pending => {
+                return Err(RefusalReason::HistoryPending);
+            }
+            Located::Settled(verdict) => return Ok(verdict),
+            Located::Present(located) => located,
         };
-        let located = match self.locate(copy, initialized).await {
-            Err(error @ RefusalReason::MissingCopy) if replicated => return rebuild(&error),
-            Err(error) => return Err(error),
-            Ok(Located::Settled(verdict)) => return Ok(verdict),
-            Ok(Located::Present(located)) => located,
-        };
-        let state = self
-            .superblock(&located.effective, copy, &placement)
-            .await?;
+        let state = self.superblock(&located.effective, copy, placement).await?;
         if initialized && keeps_chain(copy.runtime) {
             let entries = located
                 .storage
@@ -296,35 +313,29 @@ impl Preflight<'_> {
         }
         let requires_frontier = located.history_required
             || placement.requires_singleton_frontier(self.topology.self_replica_id, !initialized);
-        let wal = match self
-            .open_wal(copy, &located, machines, requires_frontier)
-            .await
-        {
-            Err(RefusalReason::MissingFrontier) if replicated => {
-                return rebuild(&RefusalReason::MissingFrontier);
-            }
-            Err(RefusalReason::PrepareWal(error))
-                if replicated
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::InvalidData
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::NotFound
-                    ) =>
-            {
-                return rebuild(&error);
-            }
-            other => other?,
-        };
-        match self
+        let missing = materialization_is_missing(
+            &located.effective.to_string_lossy(),
+            copy.metadata.created_revision,
+        )
+        .await
+        .map_err(RefusalReason::MaterializationRecord)?;
+        let wal = self
+            .open_wal(
+                copy,
+                &located,
+                machines,
+                requires_frontier,
+                state.as_ref(),
+                missing,
+            )
+            .await?;
+        let verdict = self
             .inspect_files(copy, &located, state.as_ref(), &wal)
-            .await
-        {
-            Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
-                error @ PartitionRecoveryError::Refused { .. },
-            ))) if replicated => rebuild(&error),
-            other => other,
+            .await?;
+        if pending {
+            return Err(RefusalReason::HistoryPending);
         }
+        Ok(verdict)
     }
 
     /// What the records outside the copy's directory decide about it, as boot
@@ -374,6 +385,9 @@ impl Preflight<'_> {
                 copy.metadata.replica_set(self.topology.replica_count).len(),
             );
         let directory = self.partition_directory(copy.namespace);
+        if directory.is_symlink() {
+            return Err(RefusalReason::SymbolicLink(directory));
+        }
         let storage = ReadOnlyStorage::new(&self.root).map_err(RefusalReason::Layout)?;
         if !storage
             .exists(&directory)
@@ -386,13 +400,7 @@ impl Preflight<'_> {
                 Ok(Located::Settled(Verdict::Unmaterialized))
             };
         }
-        if directory.is_symlink() {
-            return Err(RefusalReason::Layout(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} is a link", directory.display()),
-            )));
-        }
-        refuse_links(&storage, &directory).await?;
+        refuse_links(&directory)?;
         let backup = install_backup_path(&directory);
         let interrupted = storage
             .exists(&backup)
@@ -416,10 +424,13 @@ impl Preflight<'_> {
             .map_err(RefusalReason::CreatedRevision)?;
         match marker {
             Some(recorded) if recorded.revision < created_revision && history_required => {
-                Err(RefusalReason::MissingCopy)
+                Err(RefusalReason::DeletedIncarnation {
+                    found: recorded.revision,
+                    required: created_revision,
+                })
             }
             Some(recorded) if recorded.revision < created_revision => {
-                Ok(Located::Settled(Verdict::Rebuildable(
+                Ok(Located::Settled(Verdict::Repairable(
                     vec![format!(
                         "remove the directory of deleted incarnation {}, and build the copy fresh",
                         recorded.revision
@@ -451,6 +462,8 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         machines: &mut StateMachines,
         requires_frontier: bool,
+        recovered: Option<&VsrState>,
+        missing: bool,
     ) -> Result<WalFacts, RefusalReason> {
         let OwnedCopy {
             namespace,
@@ -484,33 +497,53 @@ impl Preflight<'_> {
                 created_view: metadata.created_view,
             });
         }
-        let wal = WalFacts {
-            head: persistence.head(),
-            checkpoint_op: persistence.checkpoint_op(),
-            segment_checkpoint: persistence.segment_checkpoint(),
-            data_end: prepared_data_end(&prepares),
-        };
-        drop(persistence);
+        let checkpoint_op = persistence.checkpoint_op();
         let _: bool = inspect_retry_checkpoint(
             &located.storage,
             wal_directory,
             namespace.inner(),
             created_revision,
-            wal.checkpoint_op,
+            checkpoint_op,
             machines,
         )
         .await
         .map_err(|source| RefusalReason::RetryCheckpoint {
-            op: wal.checkpoint_op,
+            op: checkpoint_op,
             source,
         })?;
+        if missing {
+            return Err(RefusalReason::MaterializationMissing);
+        }
+        if let Some(state) = recovered
+            && persistence
+                .certified_log_view()
+                .is_none_or(|view| view < state.log_view)
+        {
+            return Err(RefusalReason::UncertifiedHistory {
+                required: state.log_view,
+            });
+        }
         if let Some(command) = unowned_commands(&prepares, machines).first() {
             return Err(RefusalReason::UnsupportedCommand {
                 op: command.op,
                 kind: command.kind,
             });
         }
-        Ok(wal)
+        let data_end = prepared_data_end(
+            &prepares,
+            *namespace,
+            created_revision,
+            checkpoint_op,
+            *runtime,
+            copy.linked,
+        )
+        .map_err(RefusalReason::Replay)?;
+        Ok(WalFacts {
+            head: persistence.head(),
+            checkpoint_op,
+            segment_checkpoint: persistence.segment_checkpoint(),
+            data_end,
+        })
     }
 
     /// Check the segments and the stored offsets of the copy, and settle
@@ -604,7 +637,7 @@ impl Preflight<'_> {
         Ok(if changes.is_empty() {
             Verdict::Intact(figures)
         } else {
-            Verdict::Rebuildable(changes, figures)
+            Verdict::Repairable(changes, figures)
         })
     }
 
@@ -717,7 +750,8 @@ impl fmt::Display for PartitionsReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let assigned = self.intact
             + self.refused
-            + self.rebuildable.len()
+            + self.repairable.len()
+            + self.awaiting.len()
             + self.deferred.len()
             + self.fenced.len()
             + self.unmaterialized.len();
@@ -726,8 +760,8 @@ impl fmt::Display for PartitionsReport {
             "Partition copies assigned: {assigned}. Intact: {}.",
             self.intact
         )?;
-        write!(f, "\nRebuildable by boot: {}.", self.rebuildable.len())?;
-        for (namespace, changes) in &self.rebuildable {
+        write!(f, "\nRepairable by boot: {}.", self.repairable.len())?;
+        for (namespace, changes) in &self.repairable {
             write!(
                 f,
                 "\n  {} (namespace {})",
@@ -737,6 +771,15 @@ impl fmt::Display for PartitionsReport {
             for change in changes {
                 write!(f, "\n    {change}")?;
             }
+        }
+        write!(f, "\nAwaiting history: {}.", self.awaiting.len())?;
+        for (namespace, reason) in &self.awaiting {
+            write!(
+                f,
+                "\n  {} (namespace {}) needs history from a peer: {reason}.",
+                PartitionCopy(*namespace),
+                namespace.inner()
+            )?;
         }
         write!(f, "\nDeferred by boot: {}.", self.deferred.len())?;
         for (namespace, reason) in &self.deferred {
@@ -818,18 +861,59 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
     })
 }
 
-/// Refuse a link anywhere under `directory`, so no later read follows one.
-async fn refuse_links(storage: &ReadOnlyStorage, directory: &Path) -> Result<(), RefusalReason> {
+fn classify_history(
+    result: Result<Verdict, RefusalReason>,
+    replicated: bool,
+) -> Result<Verdict, RefusalReason> {
+    let reason = match result {
+        Err(reason) if replicated => reason,
+        other => return other,
+    };
+    let needs_peer = if let RefusalReason::PrepareWal(source)
+    | RefusalReason::RetryCheckpoint { source, .. } = &reason
+    {
+        prepare_history_missing(source.kind())
+    } else {
+        matches!(
+            &reason,
+            RefusalReason::MissingCopy
+                | RefusalReason::MissingFrontier
+                | RefusalReason::DeletedIncarnation { .. }
+                | RefusalReason::UncertifiedHistory { .. }
+                | RefusalReason::HistoryPending
+                | RefusalReason::MaterializationMissing
+                | RefusalReason::Segments(SegmentInspectionError::Recovery(
+                    PartitionRecoveryError::Refused { .. }
+                ))
+        )
+    };
+    if needs_peer {
+        Ok(Verdict::AwaitingHistory(reason))
+    } else {
+        Err(reason)
+    }
+}
+
+/// Inspect the untouched directory before replay can obscure a link or a special file.
+fn refuse_links(directory: &Path) -> Result<(), RefusalReason> {
     let mut pending = vec![directory.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in storage.entries(&next).await.map_err(|error| {
+        let unreadable = |error: io::Error| {
             RefusalReason::Layout(io::Error::new(
                 error.kind(),
                 format!("{}: {error}", next.display()),
             ))
-        })? {
-            if entry.directory {
-                pending.push(next.join(entry.name));
+        };
+        for entry in std::fs::read_dir(&next).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            if kind.is_symlink() {
+                return Err(RefusalReason::SymbolicLink(entry.path()));
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if !kind.is_file() {
+                return Err(RefusalReason::SpecialFile(entry.path()));
             }
         }
     }
@@ -838,7 +922,9 @@ async fn refuse_links(storage: &ReadOnlyStorage, directory: &Path) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnedCopy, Preflight, RefusalReason, Verdict, builtin_state_machines};
+    use super::{
+        OwnedCopy, Preflight, RefusalReason, Verdict, builtin_state_machines, classify_history,
+    };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
@@ -851,7 +937,9 @@ mod tests {
     use partitions::{CREATED_REVISION_FILE, write_revision_record};
     use server_common::sharding::IggyNamespace;
     use std::fs;
+    use std::io;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
 
     #[compio::test]
     async fn given_a_copy_older_than_the_disk_when_its_initialization_is_gone_should_require_history()
@@ -897,7 +985,7 @@ mod tests {
         copy.metadata.members = None;
         assert!(matches!(
             preflight.inspect_copy(&copy, &mut machines).await,
-            Ok(Verdict::Rebuildable(_, _))
+            Ok(Verdict::AwaitingHistory(RefusalReason::MissingCopy))
         ));
         copy.metadata.created_op = 4;
         copy.metadata.members = Some(ReplicaSet::all(1));
@@ -933,7 +1021,7 @@ mod tests {
         let mut dates = StorageDates::read(&config.get_system_path()).await.unwrap();
         dates.incarnation = Some(metadata.incarnations[0]);
         dates.revision = Some(STORAGE_REVISION_PENDING);
-        let preflight = Preflight {
+        let mut preflight = Preflight {
             config: &config,
             topology: &topology,
             dates,
@@ -942,7 +1030,7 @@ mod tests {
         };
         let path = preflight.partition_directory(namespace);
         fs::create_dir_all(&path).unwrap();
-        let state = VsrState {
+        let mut state = VsrState {
             cluster: topology.cluster_id,
             replica_id: 0,
             replica_count: topology.replica_count,
@@ -978,6 +1066,20 @@ mod tests {
         assert!(matches!(
             preflight.inspect_copy(&copy, &mut machines).await,
             Err(RefusalReason::Superblock(_))
+        ));
+        state.configuration.as_mut().unwrap().group = namespace.inner();
+        PingPongSuperblock::open(&path)
+            .await
+            .unwrap()
+            .write(&state.to_bytes())
+            .await
+            .unwrap();
+        preflight.dates.revision = None;
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(
+                RefusalReason::UncertifiedHistory { required: 8 }
+            ))
         ));
     }
     #[compio::test]
@@ -1033,7 +1135,125 @@ mod tests {
         symlink(&disk, &path).unwrap();
         assert!(matches!(
             preflight.inspect_copy(&copy, &mut machines).await,
-            Err(RefusalReason::Layout(_))
+            Err(RefusalReason::SymbolicLink(_))
+        ));
+    }
+    #[test]
+    fn given_a_damaged_receipt_when_assessing_history_should_require_a_peer_or_refuse_a_singleton()
+    {
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = || {
+                Err(RefusalReason::RetryCheckpoint {
+                    op: 4,
+                    source: kind.into(),
+                })
+            };
+            assert!(matches!(
+                classify_history(error(), true),
+                Ok(Verdict::AwaitingHistory(_))
+            ));
+            assert!(matches!(
+                classify_history(error(), false),
+                Err(RefusalReason::RetryCheckpoint { .. })
+            ));
+        }
+        let denied = Err(RefusalReason::RetryCheckpoint {
+            op: 4,
+            source: io::ErrorKind::PermissionDenied.into(),
+        });
+        assert!(matches!(
+            classify_history(denied, true),
+            Err(RefusalReason::RetryCheckpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn given_a_special_file_when_walking_a_partition_should_distinguish_it_from_a_symbolic_link() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("socket");
+        let _socket = UnixListener::bind(&path).unwrap();
+        assert!(
+            matches!(super::refuse_links(root.path()),Err(RefusalReason::SpecialFile(found)) if found==path)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_lost_copy_when_reading_history_should_distinguish_pending_from_missing_and_stale()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.path = root.path().display().to_string();
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let system = config.get_system_path();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0);
+        metadata.created_op = 3;
+        let initialized = partition_initialization_path(&system, namespace);
+        fs::create_dir_all(&initialized).unwrap();
+        let mut dates = StorageDates::read(&system).await.unwrap();
+        dates.revision = Some(5);
+        dates.birth = Some(5);
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            root: root.path().to_path_buf(),
+            store: None,
+        };
+        let path = preflight.partition_directory(namespace);
+        fs::create_dir_all(&path).unwrap();
+        let mut copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: TopicRuntimeOptions::default(),
+            linked: false,
+            movement: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        write_revision_record(&initialized, "history.pending", 4)
+            .await
+            .unwrap();
+        copy.metadata.created_op = 7;
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(RefusalReason::HistoryPending))
+        ));
+        write_revision_record(&initialized, "history.pending", 3)
+            .await
+            .unwrap();
+        assert!(!matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(_))
+        ));
+        write_revision_record(&path.to_string_lossy(), "materialization.missing", 4)
+            .await
+            .unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Ok(Verdict::AwaitingHistory(
+                RefusalReason::MaterializationMissing
+            ))
+        ));
+        copy.metadata.members = Some(ReplicaSet::all(1));
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Err(RefusalReason::MaterializationMissing)
+        ));
+        copy.metadata.created_op = 3;
+        write_revision_record(&path.to_string_lossy(), CREATED_REVISION_FILE, 3)
+            .await
+            .unwrap();
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Err(RefusalReason::DeletedIncarnation {
+                found: 3,
+                required: 4
+            })
         ));
     }
 }
