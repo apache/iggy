@@ -47,6 +47,7 @@ mod owned_segments;
 mod placed_segments;
 mod references;
 mod reopen;
+mod roll_segment_rewinds;
 mod segment_durability;
 
 async fn write_segment(
@@ -99,14 +100,17 @@ fn published_frontier(directory: &Path) -> Vec<u8> {
 const INJECTED_FAULT: io::ErrorKind = io::ErrorKind::PermissionDenied;
 
 /// Disk storage with injected faults. Its unlinks survive a power loss
-/// only once their directory has been synced, and every open or unlink of
-/// the path it was told to fail returns [`INJECTED_FAULT`]. It records the
+/// only once their directory has been synced, and it can inject
+/// [`INJECTED_FAULT`] on open and unlink (`fail`), open only (`fail_open`),
+/// or the next directory sync (`fail_next_directory_sync`). It records the
 /// directories it syncs, and the aligned writes and the syncs of its files
 /// in the order they completed.
 #[derive(Clone, Default)]
 struct FaultyStorage {
     volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
     failing_path: Rc<RefCell<Option<PathBuf>>>,
+    failing_open_path: Rc<RefCell<Option<PathBuf>>>,
+    fail_directory_sync: Rc<RefCell<Option<PathBuf>>>,
     synced_directories: Rc<RefCell<Vec<PathBuf>>>,
     file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
@@ -139,11 +143,26 @@ impl FaultyStorage {
         *self.failing_path.borrow_mut() = Some(path);
     }
 
+    fn fail_open(&self, path: PathBuf) {
+        *self.failing_open_path.borrow_mut() = Some(path);
+    }
+
+    fn fail_next_directory_sync(&self, path: &Path) {
+        *self.fail_directory_sync.borrow_mut() = Some(path.to_path_buf());
+    }
+
     fn injected_fault(&self, path: &Path) -> io::Result<()> {
         if self.failing_path.borrow().as_deref() == Some(path) {
             return Err(INJECTED_FAULT.into());
         }
         Ok(())
+    }
+
+    fn take_directory_sync_fault(&self, path: &Path) -> bool {
+        self.fail_directory_sync
+            .borrow_mut()
+            .take_if(|target| target.as_path() == path)
+            .is_some()
     }
 }
 
@@ -156,6 +175,9 @@ impl DurableStorage for FaultyStorage {
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
         self.injected_fault(path)?;
+        if self.failing_open_path.borrow().as_deref() == Some(path) {
+            return Err(INJECTED_FAULT.into());
+        }
         Ok(SampledFile {
             file: DiskStorage.open(path, mode).await?,
             path: path.to_path_buf(),
@@ -169,6 +191,12 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        if self.take_directory_sync_fault(path) {
+            return Err(io::Error::new(
+                INJECTED_FAULT,
+                "simulated crash before directory sync",
+            ));
+        }
         DiskStorage.sync_directory(path).await?;
         self.synced_directories
             .borrow_mut()
@@ -421,6 +449,23 @@ fn segment_prepare(
     body_length: usize,
 ) -> Message<PrepareHeader> {
     timed_segment_prepare(op, parent, offset, body_length, 0)
+}
+
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.group = 42;
+        header.op = op;
+        header.parent = parent;
+        header.client = 0;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = 0;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
 }
 
 fn timed_segment_prepare(
