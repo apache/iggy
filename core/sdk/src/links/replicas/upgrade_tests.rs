@@ -24,8 +24,8 @@ use crate::links::dial::test_support::{
     ScriptedAttempt, ScriptedDialer, ScriptedUpgrade, shared_memory_endpoint,
 };
 use crate::links::fake_cluster::{
-    Answer, FakeCluster, INTERVAL, IPC_KEY, PORT, REESTABLISH_AFTER, TEST_BUDGET, UNANSWERED_CODE,
-    connected, endpoint, eventually, ip, links, node, policy,
+    Answer, FakeCluster, INTERVAL, IPC_CONNECTION_ID, IPC_KEY, PORT, REESTABLISH_AFTER,
+    TEST_BUDGET, UNANSWERED_CODE, connected, endpoint, eventually, ip, links, node, policy,
 };
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{
@@ -246,6 +246,7 @@ async fn given_a_bound_tcp_link_when_the_upgrade_gives_a_link_should_bind_the_se
     let attempts = attempts(&links, 1);
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].key, IPC_KEY);
+    assert_eq!(attempts[0].connection_id, IPC_CONNECTION_ID);
     assert_eq!(
         attempts[0].server_addr,
         endpoint(1).parse::<SocketAddr>().unwrap()
@@ -253,14 +254,14 @@ async fn given_a_bound_tcp_link_when_the_upgrade_gives_a_link_should_bind_the_se
     assert_eq!(attempts[0].client_id, identity.client_id);
 }
 
-/// A server of a release without the link refuses the key request as an
-/// unknown command, and a server with the link off sends an empty key.
 #[tokio::test(start_paused = true)]
-async fn given_a_server_without_a_key_when_the_slot_asks_should_keep_it_on_tcp_without_an_attempt()
-{
+async fn given_no_usable_key_when_the_slot_asks_should_stay_on_tcp_without_retrying() {
     for answer in [
         Answer::Refuse(IggyError::InvalidCommand),
         Answer::Body(Vec::new()),
+        Answer::Body(IPC_KEY.as_bytes().to_vec()),
+        Answer::Body(format!("{IPC_KEY}:1").into_bytes()),
+        Answer::Body(format!("{IPC_KEY}:{:0>32}", "x").into_bytes()),
     ] {
         let cluster = FakeCluster::new(2);
         cluster.script(&endpoint(1), GET_IPC_KEY_CODE, [answer.clone()]);
@@ -581,6 +582,33 @@ async fn given_a_retry_answer_when_the_interval_passes_should_try_again_and_not_
     let attempts = attempts(&links, 0);
     assert_eq!(attempts[1].at - attempts[0].at, IPC_RETRY_INTERVAL);
     assert!(is_tcp(&links, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_logout_during_upgrade_when_the_same_socket_signs_in_again_should_retry() {
+    let cluster = FakeCluster::new(1);
+    let links = upgrading(
+        &cluster,
+        0,
+        [
+            ScriptedUpgrade::LinkAfter(UPGRADE_DELAY),
+            ScriptedUpgrade::Link,
+        ],
+    );
+    links.connect().await.unwrap();
+    eventually("the first handshake starts", || {
+        attempts(&links, 0).len() == 1
+    })
+    .await;
+    let tcp = slot_link(&links, 0).unwrap();
+    links.shared.session.reset().unwrap();
+    sleep(UPGRADE_DELAY * 2).await;
+    assert!(is_tcp(&links, 0));
+    assert_eq!(attempts(&links, 0).len(), 1);
+    links.shared.sign_in(&tcp).await.unwrap();
+    eventually("a new session can move", || links.uses_ipc()).await;
+    assert_eq!(attempts(&links, 0).len(), 2);
+    assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

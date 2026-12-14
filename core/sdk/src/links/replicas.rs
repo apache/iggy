@@ -213,9 +213,6 @@ struct Table {
     roster: Vec<String>,
     /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
     clustered: bool,
-    /// The cluster name of the last roster, which names the shared memory
-    /// link of each replica.
-    cluster_name: String,
     /// The replica whose slot moved to a shared memory link. A client shares
     /// a host with at most one server of a cluster, so only the first slot
     /// that moves keeps the link. The claim stays until a disconnect, or
@@ -334,7 +331,6 @@ impl ReplicaLinks {
             metadata_primary: None,
             roster: Vec::new(),
             clustered: false,
-            cluster_name: String::new(),
             ipc_replica: None,
             retired: Vec::new(),
             tcp_link_starts: 0,
@@ -1317,7 +1313,6 @@ impl LinksShared {
         table.metadata_primary = primary;
         table.clustered |= clustered;
         table.roster = wanted.into_values().collect();
-        table.cluster_name.clone_from(&roster.name);
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
         }
@@ -1646,11 +1641,41 @@ impl LinksShared {
                 epochs.changed().await.ok()?;
                 continue;
             }
+            // Logout invalidates the key request, the handshake and the bind.
+            // The same TCP socket can carry the next session.
+            tokio::select! {
+                biased;
+                changed = epochs.wait_for(|current| current.fence != epoch.fence) => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+                result = self.upgrade_bound(id, tcp, peer, epoch.fence) => {
+                    if result.is_some() || self.session.fence() == epoch.fence {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn upgrade_bound(
+        &self,
+        id: u8,
+        tcp: &Link,
+        peer: SocketAddr,
+        fence: u64,
+    ) -> Option<Arc<Link>> {
+        loop {
             // Asked before the turn, so a slow server holds back no other slot.
-            let key = match self.ipc_key(tcp).await {
+            let (key, connection_id) = match self.ipc_key(tcp).await {
                 Ok(Some(key)) => key,
                 Ok(None) => {
                     info!("Replica {id} stays on TCP: the server has no shared memory link");
+                    return None;
+                }
+                Err(IggyError::InvalidFormat) => {
+                    warn!("Replica {id} stays on TCP: invalid shared memory key reply");
                     return None;
                 }
                 Err(error) => {
@@ -1678,16 +1703,16 @@ impl LinksShared {
             let client_id = self.session.identity().ok()?.client_id;
             let target = UpgradeTarget {
                 key: &key,
+                connection_id,
                 server_addr: peer,
                 client_id,
             };
             match self.dialer.upgrade(&target).await {
                 Upgrade::Link(link) => {
                     let link = Arc::new(link);
-                    let bind_epoch = self.session.epoch();
                     match self.bind_session(&link).await {
                         Ok(()) => {
-                            if let Some(link) = self.install(id, link, Some(bind_epoch.fence)) {
+                            if let Some(link) = self.install(id, link, Some(fence)) {
                                 return Some(link);
                             }
                         }
@@ -1722,12 +1747,20 @@ impl LinksShared {
     /// The key of the shared memory link of the server behind `tcp`. `None`
     /// when the server has the link off, or when its release has no such
     /// link and refuses the request as [`IggyError::InvalidCommand`].
-    async fn ipc_key(&self, tcp: &Link) -> Result<Option<String>, IggyError> {
+    async fn ipc_key(&self, tcp: &Link) -> Result<Option<(String, u128)>, IggyError> {
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         match exchange(&self.session, tcp, GET_IPC_KEY_CODE, Bytes::new(), deadline).await {
             Ok(key) if key.is_empty() => Ok(None),
-            // The handshake checks every byte of the key.
-            Ok(key) => Ok(Some(String::from_utf8_lossy(&key).into_owned())),
+            Ok(reply) => {
+                let (key, id) = std::str::from_utf8(&reply)
+                    .ok()
+                    .and_then(|value| value.rsplit_once(':'))
+                    .filter(|(key, id)| !key.is_empty() && id.len() == 2 * size_of::<u128>())
+                    .ok_or(IggyError::InvalidFormat)?;
+                let connection_id =
+                    u128::from_str_radix(id, 16).map_err(|_| IggyError::InvalidFormat)?;
+                Ok(Some((key.to_owned(), connection_id)))
+            }
             Err(IggyError::InvalidCommand) => Ok(None),
             Err(error) => Err(error),
         }

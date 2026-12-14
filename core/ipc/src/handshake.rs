@@ -24,9 +24,9 @@ use crate::name::ConnectionNames;
 use iceoryx2::identifiers::UniqueNodeId;
 use iceoryx2::prelude::ZeroCopySend;
 
-/// Version of the chunk and credit rules. A server answers
+/// Version of the handshake, chunk and credit rules. A server answers
 /// [`ConnectStatus::VersionMismatch`] to any other value.
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
 
 /// First message of an upgrade, from the slot of a replica to shard 0.
 #[derive(Debug, Clone, Copy, ZeroCopySend)]
@@ -37,6 +37,8 @@ pub struct ConnectRequest {
     /// Consensus client id of the SDK. Shard 0 refuses an id that no TCP
     /// connection to its server is bound to.
     pub client_id: u128,
+    /// Transport id returned with the key on this TCP connection.
+    pub connection_id: u128,
     /// iceoryx2 node of the client process. The server watches it to find
     /// a client that stopped without a close.
     pub node_id: UniqueNodeId,
@@ -49,10 +51,16 @@ impl ConnectRequest {
     /// The request of client `client_id` on node `node_id` for the connection
     /// of `names`, at the [`IPC_VERSION`] of this build.
     #[must_use]
-    pub const fn new(names: &ConnectionNames, client_id: u128, node_id: UniqueNodeId) -> Self {
+    pub const fn new(
+        names: &ConnectionNames,
+        client_id: u128,
+        connection_id: u128,
+        node_id: UniqueNodeId,
+    ) -> Self {
         Self {
             nonce: names.nonce(),
             client_id,
+            connection_id,
             node_id,
             ipc_version: IPC_VERSION,
         }
@@ -219,10 +227,11 @@ mod tests {
 
     #[test]
     fn request_keeps_the_nonce_and_the_version() {
-        let request = ConnectRequest::new(&ConnectionNames::new(1), 2, node_id());
+        let request = ConnectRequest::new(&ConnectionNames::new(1), 2, 3, node_id());
 
         assert_eq!(request.nonce, 1);
         assert_eq!(request.client_id, 2);
+        assert_eq!(request.connection_id, 3);
         assert_eq!(request.ipc_version, IPC_VERSION);
     }
 

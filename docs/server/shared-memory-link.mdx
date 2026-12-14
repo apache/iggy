@@ -41,7 +41,7 @@ The server opens the link at boot. A connection moves to the link only when its 
 
 ### Link key
 
-Each boot of the server makes a new key for its link from the replica id and a random number. A client asks the server for the key on its signed-in TCP connection, so the client has no setting for it. A TCP port of `0`, a port mapping and other servers on the same host do not change the link. The server moves a connection to the link only for a client that has a signed-in TCP connection to that server.
+Each boot of the server makes a new key for its link from the replica id and a random number. A client asks the server for the key on its signed-in TCP connection, so the client has no setting for it. A TCP port of `0`, a port mapping and other servers on the same host do not change the link. The server returns the connection ID with the key. During the handshake the owning shard checks that this exact TCP connection is still bound to the client.
 
 ### Memory
 

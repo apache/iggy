@@ -148,7 +148,12 @@ async fn given_a_cluster_when_a_client_asks_each_replica_for_the_key_should_get_
             .send_binary_request_to_replica(GET_IPC_KEY_CODE, Bytes::new(), replica)
             .await
             .unwrap_or_else(|error| panic!("replica {replica} refused the key request: {error}"));
-        let key = std::str::from_utf8(&reply).expect("the key is UTF-8");
+        let (key, connection) = std::str::from_utf8(&reply)
+            .expect("the key is UTF-8")
+            .rsplit_once(':')
+            .expect("the reply includes the TCP connection id");
+        assert_eq!(connection.len(), 2 * size_of::<u128>());
+        assert_ne!(u128::from_str_radix(connection, 16).unwrap(), 0);
         let boot = key
             .strip_prefix(&format!("{replica}/"))
             .unwrap_or_else(|| panic!("replica {replica} answered the key {key:?}"));

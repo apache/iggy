@@ -387,7 +387,7 @@ fn server_key() -> ServerKey {
 }
 
 fn request(client: &Node<ipc::Service>, nonce: u128) -> ConnectRequest {
-    ConnectRequest::new(&ConnectionNames::new(nonce), 7, *client.id())
+    ConnectRequest::new(&ConnectionNames::new(nonce), 7, 8, *client.id())
 }
 
 #[test]
@@ -411,6 +411,7 @@ fn connect_request_waits_at_the_server_until_its_answer() {
     assert!(held.is_connected());
     assert_eq!(held.payload().nonce, 0xAB);
     assert_eq!(held.payload().client_id, 7);
+    assert_eq!(held.payload().connection_id, 8);
     assert_eq!(held.payload().node_id, *client_node.id());
 
     held.send_copy(ConnectReply::accepted(*server_node.id(), ACCEPTED))

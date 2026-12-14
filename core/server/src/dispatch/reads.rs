@@ -588,7 +588,10 @@ async fn serve_ipc_key<B, MJ, S, SB>(
         send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         return;
     }
-    let key = shard.bus.ipc_key().unwrap_or_default();
+    let key = shard
+        .bus
+        .ipc_key()
+        .map_or_else(String::new, |key| format!("{key}:{:032x}", origin.id));
     send_non_replicated_bytes(
         shard,
         request,

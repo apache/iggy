@@ -53,8 +53,8 @@ pub const GET_ME_CODE: u32 = 20;
 pub const GET_CLIENT_CODE: u32 = 21;
 /// All clients. Empty body.
 pub const GET_CLIENTS_CODE: u32 = 22;
-/// The key of the shared memory link of this server, as UTF-8 bytes. Empty
-/// body. The reply is empty when the link is off.
+/// Empty request. The UTF-8 reply is `<server key>:<connection id in hex>`,
+/// or empty when the shared memory link is off.
 pub const GET_IPC_KEY_CODE: u32 = 23;
 
 // -- Users --

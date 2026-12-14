@@ -328,6 +328,7 @@ mod tests {
             ConnectRequest::new(
                 &ConnectionNames::new(nonce),
                 CONSENSUS_CLIENT_ID,
+                CLIENT_ID,
                 dialer.node_id(),
             )
         }

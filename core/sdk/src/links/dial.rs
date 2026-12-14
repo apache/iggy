@@ -67,6 +67,8 @@ pub struct UpgradeTarget<'a> {
     /// The key of the shared memory link, as the server sent it on the TCP
     /// link.
     pub(crate) key: &'a str,
+    /// Transport id the server returned with the key.
+    pub(crate) connection_id: u128,
     /// Address that the TCP link dialed.
     pub(crate) server_addr: SocketAddr,
     /// Consensus client id of the session. The server refuses an id that no
@@ -455,6 +457,7 @@ pub mod test_support {
     pub struct ScriptedAttempt {
         pub(crate) at: Instant,
         pub(crate) key: String,
+        pub(crate) connection_id: u128,
         pub(crate) server_addr: SocketAddr,
         pub(crate) client_id: u128,
     }
@@ -533,6 +536,7 @@ pub mod test_support {
             self.attempts.lock().unwrap().push(ScriptedAttempt {
                 at: Instant::now(),
                 key: target.key.to_owned(),
+                connection_id: target.connection_id,
                 server_addr: target.server_addr,
                 client_id: target.client_id,
             });

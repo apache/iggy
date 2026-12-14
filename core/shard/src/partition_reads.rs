@@ -76,17 +76,32 @@ where
         count
     }
 
-    /// The address of a TCP connection that the client with VSR id
-    /// `client_id` bound, and the shard that holds it, bounded like
-    /// [`Self::list_all_clients`]. Each shard replies with its match only.
-    /// The flag is false if a shard did not answer.
-    pub async fn bound_tcp_address(&self, client_id: u128) -> (Option<(SocketAddr, u16)>, bool) {
-        self.gather_replies(
-            |reply| ListClientsReply::BoundTcpAddress { client_id, reply },
-            None,
-            |found: &mut Option<(SocketAddr, u16)>, bound| *found = found.or(bound),
-        )
-        .await
+    /// Only the owner encoded in the transport id can hold this connection.
+    /// The flag is false if the owner could not answer.
+    pub async fn bound_tcp_address(
+        &self,
+        connection_id: u128,
+        client_id: u128,
+    ) -> (Option<(SocketAddr, u16)>, bool) {
+        let owner = message_bus::client_id_owning_shard(connection_id);
+        let Some(sender) = self.senders.get(usize::from(owner)) else {
+            return (None, true);
+        };
+        let (reply, answer) = channel(1);
+        let frame = ShardFrame::lifecycle(LifecycleFrame::ListClients {
+            reply: ListClientsReply::BoundTcpAddress {
+                connection_id,
+                client_id,
+                reply,
+            },
+        });
+        if sender.try_send(frame).is_err() {
+            return (None, false);
+        }
+        match bus_timeout(&self.bus, LIST_CLIENTS_GATHER_TIMEOUT, answer.recv()).await {
+            Some(Ok(address)) => (address.map(|peer| (peer, owner)), true),
+            Some(Err(_)) | None => (None, false),
+        }
     }
 
     /// Gather administrative client details with completeness information.

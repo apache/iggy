@@ -220,7 +220,10 @@ impl Handshake {
         reason = "compio runs each shard on one thread, so its futures never move"
     )]
     async fn connect(&self, request: &ConnectRequest) -> ConnectReply {
-        let (found, complete) = self.shard.bound_tcp_address(request.client_id).await;
+        let (found, complete) = self
+            .shard
+            .bound_tcp_address(request.connection_id, request.client_id)
+            .await;
         let (address, tcp_shard) = match tcp_address(found, complete) {
             Ok(bound) => bound,
             Err(status) => return self.refuse(status),
@@ -292,7 +295,7 @@ fn tcp_address(
     found: Option<(SocketAddr, u16)>,
     complete: bool,
 ) -> Result<(SocketAddr, u16), ConnectStatus> {
-    // The connection can be on a shard that did not answer.
+    // The owning shard may be busy.
     found.ok_or(if complete {
         ConnectStatus::WrongServer
     } else {

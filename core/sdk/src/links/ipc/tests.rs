@@ -47,6 +47,7 @@ const SHARD: u16 = 3;
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const TARGET: UpgradeTarget<'static> = UpgradeTarget {
     key: KEY,
+    connection_id: 0x52,
     server_addr: SocketAddr::new(LOCAL, 8090),
     client_id: CLIENT_ID,
 };
@@ -417,6 +418,7 @@ fn given_a_handshake_when_its_request_arrives_should_carry_what_the_server_check
 
         assert_eq!(request.ipc_version, IPC_VERSION);
         assert_eq!(request.client_id, CLIENT_ID);
+        assert_eq!(request.connection_id, TARGET.connection_id);
         assert_eq!(request.node_id, *lock(&process.node).id());
     });
 }

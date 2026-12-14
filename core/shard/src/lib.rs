@@ -703,15 +703,14 @@ pub enum ListClientsReply {
     /// The number of connected clients only, for the readers that need no
     /// client details.
     Count(Sender<usize>),
-    /// The address of a TCP connection that the client with this VSR id
-    /// bound, and the shard that holds it, if the shard holds one. An IPC
-    /// handshake needs only that.
+    /// Ask the owning shard for the TCP peer of an IPC upgrade.
     BoundTcpAddress {
+        /// The transport id returned with the key.
+        connection_id: u128,
         /// The VSR id of the client.
         client_id: u128,
-        /// Gets the address and the shard id, or `None` when the shard
-        /// holds no such connection.
-        reply: Sender<Option<(std::net::SocketAddr, u16)>>,
+        /// Gets the address only if the connection is still bound to this client.
+        reply: Sender<Option<std::net::SocketAddr>>,
     },
 }
 

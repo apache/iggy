@@ -638,21 +638,17 @@ impl SessionManager {
         self.connections.len()
     }
 
-    /// The address of a TCP connection that the client with VSR id
-    /// `client_id` bound, without building client records.
+    /// A deferred poll can keep another TCP connection of this client alive.
+    /// Only the connection that requested the key can supply the peer address.
     #[must_use]
-    pub fn bound_tcp_address(&self, client_id: u128) -> Option<SocketAddr> {
-        self.connections.values().find_map(|conn| {
-            let bound = matches!(
-                conn.state,
-                ConnectionState::Bound { client_id: bound, .. } if bound == client_id
-            );
-            let tcp = matches!(
-                conn.transport,
-                ClientTransportKind::Tcp | ClientTransportKind::TcpTls
-            );
-            (bound && tcp).then_some(conn.address)
-        })
+    pub fn bound_tcp_address(&self, connection_id: u128, client_id: u128) -> Option<SocketAddr> {
+        let conn = self.connections.get(&connection_id)?;
+        let bound = matches!(conn.state, ConnectionState::Bound { client_id: bound, .. } if bound == client_id);
+        let tcp = matches!(
+            conn.transport,
+            ClientTransportKind::Tcp | ClientTransportKind::TcpTls
+        );
+        (bound && tcp).then_some(conn.address)
     }
 
     pub fn iter_consumer_sessions(
@@ -997,8 +993,6 @@ mod tests {
             Some((&mut table, CLIENT)),
         );
 
-        assert_eq!(sessions.bound_tcp_address(CLIENT), None);
-
         open(
             &mut sessions,
             5,
@@ -1006,7 +1000,24 @@ mod tests {
             Some((&mut table, CLIENT)),
         );
 
-        assert_eq!(sessions.bound_tcp_address(CLIENT), Some(addr(5)));
+        open(
+            &mut sessions,
+            6,
+            ClientTransportKind::Tcp,
+            Some((&mut table, CLIENT)),
+        );
+
+        for id in 1..=4 {
+            assert_eq!(
+                sessions.bound_tcp_address(id, CLIENT),
+                None,
+                "connection {id}"
+            );
+        }
+        assert_eq!(sessions.bound_tcp_address(5, CLIENT), Some(addr(5)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), Some(addr(6)));
+        assert_eq!(sessions.remove_connection(6), Some((CLIENT, EPOCH)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), None);
     }
 
     #[test]

@@ -230,6 +230,7 @@ async fn upgrade_with(
     let key = target.key.parse().map_err(Reason::Name)?;
     let handshake = Handshake {
         client_id: target.client_id,
+        connection_id: target.connection_id,
         abandoned: Arc::new(AtomicBool::new(false)),
         key,
     };
@@ -370,6 +371,7 @@ struct Joined {
 struct Handshake {
     key: ServerKey,
     client_id: u128,
+    connection_id: u128,
     abandoned: Arc<AtomicBool>,
 }
 
@@ -412,7 +414,8 @@ impl Handshake {
                 .create(&node, &names.wake())
                 .map_err(Reason::Wake)?;
             let listener = WakeListener::new_isolated(&client_wake).map_err(Reason::Wake)?;
-            let request = ConnectRequest::new(&names, self.client_id, *node.id());
+            let request =
+                ConnectRequest::new(&names, self.client_id, self.connection_id, *node.id());
             drop(node);
             (client, notifier, listener, request)
         };
