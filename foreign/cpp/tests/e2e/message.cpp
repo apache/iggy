@@ -87,9 +87,10 @@ TEST_F(E2E_Message, SendAndPollMessagesRoundTrip) {
     EXPECT_EQ(sent->Confirmations().front().TopicId(), 0u);
     EXPECT_EQ(sent->Confirmations().front().BaseOffset(), 0u);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.PartitionId(), 0u) << "Polled partition_id mismatches the partition we sent to";
     ASSERT_EQ(polled.Count(), 10u);
@@ -255,9 +256,10 @@ TEST_F(E2E_Message, PollMessagesVerifyMessageIds) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Messages().size(), 1u);
     ASSERT_EQ(polled.Messages()[0].Id(), static_cast<absl::uint128>(42));
@@ -278,9 +280,10 @@ TEST_F(E2E_Message, PollMessagesFromEmptyPartition) {
         .SetMessageExpiry(iggy::Expiry::NeverExpire());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 0u);
     ASSERT_EQ(polled.Messages().size(), 0u);
@@ -344,15 +347,17 @@ TEST_F(E2E_Message, SendMessagesToSpecificPartitionVerified) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled_part0 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                            iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                            iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled_part0 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                            iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                            iggy::PollingStrategy::Offset(0),
+                                            iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(polled_part0.PartitionId(), 0u);
     ASSERT_EQ(polled_part0.Count(), 5u);
 
-    auto polled_part1 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 1,
-                                            iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                            iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled_part1 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                            iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 1,
+                                            iggy::PollingStrategy::Offset(0),
+                                            iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(polled_part1.PartitionId(), 1u);
     ASSERT_EQ(polled_part1.Count(), 0u);
 }
@@ -407,9 +412,10 @@ TEST_F(E2E_Message, SendMessageWithEmptyPayloadSucceeds) {
 
     ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                         iggy::Partitioning::PartitionId(0), messages));
-    const auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                            iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                            iggy::PollingStrategy::Offset(0), 1, false);
+    const auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                            iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                            iggy::PollingStrategy::Offset(0),
+                                            iggy::PollOptions().SetCount(1).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(polled.Messages().size(), 1u);
     EXPECT_TRUE(polled.Messages()[0].Payload().empty());
 }
@@ -466,9 +472,10 @@ TEST_F(E2E_Message, SendMessagesPreservesOrder) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 50u);
     for (std::uint32_t i = 0; i < 50; i++) {
@@ -503,9 +510,10 @@ TEST_F(E2E_Message, SendMessagesWithDuplicateIds) {
     ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                         iggy::Partitioning::PartitionId(0), messages));
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 3u);
     for (const auto &message : polled.Messages()) {
@@ -550,9 +558,10 @@ TEST_F(E2E_Message, SendMessagesWithVariousPayloads) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 4u);
 
@@ -647,9 +656,10 @@ TEST_F(E2E_Message, SendAndPollMessageWithTypedHeadersRoundTrip) {
     ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                         iggy::Partitioning::PartitionId(0), messages));
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     constexpr std::size_t expected_message_count = sizeof(expected_messages) / sizeof(expected_messages[0]);
     ASSERT_EQ(polled.Count(), expected_message_count);
@@ -927,9 +937,10 @@ TEST_F(E2E_Message, SendMessageAtUserHeadersSizeBoundary) {
     ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                         iggy::Partitioning::PartitionId(0), exact_messages));
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 10, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 1u);
     ASSERT_EQ(polled.Messages().size(), 1u);
@@ -945,15 +956,15 @@ TEST_F(E2E_Message, PollMessagesBeforeLoginThrows) {
     auto client = GetLoggedOutHighLevelClient();
     ASSERT_NO_THROW(client.Connect());
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(1), iggy::Identifier::Numeric(0), 0,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 10, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::Identifier::Numeric(1),
+                                     iggy::Identifier::Numeric(0), 0, iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
     ASSERT_NO_THROW(client.Login("iggy", "iggy"));
     ASSERT_NO_THROW(client.Disconnect());
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(1), iggy::Identifier::Numeric(0), 0,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 10, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::Identifier::Numeric(1),
+                                     iggy::Identifier::Numeric(0), 0, iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
 }
 
@@ -961,9 +972,10 @@ TEST_F(E2E_Message, PollMessagesFromNonExistentStreamThrows) {
     RecordProperty("description", "Throws when polling messages from a non-existent stream.");
     auto client = GetLoggedInHighLevelClient();
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::String("nonexistent-stream-poll"), iggy::Identifier::Numeric(0),
-                                     0, iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 10, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                     iggy::Identifier::String("nonexistent-stream-poll"), iggy::Identifier::Numeric(0),
+                                     0, iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
 }
 
@@ -991,9 +1003,10 @@ TEST_F(E2E_Message, PollMessagesCountLessThanAvailable) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 5, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 5u);
     ASSERT_EQ(polled.Messages().size(), 5u);
@@ -1023,9 +1036,10 @@ TEST_F(E2E_Message, PollMessagesWithLargeOffset) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(999999), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(999999),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 0u);
     ASSERT_EQ(polled.Messages().size(), 0u);
@@ -1055,9 +1069,10 @@ TEST_F(E2E_Message, PollMessagesFirstStrategy) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::First(), 3, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::First(),
+                                      iggy::PollOptions().SetCount(3).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 3u);
     ASSERT_EQ(polled.Messages().size(), 3u);
@@ -1094,9 +1109,10 @@ TEST_F(E2E_Message, PollMessagesLastStrategy) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Last(), 3, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Last(),
+                                      iggy::PollOptions().SetCount(3).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 3u);
     ASSERT_EQ(polled.Messages().size(), 3u);
@@ -1134,14 +1150,16 @@ TEST_F(E2E_Message, PollMessagesNextStrategyNoAutoCommit) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled1 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                       iggy::PollingStrategy::Next(), 100, false);
+    auto polled1 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                       iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                       iggy::PollingStrategy::Next(),
+                                       iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(polled1.Count(), 5u);
 
-    auto polled2 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                       iggy::PollingStrategy::Next(), 100, false);
+    auto polled2 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                       iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                       iggy::PollingStrategy::Next(),
+                                       iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(polled2.Count(), 5u);
     for (std::uint32_t i = 0; i < 5; i++) {
         EXPECT_EQ(polled1.Messages()[i].Offset(), static_cast<std::uint64_t>(i));
@@ -1181,16 +1199,18 @@ TEST_F(E2E_Message, PollMessagesNextStrategyAutoCommit) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled1 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                       iggy::PollingStrategy::Next(), 5, true);
+    auto polled1 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                       iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                       iggy::PollingStrategy::Next(),
+                                       iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled1.Count(), 5u);
     EXPECT_EQ(polled1.Messages()[0].Offset(), 0u);
     EXPECT_EQ(polled1.Messages()[4].Offset(), 4u);
 
-    auto polled2 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                       iggy::PollingStrategy::Next(), 5, true);
+    auto polled2 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                       iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                       iggy::PollingStrategy::Next(),
+                                       iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled2.Count(), 5u);
     EXPECT_EQ(polled2.Messages()[0].Offset(), 5u);
     EXPECT_EQ(polled2.Messages()[4].Offset(), 9u);
@@ -1205,9 +1225,10 @@ TEST_F(E2E_Message, PollMessagesNextStrategyAutoCommit) {
         EXPECT_EQ(actual2, expected2) << "polled2 payload mismatch at index " << i;
     }
 
-    auto polled3 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                       iggy::PollingStrategy::Next(), 5, true);
+    auto polled3 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                       iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                       iggy::PollingStrategy::Next(),
+                                       iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled3.Count(), 0u);
 }
 
@@ -1235,19 +1256,22 @@ TEST_F(E2E_Message, PollMessagesConsumerIdIndependence) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled_c1 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                         iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                         iggy::PollingStrategy::Next(), 3, true);
+    auto polled_c1 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                         iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                         iggy::PollingStrategy::Next(),
+                                         iggy::PollOptions().SetCount(3).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled_c1.Count(), 3u);
 
-    auto polled_c2 = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                         iggy::Consumer::Single(iggy::Identifier::Numeric(2)),
-                                         iggy::PollingStrategy::Next(), 5, true);
+    auto polled_c2 = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(2)),
+                                         iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                         iggy::PollingStrategy::Next(),
+                                         iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled_c2.Count(), 5u);
 
-    auto polled_c1_again = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                               iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                               iggy::PollingStrategy::Next(), 5, true);
+    auto polled_c1_again = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                               iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                               iggy::PollingStrategy::Next(),
+                                               iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(polled_c1_again.Count(), 2u);
 }
 
@@ -1282,9 +1306,10 @@ TEST_F(E2E_Message, PollMessagesMultipleSendsThenPollOrder) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), batch2);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 10u);
     for (std::uint32_t i = 0; i < 10; i++) {
@@ -1327,9 +1352,10 @@ TEST_F(E2E_Message, PollMessagesMultipleCustomIds) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 5u);
     for (std::uint32_t i = 0; i < 5; i++) {
@@ -1361,9 +1387,10 @@ TEST_F(E2E_Message, PollMessagesAfterStreamDeletedThrows) {
     client.DeleteStream(iggy::Identifier::Numeric(saved_stream_id));
     ForgetTrackedStream(saved_stream_id);
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(saved_stream_id), iggy::Identifier::Numeric(0), 0,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 10, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                     iggy::Identifier::Numeric(saved_stream_id), iggy::Identifier::Numeric(0), 0,
+                                     iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
 }
 
@@ -1382,9 +1409,10 @@ TEST_F(E2E_Message, PollMessagesWithInvalidPartitionIdThrows) {
         .SetMessageExpiry(iggy::Expiry::NeverExpire());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 9999,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 10, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                     iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 9999,
+                                     iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
 }
 
@@ -1403,9 +1431,10 @@ TEST_F(E2E_Message, PollMessagesWithCountZeroThrows) {
         .SetMessageExpiry(iggy::Expiry::NeverExpire());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 0, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                     iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                     iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(0).SetCommit(iggy::CommitPolicy::Manual)),
                  std::exception);
 }
 
@@ -1432,9 +1461,10 @@ TEST_F(E2E_Message, PollMessagesWithMaximumPartitionIdThrows) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    ASSERT_THROW(client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), UINT32_MAX,
-                                     iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                     iggy::PollingStrategy::Offset(0), 100, false),
+    ASSERT_THROW(client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                     iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), UINT32_MAX,
+                                     iggy::PollingStrategy::Offset(0),
+                                     iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual)),
                  iggy::IggyException);
 }
 
@@ -1472,9 +1502,10 @@ TEST_F(E2E_Message, PollMessagesTimestampStrategy) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), batch2);
 
-    auto all = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                   iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                   iggy::PollingStrategy::Offset(0), 100, false);
+    auto all = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                   iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                   iggy::PollingStrategy::Offset(0),
+                                   iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
     ASSERT_EQ(all.Count(), 10u);
 
     // IggyTimestamp::now() is microsecond-resolution and we slept 100ms between batches; a gap
@@ -1487,9 +1518,10 @@ TEST_F(E2E_Message, PollMessagesTimestampStrategy) {
         << "Timestamp gap collapsed (" << (batch2_timestamp - batch1_timestamp)
         << "us) — test no longer exercises timestamp filtering";
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(2)),
-                                      iggy::PollingStrategy::Timestamp(batch2_timestamp), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(2)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Timestamp(batch2_timestamp),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_GE(polled.Count(), 5u);
     // The server contract is `timestamp >= polling_strategy_value`. If a batch1 message lands on
@@ -1530,9 +1562,10 @@ TEST_F(E2E_Message, PollMessagesMonotonicOffsets) {
 
     std::uint64_t expected_offset = 0;
     for (int chunk = 0; chunk < 4; chunk++) {
-        auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                          iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                          iggy::PollingStrategy::Offset(expected_offset), 5, false);
+        auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                          iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                          iggy::PollingStrategy::Offset(expected_offset),
+                                          iggy::PollOptions().SetCount(5).SetCommit(iggy::CommitPolicy::Manual));
 
         ASSERT_EQ(polled.Count(), 5u) << "Chunk " << chunk;
         ASSERT_EQ(polled.Messages().size(), 5u) << "Chunk " << chunk;
@@ -1570,9 +1603,10 @@ TEST_F(E2E_Message, SendMessagesLargeBatch) {
     ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                         iggy::Partitioning::PartitionId(0), messages));
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                      iggy::PollingStrategy::Offset(0), 1000, false);
+    auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(1000).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 1000u);
     ASSERT_EQ(polled.Messages().size(), 1000u);
@@ -1623,9 +1657,10 @@ TEST_F(E2E_Message, ConsumerGroupCreateJoinAndPollMessages) {
     client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                         iggy::Partitioning::PartitionId(0), messages);
 
-    auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                      iggy::Consumer::Group(iggy::Identifier::Numeric(group.Id())),
-                                      iggy::PollingStrategy::Offset(0), 100, false);
+    auto polled = client.PollMessages(iggy::Consumer::Group(iggy::Identifier::Numeric(group.Id())),
+                                      iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                      iggy::PollingStrategy::Offset(0),
+                                      iggy::PollOptions().SetCount(100).SetCommit(iggy::CommitPolicy::Manual));
 
     ASSERT_EQ(polled.Count(), 10u);
     ASSERT_EQ(polled.Messages().size(), 10u);
@@ -1668,9 +1703,10 @@ TEST_F(E2E_Message, PollMessagesWithDistinctConsumersKeepsOffsetsIndependent) {
 
     for (const std::string &consumer_name :
          {std::string("isolation-consumer-a"), std::string("isolation-consumer-b")}) {
-        auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                          iggy::Consumer::Single(iggy::Identifier::String(consumer_name)),
-                                          iggy::PollingStrategy::Next(), 10, true);
+        auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::String(consumer_name)),
+                                          iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                          iggy::PollingStrategy::Next(),
+                                          iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead));
 
         ASSERT_EQ(polled.Count(), 3u) << "Consumer " << consumer_name << " did not read the whole partition";
         for (std::uint32_t i = 0; i < 3; i++) {
@@ -1702,12 +1738,14 @@ TEST_F(E2E_Message, PollMessagesWithSharedConsumerSplitsThePartition) {
                         iggy::Partitioning::PartitionId(0), messages);
 
     const auto consumer = iggy::Consumer::Single(iggy::Identifier::String("shared-consumer"));
-    auto first_poll     = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                              consumer, iggy::PollingStrategy::Next(), 10, true);
+    auto first_poll     = client.PollMessages(consumer, iggy::Identifier::Numeric(stream.Id()),
+                                              iggy::Identifier::Numeric(0), 0, iggy::PollingStrategy::Next(),
+                                              iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(first_poll.Count(), 3u);
 
-    auto second_poll = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
-                                           consumer, iggy::PollingStrategy::Next(), 10, true);
+    auto second_poll = client.PollMessages(consumer, iggy::Identifier::Numeric(stream.Id()),
+                                           iggy::Identifier::Numeric(0), 0, iggy::PollingStrategy::Next(),
+                                           iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead));
     ASSERT_EQ(second_poll.Count(), 0u);
 }
 
@@ -1747,9 +1785,10 @@ TEST_F(E2E_Message, PollMessagesWithConsumerGroupReadsAssignedPartitions) {
     std::unordered_set<std::uint32_t> polled_partitions;
     std::unordered_set<std::string> polled_payloads;
     for (std::uint32_t poll = 0; poll < 2; poll++) {
-        auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), poll,
-                                          iggy::Consumer::Group(iggy::Identifier::String(group_name)),
-                                          iggy::PollingStrategy::Next(), 10, true);
+        auto polled = client.PollMessages(iggy::Consumer::Group(iggy::Identifier::String(group_name)),
+                                          iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), poll,
+                                          iggy::PollingStrategy::Next(),
+                                          iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead));
 
         ASSERT_EQ(polled.Count(), 2u) << "Poll " << poll << " did not read a whole partition";
         polled_partitions.insert(polled.PartitionId());

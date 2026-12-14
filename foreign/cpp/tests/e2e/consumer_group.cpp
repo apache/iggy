@@ -1838,8 +1838,9 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetReflectsAutoCommittedPoll) {
 
     std::optional<iggy::PolledMessages> polled;
     ASSERT_NO_THROW(polled = client.PollMessages(
-                        iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0,
-                        iggy::Consumer::Single(iggy::Identifier::Numeric(77)), iggy::PollingStrategy::Next(), 3, true));
+                        iggy::Consumer::Single(iggy::Identifier::Numeric(77)), iggy::Identifier::String(stream_name),
+                        iggy::Identifier::String(topic_name), 0, iggy::PollingStrategy::Next(),
+                        iggy::PollOptions().SetCount(3).SetCommit(iggy::CommitPolicy::OnRead)));
     ASSERT_EQ(polled->Count(), 3u);
     ASSERT_EQ(polled->Messages().size(), 3u);
     EXPECT_EQ(polled->Messages().front().Offset(), 0u);
@@ -2257,8 +2258,9 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetRemovesAutoCommittedOffset) {
 
     std::optional<iggy::PolledMessages> polled;
     ASSERT_NO_THROW(polled = client.PollMessages(
-                        iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0,
-                        iggy::Consumer::Single(iggy::Identifier::Numeric(88)), iggy::PollingStrategy::Next(), 3, true));
+                        iggy::Consumer::Single(iggy::Identifier::Numeric(88)), iggy::Identifier::String(stream_name),
+                        iggy::Identifier::String(topic_name), 0, iggy::PollingStrategy::Next(),
+                        iggy::PollOptions().SetCount(3).SetCommit(iggy::CommitPolicy::OnRead)));
     ASSERT_EQ(polled->Count(), 3u);
     EXPECT_EQ(
         client

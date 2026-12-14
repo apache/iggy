@@ -1330,15 +1330,20 @@ class Permissions final {
  * group. Create a value with Single() or Group(), then pass it to the consumer
  * offset operations on IggyBlockingClient.
  *
- * Two callers naming the same identifier share one offset, so under
- * PollingStrategy::Next() with auto-commit each sees only the messages the
- * other has not read yet. Give every independent consumer its own name.
+ * Individual consumers using the same identifier share a stored offset within
+ * each partition. With PollingStrategy::Next() and CommitPolicy::OnRead,
+ * subsequent polls resume after that offset. Use distinct identifiers for
+ * independent reading positions.
+ *
+ * Group polls require the current client to join the group and own the
+ * requested partition.
  *
  * @code{.cpp}
  * const auto polled{client.PollMessages(
+ *     iggy::Consumer::Single(iggy::Identifier::String("my-consumer")),
  *     stream, topic, 0,
- *     iggy::Consumer::Group(iggy::Identifier::String("my-group")),
- *     iggy::PollingStrategy::Next(), 10, true)};
+ *     iggy::PollingStrategy::Next(),
+ *     iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::OnRead))};
  * @endcode
  */
 class Consumer final {
@@ -9763,20 +9768,6 @@ class IggyBlockingClient final {
                                       const Identifier &topic,
                                       const Partitioning &partitioning,
                                       const std::vector<IggyMessageToSend> &messages);
-
-    /**
-     * @brief Reads one partition with a message count and optional on-read commit.
-     *
-     * A partition is required. For additional read limits or a continuation,
-     * use the overload taking PollOptions.
-     */
-    PolledMessages PollMessages(const Identifier &stream,
-                                const Identifier &topic,
-                                std::uint32_t partition_id,
-                                const Consumer &consumer,
-                                const PollingStrategy &strategy,
-                                std::uint32_t count,
-                                bool auto_commit);
 
     /**
      * @brief Checks whether the configured server can answer a request.

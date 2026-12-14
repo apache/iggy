@@ -834,20 +834,6 @@ SendMessagesResponse IggyBlockingClient::SendMessages(const Identifier &stream,
     });
 }
 
-PolledMessages IggyBlockingClient::PollMessages(const Identifier &stream,
-                                                const Identifier &topic,
-                                                const std::uint32_t partition_id,
-                                                const Consumer &consumer,
-                                                const PollingStrategy &strategy,
-                                                const std::uint32_t count,
-                                                const bool auto_commit) {
-    return RethrowAsIggyException([&] {
-        const auto options =
-            PollOptions().SetCount(count).SetCommit(auto_commit ? CommitPolicy::OnRead : CommitPolicy::Manual);
-        return PollMessages(consumer, stream, topic, partition_id, strategy, options);
-    });
-}
-
 void IggyBlockingClient::Ping() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->ping(error_info); });
 }

@@ -1049,8 +1049,9 @@ TEST_F(E2E_Topic, UpdateTopicDoesNotChangeMessages) {
 
     ASSERT_NO_THROW({
         const auto polled = client.PollMessages(
-            iggy::Identifier::Numeric(created_stream.Id()), iggy::Identifier::String(updated_topic_name), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::PollingStrategy::Offset(0), 10, false);
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::Identifier::Numeric(created_stream.Id()),
+            iggy::Identifier::String(updated_topic_name), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual));
         ASSERT_EQ(polled.Count(), 1u);
         ASSERT_EQ(polled.Messages().size(), 1u);
         const std::string actual(polled.Messages()[0].Payload().begin(), polled.Messages()[0].Payload().end());
