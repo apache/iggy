@@ -36,7 +36,7 @@ use requests::{
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, ErrorData, ServerCapabilities, ServerConfig},
+    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
 };
 use serde::Serialize;
@@ -45,9 +45,9 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::error;
 
 use crate::Permissions;
+use crate::error::ToolError;
 mod requests;
 
 const OPERATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,26 +59,6 @@ pub struct IggyService {
     client: Arc<IggyClient>,
     consumer: Arc<Consumer>,
     permissions: Permissions,
-}
-
-/// Whether a failed call may have changed state, so an agent knows if it can retry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    /// Refused or failed before anything was applied.
-    Failed,
-    /// Sent with an unknown outcome, so it may or may not have been applied.
-    Uncertain,
-    /// Not sent, because an earlier operation with an unknown outcome blocks it.
-    Blocked,
-}
-
-/// The `data` of a tool error.
-#[derive(Debug, Serialize)]
-struct ToolErrorData {
-    outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation_id: Option<String>,
 }
 
 #[tool_router]
@@ -99,7 +79,7 @@ impl IggyService {
         description = "Ping",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn ping(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn ping(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.ping().await)
     }
@@ -108,7 +88,7 @@ impl IggyService {
         description = "Get cluster metadata",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn get_cluster_metadata(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn get_cluster_metadata(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_cluster_metadata().await)
     }
@@ -120,7 +100,7 @@ impl IggyService {
     pub async fn get_stream(
         &self,
         Parameters(GetStream { stream_id }): Parameters<GetStream>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_stream(&id(&stream_id)?).await)
     }
@@ -132,7 +112,7 @@ impl IggyService {
     pub async fn get_streams(
         &self,
         Parameters(page): Parameters<NamedPageParams>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         read_list(page, |query| async move {
             self.client.get_streams_page(&query).await
@@ -152,7 +132,7 @@ impl IggyService {
     pub async fn create_stream(
         &self,
         Parameters(CreateStream { name }): Parameters<CreateStream>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         request(
             self.client
@@ -173,7 +153,7 @@ impl IggyService {
     pub async fn update_stream(
         &self,
         Parameters(update): Parameters<UpdateStream>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_update()?;
         let stream_id = id(&update.stream_id)?;
         request(
@@ -195,7 +175,7 @@ impl IggyService {
     pub async fn delete_stream(
         &self,
         Parameters(DeleteStream { stream_id }): Parameters<DeleteStream>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         request(self.client.delete_stream(&id(&stream_id)?).await)
     }
@@ -207,7 +187,7 @@ impl IggyService {
     pub async fn get_topics(
         &self,
         Parameters(GetTopics { stream_id, page }): Parameters<GetTopics>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         let stream_id = &id(&stream_id)?;
         read_list(page, |query| async move {
@@ -226,7 +206,7 @@ impl IggyService {
             stream_id,
             topic_id,
         }): Parameters<GetTopic>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(
             self.client
@@ -247,7 +227,7 @@ impl IggyService {
     pub async fn create_topic(
         &self,
         Parameters(create): Parameters<CreateTopic>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         let stream_id = id(&create.stream_id)?;
         let name = create.name.clone();
@@ -271,7 +251,7 @@ impl IggyService {
     pub async fn update_topic(
         &self,
         Parameters(update): Parameters<UpdateTopic>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_update()?;
         let stream_id = id(&update.stream_id)?;
         let topic_id = id(&update.topic_id)?;
@@ -298,7 +278,7 @@ impl IggyService {
             stream_id,
             topic_id,
         }): Parameters<DeleteTopic>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         request(
             self.client
@@ -318,7 +298,7 @@ impl IggyService {
             topic_id,
             page,
         }): Parameters<GetPartitions>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         let query = page_query(page)?;
         request(
@@ -344,7 +324,7 @@ impl IggyService {
             topic_id,
             partitions_count,
         }): Parameters<CreatePartitions>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         request(
             self.client
@@ -369,7 +349,7 @@ impl IggyService {
             topic_id,
             partitions_count,
         }): Parameters<DeletePartitions>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         request(
             self.client
@@ -395,7 +375,7 @@ impl IggyService {
             partition_id,
             segments_count,
         }): Parameters<DeleteSegments>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         request(
             self.client
@@ -430,19 +410,23 @@ impl IggyService {
             count,
             auto_commit,
         }): Parameters<PollMessages>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         let offset = offset.unwrap_or(0);
         let count = count.unwrap_or(10);
         let strategy = match strategy.as_deref() {
+            None | Some("offset") => PollingStrategy::offset(offset),
             Some("first") => PollingStrategy::first(),
             Some("last") => PollingStrategy::last(),
             Some("next") => PollingStrategy::next(),
             Some("timestamp") => PollingStrategy::timestamp(IggyTimestamp::from(
                 timestamp.unwrap_or_else(|| IggyTimestamp::now().as_micros()),
             )),
-            // "offset", an unknown name and no name all poll by offset.
-            _ => PollingStrategy::offset(offset),
+            Some(unknown) => {
+                return Err(ToolError::invalid_argument(format!(
+                    "Unknown polling strategy '{unknown}'. Use one of 'offset', 'first', 'last', 'next' or 'timestamp'."
+                )));
+            }
         };
         let auto_commit = auto_commit.unwrap_or(false) || strategy.kind == PollingKind::Next;
         let commit = if auto_commit {
@@ -488,29 +472,26 @@ impl IggyService {
             messages_key,
             messages,
         }): Parameters<SendMessages>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
-        let partitioning = if let Some(partitioning) = partitioning {
-            match partitioning.as_str() {
-                "key" => {
-                    let key = messages_key.unwrap_or_default().as_bytes().to_vec();
-                    if key.is_empty() {
-                        return Err(ErrorData::invalid_request(
-                            "Messages key cannot be empty",
-                            None,
-                        ));
-                    }
-
-                    Partitioning::messages_key(&key).map_err(|error| {
-                        ErrorData::invalid_request(format!("Invalid messages key: {error}"), None)
-                    })?
+        let partitioning = match partitioning.as_deref() {
+            None | Some("balanced") => Partitioning::balanced(),
+            Some("key") => {
+                let key = messages_key.as_deref().unwrap_or_default();
+                if key.is_empty() {
+                    return Err(ToolError::invalid_argument("Messages key cannot be empty"));
                 }
-                "partition" => Partitioning::partition_id(partition_id.unwrap_or(0)),
-                // "balanced" and an unknown name.
-                _ => Partitioning::balanced(),
+
+                Partitioning::messages_key_str(key).map_err(|error| {
+                    ToolError::invalid_argument(format!("Invalid messages key: {error}"))
+                })?
             }
-        } else {
-            Partitioning::balanced()
+            Some("partition") => Partitioning::partition_id(partition_id.unwrap_or(0)),
+            Some(unknown) => {
+                return Err(ToolError::invalid_argument(format!(
+                    "Unknown partitioning '{unknown}'. Use one of 'balanced', 'key' or 'partition'."
+                )));
+            }
         };
 
         let mut messages = messages
@@ -522,10 +503,9 @@ impl IggyService {
                     .payload(message.payload.into())
                     .build()
                     .map_err(|error| {
-                        ErrorData::invalid_request(
-                            format!("messages[{index}] is invalid, so nothing was sent. {error}"),
-                            None,
-                        )
+                        ToolError::invalid_argument(format!(
+                            "messages[{index}] is invalid, so nothing was sent. {error}"
+                        ))
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -557,7 +537,7 @@ impl IggyService {
     pub async fn resolve_operation(
         &self,
         Parameters(RetainedOperation { operation_id }): Parameters<RetainedOperation>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_recovery()?;
         request(
             self.client
@@ -581,7 +561,7 @@ impl IggyService {
     pub async fn abandon_operation(
         &self,
         Parameters(RetainedOperation { operation_id }): Parameters<RetainedOperation>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_recovery()?;
         request(
             self.client
@@ -594,7 +574,7 @@ impl IggyService {
         description = "Get stats",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn get_stats(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn get_stats(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_stats().await)
     }
@@ -603,7 +583,7 @@ impl IggyService {
         description = "Get the Iggy client connection of this MCP server: client id, address, transport and consumer groups",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn get_me(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn get_me(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_me().await)
     }
@@ -615,7 +595,7 @@ impl IggyService {
     pub async fn get_client(
         &self,
         Parameters(GetClient { client_id }): Parameters<GetClient>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_client(client_id).await)
     }
@@ -624,7 +604,7 @@ impl IggyService {
         description = "Get clients",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn get_clients(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn get_clients(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(self.client.get_clients().await)
     }
@@ -636,15 +616,30 @@ impl IggyService {
     pub async fn snapshot(
         &self,
         Parameters(Snapshot { compression, types }): Parameters<Snapshot>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         self.permissions.ensure_admin()?;
-        let compression = compression.and_then(|c| c.parse().ok()).unwrap_or_default();
+        let compression = compression
+            .map(|compression| {
+                compression.parse().map_err(|error: String| {
+                    ToolError::invalid_argument(format!(
+                        "Failed to parse snapshot compression. {error}. Use one of 'stored', 'deflated', 'bzip2', 'zstd', 'lzma' or 'xz'."
+                    ))
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
         let mut types = types
             .into_iter()
             .flatten()
-            .filter_map(|t| t.parse().ok())
-            .collect::<Vec<_>>();
+            .map(|snapshot_type| {
+                snapshot_type.parse().map_err(|error: String| {
+                    ToolError::invalid_argument(format!(
+                        "Failed to parse snapshot type. {error}. Use any of 'filesystem_overview', 'process_list', 'resource_usage', 'test', 'server_logs', 'server_config' or 'all'."
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if types.is_empty() {
             types = SystemSnapshotType::all_snapshot_types();
         }
@@ -663,7 +658,7 @@ impl IggyService {
             topic_id,
             page,
         }): Parameters<GetConsumerGroups>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         let (stream_id, topic_id) = (&id(&stream_id)?, &id(&topic_id)?);
         read_list(page, |query| async move {
@@ -685,7 +680,7 @@ impl IggyService {
             topic_id,
             group_id,
         }): Parameters<GetConsumerGroup>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(
             self.client
@@ -710,7 +705,7 @@ impl IggyService {
             topic_id,
             name,
         }): Parameters<CreateConsumerGroup>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         request(
             self.client
@@ -735,7 +730,7 @@ impl IggyService {
             topic_id,
             group_id,
         }): Parameters<DeleteConsumerGroup>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         request(
             self.client
@@ -755,7 +750,7 @@ impl IggyService {
             topic_id,
             partition_id,
         }): Parameters<GetConsumerOffset>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(
             self.client
@@ -786,7 +781,7 @@ impl IggyService {
             partition_id,
             offset,
         }): Parameters<StoreConsumerOffset>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(
             self.client
@@ -817,7 +812,7 @@ impl IggyService {
             topic_id,
             partition_id,
         }): Parameters<DeleteConsumerOffset>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         request(
             self.client
@@ -835,7 +830,7 @@ impl IggyService {
         description = "Get personal access tokens. Requires the admin permission.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    pub async fn get_personal_access_tokens(&self) -> Result<CallToolResult, ErrorData> {
+    pub async fn get_personal_access_tokens(&self) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         self.permissions.ensure_admin()?;
         request(self.client.get_personal_access_tokens().await)
@@ -855,7 +850,7 @@ impl IggyService {
         Parameters(CreatePersonalAccessToken { name, expiry }): Parameters<
             CreatePersonalAccessToken,
         >,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         self.permissions.ensure_admin()?;
         let expiry = expiry
@@ -881,7 +876,7 @@ impl IggyService {
     pub async fn delete_personal_access_token(
         &self,
         Parameters(DeletePersonalAccessToken { name }): Parameters<DeletePersonalAccessToken>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         self.permissions.ensure_admin()?;
         request(self.client.delete_personal_access_token(&name).await)
@@ -894,7 +889,7 @@ impl IggyService {
     pub async fn get_users(
         &self,
         Parameters(page): Parameters<NamedPageParams>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         self.permissions.ensure_admin()?;
         read_list(page, |query| async move {
@@ -910,7 +905,7 @@ impl IggyService {
     pub async fn get_user(
         &self,
         Parameters(GetUser { user_id }): Parameters<GetUser>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_read()?;
         self.permissions.ensure_admin()?;
         request(self.client.get_user(&id(&user_id)?).await)
@@ -933,7 +928,7 @@ impl IggyService {
             active,
             permissions,
         }): Parameters<CreateUser>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_create()?;
         self.permissions.ensure_admin()?;
         let status = if active.unwrap_or(true) {
@@ -967,7 +962,7 @@ impl IggyService {
     pub async fn update_user(
         &self,
         Parameters(update): Parameters<UpdateUser>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_update()?;
         self.permissions.ensure_admin()?;
         let user_id = id(&update.user_id)?;
@@ -990,7 +985,7 @@ impl IggyService {
     pub async fn delete_user(
         &self,
         Parameters(DeleteUser { user_id }): Parameters<DeleteUser>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_delete()?;
         self.permissions.ensure_admin()?;
         request(self.client.delete_user(&id(&user_id)?).await)
@@ -1011,7 +1006,7 @@ impl IggyService {
             user_id,
             permissions,
         }): Parameters<UpdatePermissions>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_update()?;
         self.permissions.ensure_admin()?;
         let permissions = permissions.map(std::convert::Into::into);
@@ -1038,7 +1033,7 @@ impl IggyService {
             current_password,
             new_password,
         }): Parameters<ChangePassword>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResult, ToolError> {
         self.permissions.ensure_update()?;
         self.permissions.ensure_admin()?;
         request(
@@ -1061,23 +1056,6 @@ impl ServerHandler for IggyService {
     }
 }
 
-impl From<&IggyError> for Outcome {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "IggyError has hundreds of variants, and each one not named here is a plain failure"
-    )]
-    fn from(error: &IggyError) -> Self {
-        match error {
-            IggyError::OperationUncertain(_)
-            | IggyError::FetchProgressUncertain(_)
-            | IggyError::TransientNotCommitted
-            | IggyError::RequestTooOld => Self::Uncertain,
-            IggyError::LaneBlocked(_) | IggyError::PartitionLaneBlocked(_, _) => Self::Blocked,
-            _ => Self::Failed,
-        }
-    }
-}
-
 impl From<UpdateStream> for StreamUpdateOptions {
     fn from(update: UpdateStream) -> Self {
         let (reset, raw_reset) = split_reset(update.reset);
@@ -1091,7 +1069,7 @@ impl From<UpdateStream> for StreamUpdateOptions {
 }
 
 impl TryFrom<CreateTopic> for TopicCreateOptions {
-    type Error = ErrorData;
+    type Error = ToolError;
 
     fn try_from(create: CreateTopic) -> Result<Self, Self::Error> {
         let compression_algorithm = create
@@ -1122,7 +1100,7 @@ impl TryFrom<CreateTopic> for TopicCreateOptions {
 }
 
 impl TryFrom<UpdateTopic> for TopicUpdateOptions {
-    type Error = ErrorData;
+    type Error = ToolError;
 
     fn try_from(update: UpdateTopic) -> Result<Self, Self::Error> {
         let (reset, raw_reset) = split_reset(update.reset);
@@ -1187,23 +1165,18 @@ fn split_reset(names: Vec<String>) -> (BTreeSet<OptionKey>, BTreeSet<String>) {
     (known, newer)
 }
 
-fn parsed<T: FromStr>(value: &str, what: &str) -> Result<T, ErrorData>
+fn parsed<T: FromStr>(value: &str, what: &str) -> Result<T, ToolError>
 where
     T::Err: Display,
 {
     value.parse().map_err(|error: T::Err| {
-        let message = format!("Failed to parse {what}. {error}");
-        error!(message);
-        ErrorData::invalid_request(message, None)
+        ToolError::invalid_argument(format!("Failed to parse {what}. {error}"))
     })
 }
 
-fn id(id: &str) -> Result<Identifier, ErrorData> {
-    Identifier::from_str_value(id).map_err(|e| {
-        let message = format!("Failed to parse identifier. {e}");
-        error!(message);
-        ErrorData::invalid_request(message, None)
-    })
+fn id(id: &str) -> Result<Identifier, ToolError> {
+    Identifier::from_str_value(id)
+        .map_err(|e| ToolError::invalid_argument(format!("Failed to parse identifier. {e}")))
 }
 
 /// What a list tool of named entities reads for its page parameters.
@@ -1217,7 +1190,7 @@ enum ListRead {
 }
 
 impl TryFrom<NamedPageParams> for ListRead {
-    type Error = ErrorData;
+    type Error = ToolError;
 
     fn try_from(params: NamedPageParams) -> Result<Self, Self::Error> {
         let selects_page = params.page.limit.is_some() || params.page.cursor.is_some();
@@ -1238,7 +1211,7 @@ impl TryFrom<NamedPageParams> for ListRead {
 async fn read_list<T: Serialize, Fut>(
     params: NamedPageParams,
     mut read_page: impl FnMut(NamedPageQuery) -> Fut,
-) -> Result<CallToolResult, ErrorData>
+) -> Result<CallToolResult, ToolError>
 where
     Fut: Future<Output = Result<Page<T>, IggyError>>,
 {
@@ -1250,7 +1223,7 @@ where
 
 /// The page query of the page parameters. A missing parameter keeps its
 /// default.
-fn page_query(page: PageParams) -> Result<PageQuery, ErrorData> {
+fn page_query(page: PageParams) -> Result<PageQuery, ToolError> {
     let PageParams {
         limit,
         cursor,
@@ -1268,64 +1241,16 @@ fn page_query(page: PageParams) -> Result<PageQuery, ErrorData> {
     })
 }
 
-fn request(result: Result<impl Sized + Serialize, IggyError>) -> Result<CallToolResult, ErrorData> {
-    let result = result.map_err(|error| {
-        let message = recovery(&error).map_or_else(
-            || format!("There was an error when invoking the method. {error}"),
-            |recovery| format!("There was an error when invoking the method. {error}. {recovery}"),
-        );
-        let data = serde_json::to_value(ToolErrorData {
-            outcome: Outcome::from(&error),
-            operation_id: error
-                .operation_id()
-                .map(|operation_id| operation_id.to_string()),
-        })
-        .ok();
-        error!(message);
-        ErrorData::invalid_request(message, data)
-    })?;
-
-    let content = ContentBlock::json(result).map_err(|error| {
-        let message = format!("Failed to serialize result. {error}");
-        error!(message);
-        ErrorData::internal_error(message, None)
-    })?;
-
+fn request(result: Result<impl Sized + Serialize, IggyError>) -> Result<CallToolResult, ToolError> {
+    // A result that does not serialize is a fault of this server, and the Iggy
+    // call already succeeded, so it is not reported as a failed call.
+    let content = ContentBlock::json(result?).map_err(ToolError::Internal)?;
     Ok(CallToolResult::success(vec![content]))
 }
 
-/// What an agent has to do before it retries a call that ended with `error`.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "IggyError has hundreds of variants, and only the named ones need a recovery step"
-)]
-fn recovery(error: &IggyError) -> Option<String> {
-    match error {
-        IggyError::OperationUncertain(operation_id) => Some(format!(
-            "The write may or may not have been applied. Call resolve_operation with operation_id {operation_id} to settle it before retrying."
-        )),
-        IggyError::FetchProgressUncertain(operation_id) => Some(format!(
-            "The poll may or may not have stored the consumer offset. Call abandon_operation with operation_id {operation_id} before polling this partition again."
-        )),
-        IggyError::TransientNotCommitted | IggyError::RequestTooOld => Some(
-            "The call may or may not have been applied. Read the state it changes before retrying."
-                .to_owned(),
-        ),
-        IggyError::LaneBlocked(operation_id) | IggyError::PartitionLaneBlocked(_, operation_id) => {
-            Some(format!(
-                "This call was not sent. Settle operation {operation_id} with resolve_operation or abandon_operation first."
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn operation_id_value(value: &str) -> Result<u64, ErrorData> {
+fn operation_id_value(value: &str) -> Result<u64, ToolError> {
     value.parse().map_err(|_| {
-        ErrorData::invalid_request(
-            "operation_id must be an unsigned 64-bit decimal string",
-            None,
-        )
+        ToolError::invalid_argument("operation_id must be an unsigned 64-bit decimal string")
     })
 }
 
@@ -1334,67 +1259,6 @@ mod tests {
     use super::*;
     use iggy::prelude::PageOrder;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn given_uncertain_or_blocked_writes_when_reporting_errors_should_preserve_exact_operation_ids()
-    {
-        for error in [
-            IggyError::OperationUncertain(u64::MAX),
-            IggyError::LaneBlocked(u64::MAX),
-        ] {
-            let result = request(Err::<(), _>(error)).unwrap_err();
-            let data = result.data.unwrap();
-            let operation = data["operation_id"].as_str().unwrap();
-            assert_eq!(operation_id_value(operation).unwrap(), u64::MAX);
-        }
-    }
-
-    #[test]
-    fn given_write_errors_when_reporting_should_say_whether_the_write_may_have_applied() {
-        for (error, outcome, guidance) in [
-            (
-                IggyError::OperationUncertain(7),
-                "uncertain",
-                "may or may not have been applied",
-            ),
-            (
-                IggyError::FetchProgressUncertain(7),
-                "uncertain",
-                "abandon_operation",
-            ),
-            (
-                IggyError::TransientNotCommitted,
-                "uncertain",
-                "may or may not have been applied",
-            ),
-            (
-                IggyError::RequestTooOld,
-                "uncertain",
-                "may or may not have been applied",
-            ),
-            (IggyError::LaneBlocked(7), "blocked", "was not sent"),
-            (
-                IggyError::PartitionLaneBlocked(0, 7),
-                "blocked",
-                "was not sent",
-            ),
-            (IggyError::InvalidCommand, "failed", "There was an error"),
-        ] {
-            let reported = request(Err::<(), _>(error)).unwrap_err();
-
-            assert_eq!(
-                reported.data.as_ref().map(|data| data["outcome"].clone()),
-                Some(serde_json::Value::from(outcome)),
-                "{}",
-                reported.message
-            );
-            assert!(
-                reported.message.contains(guidance),
-                "{} must say {guidance}",
-                reported.message
-            );
-        }
-    }
 
     #[test]
     fn given_tools_when_listing_should_carry_expected_annotations() {

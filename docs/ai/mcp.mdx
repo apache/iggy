@@ -194,6 +194,32 @@ Each tool carries MCP tool annotations, so a client can tell what a call does be
 - `create_personal_access_token` is not idempotent. A second call with the same name returns "already exists" only while the first token exists. After the token expires and the server removes it, a repeated call mints a different token with a fresh lifetime.
 - `resolve_operation` and `abandon_operation` are not idempotent. An `operation_id` is valid only in the `iggy-mcp` process that returned it. After a restart, the process numbers its operations from 1 again, so an old `operation_id` can name a different write. A repeated resolve can then replay that write, and a repeated abandon can drop its recovery state.
 
+## Tool errors
+
+A failed call returns a tool result with `isError: true`, so the client gives the error to the model, and the model can correct the call. The result holds the error in `structuredContent` and the same JSON as text in `content`:
+
+```json
+{
+  "code": "operation_uncertain",
+  "id": 14006,
+  "message": "Operation 7 has an unknown outcome",
+  "outcome": "uncertain",
+  "operation_id": "7",
+  "recovery": "The write may or may not have been applied. Call resolve_operation with operation_id 7 to settle it before retrying."
+}
+```
+
+- `code` names the error, so a client can match on it instead of `message`. A refused call has `invalid_argument` or `permission_denied`. A failed Iggy call has the name of the Iggy error in snake case, for example `stream_id_not_found`.
+- `id` is the numeric code of the Iggy error, the same number as `id` in an error response of the HTTP API. Only `id` and `code` match that response, which names its text field `reason`. A refused call has no `id`.
+- `message` describes the error. A message over 4096 bytes is cut and ends with `...`.
+- `outcome` is `failed`, `uncertain` or `blocked`. `failed` means this call applied nothing. `uncertain` means the call was sent and may or may not have been applied. `blocked` means the call was not sent, because an earlier operation with an unknown outcome holds its lane.
+- `operation_id` names the operation to settle with `resolve_operation` or `abandon_operation`. It is a decimal string, so keep it exactly as returned. A `failed` result can also carry an `operation_id` when the operation is no longer retained. The outcome of the original call is then unknown, unless an earlier `resolve_operation` call for it succeeded, so read the state it changes before a retry.
+- `recovery` says what to do before a retry. It is present for `uncertain` and `blocked` errors, and for a `failed` error whose operation is no longer retained.
+
+Arguments that do not match the input schema of the tool, such as a missing required argument, return a tool result with `isError: true` that holds only a text message in `content`, without `structuredContent`. An unknown tool and a fault of the MCP server return a JSON-RPC error.
+
+An unknown `strategy` of `poll_messages`, `partitioning` of `send_messages`, or `compression` or type of `snapshot` returns an `invalid_argument` error.
+
 ## Resource options
 
 Create and update tools use the current resource option contract. Updates change only supplied fields and reset keys. Stream keys are create-only and never returned. Topic compression and storage policies cannot change after creation. Tool schemas describe the accepted fields.
