@@ -43,7 +43,9 @@ const REFUSED: &str = "partition copies that boot cannot serve as they are";
 /// Damage to one stopped copy and the diagnosis preflight must give.
 type Damage = (&'static str, fn(&Path), &'static [&'static str]);
 
-const DAMAGES: [Damage; 7] = [
+const DAMAGES: [Damage; 9] = [
+    ("history", corrupt_history, &["cannot read history.pending"]),
+    ("receipt", corrupt_receipts, &["receipt checkpoint"]),
     ("install", interrupt_install, &[".install-backup"]),
     ("missing", remove_copy, &["needs history from a peer"]),
     (
@@ -73,7 +75,7 @@ const DAMAGES: [Damage; 7] = [
     (
         "link",
         link_out_of_the_data,
-        &["does not read without following a link"],
+        &["unexpected symbolic link at"],
     ),
 ];
 
@@ -233,22 +235,21 @@ async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_distingu
             )
             .expect("run the preflight");
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        let repairable = matches!(
-            label,
-            "message" | "frontier" | "position" | "missing" | "install"
-        );
-        let report = if repairable {
-            String::from_utf8_lossy(&refused.stdout)
-        } else {
-            stderr.clone()
+        let expected = match label {
+            "message" | "missing" | "frontier" | "receipt" => "Awaiting history: 1.",
+            "position" | "install" => "Repairable by boot: 1.",
+            _ => REFUSED,
         };
-        if refused.status.success() != repairable
-            || !report.contains(if repairable {
-                "Rebuildable by boot: 1"
-            } else {
-                REFUSED
-            })
+        let report = if expected == REFUSED {
+            stderr.clone()
+        } else {
+            String::from_utf8_lossy(&refused.stdout)
+        };
+        if refused.status.success() != (expected != REFUSED)
+            || !report.contains(expected)
             || !refusals.iter().any(|refusal| report.contains(refusal))
+            || (label == "position" && !report.contains("emptied"))
+            || (label == "link" && !report.contains("/escape"))
         {
             failures.push(format!("{label}: {report} {stderr}"));
         }
@@ -280,7 +281,8 @@ async fn boot_inspected_copy(harness: &mut TestHarness, slot: usize, label: &str
         .await
         .expect("start the stopped history");
     let outcome = match label {
-        "message" => "quarantined the refused segment files",
+        "history" => "unreadable history mark",
+        "message" | "receipt" => "quarantined the refused segment files",
         "frontier" | "missing" => "partition state transfer installed",
         "superblock" => "recovery refused this partition",
         "position" => "recovered offsets ahead of partition data",
@@ -289,6 +291,13 @@ async fn boot_inspected_copy(harness: &mut TestHarness, slot: usize, label: &str
         _ => panic!("missing boot expectation for {label}"),
     };
     await_output(harness, slot, &earlier, outcome).await;
+    if label == "position" {
+        assert!(
+            !partition_directory(&harness.node(slot).data_path())
+                .join("offsets/emptied")
+                .exists()
+        );
+    }
     if label == "install" {
         assert!(
             !partition_directory(&harness.node(slot).data_path())
@@ -309,6 +318,34 @@ async fn boot_inspected_copy(harness: &mut TestHarness, slot: usize, label: &str
         )
         .expect("preserve the boot outcome");
         fs::rename(base, path).expect("put the original disk back");
+    }
+}
+
+fn corrupt_history(partition: &Path) {
+    let directory = partition
+        .ancestors()
+        .find(|ancestor| ancestor.join("partition-initialization").is_dir())
+        .expect("data root");
+    fs::write(
+        directory.join("partition-initialization/0/history.pending"),
+        b"bad",
+    )
+    .expect("corrupt the history mark");
+}
+
+fn corrupt_receipts(partition: &Path) {
+    let wal = wal_directory(partition);
+    let mut found = false;
+    for entry in fs::read_dir(&wal).expect("prepare WAL") {
+        let path = entry.expect("WAL entry").path();
+        if path.extension().is_some_and(|ext| ext == "checkpoint") {
+            fs::write(path, b"bad").expect("damage the checkpoint");
+            found = true;
+        }
+    }
+    if !found {
+        fs::write(wal.join("receipts-0.checkpoint"), b"bad")
+            .expect("damage the installed checkpoint");
     }
 }
 
@@ -423,6 +460,8 @@ fn rot_superblock(partition: &Path) {
 /// A bare offset record, as builds before the checksum wrote it.
 fn store_position_past_the_data(partition: &Path) {
     let consumers = partition.join("offsets").join("consumers");
+    let _copied = fs::copy(consumers.join("1"), partition.join("offsets/emptied"))
+        .expect("stale emptied marker");
     fs::write(consumers.join("2"), 1_000_000u64.to_le_bytes()).expect("store a position");
 }
 

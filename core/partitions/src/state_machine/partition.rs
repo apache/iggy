@@ -239,15 +239,6 @@ where
         })
     }
 
-    /// Check a replicated command before journaling it. Ownership is not
-    /// checked here: a replica that does not own a kind its peers own is
-    /// misconfigured, which the apply turns into a stop instead of a stall.
-    pub(crate) fn check_replicated_command(body: &[u8]) -> Result<(), IggyError> {
-        MachineCommand::decode(body)
-            .map(|_| ())
-            .map_err(|_| IggyError::InvalidCommand)
-    }
-
     /// Whether the committed command at `header` is held and well formed, so
     /// its apply at publication cannot fail on missing bytes.
     pub(crate) fn committed_command_is_held(&self, header: &PrepareHeader) -> bool {

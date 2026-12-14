@@ -112,6 +112,22 @@ pub enum ServerError {
         /// How the operation retired the disk.
         reason: &'static str,
     },
+    /// The placement was pruned, but the original admission records the release.
+    #[error(
+        "local storage preflight at {path} found disk {disk} in replica slot {node}, retired at metadata op {retired_at}, admitted by operation {admission_id}. Keep this disk offline and admit a new empty disk or follow the lost voter retirement procedure"
+    )]
+    StoragePreflightReleasedAdmission {
+        /// The local data directory.
+        path: PathBuf,
+        /// The replica slot under inspection.
+        node: u8,
+        /// The incarnation read from the local disk.
+        disk: iggy_common::StorageIncarnation,
+        /// The committed metadata position that released this admission.
+        retired_at: u64,
+        /// The identifier for looking up the original admission.
+        admission_id: u64,
+    },
     /// Partition copies assigned to the local replica that boot cannot serve as they are.
     #[error("local storage preflight refused {refusals}")]
     StoragePreflightPartitions {
@@ -1156,9 +1172,28 @@ pub(crate) enum RefusalReason {
     /// The disk initialized the copy, and its directory is gone.
     #[error("the expected partition directory is missing")]
     MissingCopy,
-    /// The directory holds a link, or an entry the inspection cannot read.
-    #[error("its directory does not read without following a link: {0}")]
+    #[error(
+        "its directory holds deleted incarnation {found}, and incarnation {required} needs its history"
+    )]
+    DeletedIncarnation { found: u64, required: u64 },
+    #[error("cannot read history.pending")]
+    HistoryRecord(#[source] Box<ServerError>),
+    #[error("history.pending records that this copy has not established its history")]
+    HistoryPending,
+    #[error("materialization.missing requires replacement of the local files")]
+    MaterializationMissing,
+    #[error("cannot read materialization.missing: {0}")]
+    MaterializationRecord(io::Error),
+    #[error("the prepare WAL has no certificate covering log view {required}")]
+    UncertifiedHistory { required: u32 },
+    #[error("unexpected symbolic link at {0}")]
+    SymbolicLink(PathBuf),
+    #[error("unexpected special file at {0}")]
+    SpecialFile(PathBuf),
+    #[error("cannot inspect its storage layout: {0}")]
     Layout(io::Error),
+    #[error(transparent)]
+    Replay(partitions::inspection::ReplayError),
     /// An interrupted install cannot be rolled back to its backup.
     #[error("its interrupted install does not roll back: {0}")]
     InstallBackup(io::Error),

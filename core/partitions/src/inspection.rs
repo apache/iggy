@@ -16,22 +16,24 @@
 // under the License.
 
 use crate::PartitionsConfig;
+use crate::iggy_partition::{ReplicatedOperation, checked_batch_last_offset};
 use crate::install_backup::BACKUP;
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
     load_group_offsets_with_storage,
 };
-use crate::offset_storage::EMPTIED_MARKER_FILE;
+use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
 use crate::segment_chain::SegmentRecord;
 use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
 use crate::state_machine::{CommandKind, MachineCommand, RegistrationError, StateMachines};
-use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{ConsumerKind, IggyError};
+use iggy_common::{ConsumerKind, IggyError, TopicRuntimeOptions};
 use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
 use journal::durable_storage::DurableStorage;
+use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
+use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -132,20 +134,60 @@ pub fn unowned_commands(
         .collect()
 }
 
-/// One past the last offset of the batches the recovered prepares carry.
-#[must_use]
-pub fn prepared_data_end(prepares: &[Message<PrepareHeader>]) -> Option<u64> {
-    prepares
-        .iter()
-        .filter(|prepare| prepare.header().operation == Operation::SendMessages)
-        .filter_map(|prepare| BatchHeader::decode(prepare.body()).ok())
-        .filter(|batch| batch.message_count > 0)
-        .map(|batch| {
-            batch
-                .base_offset
-                .saturating_add(u64::from(batch.message_count))
-        })
-        .max()
+/// A prepare that the partition cannot replay after reopening the WAL.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot replay {operation:?} at op {op}: {source}")]
+pub struct ReplayError {
+    /// The prepare's operation number.
+    pub op: u64,
+    /// The command attached to the prepare.
+    pub operation: Operation,
+    /// The validation failure that prevents replay.
+    #[source]
+    pub source: IggyError,
+}
+
+/// Check each prepare boot would replay and return the exclusive end of the data.
+///
+/// # Errors
+/// Returns the first invalid prepare. Boot retains the checkpoint prepare without replaying it.
+pub fn prepared_data_end(
+    prepares: &[Message<PrepareHeader>],
+    namespace: IggyNamespace,
+    created_revision: u64,
+    checkpoint: u64,
+    runtime: TopicRuntimeOptions,
+    linked: bool,
+) -> Result<Option<u64>, ReplayError> {
+    let mut end = None;
+    for prepare in prepares {
+        let header = prepare.header();
+        if header.op == checkpoint {
+            continue;
+        }
+        let refusal = |source| ReplayError {
+            op: header.op,
+            operation: header.operation,
+            source,
+        };
+        if header.group != namespace.inner() || header.partition_incarnation != created_revision {
+            return Err(refusal(IggyError::HistoryUnavailable));
+        }
+        if matches!(
+            ReplicatedOperation::try_from(prepare).map_err(refusal)?,
+            ReplicatedOperation::Send
+        ) {
+            let batch = decode_prepare_batch(prepare.as_slice()).map_err(refusal)?;
+            if (batch.placement.is_some() && !runtime.keeps_long_term_log())
+                || batch.linked.is_some() != linked
+            {
+                return Err(refusal(IggyError::CannotAppendMessage));
+            }
+            let last = checked_batch_last_offset(&batch.header).map_err(refusal)?;
+            end = end.max(Some(last.saturating_add(1)));
+        }
+    }
+    Ok(end)
 }
 
 /// HEAD the objects of every segment in `segments` under `prefix` and
@@ -186,8 +228,8 @@ pub async fn verify_remote_segments<S: ObjectStore>(
 ///
 /// # Errors
 /// Returns the loader's error for a directory or a record that cannot be read.
-pub async fn inspect_offsets<S: DurableStorage>(
-    storage: &S,
+pub async fn inspect_offsets(
+    storage: &ReadOnlyStorage,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
 ) -> Result<OffsetsInspection, IggyError> {
@@ -197,9 +239,11 @@ pub async fn inspect_offsets<S: DurableStorage>(
         namespace.partition_id(),
     );
     let mut inspection = OffsetsInspection::default();
+    let mut has_stranded = false;
     let consumers = config.get_consumer_offsets_path(stream_id, topic_id, partition_id);
     if present(storage, &consumers).await? {
         let recovered = load_consumer_offsets_with_storage(storage, &consumers).await?;
+        has_stranded |= !recovered.stranded_ids.is_empty();
         inspection
             .positions
             .extend(recovered.entries.iter().map(|offset| StoredPosition {
@@ -212,6 +256,7 @@ pub async fn inspect_offsets<S: DurableStorage>(
     if present(storage, &groups).await? {
         let recovered =
             load_group_offsets_with_storage(storage, &groups, ConsumerKind::ConsumerGroup).await?;
+        has_stranded |= !recovered.stranded_ids.is_empty();
         inspection
             .positions
             .extend(recovered.entries.iter().map(|(_, offset)| StoredPosition {
@@ -222,17 +267,24 @@ pub async fn inspect_offsets<S: DurableStorage>(
     }
     let external = config.get_external_group_offsets_path(stream_id, topic_id, partition_id);
     if present(storage, &external).await? {
-        inspection.external_groups =
+        let recovered =
             load_group_offsets_with_storage(storage, &external, ConsumerKind::ExternalGroup)
-                .await?
-                .entries
-                .len();
+                .await?;
+        has_stranded |= !recovered.stranded_ids.is_empty();
+        inspection.external_groups = recovered.entries.len();
     }
     let marker = format!(
         "{}/{EMPTIED_MARKER_FILE}",
         config.get_offsets_path(stream_id, topic_id, partition_id)
     );
-    inspection.emptied_op = load_emptied_marker_with_storage(storage, &marker).await?;
+    let emptied_op = load_emptied_marker_with_storage(storage, &marker).await?;
+    if emptied_op != 0
+        && (has_stranded || !inspection.positions.is_empty() || inspection.external_groups != 0)
+    {
+        persist_emptied_marker_with_storage(storage, &marker, 0).await?;
+    } else {
+        inspection.emptied_op = emptied_op;
+    }
     Ok(inspection)
 }
 

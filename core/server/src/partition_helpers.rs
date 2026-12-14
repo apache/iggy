@@ -1833,38 +1833,43 @@ async fn recover_prepare_wal(
     Ok((persistence, prepares))
 }
 
+/// Boot can quarantine a replica with missing or malformed WAL history.
+/// A filesystem error leaves the files in place for another attempt.
+#[must_use]
+pub const fn prepare_history_missing(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound
+    )
+}
+
 /// The error of the prepare WAL in `wal_directory` that failed with
 /// `source`: a refusal of the recovery when the WAL holds bad or missing
 /// data, an I/O error otherwise.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "io::ErrorKind is non-exhaustive, and every kind not named here is an I/O failure of the prepare WAL"
-)]
 fn prepare_wal_error(
     partition_dir: &str,
     namespace: IggyNamespace,
     wal_directory: &Path,
     source: std::io::Error,
 ) -> ServerError {
-    match source.kind() {
-        std::io::ErrorKind::InvalidData
-        | std::io::ErrorKind::UnexpectedEof
-        | std::io::ErrorKind::NotFound => {
-            ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
-                dir: PathBuf::from(partition_dir),
-                stream_id: namespace.stream_id(),
-                topic_id: namespace.topic_id(),
-                partition_id: namespace.partition_id(),
-                reason: PartitionRecoveryRefusal::PrepareWal {
-                    directory: wal_directory.to_path_buf(),
-                    source,
-                },
-            })
-        }
-        _ => ServerError::PartitionPrepareWalIo {
+    if prepare_history_missing(source.kind()) {
+        ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
+            dir: PathBuf::from(partition_dir),
+            stream_id: namespace.stream_id(),
+            topic_id: namespace.topic_id(),
+            partition_id: namespace.partition_id(),
+            reason: PartitionRecoveryRefusal::PrepareWal {
+                directory: wal_directory.to_path_buf(),
+                source,
+            },
+        })
+    } else {
+        ServerError::PartitionPrepareWalIo {
             dir: wal_directory.to_path_buf(),
             source,
-        },
+        }
     }
 }
 
@@ -2842,7 +2847,7 @@ async fn mark_history_pending(
 }
 
 /// Whether a lost build marked this incarnation's copy and the mark stands.
-async fn history_record_pending(
+pub async fn history_record_pending(
     config: &ServerConfig,
     namespace: IggyNamespace,
     created_revision: u64,

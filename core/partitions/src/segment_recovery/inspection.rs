@@ -18,7 +18,7 @@
 use super::file_scanner::FileScanner;
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
-    ScanScratch, SegmentFiles, SegmentLoad, SweptDirectory, batch_verifies,
+    ScanScratch, SegmentFiles, SegmentLoad, SweptDirectory, WalkedBatches, batch_verifies,
     ensure_contiguous_chain, file_len, header_at, open_messages_file, plan_local_segment,
     read_partition_chain, remote_segments, sweep_scratch_files_and_collect_offsets, tiered_prefix,
 };
@@ -162,12 +162,6 @@ pub enum SegmentInspectionError {
         /// The last offset boot plans.
         planned_end: u64,
     },
-}
-
-#[derive(Default)]
-struct WalkedBatches {
-    batches: u64,
-    messages: u64,
 }
 
 /// Run boot's segment recovery for the partition in `partition_path` up to the
@@ -318,17 +312,12 @@ async fn inspect_planned_segment(
     inspection
         .verified_prefixes
         .push((PathBuf::from(&plan.messages_path), served));
-    if segment.holds_placed {
-        // Boot walks a placed segment from its first byte and verifies every batch.
-        inspection.messages += segment
-            .end_offset
-            .saturating_add(1)
-            .saturating_sub(start_offset);
-    } else {
-        let walked = verify_batches(identity, plan, scratch).await?;
-        inspection.batches += walked.batches;
-        inspection.messages += walked.messages;
-    }
+    let walked = match plan.verified {
+        Some(verified) => verified,
+        None => verify_batches(identity, plan, scratch).await?,
+    };
+    inspection.batches += walked.batches;
+    inspection.messages += walked.messages;
     inspection.next_offset = Some(segment.end_offset.saturating_add(1));
     Ok(())
 }
@@ -390,9 +379,8 @@ async fn verify_batches(
                 .saturating_add(u64::from(header.message_count) - 1);
             last_offset = Some(last);
             expected_offset = Some(last.saturating_add(1));
-            walked.messages += u64::from(header.message_count);
         }
-        walked.batches += 1;
+        walked.record(header.message_count);
         position = extent;
         if scanner.take_refilled() {
             yield_to_reactor().await;

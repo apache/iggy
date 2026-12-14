@@ -146,9 +146,11 @@ Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a s
 
 Starting with server 0.10.1-edge.5 on replica wire revision 17, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
 
-The report lists unproven WAL operations, deferred or fenced copies, and copies that boot can repair or rebuild from peers. Inspect a peer before relying on it for history. Boot can clamp or remove a consumer offset beyond the recovered frontier.
+Preflight can only prove the assignments in the local committed metadata. The last prepare can describe a new or moved copy without showing whether the cluster committed the change. Compare the reported unproven operations and possible uninspected namespaces with the inventory taken before the stop. A successful local scan does not establish that every voter can recover.
 
-A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root may be a link to another volume. Keep partition directories and their contents free of symbolic links.
+`Repairable by boot` lists changes the node can make locally, such as removing a stale offset marker or clamping a consumer offset beyond the recovered end. `Awaiting history` names a copy that needs a peer. Confirm that another copy has trusted history before restarting. If every replica needs a donor, waiting for state transfer cannot recover the partition.
+
+A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root may be a link to another volume. Preflight accepts hard links between log files. It refuses symbolic links and special files inside partition directories.
 
 Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
 

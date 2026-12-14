@@ -17,10 +17,11 @@
 
 use super::*;
 use crate::PartitionPathLayout;
-use crate::iggy_partition::tests::test_partition_with_replicas;
+use crate::iggy_partition::tests::{build_segment_record, test_partition_with_replicas};
 use crate::offset_storage::persist_offset_with_storage;
 use crate::state_machine::MACHINE_COMMAND_HEADER_SIZE;
 use iggy_binary_protocol::Command;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_common::IggyByteSize;
 use journal::durable_storage::DiskStorage;
 use journal::read_only_storage::{PlannedChange, ReadOnlyStorage};
@@ -121,6 +122,138 @@ async fn given_stored_and_torn_offsets_when_inspecting_should_load_them_as_boot_
         storage.planned_changes()
     );
     assert_eq!(every_file(directory.path()), before);
+}
+
+#[compio::test]
+async fn given_an_emptied_marker_when_a_stored_offset_survives_should_plan_its_removal_only_in_the_overlay()
+ {
+    let directory = tempdir().expect("temporary directory");
+    let config = partitions_config(directory.path());
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let path = config.get_offsets_path(1, 1, 0);
+    let marker = format!("{path}/{EMPTIED_MARKER_FILE}");
+    std::fs::create_dir_all(&path).expect("offsets");
+    persist_emptied_marker_with_storage(&DiskStorage, &marker, 71)
+        .await
+        .expect("marker");
+    let empty_storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
+    let empty = inspect_offsets(&empty_storage, &config, namespace)
+        .await
+        .expect("empty");
+    assert_eq!(empty.emptied_op, 71);
+    assert_eq!(empty_storage.planned_changes(), Vec::<PlannedChange>::new());
+
+    let groups = config.get_consumer_group_offsets_path(1, 1, 0);
+    std::fs::create_dir_all(&groups).expect("groups");
+    persist_offset_with_storage(&DiskStorage, &format!("{groups}/2"), 13, true)
+        .await
+        .expect("group");
+    let before = every_file(directory.path());
+    let storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
+    let recovered = inspect_offsets(&storage, &config, namespace)
+        .await
+        .expect("recovered");
+    assert_eq!(recovered.emptied_op, 0);
+    assert!(storage.planned_changes().contains(&PlannedChange::Remove {
+        path: PathBuf::from(marker)
+    }));
+    assert_eq!(every_file(directory.path()), before);
+}
+
+#[test]
+fn given_recovered_prepares_when_inspecting_should_follow_replay_and_skip_the_checkpoint() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let first = prepare(Operation::SendMessages, 4, &[1]);
+    let valid = prepare(
+        Operation::SendMessages,
+        5,
+        &build_segment_record(namespace, 13),
+    );
+    let roll = prepare(Operation::RollSegment, 6, &[]);
+    let end = prepared_data_end(
+        &[first, valid, roll],
+        namespace,
+        7,
+        4,
+        TopicRuntimeOptions::default(),
+        false,
+    )
+    .expect("replay");
+    assert_eq!(end, Some(14));
+}
+
+#[test]
+fn given_invalid_partition_prepares_when_inspecting_should_report_the_operation_that_failed() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for operation in [
+        Operation::CreateStream,
+        Operation::RollSegment,
+        Operation::InstallConsumerGroupOwner,
+        Operation::RetireConsumerGroupOwners,
+        Operation::TransitionPartitionHistory,
+        Operation::StateMachineCommand,
+        Operation::RetireSession,
+        Operation::StoreConsumerOffset,
+        Operation::DeleteConsumerOffset,
+        Operation::SendMessages,
+    ] {
+        let record = prepare(operation, 9, &[1]);
+        let error = prepared_data_end(
+            &[record],
+            namespace,
+            7,
+            8,
+            TopicRuntimeOptions::default(),
+            false,
+        )
+        .expect_err("malformed prepare");
+        assert_eq!((error.op, error.operation), (9, operation));
+    }
+}
+
+#[test]
+fn given_an_unusable_send_when_inspecting_should_reject_its_body_or_incarnation() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut body = build_segment_record(namespace, 17);
+    let validate = |input: &[u8], revision: u64| {
+        prepared_data_end(
+            &[prepare(Operation::SendMessages, 9, input)],
+            namespace,
+            revision,
+            8,
+            TopicRuntimeOptions::default(),
+            false,
+        )
+    };
+    assert!(matches!(
+        validate(&body, 6),
+        Err(ReplayError {
+            source: IggyError::HistoryUnavailable,
+            ..
+        })
+    ));
+    let mut header = BatchHeader::decode(&body[..BATCH_HEADER_SIZE]).expect("batch");
+    header.message_count = 0;
+    header.batch_checksum = header.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
+    header.encode_into(&mut body[..BATCH_HEADER_SIZE]);
+    assert!(validate(&body, 7).is_err());
+    let mut damaged = build_segment_record(namespace, 18);
+    *damaged.last_mut().expect("payload") ^= 1;
+    assert!(validate(&damaged, 7).is_err());
+}
+
+fn prepare(operation: Operation, op: u64, body: &[u8]) -> Message<PrepareHeader> {
+    let length = size_of::<PrepareHeader>() + body.len();
+    let mut message = Message::<PrepareHeader>::new(length);
+    message.as_mut_slice()[size_of::<PrepareHeader>()..].copy_from_slice(body);
+    message.transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = operation;
+        header.group = IggyNamespace::new(1, 1, 0).inner();
+        header.partition_incarnation = 7;
+        header.op = op;
+        header.size = u32::try_from(length).expect("small prepare");
+    })
 }
 
 fn partitions_config(root: &Path) -> PartitionsConfig {

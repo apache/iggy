@@ -325,7 +325,7 @@ The server disruption budget sets [`minAvailable`](https://kubernetes.io/docs/ta
    iggy_primary members
    ```
 
-3. Open maintenance for voter 2. Copy the operation ID from `maintain`. Immediately before deleting `iggy-2`, require a [live safe-to-stop assessment](/docs/sdk/cluster-placement#stop-a-node). Stop on a blocker, stale evidence or another unavailable voter.
+3. Open maintenance for voter 2. Copy the operation ID from `maintain`. Immediately before deleting `iggy-2`, require a [live safe-to-stop assessment](/docs/sdk/cluster-placement#stop-a-node). If the scan is pending or evidence is stale, leave the Pod running and read the status again. A new primary needs fresh reports. If a voter is named, check its partition copy even if the Pod is ready.
 
    ```bash
    iggy_primary maintain 2

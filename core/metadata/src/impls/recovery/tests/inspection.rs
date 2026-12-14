@@ -62,11 +62,10 @@ async fn given_bindings_committed_only_in_the_wal_when_inspecting_should_apply_t
     superblock.write(&state.to_bytes()).await.unwrap();
     drop(superblock);
     let before = every_file(dir.path());
-    assert!(matches!(
-        inspect::<ClusterStm>(dir.path(), CLUSTERED).await,
-        Err(RecoveryError::Journal(JournalError::Io(ref error)))
-            if error.to_string().contains("through op 4")
-    ));
+    let inspection = inspect::<ClusterStm>(dir.path(), CLUSTERED).await.unwrap();
+    assert_eq!(bindings(&inspection.mux_stm), [(0, DISK_0), (1, DISK_1)]);
+    assert_eq!(inspection.applied_op, 2);
+    assert_eq!(inspection.last_journaled_op, Some(3));
     assert_eq!(every_file(dir.path()), before);
 }
 
@@ -224,8 +223,8 @@ async fn given_a_journal_only_identity_when_preflighting_should_read_the_committ
 }
 
 #[compio::test]
-async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
- {
+async fn given_a_wal_behind_the_superblock_when_preflighting_should_report_only_the_proven_prefix()
+{
     let dir = tempdir().unwrap();
     let metadata_dir = dir.path().join("metadata");
     std::fs::create_dir(&metadata_dir).unwrap();
@@ -250,11 +249,9 @@ async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_
     state.commit_max = 2;
     superblock.write(&state.to_bytes()).await.unwrap();
     drop(superblock);
-    let result = inspect::<TestStm>(dir.path(), CLUSTERED).await;
-    assert!(
-        matches!(result, Err(RecoveryError::Journal(JournalError::Io(ref error)))
-        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("through op 2"))
-    );
+    let inspection = inspect::<TestStm>(dir.path(), CLUSTERED).await.unwrap();
+    assert_eq!(inspection.applied_op, 0);
+    assert_eq!(inspection.last_journaled_op, Some(1));
     assert_eq!(std::fs::read(wal).unwrap(), before);
 }
 

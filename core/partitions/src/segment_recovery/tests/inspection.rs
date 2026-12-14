@@ -45,6 +45,45 @@ async fn given_intact_segments_when_inspecting_should_verify_every_batch_and_pla
 }
 
 #[compio::test]
+async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
+    let fixture = Fixture::new();
+    let identity = PartitionIdentity {
+        partition_path: &fixture.directory,
+        stream_id: STREAM_ID,
+        topic_id: TOPIC_ID,
+        partition_id: PARTITION_ID,
+    };
+    for durable_segments in [false, true] {
+        let load = SegmentLoad {
+            identity,
+            checkpoint: None,
+            either_shape: false,
+            durable_segments,
+            max_size: fixture.config.segment_size,
+            stage_index: false,
+        };
+        let mut scratch = ScanScratch::default();
+        let plan = plan_local_segment(&load, SEALED_START, None, &mut scratch)
+            .await
+            .expect("plan the segment");
+        assert_eq!(
+            plan.verified
+                .map(|counts| (counts.batches, counts.messages)),
+            (!durable_segments).then_some((3, 6))
+        );
+        let inspection = fixture
+            .inspect_durable(None, durable_segments)
+            .await
+            .expect("verify both logs");
+        assert_eq!((inspection.batches, inspection.messages), (5, 10));
+        assert_eq!(inspection.verified_prefixes.len(), 2);
+        for (path, served) in inspection.verified_prefixes {
+            assert_eq!(fs::metadata(path).unwrap().len(), served);
+        }
+    }
+}
+
+#[compio::test]
 async fn given_one_damaged_message_inside_a_sealed_segment_when_inspecting_should_refuse_it_and_change_no_byte()
  {
     let fixture = Fixture::new();
@@ -126,6 +165,8 @@ async fn given_a_torn_tail_of_the_active_segment_when_inspecting_should_plan_its
         ]
     );
     assert_eq!(inspection.next_offset, Some(10));
+    assert_eq!((inspection.batches, inspection.messages), (5, 10));
+    assert_eq!(inspection.verified_prefixes.last().unwrap().1, served);
     assert_eq!(fixture.files(), before);
 }
 
