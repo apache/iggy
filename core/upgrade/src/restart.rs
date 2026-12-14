@@ -16,16 +16,17 @@
 // under the License.
 
 use crate::assessment::{
-    AssessmentError, AssessmentRequest, ControlProof, DeploymentObservation, RecoveryPoint, assess,
+    Assessment, AssessmentError, AssessmentRequest, BlockerKind, ControlProof,
+    DeploymentObservation, RecoveryPoint, assess,
 };
-use crate::cluster_control::RequestKey;
+use crate::cluster_control::{ControlError, RequestKey};
 use crate::ids::{Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{
     ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, JournalError, PlanState,
     RecordSequence, RecoveryCause, RecoveryChoice, RecoveryRequired, StepIntent, StepOutcome,
     StepTarget, WithheldReason, encode_frame, single_frame,
 };
-use crate::matrix::SupportMatrix;
+use crate::matrix::{StepMode, SupportMatrix};
 use crate::release::ReleaseIdentity;
 use crate::selection::{
     DiskSet, Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError, SlotSelection,
@@ -150,6 +151,84 @@ pub struct CoordinatedPlan {
     pub recovery: Option<RecoveryRecord>,
 }
 
+impl ControlJournal<CoordinatedPlan> {
+    /// Advance the selected executable after a completed roll on the same disks.
+    ///
+    /// # Errors
+    /// Refuses a conflicting plan, a changed disk or a process the roll did not start.
+    pub fn record_roll(
+        &mut self,
+        roll: &PlanState<crate::rolling::RollingPlan>,
+        supervisor: &crate::supervisor::Supervisor,
+    ) -> Result<(), RestartError> {
+        let Some(mut selection) = self.state().selection.clone() else {
+            return Ok(());
+        };
+        if let Some(active) = self.state().open_plan() {
+            return Err(RestartError::PlanOpen(active.generation.0));
+        }
+        if roll.terminal != Some(crate::journal::Terminal::Completed)
+            || selection.slots.len() != roll.plan.disks.len()
+        {
+            return Err(RestartError::InvalidPlan(
+                "the completed roll must cover the selected deployment",
+            ));
+        }
+        let mut directories = BTreeMap::new();
+        for (slot, choice) in &mut selection.slots {
+            let launch = supervisor.launch(*slot)?;
+            let started = roll
+                .steps
+                .iter()
+                .rev()
+                .find_map(|step| match &step.outcome {
+                    Some(StepOutcome::Started { process, .. }) if process.slot == *slot => {
+                        Some(*process)
+                    }
+                    _ => None,
+                })
+                .ok_or(RestartError::InvalidPlan(
+                    "missing a started process in the completed roll",
+                ))?;
+            if launch.data_directory != choice.data_directory
+                || roll.plan.disks.get(slot) != Some(&choice.root.disk)
+                || started.executable != roll.plan.target.digest
+                || supervisor.occupants(*slot)?.as_slice() != [started]
+                || crate::selection::read_root_identity(&choice.data_directory)? != choice.root
+            {
+                return Err(RestartError::InvalidPlan(
+                    "the roll no longer describes the selected disks and processes",
+                ));
+            }
+            choice.configuration = started.configuration;
+            let _directory = directories.insert(*slot, choice.data_directory.clone());
+        }
+        selection.build = roll.plan.target.digest;
+        if self.state().selection.as_ref() != Some(&selection) {
+            selection.epoch = next_epoch(Some(&selection));
+            let mut state = self.state().clone();
+            state.selection = Some(selection.clone());
+            self.publish_checkpoint(state)?;
+        }
+        let _updated = crate::selection::reconcile(
+            Some(&selection),
+            &directories,
+            &mut crate::selection::FileSelectors,
+        )?;
+        Ok(())
+    }
+}
+
+impl CoordinatedPlan {
+    /// Whether this controller can execute the selected restart directly.
+    /// The plan takes its own backup, then reassesses before selection.
+    #[must_use]
+    pub fn can_start(assessment: &Assessment) -> bool {
+        assessment.selected.as_ref().is_some_and(|route|matches!(route.steps.as_slice(),[step] if step.mode==StepMode::CoordinatedRestart))
+            && assessment.blockers.iter().all(|blocker|blocker.kind==BlockerKind::NoRecoveryPoint)
+    }
+}
+
 /// One partition whose messages the plan reads before and after.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Canary {
@@ -261,6 +340,8 @@ pub struct StartReport {
 pub struct RestoreOutcome {
     /// Where each replaced data directory was kept.
     pub superseded: BTreeMap<NodeSlot, PathBuf>,
+    /// Original filesystem stores retained after the swap.
+    pub object_stores: Vec<PathBuf>,
 }
 
 /// The effect of one coordinated step.
@@ -346,6 +427,8 @@ pub struct RestartReport {
     pub discarded: Vec<DiscardedWrite>,
     /// Whether the later messages could be read before the restore stopped the cluster.
     pub later_known: bool,
+    /// Where the old disks and stores were kept, for a restore.
+    pub restored: Option<RestoreOutcome>,
 }
 
 /// A coordinated plan that cannot proceed.
@@ -388,7 +471,10 @@ pub enum RestartError {
     InvalidPlan(&'static str),
     /// No fresh request identity could be drawn.
     #[error("cannot draw a request identity: {0}")]
-    Request(String),
+    Request(#[from] ControlError),
+    /// A local observation failed before the restart.
+    #[error(transparent)]
+    Observation(#[from] ExecutorError),
     /// A recovery record does not verify.
     #[error("the recovery record {0} is torn or damaged")]
     DamagedRecord(PathBuf),
@@ -416,6 +502,14 @@ pub enum RestartError {
 /// Every action is idempotent, so a step resumed after a crash repeats it.
 #[async_trait]
 pub trait RestartExecutor: Send {
+    /// Stop any interrupted rehearsal of this generation before returning to the originals.
+    async fn clear_clones(
+        &mut self,
+        _plan: &CoordinatedPlan,
+        _generation: PlanGeneration,
+    ) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// Every process using the data directory of `slot`.
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError>;
     /// Stop exactly `process`, gracefully first.
@@ -487,7 +581,7 @@ struct Progress {
     preflighted: BTreeSet<NodeSlot>,
     started: BTreeMap<NodeSlot, ProcessIdentity>,
     verified: Option<StartReport>,
-    restored: bool,
+    restored: Option<RestoreOutcome>,
 }
 
 enum Action {
@@ -543,7 +637,17 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         digest: Digest,
         plan: CoordinatedPlan,
     ) -> Result<PlanGeneration, RestartError> {
-        if let Some(open) = self.journal.state().open_plan() {
+        let previous = self.journal.state().open_plan();
+        if let Some(open) = previous
+            && !(open.plan.kind == CoordinatedKind::Restart
+                && open.recovery.is_some()
+                && plan.kind == CoordinatedKind::Restore
+                && plan.recovery.as_ref().is_some_and(|record| {
+                    record.generation == open.generation
+                        && open.plan.source.digest == record.build.digest
+                        && Progress::of(open).backup.as_ref() == Some(&record.backup)
+                }))
+        {
             return Err(RestartError::PlanOpen(open.generation.0));
         }
         if plan.slots.is_empty() {
@@ -570,7 +674,12 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 "the recovery record does not match the planned disks",
             ));
         }
-        let generation = self.journal.accept_plan(digest, plan)?;
+        let generation = if let Some(previous) = previous {
+            self.journal
+                .replace_halted(previous.generation, digest, &plan)?
+        } else {
+            self.journal.accept_plan(digest, plan)?
+        };
         tracing::info!(
             generation = generation.0,
             "Coordinated plan {generation} was accepted."
@@ -634,11 +743,35 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     /// Returns [`RestartError::NoOpenPlan`] or a journal failure. Executor
     /// failures halt the plan instead.
     pub async fn run(&mut self) -> Result<RunOutcome, RestartError> {
+        let mut cleared = false;
         loop {
             let state = self.journal.state();
             let plan = state.open_plan().ok_or(RestartError::NoOpenPlan)?.clone();
             if let Some(recovery) = &plan.recovery {
                 return Ok(RunOutcome::Halted(recovery.clone()));
+            }
+            if plan.cancel_requested && !cleared {
+                if plan.steps.iter().any(|step| {
+                    matches!(
+                        step.intent.effect,
+                        IntendedEffect::Coordinated(CoordinatedEffect::RehearseSet)
+                    )
+                }) && let Err(error) = self
+                    .executor
+                    .clear_clones(&plan.plan, plan.generation)
+                    .await
+                {
+                    self.halt(
+                        plan.generation,
+                        set_halt(
+                            RecoveryCause::RehearsalFailed,
+                            RecoveryChoice::FixThenResume,
+                            error.to_string(),
+                        ),
+                    )?;
+                    continue;
+                }
+                cleared = true;
             }
             if let Some(intent) = plan.outstanding().cloned() {
                 self.settle(&plan, &intent).await?;
@@ -647,7 +780,10 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             let selection = state.selection.clone();
             let assessed = state.assessment;
             match self.next_action(&plan, selection.as_ref(), assessed)? {
-                Action::Select(selection) => self.select(plan.generation, selection)?,
+                Action::Select(selection) => {
+                    self.select(plan.generation, selection.clone())?;
+                    let _reconciled = self.reconcile(&plan, Some(&selection)).await?;
+                }
                 Action::Step { slot, boot, effect } => {
                     if let IntendedEffect::StartProcess { .. } = effect
                         && !self.reconcile(&plan, selection.as_ref()).await?
@@ -675,7 +811,20 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     return Ok(RunOutcome::Completed(report));
                 }
                 Action::ApplyCancel => {
+                    if selection.is_some() && !self.reconcile(&plan, selection.as_ref()).await? {
+                        continue;
+                    }
+                    if let Err(recovery) = self.verify_cancel(&plan).await {
+                        self.halt(plan.generation, recovery)?;
+                        continue;
+                    }
                     let generation = plan.generation;
+                    let backup = plan.plan.backup.root.join(format!("g{}", generation.0));
+                    if backup.exists()
+                        && !recovery_record_path(&plan.plan.backup.root, generation).exists()
+                    {
+                        tracing::warn!(path=%backup.display(),"cancelled backup has no recovery record. Inspect it before reclaiming its space");
+                    }
                     let _: RecordSequence = self
                         .journal
                         .append(JournalEntry::CancellationApplied { generation })?;
@@ -687,6 +836,44 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                 }
             }
         }
+    }
+
+    async fn verify_cancel(
+        &mut self,
+        plan: &PlanState<CoordinatedPlan>,
+    ) -> Result<(), RecoveryRequired> {
+        let progress = Progress::of(plan);
+        if progress.stopped.is_empty() {
+            return Ok(());
+        }
+        let mut processes = progress.started;
+        for (slot, planned) in &plan.plan.slots {
+            if let Some(process) = planned.process {
+                let _running = processes.entry(*slot).or_insert(process);
+            }
+        }
+        let failed = |detail| {
+            set_halt(
+                RecoveryCause::VerificationFailed,
+                RecoveryChoice::FixThenResume,
+                detail,
+            )
+        };
+        if processes.len() != plan.plan.slots.len() {
+            return Err(failed("not every source slot has a process".to_owned()));
+        }
+        let expected = progress
+            .rehearsal
+            .as_ref()
+            .map(|report| &report.cutoff)
+            .or(progress.later.as_ref())
+            .ok_or_else(|| failed("the source sample is missing".to_owned()))?;
+        let _verified = self
+            .executor
+            .verify(&plan.plan, &plan.plan.source, &processes, expected)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(())
     }
 
     fn next_action(
@@ -763,7 +950,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .recovery
                     .as_ref()
                     .ok_or(RestartError::InvalidPlan("a restore names its backup"))?;
-                if !progress.restored {
+                if progress.restored.is_none() {
                     return Ok(set_step(CoordinatedEffect::RestoreSet {
                         backup: recovery.backup.recovery_point,
                     }));
@@ -808,8 +995,38 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             return Ok(None);
         };
         let mut observation = inputs.observation.clone();
+        let slots = &plan.plan.slots;
+        let stores = &plan.plan.backup.object_stores;
+        if stores.len() != backup.object_stores.len()
+            || !backup
+                .object_stores
+                .iter()
+                .zip(stores)
+                .all(|(copy, store)| copy.source == *store)
+            || slots.len() != backup.slots.len()
+            || !slots.iter().all(|(slot, planned)| {
+                backup
+                    .slots
+                    .get(slot)
+                    .is_some_and(|copy| copy.source == planned.data_directory)
+                    && observation
+                        .slots
+                        .iter()
+                        .any(|entry| entry.slot == *slot && entry.disk == planned.root.disk)
+            })
+            || backup.recovery_point != recovery_point(&backup.slots, &backup.object_stores)
+        {
+            return Err(RestartError::InvalidPlan(
+                "the backup does not cover the assessed disks and object stores",
+            ));
+        }
+        let roots: BTreeMap<_, _> = slots
+            .iter()
+            .map(|(slot, planned)| (*slot, planned.root))
+            .collect();
+        let label = Digest::of(&serde_json::to_vec(&(observation.lifetime, roots, backup))?);
         observation.recovery_point = Some(RecoveryPoint {
-            label: backup.recovery_point.to_string(),
+            label: label.to_string(),
             metadata: rehearsal.metadata,
             slots: backup.slots.keys().copied().collect(),
         });
@@ -869,7 +1086,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
                     .selection
                     .clone()
                     .ok_or(RestartError::InvalidPlan("a start follows a selection"))?;
-                self.settle_start(slot, build, &selection, restore || !plan.cancel_requested)
+                self.settle_start(slot, build, &selection, !restore && !plan.cancel_requested)
                     .await
             }
             IntendedEffect::Coordinated(effect) => {
@@ -935,6 +1152,13 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             "Process {} of {slot} stopped for the coordinated plan.",
             process.pid.0
         );
+        if report.forced {
+            tracing::warn!(
+                slot = slot.0,
+                pid = process.pid.0,
+                "the process exceeded its stop grace and was killed before the backup"
+            );
+        }
         Ok(StepOutcome::Stopped {
             forced: report.forced,
             reconciled: false,
@@ -963,10 +1187,14 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .occupants(slot)
             .await
             .map_err(|error| failed(error.to_string()))?;
-        if let Some(running) = occupants
-            .iter()
-            .find(|occupant| occupant.executable == build.digest)
-        {
+        if let Some(running) = occupants.iter().find(|occupant| {
+            occupants.len() == 1
+                && occupant.executable == build.digest
+                && selection
+                    .slots
+                    .get(&slot)
+                    .is_some_and(|choice| choice.configuration == occupant.configuration)
+        }) {
             return Ok(StepOutcome::Started {
                 process: *running,
                 reconciled: true,
@@ -1044,6 +1272,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         coordinated: &CoordinatedPlan,
     ) -> Result<CoordinatedOutcome, RecoveryRequired> {
         match self.executor.sample(&coordinated.canaries).await {
+            Ok(ledger) if !ledger.fits_journal()=>Err(set_halt(RecoveryCause::VerificationFailed,RecoveryChoice::FixThenResumeOrCancel,"the canary sample exceeds 8 MiB. Cancel this plan and use smaller canary partitions".to_owned())),
             Ok(ledger) => Ok(CoordinatedOutcome::Sampled {
                 ledger: Some(ledger),
             }),
@@ -1225,8 +1454,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
             .get(&slot)
             .map(|planned| planned.root.disk)
             .ok_or(RestartError::InvalidPlan("a step names a planned slot"))?;
-        let request =
-            RequestKey::generate().map_err(|error| RestartError::Request(error.to_string()))?;
+        let request = RequestKey::generate()?;
         let _: RecordSequence = self.journal.append(JournalEntry::StepIntended(StepIntent {
             generation: plan.generation,
             step: plan.next_step(),
@@ -1287,7 +1515,9 @@ impl Progress {
                     CoordinatedOutcome::Verified(report) => {
                         progress.verified = Some(report.clone());
                     }
-                    CoordinatedOutcome::Restored(_) => progress.restored = true,
+                    CoordinatedOutcome::Restored(restored) => {
+                        progress.restored = Some(restored.clone());
+                    }
                 },
                 Some(
                     StepOutcome::MaintenanceOpened { .. }
@@ -1302,17 +1532,39 @@ impl Progress {
     }
 }
 
+impl CanaryLedger {
+    fn missing_from<'a>(
+        &'a self,
+        other: Option<&'a Self>,
+    ) -> impl Iterator<Item = &'a LedgerEntry> {
+        let mut retained = other
+            .into_iter()
+            .flat_map(|partition| partition.entries.iter())
+            .peekable();
+        self.entries.iter().filter(move |entry| {
+            while retained
+                .peek()
+                .is_some_and(|known| known.offset < entry.offset)
+            {
+                let _earlier = retained.next();
+            }
+            retained.peek().is_none_or(|known| *known != *entry)
+        })
+    }
+}
+
 impl Ledger {
+    fn fits_journal(&self) -> bool {
+        serde_json::to_vec(self)
+            .is_ok_and(|bytes| bytes.len() <= crate::journal::MAX_FRAME_BYTES / 2)
+    }
+
     /// Whether every message of `earlier` is here at the same offset with the same digest.
     #[must_use]
     pub fn covers(&self, earlier: &Self) -> bool {
         earlier.partitions.iter().all(|before| {
-            self.partition(&before.canary).is_some_and(|now| {
-                before
-                    .entries
-                    .iter()
-                    .all(|entry| now.entries.contains(entry))
-            })
+            self.partition(&before.canary)
+                .is_some_and(|now| before.missing_from(Some(now)).next().is_none())
         })
     }
 
@@ -1322,11 +1574,8 @@ impl Ledger {
         self.partitions
             .iter()
             .flat_map(|later| {
-                let kept = cutoff.partition(&later.canary);
                 later
-                    .entries
-                    .iter()
-                    .filter(move |entry| !kept.is_some_and(|kept| kept.entries.contains(entry)))
+                    .missing_from(cutoff.partition(&later.canary))
                     .map(|entry| DiscardedWrite {
                         canary: later.canary.clone(),
                         entry: *entry,
@@ -1423,8 +1672,19 @@ impl RecoveryRecord {
     }
 }
 
+/// A malformed canary identifier.
+#[derive(Debug, thiserror::Error)]
+pub enum CanaryError {
+    /// A stream, topic or partition is missing.
+    #[error("expected stream/topic/partition")]
+    Shape,
+    /// The partition cannot be represented as an unsigned id.
+    #[error("invalid partition id: {0}")]
+    Partition(#[from] std::num::ParseIntError),
+}
+
 impl FromStr for Canary {
-    type Err = String;
+    type Err = CanaryError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut parts = text.splitn(3, '/');
@@ -1435,12 +1695,10 @@ impl FromStr for Canary {
                 Ok(Self {
                     stream: stream.to_owned(),
                     topic: topic.to_owned(),
-                    partition: partition
-                        .parse()
-                        .map_err(|_| format!("the partition of {text} is no number"))?,
+                    partition: partition.parse()?,
                 })
             }
-            _ => Err(format!("{text} is not stream/topic/partition")),
+            _ => Err(CanaryError::Shape),
         }
     }
 }
@@ -1628,6 +1886,7 @@ fn report(
         recovery_point,
         discarded,
         later_known: later.is_some(),
+        restored: progress.restored,
     })
 }
 

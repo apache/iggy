@@ -85,7 +85,8 @@ async fn given_three_running_slots_when_restarting_should_back_up_rehearse_selec
     assert_eq!(report.verified.ledger, world.state().ledger());
     assert_eq!(report.discarded, Vec::new());
     let state = world.state();
-    assert_eq!(state.calls.first().map(String::as_str), Some("sample"));
+    assert_eq!(state.calls.first().map(String::as_str), Some("reconcile"));
+    assert_eq!(state.calls.get(1).map(String::as_str), Some("sample"));
     let backup = position(&state.calls, "back_up");
     let rehearsal = position(&state.calls, "rehearse");
     let first_start = position(&state.calls, "start 0");
@@ -246,7 +247,7 @@ async fn given_a_selected_target_when_a_start_fails_should_refuse_cancellation_a
 }
 
 #[tokio::test]
-async fn given_a_contradictory_selector_when_starting_should_keep_every_process_stopped() {
+async fn given_a_contradictory_selector_when_starting_should_leave_the_source_running() {
     let world = World::new();
     world.state().foreign_selector = Some((NodeSlot(2), SelectionEpoch(9)));
     let directory = TempDir::new().expect("journal");
@@ -267,8 +268,9 @@ async fn given_a_contradictory_selector_when_starting_should_keep_every_process_
         "{halted:?}"
     );
     assert!(
-        running.is_empty(),
-        "nothing starts on a contradiction: {running:?}"
+        running.len() == usize::from(SLOTS)
+            && running.values().all(|digest| *digest == source().digest),
+        "the source stays running on a contradiction: {running:?}"
     );
     assert!(matches!(resumed, RunOutcome::Completed(_)), "{resumed:?}");
 }
@@ -781,6 +783,7 @@ impl RestartExecutor for FakeExecutor {
         }
         self.world.leave(crash).await;
         Ok(RestoreOutcome {
+            object_stores: Vec::new(),
             superseded: BTreeMap::new(),
         })
     }
@@ -909,4 +912,62 @@ fn position(calls: &[String], call: &str) -> usize {
         .iter()
         .position(|made| made == call)
         .unwrap_or_else(|| panic!("{call} was never made: {calls:?}"))
+}
+
+#[tokio::test]
+async fn given_a_halted_restart_when_restoring_its_backup_should_replace_the_plan_durably() {
+    let world = World::new();
+    let _inserted = world.state().refuse.insert("start 1".to_owned());
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _old = controller
+        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    let _removed = world.state().refuse.remove("start 1");
+    let restore = restore_plan(&world);
+    let next = controller.accept(Digest::of(b"restore"), restore).unwrap();
+    drop(controller);
+    let mut reopened = controller_over(&world, directory.path());
+    assert_eq!(
+        reopened.journal().state().open_plan().unwrap().generation,
+        next
+    );
+    assert!(matches!(
+        reopened.run().await.unwrap(),
+        RunOutcome::Completed(_)
+    ));
+}
+
+#[test]
+fn given_a_large_canary_when_sampling_before_a_stop_should_reserve_journal_headroom() {
+    let mut ledger = World::new().state().ledger();
+    assert!(ledger.fits_journal());
+    let first = ledger.partitions[0].entries[0];
+    ledger.partitions[0].entries.resize(120_000, first);
+    assert!(!ledger.fits_journal());
+}
+
+#[tokio::test]
+async fn given_a_failed_backup_when_source_verification_fails_should_not_report_cancellation() {
+    let world = World::new();
+    let _refused = world.state().refuse.insert("back_up".to_owned());
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _generation = controller
+        .accept(Digest::of(b"backup"), restart_plan(&world))
+        .unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    let _verify = world.state().refuse.insert("verify".to_owned());
+    let _cancel = controller.cancel().unwrap();
+    assert!(
+        matches!(controller.run().await.unwrap(),RunOutcome::Halted(recovery) if recovery.cause==RecoveryCause::VerificationFailed)
+    );
+    assert!(controller.journal().state().open_plan().is_some());
 }

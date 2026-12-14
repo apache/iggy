@@ -143,9 +143,12 @@ pub enum SelectionError {
 /// A selector, disk or launch that disagrees with the durable selection.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Contradiction {
-    #[doc(hidden)]
+    /// The deployment and selection disagree about slots or their data directories.
     #[error("the selected slots or data directories differ from the deployment")]
     DeploymentChanged,
+    /// The configured launch no longer has the selected configuration digest.
+    #[error("the launch configuration for {0} differs from the selected one")]
+    ConfigurationChanged(NodeSlot),
     /// A selector exists but the journal records no selection.
     #[error("{slot} has the selector {path} but the journal records no selection")]
     SelectorWithoutRecord {
@@ -234,6 +237,27 @@ pub trait SelectorIo {
 pub struct FileSelectors;
 
 impl Selection {
+    /// Check the configuration together with the selected executable and disk.
+    ///
+    /// # Errors
+    /// Refuses a changed configuration or any contradiction reported by [`check`].
+    pub fn check_launch(
+        &self,
+        slot: NodeSlot,
+        build: Digest,
+        configuration: Digest,
+        io: &mut impl SelectorIo,
+    ) -> Result<(), SelectionError> {
+        let choice = self
+            .slots
+            .get(&slot)
+            .ok_or(Contradiction::UnselectedSlot(slot))?;
+        if choice.configuration != configuration {
+            return Err(Contradiction::ConfigurationChanged(slot).into());
+        }
+        check(Some(self), slot, build, io)
+    }
+
     /// The digest of the canonical encoding.
     ///
     /// # Errors

@@ -185,8 +185,8 @@ pending_kinds=()
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
   local log="$scratch/case-$BASHPID.log" status=0 start=$SECONDS
-  local expected_refusal="${5:-}" test_mode="${6:-ignored}"
-  local executable="$target/iggy-server"
+  local expected_refusal="${5:-}" test_mode="${6:-ignored}" test_binary="${7:-integration}"
+  local executable="$target/iggy-server" crate=core/integration
   local test_env=()
   local test_options=(--exact --nocapture)
   if [[ "$test_mode" == ignored ]]; then
@@ -202,9 +202,9 @@ run_case() {
     crate=core/upgrade
   fi
   (
-    cd "$tree/core/integration" || exit 1
+    cd "$tree/$crate" || exit 1
     env "CARGO_MANIFEST_DIR=$PWD" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
-      "$target/integration" "$selector" "${test_options[@]}"
+      "$target/$test_binary" "$selector" "${test_options[@]}"
   ) >"$log" 2>&1 || status=$?
 
   local expected_status=0 expected_result='test result: ok. 1 passed; 0 failed; 0 ignored;'
@@ -310,7 +310,7 @@ candidate_case() {
     wait_for_case
   fi
   set -m
-  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
+  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" "${5:-integration}") &
   pending+=("$!")
   pending_kinds+=("${4:-matrix}")
   set +m

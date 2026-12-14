@@ -31,7 +31,7 @@ iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 reqwest = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

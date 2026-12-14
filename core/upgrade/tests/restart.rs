@@ -44,14 +44,11 @@ use tokio::time::{Instant, sleep};
 use upgrade::assessment::{
     Assessment, AssessmentRequest, BlockerKind, ControlProof, Supervision, assess,
 };
-use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use upgrade::catalog::{compiled_matrix, historical_identities};
 use upgrade::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
 use upgrade::ids::{ClusterLifetime, NodeSlot, PlanGeneration};
 use upgrade::journal::ControlJournal;
-use upgrade::matrix::{
-    DeploymentProfile, Interruption, MigrationStep, Qualification, Rollback, StepConditions,
-    StepMode, SupportMatrix,
-};
+use upgrade::matrix::{DeploymentProfile, StepMode, SupportMatrix};
 use upgrade::release::{ActivationLevel, ReleaseIdentity, WireRevision};
 use upgrade::restart::{
     AssessmentInputs, BackupSettings, Canary, CoordinatedKind, CoordinatedPlan, CoordinatedRestart,
@@ -76,7 +73,6 @@ const SOURCE_15_SERVER: &str = "AUDIT_CHAIN_15_SERVER";
 const SOURCE_15_CONFIG: &str = "AUDIT_CHAIN_15_CONFIG";
 const TARGET_16_SERVER: &str = "AUDIT_CHAIN_16_SERVER";
 const TARGET_16_CONFIG: &str = "AUDIT_CHAIN_16_CONFIG";
-const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify()
@@ -85,7 +81,7 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
     let build = reported(&server);
     let cluster = Cluster::start(&build, None);
     write_round(&cluster, 0, "before").await;
-    let mut controller = cluster.controller(same_build_matrix());
+    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
 
     let (generation, report) = cluster.restart(&mut controller, &build, &build).await;
 
@@ -405,7 +401,7 @@ impl Cluster {
         let (slots, inputs) = self
             .inputs(controller, source, target, StepMode::CoordinatedRestart)
             .await;
-        let matrix = same_build_matrix();
+        let matrix = compiled_matrix().expect("matrix");
         let assessment = assess(
             &matrix,
             &inputs.request,
@@ -420,6 +416,7 @@ impl Cluster {
             .collect();
         assert!(assessment.selected.is_some(), "{}", assessment.explain());
         assert_eq!(blockers, vec![BlockerKind::NoRecoveryPoint]);
+        assert!(CoordinatedPlan::can_start(&assessment));
         let generation = controller
             .accept(
                 assessment.digest,
@@ -445,40 +442,14 @@ impl Cluster {
     ) -> RestartReport {
         let recovery = RecoveryRecord::load(&recovery_record_path(&self.backup().root, generation))
             .expect("recovery record");
-        let mut slots = BTreeMap::new();
-        for (slot, choice) in &recovery.slots {
-            let process = controller
-                .executor_mut()
-                .supervisor()
-                .occupants(*slot)
-                .expect("occupants")
-                .first()
-                .copied();
-            let _: Option<PlannedSlot> = slots.insert(
-                *slot,
-                PlannedSlot {
-                    data_directory: choice.data_directory.clone(),
-                    root: choice.root,
-                    process,
-                    source_configuration: choice.configuration,
-                    target_configuration: choice.configuration,
-                },
-            );
-        }
-        let _: PlanGeneration = controller
-            .accept(
-                recovery.backup.recovery_point,
-                CoordinatedPlan {
-                    kind: CoordinatedKind::Restore,
-                    source: recovery.build.clone(),
-                    target: recovery.build.clone(),
-                    slots,
-                    backup: self.backup(),
-                    canaries: vec![canary()],
-                    assessment: None,
-                    recovery: Some(recovery),
-                },
-            )
+        let point = recovery.backup.recovery_point;
+        let backup = self.backup();
+        let restore = controller
+            .executor_mut()
+            .restore_plan(&backup.root, recovery, backup.reserve)
+            .expect("preflight and assemble the restore");
+        let _generation = controller
+            .accept(point, restore)
             .expect("accept the restore");
         completed(controller.run().await.expect("restore"))
     }
@@ -637,31 +608,6 @@ fn completed(outcome: RunOutcome) -> RestartReport {
             panic!("the plan did not complete: {other:?}")
         }
     }
-}
-
-/// The compiled steps and a coordinated restart of the candidate onto itself.
-fn same_build_matrix() -> SupportMatrix {
-    let compiled = compiled_matrix().expect("matrix");
-    let candidate = candidate_identity().expect("candidate");
-    let mut steps = compiled.steps().to_vec();
-    steps.push(MigrationStep {
-        from: candidate.key.clone(),
-        to: candidate.key.clone(),
-        mode: StepMode::CoordinatedRestart,
-        conditions: StepConditions {
-            requires_replica_auth: false,
-            max_source_level: ActivationLevel(2),
-            interruption: Interruption::FullStop,
-            rollback: Rollback::CoordinatedRestore,
-        },
-        qualification: Qualification::Qualified {
-            evidence: vec![SAME_BUILD_RESTART_EVIDENCE.to_owned()],
-        },
-    });
-    let mut identities = historical_identities().expect("catalog");
-    identities.retain(|identity| identity.key != candidate.key);
-    identities.push(candidate);
-    SupportMatrix::new(steps, identities, BTreeMap::new())
 }
 
 fn canary() -> Canary {

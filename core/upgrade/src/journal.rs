@@ -846,7 +846,31 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns the write failure. The previous checkpoint stays valid until
     /// the new one and its directory entry are durable.
     pub fn compact(&mut self) -> Result<(), JournalError> {
-        let pruned = self.state.pruned();
+        self.publish_checkpoint(self.state.pruned())
+    }
+
+    pub(crate) fn replace_halted(
+        &mut self,
+        old: PlanGeneration,
+        digest: Digest,
+        plan: &P,
+    ) -> Result<PlanGeneration, JournalError> {
+        let mut next = self.state.clone();
+        let generation = next.next_generation();
+        let halted = next.open_plan_mut(old)?;
+        if halted.recovery.is_none() {
+            return Err(Conflict::NoRecovery(old.0).into());
+        }
+        halted.terminal = Some(Terminal::Cancelled);
+        next.accept(generation, digest, plan)?;
+        self.publish_checkpoint(next)?;
+        Ok(generation)
+    }
+
+    pub(crate) fn publish_checkpoint(
+        &mut self,
+        pruned: JournalState<P>,
+    ) -> Result<(), JournalError> {
         let next_index = self.records_index.saturating_add(1);
         let next_records_path = records_path(&self.directory, next_index);
         let next_records = OpenOptions::new()

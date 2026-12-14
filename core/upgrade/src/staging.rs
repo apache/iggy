@@ -16,13 +16,13 @@
 // under the License.
 
 use crate::ids::Digest;
-use crate::journal::{JournalError, encode_frame, scan_frames, single_frame};
+use crate::journal::{MAX_FRAME_BYTES, encode_frame, scan_frames};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
 use std::path::{Component, Path, PathBuf};
 
 /// The version of the manifest layout.
@@ -36,6 +36,7 @@ const PLAN_SUFFIX: &str = ".staging-plan";
 const PROGRESS_SUFFIX: &str = ".staging-progress";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 const COPY_BUFFER_BYTES: usize = 1 << 20;
+const PROGRESS_SYNC_FILES: usize = 128;
 const BLOCK_BYTES: u64 = 4096;
 const MODE_BITS: u32 = 0o7777;
 
@@ -93,6 +94,10 @@ pub struct SourceIdentity {
     pub device: u64,
     /// The inode of the root directory.
     pub inode: u64,
+    /// Owner and group of the root directory.
+    pub owner: (u32, u32),
+    /// Permission bits of the root directory.
+    pub mode: u32,
 }
 
 /// Where a generation lies relative to its source.
@@ -132,6 +137,8 @@ pub struct ManifestEntry {
     pub path: String,
     /// The permission bits.
     pub mode: u32,
+    /// Owner and group of this entry.
+    pub owner: (u32, u32),
     /// What the entry is.
     pub kind: EntryKind,
 }
@@ -249,6 +256,7 @@ struct Inventory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ScannedEntry {
     path: String,
+    owner: (u32, u32),
     mode: u32,
     kind: ScannedKind,
 }
@@ -349,6 +357,12 @@ pub fn stage(
         Placement::CrossVolume
     };
     let entries = copy_entries(&source, &paths, &inventory, &mut copied, &mut progress)?;
+    apply_owner(&paths.staging, inventory.source.owner)?;
+    fs::set_permissions(
+        &paths.staging,
+        fs::Permissions::from_mode(inventory.source.mode),
+    )
+    .map_err(io_at(&paths.staging))?;
     sync_directories(&paths.staging, &entries)?;
     let bytes = entries
         .iter()
@@ -410,6 +424,13 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
         path: root.join(path),
         detail,
     };
+    let root_meta = fs::symlink_metadata(root).map_err(io_at(root))?;
+    if !root_meta.is_dir()
+        || owner(root, &root_meta)? != manifest.source.owner
+        || root_meta.mode() & MODE_BITS != manifest.source.mode
+    {
+        return Err(mismatch("", "root owner or permissions differ".into()));
+    }
     let found = scan_paths(root)?;
     let expected: BTreeSet<&str> = manifest
         .entries
@@ -424,6 +445,9 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
         let path = root.join(&entry.path);
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| mismatch(&entry.path, format!("missing: {error}")))?;
+        if owner(&path, &metadata)? != entry.owner {
+            return Err(mismatch(&entry.path, "owner differs".into()));
+        }
         if metadata.mode() & MODE_BITS != entry.mode && !metadata.file_type().is_symlink() {
             return Err(mismatch(&entry.path, "permissions differ".to_owned()));
         }
@@ -455,6 +479,49 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
         }
     }
     Ok(())
+}
+
+/// A rehearsal always starts over. Its disposable copy needs no recovery log or durability barrier.
+pub(crate) fn rehearsal_copy(
+    generation: &Path,
+    expected: Digest,
+    target: &Path,
+) -> Result<(), StagingError> {
+    let (manifest, digest) = read_manifest(&manifest_path(generation))?;
+    if digest != expected {
+        return Err(StagingError::StaleManifest(manifest_path(generation)));
+    }
+    fs::create_dir(target).map_err(allocation(target))?;
+    for entry in &manifest.entries {
+        let path = target.join(&entry.path);
+        let source = generation.join(&entry.path);
+        match &entry.kind {
+            EntryKind::Directory => fs::create_dir(&path).map_err(allocation(&path))?,
+            EntryKind::File { length, .. } => {
+                let metadata = fs::symlink_metadata(&source).map_err(io_at(&source))?;
+                if !metadata.is_file()
+                    || metadata.len() != *length
+                    || fs::copy(&source, &path).map_err(allocation(&path))? != *length
+                {
+                    return Err(StagingError::SourceChanged(source));
+                }
+            }
+            EntryKind::HardLink { target: prior } => {
+                fs::hard_link(target.join(prior), &path).map_err(allocation(&path))?;
+            }
+            EntryKind::Symlink { target: link } => {
+                symlink(link, &path).map_err(allocation(&path))?;
+            }
+        }
+        apply_owner(&path, entry.owner)?;
+        if !matches!(entry.kind, EntryKind::Symlink { .. }) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(entry.mode))
+                .map_err(io_at(&path))?;
+        }
+    }
+    apply_owner(target, manifest.source.owner)?;
+    fs::set_permissions(target, fs::Permissions::from_mode(manifest.source.mode))
+        .map_err(io_at(target))
 }
 
 /// The manifest path of `generation`: a sibling file, so the generation holds only the copy.
@@ -532,7 +599,8 @@ fn published(
     }
     verify_tree(&inventory.source.path, &read)?;
     verify_tree(generation, &read)?;
-    sync_directory(parent_of(generation))?;
+    let paths = Paths::of(generation);
+    finish_publication(&paths, parent_of(generation))?;
     Ok(StagedTree {
         generation: generation.to_path_buf(),
         manifest_path: manifest.to_path_buf(),
@@ -561,9 +629,7 @@ fn load_progress(
         return Ok(None);
     }
     let bytes = fs::read(&paths.plan).map_err(io_at(&paths.plan))?;
-    let planned: Inventory = serde_json::from_slice(
-        single_frame(&bytes).ok_or_else(|| StagingError::TornManifest(paths.plan.clone()))?,
-    )?;
+    let planned: Inventory = serde_json::from_slice(&record_bytes(&paths.plan, &bytes)?)?;
     if planned != *inventory {
         return Err(StagingError::StaleManifest(paths.plan.clone()));
     }
@@ -624,7 +690,7 @@ fn check_capacity(
         }
     }
     // The manifest, the plan and the progress record.
-    let records = BLOCK_BYTES.saturating_mul(3);
+    let records = record_space(inventory)?;
     if let Some(quota) = request.quota
         && total.saturating_add(records) > quota
     {
@@ -681,7 +747,9 @@ fn copy_entries(
                     .map_err(|_| StagingError::ManifestTooLarge(paths.progress.clone()))?;
                     log.write_all(&record)
                         .map_err(allocation(&paths.progress))?;
-                    log.sync_data().map_err(io_at(&paths.progress))?;
+                    if (copied.len() + 1).is_multiple_of(PROGRESS_SYNC_FILES) {
+                        log.sync_data().map_err(io_at(&paths.progress))?;
+                    }
                     let _: Option<Digest> = copied.insert(scanned.path.clone(), digest);
                     digest
                 };
@@ -707,22 +775,28 @@ fn copy_entries(
                 }
             }
         };
-        if !matches!(kind, EntryKind::Symlink { .. }) {
+        if matches!(kind, EntryKind::Directory | EntryKind::Symlink { .. }) {
+            apply_owner(&to, scanned.owner)?;
+        }
+        if matches!(kind, EntryKind::Directory) {
             fs::set_permissions(&to, fs::Permissions::from_mode(scanned.mode))
                 .map_err(io_at(&to))?;
         }
         let entry = ManifestEntry {
             path: scanned.path.clone(),
             mode: scanned.mode,
+            owner: scanned.owner,
             kind,
         };
         if progress(&entry).is_break() {
+            log.sync_data().map_err(io_at(&paths.progress))?;
             return Err(StagingError::Interrupted {
                 copied: entries.len().saturating_add(1),
             });
         }
         entries.push(entry);
     }
+    log.sync_data().map_err(io_at(&paths.progress))?;
     Ok(entries)
 }
 
@@ -743,8 +817,21 @@ fn copy_file(from: &Path, to: &Path, scanned: &ScannedEntry) -> Result<Digest, S
             break;
         };
         let _: &mut blake3::Hasher = hasher.update(chunk);
-        output.write_all(chunk).map_err(allocation(to))?;
+        if chunk.iter().all(|byte| *byte == 0) {
+            let skip = i64::try_from(read).map_err(|error| io_at(from)(io::Error::other(error)))?;
+            let _position = output
+                .seek(SeekFrom::Current(skip))
+                .map_err(allocation(to))?;
+        } else {
+            output.write_all(chunk).map_err(allocation(to))?;
+        }
     }
+    let length = output.stream_position().map_err(allocation(to))?;
+    output.set_len(length).map_err(allocation(to))?;
+    apply_owner(to, scanned.owner)?;
+    output
+        .set_permissions(fs::Permissions::from_mode(scanned.mode))
+        .map_err(io_at(to))?;
     output.sync_all().map_err(allocation(to))?;
     let after = fs::symlink_metadata(from).map_err(io_at(from))?;
     if scanned_kind(&after, scanned) != scanned.kind {
@@ -780,6 +867,10 @@ fn sync_directories(staging: &Path, entries: &[ManifestEntry]) -> Result<(), Sta
 fn publish(paths: &Paths, generation: &Path, parent: &Path) -> Result<(), StagingError> {
     fs::rename(&paths.staging, generation).map_err(io_at(generation))?;
     sync_directory(parent)?;
+    finish_publication(paths, parent)
+}
+
+fn finish_publication(paths: &Paths, parent: &Path) -> Result<(), StagingError> {
     for record in [&paths.plan, &paths.progress] {
         if record.exists() {
             fs::remove_file(record).map_err(io_at(record))?;
@@ -797,31 +888,28 @@ fn write_manifest(path: &Path, manifest: &Manifest) -> Result<Digest, StagingErr
 
 fn read_manifest(path: &Path) -> Result<(Manifest, Digest), StagingError> {
     let bytes = fs::read(path).map_err(io_at(path))?;
-    let payload = single_frame(&bytes).ok_or_else(|| StagingError::TornManifest(path.into()))?;
-    let manifest: Manifest = serde_json::from_slice(payload)?;
+    let payload = record_bytes(path, &bytes)?;
+    let manifest: Manifest = serde_json::from_slice(&payload)?;
     if manifest.format != MANIFEST_FORMAT {
         return Err(StagingError::TornManifest(path.to_path_buf()));
     }
-    Ok((manifest, Digest::of(payload)))
+    Ok((manifest, Digest::of(&payload)))
 }
 
 fn write_record(path: &Path, value: &impl Serialize) -> Result<(), StagingError> {
     write_framed(path, &serde_json::to_vec(value)?)
 }
 
-/// Write `payload` as one frame under a temporary name, synchronize it and
-/// rename it into place, so a reader sees the old file or the whole new one.
+fn record_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, StagingError> {
+    let frames = scan_frames(bytes);
+    if frames.damaged.is_some() || frames.valid_bytes != bytes.len() || frames.payloads.is_empty() {
+        return Err(StagingError::TornManifest(path.to_path_buf()));
+    }
+    Ok(frames.payloads.concat())
+}
+
+/// Atomically publish one JSON record in independently checksummed frames.
 fn write_framed(path: &Path, payload: &[u8]) -> Result<(), StagingError> {
-    let frame = encode_frame(payload).map_err(|error| {
-        if matches!(error, JournalError::FrameTooLarge(_)) {
-            StagingError::ManifestTooLarge(path.to_path_buf())
-        } else {
-            StagingError::Io {
-                path: path.to_path_buf(),
-                source: io::Error::other(error.to_string()),
-            }
-        }
-    })?;
     let temporary = sibling(path, "", TEMPORARY_SUFFIX);
     let mut file = OpenOptions::new()
         .write(true)
@@ -829,7 +917,11 @@ fn write_framed(path: &Path, payload: &[u8]) -> Result<(), StagingError> {
         .truncate(true)
         .open(&temporary)
         .map_err(allocation(&temporary))?;
-    file.write_all(&frame).map_err(allocation(&temporary))?;
+    for part in payload.chunks(MAX_FRAME_BYTES) {
+        let frame =
+            encode_frame(part).map_err(|_| StagingError::ManifestTooLarge(path.to_owned()))?;
+        file.write_all(&frame).map_err(allocation(&temporary))?;
+    }
     file.sync_all().map_err(allocation(&temporary))?;
     fs::rename(&temporary, path).map_err(io_at(path))?;
     sync_directory(parent_of(path))
@@ -870,8 +962,55 @@ fn describes(manifest: &Manifest, inventory: &Inventory) -> bool {
             })
 }
 
-/// Every entry below `root` in path order, refusing links out of the tree
-/// and special files. A file with several names is copied once and linked.
+fn owner(path: &Path, metadata: &fs::Metadata) -> Result<(u32, u32), StagingError> {
+    #[cfg(target_os = "linux")]
+    match rustix::fs::llistxattr_query(path) {
+        Ok(0) | Err(rustix::io::Errno::NOTSUP) => {}
+        Ok(_) => {
+            return Err(StagingError::Mismatch {
+                path: path.to_path_buf(),
+                detail: "extended attributes or access control lists cannot be preserved".into(),
+            });
+        }
+        Err(error) => return Err(io_at(path)(error.into())),
+    }
+    Ok((metadata.uid(), metadata.gid()))
+}
+
+fn apply_owner(path: &Path, expected: (u32, u32)) -> Result<(), StagingError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_at(path))?;
+    if owner(path, &metadata)? != expected {
+        lchown(path, Some(expected.0), Some(expected.1)).map_err(io_at(path))?;
+    }
+    Ok(())
+}
+
+/// Refuse unsupported entries before stopping a live deployment.
+pub(crate) fn backup_bytes(root: &Path) -> Result<u64, StagingError> {
+    let inventory = scan(&fs::canonicalize(root).map_err(io_at(root))?)?;
+    let files = inventory.entries.iter().fold(0_u64, |sum, entry| {
+        let bytes = match entry.kind {
+            ScannedKind::File { length, .. } => {
+                length.div_ceil(BLOCK_BYTES).saturating_mul(BLOCK_BYTES)
+            }
+            ScannedKind::Directory => BLOCK_BYTES,
+            ScannedKind::HardLink { .. } | ScannedKind::Symlink { .. } => 0,
+        };
+        sum.saturating_add(bytes)
+    });
+    Ok(files.saturating_add(record_space(&inventory)?))
+}
+
+fn record_space(inventory: &Inventory) -> Result<u64, StagingError> {
+    let plan = serde_json::to_vec(inventory)?.len() as u64;
+    let overhead = (inventory.entries.len() as u64).saturating_mul(256);
+    Ok(plan
+        .saturating_mul(3)
+        .saturating_add(overhead)
+        .max(BLOCK_BYTES * 3))
+}
+
+/// Every entry in path order. A file with several names is copied once and linked.
 fn scan(root: &Path) -> Result<Inventory, StagingError> {
     let metadata = fs::metadata(root).map_err(io_at(root))?;
     let mut entries = Vec::new();
@@ -900,7 +1039,7 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
         } else if found.file_type().is_symlink() {
             let target = fs::read_link(&path).map_err(io_at(&path))?;
             let resolved = normalize(&parent_of(&path).join(&target));
-            if !resolved.starts_with(root) {
+            if target.is_absolute() || !resolved.starts_with(root) {
                 return Err(StagingError::SymlinkOutside { path, target });
             }
             ScannedKind::Symlink { target }
@@ -908,6 +1047,7 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             return Err(StagingError::UnsupportedEntry(path));
         };
         entries.push(ScannedEntry {
+            owner: owner(&path, &found)?,
             path: relative,
             mode,
             kind,
@@ -918,6 +1058,8 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             path: root.to_path_buf(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            owner: owner(root, &metadata)?,
+            mode: metadata.mode() & MODE_BITS,
         },
         entries,
     })

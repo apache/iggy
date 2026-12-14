@@ -418,3 +418,61 @@ fn truncate_by(path: &Path, bytes: u64) {
     let length = file.metadata().expect("metadata").len();
     file.set_len(length - bytes).expect("truncate");
 }
+
+#[test]
+fn given_progress_left_after_publication_when_reopening_should_clean_it_up() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("generation");
+    let requested = request(&source, &generation);
+    let _staged = stage(&requested, |_| ControlFlow::Continue(())).unwrap();
+    let paths = Paths::of(&generation);
+    fs::write(&paths.plan, b"leftover").unwrap();
+    fs::write(&paths.progress, b"leftover").unwrap();
+    let _reopened = stage(&requested, |_| ControlFlow::Continue(())).unwrap();
+    assert!(!paths.plan.exists() && !paths.progress.exists());
+}
+
+#[test]
+fn given_a_record_larger_than_one_frame_when_reopening_should_check_every_frame() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("manifest");
+    let data = vec![42; MAX_FRAME_BYTES + 100];
+    write_framed(&path, &data).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(record_bytes(&path, &bytes).unwrap(), data);
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        record_bytes(&path, &bytes),
+        Err(StagingError::TornManifest(_))
+    ));
+}
+
+#[test]
+fn given_an_absolute_link_back_to_the_source_when_staging_should_refuse_it() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    symlink(source.join("metadata"), source.join("absolute")).unwrap();
+    assert!(matches!(
+        backup_bytes(&source),
+        Err(StagingError::SymlinkOutside { .. })
+    ));
+}
+
+#[test]
+fn given_a_verified_backup_when_making_a_rehearsal_copy_should_keep_the_layout_without_staging_records()
+ {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("backup");
+    let staged = stage(
+        &request(&source, &generation),
+        |_| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    let target = root.path().join("rehearsal");
+    rehearsal_copy(&generation, staged.digest, &target).unwrap();
+    verify_tree(&target, &staged.manifest).unwrap();
+    assert!(!Paths::of(&target).plan.exists());
+    assert!(!Paths::of(&target).progress.exists());
+}

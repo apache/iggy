@@ -21,7 +21,7 @@ use super::{
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{
-    DeploymentObservation, SlotHealth, SlotObservation, SlotRole, VolumeCapacity,
+    DeploymentObservation, GroupEvidence, SlotHealth, SlotObservation, SlotRole, VolumeCapacity,
 };
 use crate::cluster_control::{ClusterEndpoint, Credentials};
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
@@ -32,7 +32,7 @@ use crate::selection::{
 use crate::staging::{self, StagingError, StagingRequest};
 use crate::supervisor::{
     ExecutorError, ExecutorRefusal, ProcessIdentity, ProcessState, SlotLaunch, StopReport,
-    Supervisor, SupervisorError,
+    Supervisor, SupervisorError, digest_file,
 };
 use async_trait::async_trait;
 use iggy::prelude::{
@@ -40,10 +40,11 @@ use iggy::prelude::{
     PollingStrategy, TcpClient, TcpClientConfig, UserClient,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::net::{Ipv4Addr, TcpListener};
 use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -104,6 +105,22 @@ struct ProcessStats {
 struct CloneSet {
     supervisor: Supervisor,
     root: PathBuf,
+}
+
+#[derive(Default)]
+struct Observations {
+    ready: BTreeSet<NodeSlot>,
+    clients: BTreeMap<NodeSlot, TcpClient>,
+}
+
+impl Observations {
+    async fn disconnect(self) {
+        for client in self.clients.into_values() {
+            if let Err(error) = client.disconnect().await {
+                tracing::debug!("The canary client did not disconnect cleanly: {error}");
+            }
+        }
+    }
 }
 
 impl LocalRestartExecutor {
@@ -173,6 +190,102 @@ impl LocalRestartExecutor {
         Ok(slots)
     }
 
+    /// Revalidate the recovery record and build a restore before stopping a slot.
+    ///
+    /// # Errors
+    /// Refuses unrecorded volumes, unsupported swaps, changed source binaries,
+    /// configurations or disk identities, and insufficient staging space.
+    pub fn restore_plan(
+        &mut self,
+        root: &Path,
+        recovery: RecoveryRecord,
+        reserve: u64,
+    ) -> Result<CoordinatedPlan, RestartError> {
+        if self.settings.launches.len() != recovery.slots.len() {
+            return Err(RestartError::InvalidPlan(
+                "the restore and deployment must cover the same slots",
+            ));
+        }
+        if digest_file(&recovery.build.executable)? != recovery.build.digest {
+            return Err(RestartError::InvalidPlan(
+                "the source executable no longer matches the backup",
+            ));
+        }
+        let backup = &recovery.backup;
+        if recovery_point(&backup.slots, &backup.object_stores) != backup.recovery_point {
+            return Err(RestartError::InvalidPlan(
+                "the recovery point does not match the recorded manifests",
+            ));
+        }
+        validate_swaps(backup, reserve)?;
+        let mut slots = BTreeMap::new();
+        for (slot, choice) in &recovery.slots {
+            let launch = self.control.launch(*slot)?;
+            if launch.data_directory != choice.data_directory
+                || read_root_identity(&choice.data_directory)? != choice.root
+                || read_root_identity(
+                    &backup
+                        .slots
+                        .get(slot)
+                        .ok_or(RestartError::InvalidPlan(
+                            "a slot is missing from the backup",
+                        ))?
+                        .generation,
+                )? != choice.root
+            {
+                return Err(RestartError::InvalidPlan(
+                    "the current disks or backup do not match the recorded deployment",
+                ));
+            }
+            if self.configuration_digest(*slot, &recovery.build)? != choice.configuration {
+                return Err(RestartError::InvalidPlan(
+                    "the original launch configuration changed",
+                ));
+            }
+            let occupants = self.control.occupants(*slot)?;
+            if occupants.len() > 1 {
+                return Err(RestartError::InvalidPlan(
+                    "multiple processes occupy a restore volume",
+                ));
+            }
+            let _slot = slots.insert(
+                *slot,
+                PlannedSlot {
+                    data_directory: choice.data_directory.clone(),
+                    root: choice.root,
+                    process: occupants.first().copied(),
+                    source_configuration: choice.configuration,
+                    target_configuration: choice.configuration,
+                },
+            );
+        }
+        Ok(CoordinatedPlan {
+            kind: super::CoordinatedKind::Restore,
+            source: recovery.build.clone(),
+            target: recovery.build.clone(),
+            slots,
+            backup: BackupSettings {
+                root: root.to_owned(),
+                rehearsal: root.to_owned(),
+                object_stores: backup
+                    .object_stores
+                    .iter()
+                    .map(|copy| copy.source.clone())
+                    .collect(),
+                reserve,
+                growth_allowance: 0,
+            },
+            canaries: recovery
+                .cutoff
+                .partitions
+                .iter()
+                .map(|partition| partition.canary.clone())
+                .collect(),
+            assessment: None,
+            recovery: Some(recovery),
+        })
+    }
+
     /// The deployment as a coordinated plan sees it: one build on every slot,
     /// a slot ready when its node answers from the process found on its disk,
     /// and the space the backup and the rehearsal need.
@@ -186,10 +299,21 @@ impl LocalRestartExecutor {
         source: &PinnedBuild,
         backup: &BackupSettings,
     ) -> Result<DeploymentObservation, RestartError> {
+        for launch in &self.settings.launches {
+            let store = configured_store(launch)?;
+            if store
+                .as_ref()
+                .is_some_and(|path| !backup.object_stores.contains(path))
+            {
+                return Err(RestartError::InvalidPlan(
+                    "the configured filesystem store must be in the backup set",
+                ));
+            }
+        }
         let mut observed = Vec::with_capacity(slots.len());
         let mut bytes = 0_u64;
         for (slot, planned) in slots {
-            bytes = bytes.saturating_add(staging::tree_bytes(&planned.data_directory)?);
+            bytes = bytes.saturating_add(staging::backup_bytes(&planned.data_directory)?);
             let endpoint = self
                 .settings
                 .endpoints
@@ -221,38 +345,27 @@ impl LocalRestartExecutor {
             });
         }
         for store in &backup.object_stores {
-            bytes = bytes.saturating_add(staging::tree_bytes(store)?);
+            bytes = bytes.saturating_add(staging::backup_bytes(store)?);
         }
-        let mut volumes = Vec::with_capacity(2);
-        for (root, required) in [
-            (&backup.root, bytes),
-            (
-                &backup.rehearsal,
-                bytes.saturating_add(
-                    backup
-                        .growth_allowance
-                        .saturating_mul(u64::try_from(slots.len()).unwrap_or(u64::MAX)),
-                ),
-            ),
-        ] {
-            fs::create_dir_all(root).map_err(|error| RestartError::Io {
-                path: root.clone(),
-                source: error,
-            })?;
-            volumes.push(VolumeCapacity {
-                volume: root.display().to_string(),
-                available: fs2::available_space(root).map_err(|error| RestartError::Io {
-                    path: root.clone(),
-                    source: error,
-                })?,
-                required,
-                reserve: backup.reserve,
-            });
-        }
+        let volumes = backup_capacity(backup, bytes, slots.len())?;
+        check_paths(slots, backup)?;
         Ok(DeploymentObservation {
             lifetime,
+            groups: vec![GroupEvidence {
+                namespace: crate::rolling::METADATA_NAMESPACE,
+                voters: observed
+                    .iter()
+                    .filter(|slot| slot.role == SlotRole::Voter)
+                    .map(|slot| slot.slot)
+                    .collect(),
+                eligible: observed
+                    .iter()
+                    .filter(|slot| slot.role == SlotRole::Voter && slot.health == SlotHealth::Ready)
+                    .map(|slot| slot.slot)
+                    .collect(),
+                busy: None,
+            }],
             slots: observed,
-            groups: Vec::new(),
             pending_operations: Vec::new(),
             volumes,
             recovery_point: None,
@@ -272,8 +385,56 @@ impl LocalRestartExecutor {
         }
     }
 
+    fn isolated(&self) -> Result<Self, ExecutorError> {
+        let mut settings = self.settings.clone();
+        let unavailable =
+            |error: std::io::Error| refused(ExecutorRefusal::Unavailable, error.to_string());
+        let mut listeners = Vec::new();
+        let mut reserve = || {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
+            let address = listener.local_addr().map_err(unavailable)?;
+            listeners.push(listener);
+            Ok::<_, ExecutorError>(address)
+        };
+        let mut roster = BTreeMap::new();
+        for endpoint in &mut settings.endpoints {
+            let tcp = reserve()?;
+            let http = reserve()?;
+            let replica = reserve()?;
+            endpoint.tcp = tcp.to_string();
+            endpoint.http = Some(format!("http://{http}"));
+            let _previous = roster.insert(endpoint.slot, (tcp, http, replica));
+        }
+        for launch in &mut settings.launches {
+            let (own_tcp, own_http, _) = roster.get(&launch.slot).ok_or_else(|| {
+                refused(
+                    ExecutorRefusal::Unavailable,
+                    format!("missing endpoints for {}", launch.slot),
+                )
+            })?;
+            let env = &mut launch.environment;
+            let _tcp = env.insert("IGGY_TCP_ADDRESS".into(), own_tcp.to_string());
+            let _http = env.insert("IGGY_HTTP_ADDRESS".into(), own_http.to_string());
+            let _quic = env.insert("IGGY_QUIC_ENABLED".into(), "false".into());
+            let _ws = env.insert("IGGY_WEBSOCKET_ENABLED".into(), "false".into());
+            for (slot, (tcp, http, replica)) in &roster {
+                let id = slot.0;
+                for (field, value) in [
+                    ("IP", "127.0.0.1".to_owned()),
+                    ("PORTS_TCP", tcp.port().to_string()),
+                    ("PORTS_TCP_REPLICA", replica.port().to_string()),
+                    ("PORTS_HTTP", http.port().to_string()),
+                ] {
+                    let _old = env.insert(format!("IGGY_CLUSTER_NODES_{id}_{field}"), value);
+                }
+            }
+        }
+        drop(listeners);
+        Ok(Self::new(settings)?)
+    }
+
     /// Clone the backup below `root`, preflight every clone with `build` and start it.
-    fn boot_clones(
+    async fn boot_clones(
         &self,
         build: &PinnedBuild,
         backup: &BackupRecord,
@@ -288,35 +449,28 @@ impl LocalRestartExecutor {
         ExecutorError,
     > {
         let launches = clone_launches(&self.settings.launches, build, root);
-        fs::create_dir_all(root).map_err(|error| {
-            refused(
-                ExecutorRefusal::Unavailable,
-                format!("cannot create {}: {error}", root.display()),
-            )
-        })?;
+        let source = backup.clone();
+        let directory = root.to_path_buf();
+        let (launches, metadata) = tokio::task::spawn_blocking(move || {
+            prepare_clones(launches, &source, &directory, reserve)
+        })
+        .await
+        .map_err(|error| worker_failure(&error))??;
         let mut supervisor = Supervisor::new(launches.clone())?;
-        let mut metadata = MetadataPosition(0);
-        for launch in &launches {
-            let copy = backup.slots.get(&launch.slot).ok_or_else(|| {
-                refused(
-                    ExecutorRefusal::Unavailable,
-                    format!("the backup has no copy of {}", launch.slot),
-                )
-            })?;
-            let _: staging::StagedTree = staging::stage(
-                &StagingRequest {
-                    source: copy.generation.clone(),
-                    generation: launch.data_directory.clone(),
-                    reserve,
-                    quota: None,
-                },
-                |_| ControlFlow::Continue(()),
-            )?;
-            metadata = metadata.max(metadata_position(&run_preflight(launch)?));
-        }
         let mut processes = BTreeMap::new();
         for launch in &launches {
-            let process = supervisor.start(launch.slot, &build.executable, build.digest)?;
+            let process = match supervisor.start(launch.slot, &build.executable, build.digest) {
+                Ok(process) => process,
+                Err(error) => {
+                    let mut failure = None;
+                    for started in processes.values() {
+                        if let Err(cleanup) = supervisor.stop(started, self.settings.grace) {
+                            failure = Some(cleanup);
+                        }
+                    }
+                    return Err(failure.unwrap_or(error).into());
+                }
+            };
             let _: Option<ProcessIdentity> = processes.insert(launch.slot, process);
         }
         Ok((
@@ -344,13 +498,21 @@ impl LocalRestartExecutor {
         let wire = build.identity.key.wire.0;
         let mut previous: Option<Ledger> = None;
         let mut last_failure = String::from("nothing was observed");
-        loop {
+        let mut observed = Observations::default();
+        let result = loop {
             match self
-                .observe_set(supervisor, launches, wire, processes, canaries)
+                .observe_set(
+                    supervisor,
+                    launches,
+                    wire,
+                    processes,
+                    canaries,
+                    &mut observed,
+                )
                 .await
             {
                 Ok(ledger) => match expected {
-                    Some(expected) if ledger == *expected => return Ok(ledger),
+                    Some(expected) if ledger == *expected => break Ok(ledger),
                     Some(expected) => {
                         last_failure = format!(
                             "the canaries served {} messages, the cutoff holds {}",
@@ -358,19 +520,21 @@ impl LocalRestartExecutor {
                             message_count(expected)
                         );
                     }
-                    None if previous.as_ref() == Some(&ledger) => return Ok(ledger),
+                    None if previous.as_ref() == Some(&ledger) => break Ok(ledger),
                     None => previous = Some(ledger),
                 },
                 Err(Observation::Fatal(detail)) => {
-                    return Err(refused(ExecutorRefusal::StartFailed, detail));
+                    break Err(refused(ExecutorRefusal::StartFailed, detail));
                 }
                 Err(Observation::Pending(detail)) => last_failure = detail,
             }
             if Instant::now() >= deadline {
-                return Err(refused(ExecutorRefusal::StartFailed, last_failure));
+                break Err(refused(ExecutorRefusal::StartFailed, last_failure));
             }
             sleep(self.settings.poll_interval).await;
-        }
+        };
+        observed.disconnect().await;
+        result
     }
 
     async fn observe_set(
@@ -380,6 +544,7 @@ impl LocalRestartExecutor {
         wire: u32,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         canaries: &[Canary],
+        observed: &mut Observations,
     ) -> Result<Ledger, Observation> {
         for (slot, process) in processes {
             if supervisor
@@ -391,6 +556,9 @@ impl LocalRestartExecutor {
                     "process {} of {slot} exited after its start",
                     process.pid.0
                 )));
+            }
+            if observed.ready.contains(slot) {
+                continue;
             }
             let launch = launches
                 .iter()
@@ -417,7 +585,9 @@ impl LocalRestartExecutor {
                 .and_then(|endpoint| endpoint.http.clone())
                 .ok_or_else(|| Observation::Fatal(format!("{slot} has no HTTP address")))?;
             match self.process_id(&endpoint).await {
-                Ok(pid) if pid == process.pid.0 => {}
+                Ok(pid) if pid == process.pid.0 => {
+                    let _first = observed.ready.insert(*slot);
+                }
                 Ok(pid) => {
                     return Err(Observation::Fatal(format!(
                         "{slot} answered from process {pid}, not the started {}",
@@ -431,7 +601,7 @@ impl LocalRestartExecutor {
                 }
             }
         }
-        self.read_ledger(canaries)
+        self.read_ledger(canaries, observed)
             .await
             .map_err(Observation::Pending)
     }
@@ -470,11 +640,15 @@ impl LocalRestartExecutor {
     }
 
     /// The longest history of every canary any node serves.
-    async fn read_ledger(&self, canaries: &[Canary]) -> Result<Ledger, String> {
+    async fn read_ledger(
+        &self,
+        canaries: &[Canary],
+        observed: &mut Observations,
+    ) -> Result<Ledger, String> {
         let mut longest: Vec<Option<Vec<LedgerEntry>>> = vec![None; canaries.len()];
         let mut failures = Vec::new();
         for endpoint in &self.settings.endpoints {
-            match self.read_from(endpoint, canaries).await {
+            match self.read_from(endpoint, canaries, observed).await {
                 Ok(histories) => {
                     for (best, history) in longest.iter_mut().zip(histories) {
                         if best.as_ref().is_none_or(|best| best.len() < history.len()) {
@@ -482,7 +656,10 @@ impl LocalRestartExecutor {
                         }
                     }
                 }
-                Err(error) => failures.push(format!("{}: {error}", endpoint.slot)),
+                Err(error) => {
+                    let _failed = observed.clients.remove(&endpoint.slot);
+                    failures.push(format!("{}: {error}", endpoint.slot));
+                }
             }
         }
         let partitions = canaries
@@ -510,18 +687,25 @@ impl LocalRestartExecutor {
         &self,
         endpoint: &ClusterEndpoint,
         canaries: &[Canary],
+        observed: &mut Observations,
     ) -> Result<Vec<Vec<LedgerEntry>>, IggyError> {
-        let client = TcpClient::create(Arc::new(TcpClientConfig {
-            server_address: endpoint.tcp.clone(),
-            ..TcpClientConfig::default()
-        }))?;
-        client.connect().await?;
-        let _: IdentityInfo = client
-            .login_user(
-                &self.settings.credentials.username,
-                self.settings.credentials.password(),
-            )
-            .await?;
+        let client = match observed.clients.entry(endpoint.slot) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                let client = TcpClient::create(Arc::new(TcpClientConfig {
+                    server_address: endpoint.tcp.clone(),
+                    ..TcpClientConfig::default()
+                }))?;
+                client.connect().await?;
+                let _: IdentityInfo = client
+                    .login_user(
+                        &self.settings.credentials.username,
+                        self.settings.credentials.password(),
+                    )
+                    .await?;
+                vacant.insert(client)
+            }
+        };
         let mut histories = Vec::with_capacity(canaries.len());
         for canary in canaries {
             let stream = Identifier::named(&canary.stream)?;
@@ -563,21 +747,39 @@ impl LocalRestartExecutor {
             }
             histories.push(entries);
         }
-        if let Err(error) = client.disconnect().await {
-            tracing::debug!("The canary client did not disconnect cleanly: {error}");
-        }
         Ok(histories)
     }
 
     fn stop_clones(&self, clones: &mut CloneSet) -> Result<(), ExecutorError> {
         let grace = self.settings.grace;
         let slots: Vec<NodeSlot> = clones.supervisor.slots().collect();
+        let mut failure = None;
         for slot in slots {
-            for occupant in clones.supervisor.occupants(slot)? {
-                let _: StopReport = clones.supervisor.stop(&occupant, grace)?;
+            let occupants = match clones.supervisor.occupants(slot) {
+                Ok(found) => found,
+                Err(error) => {
+                    failure = Some(ExecutorError::from(error));
+                    continue;
+                }
+            };
+            for occupant in occupants {
+                let executable = &clones.supervisor.launch(slot)?.executable;
+                if digest_file(executable)? != occupant.executable {
+                    failure = Some(refused(
+                        ExecutorRefusal::IdentityMismatch,
+                        format!(
+                            "unrecognized process {} in the rehearsal directory of {slot}",
+                            occupant.pid.0
+                        ),
+                    ));
+                    continue;
+                }
+                if let Err(error) = clones.supervisor.stop(&occupant, grace) {
+                    failure = Some(error.into());
+                }
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Stop whatever an interrupted rehearsal left running under `root` and remove it.
@@ -586,7 +788,18 @@ impl LocalRestartExecutor {
             return Ok(());
         }
         let mut leftovers = CloneSet {
-            supervisor: Supervisor::new(clone_launches(&self.settings.launches, build, root))?,
+            supervisor: Supervisor::new(
+                clone_launches(&self.settings.launches, build, root)
+                    .into_iter()
+                    .filter(|launch| launch.data_directory.exists())
+                    .map(|mut launch| {
+                        // An interrupted rehearsal used private ports that a new run cannot reconstruct.
+                        launch.environment.retain(|name, _| {
+                            matches!(name.as_str(), DATA_PATH_VARIABLE | CONFIG_PATH_VARIABLE)
+                        });
+                        launch
+                    }),
+            )?,
             root: root.to_path_buf(),
         };
         self.stop_clones(&mut leftovers)?;
@@ -601,6 +814,18 @@ impl LocalRestartExecutor {
 
 #[async_trait]
 impl RestartExecutor for LocalRestartExecutor {
+    async fn clear_clones(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+    ) -> Result<(), ExecutorError> {
+        if plan.kind == super::CoordinatedKind::Restart {
+            let root = plan.backup.rehearsal.join(format!("g{}", generation.0));
+            self.clear_rehearsal(&root.join("source"), &plan.source)?;
+            self.clear_rehearsal(&root.join("target"), &plan.target)?;
+        }
+        Ok(())
+    }
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         Ok(self.control.occupants(slot)?)
     }
@@ -610,9 +835,13 @@ impl RestartExecutor for LocalRestartExecutor {
     }
 
     async fn sample(&mut self, canaries: &[Canary]) -> Result<Ledger, ExecutorError> {
-        self.read_ledger(canaries)
+        let mut observed = Observations::default();
+        let result = self
+            .read_ledger(canaries, &mut observed)
             .await
-            .map_err(ExecutorError::Uncertain)
+            .map_err(ExecutorError::Uncertain);
+        observed.disconnect().await;
+        result
     }
 
     async fn back_up(
@@ -627,29 +856,58 @@ impl RestartExecutor for LocalRestartExecutor {
                 format!("cannot create {}: {error}", root.display()),
             )
         })?;
-        let mut slots = BTreeMap::new();
-        for (slot, planned) in &plan.slots {
-            let held = self.control.volume_holders(*slot)?;
-            if !held.is_empty() {
+        for slot in plan.slots.keys() {
+            if !self.control.volume_holders(*slot)?.is_empty() {
                 return Err(refused(
                     ExecutorRefusal::VolumeHeld,
                     format!("{slot} is still in use, a backup needs every slot stopped"),
                 ));
             }
-            let copy = back_up_tree(
-                &planned.data_directory,
-                &root.join(format!("node-{}", slot.0)),
-                plan.backup.reserve,
-            )?;
-            let _: Option<BackupCopy> = slots.insert(*slot, copy);
+        }
+        let mut slots = BTreeMap::new();
+        let reserve = plan.backup.reserve;
+        let jobs: Vec<_> = plan
+            .slots
+            .iter()
+            .map(|(slot, planned)| (*slot, planned.data_directory.clone()))
+            .collect();
+        for batch in jobs.chunks(4) {
+            let mut workers = Vec::with_capacity(batch.len());
+            for (slot, directory) in batch {
+                let target = root.join(format!("node-{}", slot.0));
+                let source = directory.clone();
+                workers.push((
+                    *slot,
+                    tokio::task::spawn_blocking(move || back_up_tree(&source, &target, reserve)),
+                ));
+            }
+            // Drain the entire batch before cancellation may restart any source process.
+            let mut failure = None;
+            for (slot, worker) in workers {
+                match worker
+                    .await
+                    .map_err(|error| worker_failure(&error))
+                    .and_then(std::convert::identity)
+                {
+                    Ok(copy) => {
+                        let _previous = slots.insert(slot, copy);
+                    }
+                    Err(error) => failure = Some(error),
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
         }
         let mut object_stores = Vec::with_capacity(plan.backup.object_stores.len());
         for (index, store) in plan.backup.object_stores.iter().enumerate() {
-            object_stores.push(back_up_tree(
-                store,
-                &root.join(format!("object-store-{index}")),
-                plan.backup.reserve,
-            )?);
+            let directory = root.join(format!("object-store-{index}"));
+            let source = store.clone();
+            object_stores.push(
+                tokio::task::spawn_blocking(move || back_up_tree(&source, &directory, reserve))
+                    .await
+                    .map_err(|error| worker_failure(&error))??,
+            );
         }
         let point = recovery_point(&slots, &object_stores);
         tracing::info!(
@@ -676,10 +934,13 @@ impl RestartExecutor for LocalRestartExecutor {
         self.clear_rehearsal(&source_root, &plan.source)?;
         self.clear_rehearsal(&target_root, &plan.target)?;
 
-        let (mut source_set, source_processes, metadata) =
-            self.boot_clones(&plan.source, backup, &source_root, plan.backup.reserve)?;
-        let source_launches = clone_launches(&self.settings.launches, &plan.source, &source_root);
-        let cutoff = self
+        let isolated = self.isolated()?;
+        let (mut source_set, source_processes, metadata) = isolated
+            .boot_clones(&plan.source, backup, &source_root, plan.backup.reserve)
+            .await?;
+        let source_launches =
+            clone_launches(&isolated.settings.launches, &plan.source, &source_root);
+        let cutoff = isolated
             .await_set(
                 &mut source_set.supervisor,
                 &source_launches,
@@ -689,9 +950,16 @@ impl RestartExecutor for LocalRestartExecutor {
                 None,
             )
             .await;
-        self.stop_clones(&mut source_set)?;
-        self.clear_rehearsal(&source_root, &plan.source)?;
+        isolated.stop_clones(&mut source_set)?;
+        isolated.clear_rehearsal(&source_root, &plan.source)?;
         let cutoff = cutoff?;
+        if !cutoff.fits_journal() {
+            return Err(refused(
+                ExecutorRefusal::StartFailed,
+                "the stopped canary cutoff exceeds 8 MiB. Cancel and choose smaller canaries"
+                    .into(),
+            ));
+        }
         if !cutoff.covers(floor) {
             return Err(refused(
                 ExecutorRefusal::StartFailed,
@@ -700,10 +968,12 @@ impl RestartExecutor for LocalRestartExecutor {
             ));
         }
 
-        let (mut target_set, target_processes, _) =
-            self.boot_clones(&plan.target, backup, &target_root, plan.backup.reserve)?;
-        let target_launches = clone_launches(&self.settings.launches, &plan.target, &target_root);
-        let served = self
+        let (mut target_set, target_processes, _) = isolated
+            .boot_clones(&plan.target, backup, &target_root, plan.backup.reserve)
+            .await?;
+        let target_launches =
+            clone_launches(&isolated.settings.launches, &plan.target, &target_root);
+        let served = isolated
             .await_set(
                 &mut target_set.supervisor,
                 &target_launches,
@@ -713,14 +983,14 @@ impl RestartExecutor for LocalRestartExecutor {
                 Some(&cutoff),
             )
             .await;
-        self.stop_clones(&mut target_set)?;
+        isolated.stop_clones(&mut target_set)?;
         let mut growth = 0;
         for launch in &target_launches {
             let before = backup.slots.get(&launch.slot).map_or(0, |copy| copy.bytes);
             let after = staging::tree_bytes(&launch.data_directory)?;
             growth = growth.max(after.saturating_sub(before));
         }
-        self.clear_rehearsal(&target_root, &plan.target)?;
+        isolated.clear_rehearsal(&target_root, &plan.target)?;
         let _: Ledger = served?;
         if growth > plan.backup.growth_allowance {
             return Err(refused(
@@ -731,30 +1001,12 @@ impl RestartExecutor for LocalRestartExecutor {
                 ),
             ));
         }
-        verify_originals(plan, backup)?;
-        let record = RecoveryRecord {
-            generation,
-            backup: backup.clone(),
-            cutoff: cutoff.clone(),
-            build: plan.source.clone(),
-            slots: plan
-                .slots
-                .iter()
-                .map(|(slot, planned)| {
-                    (
-                        *slot,
-                        SlotSelection {
-                            data_directory: planned.data_directory.clone(),
-                            root: planned.root,
-                            configuration: planned.source_configuration,
-                        },
-                    )
-                })
-                .collect(),
-        };
-        record
-            .store(&recovery_record_path(&plan.backup.root, generation))
-            .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
+        let originals = plan.clone();
+        let saved = backup.clone();
+        tokio::task::spawn_blocking(move || verify_originals(&originals, &saved))
+            .await
+            .map_err(|error| worker_failure(&error))??;
+        store_recovery(plan, generation, backup, &cutoff)?;
         Ok(RehearsalReport {
             cutoff,
             metadata,
@@ -787,7 +1039,9 @@ impl RestartExecutor for LocalRestartExecutor {
         build: &PinnedBuild,
         selection: &Selection,
     ) -> Result<ProcessIdentity, ExecutorError> {
-        selection::check(Some(selection), slot, build.digest, &mut FileSelectors)
+        let configuration = self.configuration_digest(slot, build)?;
+        selection
+            .check_launch(slot, build.digest, configuration, &mut FileSelectors)
             .map_err(|error| refused(ExecutorRefusal::StartFailed, error.to_string()))?;
         Ok(self
             .supervisor_for(build)?
@@ -814,7 +1068,7 @@ impl RestartExecutor for LocalRestartExecutor {
             }
         }
         for (slot, process) in processes {
-            let occupants = self.control.occupants(*slot)?;
+            let occupants = self.supervisor_for(build)?.occupants(*slot)?;
             if occupants.len() != 1
                 || occupants.iter().any(|occupant| {
                     (occupant.boot, occupant.executable) != (process.boot, build.digest)
@@ -871,21 +1125,26 @@ impl RestartExecutor for LocalRestartExecutor {
             )?;
             let _: Option<PathBuf> = superseded.insert(*slot, kept);
         }
+        let mut object_stores = Vec::with_capacity(recovery.backup.object_stores.len());
         for copy in &recovery.backup.object_stores {
-            let _: PathBuf = swap_in(
+            let kept = swap_in(
                 &copy.generation,
                 copy.manifest,
                 &copy.source,
                 generation,
                 plan.backup.reserve,
             )?;
+            object_stores.push(kept);
         }
         tracing::warn!(
             generation = generation.0,
             "Every data directory now holds recovery point {}.",
             recovery.backup.recovery_point
         );
-        Ok(RestoreOutcome { superseded })
+        Ok(RestoreOutcome {
+            superseded,
+            object_stores,
+        })
     }
 }
 
@@ -899,6 +1158,181 @@ impl From<StagingError> for ExecutorError {
 enum Observation {
     Fatal(String),
     Pending(String),
+}
+
+fn store_recovery(
+    plan: &CoordinatedPlan,
+    generation: PlanGeneration,
+    backup: &BackupRecord,
+    cutoff: &Ledger,
+) -> Result<(), ExecutorError> {
+    let record = RecoveryRecord {
+        generation,
+        backup: backup.clone(),
+        cutoff: cutoff.clone(),
+        build: plan.source.clone(),
+        slots: plan
+            .slots
+            .iter()
+            .map(|(slot, planned)| {
+                (
+                    *slot,
+                    SlotSelection {
+                        data_directory: planned.data_directory.clone(),
+                        root: planned.root,
+                        configuration: planned.source_configuration,
+                    },
+                )
+            })
+            .collect(),
+    };
+    record
+        .store(&recovery_record_path(&plan.backup.root, generation))
+        .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
+    Ok(())
+}
+
+fn worker_failure(error: &tokio::task::JoinError) -> ExecutorError {
+    ExecutorError::Uncertain(error.to_string())
+}
+
+fn prepare_clones(
+    mut launches: Vec<SlotLaunch>,
+    backup: &BackupRecord,
+    root: &Path,
+    reserve: u64,
+) -> Result<(Vec<SlotLaunch>, MetadataPosition), ExecutorError> {
+    fs::create_dir_all(root).map_err(|error| {
+        refused(
+            ExecutorRefusal::Unavailable,
+            format!("cannot create {}: {error}", root.display()),
+        )
+    })?;
+    let required = backup
+        .slots
+        .values()
+        .chain(&backup.object_stores)
+        .fold(reserve, |total, copy| total.saturating_add(copy.bytes));
+    let available = fs2::available_space(root)
+        .map_err(|source| refused(ExecutorRefusal::Unavailable, source.to_string()))?;
+    if required > available {
+        return Err(StagingError::InsufficientSpace {
+            required,
+            available,
+        }
+        .into());
+    }
+    let mut stores = Vec::new();
+    for (index, copy) in backup.object_stores.iter().enumerate() {
+        let directory = root.join(format!("store-{index}"));
+        staging::rehearsal_copy(&copy.generation, copy.manifest, &directory)?;
+        stores.push((copy.source.clone(), directory));
+    }
+    for launch in &mut launches {
+        if let Some(store) = configured_store(launch)? {
+            let (_, directory) = stores
+                .iter()
+                .find(|(source, _)| *source == store)
+                .ok_or_else(|| {
+                    refused(
+                        ExecutorRefusal::Unavailable,
+                        format!("missing object store backup for {}", store.display()),
+                    )
+                })?;
+            let _old = launch.environment.insert(
+                "IGGY_TIERED_STORAGE_PATH".into(),
+                directory.display().to_string(),
+            );
+        }
+    }
+    let mut metadata = MetadataPosition(0);
+    for launch in &launches {
+        let copy = backup.slots.get(&launch.slot).ok_or_else(|| {
+            refused(
+                ExecutorRefusal::Unavailable,
+                format!("the backup has no copy of {}", launch.slot),
+            )
+        })?;
+        staging::rehearsal_copy(&copy.generation, copy.manifest, &launch.data_directory)?;
+        metadata = metadata.max(metadata_position(&run_preflight(launch)?));
+    }
+    Ok((launches, metadata))
+}
+
+fn backup_capacity(
+    backup: &BackupSettings,
+    bytes: u64,
+    slots: usize,
+) -> Result<Vec<VolumeCapacity>, RestartError> {
+    let mut volumes: Vec<VolumeCapacity> = Vec::with_capacity(2);
+    let mut device = None;
+    for (root, required) in [
+        (&backup.root, bytes),
+        (
+            &backup.rehearsal,
+            bytes.saturating_add(
+                backup
+                    .growth_allowance
+                    .saturating_mul(u64::try_from(slots).unwrap_or(u64::MAX)),
+            ),
+        ),
+    ] {
+        fs::create_dir_all(root).map_err(|error| RestartError::Io {
+            path: root.clone(),
+            source: error,
+        })?;
+        let current = fs::metadata(root)
+            .map_err(|source| RestartError::Io {
+                path: root.clone(),
+                source,
+            })?
+            .dev();
+        if device == Some(current)
+            && let Some(same) = volumes.first_mut()
+        {
+            same.required = same.required.saturating_add(required);
+            continue;
+        }
+        device = Some(current);
+        volumes.push(VolumeCapacity {
+            volume: root.display().to_string(),
+            available: fs2::available_space(root).map_err(|error| RestartError::Io {
+                path: root.clone(),
+                source: error,
+            })?,
+            required,
+            reserve: backup.reserve,
+        });
+    }
+    Ok(volumes)
+}
+
+fn check_paths(
+    slots: &BTreeMap<NodeSlot, PlannedSlot>,
+    backup: &BackupSettings,
+) -> Result<(), RestartError> {
+    let mut resolved = Vec::new();
+    for path in slots
+        .values()
+        .map(|planned| &planned.data_directory)
+        .chain(&backup.object_stores)
+        .chain([&backup.root, &backup.rehearsal])
+    {
+        let absolute = fs::canonicalize(path).map_err(|source| RestartError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if resolved
+            .iter()
+            .any(|other: &PathBuf| other.starts_with(&absolute) || absolute.starts_with(other))
+        {
+            return Err(RestartError::InvalidPlan(
+                "data, store, backup and rehearsal paths must be disjoint",
+            ));
+        }
+        resolved.push(absolute);
+    }
+    Ok(())
 }
 
 /// The launches of `build`: its executable and, when it names one, its configuration.
@@ -917,6 +1351,46 @@ fn launches_for(base: &[SlotLaunch], build: &PinnedBuild) -> Vec<SlotLaunch> {
             launch
         })
         .collect()
+}
+
+fn configured_store(launch: &SlotLaunch) -> Result<Option<PathBuf>, ExecutorError> {
+    let problem = |message: String| refused(ExecutorRefusal::Unavailable, message);
+    let config = launch
+        .configuration
+        .as_ref()
+        .map(|path| {
+            fs::read_to_string(path)
+                .map_err(|error| problem(format!("cannot read {}: {error}", path.display())))
+        })
+        .transpose()?
+        .map(|text| {
+            toml::from_str::<toml::Table>(&text).map_err(|error| problem(error.to_string()))
+        })
+        .transpose()?;
+    let entry = |key: &str| config.as_ref()?.get("tiered_storage")?.get(key)?.as_str();
+    let backend = launch
+        .environment
+        .get("IGGY_TIERED_STORAGE_BACKEND")
+        .map(String::as_str)
+        .or_else(|| entry("backend"))
+        .unwrap_or("none");
+    match backend {
+        "none" => Ok(None),
+        "fs" => launch
+            .environment
+            .get("IGGY_TIERED_STORAGE_PATH")
+            .map(String::as_str)
+            .or_else(|| entry("path"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(Some)
+            .ok_or_else(|| {
+                problem("a rehearsal requires an absolute filesystem store path".into())
+            }),
+        _ => Err(problem(format!(
+            "cannot isolate the {backend} object store during rehearsal"
+        ))),
+    }
 }
 
 /// The launches of `build` on clones below `root`, forced away from every original path.
@@ -939,6 +1413,16 @@ fn clone_launches(base: &[SlotLaunch], build: &PinnedBuild, root: &Path) -> Vec<
 
 /// Prove every original disk still holds exactly the backup taken from it.
 fn verify_originals(plan: &CoordinatedPlan, backup: &BackupRecord) -> Result<(), ExecutorError> {
+    for copy in &backup.object_stores {
+        let (manifest, digest) = staging::verify_generation(&copy.generation)?;
+        if digest != copy.manifest {
+            return Err(refused(
+                ExecutorRefusal::Unavailable,
+                "object store backup changed during rehearsal".into(),
+            ));
+        }
+        staging::verify_tree(&copy.source, &manifest)?;
+    }
     for (slot, planned) in &plan.slots {
         let copy = backup.slots.get(slot).ok_or_else(|| {
             refused(
@@ -983,6 +1467,39 @@ fn back_up_tree(
         manifest: staged.digest,
         bytes: staged.manifest.bytes,
     })
+}
+
+fn validate_swaps(backup: &BackupRecord, reserve: u64) -> Result<(), RestartError> {
+    let mut required = BTreeMap::<u64, u64>::new();
+    for copy in backup.slots.values().chain(&backup.object_stores) {
+        let (manifest, digest) = staging::verify_generation(&copy.generation)?;
+        if digest != copy.manifest || manifest.source.path != copy.source {
+            return Err(RestartError::InvalidPlan(
+                "backup manifest or restore path changed",
+            ));
+        }
+        let parent = copy.source.parent().ok_or(RestartError::InvalidPlan(
+            "the restore cannot swap a filesystem root",
+        ))?;
+        let io_error = |source| RestartError::Io {
+            path: copy.source.clone(),
+            source,
+        };
+        let device = fs::metadata(parent).map_err(io_error)?.dev();
+        if fs::metadata(&copy.source).map_err(io_error)?.dev() != device {
+            return Err(RestartError::InvalidPlan(
+                "the restore cannot swap a mount point",
+            ));
+        }
+        let bytes = required.entry(device).or_insert(reserve);
+        *bytes = bytes.saturating_add(staging::backup_bytes(&copy.generation)?);
+        if *bytes > fs2::available_space(parent).map_err(io_error)? {
+            return Err(RestartError::InvalidPlan(
+                "insufficient free space on the restore volume",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Stage a copy of the backup next to `target`, keep `target` aside and rename the copy into place.
@@ -1126,13 +1643,28 @@ fn metadata_position(report: &str) -> MetadataPosition {
 
 /// The replica wire revision the newest boot in `log` reported.
 fn logged_wire(log: &Path) -> Option<u32> {
-    let text = strip_escapes(&String::from_utf8_lossy(&fs::read(log).ok()?));
-    let start = text.rfind(WIRE_LOG_FIELD)? + WIRE_LOG_FIELD.len();
-    text[start..]
-        .split(|character: char| !character.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+    const WINDOW: u64 = 64 * 1024;
+    let mut file = File::open(log).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    while end > 0 {
+        let start = end.saturating_sub(WINDOW);
+        let _position = file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        let _read = Read::by_ref(&mut file)
+            .take(end - start + 256)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = strip_escapes(&String::from_utf8_lossy(&bytes));
+        if let Some(position) = text.rfind(WIRE_LOG_FIELD) {
+            return text[position + WIRE_LOG_FIELD.len()..]
+                .split(|character: char| !character.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok();
+        }
+        end = start;
+    }
+    None
 }
 
 /// `text` without terminal color sequences, which a log may carry around field names.

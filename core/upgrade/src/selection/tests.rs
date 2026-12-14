@@ -481,3 +481,30 @@ fn identity_bytes(node: u8, disk: u128) -> Vec<u8> {
     bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes
 }
+
+#[test]
+fn given_a_changed_launch_when_authorizing_a_start_should_refuse_configuration_drift() {
+    let fixture = Fixture::new();
+    let selection = fixture.selection(2, Digest::of(b"target"));
+    let _outcome = reconcile(Some(&selection), &fixture.directories(), &mut FileSelectors).unwrap();
+    let slot = NodeSlot(1);
+    let error = selection
+        .check_launch(
+            slot,
+            selection.build,
+            Digest::of(b"other config"),
+            &mut FileSelectors,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error,SelectionError::Contradiction(Contradiction::ConfigurationChanged(changed)) if changed==slot)
+    );
+    selection
+        .check_launch(
+            slot,
+            selection.build,
+            selection.slots[&slot].configuration,
+            &mut FileSelectors,
+        )
+        .unwrap();
+}
