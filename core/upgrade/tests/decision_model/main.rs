@@ -147,7 +147,13 @@ fn given_group_restarts_and_a_restored_image_when_exploring_should_stay_safe_and
     let report = explore(&restarts_and_restores(), Stop::Never);
 
     assert_finishes(&report);
-    assert_reached(&report, &[Situation::RestoredImageIsolated]);
+    assert_reached(
+        &report,
+        &[
+            Situation::RestoredImageIsolated,
+            Situation::RestoredSourceServing,
+        ],
+    );
 }
 
 #[test]
@@ -245,6 +251,9 @@ fn given_each_guard_when_listing_negative_controls_should_cover_every_guard() {
         let name = match guard {
             Guard::ManifestAfterEverySeal => {
                 control!(given_a_manifest_with_one_seal_when_granting_should_let_the_unsealed_group_serve)
+            }
+            Guard::RefreshCapturedCut => {
+                control!(given_a_stale_capture_cut_when_sealing_should_lose_the_acknowledged_write)
             }
             Guard::ProgressAfterData => {
                 control!(given_progress_before_data_when_the_importer_restarts_should_open_without_the_data)
@@ -634,11 +643,12 @@ fn explore_from(spec: &Spec, root: World, stop: Stop) -> Report {
     let mut spec = spec.clone();
     if matches!(stop, Stop::Never)
         && spec.disabled.is_none()
-        && let Some(states_max) = std::env::var(STATES_MAX)
-            .ok()
-            .and_then(|value| value.parse().ok())
+        && let Some(states_max) = std::env::var_os(STATES_MAX)
     {
-        spec.bounds.states_max = states_max;
+        spec.bounds.states_max = states_max
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .expect("IGGY_MIGRATION_MODEL_STATES_MAX must be a usize");
     }
     let report = Explorer::from_root(&spec, root, stop).run();
     println!("{}", report.render());
@@ -800,7 +810,7 @@ fn given_an_external_source_record_when_restoring_should_require_the_selected_di
     };
     assert_eq!(
         actions::restore_image(source, 2, 0, 0, true),
-        Restored::Serving
+        Restored::Source
     );
     assert_eq!(
         actions::restore_image(source, 2, 0, 3, true),
@@ -816,6 +826,7 @@ fn given_an_external_source_record_when_restoring_should_require_the_selected_di
 fn given_writes_during_capture_when_sealing_should_preserve_the_acknowledged_cut() {
     let mut spec = Spec::reference("capture writes");
     spec.scenario = spec::Scenario::CaptureWrite;
+    spec.bounds.group_restarts = 1;
     let original = scripted(&spec, &[Action::Write { deployment: 0 }]);
     let report = explore_from(&spec, original, Stop::Never);
     assert_finishes(&report);
@@ -823,6 +834,25 @@ fn given_writes_during_capture_when_sealing_should_preserve_the_acknowledged_cut
         &report,
         &[Situation::DestinationServed, Situation::SourceResumed],
     );
+}
+
+#[test]
+fn given_a_stale_capture_cut_when_sealing_should_lose_the_acknowledged_write() {
+    let mut spec = Spec::reference("stale capture cut");
+    spec.scenario = spec::Scenario::CaptureWrite;
+    let original = scripted(&spec, &[Action::Write { deployment: 0 }]);
+    let report = mutant_from(
+        &spec,
+        original,
+        Guard::RefreshCapturedCut,
+        Stop::AtHistoryViolation,
+    );
+    assert_history(&report, 24, |violation| {
+        matches!(
+            violation,
+            Violation::AcknowledgedWriteLost { generation: 1 }
+        )
+    });
 }
 
 #[test]

@@ -146,6 +146,8 @@ pub(crate) struct SimReplica {
     /// restart: distinct incarnations, byte-identical replay. See
     /// `VsrConsensus::set_incarnation`.
     pub metadata_incarnation: u128,
+    /// The local disk seen at boot, independent of the cluster's recorded binding.
+    storage_incarnation: StorageIncarnation,
     /// One durable superblock per materialised partition group, with the incarnation
     /// it belongs to, retained like `superblock` so a re-materialised group recovers
     /// its recorded `(view, log_view)` instead of re-entering view 0. Storeless, the
@@ -231,6 +233,7 @@ impl SimReplica {
             superblock,
             metadata_journal,
             metadata_incarnation,
+            storage_incarnation: disk_incarnation(id),
             partition_superblocks: RefCell::new(HashMap::new()),
             partition_storage: SimStorage::default(),
             partial_wal_resets: Cell::new(0),
@@ -2045,6 +2048,7 @@ impl Simulator {
             superblock,
             metadata_journal,
             metadata_incarnation,
+            storage_incarnation: self.replicas[idx].storage_incarnation,
             partition_superblocks: RefCell::new(partition_superblocks),
             partition_storage,
             partial_wal_resets: self.replicas[idx].partial_wal_resets.clone(),
@@ -2092,6 +2096,10 @@ impl Simulator {
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
+        #[cfg(test)]
+        outbox
+            .activation_disk
+            .set(Some(self.replicas[idx].storage_incarnation));
         let (senders, mut inboxes, mut reply_inboxes) =
             shard::shard_mesh_channels(shards_per_replica, SIM_INBOX_CAPACITY, SIM_INBOX_CAPACITY);
 
@@ -2666,7 +2674,7 @@ fn report_static_disk(replica: &SimReplica, node: u8, nodes: u8, now: u64) {
     shard.forward_metadata_submit(shard::MetadataSubmit::ReportClusterTransition(
         ReportClusterTransitionRequest::BindStaticDisk {
             slot: node,
-            incarnation: disk_incarnation(node).into(),
+            incarnation: replica.storage_incarnation.into(),
         },
     ));
 }

@@ -578,8 +578,8 @@ impl Transfer {
         }
         self.to_target.push_back(Delivery::Open);
         if winner == Winner::Abort {
-            self.assert_abort_refused(digest);
-            assert!(!self.deliver_target(false), "abort cannot open a target");
+            self.assert_signature_binds_evidence(digest);
+            assert!(!self.deliver_target(false), "abort did not archive a grant");
         }
     }
 
@@ -626,10 +626,20 @@ impl Transfer {
         let certificate = MigrationOutcome::Certified(Box::new(
             proofs.map(|proof| MigrationAttestation::try_from(proof).expect("attestation")),
         ));
-        certificate.validate_certificate(&history).is_ok()
+        if certificate.validate_certificate(&history).is_err() {
+            return false;
+        }
+        let mut certified = history.to_vec();
+        certified.push(step(3, MigrationEffect::Attest, certificate));
+        if winner == Winner::Abort {
+            assert!(MigrationEffect::Open.admit(&certified).is_err());
+            assert!(MigrationEffect::SelectTarget.admit(&certified).is_err());
+            assert!(MigrationEffect::SelectSource.admit(&certified).is_ok());
+        }
+        true
     }
 
-    fn assert_abort_refused(&mut self, digest: [u8; 32]) {
+    fn assert_signature_binds_evidence(&mut self, digest: [u8; 32]) {
         let opening = MigrationOpening {
             fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 2)]),
             migration_id: MIGRATION.try_into().expect("migration"),
@@ -959,9 +969,7 @@ impl Cluster {
                 })),
             "all three disk identities bound"
         );
-        for (node, outbox) in (0..NODES).zip(&cluster.sim.outboxes) {
-            let disk = cluster.streams().static_binding(node).expect("bound disk");
-            outbox.activation_disk.set(Some(disk));
+        for outbox in &cluster.sim.outboxes {
             outbox.authenticate_links();
         }
         let request = cluster.request_id();
@@ -1068,9 +1076,53 @@ fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_o
         "the same challenge on the current link must be answered"
     );
     assert_eq!(shard.bus.release_activation_disk(), Some(disk));
-    let replacement = iggy_common::StorageIncarnation::from(404_u128);
-    sim.outboxes[usize::from(receiver)]
-        .activation_disk
-        .set(Some(replacement));
-    assert_eq!(shard.bus.release_activation_disk(), Some(replacement));
+}
+
+#[test]
+fn given_a_replaced_voter_disk_when_restarting_during_readiness_should_withhold_activation() {
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let sim = &mut cluster.sim;
+    let primary = metadata_primary(sim).expect("activation coordinator");
+    let voter = (primary + 1) % NODES;
+    let index = usize::from(voter);
+    let original = sim.replicas[index].storage_incarnation;
+    sim.replica_kill(voter);
+    sim.replicas[index].storage_incarnation = iggy_common::StorageIncarnation::from(404_u128);
+    sim.replica_restart(voter);
+    let blocked = |sim: &crate::Simulator| {
+        metadata_primary(sim).is_some_and(|coordinator| {
+            sim.replicas[usize::from(coordinator)].shards[0]
+                .release_activation_readiness_blocker()
+                .is_some_and(|(_, node, disk)| node == voter && disk == original)
+        })
+    };
+    assert!(
+        step_until(sim, SETTLE_STEPS, blocked),
+        "the coordinator must require the originally bound disk"
+    );
+    for _ in 0..1_000 {
+        sim.step();
+    }
+    assert!(step_until(sim, SETTLE_STEPS, blocked));
+    for replica in &sim.replicas {
+        let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+        assert_eq!(
+            streams.read(|state| state.cluster.activation.level()),
+            SOURCE_RELEASE_LEVEL
+        );
+    }
+    sim.replica_kill(voter);
+    sim.replicas[index].storage_incarnation = original;
+    sim.replica_restart(voter);
+    assert!(step_until(sim, SETTLE_STEPS, |sim| sim
+        .replicas
+        .iter()
+        .all(|replica| replica.shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(
+                |state| state.cluster.activation.level() == TARGET_RELEASE_LEVEL
+            ))));
 }

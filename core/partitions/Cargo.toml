@@ -36,10 +36,9 @@ publish = false
 # on the read path.
 poll-diagnostics = []
 
-# The simulator enables the dispatch borrow detector, original-writer sync
-# barriers and an in-memory receipt sink. Workspace feature unification can
-# include these paths in a server build. A file-backed partition always
-# writes its receipt files and runs the normal materialization phase.
+# The simulator enables the dispatch borrow detector and original-writer sync
+# barriers. In-memory logs skip receipt files, materialization and reclaim.
+# File-backed partitions keep the full checkpoint path under feature unification.
 simulator = []
 
 # Fault injection for the harness (`IggyPartition::inject_commit_failure`):

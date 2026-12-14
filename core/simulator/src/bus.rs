@@ -211,7 +211,7 @@ impl SimOutbox {
             retired_nodes: Cell::new(0),
             down_replicas: Cell::new(0),
             #[cfg(test)]
-            activation_disk: Cell::new(None),
+            activation_disk: Cell::new(Some(crate::disk_incarnation(self_id))),
             #[cfg(test)]
             link_epochs: RefCell::new(None),
             #[cfg(test)]

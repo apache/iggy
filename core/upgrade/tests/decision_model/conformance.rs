@@ -30,7 +30,7 @@ use upgrade::migrate::{
 };
 
 #[test]
-fn given_a_decision_trace_when_replaying_should_match_the_supervisor_guards() {
+fn given_a_decision_trace_when_replaying_should_agree_on_grant_final_and_signer_rules() {
     for decision in [Decision::Grant, Decision::Abort] {
         let spec = Spec::reference("supervisor admission");
         let mut prefix = PREPARED.to_vec();
@@ -51,8 +51,18 @@ fn given_a_decision_trace_when_replaying_should_match_the_supervisor_guards() {
         let root = scripted(&spec, &prefix);
         let mut history = before_attestation(decision);
         let model = Model { spec: &spec };
-        let rejected = Action::Archive { decision };
-        assert!(model.apply(&root, rejected, &mut false).is_none());
+        let duplicate = Action::CollectSignature { voter: 0, decision };
+        let mut rebooted = root;
+        rebooted.metadata.voters[0].boot += 1;
+        assert!(model.apply(&rebooted, duplicate, &mut false).is_none());
+        let disabled = spec.disabling(Guard::DistinctSigners);
+        let mutant = Model { spec: &disabled };
+        let signed = mutant
+            .apply(&rebooted, duplicate, &mut false)
+            .expect("a disabled signer check admits another boot");
+        let archive = Action::Archive { decision };
+        assert!(mutant.apply(&signed, archive, &mut false).is_some());
+        assert!(model.apply(&signed, archive, &mut false).is_none());
         assert!(proof(0).validate_certificate(&history).is_err());
         if decision == Decision::Grant {
             let mut abort = prefix.clone();
@@ -60,9 +70,9 @@ fn given_a_decision_trace_when_replaying_should_match_the_supervisor_guards() {
                 decision: Decision::Abort,
             });
             let applied = scripted(&spec, &abort);
-            let disabled = spec.disabling(Guard::GrantFinal);
+            let reversible = spec.disabling(Guard::GrantFinal);
             assert!(
-                Model { spec: &disabled }
+                Model { spec: &reversible }
                     .apply(&applied, Action::LateAbort, &mut false)
                     .is_some()
             );
@@ -73,10 +83,9 @@ fn given_a_decision_trace_when_replaying_should_match_the_supervisor_guards() {
             );
             assert!(Effect::Abort.admit(&history).is_err());
         }
-        let trace = Explorer::from_root(&spec, root, Stop::Never)
-            .run()
-            .finish_trace
-            .expect("finishing trace");
+        let report = Explorer::from_root(&spec, root, Stop::Never).run();
+        println!("{}", report.render());
+        let trace = report.finish_trace.expect("finishing trace");
         replay(&model, root, &trace, &mut history);
     }
 }

@@ -820,6 +820,7 @@ where
             return Ok(None);
         };
         match *checkpoint {
+            // In-memory logs have no receipt files to publish or old files to reclaim.
             #[cfg(feature = "simulator")]
             PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));

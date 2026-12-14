@@ -523,7 +523,6 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                                 refused += 1;
                             }
                             Ok(recovered) => {
-                                assert!(recovered.checkpoint_op() <= recovered.head(), "{case}");
                                 assert_head(&recovered, mutation, completed, &case);
                                 let mut surfaced = BTreeSet::new();
                                 for entry in recovered.prepares().await.unwrap() {
@@ -575,6 +574,18 @@ fn assert_head(
     completed: bool,
     case: &str,
 ) {
+    let checkpoint = recovered.checkpoint_op();
+    let valid_checkpoint = match mutation {
+        Mutation::Checkpoint | Mutation::CheckpointBufferedTail => matches!(checkpoint, 0 | 2),
+        Mutation::Reset if recovered.head() == 7 => checkpoint == 7,
+        Mutation::Append | Mutation::CertifyView | Mutation::Truncate | Mutation::Reset => {
+            checkpoint == 0
+        }
+    };
+    assert!(
+        valid_checkpoint && checkpoint <= recovered.head(),
+        "{case}: unexpected checkpoint {checkpoint}"
+    );
     match mutation {
         Mutation::Truncate => {
             assert!([2, 3].contains(&recovered.head()), "{case}");
@@ -691,9 +702,17 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
                                     storage.writeback();
                                 }
                                 storage.crash(Crash::PowerLoss);
-                                let recovered=PartitionPrepareJournal::open_with_storage(Path::new(WAL),42,7,storage.clone()).await.unwrap_or_else(|error| {
-                                    panic!("{mutation:?} cut {cut} {first:?}, second cut {second_cut} {mode:?} writeback={writeback}: {error}")
-                                });
+                                let case = format!(
+                                    "{mutation:?} cut {cut} {first:?}, second cut {second_cut} {mode:?} writeback={writeback}"
+                                );
+                                let recovered = PartitionPrepareJournal::open_with_storage(
+                                    Path::new(WAL),
+                                    42,
+                                    7,
+                                    storage.clone(),
+                                )
+                                .await
+                                .unwrap_or_else(|error| panic!("{case}: {error}"));
                                 assert_recovery(&storage, &recovered, mutation, completed).await;
                                 cases += 1;
                             }

@@ -249,6 +249,7 @@ fn given_seeded_second_failures_when_unsynced_messages_are_lost_should_keep_ever
 
 fn check_second_failures(fault: Fault) {
     let mut second_failures = 0;
+    let mut second_cuts = 0;
     for seed in COORDINATED_SWEEP {
         let cluster = Cluster::coordinated(seed, fault);
         assert_eq!(
@@ -258,6 +259,16 @@ fn check_second_failures(fault: Fault) {
             cluster.describe()
         );
         second_failures += cluster.counts.second_failures_during_recovery;
+        second_cuts += cluster.counts.recovery_entries_cut;
+        if fault == Fault::UnsyncedLoss {
+            assert_no_partial_resets(&cluster);
+        }
+    }
+    if fault != Fault::ProcessTermination {
+        assert!(
+            second_cuts > 0,
+            "no second power loss cut an in-flight metadata append"
+        );
     }
     assert!(
         second_failures > 0,
@@ -490,7 +501,7 @@ fn given_a_resend_under_a_new_request_id_when_checked_should_report_a_duplicate_
 }
 
 #[test]
-fn given_a_target_of_another_wire_revision_when_planned_should_refuse_before_any_stop() {
+fn given_an_ineligible_target_when_planned_should_refuse_before_any_stop() {
     let running = candidate_identity().expect("candidate");
     let mut wire = running.clone();
     wire.key.wire.0 += 1;
@@ -616,14 +627,27 @@ fn assert_coordinated(cluster: &Cluster, fault: Fault) {
         ),
     }
     match fault {
-        Fault::UnsyncedLoss => assert_eq!(
-            counts.unsynced_sends_lost, UNSYNCED_SENDS,
-            "the power loss must take the unsynced replicated sends: {describe}"
-        ),
+        Fault::UnsyncedLoss => {
+            assert_no_partial_resets(cluster);
+            assert_eq!(
+                counts.unsynced_sends_lost, UNSYNCED_SENDS,
+                "the power loss must take the unsynced replicated sends: {describe}"
+            );
+        }
         Fault::ProcessTermination | Fault::PowerLoss => assert_eq!(
             counts.unsynced_sends_lost, 0,
             "nothing acknowledged may be lost: {describe}"
         ),
+    }
+}
+
+fn assert_no_partial_resets(cluster: &Cluster) {
+    for (node, replica) in cluster.sim.replicas.iter().enumerate() {
+        assert_eq!(
+            replica.partial_wal_resets.get(),
+            0,
+            "node {node} discarded a synced WAL prefix"
+        );
     }
 }
 
@@ -844,6 +868,7 @@ struct Counts {
     second_failures_during_recovery: usize,
     unsynced_sends_lost: usize,
     metadata_entries_cut: usize,
+    recovery_entries_cut: usize,
     auto_commits: usize,
     owner_installations: usize,
 }
@@ -995,6 +1020,8 @@ impl Cluster {
             }
         }
 
+        let interrupted = (seed == COORDINATED_SWEEP[0] && fault != Fault::ProcessTermination)
+            .then(|| cluster.leave_backup_behind());
         cluster.write_unsynced_tail(tail);
         if tail == MetadataTail::WrittenBack {
             let primary = metadata_primary(&cluster.sim).expect("tail primary");
@@ -1015,31 +1042,84 @@ impl Cluster {
         for node in 0..NODES {
             cluster.note_restart_floor(node);
             Fault::restart(&mut cluster.sim, node);
+            if COORDINATED_SWEEP.contains(&seed) {
+                cluster.sim.replicas[usize::from(node)]
+                    .metadata_journal
+                    .delay_syncs(cluster.sim.executor.timer(), seed ^ u64::from(node));
+            }
         }
         cluster.trace("every voter restarted".to_owned());
 
-        let victim = faults.random_range(0..NODES);
-        let delay = faults.random_range(1..=RECOVERY_PROBE_STEPS);
-        let down_for = faults.random_range(1..=SECOND_DOWN_STEPS);
-        for _ in 0..delay {
-            cluster.sim.step();
-        }
-        if !cluster.recovered() {
-            cluster.counts.second_failures_during_recovery += 1;
-        }
-        fault.stop(&mut cluster.sim, victim);
-        cluster.disconnect(victim);
-        for _ in 0..down_for {
-            cluster.sim.step();
-        }
-        Fault::restart(&mut cluster.sim, victim);
-        cluster.trace(format!(
-            "node {victim} failed again {delay} steps into recovery, down {down_for} steps"
-        ));
+        cluster.interrupt_recovery(fault, interrupted, &mut faults);
         cluster
             .await_caught_up(&[], SETTLE_STEPS)
             .unwrap_or_else(|violation| cluster.fail(&violation));
         cluster
+    }
+
+    fn leave_backup_behind(&mut self) -> u8 {
+        let primary = metadata_primary(&self.sim).expect("metadata primary");
+        let backup = (primary + 1) % NODES;
+        self.sim.replicas[usize::from(backup)]
+            .metadata_journal
+            .hold_syncs();
+        self.create_stream()
+            .unwrap_or_else(|violation| self.fail(&violation));
+        assert!(
+            step_until(&mut self.sim, REPLY_STEPS, |sim| sim.replicas
+                [usize::from(backup)]
+            .metadata_journal
+            .unsynced_entries()
+                > 0),
+            "a quorum committed the stream but the backup has not synced it"
+        );
+        backup
+    }
+
+    fn interrupt_recovery(
+        &mut self,
+        fault: Fault,
+        interrupted: Option<u8>,
+        faults: &mut Xoshiro256PlusPlus,
+    ) {
+        let victim = interrupted.unwrap_or_else(|| faults.random_range(0..NODES));
+        let delay = if interrupted.is_some() {
+            (1..=SETTLE_STEPS)
+                .find(|_| {
+                    self.sim.step();
+                    self.sim.replicas[usize::from(victim)]
+                        .metadata_journal
+                        .unsynced_entries()
+                        > 0
+                })
+                .expect("the backup must repair its missing committed prepare") as u64
+        } else {
+            let delay = faults.random_range(1..=RECOVERY_PROBE_STEPS);
+            for _ in 0..delay {
+                self.sim.step();
+            }
+            delay
+        };
+        let down_for = faults.random_range(1..=SECOND_DOWN_STEPS);
+        if !self.recovered() {
+            self.counts.second_failures_during_recovery += 1;
+        }
+        let before = self.sim.replicas[usize::from(victim)]
+            .metadata_journal
+            .entries_lost_to_power();
+        fault.stop(&mut self.sim, victim);
+        self.counts.recovery_entries_cut = self.sim.replicas[usize::from(victim)]
+            .metadata_journal
+            .entries_lost_to_power()
+            - before;
+        self.disconnect(victim);
+        for _ in 0..down_for {
+            self.sim.step();
+        }
+        Fault::restart(&mut self.sim, victim);
+        self.trace(format!(
+            "node {victim} failed again {delay} steps into recovery, down {down_for} steps"
+        ));
     }
 
     fn checkpointing(seed: u64, patience: Patience) -> Self {

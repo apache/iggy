@@ -21,14 +21,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::executor::block_on;
-use iggy_common::calculate_checksum;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use server::storage_identity;
 use tempfile::TempDir;
 use upgrade::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use upgrade::selection::{
-    DiskSet, IDENTITY_MAGIC, IDENTITY_VERSION, Reconciliation, RootIdentity, STORAGE_IDENTITY_FILE,
-    Selection, SelectionEpoch, SelectionError, SelectorIo, SlotSelection, TEMPORARY_SUFFIX, check,
-    reconcile, selector_path,
+    DiskSet, Reconciliation, RootIdentity, STORAGE_IDENTITY_FILE, Selection, SelectionEpoch,
+    SelectionError, SelectorIo, SlotSelection, TEMPORARY_SUFFIX, check, reconcile, selector_path,
 };
 
 use crate::storage::{Crash, FaultMode, SimStorage, StorageOperation};
@@ -640,16 +639,6 @@ fn selection(root: &Path, epoch: u64, build: &[u8]) -> Selection {
     }
 }
 
-/// The disk identity layout the selection reads: magic, version, cluster,
-/// node, storage incarnation and an XXH3 checksum, little endian.
 fn identity_bytes(slot: u8, disk: DiskIncarnation) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&IDENTITY_MAGIC.to_le_bytes());
-    bytes.extend_from_slice(&IDENTITY_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&CLUSTER.to_le_bytes());
-    bytes.push(slot);
-    bytes.extend_from_slice(&disk.0.to_le_bytes());
-    let checksum = calculate_checksum(&bytes);
-    bytes.extend_from_slice(&checksum.to_le_bytes());
-    bytes
+    storage_identity::encode(CLUSTER, slot, disk.0.into()).to_vec()
 }

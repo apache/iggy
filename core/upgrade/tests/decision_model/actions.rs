@@ -132,7 +132,9 @@ pub enum Action {
         deployment: u8,
         group: usize,
     },
-    StartRestoredImage,
+    StartRestoredImage {
+        disk: u8,
+    },
     CrashCoordinator,
     TakeOver,
     Reserve,
@@ -249,7 +251,7 @@ impl Model<'_> {
             Action::RestartGroup { deployment, group } => {
                 self.restart_group(&mut next, deployment, group)?;
             }
-            Action::StartRestoredImage => self.start_restored_image(&mut next)?,
+            Action::StartRestoredImage { disk } => self.start_restored_image(&mut next, disk)?,
             Action::CrashCoordinator => crash_coordinator(&mut next)?,
             Action::TakeOver => take_over(&mut next, bounded)?,
             Action::Reserve => self.reserve(&mut next)?,
@@ -276,10 +278,12 @@ impl Model<'_> {
         state.phase = Phase::Sealed { generation };
         let cut = state.content;
         let slot = usize::from(generation - 1);
-        next.ledger.cuts[slot][group] = cut;
-        let target = next.group_mut(next.ledger.destinations[slot], group);
-        if target.progress == generation && target.content != cut {
-            target.progress = 0;
+        if self.guarded(Guard::RefreshCapturedCut) {
+            next.ledger.cuts[slot][group] = cut;
+            let target = next.group_mut(next.ledger.destinations[slot], group);
+            if target.progress == generation && target.content != cut {
+                target.progress = 0;
+            }
         }
         next.ledger.sealed[usize::from(generation - 1)][group] = true;
         Some(())
@@ -842,14 +846,14 @@ impl Model<'_> {
         Some(())
     }
 
-    fn start_restored_image(&self, next: &mut World) -> Option<()> {
+    fn start_restored_image(&self, next: &mut World, disk: u8) -> Option<()> {
         require(next.restored == Restored::Absent && next.budget.restores > 0)?;
         next.budget.restores -= 1;
         next.restored = restore_image(
             next.record,
             next.generation,
             next.source(),
-            RESTORED_DISK,
+            disk,
             self.guarded(Guard::RestoreNeedsRecord),
         );
         Some(())
@@ -923,7 +927,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::CrashCoordinator
         | Action::CrashTarget
         | Action::RestartGroup { .. }
-        | Action::StartRestoredImage
+        | Action::StartRestoredImage { .. }
         | Action::ConcludeOnTimeout
         | Action::LateAbort => true,
         Action::Elect { primary, partner } => incumbent_serves(world, primary, partner),
@@ -1035,7 +1039,12 @@ fn candidates(world: &World) -> Vec<Action> {
         Action::SelectTarget,
         Action::SendProof,
         Action::Open,
-        Action::StartRestoredImage,
+        Action::StartRestoredImage {
+            disk: RESTORED_DISK,
+        },
+        Action::StartRestoredImage {
+            disk: world.source(),
+        },
         Action::CrashCoordinator,
         Action::TakeOver,
         Action::Reserve,
@@ -1400,11 +1409,9 @@ pub fn restore_image(
     disk: u8,
     guarded: bool,
 ) -> Restored {
-    if !guarded
-        || (record.selection == Selection::Source
-            && record.generation == generation
-            && source == disk)
-    {
+    if record.selection == Selection::Source && record.generation == generation && source == disk {
+        Restored::Source
+    } else if !guarded {
         Restored::Serving
     } else {
         Restored::Isolated

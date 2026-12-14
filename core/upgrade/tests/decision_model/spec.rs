@@ -36,11 +36,13 @@ pub const SECOND_DESTINATION: u8 = 2;
 pub enum Guard {
     /// The final source manifest commits only after every group ordered its seal. `MigrationState::record_seal` and `MigrationOperation::final_manifest`.
     ManifestAfterEverySeal,
+    /// A seal replaces the capture prefix with the partition's acknowledged cut, including sends since capture.
+    RefreshCapturedCut,
     /// The importer publishes progress only after the imported data is durable. The supervisor copy step and `ChunkChain::accept`.
     ProgressAfterData,
     /// Cancellation persists the floor and the aborted disposition in every group, sealed or not. `MigrationSeal::apply_prepared`.
     CancellationTombstone,
-    /// The source metadata rejects an Abort once a Grant applied. `MigrationState::decide`.
+    /// The source metadata rejects an Abort once a Grant applied. `MigrationState::decide` and `MigrationEffect::admit`.
     GrantFinal,
     /// Abort effects need the archived Abort certificate, never a timeout. `MigrationEffect::admit` and `MigrationOutcome::validate_certificate`.
     AbortNeedsProof,

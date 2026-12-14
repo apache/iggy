@@ -401,3 +401,6 @@ opt-level = 3
 
 [profile.dev.package.iggy_common]
 opt-level = 3
+
+[profile.dev.package.upgrade]
+opt-level = 3

@@ -75,10 +75,9 @@ pub fn reopen(
 /// Cut the log that [`reopen`] fitted to what the WAL kept through a power
 /// loss, as boot discards the segment bytes that the durable WAL does not
 /// cover. A WAL that still holds the applied prefix leaves the log as it is.
-/// A WAL that holds none of it leaves
-/// an empty log, which is still a recovered one. The external group offsets
-/// stay, as their files do: the boot clamp removes only the consumer and group
-/// offsets of a partition that holds nothing.
+/// A WAL that holds none of it leaves an empty log. The boot clamp removes
+/// the consumer and group offsets of the empty partition. External group
+/// offsets survive as their files do.
 ///
 /// A WAL that kept only part of the applied prefix leaves an empty log and an
 /// empty WAL as well. The derived state at an interior op takes a replay the

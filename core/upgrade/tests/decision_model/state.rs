@@ -187,11 +187,14 @@ pub struct Process {
     pub restarted: bool,
 }
 
-/// An old backup of the original source started as a separate process.
+/// An image started on either the recorded source disk or a separate disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Restored {
     Absent,
     Isolated,
+    /// The original disk serves through its existing source groups.
+    Source,
+    /// An independent writable copy is a distinct owner.
     Serving,
 }
 

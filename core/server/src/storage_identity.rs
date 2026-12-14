@@ -126,6 +126,21 @@ impl StorageIdentity {
     }
 }
 
+/// Encode the storage identity in the format published by the server.
+#[must_use]
+pub fn encode(
+    cluster: u128,
+    node_id: u8,
+    storage_incarnation: StorageIncarnation,
+) -> [u8; ENCODED_LEN] {
+    StorageIdentity {
+        cluster,
+        node_id,
+        storage_incarnation,
+    }
+    .to_bytes()
+}
+
 /// Read the storage identity in `directory`, `None` when none was minted.
 ///
 /// # Errors

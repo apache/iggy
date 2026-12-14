@@ -1220,8 +1220,29 @@ async fn given_a_file_backed_migration_seal_when_checkpointing_should_wait_for_r
             )
             | None => {}
         }
-        if persistence.checkpoint_op() < seal.op {
-            assert!(partition.durable_migration_seal().is_none());
+        let checkpoint = persistence.checkpoint_op();
+        match partition.maintenance.checkpoint {
+            Some(PendingCheckpoint::Wal(_)) | None => {}
+            Some(PendingCheckpoint::Reclaim(_) | PendingCheckpoint::Reclaiming) => {
+                assert!(
+                    checkpoint >= seal.op,
+                    "reclaim began before the seal was checkpointed"
+                );
+            }
+            Some(
+                PendingCheckpoint::Receipts(..)
+                | PendingCheckpoint::ReceiptsWriting(_)
+                | PendingCheckpoint::Flush(_)
+                | PendingCheckpoint::Index(_)
+                | PendingCheckpoint::Syncing(_)
+                | PendingCheckpoint::Enqueue(..),
+            ) => {
+                assert!(
+                    checkpoint < seal.op,
+                    "checkpoint {checkpoint} covered seal {} too early after {phases:?}",
+                    seal.op
+                );
+            }
         }
         if step_checkpoint(&mut partition, &config, 1).await {
             break;

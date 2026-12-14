@@ -63,6 +63,8 @@ pub enum Situation {
     StaleStopInFlight,
     /// A restored source image started and stays isolated.
     RestoredImageIsolated,
+    /// A restore on the recorded source disk was permitted after abort.
+    RestoredSourceServing,
     /// The source retired while the destination still references the shared object.
     SharedObjectRetained,
     /// The last attempt finished.
@@ -444,6 +446,12 @@ impl<'a> Explorer<'a> {
                     .any(|term| world.network.stops & stop_bit(term, boot) != 0)
             }),
             Situation::RestoredImageIsolated => world.restored == Restored::Isolated,
+            Situation::RestoredSourceServing => {
+                world.restored == Restored::Source
+                    && world.record.selection == Selection::Source
+                    && (0..GROUPS)
+                        .all(|group| world.group(world.source(), group).phase == Phase::Serving)
+            }
             Situation::SharedObjectRetained => {
                 world.object.present
                     && !world.object.source_reference
