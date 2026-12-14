@@ -68,6 +68,7 @@ where
             if planes.0.persist_superblock_if_needed(consensus).await {
                 dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &wire_actions).await;
             }
+            planes.0.refresh_applied_settled_primary_hint();
             return;
         }
 
@@ -142,6 +143,7 @@ where
             {
                 let _: CommitWalkStop = planes.0.commit_journal().await;
             }
+            planes.0.refresh_applied_settled_primary_hint();
             return;
         }
 
@@ -257,6 +259,7 @@ where
             return;
         };
         let adopted = !actions.is_empty();
+        metadata.refresh_applied_settled_primary_hint();
         if !consensus.is_transferring() && consensus.view_log_unproven() {
             // First chance to spot a local entry disagreeing with the view's log.
             // Ahead of the local dispatch below: it truncates the journal that
@@ -334,6 +337,7 @@ where
         // from the announcing primary.
         self.maybe_request_metadata_repair(consensus, header.replica)
             .await;
+        metadata.refresh_applied_settled_primary_hint();
     }
 
     async fn on_partition_start_view(

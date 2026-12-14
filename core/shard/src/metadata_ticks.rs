@@ -470,6 +470,7 @@ where
         self.tick_metadata_primary_handoff().await;
 
         self.advance_pending_metadata_view().await;
+        metadata.refresh_applied_settled_primary_hint();
 
         // Level-triggered gap detector, the metadata twin of the one in
         // `tick_partitions`, and starvable in exactly the same way:

@@ -1055,5 +1055,6 @@ where
             consensus.sequencer().set_sequence(snapshot_seq);
         }
         self.advance_applied_frontier(snapshot_seq);
+        self.refresh_applied_settled_primary_hint();
     }
 }

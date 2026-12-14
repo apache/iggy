@@ -42,7 +42,8 @@ use serde_with::serde_as;
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct ExternalAuthConfig {
-    /// Send the logins of users that the local store does not know to `url`.
+    /// Forward logins whose credential is not valid locally to `url`, for each
+    /// kind listed in [`Self::credential_types`].
     #[serde(default)]
     pub enabled: bool,
     /// Endpoint of the outside service, an `http` or `https` URL with a host.

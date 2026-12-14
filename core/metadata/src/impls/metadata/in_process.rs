@@ -30,8 +30,8 @@ use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
 use consensus::{
-    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
-    Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
+    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PipelineEntry,
+    PreflightOutcome, Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
     build_eviction_message, build_result_rejection_reply, is_applied_settled_primary,
     is_caught_up_primary, is_settled_primary, register_preflight, request_preflight,
 };
@@ -732,26 +732,6 @@ where
         self.consensus.as_ref().is_some_and(is_settled_primary)
     }
 
-    /// `true` when this node is the settled primary of the metadata consensus
-    /// group, has not been removed as a metadata voter, and applied every op
-    /// acknowledged before it took over. See
-    /// [`consensus::is_applied_settled_primary`].
-    #[must_use]
-    pub fn is_applied_settled_primary(&self) -> bool {
-        let Some(consensus) = self.consensus.as_ref() else {
-            return false;
-        };
-        if !is_applied_settled_primary(consensus) {
-            return false;
-        }
-        self.mux_stm.streams().read(|streams| {
-            streams
-                .cluster
-                .removed_metadata_voter(consensus.node_id())
-                .is_none()
-        })
-    }
-
     /// Replicate initial root creation with a precomputed password hash.
     ///
     /// # Errors
@@ -1191,5 +1171,54 @@ where
         )?;
         create.derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
         Ok(replication_factor)
+    }
+}
+
+impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+    M: StreamsFrontend,
+{
+    /// `true` when this node is the settled primary of the metadata consensus
+    /// group, is not running behind a cut or confirmed metadata transition, and
+    /// applied every op acknowledged before it took over. See
+    /// [`consensus::is_applied_settled_primary`].
+    #[must_use]
+    pub fn is_applied_settled_primary(&self) -> bool {
+        let Some(consensus) = self.consensus.as_ref() else {
+            return false;
+        };
+        let settled = self.compute_applied_settled_primary(consensus);
+        self.applied_frontier
+            .set_applied_settled_primary_hint(settled);
+        settled
+    }
+
+    /// Publish shard 0's current [`Self::is_applied_settled_primary`] answer to
+    /// the shared [`AppliedFrontier`] hint. No-op on peer shards.
+    pub fn refresh_applied_settled_primary_hint(&self) {
+        if let Some(consensus) = self.consensus.as_ref() {
+            let settled = self.compute_applied_settled_primary(consensus);
+            self.applied_frontier
+                .set_applied_settled_primary_hint(settled);
+        }
+    }
+
+    fn compute_applied_settled_primary(&self, consensus: &VsrConsensus<B, P>) -> bool {
+        if !is_applied_settled_primary(consensus) {
+            return false;
+        }
+        let configuration_epoch = consensus.configuration_epoch();
+        self.mux_stm.streams().read(|streams| {
+            let cluster = &streams.cluster;
+            cluster
+                .metadata_configuration()
+                .is_none_or(|configuration| configuration.epoch <= configuration_epoch)
+                && !cluster.metadata_transitions.values().any(|record| {
+                    record.phase != BootstrapPhase::Authorized
+                        && record.target.epoch > configuration_epoch
+                })
+        })
     }
 }

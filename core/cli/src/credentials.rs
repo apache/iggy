@@ -19,7 +19,7 @@ use crate::args::CliOptions;
 use crate::error::{CmdToolError, IggyCmdError};
 use anyhow::{Context, bail};
 use iggy::clients::client::IggyClient;
-use iggy::prelude::{IdentityInfo, IggyError, PersonalAccessTokenClient, UserClient};
+use iggy::prelude::{IggyError, PersonalAccessTokenClient, UserClient};
 use iggy_cli::commands::binary_system::session::{ServerSession, ensure_default_store};
 use passterm::{Stream, isatty, prompt_password_tty};
 use secrecy::{ExposeSecret, SecretString};
@@ -195,18 +195,17 @@ impl<'a> IggyCredentials<'a> {
             let credentials = self.credentials.as_ref().unwrap();
             match credentials {
                 Credentials::UserNameAndPassword(username_and_password) => {
-                    let _: IdentityInfo = client
+                    if let Err(error) = client
                         .login_user(
                             &username_and_password.username,
                             username_and_password.password.expose_secret(),
                         )
                         .await
-                        .with_context(|| {
-                            format!(
-                                "Problem with server login for username: {}",
-                                username_and_password.username
-                            )
-                        })?;
+                    {
+                        let context =
+                            password_login_failure(&username_and_password.username, &error);
+                        return Err(error).context(context);
+                    }
                 }
                 Credentials::PersonalAccessToken(token_value, _) => {
                     if let Err(error) = client
@@ -298,9 +297,22 @@ impl<'a> IggyCredentials<'a> {
     }
 }
 
-/// A server that forwards unknown tokens to external authentication answers
-/// every unknown token as retryable on a backup, mistyped or external, so the
-/// bare error points at neither cause.
+/// A server that forwards unknown credentials to external authentication
+/// answers every unknown login as retryable on a backup, mistyped or external,
+/// so the bare error points at neither cause.
+fn password_login_failure(username: &str, error: &IggyError) -> String {
+    if matches!(error, IggyError::TransientNotAccepted) {
+        format!(
+            "Problem with server login for username: {username}. The server did not accept the \
+             login. If the server forwards unknown usernames to external authentication, make \
+             sure that the username is correct and connect to the metadata primary, or try \
+             another node"
+        )
+    } else {
+        format!("Problem with server login for username: {username}")
+    }
+}
+
 const fn token_login_failure(error: &IggyError) -> &'static str {
     if matches!(error, IggyError::TransientNotAccepted) {
         "Problem with server login with token. The server did not accept the token. \
@@ -314,6 +326,18 @@ const fn token_login_failure(error: &IggyError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_password_login_failure_when_it_is_not_accepted_should_hint_at_the_username() {
+        let hint = password_login_failure("alice", &IggyError::TransientNotAccepted);
+        assert!(hint.contains("alice"));
+        assert!(hint.contains("username is correct"));
+        assert!(hint.contains("metadata primary"));
+        assert_eq!(
+            password_login_failure("alice", &IggyError::InvalidCredentials),
+            "Problem with server login for username: alice"
+        );
+    }
 
     #[test]
     fn given_a_token_login_failure_when_it_is_not_accepted_should_hint_at_the_token() {

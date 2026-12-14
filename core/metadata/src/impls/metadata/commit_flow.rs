@@ -492,6 +492,7 @@ where
             // client that holds this reply may re-home onto any shard and read,
             // and the read gate admits it only once the frontier covers the op.
             self.advance_applied_frontier(prepare_header.op);
+            self.refresh_applied_settled_primary_hint();
             emit_sim_event(SimEventKind::OperationCommitted, &event);
 
             // Fire subscriber BEFORE wire send. Slot already updated

@@ -575,6 +575,7 @@ where
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
             self.advance_applied_frontier(op);
+            self.refresh_applied_settled_primary_hint();
             debug!(target: "metadata::impls::metadata", "commit_journal: committed op={op}");
         }
         CommitWalkStop::CaughtUp
