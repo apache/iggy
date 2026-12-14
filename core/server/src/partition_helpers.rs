@@ -1566,7 +1566,7 @@ async fn load_partition(
     if let Some(lost) = lost_chain {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
-    ensure_initial_segment(&mut partition, partitions_config, namespace, true).await?;
+    ensure_initial_segment(&mut partition, partitions_config, namespace, true, None).await?;
     if replica_count == 1 && !partition.durability().is_persisted() {
         partition
             .reanchor_to_offset_frontier(partitions_config)
@@ -1969,6 +1969,7 @@ async fn recover_loaded_log(
             partitions_config,
             namespace,
             segment_checkpoint.is_some(),
+            segment_checkpoint.map(|checkpoint| checkpoint.next_offset),
         )
         .await?;
     }
@@ -2701,7 +2702,7 @@ async fn finish_fresh_partition(
     partition.restore_offset_frontier(recovered_state);
 
     recover_consumer_offsets(partition, partitions_config, namespace).await?;
-    ensure_initial_segment(partition, partitions_config, namespace, false).await?;
+    ensure_initial_segment(partition, partitions_config, namespace, false, None).await?;
 
     // Claim the first offset-reservation block HERE so no send ever pays the
     // create, write, file fsync, rename and directory fsync of a first claim
