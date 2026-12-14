@@ -171,6 +171,7 @@ enum Responses {
         case 2: "QUIC"
         case 3: "HTTP"
         case 4: "WebSocket"
+        case 5: "IPC"
         default: "Unknown"
         }
     }
