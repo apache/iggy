@@ -134,6 +134,37 @@ pub struct SlotSettings {
     pub http: String,
 }
 
+/// A setting that prevents the deployment from being supervised.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum InvalidSetting {
+    /// No slot was configured.
+    #[error("no slots configured")]
+    NoSlots,
+    /// The HTTP path cannot name a metrics endpoint.
+    #[error("cluster.metrics_path must be an absolute HTTP path")]
+    MetricsPath,
+    /// A timeout is zero or the deadline cannot be represented.
+    #[error("invalid {name} {value}")]
+    Duration {
+        /// Setting name in the deployment file.
+        name: &'static str,
+        /// Configured number of milliseconds.
+        value: u64,
+    },
+    /// A slot's address is malformed or repeats another endpoint.
+    #[error("duplicate or invalid endpoint on slot {0}")]
+    Endpoint(u8),
+    /// The replica argument conflicts with the configured slot.
+    #[error("--replica-id does not match slot {0}")]
+    ReplicaId(u8),
+    /// The environment and configured file must name one absolute path.
+    #[error("IGGY_CONFIG_PATH and configuration must name the same absolute file on slot {0}")]
+    Configuration(u8),
+    /// The server and supervisor would use different volumes.
+    #[error("IGGY_PATH differs from data_directory on slot {0}")]
+    DataDirectory(u8),
+}
+
 /// A deployment file that cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
@@ -154,6 +185,15 @@ pub enum DeploymentError {
         /// The cause.
         #[source]
         source: toml::de::Error,
+    },
+    /// The file could be read, but its settings are inconsistent.
+    #[error("invalid deployment {path}: {reason}")]
+    Invalid {
+        /// The deployment file.
+        path: PathBuf,
+        /// The inconsistent setting.
+        #[source]
+        reason: InvalidSetting,
     },
     /// Two slots share a node id.
     #[error("slot {0} is listed twice")]
@@ -198,19 +238,17 @@ impl Deployment {
     }
 
     fn validate(&self, path: &Path) -> Result<(), DeploymentError> {
-        let invalid = |detail: String| DeploymentError::Read {
+        let invalid = |reason| DeploymentError::Invalid {
             path: path.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::InvalidInput, detail),
+            reason,
         };
         if self.slots.is_empty() {
-            return Err(invalid("no slots configured".into()));
+            return Err(invalid(InvalidSetting::NoSlots));
         }
         if !self.cluster.metrics_path.starts_with('/')
             || self.cluster.metrics_path.contains(['?', '#'])
         {
-            return Err(invalid(
-                "cluster.metrics_path must be an absolute HTTP path".into(),
-            ));
+            return Err(invalid(InvalidSetting::MetricsPath));
         }
         let policy = self.policy;
         for (name, value) in [
@@ -226,7 +264,7 @@ impl Deployment {
                     .checked_add(Duration::from_millis(value))
                     .is_none()
             {
-                return Err(invalid(format!("invalid {name} {value}")));
+                return Err(invalid(InvalidSetting::Duration { name, value }));
             }
         }
         let mut endpoints = BTreeSet::new();
@@ -235,26 +273,18 @@ impl Deployment {
                 (format!("tcp://{}", row.tcp), true),
                 (row.http.clone(), false),
             ] {
-                let address = reqwest::Url::parse(&url).map_err(|error| {
-                    invalid(format!("invalid endpoint of slot {} ({error})", row.slot))
-                })?;
-                let host = address
-                    .host_str()
-                    .ok_or_else(|| invalid(format!("missing host for slot {}", row.slot)))?;
+                let endpoint = || invalid(InvalidSetting::Endpoint(row.slot));
+                let address = reqwest::Url::parse(&url).map_err(|_| endpoint())?;
+                let host = address.host_str().ok_or_else(endpoint)?;
                 let port = address
                     .port_or_known_default()
                     .filter(|port| *port != 0)
-                    .ok_or_else(|| {
-                        invalid(format!("missing or zero port for slot {}", row.slot))
-                    })?;
+                    .ok_or_else(endpoint)?;
                 if (!tcp && !matches!(address.scheme(), "http" | "https"))
                     || (tcp && !matches!(address.path(), "" | "/"))
                     || !endpoints.insert((host.to_owned(), port))
                 {
-                    return Err(invalid(format!(
-                        "duplicate or invalid endpoint on slot {}",
-                        row.slot
-                    )));
+                    return Err(endpoint());
                 }
             }
             for (index, arg) in row.arguments.iter().enumerate() {
@@ -266,19 +296,21 @@ impl Deployment {
                     continue;
                 };
                 if id.parse::<u8>().ok() != Some(row.slot) {
-                    return Err(invalid(format!(
-                        "--replica-id does not match slot {}",
-                        row.slot
-                    )));
+                    return Err(invalid(InvalidSetting::ReplicaId(row.slot)));
                 }
             }
-            if let Some(file) = row.environment.get("IGGY_CONFIG_PATH")
-                && row.configuration.as_deref() != Some(Path::new(file))
-            {
-                return Err(invalid(format!(
-                    "IGGY_CONFIG_PATH differs from configuration for slot {}",
-                    row.slot
-                )));
+            let file = row.environment.get("IGGY_CONFIG_PATH").map(Path::new);
+            if file != row.configuration.as_deref() || file.is_some_and(Path::is_relative) {
+                return Err(invalid(InvalidSetting::Configuration(row.slot)));
+            }
+            if let Some(data_path) = row.environment.get("IGGY_PATH") {
+                let working = row
+                    .working_directory
+                    .as_ref()
+                    .unwrap_or(&row.data_directory);
+                if resolve(&working.join(data_path)) != resolve(&row.data_directory) {
+                    return Err(invalid(InvalidSetting::DataDirectory(row.slot)));
+                }
             }
         }
         Ok(())
@@ -623,6 +655,37 @@ mod tests {
             "{through_dots:?}"
         );
         assert!(on_the_same_device.is_ok(), "{on_the_same_device:?}");
+    }
+
+    #[test]
+    fn given_inconsistent_launch_paths_when_loading_should_name_the_invalid_setting() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("deployment.toml");
+        for (settings, reason) in [
+            (
+                "configuration = '/etc/iggy.toml'",
+                InvalidSetting::Configuration(1),
+            ),
+            (
+                "configuration = 'iggy.toml'\nenvironment = { IGGY_CONFIG_PATH = 'iggy.toml' }",
+                InvalidSetting::Configuration(1),
+            ),
+            (
+                "environment = { IGGY_PATH = '/other' }",
+                InvalidSetting::DataDirectory(1),
+            ),
+        ] {
+            let text = SAMPLE.replace(
+                "environment = { IGGY_ROOT_PASSWORD = \"root secret\" }",
+                settings,
+            );
+            fs::write(&path, text).expect("write");
+            let result = Deployment::load(&path);
+            assert!(
+                matches!(result, Err(DeploymentError::Invalid { reason: ref actual, .. }) if *actual == reason),
+                "{result:?}"
+            );
+        }
     }
 
     const SAMPLE: &str = r#"

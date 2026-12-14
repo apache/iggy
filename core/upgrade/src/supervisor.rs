@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::ids::{BootIdentity, Digest, NodeSlot};
-use crate::release::{ReleaseIdentity, ReportedIdentity};
+use crate::release::{IdentityError, ReleaseIdentity};
 use async_trait::async_trait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(target_os = "linux")]
@@ -25,12 +25,12 @@ use rustix::process::{Signal, getegid, geteuid};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// The kernel's identity of the current machine boot.
@@ -39,6 +39,7 @@ pub const KERNEL_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 pub const BUILD_IDENTITY_FLAG: &str = "--build-identity";
 /// The index of `starttime` among the `/proc/<pid>/stat` fields after the command name.
 const STAT_START_INDEX: usize = 19;
+const DEFAULT_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 const BOOT_DOMAIN: &[u8] = b"iggy-upgrade boot identity";
 
 /// An operating system process id.
@@ -142,6 +143,10 @@ pub struct StopReport {
 pub enum ExecutorRefusal {
     /// The process no longer matches the recorded lifetime, so it is never signaled.
     IdentityMismatch,
+    /// A process with different launch settings occupies the volume.
+    ForeignOccupant,
+    /// The process survived both graceful and forced stops.
+    StopFailed,
     /// Another process still uses the slot's data directory.
     VolumeHeld,
     /// The executable bytes or identity differ from the plan.
@@ -150,6 +155,29 @@ pub enum ExecutorRefusal {
     StartFailed,
     /// The supervisor cannot observe or act on the machine.
     Unavailable,
+}
+
+/// Why a build identity probe failed.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildIdentityError {
+    /// The process did not finish in time.
+    #[error("timed out reporting build identity")]
+    Timeout,
+    /// The process exited unsuccessfully.
+    #[error("exit status {0}")]
+    Exit(ExitStatus),
+    /// The process printed no identity.
+    #[error("no JSON line")]
+    Missing,
+    /// The output exceeded the limit for an identity report.
+    #[error("build identity output exceeds 1 MiB")]
+    TooLarge,
+    /// The executable reported an invalid identity.
+    #[error(transparent)]
+    Invalid(#[from] IdentityError),
+    /// The release formats changed after selection.
+    #[error("the reported identity differs from the selected build")]
+    Changed,
 }
 
 /// A supervisor that cannot act.
@@ -202,7 +230,18 @@ pub enum SupervisorError {
         /// The executable.
         path: PathBuf,
         /// What went wrong.
-        detail: String,
+        #[source]
+        detail: BuildIdentityError,
+    },
+    /// A volume holder differs from the slot's launch configuration.
+    #[error("process {pid} ({command}) uses the volume of {slot} with different launch settings")]
+    ForeignOccupant {
+        /// The slot.
+        slot: NodeSlot,
+        /// The holder's process ID.
+        pid: u32,
+        /// The command name from the kernel.
+        command: String,
     },
     /// The process no longer matches the recorded lifetime.
     #[error("process {pid} of {slot} no longer matches the recorded boot and is never signaled")]
@@ -233,6 +272,15 @@ pub enum SupervisorError {
     #[error("cannot signal process {pid}: {source}")]
     Signal {
         /// The pid.
+        pid: u32,
+        /// The cause.
+        #[source]
+        source: io::Error,
+    },
+    /// Waiting for an observed process failed.
+    #[error("cannot wait for process {pid}: {source}")]
+    Wait {
+        /// The process ID.
         pid: u32,
         /// The cause.
         #[source]
@@ -292,6 +340,10 @@ pub trait SlotExecutor: Send + Sync {
         slot: NodeSlot,
         selected: &SelectedExecutable,
     ) -> Result<ProcessIdentity, ExecutorError>;
+    /// Check that the volume lease will be available when this process stops.
+    async fn check_lease(&self, _process: &ProcessIdentity) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// The running image's identity, or `None` if it cannot report one.
     async fn release_of(
         &mut self,
@@ -399,9 +451,11 @@ impl Supervisor {
             .environment
             .iter()
             .filter(|(key, _)| {
-                !["PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY"]
-                    .iter()
-                    .any(|needle| key.contains(needle))
+                !key.ends_with("_KEY")
+                    && !key.ends_with("_KEYS")
+                    && !["PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY"]
+                        .iter()
+                        .any(|needle| key.contains(needle))
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
@@ -429,6 +483,12 @@ impl Supervisor {
         executable: &Path,
         expected: Digest,
     ) -> Result<ProcessIdentity, SupervisorError> {
+        self.ensure_stopped(slot)?;
+        let held = self.start_process(slot, executable, expected, None)?;
+        Ok(self.remember(held))
+    }
+
+    fn ensure_stopped(&mut self, slot: NodeSlot) -> Result<(), SupervisorError> {
         if let Some(held) = self.held.get_mut(&slot)
             && !exited(held)?
         {
@@ -438,6 +498,31 @@ impl Supervisor {
             });
         }
         let _: Option<Held> = self.held.remove(&slot);
+        Ok(())
+    }
+
+    fn remember(&mut self, held: Held) -> ProcessIdentity {
+        let identity = held.identity;
+        let _: Option<Held> = self.held.insert(identity.slot, held);
+        tracing::info!(
+            slot = identity.slot.0,
+            pid = identity.pid.0,
+            boot = %identity.boot.0,
+            "The supervisor started {} as process {} with executable {}.",
+            identity.slot,
+            identity.pid.0,
+            identity.executable
+        );
+        identity
+    }
+
+    fn start_process(
+        &self,
+        slot: NodeSlot,
+        executable: &Path,
+        expected: Digest,
+        verify: Option<(&ReleaseIdentity, Duration)>,
+    ) -> Result<Held, SupervisorError> {
         let holders = self.volume_holders(slot)?;
         if !holders.is_empty() {
             return Err(SupervisorError::VolumeHeld {
@@ -445,16 +530,20 @@ impl Supervisor {
                 pids: holders.iter().map(|pid| pid.0).collect(),
             });
         }
-        let found = digest_file(executable)?;
-        if found != expected {
-            return Err(SupervisorError::ExecutableMismatch {
-                path: executable.to_path_buf(),
-                expected,
-                found,
-            });
+        let launch = self.launch(slot)?;
+        let lease = lock_volume(launch, slot)?;
+        if let Some((identity, timeout)) = verify {
+            let reported = Self::report_identity(executable, Some(expected), timeout)?;
+            if &reported.release != identity {
+                return Err(SupervisorError::BuildIdentity {
+                    path: executable.to_owned(),
+                    detail: BuildIdentityError::Changed,
+                });
+            }
+        } else {
+            check_digest(executable, expected)?;
         }
         let configuration = self.configuration_digest(slot)?;
-        let launch = self.launch(slot)?;
         let owner = fs::metadata(&launch.data_directory).map_err(io_at(&launch.data_directory))?;
         let log = OpenOptions::new()
             .create(true)
@@ -462,7 +551,6 @@ impl Supervisor {
             .open(&launch.log_file)
             .map_err(io_at(&launch.log_file))?;
         let log_copy = log.try_clone().map_err(io_at(&launch.log_file))?;
-        let lease = lock_volume(launch, slot)?;
         let mut command = Command::new(executable);
         let _: &mut Command = command
             .args(&launch.arguments)
@@ -495,25 +583,10 @@ impl Supervisor {
             Err(error) => Err(error),
         };
         match held {
-            Ok(held) => {
-                let identity = held.identity;
-                let _: Option<Held> = self.held.insert(
-                    slot,
-                    Held {
-                        child: Some(child),
-                        ..held
-                    },
-                );
-                tracing::info!(
-                    slot = slot.0,
-                    pid = pid.0,
-                    boot = %identity.boot.0,
-                    "The supervisor started {slot} as process {} with executable {}.",
-                    pid.0,
-                    identity.executable
-                );
-                Ok(identity)
-            }
+            Ok(held) => Ok(Held {
+                child: Some(child),
+                ..held
+            }),
             Err(error) => {
                 // Our own unreaped child cannot have its pid reused, so killing it is exact.
                 if let Err(kill) = child.kill().and_then(|()| child.wait().map(|_| ())) {
@@ -548,10 +621,16 @@ impl Supervisor {
             return Ok(ProcessState::Exited);
         }
         // Opened before the identity check, so the pidfd names the lifetime the check proves.
-        let Ok(pidfd) = pidfd_of(recorded.pid) else {
-            return Ok(ProcessState::Exited);
+        let pidfd = match pidfd_of(recorded.pid) {
+            Ok(pidfd) => pidfd,
+            Err(SupervisorError::Io { source, .. })
+                if source.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+            {
+                return Ok(ProcessState::Exited);
+            }
+            Err(error) => return Err(error),
         };
-        match stat_of(recorded.pid) {
+        match stat_of(recorded.pid)? {
             Some(stat) if stat.start == recorded.start && !stat.zombie => {}
             Some(_) | None => return Ok(ProcessState::Exited),
         }
@@ -649,10 +728,20 @@ impl Supervisor {
         for pid in self.volume_holders(slot)? {
             let launch = self.launch(slot)?;
             let Some(configuration) = observed_configuration(launch, pid)? else {
-                return Err(SupervisorError::IdentityMismatch { slot, pid: pid.0 });
+                let path = proc_path(pid, "comm");
+                let command = match fs::read_to_string(&path) {
+                    Ok(comm) => comm.trim_end().to_owned(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(io_at(&path)(error)),
+                };
+                return Err(SupervisorError::ForeignOccupant {
+                    slot,
+                    pid: pid.0,
+                    command,
+                });
             };
             let identity = self
-                .identify(slot, pid, configuration)
+                .identify(slot, pid, configuration)?
                 .ok_or(SupervisorError::IdentityMismatch { slot, pid: pid.0 })?;
             identities.push(identity);
         }
@@ -691,7 +780,7 @@ impl Supervisor {
                 }
                 Err(error) => return Err(io_at(&base)(error)),
             };
-            if in_volume && stat_of(ProcessId(pid)).is_some_and(|stat| !stat.zombie) {
+            if in_volume && stat_of(ProcessId(pid))?.is_some_and(|stat| !stat.zombie) {
                 holders.push(ProcessId(pid));
             }
         }
@@ -705,7 +794,7 @@ impl Supervisor {
     /// Returns [`SupervisorError::BuildIdentity`] when the executable reports
     /// nothing usable, or the failure to read it.
     pub fn executable_identity(executable: &Path) -> Result<ExecutableIdentity, SupervisorError> {
-        Self::report_identity(executable, None, Duration::from_secs(10))
+        Self::report_identity(executable, None, DEFAULT_IDENTITY_TIMEOUT)
     }
 
     /// Inspect a candidate off the asynchronous worker, with a bounded wait for the identity response.
@@ -730,23 +819,16 @@ impl Supervisor {
         if !executable.is_absolute() {
             return Err(SupervisorError::NotAbsolute(executable.to_path_buf()));
         }
-        let digest = digest_file(executable)?;
-        if let Some(expected) = expected
-            && expected != digest
-        {
-            return Err(SupervisorError::ExecutableMismatch {
-                path: executable.to_path_buf(),
-                expected,
-                found: digest,
-            });
-        }
-        let refuse = |detail: String| SupervisorError::BuildIdentity {
+        let digest = match expected {
+            Some(expected) => {
+                check_digest(executable, expected)?;
+                expected
+            }
+            None => digest_file(executable)?,
+        };
+        let refuse = |detail| SupervisorError::BuildIdentity {
             path: executable.to_path_buf(),
             detail,
-        };
-        let spawn = |source| SupervisorError::Spawn {
-            path: executable.to_path_buf(),
-            source,
         };
         let mut child = Command::new(executable)
             .arg(BUILD_IDENTITY_FLAG)
@@ -755,33 +837,31 @@ impl Supervisor {
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(spawn)?;
-        let deadline = Instant::now() + timeout;
-        while child.try_wait().map_err(spawn)?.is_none() {
-            if Instant::now() >= deadline {
+            .map_err(|source| SupervisorError::Spawn {
+                path: executable.to_owned(),
+                source,
+            })?;
+        let (status, bytes) = match identity_output(&mut child, executable, timeout) {
+            Ok(output) => output,
+            Err(error) => {
                 let _killed = child.kill();
                 let _waited = child.wait();
-                return Err(refuse("timed out reporting build identity".to_owned()));
+                return Err(error);
             }
-            std::thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
+            return Err(refuse(BuildIdentityError::Exit(status)));
         }
-        let output = child.wait_with_output().map_err(spawn)?;
-        if !output.status.success() {
-            return Err(refuse(format!("exit status {}", output.status)));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&bytes);
         let line = text
             .lines()
             .map(str::trim)
             .find(|line| line.starts_with('{'))
-            .ok_or_else(|| refuse("no JSON line".to_owned()))?;
-        let reported: ReportedIdentity =
-            serde_json::from_str(line).map_err(|error| refuse(error.to_string()))?;
-        let release =
-            ReleaseIdentity::try_from(reported).map_err(|error| refuse(error.to_string()))?;
-        if digest_file(executable)? != digest {
-            return Err(refuse("the file changed while it reported".to_owned()));
-        }
+            .ok_or_else(|| refuse(BuildIdentityError::Missing))?;
+        let release = line
+            .parse::<ReleaseIdentity>()
+            .map_err(|error| refuse(BuildIdentityError::Invalid(error)))?;
+        check_digest(executable, digest)?;
         Ok(ExecutableIdentity {
             path: executable.to_path_buf(),
             digest,
@@ -821,7 +901,7 @@ impl Supervisor {
         configuration: Digest,
     ) -> Result<ProcessIdentity, SupervisorError> {
         let pid = ProcessId(child.id());
-        self.identify(slot, pid, configuration)
+        self.identify(slot, pid, configuration)?
             .ok_or_else(|| SupervisorError::Parse(proc_path(pid, "stat")))
     }
 
@@ -831,13 +911,15 @@ impl Supervisor {
         slot: NodeSlot,
         pid: ProcessId,
         configuration: Digest,
-    ) -> Option<ProcessIdentity> {
-        let stat = stat_of(pid).filter(|stat| !stat.zombie)?;
-        let executable = digest_file(&proc_path(pid, "exe")).ok()?;
-        if stat_of(pid).is_none_or(|again| again.start != stat.start) {
-            return None;
+    ) -> Result<Option<ProcessIdentity>, SupervisorError> {
+        let Some(stat) = stat_of(pid)?.filter(|stat| !stat.zombie) else {
+            return Ok(None);
+        };
+        let executable = digest_file(&proc_path(pid, "exe"))?;
+        if stat_of(pid)?.is_none_or(|again| again.start != stat.start || again.zombie) {
+            return Ok(None);
         }
-        Some(ProcessIdentity {
+        Ok(Some(ProcessIdentity {
             slot,
             pid,
             start: stat.start,
@@ -845,7 +927,7 @@ impl Supervisor {
             boot: boot_identity(self.kernel_boot, pid, stat.start),
             executable,
             configuration,
-        })
+        }))
     }
 }
 
@@ -855,6 +937,7 @@ pub struct LocalExecutor {
     supervisor: Supervisor,
     grace: Duration,
     poll_interval: Duration,
+    call_timeout: Duration,
 }
 
 impl LocalExecutor {
@@ -865,7 +948,15 @@ impl LocalExecutor {
             supervisor,
             grace,
             poll_interval,
+            call_timeout: DEFAULT_IDENTITY_TIMEOUT,
         }
+    }
+
+    /// Set the maximum time for an identity probe.
+    #[must_use]
+    pub const fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
     }
 
     /// The supervisor.
@@ -945,18 +1036,30 @@ impl SlotExecutor for LocalExecutor {
         slot: NodeSlot,
         selected: &SelectedExecutable,
     ) -> Result<ProcessIdentity, ExecutorError> {
-        let reported = checked_executable(selected.path.clone(), selected.digest).await?;
-        if (reported.digest, &reported.release) != (selected.digest, &selected.identity) {
-            return Err(SupervisorError::ExecutableMismatch {
-                path: selected.path.clone(),
-                expected: selected.digest,
-                found: reported.digest,
-            }
-            .into());
-        }
-        Ok(self
-            .supervisor
-            .start(slot, &selected.path, selected.digest)?)
+        self.supervisor.ensure_stopped(slot)?;
+        let launch = self.supervisor.launch(slot)?.clone();
+        let selected = selected.clone();
+        let timeout = self.call_timeout;
+        let held = tokio::task::spawn_blocking(move || {
+            Supervisor::new([launch])?.start_process(
+                slot,
+                &selected.path,
+                selected.digest,
+                Some((&selected.identity, timeout)),
+            )
+        })
+        .await
+        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
+        Ok(self.supervisor.remember(held))
+    }
+
+    async fn check_lease(&self, process: &ProcessIdentity) -> Result<(), ExecutorError> {
+        let launch = self.supervisor.launch(process.slot)?.clone();
+        let process = *process;
+        tokio::task::spawn_blocking(move || probe_lease(&launch, &process))
+            .await
+            .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+            .map_err(ExecutorError::from)
     }
 
     async fn release_of(
@@ -970,12 +1073,17 @@ impl SlotExecutor for LocalExecutor {
             }
             .into());
         }
-        let reported =
-            match checked_executable(proc_path(process.pid, "exe"), process.executable).await {
-                Ok(reported) => reported,
-                Err(SupervisorError::BuildIdentity { .. }) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
+        let reported = match checked_executable(
+            proc_path(process.pid, "exe"),
+            process.executable,
+            self.call_timeout,
+        )
+        .await
+        {
+            Ok(reported) => reported,
+            Err(SupervisorError::BuildIdentity { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if reported.digest != process.executable {
             return Err(SupervisorError::ExecutableMismatch {
                 path: proc_path(process.pid, "exe"),
@@ -991,13 +1099,92 @@ impl SlotExecutor for LocalExecutor {
 async fn checked_executable(
     path: PathBuf,
     expected: Digest,
+    timeout: Duration,
 ) -> Result<ExecutableIdentity, SupervisorError> {
     let executable = path.clone();
     tokio::task::spawn_blocking(move || {
-        Supervisor::report_identity(&executable, Some(expected), Duration::from_secs(10))
+        Supervisor::report_identity(&executable, Some(expected), timeout)
     })
     .await
     .map_err(|error| io_at(&path)(io::Error::other(error)))?
+}
+
+fn check_digest(executable: &Path, expected: Digest) -> Result<(), SupervisorError> {
+    let found = digest_file(executable)?;
+    if found != expected {
+        return Err(SupervisorError::ExecutableMismatch {
+            path: executable.to_owned(),
+            expected,
+            found,
+        });
+    }
+    Ok(())
+}
+
+fn identity_output(
+    child: &mut Child,
+    executable: &Path,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), SupervisorError> {
+    const MAX_OUTPUT: usize = 1024 * 1024;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    let refuse = |detail| SupervisorError::BuildIdentity {
+        path: executable.to_owned(),
+        detail,
+    };
+    let pid = child.id();
+    let wait = |source| SupervisorError::Wait { pid, source };
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| refuse(BuildIdentityError::Missing))?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(SupervisorError::InvalidTimeout(timeout))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut eof = false;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(refuse(BuildIdentityError::Timeout));
+        }
+        let status = child.try_wait().map_err(wait)?;
+        let delay = POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        if eof {
+            if let Some(status) = status {
+                return Ok((status, bytes));
+            }
+            std::thread::sleep(delay);
+            continue;
+        }
+        // A descendant can outlive the probe with stdout open. Drain queued bytes without waiting for its EOF.
+        let interval = if status.is_some() {
+            Duration::ZERO
+        } else {
+            delay
+        };
+        let wait_time =
+            Timespec::try_from(interval).map_err(|_| SupervisorError::InvalidTimeout(interval))?;
+        let mut descriptors = [PollFd::new(&stdout, PollFlags::IN)];
+        match poll(&mut descriptors, Some(&wait_time)) {
+            Ok(0) => {
+                if let Some(status) = status {
+                    return Ok((status, bytes));
+                }
+            }
+            Ok(_) => {
+                let count = stdout.read(&mut buffer).map_err(wait)?;
+                eof = count == 0;
+                if bytes.len() + count > MAX_OUTPUT {
+                    return Err(refuse(BuildIdentityError::TooLarge));
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(wait(error.into())),
+        }
+    }
 }
 
 fn inaccessible_server(pid: ProcessId, executable: &Path) -> Result<bool, SupervisorError> {
@@ -1014,7 +1201,7 @@ fn inaccessible_server(pid: ProcessId, executable: &Path) -> Result<bool, Superv
         .unwrap_or("iggy-server");
     // A zombie has closed every descriptor, but /proc can still deny access to its fd directory.
     Ok((name == "iggy-server" || executable.starts_with(name))
-        && !stat_of(pid).is_some_and(|stat| stat.zombie))
+        && !stat_of(pid)?.is_some_and(|stat| stat.zombie))
 }
 
 fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
@@ -1034,12 +1221,35 @@ fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn probe_lease(launch: &SlotLaunch, process: &ProcessIdentity) -> Result<(), SupervisorError> {
+    match lock_volume(launch, launch.slot) {
+        Ok(_) => Ok(()),
+        Err(error @ SupervisorError::VolumeHeld { .. }) => {
+            let path = lease_path(launch);
+            let held = fs::metadata(&path).map_err(io_at(&path))?;
+            // A server started by this supervisor inherits its own lease as stdin.
+            if fs::metadata(proc_path(process.pid, "fd/0"))
+                .is_ok_and(|own| (own.dev(), own.ino()) == (held.dev(), held.ino()))
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn lease_path(launch: &SlotLaunch) -> PathBuf {
+    let mut name = launch.data_directory.as_os_str().to_os_string();
+    name.push(".iggy-upgrade.lock");
+    PathBuf::from(name)
+}
+
 fn lock_volume(launch: &SlotLaunch, slot: NodeSlot) -> Result<File, SupervisorError> {
     // Storage identity publication locks the directory itself during the first boot.
     // The inherited descriptor keeps this independent lock alive if the controller exits.
-    let mut name = launch.data_directory.as_os_str().to_os_string();
-    name.push(".iggy-upgrade.lock");
-    let path = PathBuf::from(name);
+    let path = lease_path(launch);
     let lease = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1053,7 +1263,7 @@ fn lock_volume(launch: &SlotLaunch, slot: NodeSlot) -> Result<File, SupervisorEr
             pids: Vec::new(),
         },
         std::fs::TryLockError::Error(source) => SupervisorError::Io {
-            path: launch.data_directory.clone(),
+            path: path.clone(),
             source,
         },
     })?;
@@ -1097,15 +1307,28 @@ fn observed_configuration(
         let Ok(path) = std::str::from_utf8(path) else {
             return Ok(None);
         };
+        if !Path::new(path).is_absolute() || !launch.environment.contains_key("IGGY_CONFIG_PATH") {
+            return Ok(None);
+        }
         observed.configuration = Some(PathBuf::from(path));
         let _prior = observed
             .environment
             .insert("IGGY_CONFIG_PATH".into(), path.into());
     }
-    if !observed
+    let declared = observed
         .environment
+        .keys()
+        .filter(|key| key.starts_with("IGGY_"))
+        .count();
+    let actual = vars
         .iter()
-        .all(|(key, value)| vars.contains(&format!("{key}={value}").as_bytes()))
+        .filter(|entry| entry.starts_with(b"IGGY_"))
+        .count();
+    if actual != declared
+        || !observed
+            .environment
+            .iter()
+            .all(|(key, value)| vars.contains(&format!("{key}={value}").as_bytes()))
     {
         return Ok(None);
     }
@@ -1114,15 +1337,28 @@ fn observed_configuration(
 
 impl From<SupervisorError> for ExecutorError {
     fn from(error: SupervisorError) -> Self {
-        if let SupervisorError::Io { source, .. } | SupervisorError::Signal { source, .. } = &error
-            && matches!(
+        if let SupervisorError::Io { source, .. }
+        | SupervisorError::Signal { source, .. }
+        | SupervisorError::Wait { source, .. } = &error
+            && (matches!(
                 source.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
+                io::ErrorKind::Interrupted
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::OutOfMemory
+            ) || [
+                rustix::io::Errno::MFILE,
+                rustix::io::Errno::NFILE,
+                rustix::io::Errno::NOMEM,
+            ]
+            .iter()
+            .any(|errno| Some(errno.raw_os_error()) == source.raw_os_error()))
         {
             return Self::Uncertain(error.to_string());
         }
         let kind = match &error {
+            SupervisorError::StopFailed { .. } => ExecutorRefusal::StopFailed,
+            SupervisorError::ForeignOccupant { .. } => ExecutorRefusal::ForeignOccupant,
             SupervisorError::IdentityMismatch { .. } => ExecutorRefusal::IdentityMismatch,
             SupervisorError::VolumeHeld { .. } | SupervisorError::AlreadyRunning { .. } => {
                 ExecutorRefusal::VolumeHeld
@@ -1136,7 +1372,7 @@ impl From<SupervisorError> for ExecutorError {
             | SupervisorError::UnknownSlot(_)
             | SupervisorError::OverlappingVolumes { .. }
             | SupervisorError::Signal { .. }
-            | SupervisorError::StopFailed { .. }
+            | SupervisorError::Wait { .. }
             | SupervisorError::Encode(_)
             | SupervisorError::InvalidPid(_)
             | SupervisorError::InvalidTimeout(_)
@@ -1209,8 +1445,19 @@ pub fn kernel_boot() -> Result<KernelBoot, SupervisorError> {
         .map_err(|_| SupervisorError::Parse(path.to_path_buf()))
 }
 
-fn stat_of(pid: ProcessId) -> Option<Stat> {
-    let text = fs::read_to_string(proc_path(pid, "stat")).ok()?;
+fn stat_of(pid: ProcessId) -> Result<Option<Stat>, SupervisorError> {
+    let path = proc_path(pid, "stat");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_at(&path)(error)),
+    };
+    parse_stat(&text)
+        .map(Some)
+        .ok_or(SupervisorError::Parse(path))
+}
+
+fn parse_stat(text: &str) -> Option<Stat> {
     let after_name = text.get(text.rfind(')')?.saturating_add(1)..)?;
     let mut fields = after_name.split_whitespace();
     let state = fields.next()?;
@@ -1264,7 +1511,7 @@ fn wait_readable(
     match poll(&mut descriptors, Some(&timespec)) {
         Ok(ready) => Ok(ready > 0),
         Err(rustix::io::Errno::INTR) => Ok(false),
-        Err(error) => Err(SupervisorError::Signal {
+        Err(error) => Err(SupervisorError::Wait {
             pid: pid.0,
             source: error.into(),
         }),
@@ -1277,7 +1524,7 @@ fn exited(held: &mut Held) -> Result<bool, SupervisorError> {
         return child
             .try_wait()
             .map(|status| status.is_some())
-            .map_err(|source| SupervisorError::Signal {
+            .map_err(|source| SupervisorError::Wait {
                 pid: held.identity.pid.0,
                 source,
             });

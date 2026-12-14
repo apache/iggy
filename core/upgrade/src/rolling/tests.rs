@@ -492,7 +492,7 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
     let refused = controller.accept(plan, &assessment);
 
     assert!(
-        matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.contains("no_route")),
+        matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
     );
     assert_eq!(survey.releases[&NodeSlot(1)].key, historical.key);
@@ -771,4 +771,167 @@ async fn given_a_mismatched_http_pid_when_surveying_should_block_before_opening_
     assert!(!assessment.is_executable());
     assert!(assessment.explain().contains("node 3"));
     assert!(rolling_plan(&observed, target(), None).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_cancel_marker_from_a_previous_owner_when_resuming_should_cancel_the_same_generation()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal");
+    let controller = planned(&world, directory.path(), None).await;
+    let state = controller.journal().state();
+    let generation = state.open_plan().expect("plan").generation;
+    fs::write(
+        directory.path().join(CANCEL_MARKER),
+        format!("{} {}", generation.0, state.term.0),
+    )
+    .expect("marker");
+    drop(controller);
+    let mut resumed = controller_over(&world, directory.path());
+    assert_eq!(
+        resumed.drive(true).await.expect("resume"),
+        RollProgress::Cancelled
+    );
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+}
+
+async fn interrupted_drain(world: &FakeWorld, directory: &Path) {
+    let mut controller = planned(world, directory, None).await;
+    world.state().drain_probes = 4;
+    world.fault(Call::Stop, 1, Fault::CrashAfter);
+    tokio::select! {
+        progress = controller.drive(false) => panic!("expected crash, got {progress:?}"),
+        () = world.crashed() => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_draining_stop_when_cancelled_after_a_crash_should_restart_only_the_stopped_slot() {
+    for unsafe_reads in [0, 4] {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal");
+        interrupted_drain(&world, directory.path()).await;
+        world.state().unsafe_reads = unsafe_reads;
+        let mut resumed = controller_over(&world, directory.path());
+        resumed.request_cancel().expect("cancel");
+        assert_eq!(
+            resumed.drive(true).await.expect("resume"),
+            RollProgress::Cancelled
+        );
+        assert!(steps(&resumed).iter().any(|step| matches!(
+            step.outcome,
+            Some(StepOutcome::Stopped {
+                reconciled: true,
+                ..
+            })
+        )));
+        assert_eq!(
+            world.snapshot().events,
+            vec![
+                Event::Stopped(NodeSlot(2), initial_boot(&resumed, NodeSlot(2))),
+                Event::Started(NodeSlot(2), TARGET),
+            ]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_draining_stop_when_the_window_is_revoked_should_halt_with_the_stop_still_outstanding()
+ {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal");
+    interrupted_drain(&world, directory.path()).await;
+    world.state().operations.get_mut(&1).expect("window").state = ClusterOperationState::Cancelled;
+    let mut resumed = controller_over(&world, directory.path());
+    let RollProgress::Halted(recovery) = resumed.drive(true).await.expect("resume") else {
+        panic!("lost the pending stop");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::StopOutcomeUnknown);
+    assert_eq!(recovery.choice, RecoveryChoice::ReconcileStopThenResume);
+    assert_eq!(steps(&resumed).last().expect("stop").outcome, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_unavailable_stats_when_reconciling_a_stop_should_halt_and_resume_after_exit() {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal");
+    interrupted_drain(&world, directory.path()).await;
+    world.state().drain_probes = u32::MAX;
+    let mut resumed = controller_over(&world, directory.path());
+    let RollProgress::Halted(recovery) = resumed.drive(true).await.expect("resume") else {
+        panic!("unavailable stats must halt");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::ClusterUnreachable);
+    assert_eq!(world.snapshot().events.len(), 1);
+    world.state().drain_probes = 1;
+    assert_eq!(
+        resumed.drive(true).await.expect("resume"),
+        RollProgress::Completed
+    );
+    assert_rolled(&world, &default_order(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_foreign_holder_after_a_stop_when_driving_should_record_the_exit_before_halting() {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal");
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().foreign_holder = Some(NodeSlot(2));
+    let RollProgress::Halted(recovery) = controller.drive(false).await.expect("drive") else {
+        panic!("foreign holder must block the start");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::ForeignOccupant);
+    assert!(recovery.detail.contains("987 (tail)"));
+    assert!(matches!(
+        steps(&controller).last().expect("stop").outcome,
+        Some(StepOutcome::Stopped { .. })
+    ));
+    world.state().foreign_holder = None;
+    assert_eq!(
+        controller.drive(true).await.expect("resume"),
+        RollProgress::Completed
+    );
+    assert_rolled(&world, &default_order(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_transient_unknown_operation_when_stopping_or_closing_should_retry_the_read() {
+    for read in [1, 3] {
+        let world = world(3);
+        let directory = TempDir::new().expect("journal");
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.fault(Call::Operation, read, Fault::Refuse);
+        assert_eq!(
+            controller.drive(false).await.expect("drive"),
+            RollProgress::Completed
+        );
+        assert_rolled(&world, &default_order(3));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_repeated_exits_before_closing_when_resuming_should_halt_after_the_second_exit() {
+    let world = world(3);
+    let directory = TempDir::new().expect("journal");
+    let mut controller = planned(&world, directory.path(), None).await;
+    for nth in [1, 2] {
+        world.fault(Call::Cancel, nth, Fault::CrashBefore);
+        tokio::select! {
+            result=controller.drive(false)=>panic!("expected crash, got {result:?}"),
+            ()=world.crashed()=>{}
+        }
+        drop(controller);
+        world
+            .state()
+            .nodes
+            .get_mut(&NodeSlot(2))
+            .expect("slot")
+            .process = None;
+        controller = controller_over(&world, directory.path());
+    }
+    let RollProgress::Halted(recovery) = controller.drive(false).await.expect("resume") else {
+        panic!("repeated exit did not halt");
+    };
+    assert_eq!(recovery.cause, RecoveryCause::TargetStartFailed);
+    assert_eq!(world.snapshot().events.len(), 3);
 }

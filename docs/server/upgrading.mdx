@@ -226,11 +226,17 @@ http = "http://10.0.0.10:3000"
 
 Add one `[[slots]]` table per replica. Pass the file before the subcommand, for example `iggy-upgrade --deployment deployment.toml status`. The supervisor clears the inherited environment. Set the server arguments and environment explicitly, including the replica ID, data directory and configuration path for each slot. The TCP endpoint must accept plain TCP. HTTP uses the system trust configuration.
 
+Each slot needs a writable lease file next to its data directory. For example, the slot above uses `/var/lib/iggy/node-0.iggy-upgrade.lock`. The supervisor opens or creates the lease during assessment and passes it to the new server as standard input. Give the supervisor permission to create the file in the parent directory or provision a writable file in advance.
+
+List every `IGGY_*` environment variable set by the service manager. Use the same absolute file for `configuration` and `IGGY_CONFIG_PATH`. If you set `IGGY_PATH`, it must resolve to `data_directory` from the process working directory. Arguments are compared literally, so use the same spelling and order as the running server.
+
+The supervisor checks visible working directories, executables and open files in `/proc`. It refuses an inaccessible server process, but an inaccessible backup or restore process under another user may be invisible. Stop those jobs and keep them disabled until all slots have rejoined. Close shells and log viewers holding files in the data directory.
+
 Both `assess` and `roll` read local membership, `/stats` and the HTTP metrics endpoint on each running replica. Enable `http.metrics` on every server. The cluster user needs access to all three routes. Before opening a window, the supervisor checks that each endpoint reports the expected node and process and exposes partition recovery gauges. A running build without `--build-identity` blocks a roll. The supervisor cannot infer its identity from the file name.
 
 | Setting | Meaning |
 | --- | --- |
-| `cluster.activation_level` | Level already activated on the deployment. Check its release activation status before planning. |
+| `cluster.activation_level` | Use the latest completed release activation's `activation.target_level` from `GET /cluster/operations/{operation_id}?consistency=linearizable`. Use level 1 if no activation has ever completed. Verify the operation history before planning because the supervisor relies on this setting. |
 | `cluster.replica_auth` | Whether replica authentication is enabled. Defaults to false. |
 | `cluster.installed_client_protocols` | Packed protocol versions used by installed clients. Include every version to check compatibility. |
 | `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
@@ -241,9 +247,25 @@ Both `assess` and `roll` read local membership, `/stats` and the HTTP metrics en
 | `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request and grace period before forced termination. Defaults to 60000 and 30000 ms. |
 | `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
 
+If another controller holds the journal, `cancel` leaves a request for the current plan generation. Check `status` to confirm cancellation. A later `resume` also reads the request if the original controller exited. When `assess --json` cannot record its digest because the journal is locked, it writes a warning to standard error.
+
 A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
 
 If the restarted process exits before the window closes, resume with the original disk available so the supervisor can start the selected executable again. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+
+Use the cause and next action printed by `status` to decide how to recover.
+
+| Cause | Next action |
+| --- | --- |
+| `stop_not_safe`, `maintenance_refused` | `clear_blocker_then_resume` means clear the reported group or operation blocker before resuming. |
+| `stop_outcome_unknown`, `stop_failed` | `reconcile_stop_then_resume` means restore the maintenance window or confirm the slot can safely stop, stop the named process manually and verify that it exited. Then resume. |
+| `supervisor_unavailable` | `fix_then_resume` means restore process visibility and free the reported system resources before retrying. |
+| `node_did_not_return`, `another_node_lost` | `restore_node_then_resume` means return the named voter on its own disk and verify its health. |
+| `wrong_disk` | `reattach_disk_then_resume` means put the original disk back on its assigned slot. |
+| `target_start_failed` | `repair_forward_or_coordinated_restore` means correct the startup problem on the selected build or restore the complete backup. |
+| `foreign_occupant`, `volume_held` | `remove_foreign_process_then_resume` means identify and stop the reported holder of the data directory. |
+| `executable_changed` | `restore_executable_then_resume` means restore the executable selected by the plan. |
+| `cluster_unreachable` | `restore_connectivity_then_resume` means restore access to the primary and local HTTP endpoints. |
 
 A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
 

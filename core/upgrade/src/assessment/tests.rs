@@ -252,6 +252,8 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
         ..observation(15)
     };
     observation.slots[2].rack = Some(1);
+    observation.committed_groups =
+        BTreeSet::from([GroupNamespace(1), GroupNamespace(2), GroupNamespace(3)]);
     observation.groups = vec![
         group(1, &[0, 1, 2], &[0, 1, 2]),
         group(2, &[0, 1], &[0, 1]),

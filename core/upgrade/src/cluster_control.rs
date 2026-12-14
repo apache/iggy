@@ -201,12 +201,68 @@ pub struct NodeEvidence {
     pub untrusted_log: i64,
 }
 
+/// The specific problem behind a failed cluster call.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ControlFailure {
+    /// No endpoint was configured.
+    #[error("no endpoint")]
+    NoEndpoint,
+    /// The named node could not be contacted.
+    #[error("{0} is unavailable")]
+    Unavailable(NodeSlot),
+    /// A follower answered a primary read.
+    #[error("{0} is not primary")]
+    NotPrimary(NodeSlot),
+    /// A candidate returned a more specific error.
+    #[error(transparent)]
+    Candidate(Box<ControlError>),
+    /// A client request could not be assigned an ID.
+    #[error("cannot generate a request ID ({0})")]
+    RequestId(String),
+    /// A server or transport error, including its Iggy code.
+    #[error("{1} (code {0})")]
+    Server(u32, String),
+    /// The HTTP exchange failed, with a status when one was received.
+    #[error("{1}")]
+    Http(Option<u16>, String),
+    /// The request exceeded its time budget.
+    #[error("the call timed out")]
+    Timeout,
+    /// Membership changed between two pages.
+    #[error("membership changed between pages")]
+    MembershipChanged,
+    /// The cluster has no identity yet.
+    #[error("the cluster has no uid yet")]
+    MissingUid,
+    /// Login returned no token.
+    #[error("the login returned no token")]
+    MissingToken,
+    /// The server did not include the local applied position.
+    #[error("{0} sent no iggy-applied-op")]
+    MissingPosition(NodeSlot),
+    /// A different replica answered for the requested slot.
+    #[error("expected {0}, endpoint reports node {1}")]
+    WrongObserver(NodeSlot, u8),
+    /// The local position is below the primary's required floor.
+    #[error("{0} applied metadata op {1}, the primary had {2}")]
+    Behind(NodeSlot, u64, u64),
+    /// A different process answered for the slot.
+    #[error("process {1} answered for {0}, expected {2}")]
+    WrongProcess(NodeSlot, u32, u32),
+    /// The server omitted a required gauge.
+    #[error("{0} exports no {1}")]
+    MissingGauge(NodeSlot, &'static str),
+    /// Local process supervision could not establish exclusive control.
+    #[error("cannot supervise {0} ({1})")]
+    Supervisor(NodeSlot, String),
+}
+
 /// A cluster call that failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ControlError {
     /// No node answered as the metadata primary.
     #[error("no node answered as metadata primary: {0}")]
-    NoPrimary(String),
+    NoPrimary(#[source] ControlFailure),
     /// The request named a stale membership revision and was not applied.
     #[error("the membership revision changed")]
     RevisionChanged,
@@ -221,13 +277,13 @@ pub enum ControlError {
     OperationNotFound,
     /// The request may or may not have applied.
     #[error("the outcome is unknown: {0}")]
-    Uncertain(String),
+    Uncertain(#[source] ControlFailure),
     /// The server refused for another reason.
     #[error("the server refused: {0}")]
-    Refused(String),
+    Refused(#[source] ControlFailure),
     /// A node's own evidence could not be read.
     #[error("cannot read node evidence: {0}")]
-    Evidence(String),
+    Evidence(#[source] ControlFailure),
 }
 
 /// The server operations the rolling controller needs.
@@ -260,6 +316,10 @@ pub trait ClusterControl: Send + Sync {
     ) -> Result<MutationView, ControlError>;
     /// What `slot` reports about itself, read directly from that node.
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError>;
+    /// Read the local process ID after verifying the endpoint's replica ID.
+    async fn process_id(&self, slot: NodeSlot) -> Result<u32, ControlError> {
+        Ok(self.node_evidence(slot).await?.process_id)
+    }
     /// Read the node's metadata position without requiring partition gauges.
     async fn applied_position(&self, slot: NodeSlot) -> Result<MetadataPosition, ControlError> {
         Ok(self.node_evidence(slot).await?.applied)
@@ -316,7 +376,7 @@ impl RequestKey {
     pub fn generate() -> Result<Self, ControlError> {
         ClusterRequestId::generate()
             .map(|request| Self(u128::from(request)))
-            .map_err(|error| ControlError::Refused(error.to_string()))
+            .map_err(|error| ControlError::Refused(ControlFailure::RequestId(error.to_string())))
     }
 }
 
@@ -365,7 +425,7 @@ impl SdkClusterControl {
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|error| ControlError::Refused(error.to_string()))?;
+            .map_err(|error| ControlError::Refused(ControlFailure::from(error)))?;
         Ok(Self {
             endpoints,
             credentials,
@@ -430,7 +490,7 @@ impl SdkClusterControl {
     ) -> Result<T, ControlError> {
         tokio::time::timeout(self.timeout, call)
             .await
-            .map_err(|_| ControlError::Uncertain("the call timed out".to_owned()))?
+            .map_err(|_| ControlError::Uncertain(ControlFailure::Timeout))?
             .map_err(ControlError::from)
     }
 
@@ -440,7 +500,9 @@ impl SdkClusterControl {
             .iter()
             .find(|endpoint| endpoint.slot == members.observer)
             .cloned()
-            .ok_or_else(|| ControlError::NoPrimary(format!("{} has no endpoint", members.observer)))
+            .ok_or(ControlError::NoPrimary(ControlFailure::Unavailable(
+                members.observer,
+            )))
     }
 
     async fn answers_as_primary(&self, endpoint: &ClusterEndpoint) -> bool {
@@ -472,9 +534,7 @@ impl SdkClusterControl {
                 .bounded(session.get_cluster_members_page(&next))
                 .await?;
             if page.revision != first.revision {
-                return Err(ControlError::Uncertain(
-                    "the membership changed between pages".to_owned(),
-                ));
+                return Err(ControlError::Uncertain(ControlFailure::MembershipChanged));
             }
             first.members.items.extend(page.members.items);
             first.members.next = page.members.next;
@@ -502,7 +562,7 @@ impl SdkClusterControl {
         let token = identity
             .access_token
             .map(|token| token.token)
-            .ok_or_else(|| ControlError::Evidence("the login returned no token".to_owned()))?;
+            .ok_or(ControlError::Evidence(ControlFailure::MissingToken))?;
         let _: Option<String> = self.tokens.lock().await.insert(slot, token.clone());
         Ok(token)
     }
@@ -532,7 +592,7 @@ impl SdkClusterControl {
             .iter()
             .find(|endpoint| endpoint.slot == slot)
             .and_then(|endpoint| endpoint.http.as_deref().map(|base| (base, endpoint)))
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} has no HTTP address")))
+            .ok_or(ControlError::Evidence(ControlFailure::Unavailable(slot)))
     }
 
     async fn local_position(
@@ -546,7 +606,9 @@ impl SdkClusterControl {
             .get(APPLIED_OP_HEADER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} sent no {APPLIED_OP_HEADER}")))?;
+            .ok_or(ControlError::Evidence(ControlFailure::MissingPosition(
+                slot,
+            )))?;
         let observed = local
             .json::<ClusterMembers>()
             .await
@@ -555,11 +617,21 @@ impl SdkClusterControl {
             .observer
             .get();
         if observed != slot.0 {
-            return Err(ControlError::Evidence(format!(
-                "expected {slot}, endpoint reports node {observed}"
+            return Err(ControlError::Evidence(ControlFailure::WrongObserver(
+                slot, observed,
             )));
         }
         Ok(MetadataPosition(applied))
+    }
+
+    async fn stats_pid(&self, slot: NodeSlot, base: &str) -> Result<u32, ControlError> {
+        let stats: Stats = self
+            .get(slot, base, STATS_PATH)
+            .await?
+            .json()
+            .await
+            .map_err(ControlError::from)?;
+        Ok(stats.process_id)
     }
 
     async fn local_evidence(
@@ -571,23 +643,16 @@ impl SdkClusterControl {
         let (base, endpoint) = self.http_endpoint(slot)?;
         let applied = self.local_position(slot, base).await?;
         if applied < floor {
-            return Err(ControlError::Evidence(format!(
-                "{slot} applied metadata op {}, the primary had {}",
-                applied.0, floor.0
+            return Err(ControlError::Evidence(ControlFailure::Behind(
+                slot, applied.0, floor.0,
             )));
         }
-        let stats: Stats = self
-            .get(slot, base, STATS_PATH)
-            .await?
-            .json()
-            .await
-            .map_err(ControlError::from)?;
+        let process_id = self.stats_pid(slot, base).await?;
         if let Some(pid) = expected_pid
-            && pid != stats.process_id
+            && pid != process_id
         {
-            return Err(ControlError::Evidence(format!(
-                "process {} answered for {slot}, expected {pid}",
-                stats.process_id
+            return Err(ControlError::Evidence(ControlFailure::WrongProcess(
+                slot, process_id, pid,
             )));
         }
         let metrics = self
@@ -596,12 +661,13 @@ impl SdkClusterControl {
             .text()
             .await
             .map_err(ControlError::from)?;
-        let gauge = |name: &str| {
-            gauge_sum(&metrics, name)
-                .ok_or_else(|| ControlError::Evidence(format!("{slot} exports no {name}")))
+        let gauge = |name: &'static str| {
+            gauge_sum(&metrics, name).ok_or(ControlError::Evidence(ControlFailure::MissingGauge(
+                slot, name,
+            )))
         };
         Ok(NodeEvidence {
-            process_id: stats.process_id,
+            process_id,
             applied,
             awaiting_load: gauge(AWAITING_LOAD_GAUGE)?,
             storage_recovering: gauge(STORAGE_RECOVERING_GAUGE)?,
@@ -613,7 +679,7 @@ impl SdkClusterControl {
 #[async_trait]
 impl ClusterControl for SdkClusterControl {
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
-        let mut last = String::from("no endpoint");
+        let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             let attempt = async {
                 let session = self.session(&endpoint).await?;
@@ -625,13 +691,11 @@ impl ClusterControl for SdkClusterControl {
                     return identity
                         .cluster_uid
                         .map(|uid| ClusterLifetime(u128::from(uid)))
-                        .ok_or_else(|| {
-                            ControlError::Refused("the cluster has no uid yet".to_owned())
-                        });
+                        .ok_or(ControlError::Refused(ControlFailure::MissingUid));
                 }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
-                    last = error.to_string();
+                    last = ControlFailure::Candidate(Box::new(error));
                 }
             }
         }
@@ -639,7 +703,7 @@ impl ClusterControl for SdkClusterControl {
     }
 
     async fn members(&self) -> Result<MembersView, ControlError> {
-        let mut last = String::from("no endpoint");
+        let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             let attempt = async {
                 let session = self.session(&endpoint).await?;
@@ -655,14 +719,11 @@ impl ClusterControl for SdkClusterControl {
                     return Ok(view);
                 }
                 Ok(members) => {
-                    last = format!(
-                        "node {} answered as {}",
-                        members.observation.observer, members.observation.observer_role
-                    );
+                    last = ControlFailure::NotPrimary(NodeSlot(members.observation.observer.get()));
                 }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
-                    last = error.to_string();
+                    last = ControlFailure::Candidate(Box::new(error));
                 }
             }
         }
@@ -675,7 +736,7 @@ impl ClusterControl for SdkClusterControl {
             limit: 1,
             ..PageQuery::default()
         };
-        let mut last = String::from("no endpoint");
+        let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             let attempt = async {
                 let session = self.session(&endpoint).await?;
@@ -691,10 +752,7 @@ impl ClusterControl for SdkClusterControl {
                     return Ok(OperationView::from(&read));
                 }
                 Ok(read) => {
-                    last = format!(
-                        "node {} answered as {}",
-                        read.observation.observer, read.observation.observer_role
-                    );
+                    last = ControlFailure::NotPrimary(NodeSlot(read.observation.observer.get()));
                 }
                 Err(ControlError::OperationNotFound)
                     if self.answers_as_primary(&endpoint).await =>
@@ -703,7 +761,7 @@ impl ClusterControl for SdkClusterControl {
                 }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
-                    last = error.to_string();
+                    last = ControlFailure::Candidate(Box::new(error));
                 }
             }
         }
@@ -721,7 +779,7 @@ impl ClusterControl for SdkClusterControl {
             limit: 1,
             ..PageQuery::default()
         };
-        let mut last = String::from("no endpoint");
+        let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             let attempt = async {
                 let session = self.session(&endpoint).await?;
@@ -734,7 +792,7 @@ impl ClusterControl for SdkClusterControl {
                     return Ok(Some(OperationView::from(&read)));
                 }
                 Ok(read) => {
-                    last = format!("node {} is no primary", read.observation.observer);
+                    last = ControlFailure::NotPrimary(NodeSlot(read.observation.observer.get()));
                 }
                 Err(ControlError::OperationNotFound)
                     if self.answers_as_primary(&endpoint).await =>
@@ -743,7 +801,7 @@ impl ClusterControl for SdkClusterControl {
                 }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
-                    last = error.to_string();
+                    last = ControlFailure::Candidate(Box::new(error));
                 }
             }
         }
@@ -809,6 +867,12 @@ impl ClusterControl for SdkClusterControl {
 
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
         self.local_evidence(slot, MetadataPosition(0), None).await
+    }
+
+    async fn process_id(&self, slot: NodeSlot) -> Result<u32, ControlError> {
+        let (base, _) = self.http_endpoint(slot)?;
+        let _applied = self.local_position(slot, base).await?;
+        self.stats_pid(slot, base).await
     }
 
     async fn applied_position(&self, slot: NodeSlot) -> Result<MetadataPosition, ControlError> {
@@ -931,16 +995,25 @@ impl From<IggyError> for ControlError {
                 | IggyError::OperationUncertain(_)
                 | IggyError::LaneBlocked(_)
         ) {
-            Self::Uncertain(error.to_string())
+            Self::Uncertain(ControlFailure::Server(error.as_code(), error.to_string()))
         } else {
-            Self::Refused(error.to_string())
+            Self::Refused(ControlFailure::Server(error.as_code(), error.to_string()))
         }
+    }
+}
+
+impl From<reqwest::Error> for ControlFailure {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(
+            error.status().map(|status| status.as_u16()),
+            error.to_string(),
+        )
     }
 }
 
 impl From<reqwest::Error> for ControlError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Evidence(error.to_string())
+        Self::Evidence(ControlFailure::from(error))
     }
 }
 

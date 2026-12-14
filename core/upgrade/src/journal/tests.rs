@@ -793,3 +793,39 @@ fn copy_directory(from: &Path, to: &Path) {
         let _: u64 = fs::copy(entry.path(), to.join(entry.file_name())).expect("copy");
     }
 }
+
+#[test]
+fn given_newer_nonempty_records_when_reopening_an_older_checkpoint_should_refuse() {
+    let directory = TempDir::new().expect("journal");
+    let (mut owner, _) = TestJournal::open(directory.path()).expect("writer");
+    owner.compact().expect("checkpoint");
+    drop(owner);
+    fs::write(
+        records_path(directory.path(), 2),
+        b"uncommitted newer records",
+    )
+    .expect("records");
+    assert!(matches!(
+        TestJournal::open(directory.path()),
+        Err(JournalError::MissingRecords(_))
+    ));
+}
+
+#[test]
+fn given_an_unknown_journal_record_format_when_reopening_should_refuse() {
+    let directory = TempDir::new().expect("journal");
+    let record = JournalRecord::<String> {
+        format: JOURNAL_FORMAT + 1,
+        sequence: RecordSequence(0),
+        term: OwnerTerm(1),
+        entry: JournalEntry::OwnerClaimed { process: 1 },
+    };
+    fs::write(
+        records_path(directory.path(), 0),
+        encode_frame(&serde_json::to_vec(&record).expect("json")).expect("frame"),
+    )
+    .expect("records");
+    assert!(
+        matches!(TestJournal::open(directory.path()), Err(JournalError::Format { found, expected: JOURNAL_FORMAT }) if found == record.format)
+    );
+}

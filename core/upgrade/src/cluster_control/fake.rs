@@ -16,9 +16,9 @@
 // under the License.
 
 use crate::cluster_control::{
-    ClusterControl, ControlError, MemberRole, MemberView, MembersView, MembershipRevision,
-    MutationView, NodeEvidence, NodeHealth, OperationId, OperationView, RequestKey, ServerBlocker,
-    StopVerdict,
+    ClusterControl, ControlError, ControlFailure, MemberRole, MemberView, MembersView,
+    MembershipRevision, MutationView, NodeEvidence, NodeHealth, OperationId, OperationView,
+    RequestKey, ServerBlocker, StopVerdict,
 };
 use crate::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
@@ -98,6 +98,9 @@ pub struct WorldState {
     pub unsafe_reads: u32,
     pub rejoin_reads: u32,
     pub start_exits: bool,
+    pub drain_probes: u32,
+    pub draining: Option<BootIdentity>,
+    pub foreign_holder: Option<NodeSlot>,
     pub events: Vec<Event>,
     pub most_down: usize,
     pub releases: BTreeMap<Digest, ReleaseIdentity>,
@@ -154,6 +157,9 @@ impl FakeWorld {
             unsafe_reads: 0,
             rejoin_reads: 2,
             start_exits: false,
+            drain_probes: 0,
+            draining: None,
+            foreign_holder: None,
             events: Vec::new(),
             most_down: 0,
             releases,
@@ -359,9 +365,9 @@ impl ClusterControl for FakeWorld {
         let _: Option<Fault> = self.enter(Call::Members);
         let mut state = self.state();
         if !state.primary_reachable() {
-            return Err(ControlError::NoPrimary(
-                "the fake primary is down".to_owned(),
-            ));
+            return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                state.primary,
+            )));
         }
         let members = state
             .nodes
@@ -390,12 +396,14 @@ impl ClusterControl for FakeWorld {
     }
 
     async fn operation(&self, operation: OperationId) -> Result<OperationView, ControlError> {
-        let _: Option<Fault> = self.enter(Call::Operation);
+        if self.enter(Call::Operation) == Some(Fault::Refuse) {
+            return Err(ControlError::OperationNotFound);
+        }
         let mut state = self.state();
         if !state.primary_reachable() {
-            return Err(ControlError::NoPrimary(
-                "the fake primary is down".to_owned(),
-            ));
+            return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                state.primary,
+            )));
         }
         state
             .view_of(operation.0)
@@ -419,7 +427,7 @@ impl ClusterControl for FakeWorld {
         match fault {
             Some(Fault::CrashBefore) => self.crash().await,
             Some(Fault::Refuse) => {
-                return Err(ControlError::Refused("the fake refuses".to_owned()));
+                return Err(ControlError::Refused(ControlFailure::MissingUid));
             }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
@@ -467,9 +475,7 @@ impl ClusterControl for FakeWorld {
         };
         match fault {
             Some(Fault::CrashAfter) => self.crash().await,
-            Some(Fault::LoseReply) => Err(ControlError::Uncertain(
-                "the fake lost the reply".to_owned(),
-            )),
+            Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
             Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(mutation),
         }
     }
@@ -484,7 +490,7 @@ impl ClusterControl for FakeWorld {
         match fault {
             Some(Fault::CrashBefore) => self.crash().await,
             Some(Fault::Refuse) => {
-                return Err(ControlError::Refused("the fake refuses".to_owned()));
+                return Err(ControlError::Refused(ControlFailure::MissingUid));
             }
             Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
@@ -519,11 +525,21 @@ impl ClusterControl for FakeWorld {
         };
         match fault {
             Some(Fault::CrashAfter) => self.crash().await,
-            Some(Fault::LoseReply) => Err(ControlError::Uncertain(
-                "the fake lost the reply".to_owned(),
-            )),
+            Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
             Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(mutation),
         }
+    }
+
+    async fn process_id(&self, slot: NodeSlot) -> Result<u32, ControlError> {
+        let state = self.state();
+        let process = state
+            .nodes
+            .get(&slot)
+            .and_then(|node| node.process)
+            .filter(|process| state.draining != Some(process.boot))
+            .ok_or(ControlError::Evidence(ControlFailure::Unavailable(slot)))?;
+        drop(state);
+        Ok(process.pid.0)
     }
 
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
@@ -532,10 +548,10 @@ impl ClusterControl for FakeWorld {
             .nodes
             .get(&slot)
             .filter(|node| !node.lost)
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} does not answer")))?;
+            .ok_or(ControlError::Evidence(ControlFailure::Unavailable(slot)))?;
         let process = node
             .process
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} does not run")))?;
+            .ok_or(ControlError::Evidence(ControlFailure::Unavailable(slot)))?;
         let behind = u64::from(node.catching_up > 0);
         Ok(NodeEvidence {
             process_id: process.pid.0,
@@ -550,7 +566,18 @@ impl ClusterControl for FakeWorld {
 #[async_trait]
 impl SlotExecutor for FakeWorld {
     async fn probe(&mut self, recorded: &ProcessIdentity) -> Result<ProcessState, ExecutorError> {
-        let state = self.state();
+        let mut state = self.state();
+        if state.draining == Some(recorded.boot) {
+            state.drain_probes = state.drain_probes.saturating_sub(1);
+            if state.drain_probes == 0 {
+                state.draining = None;
+                state
+                    .nodes
+                    .get_mut(&recorded.slot)
+                    .expect("draining slot")
+                    .process = None;
+            }
+        }
         let running = state
             .nodes
             .get(&recorded.slot)
@@ -584,7 +611,9 @@ impl SlotExecutor for FakeWorld {
                 .is_some_and(|process| process.boot == recorded.boot);
             if matches {
                 let primary = state.primary == recorded.slot;
-                if let Some(node) = state.nodes.get_mut(&recorded.slot) {
+                if state.drain_probes > 0 {
+                    state.draining = Some(recorded.boot);
+                } else if let Some(node) = state.nodes.get_mut(&recorded.slot) {
                     node.process = None;
                 }
                 state
@@ -611,6 +640,12 @@ impl SlotExecutor for FakeWorld {
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
+        if self.state().foreign_holder == Some(slot) {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::ForeignOccupant,
+                detail: "process 987 (tail)".into(),
+            });
+        }
         Ok(self
             .state()
             .nodes

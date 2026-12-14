@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::catalog::candidate_identity;
+use crate::release::ReportedIdentity;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::process::ExitStatus;
@@ -339,4 +340,165 @@ fn given_an_unreaped_server_when_checking_volume_holders_should_ignore_its_close
     assert!(live.expect("live server must block"));
     assert!(!zombie.expect("zombie must not block"));
     assert_eq!(holders.expect("holders"), Vec::<ProcessId>::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_an_unlisted_iggy_setting_when_observing_a_running_launch_should_refuse_drift() {
+    let root = TempDir::new().expect("root");
+    let desired = launch(root.path(), 1);
+    let mut actual = desired.clone();
+    let _extra = actual
+        .environment
+        .insert("IGGY_CLUSTER_ENABLED".to_owned(), "true".to_owned());
+    let mut supervisor = Supervisor::new([actual]).expect("supervisor");
+    let running = supervisor
+        .start(
+            NodeSlot(1),
+            Path::new(SLEEP),
+            digest_file(Path::new(SLEEP)).expect("digest"),
+        )
+        .expect("start");
+    let observed = observed_configuration(&desired, running.pid).expect("observation");
+    let _report = supervisor
+        .stop(&running, Duration::from_secs(10))
+        .expect("stop");
+    assert_eq!(observed, None);
+}
+
+#[test]
+fn given_rotated_encryption_keys_when_digesting_a_launch_should_omit_their_values() {
+    let root = TempDir::new().expect("root");
+    let mut settings = launch(root.path(), 1);
+    let first = Supervisor::launch_digest(&settings).expect("first");
+    for name in ["IGGY_ENCRYPTION_KEY", "IGGY_ENCRYPTION_PREVIOUS_KEYS"] {
+        let _prior = settings
+            .environment
+            .insert(name.to_owned(), "ignored".to_owned());
+        assert_eq!(
+            Supervisor::launch_digest(&settings).expect("rotated"),
+            first
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_foreign_holder_when_observing_the_volume_should_name_its_pid_and_command() {
+    let root = TempDir::new().expect("root");
+    let supervisor = supervisor(root.path(), &[1]);
+    let launch = supervisor.launch(NodeSlot(1)).expect("launch");
+    let mut foreign = Command::new(SLEEP)
+        .arg("10")
+        .current_dir(&launch.data_directory)
+        .spawn()
+        .expect("child");
+    let pid = foreign.id();
+    let result = supervisor.occupants(NodeSlot(1));
+    foreign.kill().expect("kill");
+    let _exit = foreign.wait().expect("reap");
+    assert!(
+        matches!(result,Err(SupervisorError::ForeignOccupant {pid: holder, ref command, ..}) if holder==pid && command=="sleep"),
+        "{result:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn given_a_held_lease_when_starting_should_refuse_before_running_the_identity_probe() {
+    let root = TempDir::new().expect("root");
+    let supervisor = supervisor(root.path(), &[1]);
+    let launch = supervisor.launch(NodeSlot(1)).expect("launch");
+    let _lease = lock_volume(launch, NodeSlot(1)).expect("lease");
+    let path = root.path().join("unreadable");
+    let selected = SelectedExecutable {
+        path,
+        digest: Digest::of(b"missing"),
+        identity: candidate_identity().expect("identity"),
+    };
+    let mut executor = LocalExecutor::new(
+        supervisor,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    );
+    let refused = executor.start(NodeSlot(1), &selected).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::VolumeHeld,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn given_resource_exhaustion_or_a_failed_stop_when_classifying_should_preserve_recovery_advice() {
+    for code in [
+        rustix::io::Errno::MFILE,
+        rustix::io::Errno::NFILE,
+        rustix::io::Errno::NOMEM,
+    ] {
+        let error = SupervisorError::Wait {
+            pid: 123,
+            source: code.into(),
+        };
+        assert!(matches!(
+            ExecutorError::from(error),
+            ExecutorError::Uncertain(_)
+        ));
+    }
+    let failure = SupervisorError::StopFailed {
+        slot: NodeSlot(1),
+        pid: 123,
+    };
+    assert!(matches!(
+        ExecutorError::from(failure),
+        ExecutorError::Refused {
+            kind: ExecutorRefusal::StopFailed,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn given_large_probe_output_or_a_descendant_with_stdout_when_reading_should_finish_before_the_deadline()
+ {
+    let root = TempDir::new().expect("root");
+    let reported = serde_json::to_string(&reported_candidate()).expect("report");
+    for extra in [
+        "head -c 131072 /dev/zero | tr '\\0' 'x'\necho\n",
+        "sleep 3 &\n",
+    ] {
+        let path = script(root.path(), "probe", &reported, extra);
+        let start = Instant::now();
+        let data = identify(&path);
+        assert_eq!(data.release, candidate_identity().expect("identity"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[test]
+fn given_a_silent_probe_when_the_deadline_expires_should_kill_and_reap_the_child() {
+    let root = TempDir::new().expect("root");
+    let path = script(root.path(), "silent", "", "exec sleep 10\n");
+    let result = loop {
+        match Supervisor::report_identity(&path, None, Duration::from_millis(100)) {
+            Err(SupervisorError::Spawn { source, .. })
+                if source.raw_os_error() == Some(TEXT_BUSY) => {}
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorError::BuildIdentity {
+                detail: BuildIdentityError::Timeout,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
 }

@@ -171,7 +171,7 @@ async fn given_an_incompatible_target_build_when_rolling_should_refuse_before_an
     let refused = controller.accept(plan, &assessment);
 
     assert!(
-        matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.contains("no_route")),
+        matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
     );
     assert!(

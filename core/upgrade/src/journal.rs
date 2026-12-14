@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The version of the journal's file layout.
@@ -297,6 +298,12 @@ pub struct RecoveryRequired {
 pub enum RecoveryCause {
     /// The server never allowed the planned stop within the budget.
     StopNotSafe,
+    /// The supervisor cannot prove whether the process received the stop.
+    StopOutcomeUnknown,
+    /// The process did not exit after both the graceful and forced stops.
+    StopFailed,
+    /// The supervisor cannot observe or control the process.
+    SupervisorUnavailable,
     /// The restarted node did not rejoin within the budget.
     NodeDidNotReturn,
     /// Another voter became unavailable during the step.
@@ -336,6 +343,8 @@ pub enum RecoveryCause {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum RecoveryChoice {
+    /// Restore the maintenance window or stop the slot safely before resuming.
+    ReconcileStopThenResume,
     /// Bring the named node back on its own disk with the selected build, then resume.
     RestoreNodeThenResume,
     /// Clear the blocker the server names, then resume, or cancel the plan.
@@ -706,7 +715,30 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// # Errors
     /// Returns the damage or conflict found.
     pub fn inspect(directory: &Path) -> Result<JournalState<P>, JournalError> {
-        load(directory).map(|loaded| loaded.state)
+        // Compaction can atomically replace the checkpoint and remove its old records between reads.
+        let checkpoint = directory.join(CHECKPOINT_FILE);
+        let identity = || {
+            fs::metadata(&checkpoint)
+                .ok()
+                .map(|file| (file.dev(), file.ino()))
+        };
+        let mut before = identity();
+        let mut result = load(directory);
+        for _ in 0..2 {
+            if !matches!(
+                result,
+                Err(JournalError::MissingRecords(_) | JournalError::Io { .. })
+            ) {
+                break;
+            }
+            let after = identity();
+            if before == after {
+                break;
+            }
+            before = after;
+            result = load(directory);
+        }
+        result.map(|loaded| loaded.state)
     }
 
     /// The folded state.

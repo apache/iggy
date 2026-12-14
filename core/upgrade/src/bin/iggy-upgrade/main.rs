@@ -26,7 +26,10 @@ use strum::IntoEnumIterator;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt};
-use upgrade::assessment::{Assessment, AssessmentError, AssessmentRequest, assess};
+use upgrade::assessment::{
+    Assessment, AssessmentError, AssessmentRequest, Blocker, BlockerKind, BlockerOwner, NextAction,
+    assess,
+};
 use upgrade::catalog::compiled_matrix;
 use upgrade::cluster_control::{ControlError, SdkClusterControl};
 use upgrade::deployment::{Deployment, DeploymentError};
@@ -113,7 +116,7 @@ enum CommandError {
     #[error(transparent)]
     Assessment(#[from] AssessmentError),
     #[error("the compiled support matrix is invalid: {0}")]
-    Catalog(#[from] semver::Error),
+    Catalog(#[from] upgrade::matrix::MatrixError),
     #[error("cannot write the output: {0}")]
     Output(#[from] io::Error),
     #[error("cannot encode the output: {0}")]
@@ -182,7 +185,9 @@ async fn assess_target(
                 print(&format!("Assessment digest {digest} was journaled."))?;
             }
         }
-        Err(JournalError::Locked(_)) if arguments.json => {}
+        Err(JournalError::Locked(_)) if arguments.json => {
+            eprintln!("The journal is locked. Assessment digest {digest} was not recorded.");
+        }
         Err(JournalError::Locked(_)) => print(&format!(
             "Assessment digest {digest}. A running plan holds the journal, so it was not journaled."
         ))?,
@@ -258,9 +263,15 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
             let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
             let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
             let temp = directory.join(format!("{CANCEL_MARKER}.{}", std::process::id()));
-            fs::write(&temp, format!("{} {}", plan.generation.0, state.term.0))?;
+            let mut file = fs::File::create(&temp)?;
+            writeln!(file, "{}", plan.generation.0)?;
+            file.sync_all()?;
             fs::rename(temp, directory.join(CANCEL_MARKER))?;
-            print("A running controller holds the journal. It cancels before its next step.")?;
+            fs::File::open(&directory)?.sync_all()?;
+            print(&format!(
+                "Cancellation requested for {}. Check status and use resume if the controller exits before applying it.",
+                plan.generation
+            ))?;
             return Ok(ExitCode::SUCCESS);
         }
         Err(error) => return Err(error.into()),
@@ -300,7 +311,8 @@ fn actuators(deployment: &Deployment) -> Result<(SdkClusterControl, LocalExecuto
         Supervisor::new(deployment.launches())?,
         deployment.stop_grace(),
         RollingPolicy::from(deployment.policy).poll_interval,
-    );
+    )
+    .with_call_timeout(deployment.call_timeout());
     Ok((cluster, executor))
 }
 
@@ -323,12 +335,20 @@ async fn assessed(
         target: selected.identity.key.clone(),
         profile: deployment.profile(modes),
     };
-    let assessment = assess(
+    let mut assessment = assess(
         &compiled_matrix()?,
         &request,
         &deployment_observation(&survey),
         &control,
     )?;
+    for (slot, error) in &survey.missing_evidence {
+        assessment.blockers.push(Blocker {
+            kind: BlockerKind::NoExclusiveControl,
+            owner: BlockerOwner::Operator,
+            subject: format!("{slot} ({error})"),
+            next_action: NextAction::AcquireControl,
+        });
+    }
     Ok(Assessed {
         survey,
         target: selected,
