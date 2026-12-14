@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::metadata_membership::metadata_primary;
+use super::release_activation::{await_operation, registered_disks, submit_activation};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::str::FromStr;
@@ -369,4 +371,41 @@ pub(super) async fn expect_single_move(client: &impl Client, operation_id: u64) 
         [operation_id],
         "group {namespace} has one move record"
     );
+}
+
+pub(super) async fn activated_client(harness: &TestHarness) -> IggyClient {
+    const VOTERS: [u8; 3] = [0, 1, 2];
+    let client = harness.tcp_root_client().await.expect("root client");
+    let deadline = Instant::now() + MOVE_BUDGET;
+    loop {
+        let members = client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read members");
+        if members.members.items.len() == VOTERS.len()
+            && harness.all_servers().iter().all(|server| {
+                registered_disks(server, members.revision)
+                    .into_iter()
+                    .eq(VOTERS)
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "every voter must have a bound disk"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    let primary = usize::from(metadata_primary(harness, &VOTERS).await);
+    let client = harness
+        .root_client_for_node(primary)
+        .await
+        .expect("primary client");
+    let (_, activation) = submit_activation(&client).await;
+    let _: ClusterOperation = await_operation(&client, activation.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    client
 }

@@ -37,6 +37,7 @@ use iggy_common::wire_conversions::permissions_to_wire;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -133,6 +134,14 @@ pub enum TransferError {
         /// What failed.
         source: serde_json::Error,
     },
+    /// The saved progress is corrupt or was written by an unsupported schema.
+    #[error(
+        "invalid progress at {path}. Before finishing, move this file aside and resume to replay the source against the target's resend checks"
+    )]
+    CorruptProgress {
+        /// The damaged file.
+        path: PathBuf,
+    },
     /// The progress file belongs to another manifest.
     #[error("progress file {path} belongs to another manifest")]
     ForeignProgress {
@@ -153,7 +162,7 @@ pub struct MigrationBinding {
 
 /// The identity a source user takes on the target. Credentials never leave
 /// the source, so the operator provisions each password here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TargetUser {
     /// The id on the target, never the bootstrap root slot.
     pub id: u32,
@@ -161,6 +170,17 @@ pub struct TargetUser {
     pub username: String,
     /// The password on the target, hashed by the node that takes it.
     pub password: String,
+}
+
+impl std::fmt::Debug for TargetUser {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TargetUser")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Every source user by its source username. The source root needs an
@@ -182,6 +202,7 @@ pub enum CatalogSide<'m> {
 pub struct ClusterLink<'c> {
     client: &'c IggyClient,
     replicas: Vec<u8>,
+    leaders: Mutex<BTreeMap<PartitionKey, u8>>,
     binding: MigrationBinding,
 }
 
@@ -216,6 +237,7 @@ impl<'c> ClusterLink<'c> {
         Ok(Self {
             client,
             replicas,
+            leaders: Mutex::default(),
             binding,
         })
     }
@@ -253,15 +275,31 @@ impl<'c> ClusterLink<'c> {
         .to_bytes();
         let mut last = IggyError::NotPrimary;
         for _ in 0..PARTITION_REQUEST_ROUNDS {
-            for &replica in &self.replicas {
+            let previous = self
+                .leaders
+                .lock()
+                .ok()
+                .and_then(|leaders| leaders.get(&key).copied());
+            for replica in previous.into_iter().chain(
+                self.replicas
+                    .iter()
+                    .copied()
+                    .filter(|replica| Some(*replica) != previous),
+            ) {
                 match self
                     .client
                     .send_binary_request_to_replica(IMPORT_PARTITION_CODE, payload.clone(), replica)
                     .await
                 {
                     Ok(reply) => {
-                        return ImportPartitionResponse::decode_from(&reply)
-                            .map_err(|_| TransferError::UnexpectedReply { key });
+                        let response = ImportPartitionResponse::decode_from(&reply)
+                            .map_err(|_| TransferError::UnexpectedReply { key })?;
+                        if previous != Some(replica)
+                            && let Ok(mut leaders) = self.leaders.lock()
+                        {
+                            let _old = leaders.insert(key, replica);
+                        }
+                        return Ok(response);
                     }
                     Err(error) if retries(&error) => last = error,
                     Err(error) => return Err(error.into()),
@@ -370,13 +408,32 @@ impl<'l, 'c> PartitionExport<'l, 'c> {
         })
     }
 
-    pub(super) fn extend_to(&mut self, retained: RetainedRange) -> Result<(), TransferError> {
-        let end = retained.next_offset()?.0;
-        if self.next_offset != self.end_offset || end < self.end_offset {
-            return Err(RecordError::FinalMismatch { key: self.key }.into());
+    pub(super) fn resume(
+        link: &'l ClusterLink<'c>,
+        manifest: &Manifest,
+        chain: &super::records::ChunkChain,
+        retained: RetainedRange,
+    ) -> Result<Self, TransferError> {
+        let key = chain.key();
+        let initial = manifest.descriptor(key)?.retained;
+        let next_offset = chain.next_offset().0;
+        let end_offset = retained.next_offset()?.0;
+        if retained.chain_start()? != initial.chain_start()?
+            || end_offset < initial.next_offset()?.0
+            || next_offset < initial.chain_start()?.0
+            || next_offset > end_offset
+        {
+            return Err(RecordError::FinalMismatch { key }.into());
         }
-        self.end_offset = end;
-        Ok(())
+        Ok(Self {
+            link,
+            manifest: manifest.digest,
+            key,
+            next_offset,
+            end_offset,
+            ordinal: chain.next_ordinal(),
+            previous: chain.last_digest(),
+        })
     }
 
     /// The next chunk, `None` once the retained range is read.
@@ -608,10 +665,8 @@ impl From<IggyMessage> for ChunkMessage {
             id: message.header.id,
             timestamp: message.header.timestamp,
             origin_timestamp: message.header.origin_timestamp,
-            user_headers: message
-                .user_headers
-                .map_or_else(Vec::new, |headers| headers.to_vec()),
-            payload: message.payload.to_vec(),
+            user_headers: message.user_headers.unwrap_or_default(),
+            payload: message.payload,
         }
     }
 }

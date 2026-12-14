@@ -15,9 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::common_move::{MOVE_BUDGET, POLL_INTERVAL};
-use super::metadata_membership::metadata_primary;
-use super::release_activation::{await_operation, registered_disks, submit_activation};
+use super::common_move::{MOVE_BUDGET, POLL_INTERVAL, activated_client};
 use bytes::Bytes;
 use iggy::prelude::*;
 use integration::harness::{TestHarness, TestServerConfig, wait_for_consumer_group_assignment};
@@ -201,12 +199,13 @@ async fn prepare_and_open(
         root
     );
     let opening = MigrationOpening {
-        migration_id: MigrationId::try_from(manifest.identity.migration.0).expect("migration"),
+        migration_id: manifest.identity.migration,
         generation: manifest.identity.generation.0,
         source_cluster: manifest.identity.source_cluster.0.into(),
         manifest: manifest.digest.0.into(),
         operation_id: import_operation,
         target_root: root.0.into(),
+        fence_root: final_manifest.fence_root().expect("signed ends"),
         evidence: final_manifest.digest.0.into(),
     };
     submit(target_client, async |request_id, expected_revision| {
@@ -276,7 +275,7 @@ async fn export_source<'c>(
     let identity = TransferIdentity {
         source_cluster: ClusterLifetime(u128::from(source_uid)),
         target_cluster: ClusterLifetime(u128::from(target_uid)),
-        migration: upgrade::migration::records::MigrationId(u128::from(migration_id)),
+        migration: migration_id,
         generation: PlanGeneration(GENERATION),
         schema: SCHEMA_VERSION,
         features: FeatureSet::FIRST_PROFILE,
@@ -310,13 +309,28 @@ async fn import_everything(
     for descriptor in &manifest.partitions {
         let mut export =
             PartitionExport::new(source_link, manifest, descriptor.key).expect("export");
-        while let Some(chunk) = export.next_chunk().await.expect("read a chunk") {
-            assert_eq!(
-                importer.import_chunk(&chunk).await.expect("import a chunk"),
-                ChunkVerdict::Appended
-            );
-            if chunk.ordinal == 0 {
-                first_chunks.push(chunk);
+        let mut previous = genesis(manifest.digest, descriptor.key);
+        let mut ordinal = 0;
+        while let Some(page) = export.next_chunk().await.expect("read a page") {
+            // Resume will read native poll pages. A saved chunk may end inside one.
+            for messages in page.messages.chunks(2) {
+                let chunk = MessageChunk::new(
+                    manifest.digest,
+                    descriptor.key,
+                    ordinal,
+                    previous,
+                    messages.to_vec(),
+                )
+                .expect("split page");
+                assert_eq!(
+                    importer.import_chunk(&chunk).await.expect("import a chunk"),
+                    ChunkVerdict::Appended
+                );
+                previous = chunk.digest();
+                if ordinal == 0 {
+                    first_chunks.push(chunk);
+                }
+                ordinal += 1;
             }
         }
         let offsets = export_offsets(source_link, manifest, descriptor.key)
@@ -406,11 +420,11 @@ async fn expect_closed_node(
         user.create_stream("import-refused", &StreamCreateOptions::default())
             .await
             .expect_err("a closed import refuses a catalog change"),
-        IggyError::ClusterOperationActive
+        IggyError::ClusterImportClosed
     );
     assert_eq!(
         try_send(&user, &stream, &topic, key.partition.0).await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     assert_eq!(
         user.poll_messages(
@@ -423,12 +437,12 @@ async fn expect_closed_node(
         )
         .await
         .map(|polled| polled.messages.len()),
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     assert_eq!(
         user.store_consumer_offset(&consumer, &stream, &topic, Some(key.partition.0), 0)
             .await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
 
     expect_closed_http(
@@ -458,13 +472,13 @@ async fn expect_closed_root(
     let partition = first_chunk.key.partition.0;
     assert_eq!(
         try_send(root, stream, topic, partition).await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     assert_eq!(
         root.create_stream("ordinary-root-write", &StreamCreateOptions::default())
             .await
             .expect_err("root ordinary writes cannot enter the import"),
-        IggyError::ClusterOperationActive
+        IggyError::ClusterImportClosed
     );
     assert_eq!(
         root.poll_messages(
@@ -480,7 +494,7 @@ async fn expect_closed_root(
         )
         .await
         .map(|messages| messages.messages.len()),
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     let polled = root
         .poll_messages(
@@ -499,7 +513,7 @@ async fn expect_closed_root(
             .messages
             .first()
             .map(|message| (message.header.offset, message.payload.to_vec())),
-        Some((first.offset.0, first.payload.clone()))
+        Some((first.offset.0, first.payload.to_vec()))
     );
 }
 
@@ -532,24 +546,24 @@ async fn expect_closed_http(
         )
         .await
         .map(|messages| messages.messages.len()),
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     let partition = Some(partition_id);
     assert_eq!(
         http.get_consumer_offset(consumer, stream, topic, partition)
             .await
             .map(|offset| offset.is_some()),
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     assert_eq!(
         http.store_consumer_offset(consumer, stream, topic, partition, 1)
             .await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
     assert_eq!(
         http.delete_consumer_offset(consumer, stream, topic, partition)
             .await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterImportClosed)
     );
 }
 
@@ -782,42 +796,6 @@ async fn migration_cluster(name: &str, key_path: &str) -> TestHarness {
 
 /// A root client of the metadata primary once every voter bound its disk
 /// and the release is active.
-pub(super) async fn activated_client(harness: &TestHarness) -> IggyClient {
-    let client = harness.tcp_root_client().await.expect("root client");
-    let deadline = Instant::now() + MOVE_BUDGET;
-    loop {
-        let members = client
-            .get_cluster_members_page(&PageQuery::default())
-            .await
-            .expect("read members");
-        if members.members.items.len() == VOTERS.len()
-            && harness.all_servers().iter().all(|server| {
-                registered_disks(server, members.revision)
-                    .into_iter()
-                    .eq(VOTERS)
-            })
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "every voter must have a bound disk"
-        );
-        sleep(POLL_INTERVAL).await;
-    }
-    let primary = usize::from(metadata_primary(harness, &VOTERS).await);
-    let client = harness
-        .root_client_for_node(primary)
-        .await
-        .expect("primary client");
-    let (_, activation) = submit_activation(&client).await;
-    let _: ClusterOperation = await_operation(&client, activation.operation_id, |operation| {
-        operation.state == ClusterOperationState::Completed
-    })
-    .await;
-    client
-}
-
 async fn cluster_uid(client: &IggyClient) -> ClusterUid {
     client
         .get_cluster_identity()
@@ -966,7 +944,9 @@ fn large_message(index: u32) -> IggyMessage {
 /// The first chunk of a partition with one payload changed.
 fn altered_chunk(manifest: &Manifest, chunk: &MessageChunk) -> MessageChunk {
     let mut messages = chunk.messages.clone();
-    messages[0].payload.push(b'!');
+    let mut changed = messages[0].payload.to_vec();
+    changed.push(b'!');
+    messages[0].payload = changed.into();
     MessageChunk::new(
         manifest.digest,
         chunk.key,

@@ -69,6 +69,10 @@ impl Encoder {
     /// A count of the elements that follow. Callers bound every collection
     /// by a cap far below `u32::MAX` before they encode it.
     pub fn count(&mut self, count: usize) {
+        debug_assert!(
+            u32::try_from(count).is_ok(),
+            "collection exceeds the schema count limit"
+        );
         self.u32(u32::try_from(count).unwrap_or(u32::MAX));
     }
 
@@ -80,6 +84,10 @@ impl Encoder {
 
     /// A name behind a `u16` length. Names are capped at 255 bytes.
     pub fn name(&mut self, name: &str) {
+        debug_assert!(
+            u16::try_from(name.len()).is_ok(),
+            "name exceeds the schema length limit"
+        );
         self.u16(u16::try_from(name.len()).unwrap_or(u16::MAX));
         self.bytes.extend_from_slice(name.as_bytes());
     }

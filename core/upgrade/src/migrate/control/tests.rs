@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::deployment::SlotSettings;
 use crate::migrate::{MigrationEffect as Effect, MigrationOutcome as Outcome};
 use iggy::prelude::{
     ClusterMigrationDecision, ClusterNodeId, MigrationAttestation, MigrationDigest,
@@ -169,7 +170,7 @@ async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target
         .expect("reserve");
         assert!(matches!(
             ensure_available(deployment),
-            Err(MigrationError::Reserved)
+            Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
         ));
     }
     drive(&mut journal, &mut Fake::default(), false)
@@ -177,13 +178,13 @@ async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target
         .expect("complete");
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::Reserved)
+        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
     ));
     ensure_available(&target).expect("only the target may restart");
     fs::remove_file(target.journal.join(POINTER)).expect("lose destination guard");
     assert!(matches!(
         ensure_available(&target),
-        Err(MigrationError::Reserved)
+        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
     ));
 }
 
@@ -225,7 +226,7 @@ async fn given_a_grant_when_an_old_cancelled_guard_returns_should_still_block_th
     fs::write(&path, stale).expect("old pointer");
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::Reserved)
+        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
     ));
 }
 
@@ -390,6 +391,7 @@ fn accepted(directory: &Path) -> Journal {
         voters: BTreeMap::from([
             (NodeSlot(0), DiskIncarnation(11)),
             (NodeSlot(1), DiskIncarnation(12)),
+            (NodeSlot(2), DiskIncarnation(13)),
         ]),
     };
     let plan = Transfer {
@@ -400,9 +402,11 @@ fn accepted(directory: &Path) -> Journal {
         keys: BTreeMap::from([
             (NodeSlot(0), Digest::of(&[1; 32])),
             (NodeSlot(1), Digest::of(&[2; 32])),
+            (NodeSlot(2), Digest::of(&[3; 32])),
         ]),
         config: directory.join("config"),
         inputs: Digest::of(b"inputs"),
+        source_input: Digest::of(b"source"),
         window: 30,
         retire: None,
     };
@@ -417,6 +421,7 @@ struct Fake {
     reservations: usize,
     captures: usize,
     deny_capture: bool,
+    transient_capture: bool,
     fail: Option<Effect>,
     opens: usize,
     grants: Vec<RequestKey>,
@@ -444,6 +449,9 @@ impl World for Fake {
                 self.captures += 1;
                 if self.deny_capture {
                     return Err(MigrationError::Client(IggyError::InvalidCommand));
+                }
+                if std::mem::take(&mut self.transient_capture) {
+                    return Err(MigrationError::Client(IggyError::ClusterNodeStorageUnknown));
                 }
                 Outcome::Capturing(17)
             }
@@ -508,4 +516,320 @@ impl World for Fake {
             Effect::Retire => Outcome::Retired,
         })
     }
+}
+
+#[test]
+fn given_a_new_transfer_when_replaying_a_retire_intent_should_refuse_it() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let plan = journal.state().open_plan().unwrap();
+    let intent = MigrationIntent {
+        generation: plan.generation,
+        step: plan.next_migration_step(),
+        request: RequestKey(1),
+        effect: Effect::Retire,
+    };
+    assert!(
+        journal
+            .append(JournalEntry::MigrationIntended(intent))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn given_an_aborted_transfer_after_capture_when_retrying_should_release_both_guards() {
+    let directory = tempdir().unwrap();
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().unwrap();
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).unwrap(),
+            uid,
+        )
+        .unwrap();
+    }
+    let mut world = Fake {
+        fail: Some(Effect::Seal),
+        ..Default::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drive(&mut journal, &mut world, true).await.unwrap();
+    ensure_available(&source).unwrap();
+    ensure_available(&target).unwrap();
+    let prior = journal.state().latest_plan().unwrap();
+    let mut retry = prior.plan.clone();
+    retry.id = MigrationId::generate().unwrap();
+    let _next = journal.accept_plan(Digest::of(b"retry"), retry).unwrap();
+    let new = journal.state().open_plan().unwrap();
+    reserve(
+        journal.directory(),
+        new,
+        &mut lock(&target).unwrap(),
+        new.plan.target.uid,
+    )
+    .unwrap();
+    assert!(ensure_available(&target).is_err());
+}
+
+#[tokio::test]
+async fn given_a_verified_target_when_the_source_journal_disappears_should_remain_available() {
+    let directory = tempdir().unwrap();
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().unwrap();
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).unwrap(),
+            uid,
+        )
+        .unwrap();
+    }
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .unwrap();
+    let completed = journal.state().latest_plan().unwrap();
+    release_target(journal.directory(), completed, &mut lock(&target).unwrap()).unwrap();
+    drop(journal);
+    fs::remove_dir_all(&source.journal).unwrap();
+    ensure_available(&target).unwrap();
+    let next = accepted(&target.journal.join(DIRECTORY));
+    let second = next.state().open_plan().unwrap();
+    reserve(
+        next.directory(),
+        second,
+        &mut lock(&target).unwrap(),
+        second.plan.source.uid,
+    )
+    .unwrap();
+    assert!(ensure_available(&target).is_err());
+}
+
+fn voter(slot: u8, path: &Path) -> SlotSettings {
+    SlotSettings {
+        slot,
+        executable: PathBuf::new(),
+        data_directory: PathBuf::new(),
+        configuration: None,
+        arguments: Vec::new(),
+        environment: BTreeMap::from([(
+            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY".into(),
+            path.display().to_string(),
+        )]),
+        working_directory: None,
+        log_file: PathBuf::new(),
+        tcp: String::new(),
+        http: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_remaining_voters() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Attest),
+        ..Default::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    let plan = journal.state().open_plan().unwrap();
+    let decision = world.decision.unwrap();
+    let challenge = MigrationDigest::from([7; 32]);
+    let slots: Vec<_> = (0..3)
+        .map(|id| {
+            let path = directory.path().join(format!("{id}.key"));
+            if id != 0 {
+                fs::write(&path, MigrationDigest::from([id + 1; 32]).to_string()).unwrap();
+            }
+            voter(id, &path)
+        })
+        .collect();
+    for restored in [false, true] {
+        if restored {
+            fs::write(
+                directory.path().join("0.key"),
+                MigrationDigest::from([1; 32]).to_string(),
+            )
+            .unwrap();
+        }
+        let result = live::certify_voters(plan, &slots, decision, challenge, async |node| {
+            let slot = u8::from(node);
+            let mut proof = MigrationAttestation {
+                operation_id: 17,
+                node_id: node,
+                disk: StorageIncarnation::from(if slot == 0 {
+                    101
+                } else {
+                    11 + u128::from(slot)
+                }),
+                boot: 32,
+                decision_op: decision.op,
+                decision_checksum: decision.checksum,
+                configuration_epoch: 3,
+                decision_digest: decision.digest,
+                challenge,
+                mac: MigrationDigest::default(),
+            };
+            proof.mac = (*blake3::keyed_hash(
+                &[slot + 1; 32],
+                &MigrationAttestationResponse::from(proof).signed_bytes(),
+            )
+            .as_bytes())
+            .into();
+            Some(proof)
+        })
+        .await
+        .unwrap();
+        let Outcome::Certified(proof) = result else {
+            panic!("missing certificate")
+        };
+        assert_eq!(proof.map(|reply| u8::from(reply.node_id)), [1, 2]);
+    }
+}
+
+#[test]
+fn given_cryptography_enabled_in_either_configuration_when_checking_should_refuse_the_slot() {
+    let directory = tempdir().unwrap();
+    let mut slot = voter(1, directory.path());
+    slot.data_directory = directory.path().to_owned();
+    let path = directory.path().join("config.toml");
+    fs::write(&path, "[encryption]\nenabled = true").unwrap();
+    slot.configuration = Some(path);
+    assert!(matches!(
+        check_encryption(&slot),
+        Err(MigrationError::Encrypted(1))
+    ));
+    let _prior = slot
+        .environment
+        .insert("IGGY_ENCRYPTION_ENABLED".to_owned(), "false".to_owned());
+    check_encryption(&slot).unwrap();
+    let runtime = directory.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(
+        runtime.join("current_config.toml"),
+        "[encryption]\nenabled = true",
+    )
+    .unwrap();
+    assert!(matches!(
+        check_encryption(&slot),
+        Err(MigrationError::Encrypted(1))
+    ));
+}
+
+#[tokio::test]
+async fn given_a_reserved_source_when_aborting_without_the_target_files_should_release_the_source()
+{
+    let directory = tempdir().unwrap();
+    let source = deployment(directory.path(), "source");
+    let file = directory.path().join("source.toml");
+    fs::write(
+        &file,
+        format!(
+            r#"journal="{}"
+restart_policies_disabled=true
+[cluster]
+username="iggy"
+activation_level=2
+password={{source="environment",variable="TEST_MIGRATION"}}
+[[slots]]
+slot=0
+executable="/iggy-server"
+data_directory="{}"
+log_file="/server.log"
+tcp="127.0.0.1:8090"
+http="http://127.0.0.1:3000"
+"#,
+            source.journal.display(),
+            directory.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let template = accepted(&directory.path().join("fixture"));
+    let mut transfer = template.state().open_plan().unwrap().plan.clone();
+    transfer.source_input = Digest::of(&fs::read(&file).unwrap());
+    let (mut journal, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
+    let _generation = journal.accept_plan(Digest::of(b"test"), transfer).unwrap();
+    let plan = journal.state().open_plan().unwrap();
+    reserve(
+        journal.directory(),
+        plan,
+        &mut lock(&source).unwrap(),
+        plan.plan.source.uid,
+    )
+    .unwrap();
+    let mut world = Fake {
+        fail: Some(Effect::Reserve),
+        ..Default::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    drop(journal);
+    execute(&file, Action::Abort).await.unwrap();
+    ensure_available(&source).unwrap();
+}
+
+#[tokio::test]
+async fn given_a_migration_when_reading_status_should_distinguish_pending_from_completed() {
+    let directory = tempdir().unwrap();
+    let source = deployment(directory.path(), "source");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    assert!(pending(&source).unwrap());
+    assert!(summary(&source).unwrap().unwrap().contains("accepted"));
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .unwrap();
+    assert!(!pending(&source).unwrap());
+    assert!(summary(&source).unwrap().unwrap().contains("Verify"));
+    let json = serde_json::to_string(&status(&source).unwrap().unwrap()).unwrap();
+    assert!(json.contains("Verified"));
+}
+
+#[test]
+fn given_one_duplicate_source_key_when_planning_should_name_its_slot() {
+    let directory = tempdir().unwrap();
+    let mut source = deployment(directory.path(), "source");
+    let file = directory.path().join("voter.key");
+    fs::write(&file, MigrationDigest::from([1; 32]).to_string()).unwrap();
+    source.slots = vec![voter(0, &file), voter(1, &file)];
+    assert!(matches!(
+        live::keys(&source),
+        Err(MigrationError::Key { slot: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn given_a_transient_capture_refusal_when_resuming_should_keep_the_same_transfer() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        transient_capture: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Client(IggyError::ClusterNodeStorageUnknown))
+    ));
+    let pending = journal
+        .state()
+        .open_plan()
+        .unwrap()
+        .outstanding_migration()
+        .unwrap()
+        .request;
+    drive(&mut journal, &mut world, false).await.unwrap();
+    let completed = journal.state().latest_plan().unwrap();
+    assert_eq!(completed.migration[1].intent.request, pending);
+    assert_eq!(completed.terminal, Some(Terminal::Completed));
+    assert_eq!(world.captures, 2);
 }

@@ -17,15 +17,14 @@
 
 use super::control::{self, Inventory, MigrationError, Plan, Result, Settings};
 use super::{MigrationEffect as Effect, MigrationIntent, MigrationOutcome as Outcome};
-use crate::deployment::Deployment;
+use crate::deployment::{Deployment, SlotSettings};
 use crate::ids::{ClusterLifetime, Digest, DiskIncarnation, NodeSlot};
 use crate::migration::export::{
-    ClusterLink, MigrationBinding, PartitionExport, TargetUser, UserMapping, export_manifest,
+    ClusterLink, MigrationBinding, TargetUser, UserMapping, export_manifest,
 };
 use crate::migration::import::Importer;
 use crate::migration::records::{
-    FeatureSet, FinalManifest, Manifest, MigrationId as TransferId, SCHEMA_VERSION,
-    TransferIdentity,
+    FeatureSet, FinalManifest, Manifest, SCHEMA_VERSION, TransferIdentity,
 };
 use crate::selection::read_root_identity;
 use crate::supervisor::{Supervisor, digest_file};
@@ -34,9 +33,9 @@ use iggy::prelude::{
     ClusterMigrationDecision, ClusterMigrationPhase as Phase, ClusterMigrationStatus,
     ClusterMutation, ClusterNodeId, ClusterObserverRole, ClusterOperationSelector,
     ClusterRequestId, ClusterUid, DecideMigration, Identifier, IggyClient, IggyClientBuilder,
-    IggyError, MigrationAttestation, MigrationDecision, MigrationDigest, MigrationOpening,
-    OpenImport, PageQuery, PrepareImport, SealMigration, StreamClient, TopicClient,
-    TopicResolvedOptions, UserClient,
+    IggyError, IggyExpiry, MaxTopicSize, MigrationAttestation, MigrationDecision, MigrationDigest,
+    MigrationOpening, OpenImport, PageQuery, PrepareImport, SealMigration, StreamClient,
+    TopicClient, TopicResolvedOptions, UserClient,
 };
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,27 +48,60 @@ const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY";
 const POLL: Duration = Duration::from_millis(100);
 
 pub(super) trait World {
+    fn source_only(&self) -> bool {
+        false
+    }
+    fn release_target(&mut self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
+}
+
+pub(super) struct Destination<'a> {
+    pub target: &'a Deployment,
+    pub settings: &'a Settings,
+    pub lock: Option<control::DeploymentJournal>,
 }
 
 pub(super) struct Deployments<'a> {
     pub source_lock: control::DeploymentJournal,
-    pub target_lock: control::DeploymentJournal,
     pub source: &'a Deployment,
-    pub target: &'a Deployment,
+    pub destination: Option<Destination<'a>>,
     pub directory: PathBuf,
-    pub settings: &'a Settings,
     pub source_client: Option<IggyClient>,
     pub target_client: Option<IggyClient>,
 }
 
 impl World for Deployments<'_> {
+    fn source_only(&self) -> bool {
+        self.destination.is_none()
+    }
+    fn release_target(&mut self, plan: &Plan) -> Result<()> {
+        let target = self
+            .destination
+            .as_mut()
+            .and_then(|side| side.lock.as_mut())
+            .ok_or(MigrationError::Missing)?;
+        control::release_target(&self.directory, plan, target)
+    }
+
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
         let effect = intent.effect;
         let request = ClusterRequestId::try_from(intent.request.0)?;
-        let transfer = &plan.plan;
         if !matches!(effect, Effect::Reserve | Effect::Retire) {
-            self.check_guards(plan)?;
+            self.check_source(plan)?;
+            if !matches!(
+                effect,
+                Effect::Abort | Effect::Attest | Effect::SelectSource
+            ) && !plan.cancel_requested
+            {
+                let target = self
+                    .destination
+                    .as_ref()
+                    .ok_or(MigrationError::Missing)?
+                    .target;
+                control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
+            }
         }
         match effect {
             Effect::Reserve => self.reserve(plan),
@@ -106,7 +138,9 @@ impl World for Deployments<'_> {
                     || sealed.receipts_present != sealed.receipts_total
                     || sealed.manifest.is_zero()
                 {
-                    return Err(MigrationError::Changed);
+                    return Err(MigrationError::Changed(
+                        "source seal is missing a receipt or the manifest",
+                    ));
                 }
                 Ok(Outcome::Sealed(Digest(sealed.manifest.into())))
             }
@@ -114,34 +148,7 @@ impl World for Deployments<'_> {
             Effect::Attest => self.certify(plan).await,
             Effect::SelectSource => Ok(Outcome::Source),
             Effect::SelectTarget => Ok(Outcome::Target),
-            Effect::Open => {
-                let operation_id = plan.target_operation()?;
-                let evidence = plan.evidence()?;
-                let opening = MigrationOpening {
-                    migration_id: transfer.id,
-                    generation: plan.generation.0,
-                    source_cluster: ClusterUid::from(transfer.source.uid.0),
-                    manifest: self.manifest(plan)?.digest.0.into(),
-                    operation_id,
-                    target_root: plan.root()?,
-                    evidence,
-                };
-                let signature = opening.sign(&control::signing_key(&self.directory, transfer)?)?;
-                let client = self.target_client(plan).await?;
-                let _operation = submit(client, request, async |expected_revision| {
-                    client
-                        .open_import(&OpenImport {
-                            request_id: request,
-                            expected_revision,
-                            operation_id,
-                            evidence,
-                            signature,
-                        })
-                        .await
-                })
-                .await?;
-                Ok(Outcome::Opened)
-            }
+            Effect::Open => self.open(plan, request).await,
             Effect::Verify => {
                 let operation_id = plan.target_operation()?;
                 let status = phase(
@@ -151,8 +158,10 @@ impl World for Deployments<'_> {
                     Phase::Opened,
                 )
                 .await?;
-                if status.evidence != plan.evidence()? || status.target_root != plan.root()? {
-                    return Err(MigrationError::Changed);
+                if status.evidence != plan.grant_digest()? || status.target_root != plan.root()? {
+                    return Err(MigrationError::Changed(
+                        "opened target has different evidence or data",
+                    ));
                 }
                 Ok(Outcome::Verified(control::now()?))
             }
@@ -162,6 +171,38 @@ impl World for Deployments<'_> {
 }
 
 impl Deployments<'_> {
+    async fn open(&mut self, plan: &Plan, request: ClusterRequestId) -> Result<Outcome> {
+        let transfer = &plan.plan;
+        let operation_id = plan.target_operation()?;
+        let evidence = plan.grant_digest()?;
+        let record = self.final_manifest(plan)?;
+        let opening = MigrationOpening {
+            migration_id: transfer.id,
+            generation: plan.generation.0,
+            source_cluster: ClusterUid::from(transfer.source.uid.0),
+            manifest: self.manifest(plan)?.digest.0.into(),
+            operation_id,
+            target_root: plan.root()?,
+            fence_root: record.fence_root()?,
+            evidence,
+        };
+        let signature = opening.sign(&control::signing_key(&self.directory, transfer)?)?;
+        let client = self.target_client(plan).await?;
+        let _operation = submit(client, request, async |expected_revision| {
+            client
+                .open_import(&OpenImport {
+                    request_id: request,
+                    expected_revision,
+                    operation_id,
+                    evidence,
+                    signature,
+                })
+                .await
+        })
+        .await?;
+        Ok(Outcome::Opened)
+    }
+
     fn reserve(&mut self, plan: &Plan) -> Result<Outcome> {
         control::reserve(
             &self.directory,
@@ -169,12 +210,15 @@ impl Deployments<'_> {
             &mut self.source_lock,
             plan.plan.source.uid,
         )?;
-        control::reserve(
-            &self.directory,
-            plan,
-            &mut self.target_lock,
-            plan.plan.target.uid,
-        )?;
+        if let Some(target) = self
+            .destination
+            .as_mut()
+            .and_then(|side| side.lock.as_mut())
+        {
+            control::reserve(&self.directory, plan, target, plan.plan.target.uid)?;
+        } else if !plan.cancel_requested {
+            return Err(MigrationError::Missing);
+        }
         Ok(if plan.cancel_requested {
             Outcome::NotStarted
         } else {
@@ -182,18 +226,12 @@ impl Deployments<'_> {
         })
     }
 
-    fn check_guards(&self, plan: &Plan) -> Result<()> {
+    fn check_source(&self, plan: &Plan) -> Result<()> {
         control::check_guard(
             &self.directory,
             plan,
             &self.source.journal,
             plan.plan.source.uid,
-        )?;
-        control::check_guard(
-            &self.directory,
-            plan,
-            &self.target.journal,
-            plan.plan.target.uid,
         )
     }
 
@@ -273,10 +311,9 @@ impl Deployments<'_> {
             if effect == Effect::Copy {
                 importer.install_catalog(&mapping).await?;
                 for partition in &manifest.partitions {
-                    let mut export = PartitionExport::new(&source, &manifest, partition.key)?;
-                    while let Some(chunk) = export.next_chunk().await? {
-                        let _verdict = importer.import_chunk(&chunk).await?;
-                    }
+                    importer
+                        .copy_partition(&source, partition.key, partition.retained)
+                        .await?;
                 }
                 return Ok(Outcome::Copied);
             }
@@ -287,14 +324,7 @@ impl Deployments<'_> {
                 root: record.root,
             });
         }
-        let record = FinalManifest::decode(&fs::read(archive)?)?;
-        let matches = plan.outcomes().any(|outcome| {
-            matches!(outcome, Outcome::Finished { manifest: digest, root }
-                if *digest == record.digest && *root == record.root)
-        });
-        if !matches {
-            return Err(MigrationError::Changed);
-        }
+        let record = self.final_manifest(plan)?;
         if effect == Effect::Prepare {
             let target_root = MigrationDigest::from(importer.verify_transfer(&record).await?.0);
             let _operation = submit(client, request, async |expected_revision| {
@@ -319,7 +349,9 @@ impl Deployments<'_> {
             || prepared.target_root != root.0.into()
             || prepared.manifest != manifest.digest.0.into()
         {
-            return Err(MigrationError::Changed);
+            return Err(MigrationError::Changed(
+                "prepared import has incomplete fences, a different root or a different manifest",
+            ));
         }
         let evidence = Digest::of(&serde_json::to_vec(&(
             plan.digest,
@@ -375,11 +407,15 @@ impl Deployments<'_> {
             },
         )
         .await?;
-        let record = status.decision.ok_or(MigrationError::Certificate)?;
+        let record = status.decision.ok_or(MigrationError::Changed(
+            "the source returned no migration decision",
+        ))?;
         if record.grant != (effect == Effect::Grant)
             || record.digest != plan.decision_digest(record)?
         {
-            return Err(MigrationError::Certificate);
+            return Err(MigrationError::Changed(
+                "the source decision or digest did not match the request",
+            ));
         }
         Ok(if record.grant {
             Outcome::Granted(record)
@@ -398,20 +434,29 @@ impl Deployments<'_> {
                 };
                 Some(*record)
             })
-            .ok_or(MigrationError::Certificate)?;
+            .ok_or(MigrationError::Changed(
+                "the journal has no signed decision",
+            ))?;
         let challenge = MigrationDigest::from(
             Digest::of(&u128::from(ClusterRequestId::generate()?).to_le_bytes()).0,
         );
-        let keys = keys(self.source)?;
-        let client = self.source_client(plan).await?;
-        let mut signed = Vec::new();
-        for (slot, key) in keys {
-            let node = ClusterNodeId::try_from(slot.0)?;
-            let request = AttestMigration {
-                operation_id,
-                challenge,
-            };
-            let reply = timeout(Duration::from_secs(5), async {
+        let source = self.source;
+        if self.source_client.is_none() {
+            let (client, inventory) = connect(source).await?;
+            if inventory.uid != plan.plan.source.uid || inventory.epoch != plan.plan.source.epoch {
+                return Err(MigrationError::Changed(
+                    "attestation came from a different cluster or configuration epoch",
+                ));
+            }
+            self.source_client = Some(client);
+        }
+        let client = self.source_client.as_ref().ok_or(MigrationError::Missing)?;
+        let request = AttestMigration {
+            operation_id,
+            challenge,
+        };
+        certify_voters(plan, &source.slots, decision, challenge, async |node| {
+            timeout(Duration::from_secs(5), async {
                 loop {
                     match client.attest_migration(node, &request).await {
                         Err(IggyError::ClusterOperationActive) => sleep(POLL).await,
@@ -419,23 +464,31 @@ impl Deployments<'_> {
                     }
                 }
             })
-            .await;
-            if let Ok(Ok(response)) = reply {
-                plan.verify_signature(slot, &key, decision, challenge, &response)?;
-                signed.push(response);
-                if signed.len() == 2 {
-                    break;
-                }
-            }
-        }
-        Ok(Outcome::Certified(Box::new(
-            signed.try_into().map_err(|_| MigrationError::Certificate)?,
-        )))
+            .await
+            .ok()?
+            .ok()
+        })
+        .await
     }
 
     fn file(&self, plan: &Plan, kind: &str) -> PathBuf {
         self.directory
             .join(format!("g{}.{kind}", plan.generation.0))
+    }
+
+    fn final_manifest(&self, plan: &Plan) -> Result<FinalManifest> {
+        let record = FinalManifest::decode(&fs::read(self.file(plan, "final"))?)?;
+        let matches = plan.outcomes().any(|outcome| {
+            matches!(outcome, Outcome::Finished { manifest: digest, root }
+                if *digest == record.digest && *root == record.root)
+        });
+        if !matches {
+            return Err(MigrationError::Changed(
+                "final manifest digest or root differs from the journal",
+            ));
+        }
+        record.validate(&self.manifest(plan)?)?;
+        Ok(record)
     }
 
     fn manifest(&self, plan: &Plan) -> Result<Manifest> {
@@ -445,22 +498,27 @@ impl Deployments<'_> {
                 |outcome| matches!(outcome,Outcome::Manifest(digest) if *digest==manifest.digest),
             )
         {
-            return Err(MigrationError::Changed);
+            return Err(MigrationError::Changed(
+                "manifest identity or digest differs from the journal",
+            ));
         }
         Ok(manifest)
     }
 
     fn mapping(&self) -> Result<UserMapping> {
-        self.settings
+        self.destination
+            .as_ref()
+            .ok_or(MigrationError::Missing)?
+            .settings
             .users
             .iter()
             .map(|(name, user)| {
-                let password = fs::read_to_string(&user.password_file)?;
-                let password = password
-                    .lines()
+                let contents = fs::read_to_string(&user.password_file)?;
+                let mut lines = contents.lines();
+                let password = lines
                     .next()
-                    .filter(|line| !line.is_empty())
-                    .ok_or(MigrationError::Settings)?;
+                    .filter(|line| !line.is_empty() && lines.next().is_none())
+                    .ok_or_else(|| MigrationError::Password(user.password_file.clone()))?;
                 Ok((
                     name.clone(),
                     TargetUser {
@@ -478,7 +536,12 @@ impl Deployments<'_> {
     }
 
     async fn target_client(&mut self, plan: &Plan) -> Result<&IggyClient> {
-        session(self.target, &plan.plan.target, &mut self.target_client).await
+        let target = self
+            .destination
+            .as_ref()
+            .ok_or(MigrationError::Missing)?
+            .target;
+        session(target, &plan.plan.target, &mut self.target_client).await
     }
 
     async fn retire(&mut self, plan: &Plan) -> Result<Outcome> {
@@ -493,7 +556,7 @@ impl Deployments<'_> {
                     && earlier.terminal.is_some()
             })
             .ok_or(MigrationError::Missing)?;
-        self.check_guards(transfer)?;
+        self.check_source(transfer)?;
         let status = phase(
             self.target_client(plan).await?,
             transfer.target_operation()?,
@@ -501,41 +564,62 @@ impl Deployments<'_> {
             Phase::Opened,
         )
         .await?;
-        if status.evidence != transfer.evidence()? || status.target_root != transfer.root()? {
-            return Err(MigrationError::Changed);
+        if status.evidence != transfer.grant_digest()? || status.target_root != transfer.root()? {
+            return Err(MigrationError::Changed(
+                "the destination no longer serves the granted data",
+            ));
         }
-        let mut supervisor = Supervisor::new(self.source.launches())?;
+        let mut supervisor = Supervisor::new(
+            self.source
+                .launches()
+                .into_iter()
+                .filter(|launch| launch.data_directory.exists()),
+        )?;
         let mut disks = Vec::new();
         for entry in &self.source.slots {
             let slot = NodeSlot(entry.slot);
             let path = &entry.data_directory;
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(MigrationError::Changed)?;
+            let name =
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(MigrationError::Changed(
+                        "source path has no UTF-8 directory name",
+                    ))?;
             let retired = path.with_file_name(format!("{name}.retired-{}", plan.plan.id));
             let original = path.try_exists()?;
             if retired.try_exists()? == original {
-                return Err(MigrationError::Changed);
+                return Err(MigrationError::Changed(
+                    "expected exactly one of the source and retired directories",
+                ));
             }
             let root = read_root_identity(if original { path } else { &retired })?;
             if root.node != entry.slot || plan.plan.source.voters.get(&slot) != Some(&root.disk) {
-                return Err(MigrationError::Changed);
+                return Err(MigrationError::Changed(
+                    "source slot or disk differs from the frozen inventory",
+                ));
             }
             if original {
                 let occupants = supervisor.occupants(slot)?;
                 if occupants.len() > 1 || occupants.len() != supervisor.volume_holders(slot)?.len()
                 {
-                    return Err(MigrationError::Changed);
+                    return Err(MigrationError::Changed(
+                        "a source volume has an unidentified occupant",
+                    ));
                 }
                 if let Some(process) = occupants.first()
                     && process.executable != digest_file(&entry.executable)?
                 {
-                    return Err(MigrationError::Changed);
+                    return Err(MigrationError::Changed(
+                        "a source process runs a different executable",
+                    ));
                 }
                 disks.push((slot, path, retired, occupants));
             } else {
-                fs::File::open(path.parent().ok_or(MigrationError::Changed)?)?.sync_all()?;
+                fs::File::open(
+                    path.parent()
+                        .ok_or(MigrationError::Changed("source directory has no parent"))?,
+                )?
+                .sync_all()?;
             }
         }
         for (_, _, _, occupants) in &disks {
@@ -547,10 +631,16 @@ impl Deployments<'_> {
             if !supervisor.volume_holders(slot)?.is_empty()
                 || plan.plan.source.voters.get(&slot) != Some(&read_root_identity(path)?.disk)
             {
-                return Err(MigrationError::Changed);
+                return Err(MigrationError::Changed(
+                    "source disk identity or holders changed after stop",
+                ));
             }
             fs::rename(path, retired)?;
-            fs::File::open(path.parent().ok_or(MigrationError::Changed)?)?.sync_all()?;
+            fs::File::open(
+                path.parent()
+                    .ok_or(MigrationError::Changed("retired directory has no parent"))?,
+            )?
+            .sync_all()?;
         }
         Ok(Outcome::Retired)
     }
@@ -564,15 +654,39 @@ impl Plan {
         })
     }
 
-    fn identity(&self) -> TransferIdentity {
+    const fn identity(&self) -> TransferIdentity {
         TransferIdentity {
             source_cluster: self.plan.source.uid,
             target_cluster: self.plan.target.uid,
-            migration: TransferId(u128::from(self.plan.id)),
+            migration: self.plan.id,
             generation: self.generation,
             schema: SCHEMA_VERSION,
             features: FeatureSet::FIRST_PROFILE,
         }
+    }
+
+    fn grant_digest(&self) -> Result<MigrationDigest> {
+        let decision = self
+            .outcomes()
+            .find_map(|outcome| {
+                if let Outcome::Granted(record) = outcome {
+                    Some(*record)
+                } else {
+                    None
+                }
+            })
+            .ok_or(MigrationError::Changed("no grant decision is recorded"))?;
+        if !decision.grant
+            || decision.digest != self.decision_digest(decision)?
+            || !self
+                .outcomes()
+                .any(|outcome| matches!(outcome, Outcome::Certified(_)))
+        {
+            return Err(MigrationError::Changed(
+                "the recorded grant has no matching certificate",
+            ));
+        }
+        Ok(decision.digest)
     }
 
     fn evidence(&self) -> Result<MigrationDigest> {
@@ -661,15 +775,74 @@ impl Plan {
     }
 }
 
+pub(super) async fn certify_voters(
+    plan: &Plan,
+    slots: &[SlotSettings],
+    decision: ClusterMigrationDecision,
+    challenge: MigrationDigest,
+    attest: impl AsyncFn(ClusterNodeId) -> Option<MigrationAttestation>,
+) -> Result<Outcome> {
+    let mut signed = Vec::with_capacity(2);
+    for entry in slots {
+        let slot = NodeSlot(entry.slot);
+        let Ok(key) = read_key(entry) else {
+            continue;
+        };
+        if plan.plan.keys.get(&slot) != Some(&Digest::of(&key)) {
+            continue;
+        }
+        let Some(response) = attest(ClusterNodeId::try_from(slot.0)?).await else {
+            continue;
+        };
+        if plan
+            .verify_signature(slot, &key, decision, challenge, &response)
+            .is_err()
+            || signed.iter().any(|known: &MigrationAttestation| {
+                known.disk == response.disk || known.node_id == response.node_id
+            })
+        {
+            continue;
+        }
+        signed.push(response);
+        if signed.len() == 2 {
+            break;
+        }
+    }
+    Ok(Outcome::Certified(Box::new(
+        signed.try_into().map_err(|_| MigrationError::Certificate)?,
+    )))
+}
+
+fn read_key(entry: &SlotSettings) -> Result<[u8; 32]> {
+    let invalid = |reason| MigrationError::Key {
+        slot: entry.slot,
+        reason,
+    };
+    let path = entry
+        .environment
+        .get(KEY)
+        .ok_or_else(|| invalid("missing IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY"))?;
+    let text = fs::read_to_string(path).map_err(|_| invalid("cannot read key file"))?;
+    let key = text
+        .trim()
+        .parse::<MigrationDigest>()
+        .map_err(|_| invalid("expected 64 hexadecimal digits"))?;
+    if key.is_zero() {
+        return Err(invalid("all-zero key"));
+    }
+    Ok(*key.as_bytes())
+}
+
 pub(super) fn keys(source: &Deployment) -> Result<BTreeMap<NodeSlot, [u8; 32]>> {
     let mut keys = BTreeMap::new();
     let mut distinct = BTreeSet::new();
     for slot in &source.slots {
-        let path = slot.environment.get(KEY).ok_or(MigrationError::Settings)?;
-        let text = fs::read_to_string(path)?;
-        let key = *text.trim().parse::<MigrationDigest>()?.as_bytes();
-        if key == [0; 32] || !distinct.insert(key) {
-            return Err(MigrationError::Certificate);
+        let key = read_key(slot)?;
+        if !distinct.insert(key) {
+            return Err(MigrationError::Key {
+                slot: slot.slot,
+                reason: "another slot uses this key",
+            });
         }
         let _previous = keys.insert(NodeSlot(slot.slot), key);
     }
@@ -689,7 +862,9 @@ pub(super) async fn inventory(deployment: &Deployment, empty: bool) -> Result<In
             let details = client
                 .get_topic(&stream_id, &Identifier::numeric(topic.id)?)
                 .await?
-                .ok_or(MigrationError::Changed)?;
+                .ok_or(MigrationError::Changed(
+                    "topic disappeared while reading the source inventory",
+                ))?;
             if details
                 .partitions
                 .iter()
@@ -707,7 +882,9 @@ pub(super) async fn inventory(deployment: &Deployment, empty: bool) -> Result<In
         if entry.slot != root.node
             || inventory.voters.get(&NodeSlot(entry.slot)) != Some(&root.disk)
         {
-            return Err(MigrationError::Changed);
+            return Err(MigrationError::Changed(
+                "slot or disk differs from the live cluster",
+            ));
         }
     }
     Ok(inventory)
@@ -720,6 +897,11 @@ pub(super) const fn check_topic(
 ) -> Result<()> {
     if resolved.tiered_storage || resolved.runtime.tiered_storage {
         return Err(MigrationError::Tiered { stream, topic });
+    }
+    if matches!(resolved.message_expiry, IggyExpiry::ExpireDuration(_))
+        || matches!(resolved.max_topic_size, MaxTopicSize::Custom(_))
+    {
+        return Err(MigrationError::Retention { stream, topic });
     }
     if resolved.geo_mode.is_some()
         || resolved.runtime.geo_topic
@@ -740,7 +922,9 @@ async fn session<'a>(
     if client.is_none() {
         let (connected, actual) = connect(deployment).await?;
         if expected != &actual {
-            return Err(MigrationError::Changed);
+            return Err(MigrationError::Changed(
+                "cluster, configuration epoch or voter disks differ from the frozen inventory",
+            ));
         }
         *client = Some(connected);
     }
@@ -749,6 +933,7 @@ async fn session<'a>(
 
 async fn connect(deployment: &Deployment) -> Result<(IggyClient, Inventory)> {
     let credentials = deployment.credentials()?;
+    let mut reason = String::from("no endpoints configured");
     for entry in &deployment.slots {
         let client = IggyClientBuilder::new()
             .with_tcp()
@@ -758,18 +943,39 @@ async fn connect(deployment: &Deployment) -> Result<(IggyClient, Inventory)> {
         let login = async {
             client.connect().await?;
             let _identity = client
-                .login_user(&credentials.username, &credentials.password)
+                .login_user(&credentials.username, credentials.password())
                 .await?;
             client.get_cluster_members_page(&PageQuery::default()).await
         };
-        let Ok(Ok(members)) = timeout(deployment.call_timeout(), login).await else {
-            continue;
+        let members = match timeout(deployment.call_timeout(), login).await {
+            Ok(Ok(members)) => members,
+            Ok(Err(error)) => {
+                reason = format!(
+                    "slot {} failed to connect, authenticate or list members ({error})",
+                    entry.slot
+                );
+                continue;
+            }
+            Err(_) => {
+                reason = format!("slot {} timed out", entry.slot);
+                continue;
+            }
         };
         if members.observation.observer_role != ClusterObserverRole::Primary {
+            if reason == "no endpoints configured" {
+                reason = format!("slot {} is not primary", entry.slot);
+            }
             continue;
         }
         let identity = client.get_cluster_identity().await?;
-        let uid = ClusterLifetime(identity.cluster_uid.ok_or(MigrationError::Profile)?.into());
+        let uid = ClusterLifetime(
+            identity
+                .cluster_uid
+                .ok_or(MigrationError::InvalidProfile(
+                    "the cluster has no persistent identity",
+                ))?
+                .into(),
+        );
         let mut voters = BTreeMap::new();
         for member in members.members.items {
             let disk = DiskIncarnation(member.storage_incarnation.into());
@@ -777,12 +983,16 @@ async fn connect(deployment: &Deployment) -> Result<(IggyClient, Inventory)> {
                 || disk.0 == 0
                 || voters.values().any(|other| *other == disk)
             {
-                return Err(MigrationError::Profile);
+                return Err(MigrationError::InvalidProfile(
+                    "the cluster needs three committed voters with unique, bound disks and no geo origin",
+                ));
             }
             let _previous = voters.insert(NodeSlot(member.node_id.into()), disk);
         }
         if voters.len() != 3 || identity.geo_origin.is_some() {
-            return Err(MigrationError::Profile);
+            return Err(MigrationError::InvalidProfile(
+                "the cluster needs three committed voters with unique, bound disks and no geo origin",
+            ));
         }
         return Ok((
             client,
@@ -793,7 +1003,10 @@ async fn connect(deployment: &Deployment) -> Result<(IggyClient, Inventory)> {
             },
         ));
     }
-    Err(MigrationError::Pending)
+    Err(MigrationError::Unreachable {
+        deployment: deployment.journal.clone(),
+        reason,
+    })
 }
 
 async fn submit(
@@ -834,12 +1047,16 @@ async fn phase(
                     &PageQuery::default(),
                 )
                 .await?;
-            let status = operation.migration.ok_or(MigrationError::Changed)?;
+            let status = operation.migration.ok_or(MigrationError::Changed(
+                "operation is missing its migration status",
+            ))?;
             if status.migration_id != plan.plan.id
                 || status.generation != plan.generation.0
                 || u128::from(status.peer_cluster) != peer.0
             {
-                return Err(MigrationError::Changed);
+                return Err(MigrationError::Changed(
+                    "operation migration id, generation or peer differs from the journal",
+                ));
             }
             if status.phase == expected {
                 return Ok(status);
@@ -848,7 +1065,9 @@ async fn phase(
                 status.phase,
                 Phase::Opened | Phase::Granted | Phase::Aborted
             ) {
-                return Err(MigrationError::Changed);
+                return Err(MigrationError::Changed(
+                    "remote migration reached a conflicting terminal phase",
+                ));
             }
             sleep(POLL).await;
         }

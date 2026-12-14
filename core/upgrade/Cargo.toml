@@ -25,6 +25,7 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 fs2 = { workspace = true }
 getrandom = { workspace = true }

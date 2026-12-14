@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use iggy::prelude::{Durability, ResourceOptions, TopicResolvedOptions};
+use iggy::prelude::{Durability, IggyExpiry, MaxTopicSize, ResourceOptions, TopicResolvedOptions};
 
 #[test]
 fn given_no_certificate_when_selecting_target_should_refuse() {
@@ -50,5 +50,21 @@ fn given_one_tiered_topic_among_local_topics_when_planning_should_name_it_before
             stream: 2,
             topic: 9
         })
+    ));
+}
+
+#[test]
+fn given_a_retention_policy_when_planning_should_refuse_before_copy() {
+    let mut topic = TopicResolvedOptions::from(&ResourceOptions::default());
+    topic.max_topic_size = MaxTopicSize::from(1024);
+    assert!(matches!(
+        live::check_topic(0, 0, &topic),
+        Err(MigrationError::Retention { .. })
+    ));
+    topic.max_topic_size = MaxTopicSize::Unlimited;
+    topic.message_expiry = IggyExpiry::from(60);
+    assert!(matches!(
+        live::check_topic(0, 0, &topic),
+        Err(MigrationError::Retention { .. })
     ));
 }

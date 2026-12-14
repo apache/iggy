@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Drives a migration and records its decisions.
+//!
+//! The sibling [`crate::migration`]
+//! module defines the canonical records and transfers their data.
+
 mod control;
 mod live;
 use self::MigrationEffect as Effect;
@@ -22,76 +27,123 @@ use crate::cluster_control::RequestKey;
 use crate::ids::{Digest, PlanGeneration};
 use crate::journal::StepNumber;
 pub use control::{
-    Action, MigrationError, ensure_available, execute, opened_operation, pending, status,
+    Action, MigrationError, ensure_available, execute, opened_operation, pending, status, summary,
 };
 use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
 use serde::{Deserialize, Serialize};
 
+/// A migration action durably recorded before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[doc(hidden)]
 pub struct MigrationIntent {
+    /// The generation that owns the request.
     pub generation: PlanGeneration,
+    /// Its position in the transfer.
     pub step: StepNumber,
+    /// Stable identity for reconciling lost replies.
     pub request: RequestKey,
+    /// The intended action.
     pub effect: MigrationEffect,
 }
 
+/// A recorded intent and its result, if observed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[doc(hidden)]
 pub struct MigrationStepState {
+    /// The recorded action.
     pub intent: MigrationIntent,
+    /// The result, absent while reconciliation is pending.
     pub outcome: Option<MigrationOutcome>,
 }
 
+/// An operation the controller may perform on a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
-#[doc(hidden)]
 pub enum MigrationEffect {
+    /// Reserve both deployment journals.
     Reserve,
+    /// Freeze the source catalog.
     Capture,
+    /// Persist the source manifest.
     Export,
+    /// Begin an import closed to clients.
     Close,
+    /// Copy the retained prefix.
     Copy,
+    /// Pause writes and seal the source.
     Seal,
+    /// Transfer the suffix and final offsets.
     Finish,
+    /// Verify native destination reads.
     Prepare,
+    /// Fence each imported partition.
     Fence,
+    /// Grant write ownership to the destination.
     Grant,
+    /// Retain ownership on the source.
     Abort,
+    /// Collect two independent decision receipts.
     Attest,
+    /// Release the source after a verified abort.
     SelectSource,
+    /// Select the destination after a verified grant.
     SelectTarget,
+    /// Open the destination with a signed statement.
     Open,
+    /// Check the open destination against the grant.
     Verify,
+    /// Archive the old source disks after the recovery window.
     Retire,
 }
 
+/// A durable result of a migration operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
-#[doc(hidden)]
 pub enum MigrationOutcome {
+    /// Both deployments were reserved.
     Reserved,
+    /// The migration did not capture a source.
     NotStarted,
+    /// The source froze its catalog under this operation.
     Capturing(u64),
+    /// The manifest was stored under this digest.
     Manifest(Digest),
+    /// The destination opened a closed import under this operation.
     Closed(u64),
+    /// The initial message prefix was installed.
     Copied,
+    /// The source sealed the named manifest.
     Sealed(Digest),
-    Finished { manifest: Digest, root: Digest },
+    /// The sealed suffix and offsets are installed.
+    Finished {
+        /// Digest of the final manifest.
+        manifest: Digest,
+        /// Logical root of the sealed data.
+        root: Digest,
+    },
+    /// The destination prepared the imported data.
     Prepared,
+    /// The final offsets are fenced under this evidence digest.
     Fenced(Digest),
+    /// The source granted ownership.
     Granted(ClusterMigrationDecision),
+    /// The source aborted the transfer.
     Aborted(ClusterMigrationDecision),
+    /// Two distinct source disks attested the same decision.
     Certified(Box<[MigrationAttestation; 2]>),
+    /// The source is selected after an abort.
     Source,
+    /// The destination is selected after a grant.
     Target,
+    /// The destination accepted its signed opening.
     Opened,
+    /// Native verification succeeded at the given Unix time in seconds.
     Verified(u64),
+    /// The source disks were archived.
     Retired,
+    /// Cancellation prevented a disruptive dispatch.
     Withheld,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("The requested migration step does not follow the recorded decision")]
-#[doc(hidden)]
+#[error("the requested migration step does not follow the recorded decision")]
+/// An action or certificate conflicts with the journal.
 pub struct MigrationRefusal;
 
 impl MigrationEffect {
@@ -99,7 +151,13 @@ impl MigrationEffect {
         !matches!(self, Self::Abort | Self::Attest | Self::SelectSource)
     }
 
-    pub(crate) fn admit(self, steps: &[MigrationStepState]) -> Result<(), MigrationRefusal> {
+    /// Verify that this effect follows the recorded outcomes.
+    ///
+    /// The journal also checks that a retirement has its own plan.
+    ///
+    /// # Errors
+    /// Returns [`MigrationRefusal`] on an out-of-order effect.
+    pub fn admit(self, steps: &[MigrationStepState]) -> Result<(), MigrationRefusal> {
         if Self::next(steps, self == Self::Abort)? == Some(self)
             || (steps.is_empty() && self == Self::Retire)
         {
@@ -144,7 +202,13 @@ impl MigrationEffect {
 }
 
 impl MigrationOutcome {
-    pub(crate) fn validate_certificate(
+    /// Check the two archived replies against the decision and source operation.
+    ///
+    /// The live attestation step checks the keys and the disk inventory.
+    ///
+    /// # Errors
+    /// Returns [`MigrationRefusal`] when the replies repeat a signer or disagree with the decision.
+    pub fn validate_certificate(
         &self,
         steps: &[MigrationStepState],
     ) -> Result<(), MigrationRefusal> {

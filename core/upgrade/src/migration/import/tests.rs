@@ -62,32 +62,62 @@ fn given_large_or_many_messages_when_splitting_should_bound_each_request() {
 fn given_written_progress_when_reading_it_back_should_return_the_same_prefix() {
     let directory = tempfile::tempdir().expect("progress directory");
     let path = directory.path().join("import-progress.json");
-    let progress = ProgressFile {
-        manifest: [5; 32],
-        partitions: vec![PartitionProgress {
-            stream: 3,
-            topic: 1,
-            partition: 0,
-            next_offset: 42,
-            chunks: vec![[1; 32], [2; 32]],
-        }],
+    let manifest = Digest::of(b"manifest");
+    let key = PartitionKey {
+        stream: StreamId(3),
+        topic: TopicId(1),
+        partition: PartitionId(0),
     };
-
-    assert!(
-        read_progress(&path)
-            .expect("a missing file reads")
-            .is_none()
-    );
-    write_progress(&path, &progress).expect("progress writes");
-    let read = read_progress(&path)
-        .expect("progress reads")
-        .expect("progress exists");
-
-    assert_eq!(read.manifest, progress.manifest);
-    assert_eq!(read.partitions.len(), 1);
-    assert_eq!(read.partitions[0].next_offset, 42);
-    assert_eq!(read.partitions[0].chunks, progress.partitions[0].chunks);
-    assert!(!path.with_extension("tmp").exists());
+    let chain = || {
+        BTreeMap::from([(
+            key,
+            ChunkChain::resume(manifest, key, MessageOffset(40), vec![]),
+        )])
+    };
+    let first = ProgressEntry {
+        version: PROGRESS_VERSION,
+        manifest,
+        stream: 3,
+        topic: 1,
+        partition: 0,
+        ordinal: 0,
+        first: 40,
+        next_offset: 42,
+        chunk: Digest::of(b"one"),
+        payload_bytes: 12,
+    };
+    let second = ProgressEntry {
+        ordinal: 1,
+        first: 42,
+        next_offset: 45,
+        chunk: Digest::of(b"two"),
+        payload_bytes: 9,
+        ..first
+    };
+    let mut chains = chain();
+    read_progress(&path, manifest, &mut chains).unwrap();
+    write_progress(&path, &first).unwrap();
+    let valid = fs::metadata(&path).unwrap().len();
+    write_progress(&path, &second).unwrap();
+    let full = fs::metadata(&path).unwrap().len();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_len(full - 5).unwrap();
+    read_progress(&path, manifest, &mut chains).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), valid);
+    assert_eq!(chains[&key].next_offset(), MessageOffset(42));
+    write_progress(&path, &second).unwrap();
+    let mut replayed = chain();
+    read_progress(&path, manifest, &mut replayed).unwrap();
+    assert_eq!(replayed[&key].next_ordinal(), 2);
+    assert_eq!(replayed[&key].last_digest(), second.chunk);
+    assert_eq!(replayed[&key].appended(), (5, 21));
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[10] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        read_progress(&path, manifest, &mut chain()),
+        Err(TransferError::CorruptProgress { .. })
+    ));
 }
 
 fn option(key: &str, value: u64, explicit: bool) -> OptionEntry {
@@ -117,7 +147,19 @@ fn message(offset: u64, payload_bytes: usize) -> ChunkMessage {
         id: u128::from(offset) + 1,
         timestamp: 1,
         origin_timestamp: 1,
-        user_headers: Vec::new(),
-        payload: vec![0; payload_bytes],
+        user_headers: bytes::Bytes::new(),
+        payload: vec![0; payload_bytes].into(),
     }
+}
+
+#[test]
+fn given_a_target_user_when_formatting_debug_should_hide_the_password() {
+    let user = super::super::export::TargetUser {
+        id: 1,
+        username: "alice".to_owned(),
+        password: "not-for-logs".to_owned(),
+    };
+    let output = format!("{user:?}");
+    assert!(output.contains("alice"));
+    assert!(!output.contains("not-for-logs"));
 }

@@ -24,6 +24,9 @@
 //! message checksums and batch boundaries. Two clusters that serve the same
 //! state have the same root, and a change of one payload, header,
 //! timestamp, offset, option or counter changes it.
+//!
+//! Empty partitions have no message offsets to hash. The final manifest
+//! and the signed fence root bind their exclusive ends separately.
 
 use crate::ids::{Digest, MessageOffset};
 use crate::migration::canonical::Encoder;
@@ -173,15 +176,8 @@ impl RootBuilder {
         let _: &mut MessageOffset = open.first.get_or_insert(message.offset);
         open.last = Some(message.offset);
         open.count = open.count.saturating_add(1);
-        let mut encoder = Encoder::new();
-        encoder.u8(MESSAGE_TAG);
-        encoder.u64(message.offset.0);
-        encoder.u128(message.id);
-        encoder.u64(message.timestamp);
-        encoder.u64(message.origin_timestamp);
-        encoder.blob(&message.user_headers);
-        encoder.blob(&message.payload);
-        self.update(encoder);
+        let _: &mut blake3::Hasher = self.hasher.update(&[MESSAGE_TAG]);
+        message.hash_into(&mut self.hasher);
         Ok(())
     }
 

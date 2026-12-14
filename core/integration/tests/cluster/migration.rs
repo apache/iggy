@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::common_move::{MOVE_BUDGET, create_topic, send};
-use super::migration_import::activated_client;
+use super::common_move::{MOVE_BUDGET, activated_client, create_topic, send};
 use iggy::prelude::*;
 use integration::harness::{TestHarness, TestServerConfig, cargo_bin_path};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use upgrade::migrate::{self, Action};
 
@@ -32,6 +32,8 @@ async fn given_two_clusters_when_handing_over_should_open_the_destination_once()
     let directory = tempfile::tempdir().expect("deployment directory");
     let path = directory.path();
     fs::write(path.join("password"), DEFAULT_ROOT_PASSWORD).expect("password");
+    fs::set_permissions(path.join("password"), fs::Permissions::from_mode(0o600))
+        .expect("owner-only password");
     let (mut source, source_path) = deployment(path, "source").await;
     let (target, target_path) = deployment(path, "target").await;
     let source_client = activated_client(&source).await;
@@ -161,12 +163,16 @@ executable = "{}"
 data_directory = "{}"
 log_file = "{}/{name}-{slot}.log"
 tcp = "{}"
-http = "http://127.0.0.1"
+http = "http://{}"
+arguments = ["--replica-id", "{slot}"]
+working_directory = "{}"
 environment = {{ {KEY} = "{}" }}"#,
             cargo_bin_path("iggy-server").expect("server").display(),
             server.data_path().display(),
             path.display(),
             server.raw_tcp_addr().expect("tcp"),
+            server.http_addr().expect("http"),
+            std::env::current_dir().unwrap().display(),
             server.env(KEY).expect("key")
         )
         .expect("slot");

@@ -16,14 +16,15 @@
 // under the License.
 
 use crate::ids::{Digest, MessageOffset};
+use crate::journal::{encode_frame, scan_frames};
 use crate::migration::export::{
     CatalogSide, ClusterLink, PartitionExport, TransferError, UserMapping, export_manifest,
     export_offsets, logical_root, read_catalog, readback,
 };
 use crate::migration::records::{
-    ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals, Manifest,
-    MessageChunk, OffsetsRecord, OptionEntry, PartitionId, PartitionKey, RecordError, StreamId,
-    TopicId, UserEntry,
+    ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals,
+    MAX_OFFSET_ENTRIES, Manifest, MessageChunk, OffsetsRecord, OptionEntry, PartitionId,
+    PartitionKey, RecordError, RetainedRange, StreamId, TopicId, UserEntry,
 };
 use iggy_binary_protocol::codes::MANAGE_CLUSTER_CODE;
 use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_USERS;
@@ -48,7 +49,7 @@ use std::path::{Path, PathBuf};
 /// The most message bytes one import request carries.
 pub const REQUEST_BYTES: usize = 1024 * 1024;
 /// The most stored offsets one import request carries.
-pub const REQUEST_OFFSETS: usize = 65_536;
+pub const REQUEST_OFFSETS: usize = MAX_OFFSET_ENTRIES;
 const ACTIVE_STATUS: u8 = 1;
 const INACTIVE_STATUS: u8 = 2;
 
@@ -62,21 +63,59 @@ pub struct Importer<'l, 'c> {
     chains: BTreeMap<PartitionKey, ChunkChain>,
 }
 
-/// What the progress file holds: per partition, where its continuous
-/// imported prefix ends and the chunks that carried it.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ProgressFile {
-    manifest: [u8; 32],
-    partitions: Vec<PartitionProgress>,
-}
+const PROGRESS_VERSION: u8 = 1;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PartitionProgress {
+/// The committed end of one chunk. Each frame extends only its partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ProgressEntry {
+    version: u8,
+    manifest: Digest,
     stream: u32,
     topic: u32,
     partition: u32,
+    ordinal: u64,
+    first: u64,
     next_offset: u64,
-    chunks: Vec<[u8; 32]>,
+    chunk: Digest,
+    payload_bytes: u64,
+}
+
+impl ProgressEntry {
+    fn apply(
+        self,
+        manifest: Digest,
+        chains: &mut BTreeMap<PartitionKey, ChunkChain>,
+        path: &Path,
+    ) -> Result<(), TransferError> {
+        if self.manifest != manifest {
+            return Err(TransferError::ForeignProgress {
+                path: path.to_owned(),
+            });
+        }
+        let key = PartitionKey {
+            stream: StreamId(self.stream),
+            topic: TopicId(self.topic),
+            partition: PartitionId(self.partition),
+        };
+        let chain = chains
+            .get_mut(&key)
+            .ok_or(TransferError::ForeignRecord { key })?;
+        if self.version != PROGRESS_VERSION
+            || self.ordinal != chain.next_ordinal()
+            || self.first != chain.next_offset().0
+            || self.next_offset <= self.first
+        {
+            return Err(TransferError::CorruptProgress {
+                path: path.to_owned(),
+            });
+        }
+        chain.advance(
+            MessageOffset(self.next_offset),
+            self.chunk,
+            self.payload_bytes,
+        );
+        Ok(())
+    }
 }
 
 impl<'l, 'c> Importer<'l, 'c> {
@@ -99,30 +138,7 @@ impl<'l, 'c> Importer<'l, 'c> {
                 ChunkChain::new(manifest.digest, descriptor)?,
             );
         }
-        if let Some(progress) = read_progress(&progress_path)? {
-            if progress.manifest != manifest.digest.0 {
-                return Err(TransferError::ForeignProgress {
-                    path: progress_path,
-                });
-            }
-            for partition in progress.partitions {
-                let key = PartitionKey {
-                    stream: StreamId(partition.stream),
-                    topic: TopicId(partition.topic),
-                    partition: PartitionId(partition.partition),
-                };
-                if !chains.contains_key(&key) {
-                    return Err(TransferError::ForeignRecord { key });
-                }
-                let chain = ChunkChain::resume(
-                    manifest.digest,
-                    key,
-                    MessageOffset(partition.next_offset),
-                    partition.chunks.into_iter().map(Digest).collect(),
-                );
-                let _: Option<ChunkChain> = chains.insert(key, chain);
-            }
-        }
+        read_progress(&progress_path, manifest.digest, &mut chains)?;
         Ok(Self {
             link,
             manifest,
@@ -204,12 +220,11 @@ impl<'l, 'c> Importer<'l, 'c> {
         &mut self,
         chunk: &MessageChunk,
     ) -> Result<ChunkVerdict, TransferError> {
-        let mut chain = self
+        let chain = self
             .chains
             .get(&chunk.key)
-            .cloned()
             .ok_or(TransferError::ForeignRecord { key: chunk.key })?;
-        if chain.accept(chunk)? == ChunkVerdict::Duplicate {
+        if chain.check(chunk)? == ChunkVerdict::Duplicate {
             return Ok(ChunkVerdict::Duplicate);
         }
         let mut start = 0;
@@ -218,9 +233,44 @@ impl<'l, 'c> Importer<'l, 'c> {
             self.append(chunk.key, &chunk.messages[start..end]).await?;
             start = end;
         }
-        let _: Option<ChunkChain> = self.chains.insert(chunk.key, chain);
-        self.save_progress()?;
+        let entry = ProgressEntry {
+            version: PROGRESS_VERSION,
+            manifest: self.manifest.digest,
+            stream: chunk.key.stream.0,
+            topic: chunk.key.topic.0,
+            partition: chunk.key.partition.0,
+            ordinal: chunk.ordinal,
+            first: chunk.interval.first.0,
+            next_offset: chunk.interval.next()?.0,
+            chunk: chunk.digest(),
+            payload_bytes: chunk.payload_bytes(),
+        };
+        let path = self.progress_path.clone();
+        tokio::task::spawn_blocking(move || write_progress(&path, &entry))
+            .await
+            .map_err(|error| TransferError::Progress {
+                path: self.progress_path.clone(),
+                source: std::io::Error::other(error),
+            })??;
+        entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)?;
         Ok(ChunkVerdict::Appended)
+    }
+
+    pub(crate) async fn copy_partition(
+        &mut self,
+        source: &ClusterLink<'_>,
+        key: PartitionKey,
+        retained: RetainedRange,
+    ) -> Result<(), TransferError> {
+        let chain = self
+            .chains
+            .get(&key)
+            .ok_or(TransferError::ForeignRecord { key })?;
+        let mut export = PartitionExport::resume(source, self.manifest, chain, retained)?;
+        while let Some(chunk) = export.next_chunk().await? {
+            let _verdict = self.import_chunk(&chunk).await?;
+        }
+        Ok(())
     }
 
     /// Store the offsets of `record` and read them back. A record with
@@ -305,7 +355,7 @@ impl<'l, 'c> Importer<'l, 'c> {
         }
     }
 
-    /// Transfer the sealed suffix and offset tables, preserving the original chunk boundaries on resume.
+    /// Transfer the sealed suffix and offset tables, resuming after each partition's last durable chunk.
     ///
     /// # Errors
     /// Returns the first read, write or chain error.
@@ -322,25 +372,18 @@ impl<'l, 'c> Importer<'l, 'c> {
         let mut totals = FinalTotals::default();
         for descriptor in &sealed.partitions {
             let key = descriptor.key;
-            let mut export = PartitionExport::new(source, self.manifest, key)?;
-            for suffix in [false, true] {
-                if suffix {
-                    export.extend_to(descriptor.retained)?;
-                }
-                while let Some(chunk) = export.next_chunk().await? {
-                    let _: ChunkVerdict = self.import_chunk(&chunk).await?;
-                    totals.payload_bytes =
-                        totals.payload_bytes.saturating_add(chunk.payload_bytes());
-                    totals.messages = totals.messages.saturating_add(chunk.interval.len());
-                    totals.chunks += 1;
-                }
-            }
+            self.copy_partition(source, key, descriptor.retained)
+                .await?;
             let offsets = export_offsets(source, self.manifest, key).await?;
             self.import_offsets(&offsets).await?;
             let chain = self
                 .chains
                 .get(&key)
                 .ok_or(TransferError::ForeignRecord { key })?;
+            let (messages, payload_bytes) = chain.appended();
+            totals.chunks = totals.chunks.saturating_add(chain.next_ordinal());
+            totals.messages = totals.messages.saturating_add(messages);
+            totals.payload_bytes = totals.payload_bytes.saturating_add(payload_bytes);
             let entry = FinalPartition {
                 key,
                 retained: descriptor.retained,
@@ -463,25 +506,6 @@ impl<'l, 'c> Importer<'l, 'c> {
         }
         Ok(())
     }
-
-    fn save_progress(&self) -> Result<(), TransferError> {
-        let progress = ProgressFile {
-            manifest: self.manifest.digest.0,
-            partitions: self
-                .chains
-                .iter()
-                .filter(|(_, chain)| chain.next_ordinal() > 0)
-                .map(|(key, chain)| PartitionProgress {
-                    stream: key.stream.0,
-                    topic: key.topic.0,
-                    partition: key.partition.0,
-                    next_offset: chain.next_offset().0,
-                    chunks: chain.accepted().iter().map(|digest| digest.0).collect(),
-                })
-                .collect(),
-        };
-        write_progress(&self.progress_path, &progress)
-    }
 }
 
 impl From<&ChunkMessage> for WireImportedMessage {
@@ -491,8 +515,8 @@ impl From<&ChunkMessage> for WireImportedMessage {
             id: message.id,
             timestamp: message.timestamp,
             origin_timestamp: message.origin_timestamp,
-            user_headers: message.user_headers.clone().into(),
-            payload: message.payload.clone().into(),
+            user_headers: message.user_headers.clone(),
+            payload: message.payload.clone(),
         }
     }
 }
@@ -563,45 +587,68 @@ fn request_end(messages: &[ChunkMessage], start: usize) -> usize {
     end
 }
 
-fn read_progress(path: &Path) -> Result<Option<ProgressFile>, TransferError> {
+fn read_progress(
+    path: &Path,
+    manifest: Digest,
+    chains: &mut BTreeMap<PartitionKey, ChunkChain>,
+) -> Result<(), TransferError> {
+    let failed = |source| TransferError::Progress {
+        path: path.to_owned(),
+        source,
+    };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(TransferError::Progress {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|source| TransferError::ProgressFormat {
-            path: path.to_path_buf(),
-            source,
-        })
+    let frames = scan_frames(&bytes);
+    if frames.damaged.is_some() {
+        return Err(TransferError::CorruptProgress {
+            path: path.to_owned(),
+        });
+    }
+    for payload in frames.payloads {
+        let entry: ProgressEntry =
+            serde_json::from_slice(payload).map_err(|source| TransferError::ProgressFormat {
+                path: path.to_owned(),
+                source,
+            })?;
+        entry.apply(manifest, chains, path)?;
+    }
+    if frames.valid_bytes < bytes.len() {
+        let file = File::options().write(true).open(path).map_err(failed)?;
+        file.set_len(frames.valid_bytes as u64).map_err(failed)?;
+        file.sync_all().map_err(failed)?;
+    }
+    Ok(())
 }
 
-/// Replace the progress file through a synced temporary file and a rename.
-fn write_progress(path: &Path, progress: &ProgressFile) -> Result<(), TransferError> {
+fn write_progress(path: &Path, entry: &ProgressEntry) -> Result<(), TransferError> {
     let failed = |source| TransferError::Progress {
-        path: path.to_path_buf(),
+        path: path.to_owned(),
         source,
     };
-    let bytes = serde_json::to_vec(progress).map_err(|source| TransferError::ProgressFormat {
-        path: path.to_path_buf(),
+    let bytes = serde_json::to_vec(entry).map_err(|source| TransferError::ProgressFormat {
+        path: path.to_owned(),
         source,
     })?;
-    let temporary = path.with_extension("tmp");
-    let mut file = File::create(&temporary).map_err(failed)?;
-    file.write_all(&bytes).map_err(failed)?;
-    file.sync_all().map_err(failed)?;
-    fs::rename(&temporary, path).map_err(failed)?;
-    if let Some(directory) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        File::open(directory)
+    let frame = encode_frame(&bytes).map_err(|_| TransferError::CorruptProgress {
+        path: path.to_owned(),
+    })?;
+    let mut file = File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(failed)?;
+    let first = file.metadata().map_err(failed)?.len() == 0;
+    file.write_all(&frame).map_err(failed)?;
+    file.sync_data().map_err(failed)?;
+    if first {
+        let parent = path
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(failed)?;
     }

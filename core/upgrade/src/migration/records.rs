@@ -27,7 +27,12 @@
 
 use crate::ids::{ClusterLifetime, Digest, MessageOffset, PlanGeneration};
 use crate::migration::canonical::{Decoder, Encoder};
-use iggy_binary_protocol::namespace::{MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
+use bytes::Bytes;
+pub use iggy::prelude::MigrationId;
+use iggy::prelude::{MigrationDigest, MigrationOpening};
+use iggy_binary_protocol::namespace::{
+    MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS, PARTITION_SHIFT, STREAM_SHIFT, TOPIC_SHIFT,
+};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -51,12 +56,13 @@ pub const MAX_CATALOG_USERS: usize = 65_536;
 pub const MAX_PERMISSIONS_BYTES: usize = 1 << 20;
 /// The most messages of one chunk.
 pub const MAX_CHUNK_MESSAGES: usize = 65_536;
+// These bounds are fixed by transfer schema 1. A later SDK limit cannot change a record already on disk.
 /// The longest payload of one message.
 pub const MAX_PAYLOAD_BYTES: usize = 64_000_000;
 /// The longest user headers of one message.
 pub const MAX_USER_HEADERS_BYTES: usize = 100_000;
 /// The most stored offsets of one partition, per consumer kind.
-pub const MAX_OFFSET_ENTRIES: usize = 1 << 20;
+pub const MAX_OFFSET_ENTRIES: usize = 65_536;
 /// The longest encoded record.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 /// The highest consumer group counter a client can still address: group ids
@@ -77,10 +83,6 @@ const FINAL_PARTITION_MIN_SIZE: usize = 12 + 1 + 8 + 32 + 32;
 /// A version of the transfer encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemaVersion(pub u16);
-
-/// The non-reusable identifier of one migration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MigrationId(pub u128);
 
 /// A stream id, kept across the transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -351,9 +353,9 @@ pub struct ChunkMessage {
     /// When the producer created it, in microseconds.
     pub origin_timestamp: u64,
     /// The encoded user headers, empty for none.
-    pub user_headers: Vec<u8>,
+    pub user_headers: Bytes,
     /// The payload.
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 /// Contiguous messages of one partition, chained to the chunk before.
@@ -1221,7 +1223,7 @@ impl MessageChunk {
             content,
             messages,
         };
-        chunk.validate()?;
+        chunk.validate_layout()?;
         Ok(chunk)
     }
 
@@ -1255,6 +1257,14 @@ impl MessageChunk {
     /// # Errors
     /// The first violation found.
     pub fn validate(&self) -> Result<(), RecordError> {
+        self.validate_layout()?;
+        if content_digest(&self.messages) != self.content {
+            return Err(RecordError::DigestMismatch { record: "chunk" });
+        }
+        Ok(())
+    }
+
+    fn validate_layout(&self) -> Result<(), RecordError> {
         check_cap("chunk messages", self.messages.len(), MAX_CHUNK_MESSAGES)?;
         let interval = OffsetInterval::new(self.interval.first, self.interval.last)?;
         let contiguous = interval.len() == self.messages.len() as u64
@@ -1276,9 +1286,6 @@ impl MessageChunk {
                 message.user_headers.len(),
                 MAX_USER_HEADERS_BYTES,
             )?;
-        }
-        if content_digest(&self.messages) != self.content {
-            return Err(RecordError::DigestMismatch { record: "chunk" });
         }
         Ok(())
     }
@@ -1320,8 +1327,8 @@ impl MessageChunk {
                 id: decoder.u128()?,
                 timestamp: decoder.u64()?,
                 origin_timestamp: decoder.u64()?,
-                user_headers: decoder.blob("user headers", MAX_USER_HEADERS_BYTES)?,
-                payload: decoder.blob("payload", MAX_PAYLOAD_BYTES)?,
+                user_headers: decoder.blob("user headers", MAX_USER_HEADERS_BYTES)?.into(),
+                payload: decoder.blob("payload", MAX_PAYLOAD_BYTES)?.into(),
             });
         }
         decoder.finish()?;
@@ -1417,6 +1424,22 @@ impl OffsetsRecord {
 }
 
 impl FinalManifest {
+    /// Digest of the exclusive partition ends signed by the supervisor.
+    ///
+    /// # Errors
+    /// Returns [`RecordError::OffsetOverflow`] when an end cannot be represented.
+    pub fn fence_root(&self) -> Result<MigrationDigest, RecordError> {
+        let mut ends = Vec::with_capacity(self.partitions.len());
+        for entry in &self.partitions {
+            let key = entry.key;
+            let namespace = u64::from(key.stream.0) << STREAM_SHIFT
+                | u64::from(key.topic.0) << TOPIC_SHIFT
+                | u64::from(key.partition.0) << PARTITION_SHIFT;
+            ends.push((namespace, entry.retained.next_offset()?.0));
+        }
+        Ok(MigrationOpening::fence_root(ends))
+    }
+
     /// A final manifest of `partitions` with its digest.
     #[must_use]
     pub fn new(
@@ -1651,6 +1674,18 @@ impl ChunkChain {
     /// [`RecordError::ChainBroken`], [`RecordError::Overlap`],
     /// [`RecordError::Gap`] and what [`MessageChunk::validate`] refuses.
     pub fn accept(&mut self, chunk: &MessageChunk) -> Result<ChunkVerdict, RecordError> {
+        let verdict = self.check(chunk)?;
+        if verdict == ChunkVerdict::Appended {
+            self.advance(
+                chunk.interval.next()?,
+                chunk.digest(),
+                chunk.payload_bytes(),
+            );
+        }
+        Ok(verdict)
+    }
+
+    pub(super) fn check(&self, chunk: &MessageChunk) -> Result<ChunkVerdict, RecordError> {
         if chunk.manifest != self.manifest {
             return Err(RecordError::ForeignManifest);
         }
@@ -1703,11 +1738,22 @@ impl ChunkChain {
             }
             std::cmp::Ordering::Equal => {}
         }
-        self.next_offset = chunk.interval.next()?;
-        self.accepted.push(chunk.digest());
-        self.messages = self.messages.saturating_add(chunk.interval.len());
-        self.payload_bytes = self.payload_bytes.saturating_add(chunk.payload_bytes());
+        let _next = chunk.interval.next()?;
         Ok(ChunkVerdict::Appended)
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        next_offset: MessageOffset,
+        digest: Digest,
+        payload_bytes: u64,
+    ) {
+        self.messages = self
+            .messages
+            .saturating_add(next_offset.0 - self.next_offset.0);
+        self.next_offset = next_offset;
+        self.accepted.push(digest);
+        self.payload_bytes = self.payload_bytes.saturating_add(payload_bytes);
     }
 
     /// Check the chain ends where `entry` says the partition ended.
@@ -1813,9 +1859,34 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> Digest {
 }
 
 fn content_digest(messages: &[ChunkMessage]) -> Digest {
-    let mut encoder = Encoder::new();
-    encode_messages(&mut encoder, messages);
-    domain_digest(CONTENT_DOMAIN, &encoder.into_bytes())
+    let mut hasher = blake3::Hasher::new();
+    let _: &mut blake3::Hasher = hasher
+        .update(&(CONTENT_DOMAIN.len() as u64).to_le_bytes())
+        .update(CONTENT_DOMAIN)
+        .update(
+            &u32::try_from(messages.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+    for message in messages {
+        message.hash_into(&mut hasher);
+    }
+    Digest(*hasher.finalize().as_bytes())
+}
+
+impl ChunkMessage {
+    pub(super) fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let _: &mut blake3::Hasher = hasher
+            .update(&self.offset.0.to_le_bytes())
+            .update(&self.id.to_le_bytes())
+            .update(&self.timestamp.to_le_bytes())
+            .update(&self.origin_timestamp.to_le_bytes());
+        for value in [&self.user_headers, &self.payload] {
+            let _: &mut blake3::Hasher = hasher
+                .update(&u32::try_from(value.len()).unwrap_or(u32::MAX).to_le_bytes())
+                .update(value);
+        }
+    }
 }
 
 fn encode_messages(encoder: &mut Encoder, messages: &[ChunkMessage]) {
@@ -1833,7 +1904,7 @@ fn encode_messages(encoder: &mut Encoder, messages: &[ChunkMessage]) {
 fn encode_identity(encoder: &mut Encoder, identity: &TransferIdentity) {
     encoder.u128(identity.source_cluster.0);
     encoder.u128(identity.target_cluster.0);
-    encoder.u128(identity.migration.0);
+    encoder.u128(u128::from(identity.migration));
     encoder.u64(identity.generation.0);
     encoder.u16(identity.schema.0);
     encoder.u64(identity.features.bits());
@@ -1843,7 +1914,9 @@ fn decode_identity(decoder: &mut Decoder<'_>) -> Result<TransferIdentity, Record
     Ok(TransferIdentity {
         source_cluster: ClusterLifetime(decoder.u128()?),
         target_cluster: ClusterLifetime(decoder.u128()?),
-        migration: MigrationId(decoder.u128()?),
+        migration: MigrationId::try_from(decoder.u128()?).map_err(|_| RecordError::Empty {
+            field: "migration id",
+        })?,
         generation: PlanGeneration(decoder.u64()?),
         schema: SchemaVersion(decoder.u16()?).check()?,
         features: FeatureSet::from_bits(decoder.u64()?)?,

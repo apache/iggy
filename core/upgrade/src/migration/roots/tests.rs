@@ -43,9 +43,11 @@ fn given_users_under_other_source_ids_when_building_roots_should_match() {
 fn given_one_changed_field_when_building_roots_should_differ() {
     let root = State::new().root();
     let changes: [Change; 10] = [
-        ("payload", |state| state.messages[1].payload[0] ^= 1),
+        ("payload", |state| {
+            state.messages[1].payload = vec![0, 2, 3].into();
+        }),
         ("user headers", |state| {
-            state.messages[0].user_headers.push(9);
+            state.messages[0].user_headers = vec![9].into();
         }),
         ("timestamp", |state| state.messages[2].timestamp += 1),
         ("origin timestamp", |state| {
@@ -181,8 +183,8 @@ impl State {
                     id: u128::from(offset),
                     timestamp: 1_000 + offset,
                     origin_timestamp: 500,
-                    user_headers: Vec::new(),
-                    payload: vec![1, 2, 3],
+                    user_headers: bytes::Bytes::new(),
+                    payload: vec![1, 2, 3].into(),
                 })
                 .collect(),
             consumers: vec![ConsumerOffset {

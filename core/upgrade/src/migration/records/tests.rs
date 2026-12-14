@@ -203,7 +203,7 @@ fn given_a_chain_when_a_chunk_overlaps_skips_or_conflicts_should_refuse_it() {
     let overlap = chunk(&manifest, partition, 1, first.digest(), 42, 2);
     let gap = chunk(&manifest, partition, 1, first.digest(), 44, 2);
     let mut conflicting = chunk(&manifest, partition, 0, first.previous, 40, 3);
-    conflicting.messages[1].payload = b"changed".to_vec();
+    conflicting.messages[1].payload = Bytes::from_static(b"changed");
     conflicting.content = content_digest(&conflicting.messages);
     let skipped = chunk(&manifest, partition, 2, first.digest(), 43, 1);
     let broken = chunk(&manifest, partition, 1, Digest([7; 32]), 43, 1);
@@ -454,7 +454,7 @@ fn identity() -> TransferIdentity {
     TransferIdentity {
         source_cluster: ClusterLifetime(11),
         target_cluster: ClusterLifetime(22),
-        migration: MigrationId(3),
+        migration: MigrationId::try_from(3).expect("id"),
         generation: PlanGeneration(1),
         schema: SCHEMA_VERSION,
         features: FeatureSet::FIRST_PROFILE,
@@ -579,8 +579,9 @@ fn messages(first: u64, count: u64) -> Vec<ChunkMessage> {
                 vec![1, 2, 3]
             } else {
                 Vec::new()
-            },
-            payload: b"payload".to_vec(),
+            }
+            .into(),
+            payload: Bytes::from_static(b"payload"),
         })
         .collect()
 }
