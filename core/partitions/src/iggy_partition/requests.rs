@@ -506,7 +506,7 @@ where
             Some("send does not carry what the partition's segments hold")
         } else if self.peer_log.is_some() && sends {
             Some("send to a partition that follows another cluster's log")
-        } else if sends && !self.holds_batches_from(linked) {
+        } else if sends && ((!linked && self.imports_open()) || !self.holds_batches_from(linked)) {
             Some("send does not come from where the partition's log does")
         } else {
             None

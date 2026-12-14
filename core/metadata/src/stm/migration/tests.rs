@@ -799,6 +799,7 @@ fn opening(operation_id: u64, evidence: MigrationDigest) -> MigrationOpening {
         manifest: [4; MIGRATION_DIGEST_SIZE].into(),
         operation_id,
         target_root: [8; MIGRATION_DIGEST_SIZE].into(),
+        fence_root: MigrationOpening::fence_root([]),
         evidence: evidence.into(),
     }
 }

@@ -297,6 +297,8 @@ fn reported_candidate() -> ReportedIdentity {
         client_table_magic: candidate.client_table_magic,
         state_manifest_magic: candidate.state_manifest_magic,
         transfer: candidate.exporter && candidate.importer,
+        exporter: Some(candidate.exporter),
+        importer: Some(candidate.importer),
     }
 }
 

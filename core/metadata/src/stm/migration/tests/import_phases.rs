@@ -25,9 +25,14 @@ const NEXT_OFFSET: u64 = 12;
 fn given_a_fenced_import_when_opening_with_unverified_evidence_should_remain_closed() {
     let (mut inner, op, import) = closed_import();
     let op = prepare_and_fence(&mut inner, import, op);
-    let statement = opening(import, EVIDENCE);
+    let statement = signed_statement(&inner, import, EVIDENCE);
     for signature in [
         statement.sign(&[99; 32]),
+        MigrationOpening {
+            fence_root: MigrationOpening::fence_root([]),
+            ..statement
+        }
+        .sign(&SIGNING_SEED),
         MigrationOpening {
             manifest: [7; 32].into(),
             ..statement
@@ -99,7 +104,7 @@ fn given_a_closed_import_when_root_creates_a_stream_outside_import_catalog_shoul
     let refused = mux
         .gated_update(prepare(op + 1, Operation::CreateStream, &body))
         .expect("apply an ordinary create");
-    assert_eq!(refused.code, IggyError::ClusterOperationActive.as_code());
+    assert_eq!(refused.code, IggyError::ClusterImportClosed.as_code());
 }
 
 #[test]
@@ -415,6 +420,21 @@ fn prepare_request(
     )
 }
 
+fn signed_statement(
+    inner: &StreamsInner,
+    import: u64,
+    evidence: MigrationDigest,
+) -> MigrationOpening {
+    MigrationOpening {
+        fence_root: MigrationOpening::fence_root(
+            import_groups(inner, import)
+                .keys()
+                .map(|key| (key.namespace, NEXT_OFFSET)),
+        ),
+        ..opening(import, evidence)
+    }
+}
+
 fn open_request(
     inner: &StreamsInner,
     request_id: u128,
@@ -427,7 +447,10 @@ fn open_request(
         WireClusterAction::OpenImport {
             operation_id: import,
             evidence,
-            signature: signed_opening(import, evidence),
+            signature: signed_statement(inner, import, evidence)
+                .sign(&SIGNING_SEED)
+                .expect("signature")
+                .into(),
         },
     )
 }

@@ -332,6 +332,9 @@ export const translateErrorCode = (code: number): string => {
     case '15054': return "Release activation source level differs from the active cluster level";
     case '15055': return "Release activation cancellation closed when dispatch was authorized";
     case '15056': return "No node claims the store root required for release activation";
+    case '15057': return "This cluster completed a migration. Connect to the destination cluster";
+    case '15058': return "This cluster is closed for import";
+    case '15059': return "Migration cannot preserve this cluster's idempotent producer state";
     case '15060': return "Migration attestation does not match the requested operation or challenge";
 
     default: return 'error';

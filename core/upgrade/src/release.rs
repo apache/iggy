@@ -288,6 +288,12 @@ pub struct ReportedIdentity {
     /// Whether the build exports and imports online transfers. Older builds omit it.
     #[serde(default)]
     pub transfer: bool,
+    /// Explicit source capability when reported separately.
+    #[serde(default)]
+    pub exporter: Option<bool>,
+    /// Explicit destination capability when reported separately.
+    #[serde(default)]
+    pub importer: Option<bool>,
 }
 
 /// Why a server's build identity cannot be used.
@@ -345,8 +351,8 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
             client_table_magic: reported.client_table_magic,
             state_manifest_magic: reported.state_manifest_magic,
             activation_level: ActivationLevel(reported.activation_level),
-            exporter: reported.transfer,
-            importer: reported.transfer,
+            exporter: reported.exporter.unwrap_or(reported.transfer),
+            importer: reported.importer.unwrap_or(reported.transfer),
         })
     }
 }
@@ -354,6 +360,15 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {
+        let line = r#"{"format":1,"server":"0.10.1-edge.5","replica_wire_revision":18,"protocol_minimum":12291,"protocol_maximum":12294,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":false}"#;
+        let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
+        let identity = ReleaseIdentity::try_from(reported).expect("identity");
+        assert!(identity.exporter);
+        assert!(!identity.importer);
+    }
 
     #[test]
     fn given_an_unknown_format_when_fields_changed_should_report_the_unsupported_version_first() {
@@ -513,6 +528,8 @@ mod tests {
             client_table_magic: String::new(),
             state_manifest_magic: String::new(),
             transfer: false,
+            exporter: None,
+            importer: None,
         };
 
         assert!(ReleaseIdentity::try_from(reported).is_err());

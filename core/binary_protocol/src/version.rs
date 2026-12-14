@@ -246,7 +246,15 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// so journal replay reproduces the original reply. Older entries omit the count
 /// and replay with zero. Older builds reject the new section as an empty member list.
 ///
-/// Revision 18 adds cross-cluster migration. `ManageCluster` action kinds 19 through 24 begin, seal and decide an export and begin, prepare and open an import. Transition kinds 30 and 31 record durable partition seal and unseal receipts. Partition command kinds 13 and 14 belong to machine 7, which seals a partition for one migration generation. Metadata holding migration state uses snapshot format 27, and a partition checkpoint with a sealed or floored machine 7 carries its part. Revision 17 cannot decode the new kinds and refuses the snapshot, so revisions 17 and 18 refuse links in both directions.
+/// Revision 18 runs migration actions 19 through 25, including `ImportCatalog`,
+/// and serves `AttestMigration` (703) and `ImportPartition` (704). Revision 17
+/// builds with client protocol 0.12.6 can decode these client requests but
+/// cannot apply the replica transitions 30 and 31 or the new partition commands.
+/// Machine 7 seals and unseals with commands 13 and 14. Machine 8 fences imports
+/// with command 15. Imported logs accept linked batches before the fence and
+/// client batches afterwards. Partition checkpoints preserve both machines.
+/// Migration records require metadata snapshot format 27. Revisions 17 and
+/// 18 refuse replica links in both directions.
 pub const REPLICA_WIRE_REVISION: u32 = 18;
 
 /// The highest mutually supported client version with epoch routing when available.

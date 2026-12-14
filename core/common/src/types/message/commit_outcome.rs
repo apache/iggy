@@ -37,6 +37,8 @@ impl CommitErrorScope {
                 error,
                 IggyError::FeatureUnavailable
                     | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
                     | IggyError::InvalidIdentifier
                     | IggyError::TransientNotAccepted
                     | IggyError::HistoryUnavailable
@@ -119,6 +121,8 @@ mod tests {
         for error in [
             IggyError::FeatureUnavailable,
             IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
             IggyError::DeferredPollCapacityExceeded,
             IggyError::InvalidOffset(0),
         ] {

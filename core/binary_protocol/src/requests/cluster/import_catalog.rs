@@ -29,7 +29,7 @@ use bytes::{BufMut, BytesMut};
 /// The most consumer groups one step installs.
 pub const MAX_IMPORTED_CONSUMER_GROUPS: usize = 4096;
 /// The most users one step installs.
-pub const MAX_IMPORTED_USERS: usize = 1024;
+pub const MAX_IMPORTED_USERS: usize = 2;
 
 const HEAD_SIZE: usize = 8 + 8 + 1;
 const STREAM_KIND: u8 = 1;

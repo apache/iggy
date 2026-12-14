@@ -334,7 +334,8 @@ const fn import_topic(resolved: &ManageClusterResolvedRequest) -> Option<&WireIm
 impl From<ImportRefusal> for ManageClusterResult {
     fn from(refusal: ImportRefusal) -> Self {
         match refusal {
-            ImportRefusal::NotRoot | ImportRefusal::NotImporting => Self::OperationNotFound,
+            ImportRefusal::NotRoot => Self::Unauthorized,
+            ImportRefusal::NotImporting => Self::OperationNotFound,
             ImportRefusal::Occupied
             | ImportRefusal::DuplicateName
             | ImportRefusal::GroupsDiffer => Self::RequestMismatch,

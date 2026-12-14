@@ -536,7 +536,7 @@ where
         self.consumer_group_owners = consumer_group_owners;
         self.history_transition = history_transition;
         self.owner_retirement = owner_retirement;
-        self.producers = producers;
+        self.install_producers(producers);
         if let Some(capacity) = retry_capacity {
             self.dedup
                 .install_watermarks(capacity, retry_protection)
@@ -940,14 +940,6 @@ where
             .get(std::mem::size_of::<RoutedRequestHeader>()..message.header().size as usize)?;
         let stored = stored_header(body).ok()?;
         let count = stored.message_count;
-        // An imported batch keeps the source's offsets, which can start above the frontier.
-        if iggy_binary_protocol::linked::linked_start(body).is_some() {
-            return Some(
-                stored
-                    .base_offset
-                    .saturating_add(u64::from(count).saturating_sub(1)),
-            );
-        }
         // The batch's LAST offset, not one past it: the claim adds the exclusive
         // successor and the lease itself, so a ceiling one too high wastes an
         // offset on every claim and overstates what a crash can lose.
@@ -958,12 +950,7 @@ where
         // saturated ceiling reaches the fence instead and comes back as a
         // retryable transient.
         let last = u64::from(count).saturating_sub(1);
-        let mint = self.mint_frontier();
-        Some(
-            self.import_fence_resumes_at(mint)
-                .unwrap_or(mint)
-                .saturating_add(last),
-        )
+        Some(self.mint_frontier().saturating_add(last))
     }
 
     /// Reserve a single-replica offset range before CREATE publishes the partition.

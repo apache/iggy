@@ -483,7 +483,9 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
 ) -> Result<(), PartitionRecoveryError> {
     // Its counters skipped the WAL replay, and its stored offsets guard the
     // install. See `clamp_consumer_offsets`.
-    if partition.requires_state_transfer() {
+    // A closed import can already hold positions from an empty retained log.
+    // The durable fence establishes their exclusive end before clients resume.
+    if partition.requires_state_transfer() || partition.imports_open() {
         return Ok(());
     }
     // The bound is the offset space this replica could have MINTED, not the data
@@ -496,7 +498,11 @@ async fn clamp_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     // which is the silent re-read the reservation exists to prevent.
     // Both frontiers are one past an offset and read 0 while the partition has
     // minted nothing, which leaves no valid stored offset, 0 included.
-    let offset_frontier = partition.offset_frontier();
+    let offset_frontier = partition.offset_frontier().max(
+        partition
+            .import_fence()
+            .map_or(0, |fence| fence.target.next_offset),
+    );
     let offset_space_end = offset_frontier.max(partition.mint_frontier());
     // The target is the committed frontier, which boot restores at the WAL
     // checkpoint, not the replayed tail above it: a view change can still cut

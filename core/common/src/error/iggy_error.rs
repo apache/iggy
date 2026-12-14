@@ -1338,6 +1338,15 @@ pub enum IggyError {
     /// The frozen inventory requires a store root for which no node holds a claim.
     #[error("No node claims the store root required for release activation")]
     ClusterStoreAuthorityUnknown = 15056,
+    /// The source granted write authority to the destination cluster.
+    #[error("This cluster completed a migration. Connect to the destination cluster")]
+    ClusterMigrated = 15057,
+    /// An import must open before the destination accepts application traffic.
+    #[error("This cluster is closed for import")]
+    ClusterImportClosed = 15058,
+    /// Producer deduplication state cannot be transferred to another cluster.
+    #[error("Migration cannot preserve this cluster's idempotent producer state")]
+    ClusterMigrationProducerState = 15059,
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,

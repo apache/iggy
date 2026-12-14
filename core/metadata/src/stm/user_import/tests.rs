@@ -224,7 +224,11 @@ fn given_no_closed_import_when_a_users_step_commits_should_refuse_it() {
 
         assert_eq!(
             reply.code,
-            u32::from(ManageClusterResult::OperationNotFound)
+            u32::from(if user_id == DEFAULT_ROOT_USER_ID {
+                ManageClusterResult::OperationNotFound
+            } else {
+                ManageClusterResult::Unauthorized
+            })
         );
     }
     assert!(

@@ -98,11 +98,13 @@ where
     {
         return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
     }
-    if mux
-        .streams()
-        .read(|state| state.cluster.migration.refuses(prepare.header().operation))
-    {
-        return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
+    if let Some(error) = mux.streams().read(|state| {
+        let migration = &state.cluster.migration;
+        migration
+            .refuses(prepare.header().operation)
+            .then(|| migration.refusal())
+    }) {
+        return Ok(ApplyReply::err(error.as_code()));
     }
     if let Some(result) = apply_user_import(&prepare, mux.users(), mux.streams()) {
         return result;

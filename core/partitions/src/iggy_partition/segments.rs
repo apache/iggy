@@ -505,7 +505,11 @@ where
         // truncation. A replica that expired segments by itself could drop
         // one that was never uploaded. The origin's manifests alone trim the
         // log of a partition that follows another cluster's.
-        if self.is_tiered() || self.peer_log.is_some() {
+        if self.is_tiered()
+            || self.peer_log.is_some()
+            || self.migration_seal().is_some()
+            || self.imports_open()
+        {
             return SegmentRemoval::default();
         }
         // Its segments hold placed batches, whose size and age say nothing

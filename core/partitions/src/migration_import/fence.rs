@@ -23,7 +23,7 @@ use crate::state_machine::{
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::linked::{self, LinkedStart};
-use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -239,7 +239,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// lands before it.
     #[must_use]
     pub fn import_fenced(&self) -> bool {
-        self.import_fence().is_some() || self.import_fence_in_flight()
+        self.import_fence().is_some() || self.command_in_flight(MIGRATION_IMPORT_FENCE)
     }
 
     /// Why the primary refuses a fence command, if it does.
@@ -280,9 +280,14 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         {
             return Some("migration import fence does not cover the stored offsets");
         }
-        let additional = STATE_BYTES + size_of::<u16>() + size_of::<u32>();
-        (self.state_machines.snapshot_size() + additional > SNAPSHOT_BYTES_MAX)
+        (!self.import_fence_checkpoint_fits())
             .then_some("migration import fence does not fit its checkpoint")
+    }
+
+    pub(crate) fn import_fence_checkpoint_fits(&self) -> bool {
+        let additional = STATE_BYTES + size_of::<u16>() + size_of::<u32>();
+        self.import_fence().is_some()
+            || self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
     }
 
     pub(crate) fn request_import_fence_checkpoint(&self) {
@@ -300,28 +305,6 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         self.import_fence()
             .map(|fenced| fenced.target.next_offset)
             .filter(|&resumes_at| resumes_at > next_offset)
-    }
-
-    fn import_fence_in_flight(&self) -> bool {
-        let is_fence = |body: &[u8]| {
-            MachineCommand::decode(body).is_ok_and(|command| command.kind == MIGRATION_IMPORT_FENCE)
-        };
-        let consensus = self.consensus();
-        let journal = &self.log.journal().inner;
-        journal
-            .command_ops_in(consensus.commit_min().saturating_add(1)..)
-            .into_iter()
-            .any(|op| {
-                journal.repair_entry(op).is_some_and(|prepare| {
-                    prepare.as_slice().get(HEADER_SIZE..).is_some_and(is_fence)
-                })
-            })
-            || consensus.with_pipeline(|pipeline| {
-                pipeline.pending_requests().any(|request| {
-                    request.message.header().operation == Operation::StateMachineCommand
-                        && is_fence(request.message.body())
-                })
-            })
     }
 
     fn import_fence_machine(&self) -> Option<&ImportFence> {

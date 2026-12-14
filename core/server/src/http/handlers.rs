@@ -1589,7 +1589,9 @@ fn resolve_http_poll(
         Err(
             error @ (IggyError::PartitionNotFound(..)
             | IggyError::FeatureUnavailable
-            | IggyError::ClusterOperationActive),
+            | IggyError::ClusterOperationActive
+            | IggyError::ClusterMigrated
+            | IggyError::ClusterImportClosed),
         ) => Err(ReadError::Rejected(error)),
         // The remaining resolver failures are STM lookups that came up
         // empty (unknown stream, topic, or consumer group), so they render

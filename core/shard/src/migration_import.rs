@@ -28,8 +28,8 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::migration_import::{
-    ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, place_import,
-    stored_batches,
+    ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, import_batches,
+    place_import,
 };
 use partitions::{IggyPartition, LinkedGap, linked_request};
 use server_common::Message;
@@ -284,13 +284,13 @@ where
                 )));
             }
         };
-        let Ok(batches) = stored_batches(namespace, messages) else {
+        let Ok(mut batches) = import_batches(namespace, messages) else {
             return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
         };
         let metadata_op = self.plane.metadata().applied_frontier().get();
-        let mut proposed = Vec::with_capacity(batches.len());
+        let mut proposed = Vec::new();
         let mut start = 0usize;
-        for (index, batch) in batches.iter().enumerate() {
+        loop {
             let takes = self
                 .plane
                 .partitions()
@@ -299,15 +299,21 @@ where
             if !takes {
                 break;
             }
-            let Some(count) = batch_message_count(batch) else {
+            let Some(batch) = batches.next() else {
                 break;
             };
-            let Ok(request) = linked_request(namespace, created_revision, metadata_op, batch)
+            let Ok(batch) = batch else {
+                return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
+            };
+            let Some(count) = batch_message_count(&batch) else {
+                break;
+            };
+            let Ok(request) = linked_request(namespace, created_revision, metadata_op, &batch)
             else {
                 break;
             };
             let (sender, reply) = consensus::oneshot_channel();
-            let batch_gap = if index == 0 { gap } else { LinkedGap::Refuse };
+            let batch_gap = if start == 0 { gap } else { LinkedGap::Refuse };
             if self
                 .plane
                 .partitions()

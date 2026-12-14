@@ -333,6 +333,9 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterActivationLevelMismatch = 15054
     case clusterActivationCancellationClosed = 15055
     case clusterStoreAuthorityUnknown = 15056
+    case clusterMigrated = 15057
+    case clusterImportClosed = 15058
+    case clusterMigrationProducerState = 15059
     case clusterAttestationMismatch = 15060
 }
 
@@ -646,6 +649,9 @@ extension IggyErrorCode {
         case .clusterActivationLevelMismatch: "cluster_activation_level_mismatch"
         case .clusterActivationCancellationClosed: "cluster_activation_cancellation_closed"
         case .clusterStoreAuthorityUnknown: "cluster_store_authority_unknown"
+        case .clusterMigrated: "cluster_migrated"
+        case .clusterImportClosed: "cluster_import_closed"
+        case .clusterMigrationProducerState: "cluster_migration_producer_state"
         case .clusterAttestationMismatch: "cluster_attestation_mismatch"
         }
     }

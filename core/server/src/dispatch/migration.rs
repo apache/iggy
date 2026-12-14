@@ -41,7 +41,6 @@ use metadata::stm::migration::{
 use server_common::Message;
 use shard::MetadataSubmit;
 use shard::migration_frame::Attestation;
-use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -58,20 +57,15 @@ static ATTESTATION_KEY: OnceLock<[u8; ATTESTATION_KEY_LEN]> = OnceLock::new();
 #[derive(Debug, Error)]
 pub enum AttestationKeyError {
     /// The key file could not be read.
-    #[error("cannot read the migration attestation key at {path}: {source}")]
+    #[error("cannot read the configured migration attestation key file: {source}")]
     Read {
-        /// The configured path.
-        path: PathBuf,
         /// The read failure.
         #[source]
         source: std::io::Error,
     },
     /// The key file does not hold 64 hex characters.
-    #[error("the migration attestation key at {path} is not 64 hex characters")]
-    Format {
-        /// The configured path.
-        path: PathBuf,
-    },
+    #[error("the migration attestation key file must contain 64 hex characters")]
+    Format,
 }
 
 /// Read the attestation key file named by `config`, once. An empty path
@@ -83,20 +77,14 @@ pub fn init_attestation_key(config: &ClusterMigrationConfig) -> Result<(), Attes
     if config.attestation_key.is_empty() {
         return Ok(());
     }
-    let path = PathBuf::from(&config.attestation_key);
-    let text = std::fs::read_to_string(&path).map_err(|source| AttestationKeyError::Read {
-        path: path.clone(),
-        source,
-    })?;
-    let key = parse_key(text.trim()).ok_or(AttestationKeyError::Format { path })?;
+    let text = std::fs::read_to_string(&config.attestation_key)
+        .map_err(|source| AttestationKeyError::Read { source })?;
+    let key = parse_key(text.trim()).ok_or(AttestationKeyError::Format)?;
     // A later call keeps the key that the first one set.
     let _: Option<()> = ATTESTATION_KEY.set(key).ok();
     Ok(())
 }
 
-/// Answer an `AttestMigration` body from the decision this node applied.
-///
-/// # Errors
 /// This node's attestation. Shard 0 holds the metadata consensus and answers,
 /// another shard asks it under the read budget.
 ///
@@ -281,14 +269,14 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let refused = shard.plane.metadata().mux_stm.streams().read(|state| {
+    shard.plane.metadata().mux_stm.streams().read(|state| {
         let migration = &state.cluster.migration;
-        migration.refuses(operation)
+        (migration.refuses(operation)
             || (migration.exporting()
                 && operation == Operation::SendMessages
-                && carries_producer(body))
-    });
-    refused.then_some(IggyError::ClusterOperationActive)
+                && carries_producer(body)))
+        .then(|| migration.refusal())
+    })
 }
 
 /// Whether a `SendMessages` body carries an idempotent producer batch.

@@ -59,6 +59,10 @@ pub struct BuildIdentity {
     pub state_manifest_magic: String,
     /// Whether this build exports and imports online transfers.
     pub transfer: bool,
+    /// Whether this build can export data to another cluster.
+    pub exporter: bool,
+    /// Whether this build can import another cluster's data.
+    pub importer: bool,
 }
 
 impl BuildIdentity {
@@ -82,6 +86,8 @@ impl BuildIdentity {
             client_table_magic: String::from_utf8_lossy(&CLIENT_TABLE_MAGIC).into_owned(),
             state_manifest_magic: String::from_utf8_lossy(&STATE_MANIFEST_MAGIC).into_owned(),
             transfer: true,
+            exporter: true,
+            importer: true,
         }
     }
 }

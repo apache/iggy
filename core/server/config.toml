@@ -737,9 +737,8 @@ secret = ""
 # Older server binaries reject a TOML config containing this section. Remove
 # it before a rollback to one.
 [cluster.migration]
-# Path of the file holding this node's 32-byte attestation key, read once at
-# boot. The node signs the export decision it applied with it when a verifier
-# asks. Empty (default) leaves the node unable to attest.
+# Path to a file containing 64 hexadecimal characters (32 bytes).
+# Each node reads its own key once at boot. An empty path disables attestation.
 attestation_key = ""
 
 # Shard-0 coordinator placement.

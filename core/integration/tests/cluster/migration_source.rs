@@ -93,6 +93,10 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
     decide(&client, second, grant).await;
     let granted = await_phase(&client, second, ClusterMigrationPhase::Granted).await;
     assert_eq!(granted.target_root, MigrationDigest::from([9; 32]));
+    assert_eq!(
+        try_send(&client, &stream, &topic, 0).await,
+        Err(IggyError::ClusterMigrated)
+    );
 
     let challenge = MigrationDigest::from([3; 32]);
     let mut attestations = Vec::new();
@@ -370,4 +374,50 @@ async fn await_attestation(
             Err(error) => panic!("attestation of migration {operation_id} refused: {error}"),
         }
     }
+}
+
+#[tokio::test]
+async fn given_an_idempotent_producer_when_starting_an_export_should_refuse_and_keep_the_catalog_writable()
+ {
+    let harness = migration_cluster("").await;
+    let primary = usize::from(metadata_primary(&harness, &VOTERS).await);
+    let client = harness
+        .root_client_for_node(primary)
+        .await
+        .expect("primary client");
+    let stream = Identifier::named(STREAM_NAME).expect("stream");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic");
+    let producer = BatchProducer::new(7000, 2, 0).expect("valid producer");
+    let mut messages = vec![IggyMessage::from_str("producer").expect("message")];
+    let _sent = client
+        .send_producer_messages(&stream, &topic, 0, producer, &mut messages)
+        .await
+        .expect("producer committed");
+    let (_, activation) = submit_activation(&client).await;
+    await_operation(&client, activation.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    let revision = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("membership")
+        .revision;
+    let refused = client
+        .begin_migration(&BeginMigration {
+            request_id: ClusterRequestId::generate().expect("request"),
+            expected_revision: revision,
+            migration_id: MigrationId::generate().expect("migration"),
+            generation: 1,
+            target_cluster: ClusterUid::from(TARGET_CLUSTER),
+        })
+        .await;
+    assert_eq!(
+        refused.expect_err("producer state blocks export"),
+        IggyError::ClusterMigrationProducerState
+    );
+    let _created = client
+        .create_stream("after-refusal", &StreamCreateOptions::default())
+        .await
+        .expect("catalog remains writable");
 }

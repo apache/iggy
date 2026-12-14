@@ -17,9 +17,11 @@
 
 use super::*;
 use crate::iggy_partition::tests::{
-    build_segment_record, checksumless_send_request, test_partition_with_replicas,
+    build_segment_record, checksumless_send_request, test_partition_with_pipeline,
+    test_partition_with_replicas,
 };
 use crate::state_machine::tests::{commit_all, head, refusal};
+use consensus::LocalPipeline;
 use iggy_common::IggyError;
 use message_bus::IggyMessageBus;
 
@@ -308,4 +310,28 @@ fn send_request(
 async fn send(partition: &mut IggyPartition<IggyMessageBus>, offset: u64, client: u128) {
     let request = send_request(partition, offset, client);
     Box::pin(partition.on_request(request, None)).await;
+}
+
+#[compio::test]
+async fn given_a_queued_seal_when_a_send_arrives_should_refuse_before_a_prepare_slot_opens() {
+    let mut partition = Box::new(test_partition_with_pipeline(
+        3,
+        LocalPipeline::with_capacities(1, 3),
+    ));
+    partition
+        .register_builtin_state_machines()
+        .expect("register machines");
+    send(&mut partition, 0, 1).await;
+    let target = partition_target(&partition);
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 2)
+        .expect("seal request");
+    Box::pin(partition.on_request(seal, None)).await;
+    assert_eq!(head(&partition), 1);
+    assert!(partition.command_in_flight(MIGRATION_SEAL));
+    let refused = send_request(&partition, 1, 3);
+    assert_eq!(
+        refusal(&mut partition, refused).await,
+        IggyError::ClusterOperationActive.as_code()
+    );
 }

@@ -19,6 +19,7 @@ use super::linked_append::{hand_over, origin_batch};
 use super::peer_log::polled;
 use super::*;
 use crate::migration_import::{ImportFenceTarget, StoredOffsets};
+use crate::partition_storage::clamp_consumer_offsets;
 use crate::{LinkedAppendError, LinkedGap};
 use iggy_common::PollingStrategy;
 
@@ -35,6 +36,9 @@ async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_i
     partition.on_request(offset, Some(sender)).await;
     commit_all(&mut partition).await;
     assert_eq!(answer.await.expect("offset reply").header().status, 0);
+    clamp_consumer_offsets(&partition, partition.namespace())
+        .await
+        .expect("boot clamp");
     assert_eq!(partition.stored_offsets().consumers, vec![(3, 37)]);
     let target = ImportFenceTarget {
         operation_id: 17,
@@ -67,6 +71,9 @@ async fn given_an_emptied_source_when_importing_a_consumers_offset_should_keep_i
         partition.import_fence().expect("fenced").target.next_offset,
         41
     );
+    clamp_consumer_offsets(&partition, partition.namespace())
+        .await
+        .expect("boot clamp");
     assert_eq!(partition.stored_offsets().consumers, vec![(3, 37)]);
 }
 
@@ -140,6 +147,9 @@ async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_an
 async fn given_an_import_partition_when_a_client_sends_after_the_imported_batches_should_store_both_in_offset_order()
  {
     let mut partition = import_partition(test_partition());
+    partition
+        .register_builtin_state_machines()
+        .expect("register fence");
     let imported = [origin_batch(100, 2), origin_batch(102, 1)];
     assert_eq!(
         hand_over(&mut partition, &imported[0], LinkedGap::Continue).await,
@@ -150,6 +160,13 @@ async fn given_an_import_partition_when_a_client_sends_after_the_imported_batche
         Ok(())
     );
 
+    let (denied, result) = consensus::oneshot_channel();
+    partition
+        .on_request(client_send(partition.namespace()), Some(denied))
+        .await;
+    assert_ne!(result.await.unwrap().header().status, 0);
+    commit_all(&mut partition).await;
+    fence_import(&mut partition, 103).await;
     let (sender, sent) = consensus::oneshot_channel();
     partition
         .on_request(client_send(partition.namespace()), Some(sender))
@@ -186,22 +203,31 @@ async fn given_an_import_partition_when_a_backup_takes_imported_and_client_prepa
  {
     let (primary, _) = recording_partition_at(0, 3);
     let mut primary = import_partition(primary);
+    primary
+        .register_builtin_state_machines()
+        .expect("register fence");
     assert_eq!(
         hand_over(&mut primary, &origin_batch(40, 2), LinkedGap::Continue).await,
         Ok(())
     );
+    commit_all(&mut primary).await;
+    fence_import(&mut primary, 42).await;
     primary
         .on_request(client_send(primary.namespace()), None)
         .await;
-    assert_eq!(primary.consensus.sequencer().current_sequence(), 2);
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 3);
 
     let (backup, _) = recording_partition_at(1, 3);
     let mut backup = import_partition(backup);
+    backup
+        .register_builtin_state_machines()
+        .expect("register fence");
     backup.on_replicate(retained_prepare(&primary, 1)).await;
     backup.on_replicate(retained_prepare(&primary, 2)).await;
+    backup.on_replicate(retained_prepare(&primary, 3)).await;
 
-    assert_eq!(backup.consensus.sequencer().current_sequence(), 2);
-    assert!(backup.log.journal().inner.repair_entry(2).is_some());
+    assert_eq!(backup.consensus.sequencer().current_sequence(), 3);
+    assert!(backup.log.journal().inner.repair_entry(3).is_some());
 }
 
 #[compio::test]
@@ -286,7 +312,7 @@ fn client_send(namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
 
 /// Commit every prepare. The batches stay in the journal, where a poll reads
 /// them: a partition without files has nowhere else to read them from.
-async fn commit_all(partition: &mut IggyPartition<IggyMessageBus>) {
+async fn commit_all<B: MessageBus>(partition: &mut IggyPartition<B>) {
     let config = PartitionsConfig {
         messages_required_to_save: 10_000,
         ..repair_config()
@@ -301,4 +327,49 @@ async fn commit_all(partition: &mut IggyPartition<IggyMessageBus>) {
     }
     assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
     assert_eq!(partition.consensus.commit_min(), head);
+}
+
+async fn fence_import<B: MessageBus>(partition: &mut IggyPartition<B>, next_offset: u64) {
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        next_offset,
+    };
+    let request = partition
+        .import_fence_request(target, 17)
+        .expect("fence request");
+    partition.on_request(request, None).await;
+    commit_all(partition).await;
+    assert_eq!(partition.import_fence().expect("fenced").target, target);
+}
+
+#[compio::test]
+async fn given_an_import_fence_waiting_in_the_queue_when_importing_should_refuse_further_steps() {
+    let mut partition = import_partition(test_partition_with_pipeline(
+        3,
+        LocalPipeline::with_capacities(1, 3),
+    ));
+    partition
+        .register_builtin_state_machines()
+        .expect("register fence");
+    let offset = partition
+        .imported_offset_request(ConsumerKind::Consumer, 3, 7)
+        .expect("stored offset");
+    partition.on_request(offset, None).await;
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        next_offset: 10,
+    };
+    let request = partition
+        .import_fence_request(target, 17)
+        .expect("fence request");
+    partition.on_request(request, None).await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
+    assert_eq!(partition.import_fence(), None);
+    assert!(!partition.takes_imports());
 }

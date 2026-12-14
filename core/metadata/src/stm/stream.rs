@@ -1045,6 +1045,14 @@ struct CounterSample {
 }
 
 impl StatsRegistry {
+    /// Whether any mounted partition has committed producer history on this node.
+    #[must_use]
+    pub fn has_producers(&self) -> bool {
+        lock_entries(&self.partitions)
+            .values()
+            .any(|entry| entry.stats.has_producers())
+    }
+
     /// The partitions this node hears about but does not store.
     #[must_use]
     pub const fn directory(&self) -> &PartitionDirectory {

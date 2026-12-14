@@ -373,6 +373,7 @@ result_enum!(LeaveConsumerGroupResult {
 // Cluster membership. `InvalidCommand` is an action that cannot apply, and
 // `LifecycleBusy` a move of a partition that a pending delete holds.
 result_enum!(ManageClusterResult {
+    Unauthorized = 41,
     InvalidCommand = 3,
     RevisionChanged = 15000,
     RequestMismatch = 15001,
@@ -793,6 +794,7 @@ mod tests {
         let manage = [
             ManageClusterResult::InvalidCommand,
             ManageClusterResult::RevisionChanged,
+            ManageClusterResult::Unauthorized,
             ManageClusterResult::RequestMismatch,
             ManageClusterResult::OperationActive,
             ManageClusterResult::OperationNotFound,
@@ -827,6 +829,7 @@ mod tests {
         let manage_errors = [
             IggyError::InvalidCommand,
             IggyError::ClusterRevisionChanged,
+            IggyError::Unauthorized,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
             IggyError::ClusterOperationNotFound,

@@ -2345,6 +2345,10 @@ where
         self.commands.borrow().ops(ops).collect()
     }
 
+    pub(crate) fn any_command(&self, from: u64, matches: impl FnMut(&[u8]) -> bool) -> bool {
+        self.commands.borrow().any_command(from, matches)
+    }
+
     /// The ops of the commands this journal holds, ascending.
     #[cfg(test)]
     pub fn command_ops(&self) -> Vec<u64> {

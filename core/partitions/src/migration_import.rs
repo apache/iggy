@@ -243,9 +243,9 @@ impl From<StoredOffsets> for WireStoredOffsets {
 /// # Errors
 /// What [`decode_batch_slice`] refuses of a batch, and
 /// [`IggyError::CannotReadMessage`] for bytes that end inside one.
-pub fn imported_messages(bytes: &[u8]) -> Result<Vec<ImportedMessage>, IggyError> {
+pub fn imported_messages(bytes: &Bytes) -> Result<Vec<ImportedMessage>, IggyError> {
     let mut messages = Vec::new();
-    let mut rest = bytes;
+    let mut rest = bytes.as_ref();
     while !rest.is_empty() {
         let batch = decode_batch_slice(rest)?;
         let header = batch.header;
@@ -255,8 +255,8 @@ pub fn imported_messages(bytes: &[u8]) -> Result<Vec<ImportedMessage>, IggyError
             id: view.header.id,
             timestamp: header.base_timestamp,
             origin_timestamp: header.origin_timestamp + u64::from(view.header.timestamp_delta),
-            user_headers: Bytes::copy_from_slice(view.user_headers),
-            payload: Bytes::copy_from_slice(view.payload),
+            user_headers: bytes.slice_ref(view.user_headers),
+            payload: bytes.slice_ref(view.payload),
         }));
         rest = rest.get(length..).ok_or(IggyError::CannotReadMessage)?;
     }
@@ -317,7 +317,11 @@ pub fn verify_resent(
         return Err(ImportBatchError::StraddlesEnd { next_offset });
     }
     for message in resent {
-        let held = stored.iter().find(|held| held.offset == message.offset);
+        let held = stored
+            .first()
+            .and_then(|first| message.offset.checked_sub(first.offset))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|index| stored.get(index));
         if held != Some(message) {
             return Err(ImportBatchError::ConflictingDuplicate {
                 offset: message.offset,
@@ -340,15 +344,27 @@ pub fn stored_batches(
     namespace: IggyNamespace,
     messages: &[ImportedMessage],
 ) -> Result<Vec<Vec<u8>>, ImportBatchError> {
+    import_batches(namespace, messages)?.collect()
+}
+
+/// Build each batch only when its primary has room to propose it.
+///
+/// # Errors
+/// Returns an error before any proposal for a noncontiguous step or an invalid id.
+/// Each item may also fail if the batch does not fit.
+pub fn import_batches(
+    namespace: IggyNamespace,
+    mut messages: &[ImportedMessage],
+) -> Result<impl Iterator<Item = Result<Vec<u8>, ImportBatchError>> + '_, ImportBatchError> {
     check_contiguous(messages)?;
-    let mut batches = Vec::new();
-    let mut start = 0;
-    while start < messages.len() {
-        let end = start + run_length(&messages[start..]);
-        batches.push(stored_batch(namespace, &messages[start..end])?);
-        start = end;
-    }
-    Ok(batches)
+    Ok(std::iter::from_fn(move || {
+        if messages.is_empty() {
+            return None;
+        }
+        let (batch, rest) = messages.split_at(run_length(messages));
+        messages = rest;
+        Some(stored_batch(namespace, batch))
+    }))
 }
 
 fn check_contiguous(messages: &[ImportedMessage]) -> Result<(), ImportBatchError> {
@@ -416,7 +432,8 @@ fn stored_batch(
     owned.header.base_offset = first.offset;
     owned.header.base_timestamp = first.timestamp;
     owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
-    let mut bytes = vec![0; BATCH_HEADER_SIZE];
+    let mut bytes = Vec::with_capacity(BATCH_HEADER_SIZE + owned.blob.len());
+    bytes.resize(BATCH_HEADER_SIZE, 0);
     owned.header.encode_into(&mut bytes);
     bytes.extend_from_slice(&owned.blob);
     Ok(bytes)

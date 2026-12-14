@@ -37,7 +37,6 @@ use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
 use tracing::warn;
 
 use crate::dispatch::ClientOrigin;
-use crate::dispatch::import::import_write_refusal;
 use crate::dispatch::partition::{
     PartitionAdmission, PartitionRequester, dispatch_partition_request,
     resolve_delete_segments_truncate,
@@ -427,9 +426,6 @@ pub(in crate::http) fn capture_partition_write(
     body: &[u8],
     context: Option<PartitionContext>,
 ) -> Result<(IggyNamespace, PartitionContext), PartitionWriteError> {
-    if let Some(error) = import_write_refusal(&state.shard, operation) {
-        return Err(PartitionWriteError::Rejected(error));
-    }
     let namespace = IggyNamespace::from_raw(
         crate::namespace::resolve_partition_request_namespace(
             &state.shard,

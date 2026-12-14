@@ -29,7 +29,7 @@ use iggy_binary_protocol::codes::{
 use iggy_binary_protocol::requests::cluster::{
     ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
 };
-use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
@@ -79,28 +79,6 @@ pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     }
 }
 
-/// Why a closed import refuses a partition request of `user_id`, if it does.
-///
-/// The import writes messages and offsets through `ImportPartition` alone, so
-/// root's own sends and offset writes wait for the opening too.
-pub fn import_write_refusal<B, MJ, S, SB>(
-    shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    operation: Operation,
-) -> Option<IggyError>
-where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    let writes = matches!(
-        operation,
-        Operation::SendMessages | Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
-    );
-    (writes && import_closed(shard)).then_some(IggyError::ClusterOperationActive)
-}
-
 /// Why a closed import refuses the read `code` of `user_id`, if it does.
 /// Only root, the importer, reads messages and offsets before the opening.
 pub fn import_read_refusal<B, MJ, S, SB>(
@@ -123,7 +101,7 @@ where
             | GET_CONSUMER_OFFSET_CODE
     );
     (reads && user_id != Some(DEFAULT_ROOT_USER_ID) && import_closed(shard))
-        .then_some(IggyError::ClusterOperationActive)
+        .then_some(IggyError::ClusterImportClosed)
 }
 
 fn import_closed<B, MJ, S, SB>(shard: &Rc<ShellShard<B, MJ, S, SB>>) -> bool
@@ -430,11 +408,16 @@ where
             Some(PartitionReadReply::Rejected(error)) => return Err(error),
             _ => return Err(IggyError::TransientNotAccepted),
         };
-        let bytes = fragments
-            .iter()
-            .flat_map(|fragment| fragment.as_slice().iter().copied())
-            .collect::<Vec<_>>();
-        let read = imported_messages(&bytes)?;
+        let mut bytes = Vec::with_capacity(
+            fragments
+                .iter()
+                .map(|fragment| fragment.as_slice().len())
+                .sum(),
+        );
+        for fragment in &fragments {
+            bytes.extend_from_slice(fragment.as_slice());
+        }
+        let read = imported_messages(&bytes.into())?;
         let Some(read_last) = read.last() else {
             break;
         };

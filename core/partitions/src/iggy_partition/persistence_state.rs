@@ -78,7 +78,12 @@ where
     /// Replace the committed producer table with the one a checkpoint or a
     /// transfer carried.
     pub(crate) fn restore_producers(&mut self, entries: Vec<(u64, ProducerEntry)>) {
-        self.producers = ProducerTable::from_entries(entries);
+        self.install_producers(ProducerTable::from_entries(entries));
+    }
+
+    pub(super) fn install_producers(&mut self, producers: ProducerTable) {
+        self.producers = producers;
+        self.stats.set_has_producers(self.holds_producers());
     }
 
     /// This group's dedup slice. Read at admission to classify a request,

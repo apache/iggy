@@ -557,9 +557,8 @@ pub struct ClusterAuthConfig {
 #[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterMigrationConfig {
-    /// Path of the file holding this node's 32-byte attestation key, read
-    /// once at boot. Empty (default) leaves the node unable to attest an
-    /// export decision.
+    /// Path to a file containing 64 hexadecimal characters (32 bytes).
+    /// Each node reads its own key once at boot. An empty path disables attestation.
     #[serde(default)]
     pub attestation_key: String,
 }

@@ -1563,6 +1563,18 @@
   code: 15056
   format: "no node claims the store root required for release activation"
   fields: []
+- name: ClusterMigrated
+  code: 15057
+  format: "this cluster completed a migration. Connect to the destination cluster"
+  fields: []
+- name: ClusterImportClosed
+  code: 15058
+  format: "this cluster is closed for import"
+  fields: []
+- name: ClusterMigrationProducerState
+  code: 15059
+  format: "migration cannot preserve this cluster's idempotent producer state"
+  fields: []
 - name: ClusterAttestationMismatch
   code: 15060
   format: "migration attestation does not match the requested operation or challenge"

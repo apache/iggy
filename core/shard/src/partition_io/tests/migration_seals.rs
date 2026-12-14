@@ -226,3 +226,39 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
         }),
     }
 }
+
+#[compio::test]
+async fn given_an_abort_when_a_late_seal_arrives_should_admit_only_repairs() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let group = ActivationGroupKey {
+        namespace: IggyNamespace::new(0, 0, 0).inner(),
+        incarnation: 1,
+        configuration_epoch: 3,
+    };
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let mut operation = sealing_export(group);
+        let MigrationRole::Export(export) = &mut operation.role else {
+            panic!("export")
+        };
+        export.phase = ExportPhase::Aborting;
+        inner.cluster.migration.seed_active(operation);
+    });
+    let body = seal_command(
+        MIGRATION_SEAL,
+        EXPORT,
+        group.namespace,
+        group.incarnation,
+        group.configuration_epoch,
+    );
+    let admits = |epoch| {
+        owner.admits_partition_activation(
+            Operation::StateMachineCommand,
+            group.namespace,
+            group.incarnation,
+            epoch,
+            &body,
+        )
+    };
+    assert!(!admits(None));
+    assert!(admits(Some(group.configuration_epoch)));
+}

@@ -156,5 +156,5 @@ fn read_back(batches: &[Vec<u8>]) -> Vec<ImportedMessage> {
             .header;
         assert_eq!(header.partition_id, PARTITION_ID as u64);
     }
-    imported_messages(&batches.concat()).expect("stored batches decode")
+    imported_messages(&Bytes::from(batches.concat())).expect("stored batches decode")
 }

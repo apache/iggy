@@ -385,10 +385,7 @@ fn given_no_closed_import_when_applying_a_step_should_refuse_it() {
         reply.code,
         u32::from(ManageClusterResult::OperationNotFound)
     );
-    assert_eq!(
-        not_root.code,
-        u32::from(ManageClusterResult::OperationNotFound)
-    );
+    assert_eq!(not_root.code, u32::from(ManageClusterResult::Unauthorized));
     assert!(state.items.is_empty());
 }
 

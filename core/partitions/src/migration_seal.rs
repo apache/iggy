@@ -357,7 +357,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         ) {
             return None;
         }
-        (self.migration_seal().is_some() || self.migration_seal_in_flight())
+        (self.migration_seal().is_some() || self.command_in_flight(MIGRATION_SEAL))
             .then_some("partition is sealed for a migration")
     }
 
@@ -388,7 +388,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         }
     }
 
-    fn migration_seal_checkpoint_fits(&self) -> bool {
+    pub(crate) fn migration_seal_checkpoint_fits(&self) -> bool {
         let additional = if self
             .migration_seal_machine()
             .is_some_and(PartitionStateMachine::holds_state)
@@ -417,27 +417,18 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         self.command_request(kind, &target.encode(), request).ok()
     }
 
-    fn migration_seal_in_flight(&self) -> bool {
-        let is_seal = |body: &[u8]| {
-            MachineCommand::decode(body).is_ok_and(|command| command.kind == MIGRATION_SEAL)
-        };
+    pub(crate) fn command_in_flight(&self, kind: CommandKind) -> bool {
+        let matches =
+            |body: &[u8]| MachineCommand::decode(body).is_ok_and(|command| command.kind == kind);
         let consensus = self.consensus();
-        let journal = &self.log.journal().inner;
-        journal
-            .command_ops_in(consensus.commit_min().saturating_add(1)..)
-            .into_iter()
-            .any(|op| {
-                journal.repair_entry(op).is_some_and(|prepare| {
-                    prepare
-                        .as_slice()
-                        .get(iggy_binary_protocol::HEADER_SIZE..)
-                        .is_some_and(is_seal)
-                })
-            })
+        self.log
+            .journal()
+            .inner
+            .any_command(consensus.commit_min().saturating_add(1), matches)
             || consensus.with_pipeline(|pipeline| {
                 pipeline.pending_requests().any(|request| {
                     request.message.header().operation == Operation::StateMachineCommand
-                        && is_seal(request.message.body())
+                        && matches(request.message.body())
                 })
             })
     }

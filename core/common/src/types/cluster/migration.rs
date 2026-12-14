@@ -278,11 +278,27 @@ pub struct MigrationOpening {
     pub operation_id: u64,
     /// Digest recomputed by the importer from native readback.
     pub target_root: MigrationDigest,
-    /// Digest of the grant evidence.
+    /// Digest of all final partition ends from the sealed source.
+    pub fence_root: MigrationDigest,
+    /// Digest of the committed grant verified by the supervisor.
     pub evidence: MigrationDigest,
 }
 
 impl MigrationOpening {
+    /// Bind each packed partition namespace to its exclusive end, in canonical order.
+    #[must_use]
+    pub fn fence_root(ends: impl IntoIterator<Item = (u64, u64)>) -> MigrationDigest {
+        let mut ends: Vec<_> = ends.into_iter().collect();
+        ends.sort_unstable();
+        let mut digest = blake3::Hasher::new_derive_key("apache.iggy import fence ends v1");
+        for (namespace, end) in ends {
+            let _: &mut blake3::Hasher = digest
+                .update(&namespace.to_le_bytes())
+                .update(&end.to_le_bytes());
+        }
+        (*digest.finalize().as_bytes()).into()
+    }
+
     /// Derive the public key for a single transfer.
     ///
     /// # Errors
@@ -334,6 +350,7 @@ impl MigrationOpening {
             self.manifest.as_bytes(),
             &self.operation_id.to_le_bytes(),
             self.target_root.as_bytes(),
+            self.fence_root.as_bytes(),
             self.evidence.as_bytes(),
         ]
         .concat()
@@ -813,6 +830,7 @@ mod tests {
             manifest: [5; 32].into(),
             operation_id: 3,
             target_root: [4; 32].into(),
+            fence_root: MigrationOpening::fence_root([(0, 5)]),
             evidence: [2; 32].into(),
         };
         let request = OpenImport {
@@ -827,6 +845,10 @@ mod tests {
         assert_eq!(decoded, request);
         assert!(statement.verify(key, decoded.signature));
         for other in [
+            MigrationOpening {
+                fence_root: MigrationOpening::fence_root([(0, 4)]),
+                ..statement
+            },
             MigrationOpening {
                 migration_id: MigrationId::try_from(10).expect("migration"),
                 ..statement

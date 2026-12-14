@@ -34,13 +34,13 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::{Duration, Instant};
 
-const STEP_INTERVAL: Duration = Duration::from_millis(250);
 const PARTITION_BATCH: usize = 16;
+const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Shard-local progress through the frozen inventory of an export.
 #[derive(Default)]
 pub struct MigrationSealCoordinator {
-    next_partition_step: Option<Instant>,
+    pass: Option<(u64, bool, Instant)>,
     partition_slot: usize,
 }
 
@@ -79,7 +79,6 @@ where
         let Some(disk) = self.bus.release_activation_disk() else {
             return;
         };
-        let now = self.bus.monotonic_now();
         let steps = self.plane.metadata().mux_stm.streams().read(|state| {
             let Some(operation) = state.cluster.migration.active() else {
                 return Vec::new();
@@ -91,13 +90,20 @@ where
                 MigrationRole::Import(_) | MigrationRole::Export(_) => return Vec::new(),
             };
             let mut coordinator = self.migration_seal.borrow_mut();
-            if coordinator
-                .next_partition_step
-                .is_some_and(|next| now < next)
+            // Rate-limit retries of the same sweep, not the next batch of distinct groups.
+            let now = self.bus.monotonic_now();
+            if let Some((id, seal, retry)) = coordinator.pass
+                && (id, seal) == (operation.operation_id, sealing)
             {
-                return Vec::new();
+                if coordinator.partition_slot == 0 && now < retry {
+                    return Vec::new();
+                }
+            } else {
+                coordinator.partition_slot = 0;
             }
-            coordinator.next_partition_step = Some(now + STEP_INTERVAL);
+            if coordinator.partition_slot == 0 {
+                coordinator.pass = Some((operation.operation_id, sealing, now + REPEAT_INTERVAL));
+            }
             let partitions = self.plane.partitions();
             let slots = partitions.slot_namespaces(coordinator.partition_slot, PARTITION_BATCH);
             let next = coordinator.partition_slot + slots.len();
@@ -303,7 +309,11 @@ where
                 && self.plane.metadata().mux_stm.streams().read(|state| {
                     let migration = &state.cluster.migration;
                     if command.kind == MIGRATION_SEAL {
+                        // A repair replays issued commands with their prepare epoch.
+                        // A new proposal must also precede any abort.
                         migration.issued_seal(target.operation_id, group)
+                            && (epoch.is_some()
+                                || !migration.issued_unseal(target.operation_id, group))
                     } else {
                         migration.issued_unseal(target.operation_id, group)
                     }

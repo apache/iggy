@@ -87,6 +87,9 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterRevisionChanged
                     | IggyError::ClusterRequestMismatch
                     | IggyError::ClusterOperationActive
+                    | IggyError::ClusterMigrated
+                    | IggyError::ClusterImportClosed
+                    | IggyError::ClusterMigrationProducerState
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
                     | IggyError::ClusterAdmissionRefused
@@ -1076,6 +1079,12 @@ mod tests {
             (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
             (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
             (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (IggyError::ClusterMigrated, StatusCode::CONFLICT),
+            (IggyError::ClusterImportClosed, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMigrationProducerState,
+                StatusCode::CONFLICT,
+            ),
             (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
             (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
             (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),

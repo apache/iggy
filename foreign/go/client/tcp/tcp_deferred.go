@@ -276,7 +276,8 @@ func fetchRefusedBeforeAdmission(err error, section bool) bool {
 		ierror.PartitionNotFoundCode, ierror.TooManyConsumerOffsetsCode, ierror.ConsumerGroupPartitionNotOwnedCode,
 		ierror.TieredReadFailedCode, ierror.CannotReadMessageCode:
 		return true
-	case ierror.FeatureUnavailableCode, ierror.InvalidIdentifierCode, ierror.DeferredPollCapacityExceededCode,
+	case ierror.ClusterOperationActiveCode, ierror.ClusterMigratedCode, ierror.ClusterImportClosedCode,
+		ierror.FeatureUnavailableCode, ierror.InvalidIdentifierCode, ierror.DeferredPollCapacityExceededCode,
 		ierror.StreamIdNotFoundCode, ierror.StreamNameNotFoundCode, ierror.TopicIdNotFoundCode, ierror.TopicNameNotFoundCode,
 		ierror.InvalidOffsetCode:
 		return !section

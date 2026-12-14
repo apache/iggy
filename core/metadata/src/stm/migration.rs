@@ -406,6 +406,18 @@ impl MigrationState {
         self.gate().refuses(migration_class(operation))
     }
 
+    /// The status clients receive for traffic this migration refuses.
+    #[must_use]
+    pub fn refusal(&self) -> iggy_common::IggyError {
+        match self.active().map(|operation| &operation.role) {
+            Some(MigrationRole::Export(export)) if export.phase == ExportPhase::Granted => {
+                iggy_common::IggyError::ClusterMigrated
+            }
+            Some(MigrationRole::Import(_)) => iggy_common::IggyError::ClusterImportClosed,
+            Some(MigrationRole::Export(_)) | None => iggy_common::IggyError::ClusterOperationActive,
+        }
+    }
+
     /// The keyed attestation of the export decision this replica applied,
     /// bound to `node` and the verifier's `challenge`.
     ///
@@ -1093,6 +1105,9 @@ impl MigrationOperation {
             manifest: import.manifest.into(),
             operation_id: self.operation_id,
             target_root: target_root.into(),
+            fence_root: MigrationOpening::fence_root(import.groups.iter().filter_map(
+                |(key, group)| group.seal.map(|seal| (key.namespace, seal.end_offset)),
+            )),
             evidence: evidence.into(),
         };
         evidence != NO_DIGEST && opening.verify(import.verification_key.into(), signature)
