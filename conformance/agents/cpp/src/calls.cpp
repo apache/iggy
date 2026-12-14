@@ -237,8 +237,8 @@ Json PollMessages(const ClientCall &call, Args &args) {
     // that waits on the server.
     return PolledJson(call.cancelled.Poll([&] {
         return Sdk([&](ffi::ErrorInfo &) {
-            return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, consumer.kind,
-                                                   std::move(consumer.id), std::move(strategy), options);
+            return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, std::move(consumer),
+                                                   std::move(strategy), options);
         });
     }));
 }
@@ -298,8 +298,7 @@ Json BuildReader(const ClientCall &call, Args &args) {
         throw AgentFailure("build_reader needs save_as");
     }
     auto reader = Sdk([&](ffi::ErrorInfo &info) {
-        return call.client.reader(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                  std::move(options), info);
+        return call.client.reader(std::move(stream), std::move(topic), std::move(consumer), std::move(options), info);
     });
     call.agent.KeepReader(call.save_as, std::move(reader), call.cancelled);
     return nullptr;

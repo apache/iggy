@@ -221,17 +221,17 @@ ffi::Identifier NumericIdentifier(std::uint32_t id) {
     return identifier;
 }
 
-ConsumerArg Consumer(const Json *value) {
+ffi::Consumer Consumer(const Json *value) {
     // The SDK takes no default consumer, so the agent passes the default of the Rust SDK, the
     // consumer 0.
     if (value == nullptr) {
-        return {"consumer", NumericIdentifier(0)};
+        return {ffi::ConsumerKind::Consumer, NumericIdentifier(0)};
     }
     const auto [kind, id] = Keyed(*value, "consumer");
     if (id == nullptr || (kind != "consumer" && kind != "group")) {
         Refuse("consumer", *value);
     }
-    return {kind == "group" ? "consumer_group" : "consumer", Identifier(*id)};
+    return {kind == "group" ? ffi::ConsumerKind::ConsumerGroup : ffi::ConsumerKind::Consumer, Identifier(*id)};
 }
 
 PartitioningArg Partitioning(const Json &value) {

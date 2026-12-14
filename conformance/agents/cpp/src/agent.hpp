@@ -241,9 +241,9 @@ struct ReaderEntity {
 };
 
 struct ConsumerEntity {
-    explicit ConsumerEntity(rust::Box<ffi::Consumer> consumer) : handle(std::move(consumer)) {}
+    explicit ConsumerEntity(rust::Box<ffi::IggyConsumer> consumer) : handle(std::move(consumer)) {}
 
-    rust::Box<ffi::Consumer> handle;
+    rust::Box<ffi::IggyConsumer> handle;
     Reads reads;
 };
 
@@ -261,7 +261,7 @@ class Agent {
     void Reset();
 
     void KeepReader(const std::string &entity, rust::Box<ffi::PartitionReader> reader, const Cancellation &cancelled);
-    void KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled);
+    void KeepConsumer(const std::string &entity, rust::Box<ffi::IggyConsumer> consumer, const Cancellation &cancelled);
 
   private:
     struct Task {
