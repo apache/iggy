@@ -137,11 +137,12 @@ use tokio::task::JoinHandle;
 ///
 /// ## In-flight limit
 ///
-/// [`BackgroundConfig::max_in_flight`] limits how many workers may write concurrently. The permit
-/// pool is shared by every worker and defaults to one. A shard itself remains sequential for every
-/// value: it awaits a request and all of its retries before starting its next request. Raising the
-/// limit therefore affects concurrency between shards. It can expose reordering only when the
-/// configured sharding strategy sends one ordered destination to different shards.
+/// [`BackgroundConfig::max_in_flight`] limits how many requests are written concurrently. The
+/// permit pool is shared by every worker and sets no bound by default. A shard writes one request
+/// at a time per partition: it awaits a request and all of its retries before it starts its next
+/// request to that partition, and it writes to different partitions concurrently. The limit can
+/// expose reordering only when the configured sharding strategy sends one ordered destination to
+/// different shards.
 ///
 /// # Shutdown
 ///
@@ -604,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_successful() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -628,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_succeeds_with_unlimited_buffer_and_in_flight_requests() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -656,7 +657,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[tokio::test]
     async fn test_dispatcher_supports_buffer_budget_above_u32_max() {
-        let mock = MockProducerCoreBackend::new();
+        let mock = MockProducerCoreBackend::sequential();
         let budget_size = u64::from(u32::MAX) + 1;
         let config = BackgroundConfig::builder()
             .max_buffer_size(budget_size.into())
@@ -682,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_fails_on_buffer_overflow_immediate() {
-        let mock = MockProducerCoreBackend::new();
+        let mock = MockProducerCoreBackend::sequential();
 
         let msg = dummy_message(200);
         let config = BackgroundConfig::builder()
@@ -705,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_times_out_on_block_with_timeout() {
-        let mock = MockProducerCoreBackend::new();
+        let mock = MockProducerCoreBackend::sequential();
 
         let msg = dummy_message(200);
         let config = BackgroundConfig::builder()
@@ -734,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatch_waits_and_succeeds_on_block_mode() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal()
             .times(1)
             .returning(|_, _, _, _| Box::pin(async { Ok(no_confirmations()) }));
@@ -822,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_sharding_and_error_callback() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal().returning(|_, _, _, _| {
             Box::pin(async {
                 Err(IggyError::ProducerSendFailed {
@@ -872,7 +873,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shutdown_reports_errors_from_final_flush() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal().returning(|_, _, _, _| {
             Box::pin(async {
                 Err(IggyError::ProducerSendFailed {
@@ -934,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_error_task_survives_panic_in_error_callback_call() {
-        let mut mock = MockProducerCoreBackend::new();
+        let mut mock = MockProducerCoreBackend::sequential();
         mock.expect_send_internal().returning(|_, _, _, _| {
             Box::pin(async {
                 Err(IggyError::ProducerSendFailed {

@@ -274,6 +274,12 @@ pub const REPAIR_RETRY_TICKS: u32 = 100;
 /// dead peer costs one debounce interval, not a view change.
 pub const REPAIR_MAX_STALL_RETRIES: u32 = 3;
 
+/// Doublings of the stall retry interval that silent retries in a row reach.
+///
+/// A peer that served and is up but slow gets fewer requests for the same
+/// window, while a dead peer is rotated away at the undoubled pace.
+pub const REPAIR_RETRY_BACKOFF_SHIFT_MAX: u32 = 3;
+
 /// Committed ops one journal-driven commit walk applies before returning to the
 /// pump.
 ///

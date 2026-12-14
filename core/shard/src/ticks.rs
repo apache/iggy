@@ -790,6 +790,12 @@ where
             return;
         }
         self.exit_on_wedged_superblock(namespace, partition);
+        let consensus = partition.consensus();
+        partition.catch_up.observe(
+            self.bus.monotonic_now(),
+            consensus.commit_min() < consensus.commit_max(),
+            partition.repair().is_some(),
+        );
         self.tick_group_consensus(namespace, partition, sweep).await;
         let ControlFlow::Continue(stalled) = self.stalled_repair(namespace, sweep).await else {
             return;
@@ -1554,21 +1560,23 @@ where
 {
     let proof_op = partition.consensus().view_log_repair_op();
     let fetch_ready = partition.repair_fetch_ready();
+    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks);
+    let mut silent_retry = false;
     let retry_due = partition.repair_mut().is_some_and(|session| {
         if !session_live || !fetch_ready {
             return false;
         }
         session.idle_ticks += 1;
-        if !partition_repair_retry_due(
-            session.requested_from,
-            session.idle_ticks,
-            repair_retry_ticks,
-        ) {
+        if !partition_repair_retry_due(session.requested_from, session.idle_ticks, retry_ticks) {
             return false;
         }
+        silent_retry = session.requested_from.is_some();
         session.idle_ticks = 0;
         true
     });
+    if silent_retry {
+        partition.note_silent_repair_retry();
+    }
     // A pending proof names the hole to fetch. Otherwise the held run,
     // not `commit_min`, marks progress: a fenced commit point cannot
     // move until the whole window is held.
@@ -1617,6 +1625,39 @@ where
             !walk_owns_progress && partition.burn_repair_attempt(),
         )
     })
+}
+
+/// The stall retry interval of the open repair session of `partition`,
+/// doubled for each retry in a row that brought nothing from a peer that
+/// served before and is still connected.
+fn repair_retry_ticks_after_silence<B, SB>(
+    partition: &IggyPartition<B, SB>,
+    retry_ticks: u32,
+) -> u32
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    let peer_up = partition.repair().is_some_and(|session| {
+        consensus
+            .message_bus()
+            .replica_is_up(consensus.member_node(session.peer))
+    });
+    backed_off_retry_ticks(retry_ticks, partition.repair_retry_backoff_shift(), peer_up)
+}
+
+/// `retry_ticks` doubled `shift` times while frames reach the peer. A peer
+/// that is down keeps the base interval, so its session rotates away as fast
+/// as before.
+const fn backed_off_retry_ticks(retry_ticks: u32, shift: u32, peer_up: bool) -> u32 {
+    if !peer_up {
+        return retry_ticks;
+    }
+    match 1_u32.checked_shl(shift) {
+        Some(factor) => retry_ticks.saturating_mul(factor),
+        None => u32::MAX,
+    }
 }
 
 /// The peer, nonce and op window of a stalled repair session to request
@@ -1731,3 +1772,6 @@ impl PersistencePass {
         }
     }
 }
+
+#[cfg(test)]
+mod catch_up_traffic_tests;

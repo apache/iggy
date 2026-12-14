@@ -29,7 +29,7 @@ Consensus runs on a **fixed 10ms tick**. Every duration below is converted to wh
 | `view_change_status_timeout` | `5s` | Escalate a view change that does not conclude within this window to a fresh election |
 | `request_start_view_retransmit_interval` | `1s` | How often a recovering replica re-requests the current view's `StartView` |
 | `view_probe_attempts_max` | `5` | Unanswered `RequestStartView` probes a recovering replica tolerates before falling back to an election |
-| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window |
+| `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval |
 | `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms |
 | `repair_chunk_max` | `128` | Prepares a peer serves per repair round |
 
@@ -54,6 +54,31 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 ## Superblock failure handling
 
 `superblock_wedged_fatal_timeout` defaults to `2m`. It controls how long repeated superblock persistence failures can continue before the process exits. The affected consensus group stays fenced while persistence is failing. `0`, `disabled`, or `unlimited` disables the process exit, leaving the group fenced. A nonzero value must be at least `30s`.
+
+## Overloaded nodes
+
+A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run. While any shard of a node is overloaded:
+
+- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since.
+- It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
+- It stays a backup of every partition it stores, so durability does not change.
+- It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
+
+The node takes primaries again once it recovered, and the rebalancer moves them back one at a time. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+
+These settings live under `[cluster.overload]`.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `window` | `10s` | The span each verdict covers. `0` turns the detection off |
+| `ticks_run_percent_min` | `70` | A shard is overloaded when fewer than this percentage of the ticks the window holds ran. From 1 to 100 |
+| `tick_lateness_p99_max` | `250ms` | A shard is also overloaded when the 99th percentile of how late its ticks ran in one window exceeds this. Nonzero |
+| `recovery_interval` | `60s` | An overloaded shard recovers once every window of this span ran enough ticks with a 99th percentile lateness of at most `recovery_tick_lateness_p99_max`. At least `window` |
+| `recovery_tick_lateness_p99_max` | `10ms` | The lateness bound of a recovering shard. At most `tick_lateness_p99_max` |
+
+The environment variables are `IGGY_CLUSTER_OVERLOAD_WINDOW`, `IGGY_CLUSTER_OVERLOAD_TICKS_RUN_PERCENT_MIN`, `IGGY_CLUSTER_OVERLOAD_TICK_LATENESS_P99_MAX`, `IGGY_CLUSTER_OVERLOAD_RECOVERY_INTERVAL` and `IGGY_CLUSTER_OVERLOAD_RECOVERY_TICK_LATENESS_P99_MAX`. Each node judges only itself, so the values may differ between nodes. Older server binaries refuse a TOML configuration that contains this section. Remove it before a rollback to one of them.
+
+A node whose network is slow while its CPU keeps up runs its ticks on time, so this detection does not see it.
 
 ## Coordinator placement
 

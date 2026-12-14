@@ -82,14 +82,16 @@ The `background` mode buffers messages and sends them from shard workers, tradin
 | Field | Default | Description |
 |-------|---------|-------------|
 | `num_shards` | `1` | Number of shard workers running in parallel |
-| `sharding` | `OrderedSharding` | Routes each send to a worker. `OrderedSharding` keeps a stream/topic pair on one sequential worker. `BalancedSharding` round-robins across workers for maximum throughput and can reorder sends |
+| `sharding` | `OrderedSharding` | Routes each send to a worker. `OrderedSharding` keeps a stream/topic pair on one worker, which writes each partition in order. `BalancedSharding` round-robins across workers for maximum throughput and can reorder sends |
 | `linger_time` | `1ms` | How long a shard may wait before flushing an incomplete batch |
 | `batch_size` | 1 MiB | Per-worker flush threshold in bytes. `0` disables this trigger |
 | `batch_length` | `1000` | Per-worker flush threshold in **queued sends**, not individual messages. `0` disables this trigger |
 | `failure_mode` | `Block` | Behavior when the byte budget is exhausted: `Block`, `BlockWithTimeout(duration)`, or `FailImmediately` |
 | `max_buffer_size` | 32 MiB | Budget for message bytes buffered or in flight across all workers. `0` disables this budget |
-| `max_in_flight` | `1` | Maximum concurrent writes across workers. Each worker remains sequential. `0` uses the semaphore's maximum capacity |
+| `max_in_flight` | `0` | Maximum concurrent writes across workers. `0` sets no bound. `1` writes one request at a time for the whole producer |
 | `error_callback` | `LogErrorCallback` | Async callback invoked on errors the producer cannot recover from |
+
+A worker writes one request at a time per partition, in order, and different partitions concurrently. A partition that answers late, for example because its primary runs on an overloaded node, holds up only the sends that go to it, and a `balanced` send goes to the next partition without a write in flight. Sends that wait for a partition are merged into one request of up to `batch_size` bytes. A worker writes a send alone, with no other write in flight, when it cannot tell the partition before the write: over HTTP with `balanced` or keyed partitioning, and with a custom partitioner combined with an encryptor.
 
 `batch_size` and `batch_length` are flush triggers checked after adding a send. The final send can take the buffer past the byte threshold. The linger deadline starts when an empty buffer receives a send. The first trigger reached causes a flush. Each worker also has a bounded queue, which can make dispatch wait independently of `failure_mode`. A send larger than the entire byte budget fails under every backpressure mode. Nonzero `max_buffer_size` and `max_in_flight` values must not exceed `tokio::sync::Semaphore::MAX_PERMITS`. Constructing the dispatcher with a larger value panics.
 

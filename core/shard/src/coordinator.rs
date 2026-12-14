@@ -82,6 +82,9 @@ pub struct ShardPlacement {
     pub(crate) delegated_clients: Gauge,
     /// Replica links installed on the shard. The bus of the shard counts them.
     pub installed_replica_links: Gauge,
+    /// 1 while the message pump of the shard runs too late to lead partitions.
+    /// Every shard of the node reads it, see `IggyShard::node_overloaded`.
+    pub pump_overloaded: Gauge,
 }
 
 /// Coordinator owned by shard 0 only.

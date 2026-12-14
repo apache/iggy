@@ -60,6 +60,7 @@ mod handoffs;
 mod probes;
 mod reports;
 mod rounds;
+mod shedding;
 
 /// How long one credit of fresh evidence keeps partition admission open.
 const FRESHNESS_WINDOW: Duration =

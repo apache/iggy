@@ -195,6 +195,17 @@ impl<'a> BinarySendPartitioning<'a> {
         self
     }
 
+    /// Sends to a partition picked by [`select_send_partition`] before the send.
+    /// A missing partition still permits one fresh selection, as for a send
+    /// that picks its partition itself.
+    #[must_use]
+    pub fn with_selected(mut self, partition_id: u32) -> Self {
+        if self.original.kind != PartitioningKind::PartitionId {
+            self.selected = Some(Cow::Owned(Partitioning::partition_id(partition_id)));
+        }
+        self
+    }
+
     #[must_use]
     pub const fn original(&self) -> &Partitioning {
         self.original

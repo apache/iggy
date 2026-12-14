@@ -50,6 +50,11 @@ use mockall::automock;
 /// The write path of a producer. The worker [`Shard`]s of a [`ProducerDispatcher`] send each
 /// batch through it, and [`ProducerCore`] implements it.
 ///
+/// A worker asks [`target_partition`](Self::target_partition) where a batch goes before it
+/// writes it. It writes the batches of one partition one at a time, in order, and the batches of
+/// different partitions independently, so a slow partition does not hold up the others. The
+/// provided methods name no partition, and a backend that keeps them writes one batch at a time.
+///
 /// [`Shard`]: crate::clients::producer_sharding::Shard
 #[cfg_attr(test, automock)]
 pub trait ProducerCoreBackend: Send + Sync + 'static {
@@ -62,6 +67,60 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
         msgs: Vec<IggyMessage>,
         partitioning: Option<Arc<Partitioning>>,
     ) -> impl Future<Output = Result<SendMessagesResponse, IggyError>> + Send;
+
+    /// The partition that a send of `msgs` with `partitioning` goes to, if the backend can tell
+    /// before the send. The default is [`SendTarget::Unknown`].
+    #[expect(
+        unused_variables,
+        reason = "the default names no partition, whatever the send"
+    )]
+    fn target_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> impl Future<Output = SendTarget> + Send {
+        async { SendTarget::Unknown }
+    }
+
+    /// Sends `msgs` to `partition_id`, which [`target_partition`](Self::target_partition) named
+    /// for them. The default sends them with [`Partitioning::partition_id`].
+    #[expect(
+        unused_variables,
+        reason = "the default sends to the named partition, whatever the partitioning"
+    )]
+    fn send_to_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: Vec<IggyMessage>,
+        partitioning: Option<Arc<Partitioning>>,
+        partition_id: u32,
+    ) -> impl Future<Output = Result<SendMessagesResponse, IggyError>> + Send {
+        self.send_internal(
+            stream,
+            topic,
+            msgs,
+            Some(Arc::new(Partitioning::partition_id(partition_id))),
+        )
+    }
+}
+
+/// Where a batch goes, as [`ProducerCoreBackend::target_partition`] tells a background worker
+/// before the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendTarget {
+    /// The partition is not known before the send. The worker writes such a batch alone: it waits
+    /// for the writes in flight, and later batches wait for it.
+    Unknown,
+    /// Every batch with this destination goes to this partition, so the worker keeps their order.
+    Partition(u32),
+    /// The backend picked this partition for one batch of a destination without an order, such as
+    /// [`Partitioning::balanced()`]. Asked again, it can pick another, which the worker does when
+    /// this one still has a write in flight.
+    Picked(u32),
 }
 
 /// Reply for a send that produced no confirmation: nothing was sent, or the
@@ -69,6 +128,21 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
 pub(crate) const fn no_confirmations() -> SendMessagesResponse {
     SendMessagesResponse {
         confirmations: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl MockProducerCoreBackend {
+    /// A mock that names no partition, so a worker writes its batches one at a time.
+    #[expect(
+        unused_results,
+        reason = "an expectation builder returns itself for chaining"
+    )]
+    pub(crate) fn sequential() -> Self {
+        let mut mock = Self::new();
+        mock.expect_target_partition()
+            .returning(|_, _, _, _| Box::pin(async { SendTarget::Unknown }));
+        mock
     }
 }
 
@@ -197,12 +271,14 @@ impl ProducerCore {
         .await
     }
 
-    /// Sends one chunk, in the idempotent mode when the producer has it.
+    /// Sends one chunk, in the idempotent mode when the producer has it, to the `selected`
+    /// partition when a background worker picked one.
     async fn send_chunk(
         &self,
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Arc<Partitioning>,
+        selected: Option<u32>,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         match &self.idempotence {
@@ -213,12 +289,13 @@ impl ProducerCore {
                     stream,
                     topic,
                     partitioning,
+                    selected,
                     messages,
                 ))
                 .await
             }
             None => {
-                self.try_send_messages(stream, topic, partitioning, None, messages)
+                self.try_send_messages(stream, topic, partitioning, selected, None, messages)
                     .await
             }
         }
@@ -232,12 +309,17 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Partitioning,
+        selected: Option<u32>,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
-        let mut partition_id = self
-            .select_partition(stream, topic, partitioning, false)
-            .await?;
+        let mut partition_id = match selected {
+            Some(partition_id) => partition_id,
+            None => {
+                self.select_partition(stream, topic, partitioning, false)
+                    .await?
+            }
+        };
         let mut refreshed = partitioning.kind == PartitioningKind::PartitionId;
         loop {
             match self
@@ -286,7 +368,14 @@ impl ProducerCore {
         loop {
             attempts += 1;
             match self
-                .try_send_messages(stream, topic, &explicit, Some(chunk.producer()), messages)
+                .try_send_messages(
+                    stream,
+                    topic,
+                    &explicit,
+                    None,
+                    Some(chunk.producer()),
+                    messages,
+                )
                 .await
             {
                 Ok(response) => {
@@ -366,6 +455,7 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Partitioning,
+        selected: Option<u32>,
         producer: Option<BatchProducer>,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
@@ -375,6 +465,9 @@ impl ProducerCore {
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
             let mut partitioning = BinarySendPartitioning::new(partitioning);
+            if let Some(partition_id) = selected {
+                partitioning = partitioning.with_selected(partition_id);
+            }
             if let Some(producer) = producer {
                 partitioning = partitioning.with_producer(producer);
             }
@@ -453,12 +546,20 @@ impl ProducerCore {
             Ok(Arc::new(Partitioning::partition_id(partition_id)))
         } else {
             trace!("Using the provided partitioning.");
-            Ok(partitioning.unwrap_or_else(|| {
-                self.partitioning
-                    .clone()
-                    .unwrap_or_else(|| self.default_partitioning.clone())
-            }))
+            Ok(self.configured_partitioning(partitioning))
         }
+    }
+
+    /// The partitioning of one send, else of the producer, else the default.
+    fn configured_partitioning(
+        &self,
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Arc<Partitioning> {
+        partitioning.unwrap_or_else(|| {
+            self.partitioning
+                .clone()
+                .unwrap_or_else(|| self.default_partitioning.clone())
+        })
     }
 
     async fn wait_before_sending(interval: u64, last_sent_at: u64) {
@@ -512,8 +613,66 @@ impl ProducerCoreBackend for ProducerCore {
         &self,
         stream: &Identifier,
         topic: &Identifier,
+        msgs: Vec<IggyMessage>,
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Result<SendMessagesResponse, IggyError> {
+        self.send_selected(stream, topic, msgs, partitioning, None)
+            .await
+    }
+
+    async fn target_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> SendTarget {
+        if let Some(partitioner) = &self.partitioner {
+            // The partitioner sees the encrypted messages, which exist only once the send
+            // encrypts them, so its pick is left to the send.
+            if self.encryptor.is_some() {
+                return SendTarget::Unknown;
+            }
+            return partitioner
+                .calculate_partition_id(stream, topic, msgs)
+                .map_or(SendTarget::Unknown, SendTarget::Partition);
+        }
+        let partitioning = self.configured_partitioning(partitioning);
+        match self
+            .select_partition(stream, topic, &partitioning, false)
+            .await
+        {
+            Ok(partition_id) if partitioning.kind == PartitioningKind::Balanced => {
+                SendTarget::Picked(partition_id)
+            }
+            Ok(partition_id) => SendTarget::Partition(partition_id),
+            Err(_) => SendTarget::Unknown,
+        }
+    }
+
+    async fn send_to_partition(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: Vec<IggyMessage>,
+        partitioning: Option<Arc<Partitioning>>,
+        partition_id: u32,
+    ) -> Result<SendMessagesResponse, IggyError> {
+        self.send_selected(stream, topic, msgs, partitioning, Some(partition_id))
+            .await
+    }
+}
+
+impl ProducerCore {
+    /// Sends `msgs` as [`ProducerCoreBackend::send_internal`] does, to the `selected` partition
+    /// when [`ProducerCoreBackend::target_partition`] named one.
+    async fn send_selected(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
         mut msgs: Vec<IggyMessage>,
         partitioning: Option<Arc<Partitioning>>,
+        selected: Option<u32>,
     ) -> Result<SendMessagesResponse, IggyError> {
         let lineage = self.client.read().await.operation_lineage().await;
         with_binary_lineage(lineage, async {
@@ -525,7 +684,14 @@ impl ProducerCoreBackend for ProducerCore {
                 return Err(self.make_failed_error(err, msgs, 0, Vec::new()));
             }
 
-            let part = match self.get_partitioning(stream, topic, &msgs, partitioning.clone()) {
+            // The partitioner already picked `selected`, and a second call could pick another.
+            let part = match selected {
+                Some(partition_id) if self.partitioner.is_some() => {
+                    Ok(Arc::new(Partitioning::partition_id(partition_id)))
+                }
+                _ => self.get_partitioning(stream, topic, &msgs, partitioning.clone()),
+            };
+            let part = match part {
                 Ok(p) => p,
                 Err(err) => {
                     return Err(self.make_failed_error(err, msgs, 0, Vec::new()));
@@ -548,7 +714,7 @@ impl ProducerCoreBackend for ProducerCore {
                     let end = (index + max).min(msgs.len());
                     let chunk = &mut msgs[index..end];
 
-                    match self.send_chunk(stream, topic, &part, chunk).await {
+                    match self.send_chunk(stream, topic, &part, selected, chunk).await {
                         Ok(response) => confirmations.extend(response.confirmations),
                         Err(err) => {
                             let failed_tail = msgs.split_off(index);
@@ -568,7 +734,7 @@ impl ProducerCoreBackend for ProducerCore {
             } else {
                 // background send on
                 let response = self
-                    .send_chunk(stream, topic, &part, &mut msgs)
+                    .send_chunk(stream, topic, &part, selected, &mut msgs)
                     .await
                     .map_err(|err| {
                         let sent = msgs.len();
@@ -706,17 +872,22 @@ impl ProducerCoreBackend for ProducerCore {
 /// and flushing them when one of three limits is hit: [`BackgroundConfig::batch_length`] queued
 /// sends, [`BackgroundConfig::batch_size`] bytes, or [`BackgroundConfig::linger_time`] since the
 /// first of them was buffered. Adjacent buffered sends that share a stream, topic, and partitioning
-/// are merged into one request.
+/// are merged into one request. A worker writes the requests of one partition one at a time and
+/// those of different partitions independently, so a partition that answers late, for example
+/// because its primary runs on an overloaded node, holds up only the batches that go to it. A
+/// batch with [`Partitioning::balanced()`] goes to the next partition without a write in flight.
 ///
 /// The sharding strategy decides how background dispatch affects message order:
 /// - [`BackgroundConfig::sharding`] routes a batch to a worker. The default [`OrderedSharding`] picks
 ///   it from the stream and the topic, so everything going to one topic stays on one worker and keeps
-///   its order. [`BalancedSharding`] spreads batches round-robin and gives up ordering, which can
-///   improve throughput when multiple shards are allowed to write concurrently.
-/// - [`BackgroundConfig::max_in_flight`] bounds concurrent writes across workers. A worker itself
-///   remains sequential for every value and awaits retries before starting its next request. Raising
-///   this setting does not break the per-topic order provided by [`OrderedSharding`], but it allows
-///   strategies that spread one topic across workers to write those shards concurrently.
+///   its order per partition. [`BalancedSharding`] spreads batches round-robin and gives up
+///   ordering, which can improve throughput when multiple shards are allowed to write
+///   concurrently.
+/// - [`BackgroundConfig::max_in_flight`] bounds concurrent writes across workers, with no bound by
+///   default. A worker writes one request at a time per partition and awaits its retries before it
+///   starts the next request to that partition, so the per-partition order of [`OrderedSharding`]
+///   holds for every value. Strategies that spread one topic across workers can write to one
+///   partition from several workers at once.
 ///
 /// Since a background send is queued rather than written, the dispatcher charges queued and
 /// in-flight sends against [`BackgroundConfig::max_buffer_size`] over all workers. The default is
@@ -755,9 +926,9 @@ impl ProducerCoreBackend for ProducerCore {
 /// | one task, awaiting each [`send()`](Self::send) before the next | sequential | requests reach a partition in call order |
 /// | several tasks sharing the producer, or overlapping sends | not guaranteed | requests race, so call order does not determine append order |
 /// | `direct` producer | sequential within one call | the calling task writes that call's chunks one after another |
-/// | `background` producer with [`OrderedSharding`], the default | sequential per stream/topic pair | one pair is bound to one worker, which writes its queue in order |
+/// | `background` producer with [`OrderedSharding`], the default | sequential per partition | one stream/topic pair is bound to one worker, which writes the batches of each partition in order and different partitions independently |
 /// | `background` producer with [`BalancedSharding`] and multiple shards | not guaranteed | consecutive batches can reach different workers, so a later batch may be written first |
-/// | [`BackgroundConfig::max_in_flight`] | depends on sharding | it controls concurrency between workers, while each worker remains sequential |
+/// | [`BackgroundConfig::max_in_flight`] | depends on sharding | it bounds concurrent writes, while each worker writes one request at a time per partition |
 ///
 /// In short, per-partition order survives if you name the partition and let one sequential writer
 /// write to it, for example keyed or fixed partitioning from one task, or a background producer with
@@ -896,7 +1067,8 @@ impl ProducerCoreBackend for ProducerCore {
 ///
 /// `IggyProducer` is `Send` and `Sync` but not `Clone`, and every send method takes `&self`. An
 /// `Arc<IggyProducer>` can therefore be shared across tasks without further wrapping. A background
-/// dispatcher routes those calls into worker queues and preserves order only within each worker.
+/// dispatcher routes those calls into worker queues and preserves order only per partition within
+/// each worker.
 ///
 /// Concurrent direct sends are independent requests, so nothing orders them against each other. The
 /// chunk order described above holds within one call to [`send()`](Self::send) only.
@@ -1214,7 +1386,7 @@ impl IggyProducer {
     reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
 )]
 mod tests {
-    use super::IggyProducer;
+    use super::{IggyProducer, ProducerCoreBackend, SendTarget};
     use crate::client_wrappers::client_wrapper::ClientWrapper;
     use crate::clients::producer_builder::IggyProducerBuilder;
     use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
@@ -1242,10 +1414,11 @@ mod tests {
     use iggy_binary_protocol::{WireDecode, WireEncode, WireName, WireOptions, WirePartitioning};
     use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
     use iggy_common::{
-        BatchProducer, Client, HttpClientConfig, Identifier, IggyDuration, IggyError, IggyMessage,
-        Partitioning, Sizeable, UserClient,
+        Aes256GcmEncryptor, BatchProducer, Client, EncryptorKind, HttpClientConfig, Identifier,
+        IggyDuration, IggyError, IggyMessage, Partitioner, Partitioning, Sizeable, UserClient,
     };
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2586,5 +2759,167 @@ mod tests {
                 return head.lines().next().unwrap_or_default().to_owned();
             }
         }
+    }
+
+    fn partitioned_producer(
+        client: IggyRwLock<ClientWrapper>,
+        partitioner: Arc<CountingPartitioner>,
+    ) -> IggyProducerBuilder {
+        IggyProducerBuilder::new(
+            client,
+            Identifier::numeric(1).unwrap(),
+            "stream".to_owned(),
+            Identifier::numeric(1).unwrap(),
+            "topic".to_owned(),
+            None,
+            None,
+        )
+        .partitioner(partitioner)
+    }
+
+    /// Picks partition 1 and counts its calls.
+    #[derive(Debug, Default)]
+    struct CountingPartitioner(AtomicUsize);
+
+    impl Partitioner for CountingPartitioner {
+        fn calculate_partition_id(
+            &self,
+            _stream_id: &Identifier,
+            _topic_id: &Identifier,
+            _messages: &[IggyMessage],
+        ) -> Result<u32, IggyError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_each_partitioning_when_a_worker_asks_for_the_target_should_name_its_partition() {
+        let (cluster, producer) = connected_producer().await;
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            (0..4).map(|_| Answer::Body(topic_body(2))),
+        );
+        let target = |partitioning: Partitioning| {
+            producer.core.target_partition(
+                producer.stream(),
+                producer.topic(),
+                &[],
+                Some(Arc::new(partitioning)),
+            )
+        };
+
+        assert_eq!(
+            target(Partitioning::balanced()).await,
+            SendTarget::Picked(0)
+        );
+        assert_eq!(
+            target(Partitioning::balanced()).await,
+            SendTarget::Picked(1)
+        );
+        assert_eq!(
+            target(Partitioning::partition_id(1)).await,
+            SendTarget::Partition(1)
+        );
+        let keyed = target(Partitioning::messages_key_str("order-42").unwrap()).await;
+        assert!(matches!(keyed, SendTarget::Partition(0 | 1)), "{keyed:?}");
+        assert_eq!(
+            target(Partitioning::messages_key_str("order-42").unwrap()).await,
+            keyed
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partition_picked_before_the_send_when_it_is_missing_should_reselect_once() {
+        let (cluster, producer) = connected_producer().await;
+        cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(2))]);
+        let missing = IggyError::PartitionNotFound(
+            1,
+            Identifier::numeric(1).unwrap(),
+            Identifier::numeric(1).unwrap(),
+        );
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Refuse(missing), confirmation_on(0, 0)],
+        );
+
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                vec![message(b"new")],
+                Some(Arc::new(Partitioning::balanced())),
+                1,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let partitions: Vec<_> = cluster
+            .received(SEND_MESSAGES_CODE)
+            .iter()
+            .map(|sent| sent_partition(&sent.body))
+            .collect();
+        assert_eq!(
+            partitions,
+            [
+                WirePartitioning::PartitionId(1),
+                WirePartitioning::PartitionId(0)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_once() {
+        let (cluster, plain) = connected_producer().await;
+        let partitioner = Arc::new(CountingPartitioner::default());
+        let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone()).build();
+        cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation_on(1, 0)]);
+        let messages = vec![message(b"new")];
+
+        let target = producer
+            .core
+            .target_partition(producer.stream(), producer.topic(), &messages, None)
+            .await;
+        let result = producer
+            .core
+            .send_to_partition(producer.stream(), producer.topic(), messages, None, 1)
+            .await;
+
+        assert_eq!(target, SendTarget::Partition(1));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sent_partition(&cluster.received(SEND_MESSAGES_CODE)[0].body),
+            WirePartitioning::PartitionId(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partitioner_and_an_encryptor_when_a_worker_asks_for_the_target_should_leave_the_pick_to_the_send()
+     {
+        let (_cluster, plain) = connected_producer().await;
+        let partitioner = Arc::new(CountingPartitioner::default());
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+        ));
+        let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone())
+            .encryptor(encryptor)
+            .build();
+
+        let target = producer
+            .core
+            .target_partition(
+                producer.stream(),
+                producer.topic(),
+                &[message(b"new")],
+                None,
+            )
+            .await;
+
+        assert_eq!(target, SendTarget::Unknown);
+        assert_eq!(partitioner.0.load(Ordering::SeqCst), 0);
     }
 }

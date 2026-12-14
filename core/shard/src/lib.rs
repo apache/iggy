@@ -58,6 +58,7 @@ mod long_term_retention;
 mod long_term_rewrites;
 mod manifest_publishes;
 mod object_deletes;
+pub mod overload;
 mod peer_copies;
 pub use peer_copies::{
     CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
@@ -101,7 +102,7 @@ pub use poll::deferred::{
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
+pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability, SHED_PASS_INTERVAL};
 
 pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
@@ -3058,6 +3059,7 @@ where
     partition_sleep_check_cursor: Cell<usize>,
     partition_missed_wakeup_warn: Cell<WarnPace>,
     primary_handoff: RefCell<primary_rebalance::PrimaryHandoff>,
+    pump_overload: overload::PumpOverload,
     replication_replay_cursor: Cell<Option<(u64, u8)>>,
     /// Namespaces whose report to shard 0 changed, oldest first, each once:
     /// [`partitions::SentReport::queued`] marks the queued ones.

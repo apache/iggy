@@ -26,7 +26,8 @@
 //!
 //! A node that leaves needs no coordinator: each of its shards hands the
 //! partitions it leads to a member that keeps up, through the same drain, and
-//! the node refuses every probe so that no primary comes back to it.
+//! the node refuses every probe so that no primary comes back to it. An
+//! overloaded node does the same until it recovers, see [`crate::overload`].
 
 use crate::commit_batch;
 use crate::{
@@ -77,6 +78,10 @@ const PROBES_PER_TICK: usize = 8;
 /// status timeout to give up on the view, one more to escalate past it. Sized
 /// for the default 5 s timeouts. Also the first wait after a failed move.
 const MOVE_HOLD_INTERVAL: Duration = Duration::from_secs(30);
+/// How long the coordinator watches a moved primary before it trusts the
+/// target again. A target that keeps the heartbeats just inside the timeout
+/// can hold a partition for minutes while it cannot keep up.
+const MOVE_WATCH_INTERVAL: Duration = TARGET_BACKOFF_MAX;
 /// Caps the wait after repeated failed moves, so a target that recovered gets
 /// primaries back within minutes.
 const TARGET_BACKOFF_MAX: Duration = Duration::from_secs(240);
@@ -238,8 +243,12 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod shedding;
 #[cfg(test)]
 mod tests;
+
+use shedding::SHED_GRANT_TIMEOUT;
+pub use shedding::SHED_PASS_INTERVAL;
 
 pub struct PrimaryRebalance {
     view: Option<u32>,
@@ -276,7 +285,8 @@ pub struct PrimaryRebalance {
     /// A probe sent before then carried no fresh quorum evidence.
     admission_opened: Option<Instant>,
     /// Moves a source carried out, watched until the target holds the
-    /// partition for `MOVE_HOLD_INTERVAL` or loses it to a view change.
+    /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
+    /// stops answering probes as ready.
     moves: Vec<MovedPrimary>,
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
@@ -356,15 +366,20 @@ impl LearnerPeer {
     }
 }
 
-/// How far a node that leaves got in giving up the partitions it leads.
+/// How far a node that leaves, or that is overloaded, got in giving up the
+/// partitions it leads.
 #[derive(Debug, Default)]
 pub enum PrimaryHandoff {
-    /// The node stays.
+    /// The node stays and may lead.
     #[default]
     Off,
     /// One pass over the partitions the shard held when the node began to
-    /// leave.
+    /// leave, or that it led when an overload began.
     Walking {
+        /// The pass gives up partitions because the node is overloaded. It
+        /// ends when the node recovers, and a later pass hands off what the
+        /// shard took since.
+        shedding: bool,
         /// Partitions the pass has not visited.
         remaining: Vec<IggyNamespace>,
         /// Partitions whose handoff started and still needs this node, each
@@ -381,8 +396,12 @@ pub enum PrimaryHandoff {
         /// The shard tick when the pass began.
         began_at: u64,
     },
-    /// The pass visited every partition, and its view changes ended.
+    /// The pass of a node that leaves visited every partition, and its view
+    /// changes ended.
     Done,
+    /// The node is overloaded and the last pass ended. The next one starts at
+    /// `next_pass`, for partitions that elections gave this shard since.
+    Shed { next_pass: Instant },
 }
 
 struct MovedPrimary {
@@ -784,17 +803,28 @@ where
     /// pump does the work on its ticks, see `tick_primary_handoff`.
     pub fn begin_primary_handoff(&self) {
         let mut handoff = self.primary_handoff.borrow_mut();
-        if matches!(*handoff, PrimaryHandoff::Off) {
-            let partitions = self.plane.partitions();
-            *handoff = PrimaryHandoff::Walking {
-                remaining: partitions.namespaces().copied().collect(),
-                handed_off: Vec::new(),
-                given: Box::new([0; HANDOFF_NODES]),
-                leaving: 0,
-                answered: BTreeMap::new(),
-                began_at: partitions.tick_clock().now(),
-            };
-        }
+        let handed_off = match &mut *handoff {
+            PrimaryHandoff::Walking {
+                shedding: false, ..
+            }
+            | PrimaryHandoff::Done => return,
+            PrimaryHandoff::Walking {
+                shedding: true,
+                handed_off,
+                ..
+            } => mem::take(handed_off),
+            PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
+        };
+        let partitions = self.plane.partitions();
+        *handoff = PrimaryHandoff::Walking {
+            shedding: false,
+            remaining: partitions.namespaces().copied().collect(),
+            handed_off,
+            given: Box::new([0; HANDOFF_NODES]),
+            leaving: 0,
+            answered: BTreeMap::new(),
+            began_at: partitions.tick_clock().now(),
+        };
     }
 
     /// Whether the handoff still has a partition to visit or a view change of
@@ -828,7 +858,20 @@ where
     /// A node that leaves takes no primary: not from a move, not from a
     /// handoff, and not as the first primary of a new partition.
     pub(crate) fn is_leaving(&self) -> bool {
-        !matches!(*self.primary_handoff.borrow(), PrimaryHandoff::Off)
+        matches!(
+            *self.primary_handoff.borrow(),
+            PrimaryHandoff::Walking {
+                shedding: false,
+                ..
+            } | PrimaryHandoff::Done
+        )
+    }
+
+    /// Whether this node may take a partition primary. An overloaded node
+    /// takes none, like one that leaves, but it stays ready for the HTTP
+    /// probe and keeps the metadata primary.
+    pub(crate) fn may_lead_partitions(&self) -> bool {
+        !self.is_leaving() && !self.node_overloaded()
     }
 
     /// Local metadata readiness shared by peer and HTTP probes. It does not
@@ -1152,7 +1195,7 @@ where
         for (replica, node) in (0..).zip(members.nodes()) {
             let index = usize::from(replica);
             let ready = if replica == consensus.replica() {
-                !self.is_leaving()
+                self.may_lead_partitions()
             } else {
                 state.peers[index]
                     .ready_at
@@ -1327,6 +1370,8 @@ where
             // The planned view ended after the grant, so watch whether
             // the target keeps the partition.
             if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
+                let namespace = pending.plan.namespace;
+                moves.retain(|moved| moved.plan.namespace != namespace);
                 moves.push(MovedPrimary {
                     plan: pending.plan,
                     since: now,
@@ -1337,16 +1382,24 @@ where
     }
 
     /// Once a probe interval, end the watch of each moved primary that its
-    /// target held for `MOVE_HOLD_INTERVAL` or lost, and back off from a
-    /// target that lost it.
+    /// target held for `MOVE_WATCH_INTERVAL` or lost, and back off from a
+    /// target that lost it or stopped answering probes as ready. A later move
+    /// of the same partition ends its watch with no verdict.
     fn watch_moved_primaries(&self, state: &mut PrimaryRebalance, now: Instant) {
         let metadata = self.plane.metadata();
         if now >= state.next_watch {
             state.next_watch = now + PROBE_INTERVAL;
             let PrimaryRebalance {
-                moves, backoffs, ..
+                moves,
+                backoffs,
+                pending,
+                eligible,
+                ..
             } = &mut *state;
             moves.retain(|moved| {
+                if pending.contains_key(&moved.plan.namespace) {
+                    return false;
+                }
                 let target = moved.plan.target;
                 let (Some(current), Some(backoff)) = (
                     metadata.partition_placement_view(
@@ -1359,11 +1412,12 @@ where
                 };
                 if self.partition_primary_node(moved.plan.namespace.inner(), current.view)
                     != Some(target)
+                    || !eligible.get(usize::from(target)).copied().unwrap_or(false)
                 {
                     backoff.record_failure(now);
                     return false;
                 }
-                if now.duration_since(moved.since) >= MOVE_HOLD_INTERVAL {
+                if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
                     *backoff = TargetBackoff::default();
                     return false;
                 }
@@ -1387,9 +1441,10 @@ where
             && now.duration_since(state.stable_since) >= STABLE_INTERVAL
         {
             state.next_move = now + PROBE_INTERVAL;
-            // After its wait, a backed-off target gets one move at a time
-            // until one holds. It also sits out as a source: it lost the
-            // primaries moved to it, so it rarely has any to give.
+            // After its wait, a backed-off target gets one move per hold
+            // interval until one holds for the whole watch. It also sits out
+            // as a source: it lost the primaries moved to it, so it rarely
+            // has any to give.
             let mut candidates = state.eligible.clone();
             for ((replica, eligible), backoff) in
                 candidates.iter_mut().enumerate().zip(&state.backoffs)
@@ -1398,6 +1453,7 @@ where
                     && state
                         .moves
                         .iter()
+                        .filter(|moved| now.duration_since(moved.since) < MOVE_HOLD_INTERVAL)
                         .map(|moved| moved.plan)
                         .chain(state.pending.values().map(|pending| pending.plan))
                         .any(|plan| usize::from(plan.target) == replica);
@@ -1714,8 +1770,11 @@ where
             | PrimaryRebalanceKind::SourceReply
             | PrimaryRebalanceKind::PrimaryTransfer => PrimaryRebalanceKind::PartitionReply,
         };
-        reply.ready =
-            u8::from(header.kind == PrimaryRebalanceKind::MetadataProbe && self.metadata_ready());
+        reply.ready = u8::from(
+            header.kind == PrimaryRebalanceKind::MetadataProbe
+                && self.metadata_ready()
+                && self.may_lead_partitions(),
+        );
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self
@@ -1915,8 +1974,12 @@ where
                 let namespace = IggyNamespace::from_raw(header.namespace);
                 let partition = self.plane.partitions().get_by_ns(&namespace);
                 header.ready = u8::from(partition.is_some_and(|partition| {
-                    !self.is_leaving()
-                        && self.rebalance_incarnation_current(namespace, header.created_revision)
+                    // A source that is overloaded still gives its partition up.
+                    (if capture {
+                        !self.is_leaving()
+                    } else {
+                        self.may_lead_partitions()
+                    }) && self.rebalance_incarnation_current(namespace, header.created_revision)
                         && if capture {
                             partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
@@ -2001,6 +2064,7 @@ where
     pub(crate) fn tick_primary_handoff(&self) {
         let mut handoff = self.primary_handoff.borrow_mut();
         let PrimaryHandoff::Walking {
+            shedding,
             remaining,
             handed_off,
             given,
@@ -2071,7 +2135,12 @@ where
             let Some(target) = least_given(consensus, candidates, given) else {
                 continue;
             };
-            let expires_at = now + GRANT_TIMEOUT;
+            let expires_at = now
+                + if *shedding {
+                    SHED_GRANT_TIMEOUT
+                } else {
+                    GRANT_TIMEOUT
+                };
             let request = PreparedPrimaryTransfer {
                 created_revision: partition.created_revision(),
                 configuration_epoch: consensus.configuration_epoch(),
@@ -2095,12 +2164,8 @@ where
         }
         // A request that expires in its drain, or whose target goes away,
         // moves no primary, so this is not the number that moved.
-        tracing::info!(
-            shard = self.id,
-            requested = given.iter().sum::<u32>(),
-            "ended the primary handoff of this shard before shutdown"
-        );
-        *handoff = PrimaryHandoff::Done;
+        let requested = given.iter().sum::<u32>();
+        *handoff = self.ended_primary_handoff(*shedding, requested, now);
     }
 
     /// The in-sync members of `consensus` that frames reach, except this node
@@ -2409,10 +2474,14 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probe: &PrimaryRebalanceHeader,
 ) -> bool {
+    let consensus = partition.consensus();
     partition_history_ready(partition, probe)
         && partition.repair().is_none()
-        && partition.consensus().commit_min() >= probe.commit
-        && partition.consensus().commit_min() == partition.consensus().commit_max()
+        && consensus.commit_min() >= probe.commit
+        && consensus.commit_min() == consensus.commit_max()
+        && partition
+            .catch_up
+            .steady_for(consensus.message_bus().monotonic_now(), STABLE_INTERVAL)
         && !partition.history_is_busy()
 }
 

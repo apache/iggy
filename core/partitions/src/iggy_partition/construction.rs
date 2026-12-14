@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
-    LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
+    BatchRetirement, CatchUp, IggyPartition, InstalledConsumerGroupOwner,
+    InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
     checkpoint_policy::CheckpointPolicy,
 };
 
@@ -140,6 +140,7 @@ where
             acknowledged_op: Cell::new(0),
             repair: None,
             gap_ticks: Cell::new(0),
+            catch_up: CatchUp::default(),
             prepare_gap_drops: Cell::new(0),
             prepare_gap_log_after: Cell::new(0),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -213,6 +214,8 @@ where
             transfer_attempts: 0,
             repair_attempts: 0,
             repair_rotations: 0,
+            repair_silent_retries: 0,
+            repair_peer_served: false,
             repair_walked_to: 0,
             repair_charged_view: 0,
             transfer_failures: 0,

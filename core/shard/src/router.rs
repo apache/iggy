@@ -722,11 +722,12 @@ where
         M: RestorableMetadataStm,
         SB: 'static,
     {
-        self.metrics
-            .record_pump_tick_lateness(std::time::Duration::from_micros(
-                self.bus.monotonic_micros().saturating_sub(tick_due),
-            ));
+        let lateness =
+            std::time::Duration::from_micros(self.bus.monotonic_micros().saturating_sub(tick_due));
+        self.metrics.record_pump_tick_lateness(lateness);
+        self.record_pump_tick(lateness);
         self.tick_metadata().await;
+        self.tick_primary_shedding();
         self.tick_primary_handoff();
         for request in self.handover_submissions() {
             let (reply, _unread) = crate::channel(1);

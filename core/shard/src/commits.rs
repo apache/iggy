@@ -106,7 +106,7 @@ where
                     &self.reply_outbox,
                     consensus,
                     &header,
-                    self.is_leaving(),
+                    self.refuses_handoffs(),
                 );
             }
             match outcome {
@@ -181,7 +181,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                self.is_leaving(),
+                self.refuses_handoffs(),
             );
         }
         match outcome {

@@ -579,8 +579,11 @@ view_probe_attempts_max = 5
 # remaining window from the serving peer (duration). Repair frames are
 # fire-and-forget over the lossy bus, so a session with no retry wedges forever
 # on a single dropped frame. Paces both the metadata and partition repair loops;
-# must be nonzero. Paces streams that are already OPEN only: how long a hole
-# waits before one is opened for it is repair_gap_debounce_interval below.
+# must be nonzero. A partition stream whose peer served frames and stays
+# connected waits twice as long after each retry that brought nothing, up to 8
+# times this interval, and the next repaired frame restores it. Paces streams
+# that are already OPEN only: how long a hole waits before one is opened for it
+# is repair_gap_debounce_interval below.
 # Also paces the RequestStartView probe a partition backup sends while its
 # entries from before a newer view wait for a header to prove them against;
 # those probes have no attempt cap.
@@ -732,6 +735,37 @@ endpoint = ""
 # restarts from the slot, storage incarnation and replica endpoint it keeps
 # on disk.
 secret = ""
+
+# When this node counts as too slow to lead partitions. Each shard measures how
+# late the consensus ticks of its message pump run, for example when a CPU quota
+# or a noisy neighbour starves the process. While any shard is overloaded, the
+# node hands off the partition primaries it leads to healthy in-sync replicas,
+# refuses new ones and keeps replicating as a backup. It takes primaries again
+# only after it recovered. The metadata primary does not move, and the HTTP
+# readiness probe still reports the node ready. The metric
+# pump_overloaded is 1 on each overloaded shard.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.overload]
+# The span each verdict covers (duration). "0" turns the detection off.
+window = "10s"
+
+# A shard is overloaded when fewer than this percentage of the consensus ticks
+# the window holds ran in it (integer, 1 to 100).
+ticks_run_percent_min = 70
+
+# A shard is also overloaded when the 99th percentile of how late its consensus
+# ticks ran in one window exceeds this (duration, nonzero).
+tick_lateness_p99_max = "250ms"
+
+# An overloaded shard recovers once every window of this span ran enough ticks
+# and the 99th percentile of their lateness stayed at most
+# recovery_tick_lateness_p99_max (duration, at least window).
+recovery_interval = "60s"
+
+# The lateness bound of a recovering shard (duration, at most
+# tick_lateness_p99_max).
+recovery_tick_lateness_p99_max = "10ms"
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]

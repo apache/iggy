@@ -1,0 +1,142 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! An overloaded node gives up the partition primaries it leads, with the
+//! pass that a node that leaves runs, and takes them again once it recovered.
+
+use super::{HANDOFF_NODES, PrimaryHandoff};
+use crate::IggyShard;
+use consensus::PartitionsHandle;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// How long an overloaded shard waits after a pass before it looks for
+/// partitions that elections gave it since.
+pub const SHED_PASS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the drain of one handoff of an overloaded shard may take. Its pump
+/// runs each step of the drain late, and clients keep sending to the partition
+/// until the view changes, so the drain outlasts the grant of a node that
+/// leaves and the primary never moves.
+pub(super) const SHED_GRANT_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// The state after a pass visited every partition and its view changes
+    /// ended: an overloaded node passes again later, a node that leaves is done.
+    pub(super) fn ended_primary_handoff(
+        &self,
+        shedding: bool,
+        requested: u32,
+        now: Instant,
+    ) -> PrimaryHandoff {
+        if shedding {
+            tracing::info!(
+                shard = self.id,
+                requested,
+                "ended a primary handoff of this overloaded shard"
+            );
+            return PrimaryHandoff::Shed {
+                next_pass: now + SHED_PASS_INTERVAL,
+            };
+        }
+        tracing::info!(
+            shard = self.id,
+            requested,
+            "ended the primary handoff of this shard before shutdown"
+        );
+        PrimaryHandoff::Done
+    }
+
+    /// Start a pass over the partitions this shard leads while the node is
+    /// overloaded, and stop passing once it recovered. A node that leaves
+    /// keeps its own pass.
+    pub(crate) fn tick_primary_shedding(&self) {
+        let overloaded = self.node_overloaded();
+        let mut handoff = self.primary_handoff.borrow_mut();
+        let now = self.bus.monotonic_now();
+        let pass_due = match &*handoff {
+            PrimaryHandoff::Off => overloaded,
+            PrimaryHandoff::Shed { next_pass } => {
+                if !overloaded {
+                    *handoff = PrimaryHandoff::Off;
+                    return;
+                }
+                now >= *next_pass
+            }
+            PrimaryHandoff::Walking { shedding: true, .. } => {
+                if !overloaded {
+                    tracing::info!(
+                        shard = self.id,
+                        "stopped the primary handoff of this shard: the node recovered"
+                    );
+                    *handoff = PrimaryHandoff::Off;
+                }
+                return;
+            }
+            PrimaryHandoff::Walking {
+                shedding: false, ..
+            }
+            | PrimaryHandoff::Done => return,
+        };
+        if !pass_due {
+            return;
+        }
+        let partitions = self.plane.partitions();
+        let led: Vec<IggyNamespace> = partitions
+            .namespaces()
+            .filter(|namespace| {
+                partitions
+                    .get_by_ns(namespace)
+                    .is_some_and(|partition| partition.consensus().is_primary())
+            })
+            .copied()
+            .collect();
+        if led.is_empty() {
+            *handoff = PrimaryHandoff::Shed {
+                next_pass: now + SHED_PASS_INTERVAL,
+            };
+            return;
+        }
+        tracing::info!(
+            shard = self.id,
+            partitions = led.len(),
+            "began a primary handoff of this shard: the node is overloaded"
+        );
+        *handoff = PrimaryHandoff::Walking {
+            shedding: true,
+            remaining: led,
+            handed_off: Vec::new(),
+            given: Box::new([0; HANDOFF_NODES]),
+            leaving: 0,
+            answered: BTreeMap::new(),
+            began_at: partitions.tick_clock().now(),
+        };
+    }
+
+    /// Whether this node turns down a partition handoff: it leaves, or it is
+    /// overloaded.
+    pub(crate) fn refuses_handoffs(&self) -> bool {
+        !self.may_lead_partitions()
+    }
+}

@@ -328,6 +328,9 @@ where
     /// drives it from the shared borrow it probes the partition through, so the
     /// in-flight scan the arm budget needs can run without a `&mut` outstanding.
     pub gap_ticks: Cell<u32>,
+    /// Whether this replica kept up with its commit point lately, which a
+    /// primary move reads before it picks this replica.
+    pub catch_up: CatchUp,
     /// Prepares the backup gap check destroyed since the shard last drained
     /// the count, folded into `partition_prepare_gap_drops_total` there.
     /// Replicated traffic has no client to answer and retransmit skips ops that
@@ -536,6 +539,14 @@ where
     /// that opened a session against another peer. Survives the sessions, so
     /// the shard can give up on the ring; cleared by real progress.
     repair_rotations: u32,
+    /// Stall retries of the open repair session in a row that no repaired
+    /// frame followed, counted once its peer served a frame. Cleared by a
+    /// frame and by a new session.
+    repair_silent_retries: u32,
+    /// Whether the peer of the open repair session served a frame that this
+    /// journal took. A peer that never did may be gone, and keeps the base
+    /// retry pace so that its session rotates away as fast as before.
+    repair_peer_served: bool,
     /// `commit_min` at the last repair stall round. A walk past it is real
     /// progress, see [`Self::burn_repair_attempt`].
     repair_walked_to: u64,
@@ -1913,11 +1924,14 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
         .last()
 }
 
+mod catch_up;
 mod checkpoint_policy;
 mod link_hold;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
+
+pub use catch_up::{CATCH_UP_TRAIL_MAX, CatchUp};
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};

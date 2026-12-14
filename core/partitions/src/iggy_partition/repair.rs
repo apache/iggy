@@ -533,6 +533,8 @@ where
         if let Some(session) = self.repair_mut() {
             session.idle_ticks = 0;
         }
+        self.repair_silent_retries = 0;
+        self.repair_peer_served = true;
         if self.materialization_missing
             || self.transition.is_some()
             || self.io_active.is_retiring()

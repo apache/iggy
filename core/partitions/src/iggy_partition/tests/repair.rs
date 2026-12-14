@@ -102,6 +102,55 @@ async fn given_paused_repair_when_valid_frames_arrive_should_refresh_activity_wi
 }
 
 #[compio::test]
+async fn given_silent_repair_retries_when_a_repaired_frame_arrives_should_restart_the_backoff() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+    for shift in 1..=crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX + 2 {
+        partition.note_silent_repair_retry();
+        assert_eq!(
+            partition.repair_retry_backoff_shift(),
+            shift.min(crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX)
+        );
+    }
+
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(2, 1, 2))
+        .await;
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[test]
+fn given_a_peer_that_never_served_when_retries_go_unanswered_should_keep_the_base_pace() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+
+    partition.note_silent_repair_retry();
+    partition.note_silent_repair_retry();
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[compio::test]
+async fn given_silent_repair_retries_when_a_new_session_opens_should_restart_the_backoff() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+    partition.note_silent_repair_retry();
+    partition.note_silent_repair_retry();
+
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition.note_silent_repair_retry();
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[compio::test]
 async fn given_local_ops_below_repair_floor_when_completing_should_apply_them_and_cancel_transfer()
 {
     let mut partition = test_partition();

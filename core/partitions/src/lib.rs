@@ -202,8 +202,9 @@ pub use iggy_index_writer::IggyIndexWriter;
 #[cfg(any(test, feature = "simulator"))]
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
-    BatchRetirement, CheckpointDelays, CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition,
-    LinkHoldCap, LocalEnvelope, RetirementDebtStatus, SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays, CheckpointTrigger,
+    HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope, RetirementDebtStatus,
+    SegmentRemoval, copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
@@ -265,8 +266,8 @@ pub(crate) use types::PollQueryResult;
 pub use types::{
     AppendResult, COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit,
     Fragment, PartitionOffsets, PartitionPathLayout, PartitionsConfig, PollFragments, PollingArgs,
-    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_TICKS, RepairConclusion, RepairIngest,
-    RepairSession,
+    PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_BACKOFF_SHIFT_MAX, REPAIR_RETRY_TICKS,
+    RepairConclusion, RepairIngest, RepairSession,
 };
 
 /// A partition's message log, named so a caller can carry one across a rebuild.

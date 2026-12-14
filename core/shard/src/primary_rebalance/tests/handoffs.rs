@@ -125,9 +125,32 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
     }
 }
 
+#[test]
+fn given_partition_probe_when_catch_up_is_not_steady_should_refuse() {
+    for changed in ["trailed", "repaired lately"] {
+        let (partition, probe) = ready_partition(TARGET);
+        let now = partition.consensus().message_bus().monotonic_now();
+        if changed == "trailed" {
+            let trail_start = now.checked_sub(2 * partitions::CATCH_UP_TRAIL_MAX).unwrap();
+            partition.catch_up.observe(trail_start, true, false);
+            partition.catch_up.observe(
+                trail_start + 2 * partitions::CATCH_UP_TRAIL_MAX,
+                true,
+                false,
+            );
+            partition.catch_up.observe(now, false, false);
+        } else {
+            partition
+                .catch_up
+                .observe(now.checked_sub(STABLE_INTERVAL / 2).unwrap(), false, true);
+        }
+        assert!(!partition_ready(&partition, &probe), "{changed}");
+    }
+}
+
 /// Only shard 0 of a node holds the metadata group, and every shard hands
 /// off. So the pass must find the primary of a view without that group.
-fn owner_with_no_metadata_group() -> (TestShard, Receiver<ShardFrame>) {
+pub(super) fn owner_with_no_metadata_group() -> (TestShard, Receiver<ShardFrame>) {
     let (mut shard, inbox) = owner();
     shard.plane.inner_mut().0.consensus = None;
     (shard, inbox)
@@ -135,7 +158,7 @@ fn owner_with_no_metadata_group() -> (TestShard, Receiver<ShardFrame>) {
 
 /// A group that this node leads in view 0, with its metadata and its route,
 /// so a handoff accepts it.
-fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) {
+pub(super) fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) {
     insert_partition(shard, namespace, 0);
 }
 
@@ -193,7 +216,7 @@ async fn node_1_votes(shard: &TestShard, namespace: IggyNamespace, view: u32, ne
 fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
     match &*shard.primary_handoff.borrow() {
         PrimaryHandoff::Walking { leaving, .. } => *leaving,
-        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done) => {
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
             panic!("no pass in progress: {other:?}")
         }
     }
@@ -329,7 +352,7 @@ fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_
 fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
     match &*shard.primary_handoff.borrow() {
         PrimaryHandoff::Walking { given, .. } => **given,
-        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done) => {
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
             panic!("no pass in progress: {other:?}")
         }
     }
@@ -337,7 +360,7 @@ fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
 
 /// Each node of `nodes` answers a heartbeat of every partition on this shard
 /// with the reply `flags`, as a backup in normal status does.
-fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
+pub(super) fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
     let partitions = shard.plane.partitions();
     for &node in nodes {
         let entries: Vec<_> = partitions
@@ -563,6 +586,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
     let now = shard.bus.monotonic_now();
     shard.bus.now.set(Some(now));
     *shard.primary_handoff.borrow_mut() = PrimaryHandoff::Walking {
+        shedding: false,
         remaining: Vec::new(),
         handed_off: vec![(namespace, now + GRANT_TIMEOUT)],
         given: Box::new([0; HANDOFF_NODES]),

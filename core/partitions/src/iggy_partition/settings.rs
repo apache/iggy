@@ -55,6 +55,28 @@ where
     /// Open a repair session, or close the open one with `None`.
     pub fn set_repair(&mut self, session: Option<RepairSession>) {
         self.repair = session.map(Box::new);
+        self.repair_silent_retries = 0;
+        self.repair_peer_served = false;
+    }
+
+    /// How many times the stall retry interval doubles before the next retry
+    /// of the open session: once per silent retry in a row, up to
+    /// [`crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX`].
+    #[must_use]
+    pub const fn repair_retry_backoff_shift(&self) -> u32 {
+        if self.repair_silent_retries < crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX {
+            self.repair_silent_retries
+        } else {
+            crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
+        }
+    }
+
+    /// Count a stall retry that the open session sent, once its peer served a
+    /// frame. A repaired frame clears the count.
+    pub const fn note_silent_repair_retry(&mut self) {
+        if self.repair_peer_served {
+            self.repair_silent_retries = self.repair_silent_retries.saturating_add(1);
+        }
     }
 
     /// Burn one repair stall round; `true` once the session spent the budget.
