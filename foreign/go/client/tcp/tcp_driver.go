@@ -34,6 +34,10 @@ type completedResultError struct{ err error }
 func (e *completedResultError) Error() string { return e.err.Error() }
 func (e *completedResultError) Unwrap() error { return e.err }
 
+// drive runs the request of frame and returns the body of its reply. Each
+// attempt sends a copy of frame, so the caller can reuse its bytes once drive
+// returns. The operation keeps query as it is, also when it stays retained, so
+// the caller must not write to query afterwards.
 func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8) ([]byte, error) {
 	return c.driveWithProtocol(ctx, code, query, frame, exact, replica, nil)
 }
@@ -213,7 +217,7 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		if ticket != nil {
 			operation = ticket.freeze(code, query, owned)
 		} else {
-			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: append([]byte(nil), query...), fence: fence, frame: owned, replica: replica}
+			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: query, fence: fence, frame: owned, replica: replica}
 		}
 		operation.budget = budget
 		operation.replyProtocol = replyProtocol

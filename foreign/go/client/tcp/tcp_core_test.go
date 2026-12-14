@@ -463,6 +463,67 @@ func TestExchange_SessionEvictionLeavesASentWriteUncertainUntilTheResetDropsIt(t
 	}
 }
 
+// overwriteRequestBuffers writes over the buffers that the request pool hands
+// out next, as the requests after a call do.
+func overwriteRequestBuffers() {
+	taken := make([]*[]byte, 8)
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		buffer := (*taken[index])[:cap(*taken[index])]
+		for offset := range buffer {
+			buffer[offset] = 0xFF
+		}
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+}
+
+// A retained send owns its frame and its route query. The request buffer of
+// the call goes back to its pool, and the replay must not read it.
+func TestSendMessages_RetainedReplayOutlivesItsRequestBuffer(t *testing.T) {
+	client, serverConn := newOfflinePipeClient(t)
+	var resolving atomic.Bool
+	server := servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		switch {
+		case read.operation() != vsr.OperationSendMessages:
+			return nil
+		case resolving.Load():
+			return committedReply(read, 0)
+		default:
+			// 57 leaves the send uncertain, until its caller stops waiting.
+			return statusReplyFrame(read.operation(), uint32(ierror.TransientNotCommittedCode), nil)
+		}
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err = client.SendMessages(ctx, stream, topic, iggcon.PartitionId(0), []iggcon.IggyMessage{message})
+
+	var uncertain ierror.OperationUncertain
+	require.ErrorAs(t, err, &uncertain)
+	overwriteRequestBuffers()
+	client.operations.mu.Lock()
+	retained := client.operations.retained[uncertain.OperationID]
+	client.operations.mu.Unlock()
+	require.NotNil(t, retained)
+	key := newTopicKey(stream, topic)
+	require.Equal(t, binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0), retained.query,
+		"the retained operation names the partition that the send went to")
+
+	resolving.Store(true)
+	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelResolve()
+	require.NoError(t, client.ResolveOperation(resolveCtx, uncertain.OperationID))
+
+	sends := requestsFor(server.recorded(), vsr.OperationSendMessages)
+	require.Greater(t, len(sends), 1)
+	require.Equal(t, sends[0], sends[len(sends)-1], "the replay is the frame that the server first read")
+}
+
 func TestExchange_LostLinkKeepsTheSessionAndTheSentWrite(t *testing.T) {
 	for _, event := range []struct {
 		name   string

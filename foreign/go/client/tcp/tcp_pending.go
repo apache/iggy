@@ -121,13 +121,13 @@ type frameReservation struct {
 }
 
 // framePools reuses the bytes of the frames that operations own. Pool k holds
-// capacities in (2^(k-1), 2^k], and a frame takes bytes from the pool of its
-// own length only, so it holds less than twice the bytes that the registry
-// counts for it. One shared pool would hand the megabytes of a batch to the
-// next small frame, which a retained operation or a parked poll then keeps.
+// bytes of capacity 2^k and serves the frames of a length in (2^(k-1), 2^k],
+// so a frame holds less than twice the bytes that the registry counts for it.
+// One shared pool would hand the megabytes of a batch to the next small
+// frame, which a retained operation or a parked poll then keeps.
 var framePools = make([]sync.Pool, frameSizeClass(maxPooledBufSize)+1)
 
-// frameSizeClass is the index of the pool that holds a capacity of size bytes.
+// frameSizeClass is the index of the pool that serves a frame of size bytes.
 func frameSizeClass(size int) int { return bits.Len(uint(max(size, 1) - 1)) }
 
 type operationFrame struct {
@@ -156,13 +156,14 @@ func copyFrame(data []byte) *operationFrame {
 	if len(data) > maxPooledBufSize {
 		return newOperationFrame(append([]byte(nil), data...), nil)
 	}
-	pooled, _ := framePools[frameSizeClass(len(data))].Get().(*[]byte)
+	class := frameSizeClass(len(data))
+	pooled, _ := framePools[class].Get().(*[]byte)
 	if pooled == nil {
-		pooled = new([]byte)
-	}
-	if cap(*pooled) < len(data) {
-		// The growth of append can take the bytes past their size class.
-		*pooled = make([]byte, 0, len(data))
+		// New bytes take the ceiling of their class. Bytes of the length of
+		// this frame would fall short of the next longer frame of the class,
+		// which would then allocate again.
+		ceiling := make([]byte, 0, 1<<class)
+		pooled = &ceiling
 	}
 	*pooled = append((*pooled)[:0], data...)
 	frame := newOperationFrame(*pooled, nil)
@@ -481,7 +482,7 @@ func (r *operationRegistry) releaseSlotLocked(reservation *frameReservation) {
 
 func (t *laneTicket) freeze(code command.Code, query []byte, frame *operationFrame) *pendingOperation {
 	frame.reservation = t.reservation
-	operation := &pendingOperation{id: vsr.StampedRequestID(frame.data), code: code, query: append([]byte(nil), query...), key: t.key, fence: t.fence, frame: frame}
+	operation := &pendingOperation{id: vsr.StampedRequestID(frame.data), code: code, query: query, key: t.key, fence: t.fence, frame: frame}
 	t.operation = operation
 	if t.fetch != nil {
 		t.fetch.id = operation.id

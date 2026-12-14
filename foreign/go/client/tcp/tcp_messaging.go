@@ -30,6 +30,7 @@ import (
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/hash"
+	"github.com/apache/iggy/foreign/go/internal/vsr"
 )
 
 // SendMessages payload layout a raw request is parsed by.
@@ -71,19 +72,27 @@ func (c *IggyTcpClient) SendMessages(
 		Compression: c.MessageCompression, StreamId: streamId, TopicId: topicId,
 		Partitioning: resolved, Messages: messages,
 	}
-	// The request is encoded into a pooled buffer. Each attempt copies it into
-	// the frame it sends, so nothing holds the buffer once this call returns.
+	// The request is encoded once, behind the room of its frame header, into a
+	// pooled buffer. Each attempt copies the frame that it sends, so nothing
+	// holds the buffer once this call returns.
 	bp := acquireRequestBuf()
 	defer releaseRequestBuf(bp)
-	payload, err := request.AppendBinary((*bp)[:0])
-	*bp = payload
+	frame, err := request.AppendBinary(reserveHeader(*bp))
+	*bp = frame
 	if err != nil {
 		return nil, err
 	}
+	payload := frame[vsr.HeaderSize:]
 	partitionOffset := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(payload)) - sendMessagesCountSize - partitionIdSize
 	var response []byte
 	for attempt := 0; ; attempt++ {
-		response, err = c.do(ctx, rawRequest{code: command.SendMessagesCode, payload: payload})
+		// The query names the partition, and the operation of an attempt keeps
+		// it, so an attempt after a reroute takes a query of its own.
+		query, queryErr := partitionQuery(command.SendMessagesCode, payload)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		response, err = c.drive(ctx, command.SendMessagesCode, query, frame, nil, nil)
 		if err == nil {
 			break
 		}

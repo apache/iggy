@@ -64,3 +64,18 @@ func TestFramePool_AFrameHoldsLessThanTwiceItsLength(t *testing.T) {
 		}
 	}
 }
+
+// TestFramePool_LongerFramesOfAClassTakeTheSameBytes pins the capacity of pooled bytes: frames that grow by a byte within one size class take the bytes that the first of them allocated
+func TestFramePool_LongerFramesOfAClassTakeTheSameBytes(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop entries at random")
+	}
+	source := make([]byte, 256<<10)
+	size := 192 << 10
+	// AllocsPerRun discards its warm-up run, which is the one that allocates the bytes
+	allocs := testing.AllocsPerRun(127, func() {
+		copyFrame(source[:size]).release()
+		size++
+	})
+	assert.Equal(t, 1.0, allocs, "each frame allocates only itself")
+}
