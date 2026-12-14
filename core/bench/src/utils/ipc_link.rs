@@ -44,7 +44,7 @@ const IPC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The shared memory link of one bench client, from the end of its wait on.
 pub struct IpcMonitor {
     client: IggyRwLock<ClientWrapper>,
-    /// The TCP links of the client that started before the wait ended.
+    /// The TCP start counter when the wait ended.
     starts: u64,
 }
 
@@ -67,19 +67,16 @@ pub async fn wait_until_client_uses_link(
 }
 
 impl IpcMonitor {
-    /// Fails when the connection on the shared memory link used TCP after the
-    /// wait: it uses TCP now, or a TCP link of it started, also when it moved
-    /// to a new shared memory link since. `actor` and `actor_id` name
-    /// the client in the log.
+    /// Fails if the connection could have used TCP or changed owners since the wait.
     ///
     /// # Errors
-    /// [`IggyError::CannotEstablishConnection`] when a connection used TCP.
+    /// [`IggyError::CannotEstablishConnection`] when the batch may include TCP work.
     pub async fn check(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
         if tcp_link_starts(&self.client).await == Some(self.starts) {
             return Ok(());
         }
         error!(
-            "{actor} #{actor_id} stops the run: the connection of its client on the shared memory link used TCP after the wait for the link, so its last batch can have used TCP."
+            "{actor} #{actor_id} lost or replaced its shared memory link. The last batch may include TCP traffic."
         );
         Err(IggyError::CannotEstablishConnection)
     }
@@ -120,7 +117,7 @@ where
         }
         if Instant::now() >= deadline {
             error!(
-                "{actor} #{actor_id} stays on TCP: its client does not use the shared memory link within {IPC_MOVE_TIMEOUT:?}. The SDK logs why each connection stays on TCP, as \"Replica N stays on TCP: <reason>\"."
+                "{actor} #{actor_id} still uses TCP after {IPC_MOVE_TIMEOUT:?}. Set RUST_LOG=info,iggy::links=debug to see why the SDK retries or stays on TCP."
             );
             return Err(IggyError::CannotEstablishConnection);
         }
