@@ -135,6 +135,22 @@ fn given_an_open_journal_when_a_second_writer_opens_it_should_be_refused() {
 }
 
 #[test]
+fn given_an_inherited_descriptor_when_the_owner_exits_should_release_the_writer_lock() {
+    let directory = TempDir::new().expect("directory");
+    let (owner, _) = TestJournal::open(directory.path()).expect("writer");
+    let inherited = owner.lock.try_clone().expect("duplicate lock descriptor");
+    drop(owner);
+
+    let (next, _) = TestJournal::open(directory.path()).expect("next writer");
+    assert_eq!(next.term(), OwnerTerm(2));
+    drop(inherited);
+    assert!(matches!(
+        TestJournal::open(directory.path()),
+        Err(JournalError::Locked(_))
+    ));
+}
+
+#[test]
 fn given_a_record_from_an_older_or_unclaimed_term_when_appending_should_refuse_it() {
     let directory = TempDir::new().expect("directory");
     drop(TestJournal::open(directory.path()).expect("term 1"));

@@ -26,7 +26,6 @@ publish = false
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
-fs2 = { workspace = true }
 iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 reqwest = { workspace = true }

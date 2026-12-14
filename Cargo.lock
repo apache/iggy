@@ -11631,7 +11631,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "clap",
- "fs2",
  "iggy",
  "iggy_binary_protocol",
  "reqwest 0.13.5",

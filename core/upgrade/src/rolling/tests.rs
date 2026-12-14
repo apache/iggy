@@ -731,3 +731,44 @@ async fn given_a_process_exit_before_closing_when_resuming_should_repair_forward
         2
     );
 }
+
+#[tokio::test]
+async fn given_a_running_build_without_identity_when_surveying_should_explain_the_blocked_slots() {
+    let mut executor = FakeWorld::new(3, SOURCE, BTreeMap::new());
+    let observed = survey(&executor.clone(), &mut executor)
+        .await
+        .expect("survey");
+    let assessment = assess(
+        &compiled_matrix().expect("catalog"),
+        &request(),
+        &deployment_observation(&observed),
+        &observed.control_proof(true),
+    )
+    .expect("assess");
+
+    assert_eq!(observed.processes.len(), 3);
+    assert_eq!(assessment.source, None);
+    assert_eq!(assessment.blockers.len(), 3);
+    assert!(assessment.explain().contains("unknown_build on node 2"));
+    assert!(!assessment.is_executable());
+    assert!(rolling_plan(&observed, target(), None).is_err());
+}
+
+#[tokio::test]
+async fn given_a_mismatched_http_pid_when_surveying_should_block_before_opening_a_window() {
+    let cluster = world(3);
+    let mut executor = world(3);
+    cluster.apply(Twist::ExternalRestart(NodeSlot(3)));
+    let observed = survey(&cluster, &mut executor).await.expect("survey");
+    let assessment = assess(
+        &compiled_matrix().expect("catalog"),
+        &request(),
+        &deployment_observation(&observed),
+        &observed.control_proof(true),
+    )
+    .expect("assess");
+
+    assert!(!assessment.is_executable());
+    assert!(assessment.explain().contains("node 3"));
+    assert!(rolling_plan(&observed, target(), None).is_err());
+}

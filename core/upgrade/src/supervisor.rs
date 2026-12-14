@@ -19,14 +19,15 @@ use crate::ids::{BootIdentity, Digest, NodeSlot};
 use crate::release::{ReleaseIdentity, ReportedIdentity};
 use async_trait::async_trait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::Signal;
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
+use rustix::process::{Signal, getegid, geteuid};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -291,11 +292,11 @@ pub trait SlotExecutor: Send + Sync {
         slot: NodeSlot,
         selected: &SelectedExecutable,
     ) -> Result<ProcessIdentity, ExecutorError>;
-    /// The build identity the running image of `process` reports.
+    /// The running image's identity, or `None` if it cannot report one.
     async fn release_of(
         &mut self,
         process: &ProcessIdentity,
-    ) -> Result<ReleaseIdentity, ExecutorError>;
+    ) -> Result<Option<ReleaseIdentity>, ExecutorError>;
 }
 
 /// The Linux local executor of exactly the configured processes and volumes.
@@ -454,6 +455,7 @@ impl Supervisor {
         }
         let configuration = self.configuration_digest(slot)?;
         let launch = self.launch(slot)?;
+        let owner = fs::metadata(&launch.data_directory).map_err(io_at(&launch.data_directory))?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -471,6 +473,9 @@ impl Supervisor {
             .stdout(log)
             .stderr(log_copy)
             .process_group(0);
+        if owner.uid() != geteuid().as_raw() || owner.gid() != getegid().as_raw() {
+            let _: &mut Command = command.uid(owner.uid()).gid(owner.gid());
+        }
         let mut child = command.spawn().map_err(|source| SupervisorError::Spawn {
             path: executable.to_path_buf(),
             source,
@@ -679,15 +684,7 @@ impl Supervisor {
                 Ok(held) => held,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    let command = fs::read_to_string(base.join("comm")).map_err(io_at(&base))?;
-                    let name = command.trim_end();
-                    let executable = self
-                        .launch(slot)?
-                        .executable
-                        .file_name()
-                        .and_then(|file_name| file_name.to_str())
-                        .unwrap_or("iggy-server");
-                    if name == "iggy-server" || executable.starts_with(name) {
+                    if inaccessible_server(ProcessId(pid), &self.launch(slot)?.executable)? {
                         return Err(io_at(&base)(error));
                     }
                     continue;
@@ -965,7 +962,7 @@ impl SlotExecutor for LocalExecutor {
     async fn release_of(
         &mut self,
         process: &ProcessIdentity,
-    ) -> Result<ReleaseIdentity, ExecutorError> {
+    ) -> Result<Option<ReleaseIdentity>, ExecutorError> {
         if self.supervisor.probe(process)? == ProcessState::Exited {
             return Err(SupervisorError::IdentityMismatch {
                 slot: process.slot,
@@ -974,7 +971,11 @@ impl SlotExecutor for LocalExecutor {
             .into());
         }
         let reported =
-            checked_executable(proc_path(process.pid, "exe"), process.executable).await?;
+            match checked_executable(proc_path(process.pid, "exe"), process.executable).await {
+                Ok(reported) => reported,
+                Err(SupervisorError::BuildIdentity { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
         if reported.digest != process.executable {
             return Err(SupervisorError::ExecutableMismatch {
                 path: proc_path(process.pid, "exe"),
@@ -983,20 +984,37 @@ impl SlotExecutor for LocalExecutor {
             }
             .into());
         }
-        Ok(reported.release)
+        Ok(Some(reported.release))
     }
 }
 
 async fn checked_executable(
     path: PathBuf,
     expected: Digest,
-) -> Result<ExecutableIdentity, ExecutorError> {
+) -> Result<ExecutableIdentity, SupervisorError> {
+    let executable = path.clone();
     tokio::task::spawn_blocking(move || {
-        Supervisor::report_identity(&path, Some(expected), Duration::from_secs(10))
+        Supervisor::report_identity(&executable, Some(expected), Duration::from_secs(10))
     })
     .await
-    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
-    .map_err(ExecutorError::from)
+    .map_err(|error| io_at(&path)(io::Error::other(error)))?
+}
+
+fn inaccessible_server(pid: ProcessId, executable: &Path) -> Result<bool, SupervisorError> {
+    let path = proc_path(pid, "comm");
+    let command = match fs::read_to_string(&path) {
+        Ok(command) => command,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_at(&path)(error)),
+    };
+    let name = command.trim_end();
+    let executable = executable
+        .file_name()
+        .and_then(|file_name| file_name.to_str())
+        .unwrap_or("iggy-server");
+    // A zombie has closed every descriptor, but /proc can still deny access to its fd directory.
+    Ok((name == "iggy-server" || executable.starts_with(name))
+        && !stat_of(pid).is_some_and(|stat| stat.zombie))
 }
 
 fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {

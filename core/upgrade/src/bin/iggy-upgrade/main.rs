@@ -230,7 +230,11 @@ async fn roll(deployment: &Deployment, arguments: RollArguments) -> Result<ExitC
 fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
     let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
     let Some(plan) = state.open_plan().or_else(|| state.latest_plan()) else {
-        print("No plan was ever accepted.")?;
+        print(if json {
+            "null"
+        } else {
+            "No plan was ever accepted."
+        })?;
         return Ok(ExitCode::SUCCESS);
     };
     if json {
@@ -348,6 +352,11 @@ fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandE
         }
         RollProgress::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;
+            if cancelling {
+                print(
+                    "Cancellation was recorded. Take the recovery action, then run resume to apply it.",
+                )?;
+            }
             Ok(ExitCode::from(HALTED))
         }
     }

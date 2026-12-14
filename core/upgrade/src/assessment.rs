@@ -63,8 +63,8 @@ pub struct SlotObservation {
     pub slot: NodeSlot,
     /// The disk bound to the slot.
     pub disk: DiskIncarnation,
-    /// The build line the running executable reports.
-    pub release: ReleaseKey,
+    /// The build line, absent when the running executable cannot report its identity.
+    pub release: Option<ReleaseKey>,
     /// The digest of the running executable.
     pub executable: Digest,
     /// The digest of the effective configuration, overrides included.
@@ -168,6 +168,8 @@ pub struct ControlProof {
 pub enum BlockerKind {
     /// No route reaches the target.
     NoRoute,
+    /// A running executable reports no build identity.
+    UnknownBuild,
     /// The slots run different build lines.
     MixedSource,
     /// A slot runs a different executable from its peers on the same build line.
@@ -313,7 +315,7 @@ impl Assessment {
     #[must_use]
     pub fn explain(&self) -> String {
         let mut lines = vec![self.source.as_ref().map_or_else(
-            || "Source: the slots run different builds.".to_owned(),
+            || "Source: no single verified build.".to_owned(),
             |source| format!("Source: {source}."),
         )];
         for route in &self.routes.feasible {
@@ -372,19 +374,34 @@ pub fn assess(
     control: &ControlProof,
 ) -> Result<Assessment, AssessmentError> {
     let digest = input_digest(matrix, request, observation, control)?;
-    let releases: BTreeSet<&ReleaseKey> =
-        observation.slots.iter().map(|slot| &slot.release).collect();
-    let source = (releases.len() == 1)
-        .then(|| releases.first().map(|release| (*release).clone()))
-        .flatten();
     let mut blockers = Vec::new();
-    let Some(source_key) = source.clone() else {
+    let mut releases = BTreeSet::new();
+    for slot in &observation.slots {
+        if let Some(release) = slot.release.as_ref() {
+            let _: bool = releases.insert(release);
+        } else {
+            blockers.push(Blocker {
+                kind: BlockerKind::UnknownBuild,
+                owner: BlockerOwner::Operator,
+                subject: format!("{} (missing --build-identity)", slot.slot),
+                next_action: NextAction::UnifySource,
+            });
+        }
+    }
+    if releases.len() > 1 || observation.slots.is_empty() {
         blockers.push(Blocker {
             kind: BlockerKind::MixedSource,
             owner: BlockerOwner::Operator,
             subject: "deployment".to_owned(),
             next_action: NextAction::UnifySource,
         });
+    }
+    let source = releases
+        .first()
+        .filter(|_| blockers.is_empty())
+        .copied()
+        .cloned();
+    let Some(source_key) = source.as_ref() else {
         return Ok(Assessment {
             source,
             routes: RouteSearch {
@@ -396,7 +413,7 @@ pub fn assess(
             digest,
         });
     };
-    let routes = matrix.routes(&source_key, &request.target, &request.profile);
+    let routes = matrix.routes(source_key, &request.target, &request.profile);
     let selected = match preferred_route(&routes) {
         Preference::None => {
             blockers.push(Blocker {
@@ -606,10 +623,12 @@ fn deployment_blockers(
 fn artifact_drift(observation: &DeploymentObservation, blockers: &mut Vec<Blocker>) {
     let mut executables: BTreeMap<&ReleaseKey, BTreeSet<Digest>> = BTreeMap::new();
     for slot in &observation.slots {
-        let _: bool = executables
-            .entry(&slot.release)
-            .or_default()
-            .insert(slot.executable);
+        if let Some(release) = &slot.release {
+            let _: bool = executables
+                .entry(release)
+                .or_default()
+                .insert(slot.executable);
+        }
     }
     for (release, digests) in executables {
         if digests.len() > 1 {
@@ -714,7 +733,7 @@ struct DigestInputs<'inputs> {
 struct DigestSlot<'inputs> {
     slot: NodeSlot,
     disk: DiskIncarnation,
-    release: &'inputs ReleaseKey,
+    release: Option<&'inputs ReleaseKey>,
     executable: Digest,
     configuration: Digest,
     role: SlotRole,
@@ -736,7 +755,7 @@ fn input_digest(
         .map(|slot| DigestSlot {
             slot: slot.slot,
             disk: slot.disk,
-            release: &slot.release,
+            release: slot.release.as_ref(),
             executable: slot.executable,
             configuration: slot.configuration,
             role: slot.role,

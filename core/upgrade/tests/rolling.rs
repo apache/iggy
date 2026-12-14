@@ -226,6 +226,7 @@ impl Cluster {
                 slot: NodeSlot(slot),
                 tcp: node.tcp.to_string(),
                 http: Some(format!("http://{}", node.http)),
+                metrics_path: "/rolling-metrics".to_owned(),
             })
             .collect();
         let control = SdkClusterControl::new(
@@ -346,6 +347,10 @@ fn launch(root: &Path, addresses: &[NodeAddresses], slot: u8, server: &Path) -> 
         ("IGGY_TCP_ADDRESS".to_owned(), own.tcp.to_string()),
         ("IGGY_HTTP_ADDRESS".to_owned(), own.http.to_string()),
         ("IGGY_HTTP_ENABLED".to_owned(), "true".to_owned()),
+        (
+            "IGGY_HTTP_METRICS_ENDPOINT".to_owned(),
+            "/rolling-metrics".to_owned(),
+        ),
         ("IGGY_QUIC_ENABLED".to_owned(), "false".to_owned()),
         ("IGGY_WEBSOCKET_ENABLED".to_owned(), "false".to_owned()),
         ("IGGY_ROOT_USERNAME".to_owned(), ROOT.to_owned()),

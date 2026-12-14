@@ -596,10 +596,19 @@ pub enum Conflict {
 #[derive(Debug)]
 pub struct ControlJournal<P> {
     directory: PathBuf,
-    _lock: File,
+    lock: File,
     records_index: u64,
     records: File,
     state: JournalState<P>,
+}
+
+impl<P> Drop for ControlJournal<P> {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the same open file description until exec.
+        if let Err(error) = self.lock.unlock() {
+            tracing::warn!(directory = %self.directory.display(), %error, "Could not release the journal lock");
+        }
+    }
 }
 
 impl<P: PlanPayload> ControlJournal<P> {
@@ -665,7 +674,7 @@ impl<P: PlanPayload> ControlJournal<P> {
         }
         let mut journal = Self {
             directory: directory.to_path_buf(),
-            _lock: lock,
+            lock,
             records_index: loaded.records_index,
             records,
             state: loaded.state,

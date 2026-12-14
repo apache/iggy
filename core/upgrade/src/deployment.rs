@@ -59,6 +59,9 @@ pub struct ClusterAccess {
     /// The longest wait for one call, in milliseconds.
     #[serde(default = "default_call_timeout_ms")]
     pub call_timeout_ms: u64,
+    /// The HTTP path serving the partition recovery gauges on every node.
+    #[serde(default = "default_metrics_path")]
+    pub metrics_path: String,
     /// Whether replica links authenticate.
     #[serde(default)]
     pub replica_auth: bool,
@@ -202,6 +205,13 @@ impl Deployment {
         if self.slots.is_empty() {
             return Err(invalid("no slots configured".into()));
         }
+        if !self.cluster.metrics_path.starts_with('/')
+            || self.cluster.metrics_path.contains(['?', '#'])
+        {
+            return Err(invalid(
+                "cluster.metrics_path must be an absolute HTTP path".into(),
+            ));
+        }
         let policy = self.policy;
         for (name, value) in [
             ("poll_interval_ms", policy.poll_interval_ms),
@@ -289,6 +299,7 @@ impl Deployment {
                 slot: NodeSlot(slot.slot),
                 tcp: slot.tcp.clone(),
                 http: Some(slot.http.clone()),
+                metrics_path: self.cluster.metrics_path.clone(),
             })
             .collect()
     }
@@ -436,6 +447,10 @@ impl fmt::Display for CredentialSource {
     }
 }
 
+fn default_metrics_path() -> String {
+    "/metrics".to_owned()
+}
+
 const fn default_call_timeout_ms() -> u64 {
     10_000
 }
@@ -509,6 +524,15 @@ mod tests {
         assert_eq!(launches[0].environment["IGGY_ROOT_PASSWORD"], "root secret");
         assert!(!printed.contains("root secret"), "{printed}");
         assert_eq!(deployment.policy, PolicySettings::default());
+        assert_eq!(deployment.endpoints()[0].metrics_path, "/metrics");
+        let custom = SAMPLE.replace("[cluster]", "[cluster]\nmetrics_path = '/gauges'");
+        fs::write(&path, &custom).expect("custom metrics path");
+        assert_eq!(
+            Deployment::load(&path).expect("load").endpoints()[0].metrics_path,
+            "/gauges"
+        );
+        fs::write(&path, custom.replace("/gauges", "gauges")).expect("invalid metrics path");
+        assert!(Deployment::load(&path).is_err());
     }
 
     #[test]

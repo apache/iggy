@@ -47,6 +47,7 @@ use tokio::time::Instant;
 pub const CANCEL_MARKER: &str = "cancel.request";
 /// The namespace the assessment gives the metadata group.
 pub const METADATA_NAMESPACE: GroupNamespace = GroupNamespace(0);
+const GAUGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The immutable inputs of one rolling plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +135,8 @@ pub struct Survey {
     pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
     /// The build line each running process reports.
     pub releases: BTreeMap<NodeSlot, ReleaseIdentity>,
+    /// Slots whose HTTP endpoints did not prove the process and serve its partition gauges.
+    pub missing_evidence: BTreeMap<NodeSlot, ControlError>,
 }
 
 impl Survey {
@@ -218,6 +221,7 @@ struct Missing {
     reason: String,
     other_lost: Option<NodeSlot>,
     wrong_disk: bool,
+    retry_after: Duration,
 }
 
 impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
@@ -672,12 +676,12 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 ));
             }
         }
-        match self.cluster.node_evidence(members.observer).await {
-            Ok(primary) => Gate::Open(Authorization {
+        match self.cluster.applied_position(members.observer).await {
+            Ok(applied) => Gate::Open(Authorization {
                 revision: members.revision,
                 observer: members.observer,
                 metadata_view: members.metadata_view,
-                floor: Some(primary.applied),
+                floor: Some(applied),
             }),
             Err(error) => Gate::Wait(error.to_string()),
         }
@@ -1041,7 +1045,12 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 "{slot} has not rejoined yet: {}.",
                 missing.reason
             );
-            self.pause().await;
+            tokio::time::sleep(
+                missing
+                    .retry_after
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
         }
     }
 
@@ -1056,6 +1065,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             reason,
             other_lost: None,
             wrong_disk: false,
+            retry_after: self.policy.poll_interval,
         };
         let members = self
             .cluster
@@ -1071,8 +1081,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     "{slot} reports disk {:032x}, the plan keeps {:032x}",
                     member.disk.0, intent.target.disk.0
                 ),
-                other_lost: None,
                 wrong_disk: true,
+                other_lost: None,
+                retry_after: Duration::ZERO,
             });
         }
         if member.health != NodeHealth::Ready {
@@ -1080,19 +1091,21 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         }
         let floor = match (intent.expected.observer, intent.expected.applied_floor) {
             (Some(observer), Some(floor)) if observer == members.observer => floor,
-            _ => {
-                self.cluster
-                    .node_evidence(members.observer)
-                    .await
-                    .map_err(|error| missing(error.to_string()))?
-                    .applied
-            }
+            _ => self
+                .cluster
+                .applied_position(members.observer)
+                .await
+                .map_err(|error| missing(error.to_string()))?,
         };
+        let retry_after = self.policy.poll_interval.max(GAUGE_POLL_INTERVAL);
         let evidence = self
             .cluster
-            .rejoin_evidence(slot, floor)
+            .rejoin_evidence(slot, floor, process.pid.0)
             .await
-            .map_err(|error| missing(error.to_string()))?;
+            .map_err(|error| Missing {
+                retry_after,
+                ..missing(error.to_string())
+            })?;
         if evidence.process_id != process.pid.0 {
             return Err(missing(format!(
                 "process {} answered for {slot}, the supervisor started {}",
@@ -1106,16 +1119,20 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             )));
         }
         if !evidence.partitions_settled() {
-            return Err(missing(format!(
-                "{slot} has {} copies awaiting load, {} recovering and {} untrusted",
-                evidence.awaiting_load, evidence.storage_recovering, evidence.untrusted_log
-            )));
+            return Err(Missing {
+                retry_after,
+                ..missing(format!(
+                    "{slot} has {} copies awaiting load, {} recovering and {} untrusted",
+                    evidence.awaiting_load, evidence.storage_recovering, evidence.untrusted_log
+                ))
+            });
         }
         if let Some(lost) = unready_voter(plan, &members, Some(slot)) {
             return Err(Missing {
                 reason: format!("{lost} is not ready"),
                 other_lost: Some(lost),
                 wrong_disk: false,
+                retry_after,
             });
         }
         Ok(StepOutcome::Rejoined {
@@ -1423,15 +1440,31 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
     let lifetime = cluster.lifetime().await?;
     let mut processes = BTreeMap::new();
     let mut releases = BTreeMap::new();
+    let mut missing_evidence = BTreeMap::new();
     for member in members
         .members
         .iter()
         .filter(|member| member.role != MemberRole::None)
     {
         if let [process] = executor.occupants(member.slot).await?.as_slice() {
-            let release = executor.release_of(process).await?;
-            let _: Option<ProcessIdentity> = processes.insert(member.slot, *process);
-            let _: Option<ReleaseIdentity> = releases.insert(member.slot, release);
+            let slot = member.slot;
+            let _: Option<ProcessIdentity> = processes.insert(slot, *process);
+            if let Some(release) = executor.release_of(process).await? {
+                let _: Option<ReleaseIdentity> = releases.insert(slot, release);
+            }
+            let error = match cluster
+                .rejoin_evidence(slot, MetadataPosition(0), process.pid.0)
+                .await
+            {
+                Ok(proof) if proof.process_id == process.pid.0 => continue,
+                Ok(proof) => ControlError::Evidence(format!(
+                    "process {} answered for {slot}, expected {}",
+                    proof.process_id, process.pid.0
+                )),
+                Err(error) => error,
+            };
+            tracing::warn!(slot = slot.0, %error, "Cannot verify the local process and partition gauges");
+            let _: Option<ControlError> = missing_evidence.insert(slot, error);
         }
     }
     Ok(Survey {
@@ -1439,6 +1472,7 @@ pub async fn survey<C: ClusterControl, E: SlotExecutor>(
         members,
         processes,
         releases,
+        missing_evidence,
     })
 }
 
@@ -1474,6 +1508,9 @@ pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
         let process = survey.processes.get(&member.slot);
         let health = match (process, member.health) {
             (None, _) | (Some(_), NodeHealth::Unreachable) => SlotHealth::Unreachable,
+            (Some(_), _) if survey.missing_evidence.contains_key(&member.slot) => {
+                SlotHealth::Unknown
+            }
             (Some(_), NodeHealth::Ready) => SlotHealth::Ready,
             (Some(_), NodeHealth::Reachable) => SlotHealth::Recovering,
             (Some(_), NodeHealth::Unknown) => SlotHealth::Unknown,
@@ -1484,13 +1521,13 @@ pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
                 let _: bool = eligible.insert(member.slot);
             }
         }
-        let Some(release) = survey.releases.get(&member.slot) else {
-            continue;
-        };
         slots.push(SlotObservation {
             slot: member.slot,
             disk: member.disk,
-            release: release.key.clone(),
+            release: survey
+                .releases
+                .get(&member.slot)
+                .map(|release| release.key.clone()),
             executable: process.map_or(Digest([0; 32]), |process| process.executable),
             configuration: process.map_or(Digest([0; 32]), |process| process.configuration),
             role,
@@ -1535,6 +1572,20 @@ pub fn rolling_plan(
         .iter()
         .filter(|member| member.role != MemberRole::None)
         .collect();
+    if let Some((slot, error)) = survey.missing_evidence.first_key_value() {
+        return Err(RollingError::InvalidPlan(format!(
+            "{slot} has no local evidence ({error})"
+        )));
+    }
+    if let Some(member) = members
+        .iter()
+        .find(|member| !survey.releases.contains_key(&member.slot))
+    {
+        return Err(RollingError::InvalidPlan(format!(
+            "{} reports no build identity",
+            member.slot
+        )));
+    }
     let order = order.unwrap_or_else(|| {
         let mut slots: Vec<NodeSlot> = members.iter().map(|member| member.slot).collect();
         slots.sort_by_key(|slot| (*slot == survey.members.observer, *slot));

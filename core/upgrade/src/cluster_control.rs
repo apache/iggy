@@ -40,7 +40,6 @@ pub const AWAITING_LOAD_GAUGE: &str = "partitions_awaiting_load";
 pub const STORAGE_RECOVERING_GAUGE: &str = "partitions_storage_recovering";
 /// The gauge of partition copies waiting for trusted history.
 pub const UNTRUSTED_LOG_GAUGE: &str = "partitions_untrusted_log";
-const METRICS_PATH: &str = "/metrics";
 const STATS_PATH: &str = "/stats";
 const LOCAL_READ_PATH: &str = "/cluster/members?consistency=serializable&limit=1";
 const LOGIN_PATH: &str = "/users/login";
@@ -261,11 +260,16 @@ pub trait ClusterControl: Send + Sync {
     ) -> Result<MutationView, ControlError>;
     /// What `slot` reports about itself, read directly from that node.
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError>;
-    /// Read recovery gauges once the local applied position reaches the required floor.
+    /// Read the node's metadata position without requiring partition gauges.
+    async fn applied_position(&self, slot: NodeSlot) -> Result<MetadataPosition, ControlError> {
+        Ok(self.node_evidence(slot).await?.applied)
+    }
+    /// Read recovery gauges after checking the local applied position and process identity.
     async fn rejoin_evidence(
         &self,
         slot: NodeSlot,
         _floor: MetadataPosition,
+        _expected_pid: u32,
     ) -> Result<NodeEvidence, ControlError> {
         self.node_evidence(slot).await
     }
@@ -280,6 +284,8 @@ pub struct ClusterEndpoint {
     pub tcp: String,
     /// The HTTP base URL, `http://host:port`, for node-local evidence.
     pub http: Option<String>,
+    /// The HTTP path serving the partition recovery gauges.
+    pub metrics_path: String,
 }
 
 /// A user name and password. The password never appears in output.
@@ -520,6 +526,88 @@ impl SdkClusterControl {
         }
         response.error_for_status().map_err(ControlError::from)
     }
+
+    fn http_endpoint(&self, slot: NodeSlot) -> Result<(&str, &ClusterEndpoint), ControlError> {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.slot == slot)
+            .and_then(|endpoint| endpoint.http.as_deref().map(|base| (base, endpoint)))
+            .ok_or_else(|| ControlError::Evidence(format!("{slot} has no HTTP address")))
+    }
+
+    async fn local_position(
+        &self,
+        slot: NodeSlot,
+        base: &str,
+    ) -> Result<MetadataPosition, ControlError> {
+        let local = self.get(slot, base, LOCAL_READ_PATH).await?;
+        let applied = local
+            .headers()
+            .get(APPLIED_OP_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| ControlError::Evidence(format!("{slot} sent no {APPLIED_OP_HEADER}")))?;
+        let observed = local
+            .json::<ClusterMembers>()
+            .await
+            .map_err(ControlError::from)?
+            .observation
+            .observer
+            .get();
+        if observed != slot.0 {
+            return Err(ControlError::Evidence(format!(
+                "expected {slot}, endpoint reports node {observed}"
+            )));
+        }
+        Ok(MetadataPosition(applied))
+    }
+
+    async fn local_evidence(
+        &self,
+        slot: NodeSlot,
+        floor: MetadataPosition,
+        expected_pid: Option<u32>,
+    ) -> Result<NodeEvidence, ControlError> {
+        let (base, endpoint) = self.http_endpoint(slot)?;
+        let applied = self.local_position(slot, base).await?;
+        if applied < floor {
+            return Err(ControlError::Evidence(format!(
+                "{slot} applied metadata op {}, the primary had {}",
+                applied.0, floor.0
+            )));
+        }
+        let stats: Stats = self
+            .get(slot, base, STATS_PATH)
+            .await?
+            .json()
+            .await
+            .map_err(ControlError::from)?;
+        if let Some(pid) = expected_pid
+            && pid != stats.process_id
+        {
+            return Err(ControlError::Evidence(format!(
+                "process {} answered for {slot}, expected {pid}",
+                stats.process_id
+            )));
+        }
+        let metrics = self
+            .get(slot, base, &endpoint.metrics_path)
+            .await?
+            .text()
+            .await
+            .map_err(ControlError::from)?;
+        let gauge = |name: &str| {
+            gauge_sum(&metrics, name)
+                .ok_or_else(|| ControlError::Evidence(format!("{slot} exports no {name}")))
+        };
+        Ok(NodeEvidence {
+            process_id: stats.process_id,
+            applied,
+            awaiting_load: gauge(AWAITING_LOAD_GAUGE)?,
+            storage_recovering: gauge(STORAGE_RECOVERING_GAUGE)?,
+            untrusted_log: gauge(UNTRUSTED_LOG_GAUGE)?,
+        })
+    }
 }
 
 #[async_trait]
@@ -720,68 +808,21 @@ impl ClusterControl for SdkClusterControl {
     }
 
     async fn node_evidence(&self, slot: NodeSlot) -> Result<NodeEvidence, ControlError> {
-        self.rejoin_evidence(slot, MetadataPosition(0)).await
+        self.local_evidence(slot, MetadataPosition(0), None).await
+    }
+
+    async fn applied_position(&self, slot: NodeSlot) -> Result<MetadataPosition, ControlError> {
+        let (base, _) = self.http_endpoint(slot)?;
+        self.local_position(slot, base).await
     }
 
     async fn rejoin_evidence(
         &self,
         slot: NodeSlot,
         floor: MetadataPosition,
+        expected_pid: u32,
     ) -> Result<NodeEvidence, ControlError> {
-        let base = self
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.slot == slot)
-            .and_then(|endpoint| endpoint.http.clone())
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} has no HTTP address")))?;
-        let local = self.get(slot, &base, LOCAL_READ_PATH).await?;
-        let applied = local
-            .headers()
-            .get(APPLIED_OP_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| ControlError::Evidence(format!("{slot} sent no {APPLIED_OP_HEADER}")))?;
-        if applied < floor.0 {
-            return Err(ControlError::Evidence(format!(
-                "{slot} applied metadata op {applied}, the primary had {}",
-                floor.0
-            )));
-        }
-        let observed = local
-            .json::<ClusterMembers>()
-            .await
-            .map_err(ControlError::from)?
-            .observation
-            .observer
-            .get();
-        if observed != slot.0 {
-            return Err(ControlError::Evidence(format!(
-                "expected {slot}, endpoint reports node {observed}"
-            )));
-        }
-        let stats: Stats = self
-            .get(slot, &base, STATS_PATH)
-            .await?
-            .json()
-            .await
-            .map_err(ControlError::from)?;
-        let metrics = self
-            .get(slot, &base, METRICS_PATH)
-            .await?
-            .text()
-            .await
-            .map_err(ControlError::from)?;
-        let gauge = |name: &str| {
-            gauge_sum(&metrics, name)
-                .ok_or_else(|| ControlError::Evidence(format!("{slot} exports no {name}")))
-        };
-        Ok(NodeEvidence {
-            process_id: stats.process_id,
-            applied: MetadataPosition(applied),
-            awaiting_load: gauge(AWAITING_LOAD_GAUGE)?,
-            storage_recovering: gauge(STORAGE_RECOVERING_GAUGE)?,
-            untrusted_log: gauge(UNTRUSTED_LOG_GAUGE)?,
-        })
+        self.local_evidence(slot, floor, Some(expected_pid)).await
     }
 }
 

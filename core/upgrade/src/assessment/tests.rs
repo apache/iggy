@@ -317,7 +317,7 @@ fn given_slots_on_different_builds_when_assessing_should_block_before_any_route(
     let matrix = compiled_matrix().expect("catalog");
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut observation = observation(15);
-    observation.slots[0].release = wire_key(14);
+    observation.slots[0].release = Some(wire_key(14));
 
     let assessment = assess(&matrix, &request, &observation, &exclusive()).expect("assess");
 
@@ -394,7 +394,7 @@ fn slots(release: &ReleaseKey) -> Vec<SlotObservation> {
         .map(|slot| SlotObservation {
             slot: NodeSlot(slot),
             disk: DiskIncarnation(u128::from(slot) + 100),
-            release: release.clone(),
+            release: Some(release.clone()),
             executable: Digest::of(release.to_string().as_bytes()),
             configuration: Digest::of(b"configuration"),
             role: SlotRole::Voter,

@@ -670,14 +670,7 @@ impl SlotExecutor for FakeWorld {
     async fn release_of(
         &mut self,
         process: &ProcessIdentity,
-    ) -> Result<ReleaseIdentity, ExecutorError> {
-        self.state()
-            .releases
-            .get(&process.executable)
-            .cloned()
-            .ok_or_else(|| ExecutorError::Refused {
-                kind: ExecutorRefusal::ExecutableChanged,
-                detail: "the fake knows no such build".to_owned(),
-            })
+    ) -> Result<Option<ReleaseIdentity>, ExecutorError> {
+        Ok(self.state().releases.get(&process.executable).cloned())
     }
 }

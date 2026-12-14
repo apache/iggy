@@ -319,3 +319,24 @@ fn identify(path: &Path) -> ExecutableIdentity {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_an_unreaped_server_when_checking_volume_holders_should_ignore_its_closed_descriptors() {
+    let root = TempDir::new().expect("root");
+    let supervisor = supervisor(root.path(), &[1]);
+    let executable = root.path().join("iggy-server");
+    let _: u64 = fs::copy(SLEEP, &executable).expect("executable");
+    let mut child = Command::new(&executable).arg("10").spawn().expect("child");
+    let pid = ProcessId(child.id());
+    let descriptor = pidfd_of(pid).expect("pidfd");
+    let live = inaccessible_server(pid, Path::new(SLEEP));
+    child.kill().expect("kill");
+    assert!(wait_readable(&descriptor, Duration::from_secs(10), pid).expect("exit"));
+    let zombie = inaccessible_server(pid, Path::new(SLEEP));
+    let holders = supervisor.volume_holders(NodeSlot(1));
+    let _: ExitStatus = child.wait().expect("reap");
+    assert!(live.expect("live server must block"));
+    assert!(!zombie.expect("zombie must not block"));
+    assert_eq!(holders.expect("holders"), Vec::<ProcessId>::new());
+}

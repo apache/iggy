@@ -198,7 +198,9 @@ To roll back, stop all replicas and restore those copies together before you sta
 
 ## Plan and run upgrades with iggy-upgrade
 
-`iggy-upgrade` is a supervisor for the processes and volumes of one deployment on one host. It starts and stops `iggy-server` itself, so disable every service manager restart policy of those processes first. It reads a TOML deployment file that lists the control journal directory, the cluster user and the source of its password, and for every slot the node id, executable, data directory, configuration, environment, log file, TCP address and HTTP URL. The journal directory must lie outside every data directory. Passwords come from an environment variable or a file and never appear in output.
+`iggy-upgrade` supervises one deployment on one host. It starts and stops `iggy-server` itself. Disable automatic restarts in every service manager before the upgrade. Run the supervisor as the operating system user that owns the data directories. It starts each server with the user and group of its data directory and refuses the start if it cannot assume them.
+
+Keep the control journal outside every data directory. The deployment file lists the cluster user and password source, then the launch settings and addresses of each replica. Passwords come from an environment variable or a file and never appear in output.
 
 ```toml
 journal = "/var/lib/iggy-upgrade/journal"
@@ -224,6 +226,8 @@ http = "http://10.0.0.10:3000"
 
 Add one `[[slots]]` table per replica. Pass the file before the subcommand, for example `iggy-upgrade --deployment deployment.toml status`. The supervisor clears the inherited environment. Set the server arguments and environment explicitly, including the replica ID, data directory and configuration path for each slot. The TCP endpoint must accept plain TCP. HTTP uses the system trust configuration.
 
+Both `assess` and `roll` read local membership, `/stats` and the HTTP metrics endpoint on each running replica. Enable `http.metrics` on every server. The cluster user needs access to all three routes. Before opening a window, the supervisor checks that each endpoint reports the expected node and process and exposes partition recovery gauges. A running build without `--build-identity` blocks a roll. The supervisor cannot infer its identity from the file name.
+
 | Setting | Meaning |
 | --- | --- |
 | `cluster.activation_level` | Level already activated on the deployment. Check its release activation status before planning. |
@@ -231,20 +235,27 @@ Add one `[[slots]]` table per replica. Pass the file before the subcommand, for 
 | `cluster.installed_client_protocols` | Packed protocol versions used by installed clients. Include every version to check compatibility. |
 | `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
 | `cluster.call_timeout_ms` | Timeout for one cluster call. Defaults to 10000 ms. |
-| `policy.poll_interval_ms` | Delay between observations. Defaults to 250 ms. |
+| `cluster.metrics_path` | Set this to the server's `http.metrics.endpoint` path. Defaults to `/metrics`. |
+| `policy.poll_interval_ms` | Delay between observations. Defaults to 250 ms. While waiting for a node to rejoin, the supervisor waits at least one second between gauge checks unless the deadline comes sooner. |
 | `policy.stop_budget_ms`, `policy.rejoin_budget_ms` | Time to obtain a safe stop and to wait for rejoin. Defaults to 120000 and 300000 ms. |
 | `policy.request_budget_ms`, `policy.stop_grace_ms` | Time to reconcile a request and grace period before forced termination. Defaults to 60000 and 30000 ms. |
 | `slots.arguments`, `slots.environment`, `slots.working_directory` | Launch arguments, explicit environment and working directory of this process. |
 
-A halted plan keeps the maintenance window open. Check `status`, correct the reported cause and use `resume`. If the restarted process exits before the window closes, resume with the original disk available so the supervisor can start the selected executable again. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
+A halted plan can leave a maintenance window open. Check `status`, correct the reported cause and use `resume`. If you request `cancel` on a halted rolling plan, the supervisor records the cancellation. Take the recovery action first, then use `resume` to apply the cancellation.
+
+If the restarted process exits before the window closes, resume with the original disk available so the supervisor can start the selected executable again. Stop competing processes that hold the volume first. Preserve a damaged journal and its checkpoints together for recovery. Never truncate a complete record with an invalid checksum.
 
 A successful command exits with 0. A command failure returns 1, argument errors return 2, a halted plan returns 3 and a refused plan returns 4. A cancelled roll or resume also returns 4.
 
 | Command | What it does |
 | --- | --- |
-| `assess --target <path>` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It leaves server processes alone. It can create the journal, claim ownership and record the assessment digest. |
-| `roll --target <path>` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
-| `status`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
+| `assess --target <path> [--json]` | Runs the target with `--build-identity`, compares it and every running build with the compiled catalog, and explains every route to the target and what blocks it. It leaves server processes alone. It can create the journal, claim ownership and record the assessment digest. |
+| `roll --target <path> [--order <slots>]` | Restarts one node at a time when the catalog qualifies a rolling step between the two builds. Before each stop the server must assess the stop as safe, and the next node waits until the restarted one rejoined. |
+| `status [--json]`, `resume`, `cancel` | Print the open plan, continue it after its recovery choice was taken, or cancel it where that is still legal. |
+
+Pass `--json` to `assess` or `status` for machine-readable output. By default a roll restarts followers in slot order and the metadata primary last. To choose another order, list every voter and learner exactly once, for example `--order 2,1,0`.
+
+After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
 
 Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
 
