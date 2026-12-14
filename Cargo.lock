@@ -11633,6 +11633,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "server",
  "strum 0.28.0",
  "thiserror 2.0.21",
 ]

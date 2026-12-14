@@ -31,6 +31,8 @@ use std::fmt;
 /// The formats and revisions this build reads and writes, printed by `--build-identity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuildIdentity {
+    /// Version of the build identity JSON.
+    pub format: u8,
     /// Server version from `Cargo.toml`.
     pub server: &'static str,
     /// Replica wire revision that peers must match.
@@ -60,6 +62,7 @@ impl BuildIdentity {
     #[must_use]
     pub fn current() -> Self {
         Self {
+            format: 1,
             server: crate::VERSION,
             replica_wire_revision: REPLICA_WIRE_REVISION,
             protocol_minimum: IGGY_PROTOCOL_VERSION_MIN,

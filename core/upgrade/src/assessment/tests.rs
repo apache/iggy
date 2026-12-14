@@ -62,7 +62,7 @@ fn given_a_claimed_rolling_step_between_wire_revisions_when_assessing_should_ref
             .iter()
             .any(|refused| refused.reason
                 == RouteRefusal::MixedServiceRefused {
-                    refusal: "wire_revision".to_owned()
+                    refusal: crate::release::LinkRefusal::WireRevision
                 })
     );
     assert_eq!(assessment.blockers[0].kind, BlockerKind::NoRoute);
@@ -478,4 +478,50 @@ fn step(from: ReleaseKey, to: ReleaseKey, mode: StepMode, qualified: bool) -> Mi
             Qualification::Unqualified
         },
     }
+}
+
+#[test]
+fn given_revision_17_when_upgrading_to_the_candidate_should_require_tested_activation_and_complete_observations()
+ {
+    let matrix = compiled_matrix().unwrap();
+    let mut request = request(
+        crate::catalog::candidate_identity().unwrap().key,
+        &[StepMode::CoordinatedRestart],
+    );
+    let mut observed = observation(17);
+    let check = |selection: &AssessmentRequest, observation: &DeploymentObservation| {
+        assess(&matrix, selection, observation, &exclusive())
+            .unwrap()
+            .is_executable()
+    };
+    assert!(check(&request, &observed));
+    request.profile.activation_level = ActivationLevel(2);
+    assert!(!check(&request, &observed));
+    request.profile.activation_level = ActivationLevel(1);
+    observed.groups[0].busy = Some("move".into());
+    assert!(!check(&request, &observed));
+    observed.groups[0].busy = None;
+    observed.volumes.clear();
+    assert!(!check(&request, &observed));
+    let mut missing = observation(17);
+    let _removed = missing.slots.remove(1);
+    assert!(!check(&request, &missing));
+}
+
+#[test]
+fn given_duplicate_evidence_when_assessing_should_reject_ambiguous_inputs() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut observed = observation(15);
+    observed.slots.push(observed.slots[0].clone());
+    assert!(matches!(
+        assess(&matrix, &request, &observed, &exclusive()),
+        Err(AssessmentError::DuplicateSlot(_))
+    ));
+    let _removed = observed.slots.pop();
+    observed.groups.push(observed.groups[0].clone());
+    assert!(matches!(
+        assess(&matrix, &request, &observed, &exclusive()),
+        Err(AssessmentError::DuplicateGroup(_))
+    ));
 }

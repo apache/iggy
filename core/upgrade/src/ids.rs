@@ -65,7 +65,21 @@ pub struct MessageOffset(pub u64);
 
 /// A blake3 digest over a canonical encoding.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Digest(pub [u8; 32]);
+
+impl From<Digest> for String {
+    fn from(value: Digest) -> Self {
+        value.to_string()
+    }
+}
+
+impl TryFrom<String> for Digest {
+    type Error = blake3::HexError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Ok(Self(*blake3::Hash::from_hex(value)?.as_bytes()))
+    }
+}
 
 impl Digest {
     /// The digest of `bytes`.

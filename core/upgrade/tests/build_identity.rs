@@ -23,6 +23,7 @@
     reason = "a test fails loudly on a missing binary or a malformed identity"
 )]
 
+use server::build_identity::BuildIdentity;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -63,4 +64,14 @@ fn server_executable() -> PathBuf {
                 test_binary.display()
             )
         })
+}
+
+#[test]
+fn given_the_current_server_when_reading_its_identity_should_match_the_catalog_in_process() {
+    let reported: ReportedIdentity =
+        serde_json::from_str(&BuildIdentity::current().to_string()).expect("server identity");
+    assert_eq!(
+        ReleaseIdentity::try_from(reported).expect("reported version"),
+        candidate_identity().expect("catalog")
+    );
 }

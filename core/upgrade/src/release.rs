@@ -60,7 +60,7 @@ impl ReleaseKey {
     /// Whether the build is a stable release that a compatibility row can list.
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        self.server.pre.is_empty()
+        self.server.pre.is_empty() && self.server.build.is_empty()
     }
 }
 
@@ -171,7 +171,10 @@ pub enum LinkVerdict {
 }
 
 /// Why two builds refuse each other's replica links.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum LinkRefusal {
     /// The wire revisions differ.
@@ -250,6 +253,8 @@ pub struct ArtifactManifest {
 /// The JSON line `iggy-server --build-identity` prints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportedIdentity {
+    /// Version of the build identity JSON.
+    pub format: u8,
     /// Server version.
     pub server: String,
     /// Replica wire revision.
@@ -274,12 +279,27 @@ pub struct ReportedIdentity {
     pub state_manifest_magic: String,
 }
 
+/// Why a server's build identity cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    /// An unsupported build identity schema.
+    #[error("unsupported build identity format {0}")]
+    Format(u8),
+    /// A malformed server version and the parser error.
+    #[error("invalid build identity server field {0:?}: {1}")]
+    Server(String, #[source] semver::Error),
+}
+
 impl TryFrom<ReportedIdentity> for ReleaseIdentity {
-    type Error = semver::Error;
+    type Error = IdentityError;
 
     fn try_from(reported: ReportedIdentity) -> Result<Self, Self::Error> {
+        if reported.format != 1 {
+            return Err(IdentityError::Format(reported.format));
+        }
         Ok(Self {
-            key: ReleaseKey::parse(&reported.server, reported.replica_wire_revision)?,
+            key: ReleaseKey::parse(&reported.server, reported.replica_wire_revision)
+                .map_err(|error| IdentityError::Server(reported.server, error))?,
             protocol: ProtocolRange {
                 minimum: reported.protocol_minimum,
                 maximum: reported.protocol_maximum,
@@ -305,7 +325,7 @@ mod tests {
 
     #[test]
     fn given_a_reported_build_identity_when_converting_should_keep_every_format() {
-        let line = r#"{"server":"0.10.1-edge.4","replica_wire_revision":17,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}"#;
+        let line = r#"{"format":1,"server":"0.10.1-edge.4","replica_wire_revision":17,"protocol_minimum":12291,"protocol_maximum":12293,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":26,"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1"}"#;
         let reported: ReportedIdentity = serde_json::from_str(line).expect("reported identity");
 
         let identity = ReleaseIdentity::try_from(reported).expect("identity");
@@ -420,6 +440,7 @@ mod tests {
     #[test]
     fn given_an_unparsable_version_when_converting_should_refuse() {
         let reported = ReportedIdentity {
+            format: 1,
             server: "not a version".to_owned(),
             replica_wire_revision: 17,
             protocol_minimum: 0,

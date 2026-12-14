@@ -118,40 +118,52 @@ pub fn compiled_matrix() -> Result<SupportMatrix, semver::Error> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
-    let wire = |revision: u32| {
-        historical
-            .iter()
-            .find(|identity| identity.key.wire == WireRevision(revision))
-            .map_or_else(|| candidate_key.clone(), |identity| identity.key.clone())
-    };
-    let mut steps = vec![
-        coordinated_restart(wire(10), wire(12), 1, &[STOPPED_REVISION_10_EVIDENCE]),
-        coordinated_restart(wire(12), wire(13), 1, &[]),
-        coordinated_restart(wire(13), wire(14), 1, &[]),
-        coordinated_restart(wire(14), wire(15), 2, &[STOPPED_CHAIN_EVIDENCE]),
-        coordinated_restart(wire(15), wire(16), 2, &[STOPPED_CHAIN_EVIDENCE]),
-        coordinated_restart(wire(16), wire(17), 2, &[STOPPED_CHAIN_EVIDENCE]),
-        coordinated_restart(
-            wire(10),
-            candidate_key.clone(),
-            1,
-            &[STOPPED_REVISION_10_EVIDENCE],
-        ),
-        coordinated_restart(
-            wire(12),
-            candidate_key.clone(),
-            1,
-            &[STOPPED_REVISION_12_EVIDENCE],
-        ),
-    ];
-    if candidate_key.wire != WireRevision(17) {
-        steps.push(coordinated_restart(
-            wire(17),
-            candidate_key.clone(),
-            2,
-            &[STOPPED_CHAIN_EVIDENCE],
-        ));
+    let mut steps = Vec::new();
+    for identity in &historical {
+        let from = &identity.key;
+        let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
+            WireRevision(10) => (Some(12), &[STOPPED_REVISION_10_EVIDENCE]),
+            WireRevision(12) => (Some(13), &[]),
+            WireRevision(13) => (Some(14), &[]),
+            WireRevision(14..=16) => (
+                Some(from.wire.0 + 1),
+                &[STOPPED_CHAIN_EVIDENCE, STOPPED_REVISION_12_EVIDENCE],
+            ),
+            _ => (None, &[]),
+        };
+        if let Some(revision) = next
+            && let Some(to) = historical
+                .iter()
+                .find(|build| build.key.wire == WireRevision(revision))
+        {
+            steps.push(coordinated_restart(
+                from.clone(),
+                to.key.clone(),
+                1,
+                evidence,
+            ));
+        }
+        let direct: &[&str] = match from.wire {
+            WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
+            WireRevision(12) => &[STOPPED_REVISION_12_EVIDENCE],
+            WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_REVISION_12_EVIDENCE],
+            _ => continue,
+        };
+        if *from != candidate_key {
+            steps.push(coordinated_restart(
+                from.clone(),
+                candidate_key.clone(),
+                1,
+                direct,
+            ));
+        }
     }
+    steps.push(coordinated_restart(
+        candidate_key.clone(),
+        candidate_key,
+        1,
+        &[STOPPED_REVISION_12_EVIDENCE],
+    ));
     let mut identities = historical;
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);

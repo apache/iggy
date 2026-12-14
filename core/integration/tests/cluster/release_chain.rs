@@ -341,12 +341,13 @@ impl History {
             .map(|node| node.stdout_occurrences(CHECKPOINT_MARKER))
             .collect();
         let mut created = 0;
-        while self
-            .harness
-            .all_servers()
-            .iter()
-            .zip(&checkpoints)
-            .any(|(node, before)| node.stdout_occurrences(CHECKPOINT_MARKER) <= *before)
+        while created % 8 != 0
+            || self
+                .harness
+                .all_servers()
+                .iter()
+                .zip(&checkpoints)
+                .any(|(node, before)| node.stdout_occurrences(CHECKPOINT_MARKER) <= *before)
         {
             assert!(
                 created < MAX_CHECKPOINT_STREAMS,

@@ -195,8 +195,8 @@ components:
       - "rust-storage-compat"
       - "rust-sdk"
       - "rust-object-store"
-      - "rust-upgrade" # the catalog names the evidence this matrix runs
     paths:
+      - "core/upgrade/src/catalog.rs"
       - "core/message_bus/**"
       - "core/integration/tests/cluster/**"
       - "core/integration/tests/server/geo_grow_partitions_fs.rs"
@@ -239,7 +239,6 @@ components:
     depends_on:
       - "rust-workspace"
       - "rust-binary-protocol"
-      - "rust-sdk"
     paths:
       - "core/upgrade/**"
 

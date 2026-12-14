@@ -176,8 +176,8 @@ pending_kinds=()
 run_case() {
   local description="$1" tree="$2" target="$3" selector="$4"
   local log="$scratch/case-$BASHPID.log" status=0 start=$SECONDS
-  local expected_refusal="${5:-}" test_mode="${6:-ignored}" test_binary="${7:-integration}"
-  local executable="$target/iggy-server" crate=core/integration
+  local expected_refusal="${5:-}" test_mode="${6:-ignored}"
+  local executable="$target/iggy-server"
   local test_env=()
   local test_options=(--exact --nocapture)
   if [[ "$test_mode" == ignored ]]; then
@@ -190,9 +190,9 @@ run_case() {
     test_env+=("IGGY_SHARDING_CPU_ALLOCATION=1")
   fi
   (
-    cd "$tree/$crate" || exit 1
+    cd "$tree/core/integration" || exit 1
     env "CARGO_MANIFEST_DIR=$PWD" "CARGO_BIN_EXE_iggy-server=$executable" "${test_env[@]}" \
-      "$target/$test_binary" "$selector" "${test_options[@]}"
+      "$target/integration" "$selector" "${test_options[@]}"
   ) >"$log" 2>&1 || status=$?
 
   local expected_status=0 expected_result='test result: ok. 1 passed; 0 failed; 0 ignored;'
@@ -298,7 +298,7 @@ candidate_case() {
     wait_for_case
   fi
   set -m
-  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}" "${5:-integration}") &
+  (set +m; run_case "$1" "$repo" "$candidate_target" "$2" "" "${3:-ignored}") &
   pending+=("$!")
   pending_kinds+=("${4:-matrix}")
   set +m
@@ -354,8 +354,11 @@ chmod +x "$launcher"
 # Every case names both builds, so reordering cases cannot change a pair.
 select_build() {
   local side="$1" build="$2" server config revision
-  if [[ "$build" == candidate ]]; then
+  if [[ "$build" == candidate || "$build" == candidate-copy ]]; then
     server="$candidate_target/iggy-server"
+    if [[ "$build" == candidate-copy ]]; then
+      server="$candidate_target/iggy-server-copy"
+    fi
     config="$repo/core/server/config.toml"
     revision="$candidate_wire"
   else

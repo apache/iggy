@@ -164,7 +164,7 @@ pub enum BlockerKind {
     NoRoute,
     /// The slots run different build lines.
     MixedSource,
-    /// A slot runs another executable or configuration than its peers on the same line.
+    /// A slot runs a different executable from its peers on the same build line.
     ArtifactDrift,
     /// A slot is not ready.
     UnhealthySlot,
@@ -284,6 +284,8 @@ impl Assessment {
 
     /// Refuse to act when `current` came from changed inputs.
     ///
+    /// Before dispatch, also require [`Self::is_executable`] on the current assessment. Health can change independently of the plan digest.
+    ///
     /// # Errors
     /// Returns [`AssessmentDrift`] when the digests differ.
     pub fn verify_unchanged(&self, current: &Self) -> Result<(), AssessmentDrift> {
@@ -314,7 +316,11 @@ impl Assessment {
                 .map(|(from, to, mode)| format!("{from} to {to} by {mode}"))
                 .collect::<Vec<_>>()
                 .join(", then ");
-            lines.push(format!("Refused: {steps}: {}.", refused.reason));
+            if steps.is_empty() {
+                lines.push(format!("Refused: {}.", refused.reason));
+            } else {
+                lines.push(format!("Refused: {steps}: {}.", refused.reason));
+            }
         }
         lines.push(self.selected.as_ref().map_or_else(
             || "Selected: none.".to_owned(),
@@ -333,8 +339,17 @@ impl Assessment {
 
 /// An assessment that could not encode its inputs.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot encode the assessment inputs: {0}")]
-pub struct AssessmentError(#[from] serde_json::Error);
+pub enum AssessmentError {
+    /// Each slot may occur only once in the observation.
+    #[error("duplicate deployment slot {0}")]
+    DuplicateSlot(NodeSlot),
+    /// Each group must have a single set of observed voters.
+    #[error("duplicate group {0}")]
+    DuplicateGroup(GroupNamespace),
+    /// The canonical input encoding failed.
+    #[error("cannot encode the assessment inputs: {0}")]
+    Encoding(#[from] serde_json::Error),
+}
 
 /// Assess `request` against `observation` under `control` without changing anything.
 ///
@@ -430,6 +445,55 @@ fn preferred_route(routes: &RouteSearch) -> Preference {
     Preference::Route(best.clone())
 }
 
+fn evidence_blockers(
+    observation: &DeploymentObservation,
+    modes: &BTreeSet<StepMode>,
+    blockers: &mut Vec<Blocker>,
+) {
+    let known: BTreeSet<_> = observation.slots.iter().map(|slot| slot.slot).collect();
+    if observation.groups.is_empty() {
+        blockers.push(Blocker {
+            kind: BlockerKind::GroupDegraded,
+            owner: BlockerOwner::Cluster,
+            subject: "missing group evidence".to_owned(),
+            next_action: NextAction::RestoreHealth,
+        });
+    }
+    if observation.volumes.is_empty()
+        && (modes.contains(&StepMode::CoordinatedRestart)
+            || modes.contains(&StepMode::OfflineConversion))
+    {
+        blockers.push(Blocker {
+            kind: BlockerKind::InsufficientCapacity,
+            owner: BlockerOwner::Operator,
+            subject: "missing capacity evidence".to_owned(),
+            next_action: NextAction::FreeSpace,
+        });
+    }
+    for group in &observation.groups {
+        if group.voters.is_empty()
+            || !group.voters.is_subset(&known)
+            || !group.eligible.is_subset(&group.voters)
+        {
+            blockers.push(Blocker {
+                kind: BlockerKind::GroupDegraded,
+                owner: BlockerOwner::Cluster,
+                subject: group.namespace.to_string(),
+                next_action: NextAction::RestoreHealth,
+            });
+        }
+        if !modes.contains(&StepMode::Rolling)
+            && let Some(operation) = &group.busy
+        {
+            blockers.push(Blocker {
+                kind: BlockerKind::PendingOperation,
+                owner: BlockerOwner::Cluster,
+                subject: format!("{} ({operation})", group.namespace),
+                next_action: NextAction::FinishOperation,
+            });
+        }
+    }
+}
 fn deployment_blockers(
     route: &Route,
     observation: &DeploymentObservation,
@@ -438,6 +502,7 @@ fn deployment_blockers(
 ) {
     let modes: BTreeSet<StepMode> = route.steps.iter().map(|step| step.mode).collect();
     artifact_drift(observation, blockers);
+    evidence_blockers(observation, &modes, blockers);
     for slot in &observation.slots {
         match slot.health {
             SlotHealth::Ready => {}
@@ -504,8 +569,7 @@ fn deployment_blockers(
     }
 }
 
-/// Slots on one build line must run one executable, and one configuration
-/// apart from their own identity.
+/// Slots on one build line must run one executable. Each slot's own configuration is pinned in the assessment digest.
 fn artifact_drift(observation: &DeploymentObservation, blockers: &mut Vec<Blocker>) {
     let mut executables: BTreeMap<&ReleaseKey, BTreeSet<Digest>> = BTreeMap::new();
     for slot in &observation.slots {
@@ -631,7 +695,7 @@ fn input_digest(
     request: &AssessmentRequest,
     observation: &DeploymentObservation,
     control: &ControlProof,
-) -> Result<Digest, serde_json::Error> {
+) -> Result<Digest, AssessmentError> {
     let mut slots: Vec<DigestSlot<'_>> = observation
         .slots
         .iter()
@@ -652,6 +716,12 @@ fn input_digest(
         .map(|group| (group.namespace, &group.voters))
         .collect();
     groups.sort_by_key(|(namespace, _)| *namespace);
+    if let Some(pair) = slots.windows(2).find(|pair| pair[0].slot == pair[1].slot) {
+        return Err(AssessmentError::DuplicateSlot(pair[0].slot));
+    }
+    if let Some(pair) = groups.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(AssessmentError::DuplicateGroup(pair[0].0));
+    }
     let inputs = DigestInputs {
         request,
         matrix,

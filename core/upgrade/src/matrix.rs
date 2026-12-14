@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::release::{ActivationLevel, LinkVerdict, ReleaseIdentity, ReleaseKey};
+use crate::release::{ActivationLevel, LinkRefusal, LinkVerdict, ReleaseIdentity, ReleaseKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,6 +176,8 @@ pub struct RefusedRoute {
 pub enum RouteRefusal {
     /// No step of any mode leads from the source to the target.
     NoRoute,
+    /// Further steps exceed the route search limit.
+    LimitReached,
     /// The matrix holds the step but no test executed it.
     UnqualifiedStep,
     /// The operator does not accept this mode.
@@ -183,7 +185,7 @@ pub enum RouteRefusal {
     /// The two builds refuse each other's replica links, so no mixed service.
     MixedServiceRefused {
         /// The handshake's reason.
-        refusal: String,
+        refusal: LinkRefusal,
     },
     /// The executable identity of a build line is unknown.
     UnknownIdentity(ReleaseKey),
@@ -215,7 +217,7 @@ pub enum RouteRefusal {
 /// Every route from one build line to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteSearch {
-    /// Routes whose every step and every composition holds.
+    /// Routes whose individual steps passed the checks for this deployment.
     pub feasible: Vec<Route>,
     /// Routes the search rejected, each with its first reason.
     pub refused: Vec<RefusedRoute>,
@@ -244,7 +246,13 @@ impl SupportMatrix {
         });
         let mut identities: Vec<ReleaseIdentity> = identities.into_iter().collect();
         identities.sort_by(|left, right| left.key.cmp(&right.key));
-        identities.dedup_by(|left, right| left.key == right.key);
+        identities.dedup();
+        let conflicts: BTreeSet<_> = identities
+            .windows(2)
+            .filter(|pair| pair[0].key == pair[1].key)
+            .map(|pair| pair[0].key.clone())
+            .collect();
+        identities.retain(|identity| !conflicts.contains(&identity.key));
         Self {
             steps,
             identities,
@@ -282,10 +290,15 @@ impl SupportMatrix {
         };
         let mut path = Vec::new();
         let mut visited = BTreeSet::from([source.clone()]);
+        let refusals: Vec<_> = self
+            .steps
+            .iter()
+            .map(|step| self.refusal(step, deployment))
+            .collect();
         self.walk(
             source,
             target,
-            deployment,
+            &refusals,
             &mut path,
             &mut visited,
             &mut search,
@@ -303,19 +316,34 @@ impl SupportMatrix {
         &'matrix self,
         current: &ReleaseKey,
         target: &ReleaseKey,
-        deployment: &DeploymentProfile,
+        refusals: &[Option<RouteRefusal>],
         path: &mut Vec<&'matrix MigrationStep>,
         visited: &mut BTreeSet<ReleaseKey>,
         search: &mut RouteSearch,
     ) {
         if path.len() >= MAX_ROUTE_STEPS {
+            if self
+                .steps
+                .iter()
+                .any(|step| &step.from == current && !visited.contains(&step.to))
+                && !search
+                    .refused
+                    .iter()
+                    .any(|entry| entry.reason == RouteRefusal::LimitReached)
+            {
+                search.refused.push(RefusedRoute {
+                    steps: Vec::new(),
+                    reason: RouteRefusal::LimitReached,
+                });
+            }
             return;
         }
         let same_build = current == target;
-        for step in self
+        for (step, refusal) in self
             .steps
             .iter()
-            .filter(|candidate| &candidate.from == current)
+            .zip(refusals)
+            .filter(|(candidate, _)| &candidate.from == current)
         {
             // A same-build step is a route of its own, never a hop inside a chain.
             if (step.from == step.to) != (same_build && path.is_empty()) {
@@ -325,7 +353,7 @@ impl SupportMatrix {
                 continue;
             }
             path.push(step);
-            if let Some(reason) = self.refusal(step, deployment) {
+            if let Some(reason) = refusal.clone() {
                 search.refused.push(RefusedRoute {
                     steps: path
                         .iter()
@@ -339,7 +367,7 @@ impl SupportMatrix {
                 });
             } else if step.from != step.to {
                 let _: bool = visited.insert(step.to.clone());
-                self.walk(&step.to, target, deployment, path, visited, search);
+                self.walk(&step.to, target, refusals, path, visited, search);
                 let _: bool = visited.remove(&step.to);
             }
             let _: Option<&MigrationStep> = path.pop();
@@ -362,18 +390,23 @@ impl SupportMatrix {
         let Some(to) = self.identity(&step.to) else {
             return Some(RouteRefusal::UnknownIdentity(step.to.clone()));
         };
-        if let Some(reason) = mode_refusal(step.mode, from, to, |release| {
-            self.listed.get(release).cloned().unwrap_or_default()
-        }) {
+        if let Some(reason) = mode_refusal(
+            step.mode,
+            from,
+            to,
+            deployment.activation_level,
+            |release| self.listed.get(release).cloned().unwrap_or_default(),
+        ) {
             return Some(reason);
         }
         if step.conditions.requires_replica_auth && !deployment.replica_auth {
             return Some(RouteRefusal::ReplicaAuthRequired);
         }
-        if deployment.activation_level > step.conditions.max_source_level {
+        let max = step.conditions.max_source_level.min(to.activation_level);
+        if deployment.activation_level > max {
             return Some(RouteRefusal::ActivationLevelTooHigh {
                 level: deployment.activation_level,
-                max: step.conditions.max_source_level,
+                max,
             });
         }
         if let Some(protocol) = deployment
@@ -396,17 +429,26 @@ fn mode_refusal(
     mode: StepMode,
     from: &ReleaseIdentity,
     to: &ReleaseIdentity,
+    level: ActivationLevel,
     listed: impl Fn(&Version) -> Vec<Version>,
 ) -> Option<RouteRefusal> {
-    let source_format = from.snapshots.newest();
+    let source_format = if level.0 > 1 {
+        from.snapshots.newest()
+    } else {
+        from.snapshots.written
+    };
     match mode {
         StepMode::Rolling => match from.link(to, listed) {
             LinkVerdict::SameIdentity | LinkVerdict::Listed => None,
-            LinkVerdict::Incompatible(refusal) => Some(RouteRefusal::MixedServiceRefused {
-                refusal: refusal.to_string(),
-            }),
+            LinkVerdict::Incompatible(refusal) => {
+                Some(RouteRefusal::MixedServiceRefused { refusal })
+            }
         },
-        StepMode::CoordinatedRestart if from.storage_marker != to.storage_marker => {
+        StepMode::CoordinatedRestart
+            if from.storage_marker != to.storage_marker
+                || from.client_table_magic != to.client_table_magic
+                || from.state_manifest_magic != to.state_manifest_magic =>
+        {
             Some(RouteRefusal::StorageMarkerChanged)
         }
         StepMode::CoordinatedRestart if !to.snapshots.reads(from.snapshots.written) => {
@@ -429,7 +471,8 @@ fn mode_refusal(
 impl fmt::Display for RouteRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRoute => write!(formatter, "no qualified step leads to the target"),
+            Self::LimitReached => write!(formatter, "search stopped after {MAX_ROUTE_STEPS} steps"),
+            Self::NoRoute => write!(formatter, "no step leads to the target"),
             Self::UnqualifiedStep => write!(formatter, "no test has executed this step"),
             Self::ModeNotAccepted => write!(formatter, "the operator does not accept this mode"),
             Self::MixedServiceRefused { refusal } => {
@@ -445,7 +488,10 @@ impl fmt::Display for RouteRefusal {
                     "the target cannot read metadata snapshot format {format}"
                 )
             }
-            Self::StorageMarkerChanged => write!(formatter, "the storage markers differ"),
+            Self::StorageMarkerChanged => write!(
+                formatter,
+                "the storage marker, client table or state manifest differs"
+            ),
             Self::ReplicaAuthRequired => write!(formatter, "the step needs replica authentication"),
             Self::ActivationLevelTooHigh { level, max } => write!(
                 formatter,
