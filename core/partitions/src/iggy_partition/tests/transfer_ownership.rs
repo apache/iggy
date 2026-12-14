@@ -800,7 +800,10 @@ async fn given_an_index_sync_failure_when_installing_state_transfer_should_refus
 #[compio::test]
 async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() {
     for fail_capture in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
         let (mut partition, _) = recording_partition();
+        // An in-memory partition can save receipts without planning file I/O.
+        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
         partition.set_io_notifier(
             Rc::new(|_, _| {}),
             crate::largest_legal_job_charge().unwrap(),
@@ -816,6 +819,7 @@ async fn checkpoint_planning_and_capture_failures_fence_during_transfer_flush() 
             let crate::PartitionIoStep::Ready(plan) = step else {
                 panic!("receipt checkpoint must reach capture");
             };
+            partition.partition_dir = None;
             let Err(error) = partition.capture_io(plan, &config) else {
                 panic!("capture must fail without a partition directory");
             };
