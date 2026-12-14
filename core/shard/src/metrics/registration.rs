@@ -41,6 +41,7 @@ impl ShardMetrics {
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
+        self.catch_up.register(registry);
         self.register_partition_io(registry);
 
         registry.register(

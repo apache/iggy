@@ -73,15 +73,20 @@ const STABLE_INTERVAL: Duration = Duration::from_secs(5);
 const GRANT_TIMEOUT: Duration = Duration::from_secs(1);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBES_PER_TICK: usize = 8;
-/// A moved primary that keeps its partition this long counts as held. A backup
-/// that cannot follow the target loses the view inside it: one view-change
-/// status timeout to give up on the view, one more to escalate past it. Sized
-/// for the default 5 s timeouts. Also the first wait after a failed move.
-const MOVE_HOLD_INTERVAL: Duration = Duration::from_secs(30);
+/// A moved primary that keeps its partition this long counts as held.
+///
+/// A backup that cannot follow the target loses the view inside it: one
+/// view-change status timeout to give up on the view, one more to escalate past
+/// it. Sized for the default 5 s timeouts. Also the first wait after a failed
+/// move.
+pub const MOVE_HOLD_INTERVAL: Duration = Duration::from_secs(30);
 /// How long the coordinator watches a moved primary before it trusts the
-/// target again. A target that keeps the heartbeats just inside the timeout
-/// can hold a partition for minutes while it cannot keep up.
-const MOVE_WATCH_INTERVAL: Duration = TARGET_BACKOFF_MAX;
+/// target again.
+///
+/// A target that keeps the heartbeats just inside the timeout can hold a
+/// partition for minutes while it cannot keep up. Also how long a node that
+/// lost a primary in a view change it did not ask for stays on probation.
+pub const MOVE_WATCH_INTERVAL: Duration = TARGET_BACKOFF_MAX;
 /// Caps the wait after repeated failed moves, so a target that recovered gets
 /// primaries back within minutes.
 const TARGET_BACKOFF_MAX: Duration = Duration::from_secs(240);
@@ -243,10 +248,14 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod losses;
 mod shedding;
 #[cfg(test)]
 mod tests;
 
+use losses::LostPrimary;
+#[cfg(test)]
+use losses::on_probation;
 use shedding::SHED_GRANT_TIMEOUT;
 pub use shedding::SHED_PASS_INTERVAL;
 
@@ -295,6 +304,13 @@ pub struct PrimaryRebalance {
     /// cannot hear in time, and only a lost view shows it. Moving to it again
     /// at once would repeat the view changes forever.
     backoffs: Vec<TargetBackoff>,
+    /// Nodes that lost a partition primary that no move planned, waiting for
+    /// their next probe answer.
+    lost_primaries: Vec<LostPrimary>,
+    /// The transfers this coordinator granted lately, by partition and the
+    /// view they leave. A round can drop its pending moves while a granted
+    /// transfer still runs, and the view change it causes is no loss.
+    granted: Vec<(IggyNamespace, u32, Instant)>,
 }
 
 /// Whether the metadata primary hears a node of its group in its current view.
@@ -428,6 +444,14 @@ impl TargetBackoff {
         }
         self.wait = (self.wait * 2).clamp(MOVE_HOLD_INTERVAL, TARGET_BACKOFF_MAX);
         self.until = Some(now + self.wait);
+    }
+
+    /// A node that lost a primary that no move planned sits out the whole
+    /// watch, then gets one move at a time, as after a failed move.
+    fn record_loss(&mut self, now: Instant) {
+        let until = now + MOVE_WATCH_INTERVAL;
+        self.until = Some(self.until.map_or(until, |current| current.max(until)));
+        self.wait = self.wait.max(MOVE_HOLD_INTERVAL);
     }
 }
 
@@ -789,6 +813,8 @@ impl Default for PrimaryRebalance {
             moves: Vec::new(),
             next_watch: Instant::now(),
             backoffs: Vec::new(),
+            lost_primaries: Vec::new(),
+            granted: Vec::new(),
         }
     }
 }
@@ -1124,6 +1150,7 @@ where
         }
         self.advance_replication_pass(&mut state, &live_by_node, readiness_known, now);
         self.expire_pending_moves(&mut state, now);
+        self.judge_lost_primaries(&mut state, consensus, &members, now);
         self.watch_moved_primaries(&mut state, now);
         self.plan_primary_moves(&mut state, consensus, now, &mut captures);
         RebalanceSends {
@@ -1840,7 +1867,7 @@ where
                         view: status.view,
                     })
                     .collect();
-                self.plane.metadata().observe_partition_views(&views);
+                self.observe_partition_views(&views);
             }
             if let Some(sent) = evidence
                 && self.credit_partition_admission(
@@ -1924,10 +1951,13 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
-            (
+            let (source, probe, view) = (
                 self.partition_primary_node(pending.probe.namespace, pending.plan.view),
                 pending.probe,
-            )
+                pending.plan.view,
+            );
+            state.granted.push((namespace, view, now));
+            (source, probe)
         };
         let Some(source) = outgoing.0 else {
             return;
@@ -1984,7 +2014,7 @@ where
                             partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
-                            partition_ready(partition, &header)
+                            partition_ready(partition, &header, self.primary_probation())
                         }
                 }));
                 if let Some(partition) = partition {
@@ -2046,6 +2076,7 @@ where
             target = request.target,
             "rebalancing partition primary after target readiness confirmation"
         );
+        partition.primary_tenure.note_handoff(request.expected_view);
         let (local, wire) = split_local_actions(actions);
         dispatch_partition_journal_actions(consensus, partition, &local).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire).await;
@@ -2470,18 +2501,23 @@ pub fn consensus_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
         && consensus.commit_min() >= consensus.recovery_barrier()
 }
 
+/// Whether this replica may take the primary of `partition` that `probe`
+/// offers. A replica on `probation` lost a primary it meant to keep, so a
+/// steady window counts only if traffic flowed through it: a partition that
+/// stood idle proves nothing about how the node copes under load.
 fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probe: &PrimaryRebalanceHeader,
+    probation: bool,
 ) -> bool {
     let consensus = partition.consensus();
+    let now = consensus.message_bus().monotonic_now();
     partition_history_ready(partition, probe)
         && partition.repair().is_none()
         && consensus.commit_min() >= probe.commit
         && consensus.commit_min() == consensus.commit_max()
-        && partition
-            .catch_up
-            .steady_for(consensus.message_bus().monotonic_now(), STABLE_INTERVAL)
+        && partition.catch_up.steady_for(now, STABLE_INTERVAL)
+        && (!probation || partition.catch_up.under_traffic_for(now, STABLE_INTERVAL))
         && !partition.history_is_busy()
 }
 

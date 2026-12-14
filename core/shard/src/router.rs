@@ -1803,7 +1803,7 @@ where
         M: RestorableMetadataStm,
     {
         if self.id == 0 {
-            self.plane.metadata().observe_partition_views(reports);
+            self.observe_partition_views(reports);
             self.partition_status_outbox.record(statuses);
             self.record_partition_statuses(statuses);
         } else {

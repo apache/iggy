@@ -19,7 +19,9 @@ use super::*;
 
 /// A coordinator that planned no move yet, with `partitions` observed
 /// partitions that `SOURCE` leads.
-fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiver<ShardFrame>) {
+pub(super) fn coordinator_with_primaries_on_source(
+    partitions: usize,
+) -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = owner();
     arm(&shard, MovePhase::Capture);
     shard.primary_rebalance.borrow_mut().pending.clear();

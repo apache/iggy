@@ -102,7 +102,10 @@ pub use poll::deferred::{
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
-pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability, SHED_PASS_INTERVAL};
+pub use primary_rebalance::{
+    MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_TIMEOUT, PeerObservation, PeerReachability,
+    SHED_PASS_INTERVAL,
+};
 
 pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;

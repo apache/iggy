@@ -23,14 +23,23 @@
 //! for every replica. A replica whose links are only slow runs its ticks on
 //! time, so the overload detector cannot see it: the link delay scenarios
 //! document that limit.
+//!
+//! A replica deposed in a view change it did not ask for is on probation
+//! instead: the coordinator backs off from it, and it takes no group that it
+//! has not kept up with while traffic flowed.
 
+use std::time::Duration;
+
+use consensus::PartitionsHandle;
+use iggy_binary_protocol::Command;
+use message_bus::MessageBus;
 use server_common::sharding::IggyNamespace;
 use shard::overload::OverloadThresholds;
-use shard::{CONSENSUS_TICK_INTERVAL, SHED_PASS_INTERVAL};
+use shard::{CONSENSUS_TICK_INTERVAL, MOVE_WATCH_INTERVAL, SHED_PASS_INTERVAL};
 
 use crate::Simulator;
 use crate::client::SimClient;
-use crate::packet::ProcessId;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::cluster;
 use crate::workload::{
     self, Workload,
@@ -39,6 +48,7 @@ use crate::workload::{
 };
 
 const SEED: u64 = 0x0877_5100;
+const REPLICAS: u8 = 3;
 const SLOW: u8 = 2;
 const GROUPS: usize = 6;
 /// Ticks for the rebalancer to spread the primaries.
@@ -50,8 +60,14 @@ const THROTTLE_EVERY: u64 = 4;
 /// replica 2 leads fails over.
 const CUT_TICKS: u64 = 2_000;
 const MEASURE_TICKS: u64 = 20_000;
+/// Enough clients that each group commits several times a second.
+const LOADED_CLIENTS: u8 = 30;
+/// How long a target of a primary move must have kept up.
+const READY_WINDOW: Duration = Duration::from_secs(5);
+/// The span over which every group must commit while replica 2 sits out.
+const PROGRESS_TICKS: u64 = 1_000;
 
-fn ticks(duration: std::time::Duration) -> u64 {
+fn ticks(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis() / CONSENSUS_TICK_INTERVAL.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -65,27 +81,57 @@ fn handoff_ticks() -> u64 {
 struct Run {
     sim: Simulator,
     workload: Workload,
-    clients: [SimClient; 1],
+    clients: Vec<SimClient>,
     invariants: Invariants,
     namespaces: Vec<IggyNamespace>,
 }
 
 impl Run {
     fn new() -> Self {
-        let (mut sim, client) = cluster(SEED);
+        let (sim, client) = cluster(SEED);
+        Self::spread(sim, vec![client])
+    }
+
+    /// `clients` clients, so that every group commits several times a
+    /// second.
+    fn loaded(clients: u8) -> Self {
+        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+            enabled: false,
+            size: iggy_common::IggyByteSize::from(0u64),
+            bucket_capacity: 1,
+        });
+        let ids: Vec<u128> = (1..=u128::from(clients)).collect();
+        let sim = Simulator::with_shards(
+            usize::from(REPLICAS),
+            1,
+            ids.iter().copied(),
+            PacketSimulatorOptions {
+                node_count: REPLICAS,
+                client_count: clients,
+                seed: SEED,
+                ..PacketSimulatorOptions::default()
+            },
+        );
+        Self::spread(sim, ids.into_iter().map(SimClient::new).collect())
+    }
+
+    fn spread(mut sim: Simulator, clients: Vec<SimClient>) -> Self {
         let namespaces: Vec<_> = (0..GROUPS)
             .map(|partition| IggyNamespace::new(1, 1, partition))
             .collect();
         for &namespace in &namespaces {
             sim.init_partition(namespace);
         }
-        sim.register_client_with_primary(&client);
+        for client in &clients {
+            sim.register_client_with_primary(client);
+        }
         let mut options = WorkloadOptions::new(SEED, sim.replica_count, namespaces.clone());
         options.weights = ActionWeights::partition_only();
+        options.client_count = u8::try_from(clients.len()).unwrap_or(u8::MAX);
         let mut run = Self {
             sim,
             workload: Workload::new(options),
-            clients: [client],
+            clients,
             invariants: Invariants::new(),
             namespaces,
         };
@@ -128,6 +174,43 @@ impl Run {
             .count()
     }
 
+    /// The commit point of each group on `replica`.
+    fn commits(&self, replica: u8) -> Vec<u64> {
+        self.namespaces
+            .iter()
+            .map(|&namespace| {
+                self.sim
+                    .partition_consensus_state(usize::from(replica), namespace)
+                    .map_or(0, |state| state.commit_min)
+            })
+            .collect()
+    }
+
+    /// Whether `replica` kept up with a group while traffic flowed through it,
+    /// as a primary move asks of a target on probation.
+    fn kept_up_under_traffic(&self, replica: u8) -> bool {
+        self.namespaces.iter().any(|namespace| {
+            self.sim.replicas[usize::from(replica)]
+                .partition_shard(*namespace)
+                .plane
+                .partitions()
+                .get_by_ns(namespace)
+                .is_some_and(|partition| {
+                    let now = partition.consensus().message_bus().monotonic_now();
+                    partition.catch_up.steady_for(now, READY_WINDOW)
+                        && partition.catch_up.under_traffic_for(now, READY_WINDOW)
+                })
+        })
+    }
+
+    fn primaries_lost(&self, replica: u8) -> u64 {
+        self.sim.replicas[usize::from(replica)]
+            .shards
+            .iter()
+            .map(|shard| shard.metrics().partition_primaries_lost_value())
+            .sum()
+    }
+
     fn overloaded(&self, replica: u8) -> bool {
         self.sim.replicas[usize::from(replica)]
             .shards
@@ -155,6 +238,21 @@ fn slow_egress(sim: &mut Simulator, delay_ticks: u64) {
     for peer in (0..sim.replica_count).filter(|&peer| peer != SLOW) {
         *sim.network
             .link_extra_delay(ProcessId::Replica(SLOW), ProcessId::Replica(peer)) = delay_ticks;
+    }
+}
+
+/// Drop every frame replica 2 sends to a peer but the rebalancer's, or stop
+/// dropping them. The backups of the groups it leads stop hearing it, while it
+/// answers the coordinator's probes as ready, like a node whose partition
+/// traffic falls behind.
+fn cut_all_but_rebalancing(sim: &mut Simulator, cut: bool) {
+    fn drop_unless_rebalancing(packet: &Packet) -> bool {
+        packet.message.header().command != Command::PrimaryRebalance
+    }
+    for peer in (0..sim.replica_count).filter(|&peer| peer != SLOW) {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(SLOW), ProcessId::Replica(peer)) =
+            cut.then_some(drop_unless_rebalancing as fn(&Packet) -> bool);
     }
 }
 
@@ -244,7 +342,8 @@ fn given_a_replica_with_delayed_links_when_it_leads_groups_should_keep_them() {
 }
 
 /// A replica cut off past the heartbeat timeout is deposed, and once its links
-/// heal with a delay the rebalancer gives it groups again.
+/// heal with a delay the rebalancer gives it groups again. It lost them in view
+/// changes it did not ask for, so that happens only after the watch.
 #[test]
 fn given_a_deposed_replica_whose_links_heal_with_a_delay_should_lead_again() {
     let mut run = Run::new();
@@ -254,8 +353,71 @@ fn given_a_deposed_replica_whose_links_heal_with_a_delay_should_lead_again() {
 
     set_peer_links(&mut run.sim, SLOW, true);
     slow_egress(&mut run.sim, 150);
-    run.ticks(MEASURE_TICKS);
+    run.ticks(ticks(MOVE_WATCH_INTERVAL) + MEASURE_TICKS);
 
     assert!(!run.overloaded(SLOW));
+    assert!(run.primaries_lost(SLOW) > 0);
     assert!(run.led_by(SLOW) > 0, "{:?}", run.led());
+}
+
+/// A replica whose links fail it under load: its partition frames stop
+/// reaching the peers, while the rebalancer's probes still do and it answers
+/// them as ready. The groups it leads stop committing until their backups
+/// depose it. It keeps up with them as a backup, so a move would pick it
+/// again at once and stall them again: the coordinator must move none back
+/// during the watch, while the other replicas keep every group committing.
+#[test]
+fn given_a_replica_whose_links_fail_it_under_load_when_its_groups_fail_over_should_get_none_back_during_the_watch()
+ {
+    let mut run = Run::loaded(LOADED_CLIENTS);
+    let slow_groups: Vec<usize> = (0..GROUPS)
+        .filter(|&group| run.led()[group] == Some(SLOW))
+        .collect();
+    let at_cut = run.commits(0);
+    cut_all_but_rebalancing(&mut run.sim, true);
+
+    let failover_ticks = run.until_slow_leads_nothing(CUT_TICKS);
+    let at_failover = run.commits(0);
+    let stalled: u64 = slow_groups
+        .iter()
+        .map(|&group| at_failover[group] - at_cut[group])
+        .sum();
+    let flowing: u64 = (0..GROUPS)
+        .filter(|group| !slow_groups.contains(group))
+        .map(|group| at_failover[group] - at_cut[group])
+        .sum();
+    assert!(
+        stalled * 10 < flowing,
+        "the groups replica {SLOW} led committed {stalled} ops in the {failover_ticks} ticks \
+         before they failed over, the others {flowing}"
+    );
+    assert!(!run.overloaded(SLOW));
+
+    let mut kept_up_ticks = 0_u64;
+    let mut window_start = run.commits(0);
+    for tick in 1..=ticks(MOVE_WATCH_INTERVAL) {
+        run.tick();
+        assert_eq!(
+            run.led_by(SLOW),
+            0,
+            "a group went back to replica {SLOW} {tick} ticks after the failover: {:?}",
+            run.led()
+        );
+        kept_up_ticks += u64::from(run.kept_up_under_traffic(SLOW));
+        if tick % PROGRESS_TICKS == 0 {
+            let commits = run.commits(0);
+            for group in 0..GROUPS {
+                assert!(
+                    commits[group] > window_start[group],
+                    "group {group} committed nothing in the {PROGRESS_TICKS} ticks before {tick}"
+                );
+            }
+            window_start = commits;
+        }
+    }
+    assert!(run.primaries_lost(SLOW) > 0);
+    assert!(
+        kept_up_ticks > 0,
+        "replica {SLOW} never kept up under traffic, so the watch was not what kept it out"
+    );
 }

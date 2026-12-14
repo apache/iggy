@@ -1,0 +1,214 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::rounds::coordinator_with_primaries_on_source;
+use super::*;
+
+const PARTITIONS: usize = 3;
+/// The first view after `PARTITION_VIEW` that node 0 leads, so `SOURCE` lost
+/// the primary without a move to node 0.
+const VIEW_OF_NODE_0: u32 = PARTITION_VIEW + 2;
+const NONE: [u8; 0] = [];
+
+/// The coordinator receives a report that partition `partition` is in `view`.
+fn report_view(shard: &TestShard, partition: usize, configuration_epoch: u64, view: u32) {
+    let namespace = IggyNamespace::new(1, 1, partition);
+    let created_revision = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    shard.observe_partition_views(&[PartitionPlacementView {
+        namespace,
+        created_revision,
+        configuration_epoch,
+        view,
+    }]);
+}
+
+/// `node` answers the probe the coordinator sent at `sent_at`.
+fn answer(shard: &TestShard, node: u8, sent_at: Instant, ready: bool) {
+    let mut state = shard.primary_rebalance.borrow_mut();
+    let peer = &mut state.peers[usize::from(node)];
+    peer.answered_at = Some(sent_at);
+    peer.ready_at = ready.then_some(sent_at);
+    peer.live_at = Some(sent_at);
+}
+
+/// A coordinator whose peers all answered a probe just now.
+fn coordinator_with_live_peers() -> (TestShard, Receiver<ShardFrame>) {
+    let (shard, inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let now = shard.bus.monotonic_now();
+    for node in 0..REPLICAS {
+        answer(&shard, node, now.checked_sub(PROBE_INTERVAL).unwrap(), true);
+    }
+    (shard, inbox)
+}
+
+async fn tick_at(shard: &TestShard, at: Instant) {
+    shard.bus.now.set(Some(at));
+    shard.tick_primary_rebalance().await;
+}
+
+fn backoff_of(shard: &TestShard, node: u8) -> TargetBackoff {
+    shard.primary_rebalance.borrow().backoffs[usize::from(node)]
+}
+
+fn lost_primaries(shard: &TestShard) -> Vec<u8> {
+    let state = shard.primary_rebalance.borrow();
+    state.lost_primaries.iter().map(|lost| lost.node).collect()
+}
+
+#[compio::test]
+async fn given_a_node_that_lost_a_primary_no_move_planned_when_it_answers_ready_should_move_it_nothing_for_the_watch()
+ {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let lost_at = shard.bus.monotonic_now();
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+    report_view(&shard, 1, 0, VIEW_OF_NODE_0);
+    assert_eq!(lost_primaries(&shard), vec![SOURCE], "one entry per node");
+
+    let before_loss = lost_at.checked_sub(PROBE_INTERVAL).unwrap();
+    answer(&shard, SOURCE, before_loss, true);
+    tick_at(&shard, lost_at + PROBE_INTERVAL).await;
+    assert!(
+        !backoff_of(&shard, SOURCE).blocks(lost_at + PROBE_INTERVAL),
+        "an answer to a probe sent before the loss says nothing about it"
+    );
+
+    let answered_at = lost_at + PROBE_INTERVAL;
+    answer(&shard, SOURCE, answered_at, true);
+    tick_at(&shard, answered_at).await;
+
+    let backoff = backoff_of(&shard, SOURCE);
+    let watch_end = answered_at + MOVE_WATCH_INTERVAL;
+    assert!(backoff.blocks(watch_end.checked_sub(PROBE_INTERVAL).unwrap()));
+    assert!(!backoff.blocks(watch_end));
+    assert_eq!(
+        backoff.wait, MOVE_HOLD_INTERVAL,
+        "one move at a time after the watch"
+    );
+    assert_eq!(lost_primaries(&shard), NONE);
+    assert!(!backoff_of(&shard, 0).blocks(answered_at));
+}
+
+/// A node that sheds its load or leaves hands its primaries off on purpose
+/// and answers as not ready meanwhile.
+#[compio::test]
+async fn given_a_node_that_lost_a_primary_when_it_answers_not_ready_should_not_hold_it_back() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let lost_at = shard.bus.monotonic_now();
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    let shedding_at = lost_at + PROBE_INTERVAL;
+    answer(&shard, SOURCE, shedding_at, false);
+    tick_at(&shard, shedding_at).await;
+    assert_eq!(lost_primaries(&shard), NONE);
+
+    let recovered_at = lost_at + MOVE_HOLD_INTERVAL;
+    answer(&shard, SOURCE, recovered_at, true);
+    tick_at(&shard, recovered_at).await;
+    assert!(!backoff_of(&shard, SOURCE).blocks(recovered_at));
+}
+
+/// A node that was down or cut off returns like one that restarted.
+#[compio::test]
+async fn given_a_node_that_lost_a_primary_when_it_answers_no_probe_in_time_should_not_hold_it_back()
+{
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let lost_at = shard.bus.monotonic_now();
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    let silent_until = lost_at + PROBE_TIMEOUT + PROBE_INTERVAL;
+    tick_at(&shard, silent_until).await;
+    assert_eq!(lost_primaries(&shard), vec![SOURCE]);
+    let returned_at = silent_until + PROBE_INTERVAL;
+    tick_at(&shard, returned_at).await;
+    assert_eq!(lost_primaries(&shard), NONE);
+
+    answer(&shard, SOURCE, returned_at, true);
+    tick_at(&shard, returned_at).await;
+    assert!(!backoff_of(&shard, SOURCE).blocks(returned_at));
+}
+
+#[compio::test]
+async fn given_a_node_that_answered_no_recent_probe_when_it_loses_a_primary_should_not_note_it() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let crashed_at = shard
+        .bus
+        .monotonic_now()
+        .checked_sub(PROBE_TIMEOUT * 2)
+        .unwrap();
+    answer(&shard, SOURCE, crashed_at, true);
+
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    assert_eq!(lost_primaries(&shard), NONE);
+}
+
+#[compio::test]
+async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_primary() {
+    for case in [
+        "granted move",
+        "watched move",
+        "same primary",
+        "new configuration",
+        "older view",
+    ] {
+        let (shard, _inbox) = coordinator_with_live_peers();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let plan = PartitionPrimaryTransfer {
+            namespace,
+            created_revision: shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .created_revision_for_namespace(namespace)
+                .unwrap(),
+            configuration_epoch: 0,
+            view: PARTITION_VIEW,
+            target: 0,
+        };
+        let now = shard.bus.monotonic_now();
+        let mut report = (0, VIEW_OF_NODE_0);
+        match case {
+            "granted move" => {
+                shard
+                    .primary_rebalance
+                    .borrow_mut()
+                    .granted
+                    .push((namespace, PARTITION_VIEW, now));
+            }
+            "watched move" => shard
+                .primary_rebalance
+                .borrow_mut()
+                .moves
+                .push(MovedPrimary { plan, since: now }),
+            "same primary" => report.1 = PARTITION_VIEW + u32::from(REPLICAS),
+            "new configuration" => report.0 = 1,
+            "older view" => report.1 = PARTITION_VIEW - 1,
+            _ => unreachable!(),
+        }
+
+        report_view(&shard, 0, report.0, report.1);
+
+        assert_eq!(lost_primaries(&shard), NONE, "{case}");
+    }
+}

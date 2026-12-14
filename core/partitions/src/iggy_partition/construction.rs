@@ -17,8 +17,8 @@
 
 use super::{
     BatchRetirement, CatchUp, IggyPartition, InstalledConsumerGroupOwner,
-    InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
-    checkpoint_policy::CheckpointPolicy,
+    InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure,
+    RetirementDebtStatus, checkpoint_policy::CheckpointPolicy,
 };
 
 use crate::consumer_offset_capacity::{
@@ -141,6 +141,7 @@ where
             repair: None,
             gap_ticks: Cell::new(0),
             catch_up: CatchUp::default(),
+            primary_tenure: PrimaryTenure::default(),
             prepare_gap_drops: Cell::new(0),
             prepare_gap_log_after: Cell::new(0),
             #[cfg(any(test, feature = "fault-injection"))]

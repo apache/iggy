@@ -57,6 +57,7 @@ use std::task::Poll;
 
 mod admission;
 mod handoffs;
+mod losses;
 mod probes;
 mod reports;
 mod rounds;

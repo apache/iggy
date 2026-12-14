@@ -202,9 +202,9 @@ pub use iggy_index_writer::IggyIndexWriter;
 #[cfg(any(test, feature = "simulator"))]
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
-    BatchRetirement, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays, CheckpointTrigger,
-    HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope, RetirementDebtStatus,
-    SegmentRemoval, copy_has_prior_life,
+    BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
+    PrimaryTenure, RetirementDebtStatus, SegmentRemoval, TenureReading, copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;

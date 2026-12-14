@@ -331,6 +331,9 @@ where
     /// Whether this replica kept up with its commit point lately, which a
     /// primary move reads before it picks this replica.
     pub catch_up: CatchUp,
+    /// The views this replica led, so that the shard can tell a primary it
+    /// handed off from one it lost.
+    pub primary_tenure: PrimaryTenure,
     /// Prepares the backup gap check destroyed since the shard last drained
     /// the count, folded into `partition_prepare_gap_drops_total` there.
     /// Replicated traffic has no client to answer and retransmit skips ops that
@@ -1927,11 +1930,13 @@ fn nth_oldest_sealed_end(segments: &[Segment], count: u32) -> Option<u64> {
 mod catch_up;
 mod checkpoint_policy;
 mod link_hold;
+mod primary_tenure;
 mod quiet;
 #[cfg(test)]
 pub mod tests;
 
-pub use catch_up::{CATCH_UP_TRAIL_MAX, CatchUp};
+pub use catch_up::{CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp};
+pub use primary_tenure::{PrimaryTenure, TenureReading};
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};

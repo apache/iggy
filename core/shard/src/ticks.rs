@@ -46,7 +46,7 @@ use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
 use partitions::state_transfer::PrefixSeed;
-use partitions::{FatalCommit, IggyPartition, SentReport};
+use partitions::{FatalCommit, IggyPartition, SentReport, TenureReading};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
@@ -793,9 +793,18 @@ where
         let consensus = partition.consensus();
         partition.catch_up.observe(
             self.bus.monotonic_now(),
-            consensus.commit_min() < consensus.commit_max(),
+            consensus.commit_min(),
+            consensus.commit_max(),
             partition.repair().is_some(),
         );
+        if partition.primary_tenure.observe(TenureReading {
+            configuration_epoch: consensus.configuration_epoch(),
+            view: consensus.view(),
+            normal: consensus.is_normal(),
+            leads: consensus.is_primary() && !consensus.has_ceded_primaryship(),
+        }) {
+            self.note_primary_lost(namespace, consensus.view());
+        }
         self.tick_group_consensus(namespace, partition, sweep).await;
         let ControlFlow::Continue(stalled) = self.stalled_repair(namespace, sweep).await else {
             return;

@@ -61,7 +61,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
     ] {
         let (mut partition, mut probe) = ready_partition(TARGET);
         assert!(
-            partition_ready(&partition, &probe),
+            partition_ready(&partition, &probe, false),
             "ready fixture: {changed}"
         );
         match changed {
@@ -121,7 +121,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
             }
             _ => unreachable!(),
         }
-        assert!(!partition_ready(&partition, &probe), "{changed}");
+        assert!(!partition_ready(&partition, &probe, false), "{changed}");
     }
 }
 
@@ -132,20 +132,72 @@ fn given_partition_probe_when_catch_up_is_not_steady_should_refuse() {
         let now = partition.consensus().message_bus().monotonic_now();
         if changed == "trailed" {
             let trail_start = now.checked_sub(2 * partitions::CATCH_UP_TRAIL_MAX).unwrap();
-            partition.catch_up.observe(trail_start, true, false);
-            partition.catch_up.observe(
-                trail_start + 2 * partitions::CATCH_UP_TRAIL_MAX,
-                true,
-                false,
-            );
-            partition.catch_up.observe(now, false, false);
-        } else {
             partition
                 .catch_up
-                .observe(now.checked_sub(STABLE_INTERVAL / 2).unwrap(), false, true);
+                .observe(trail_start, COMMITTED, COMMITTED + 1, false);
+            partition.catch_up.observe(
+                trail_start + 2 * partitions::CATCH_UP_TRAIL_MAX,
+                COMMITTED,
+                COMMITTED + 1,
+                false,
+            );
+            partition.catch_up.observe(now, COMMITTED, COMMITTED, false);
+        } else {
+            partition.catch_up.observe(
+                now.checked_sub(STABLE_INTERVAL / 2).unwrap(),
+                COMMITTED,
+                COMMITTED,
+                true,
+            );
         }
-        assert!(!partition_ready(&partition, &probe), "{changed}");
+        assert!(!partition_ready(&partition, &probe, false), "{changed}");
     }
+}
+
+/// Commits applied every half second until the bus clock, from
+/// `STABLE_INTERVAL` before it.
+fn apply_traffic_until_now(partition: &IggyPartition<Rc<RecordingBus>>) {
+    let now = partition.consensus().message_bus().monotonic_now();
+    let step = STABLE_INTERVAL / 10;
+    let mut at = now.checked_sub(STABLE_INTERVAL + step).unwrap();
+    let mut commit = COMMITTED - 12;
+    while at <= now {
+        partition.catch_up.observe(at, commit, commit, false);
+        at += step;
+        commit += 1;
+    }
+}
+
+#[test]
+fn given_a_node_on_primary_probation_when_its_partition_stood_idle_should_refuse() {
+    let (partition, probe) = ready_partition(TARGET);
+    assert!(partition_ready(&partition, &probe, false));
+
+    assert!(!partition_ready(&partition, &probe, true));
+}
+
+#[test]
+fn given_a_node_on_primary_probation_when_it_kept_up_under_traffic_should_accept() {
+    let (partition, probe) = ready_partition(TARGET);
+    apply_traffic_until_now(&partition);
+
+    assert!(partition_ready(&partition, &probe, true));
+}
+
+#[test]
+fn given_a_node_with_a_lost_primary_should_be_on_probation_until_the_watch_ends() {
+    let (shard, _inbox) = owner();
+    assert!(!shard.primary_probation());
+
+    shard.note_primary_lost(IggyNamespace::new(1, 1, 0), PARTITION_VIEW);
+    assert!(shard.primary_probation());
+    assert_eq!(shard.metrics.partition_primaries_lost_value(), 1);
+
+    let watch = u64::try_from(MOVE_WATCH_INTERVAL.as_micros()).unwrap();
+    let lost_at = 7_000_000;
+    assert!(on_probation(lost_at + 1, lost_at + watch - 1));
+    assert!(!on_probation(lost_at + 1, lost_at + watch));
+    assert!(!on_probation(0, lost_at));
 }
 
 /// Only shard 0 of a node holds the metadata group, and every shard hands
@@ -867,7 +919,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(partition.consensus().is_primary());
     partition.consensus().advance_commit_max(COMMITTED + 1);
     assert!(partition_history_ready(&partition, &probe));
-    assert!(!partition_ready(&partition, &probe));
+    assert!(!partition_ready(&partition, &probe, false));
     let request = PreparedPrimaryTransfer {
         created_revision: CREATED_REVISION,
         configuration_epoch: 0,
@@ -878,5 +930,5 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(partition.defer_primary_transfer(request));
     assert!(partition.history_is_busy());
     assert!(partition_history_ready(&partition, &probe));
-    assert!(!partition_ready(&partition, &probe));
+    assert!(!partition_ready(&partition, &probe, false));
 }
