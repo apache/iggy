@@ -156,6 +156,10 @@ impl<'a> Explorer<'a> {
     /// Explore from `root`, a state a scripted prefix reached.
     #[must_use]
     pub const fn from_root(spec: &'a Spec, root: World, stop: Stop) -> Self {
+        assert!(
+            spec.bounds.views < 8,
+            "view masks hold views zero through seven"
+        );
         Self {
             model: Model { spec },
             root,
@@ -217,23 +221,22 @@ impl<'a> Explorer<'a> {
                 graph.flags[current_index] |= BOUNDED;
             }
             for (position, (_, next, fault)) in expansion.successors.into_iter().enumerate() {
-                let target = match seen.entry(Rc::new(next)) {
-                    Entry::Occupied(existing) => *existing.get(),
-                    Entry::Vacant(slot) => {
-                        let id = u32::try_from(graph.parents.len()).expect("state index fits");
-                        let key = Rc::clone(slot.key());
-                        slot.insert(id);
-                        let flags =
-                            self.classify(&key, &mut history_violation, &mut promise_violation, id);
-                        graph.worlds.push(Rc::clone(&key));
-                        graph
-                            .parents
-                            .push((current, u32::try_from(position).expect("fits")));
-                        graph.depth.push(graph.depth[current_index] + 1);
-                        graph.flags.push(flags);
-                        queue.push_back((id, key));
-                        id
-                    }
+                let target = if let Some(&known) = seen.get(&next) {
+                    known
+                } else {
+                    let id = u32::try_from(graph.parents.len()).expect("state index fits");
+                    let key = Rc::new(next);
+                    seen.insert(Rc::clone(&key), id);
+                    let flags =
+                        self.classify(&key, &mut history_violation, &mut promise_violation, id);
+                    graph.worlds.push(Rc::clone(&key));
+                    graph
+                        .parents
+                        .push((current, u32::try_from(position).expect("fits")));
+                    graph.depth.push(graph.depth[current_index] + 1);
+                    graph.flags.push(flags);
+                    queue.push_back((id, key));
+                    id
                 };
                 graph.edges.push(target);
                 graph.faults.push(fault);
@@ -535,7 +538,7 @@ impl<'a> Explorer<'a> {
     fn fairness(&self, graph: &Graph, report: &mut Report) {
         let eligible = |state: usize| graph.flags[state] & (FINISHED | VIOLATING) == 0;
         let components = strongly_connected(graph, eligible);
-        for component in components.iter().filter(|component| component.len() > 1) {
+        for component in &components {
             report.cycles += 1;
             let members: BTreeSet<u32> = component.iter().copied().collect();
             let mut always: Option<BTreeSet<Action>> = None;
@@ -861,26 +864,23 @@ fn strongly_connected(graph: &Graph, eligible: impl Fn(usize) -> bool) -> Vec<Ve
     let mut stack: Vec<u32> = Vec::new();
     let mut components = Vec::new();
     let mut next_index = 0u32;
-    let successors = |state: usize| {
-        (graph.offsets[state]..graph.offsets[state + 1])
-            .filter(|edge| !graph.faults[*edge])
-            .map(|edge| graph.edges[edge] as usize)
-            .filter(|target| eligible(*target))
-            .collect::<Vec<_>>()
-    };
+    let successors = |state: usize| graph.offsets[state]..graph.offsets[state + 1];
     for start in 0..count {
         if index[start] != UNVISITED || !eligible(start) {
             continue;
         }
-        let mut frames: Vec<(usize, Vec<usize>, usize)> = vec![(start, successors(start), 0)];
+        let mut frames = vec![(start, successors(start))];
         index[start] = next_index;
         low[start] = next_index;
         next_index += 1;
         stack.push(u32::try_from(start).expect("state index fits"));
         on_stack[start] = true;
-        while let Some((state, children, cursor)) = frames.last_mut() {
-            if let Some(&child) = children.get(*cursor) {
-                *cursor += 1;
+        while let Some((state, children)) = frames.last_mut() {
+            if let Some(edge) = children.next() {
+                let child = graph.edges[edge] as usize;
+                if graph.faults[edge] || !eligible(child) {
+                    continue;
+                }
                 if index[child] == UNVISITED {
                     index[child] = next_index;
                     low[child] = next_index;
@@ -888,7 +888,7 @@ fn strongly_connected(graph: &Graph, eligible: impl Fn(usize) -> bool) -> Vec<Ve
                     stack.push(u32::try_from(child).expect("state index fits"));
                     on_stack[child] = true;
                     let grandchildren = successors(child);
-                    frames.push((child, grandchildren, 0));
+                    frames.push((child, grandchildren));
                 } else if on_stack[child] {
                     low[*state] = low[*state].min(index[child]);
                 }
@@ -896,10 +896,15 @@ fn strongly_connected(graph: &Graph, eligible: impl Fn(usize) -> bool) -> Vec<Ve
             }
             let state = *state;
             frames.pop();
-            if let Some((parent, _, _)) = frames.last() {
+            if let Some((parent, _)) = frames.last() {
                 low[*parent] = low[*parent].min(low[state]);
             }
             if low[state] == index[state] {
+                if stack.last().is_some_and(|member| *member as usize == state) {
+                    stack.pop();
+                    on_stack[state] = false;
+                    continue;
+                }
                 let mut component = Vec::new();
                 while let Some(member) = stack.pop() {
                     on_stack[member as usize] = false;

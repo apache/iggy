@@ -73,8 +73,8 @@ pub fn reopen(
 
 /// Cut the log that [`reopen`] fitted to what the WAL kept through a power
 /// loss, as boot discards the segment bytes that the durable WAL does not
-/// cover. A WAL that still holds the
-/// applied prefix leaves the log as it is. A WAL that holds none of it leaves
+/// cover. A WAL that still holds the applied prefix leaves the log as it is.
+/// A WAL that holds none of it leaves
 /// an empty log, which is still a recovered one. The external group offsets
 /// stay, as their files do: the boot clamp removes only the consumer and group
 /// offsets of a partition that holds nothing.
@@ -93,7 +93,7 @@ pub fn lose_unsynced(
         return;
     }
     if synced > 0 {
-        persistence.truncate_from(1);
+        persistence.reset_with_segments(0, None, None, None);
         if persistence.start() {
             block_on(Rc::clone(persistence).run());
         }

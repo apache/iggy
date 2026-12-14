@@ -163,8 +163,12 @@ pub struct SimOutbox {
     retired_nodes: Cell<u32>,
     /// Replicas whose process is down, so no link to them is up.
     down_replicas: Cell<u32>,
+    /// The local disk bound by the activated cluster, independent of transport identity.
     #[cfg(test)]
-    pub(crate) bound_links: Cell<bool>,
+    pub(crate) activation_disk: Cell<Option<StorageIncarnation>>,
+    /// Each peer's current connection generation in an authenticated cluster.
+    #[cfg(test)]
+    link_epochs: RefCell<Option<[u32; 32]>>,
     #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -207,7 +211,9 @@ impl SimOutbox {
             retired_nodes: Cell::new(0),
             down_replicas: Cell::new(0),
             #[cfg(test)]
-            bound_links: Cell::new(false),
+            activation_disk: Cell::new(None),
+            #[cfg(test)]
+            link_epochs: RefCell::new(None),
             #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
@@ -226,10 +232,28 @@ impl SimOutbox {
         self.retired_nodes.set(nodes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn authenticate_links(&self) {
+        *self.link_epochs.borrow_mut() = Some([1; 32]);
+    }
+
     /// Mark `replica`'s process down or back up.
     pub fn set_replica_down(&self, replica: u8, down: bool) {
         let bit = 1u32 << replica;
         let replicas = self.down_replicas.get();
+        #[cfg(test)]
+        if down
+            && replicas & bit == 0
+            && let Some(epochs) = self.link_epochs.borrow_mut().as_mut()
+        {
+            if self.self_id == replica {
+                for epoch in epochs {
+                    *epoch += 1;
+                }
+            } else {
+                epochs[usize::from(replica)] += 1;
+            }
+        }
         self.down_replicas.set(if down {
             replicas | bit
         } else {
@@ -402,18 +426,21 @@ impl Deref for SharedSimOutbox {
 impl MessageBus for SharedSimOutbox {
     #[cfg(test)]
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
-        self.0
-            .bound_links
-            .get()
-            .then(|| crate::disk_incarnation(self.0.self_id))
+        self.0.activation_disk.get()
     }
 
     #[cfg(test)]
     fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
-        (self.0.bound_links.get() && self.replica_is_up(replica)).then_some(ReplicaLinkId {
+        let epoch = *self
+            .0
+            .link_epochs
+            .borrow()
+            .as_ref()?
+            .get(usize::from(replica))?;
+        self.replica_is_up(replica).then_some(ReplicaLinkId {
             replica,
             link: 0,
-            epoch: 1,
+            epoch,
         })
     }
 

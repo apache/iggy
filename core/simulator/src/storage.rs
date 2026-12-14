@@ -119,6 +119,19 @@ struct State {
 }
 
 impl SimStorage {
+    /// An independent machine image at this failure boundary.
+    #[cfg(test)]
+    pub(crate) fn fork(&self) -> Self {
+        let mut state = self.state.borrow().clone();
+        assert!(state.waiters.is_empty());
+        state.id = NEXT_FILESYSTEM.fetch_add(1, Ordering::Relaxed);
+        state.trace.clear();
+        state.fault = None;
+        Self {
+            state: Rc::new(RefCell::new(state)),
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn trace(&self) -> Vec<StorageOperation> {

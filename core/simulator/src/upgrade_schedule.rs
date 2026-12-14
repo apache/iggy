@@ -21,21 +21,16 @@ use bytes::Bytes;
 use consensus::{
     Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
 };
-use enumset::{EnumSet, EnumSetType};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::primitives::cluster::WireClusterBlocker;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::WireNodeStop;
 use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
-use iggy_binary_protocol::version::{
-    MIGRATION_PROTOCOL, PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL,
-};
 use iggy_binary_protocol::{
-    AckLevel, ConsumerGroupOwner, IGGY_PROTOCOL_VERSION, KIND_CONSUMER, KIND_CONSUMER_GROUP,
-    KIND_EXTERNAL_GROUP, Operation, PartitionContext, REPLICA_WIRE_REVISION, ReplyHeader,
-    RoutedRequestHeader, WireDecode, WireEncode, WireIdentifier, WireName, WirePollingStrategy,
-    result_code,
+    AckLevel, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
+    Operation, PartitionContext, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
+    WireIdentifier, WireName, WirePollingStrategy, result_code,
 };
 use iggy_common::{ConsumerKind, Durability, IggyError, TopicCreateOptions};
 use journal::Journal;
@@ -50,12 +45,13 @@ use rand_xoshiro::rand_core::SeedableRng;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::{PROBE_TIMEOUT, PeerReachability};
+use upgrade::catalog::candidate_identity;
+use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
 use crate::client::SimClient;
 use crate::packet::PacketSimulatorOptions;
 use crate::seeds::SimSeeds;
 use crate::stale_prepare_commit_tests::{isolate, polled};
-use crate::storage::Crash;
 use crate::workload::TransientRejection;
 use crate::{Simulator, setup_reply_is_transient};
 
@@ -237,23 +233,31 @@ fn given_voters_past_a_checkpoint_when_unsynced_messages_are_lost_should_lose_on
 }
 
 #[test]
-fn given_seeded_second_failures_when_every_fault_recovers_should_keep_every_durable_effect() {
+fn given_seeded_second_failures_when_processes_restart_should_keep_every_durable_effect() {
+    check_second_failures(Fault::ProcessTermination);
+}
+
+#[test]
+fn given_seeded_second_failures_when_power_is_lost_should_keep_every_durable_effect() {
+    check_second_failures(Fault::PowerLoss);
+}
+
+#[test]
+fn given_seeded_second_failures_when_unsynced_messages_are_lost_should_keep_every_durable_effect() {
+    check_second_failures(Fault::UnsyncedLoss);
+}
+
+fn check_second_failures(fault: Fault) {
     let mut second_failures = 0;
     for seed in COORDINATED_SWEEP {
-        for fault in [
-            Fault::ProcessTermination,
-            Fault::PowerLoss,
-            Fault::UnsyncedLoss,
-        ] {
-            let cluster = Cluster::coordinated(seed, fault);
-            assert_eq!(
-                cluster.counts.coordinated_stops,
-                3,
-                "{}",
-                cluster.describe()
-            );
-            second_failures += cluster.counts.second_failures_during_recovery;
-        }
+        let cluster = Cluster::coordinated(seed, fault);
+        assert_eq!(
+            cluster.counts.coordinated_stops,
+            3,
+            "{}",
+            cluster.describe()
+        );
+        second_failures += cluster.counts.second_failures_during_recovery;
     }
     assert!(
         second_failures > 0,
@@ -382,23 +386,39 @@ fn given_replicated_sends_held_to_the_persisted_policy_when_unsynced_messages_ar
 }
 
 #[test]
-fn given_an_unsynced_metadata_tail_kept_through_power_loss_when_checked_should_report_an_unaccounted_stream()
- {
-    let mut cluster = Cluster::coordinated_until_loss_with(
-        COORDINATED_SEED,
-        Fault::PowerLoss,
-        MetadataTail::KeptThroughPowerLoss,
-    );
-    let violation = (0..SETTLE_STEPS)
-        .find_map(|_| {
-            cluster.sim.step();
-            cluster.check_every_node().err()
-        })
-        .expect("a tail no power loss cut must resurface as a stream nobody acknowledged");
-    assert!(
-        matches!(&violation, Violation::UnaccountedStream { name, .. } if name.starts_with(UNSYNCED_TAIL_PREFIX)),
-        "{violation:?}"
-    );
+fn given_an_unacknowledged_metadata_tail_when_power_is_lost_should_allow_zero_or_one_commit() {
+    for tail in [MetadataTail::Cut, MetadataTail::WrittenBack] {
+        let mut cluster =
+            Cluster::coordinated_until_loss_with(COORDINATED_SEED, Fault::PowerLoss, tail);
+        let name = cluster
+            .ledger
+            .maybe_streams
+            .first()
+            .expect("unacknowledged stream")
+            .clone();
+        cluster
+            .check_every_node()
+            .unwrap_or_else(|violation| cluster.fail(&violation));
+        let expected = usize::from(cluster.ledger.streams.contains(&name));
+        for replica in &cluster.sim.replicas {
+            let copies = replica.shards[0]
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|inner| {
+                    inner
+                        .items
+                        .iter()
+                        .filter(|(_, stream)| stream.name.as_ref() == name.as_str())
+                        .count()
+                });
+            assert_eq!(
+                copies, expected,
+                "every replica agrees on the unacknowledged stream"
+            );
+        }
+    }
 }
 
 #[test]
@@ -471,23 +491,17 @@ fn given_a_resend_under_a_new_request_id_when_checked_should_report_a_duplicate_
 
 #[test]
 fn given_a_target_of_another_wire_revision_when_planned_should_refuse_before_any_stop() {
-    let running = NodeSoftware::running(IGGY_PROTOCOL_VERSION, REPLICA_WIRE_REVISION);
+    let running = candidate_identity().expect("candidate");
+    let mut wire = running.clone();
+    wire.key.wire.0 += 1;
+    let mut client = running.clone();
+    client.protocol.maximum -= 1;
+    let mut storage = running.clone();
+    storage.storage_marker.0.push_str("-other");
     let ineligible = [
-        (
-            NodeSoftware::running(IGGY_PROTOCOL_VERSION, REPLICA_WIRE_REVISION + 1),
-            Refusal::WireRevision {
-                node: 0,
-                running: REPLICA_WIRE_REVISION,
-                target: REPLICA_WIRE_REVISION + 1,
-            },
-        ),
-        (
-            NodeSoftware::running(PLACEMENT_STATUS_PROTOCOL, REPLICA_WIRE_REVISION),
-            Refusal::LostCapability {
-                node: 0,
-                capability: Capability::ReleaseActivation,
-            },
-        ),
+        (wire, LinkRefusal::WireRevision),
+        (client, LinkRefusal::ClientProtocol),
+        (storage, LinkRefusal::StorageMarker),
     ];
     for (target, refusal) in ineligible {
         let mut cluster = Cluster::checkpointing(NEGATIVE_SEED, Patience::Settle);
@@ -552,7 +566,7 @@ fn shell_rolled_in_order(index: usize) {
 /// The handoffs, replacements and workload every rolling run must show.
 fn assert_rolled(counts: &Counts, describe: &str) {
     assert_eq!(counts.planned_stops, 3, "{describe}");
-    assert_eq!(counts.software_replacements, 3, "{describe}");
+    assert_eq!(counts.restarts, 3, "{describe}");
     assert!(
         counts.metadata_primary_handoffs >= 1,
         "no stop handed the metadata primary off: {describe}"
@@ -613,7 +627,7 @@ fn assert_coordinated(cluster: &Cluster, fault: Fault) {
     }
 }
 
-/// The checks a rolling schedule makes before it stops a node.
+/// Harness controls for same-binary restarts, independent of the production supervisor.
 #[derive(Debug, Clone, Copy)]
 struct Guards {
     /// Restart the stopped node and wait for it before the next stop.
@@ -675,10 +689,6 @@ enum Fault {
 }
 
 impl Fault {
-    const fn loses_power(self) -> bool {
-        matches!(self, Self::PowerLoss | Self::UnsyncedLoss)
-    }
-
     fn stop(self, sim: &mut Simulator, node: u8) {
         match self {
             Self::ProcessTermination => sim.replica_kill(node),
@@ -693,105 +703,43 @@ impl Fault {
     }
 }
 
-/// Whether the coordinated power loss cuts the unsynced metadata tail, as a
-/// disk does, or keeps it, as the negative control does.
+/// A power loss may retain a write that completed before its sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MetadataTail {
     Cut,
-    KeptThroughPowerLoss,
+    WrittenBack,
 }
 
-/// What one node runs, as the operator sees it before a stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NodeSoftware {
-    protocol: u32,
-    wire_revision: u32,
-    capabilities: EnumSet<Capability>,
-}
-
-impl NodeSoftware {
-    fn running(protocol: u32, wire_revision: u32) -> Self {
-        let capabilities = [
-            (PLACEMENT_STATUS_PROTOCOL, Capability::PlacementStatus),
-            (RELEASE_ACTIVATION_PROTOCOL, Capability::ReleaseActivation),
-            (MIGRATION_PROTOCOL, Capability::Migration),
-        ]
-        .into_iter()
-        .filter(|(introduced, _)| protocol >= *introduced)
-        .map(|(_, capability)| capability)
-        .collect();
-        Self {
-            protocol,
-            wire_revision,
-            capabilities,
-        }
-    }
-}
-
-#[derive(Debug, EnumSetType)]
-enum Capability {
-    PlacementStatus,
-    ReleaseActivation,
-    Migration,
-}
-
-/// Why a rolling replacement may not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    WireRevision { node: u8, running: u32, target: u32 },
-    LostCapability { node: u8, capability: Capability },
-}
-
-/// The software each node runs and the build that replaces it.
+/// The harness restarts one binary. Altered identities only test admission.
 #[derive(Debug, Clone)]
 struct SoftwarePlan {
-    running: BTreeMap<u8, NodeSoftware>,
-    target: NodeSoftware,
+    running: BTreeMap<u8, ReleaseIdentity>,
+    target: ReleaseIdentity,
 }
 
 impl SoftwarePlan {
     fn current() -> Self {
-        let software = NodeSoftware::running(IGGY_PROTOCOL_VERSION, REPLICA_WIRE_REVISION);
+        let software = candidate_identity().expect("candidate");
         Self {
-            running: (0..NODES).map(|node| (node, software)).collect(),
+            running: (0..NODES).map(|node| (node, software.clone())).collect(),
             target: software,
         }
     }
 
-    /// A replica speaks one wire revision, so a pair of revisions with no
-    /// verified compatibility record never runs side by side. A capability a
-    /// running node offers must survive the replacement.
-    fn eligibility(&self) -> Result<(), Refusal> {
-        for (node, running) in &self.running {
-            if running.wire_revision != self.target.wire_revision {
-                return Err(Refusal::WireRevision {
-                    node: *node,
-                    running: running.wire_revision,
-                    target: self.target.wire_revision,
-                });
-            }
-            if let Some(capability) = (running.capabilities - self.target.capabilities)
-                .iter()
-                .next()
-            {
-                return Err(Refusal::LostCapability {
-                    node: *node,
-                    capability,
-                });
+    fn eligibility(&self) -> Result<(), LinkRefusal> {
+        for running in self.running.values() {
+            if let LinkVerdict::Incompatible(reason) = running.link(&self.target, |_| Vec::new()) {
+                return Err(reason);
             }
         }
         Ok(())
-    }
-
-    fn replace(&mut self, node: u8) {
-        self.running.insert(node, self.target);
     }
 }
 
 /// A safety or liveness assertion that an event broke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Violation {
-    Ineligible(Refusal),
+    Ineligible(LinkRefusal),
     ConcurrentPlannedStops {
         down: Vec<u8>,
     },
@@ -881,7 +829,7 @@ enum Violation {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Counts {
     planned_stops: usize,
-    software_replacements: usize,
+    restarts: usize,
     metadata_primary_handoffs: usize,
     partition_primary_handoffs: usize,
     donor_handoffs: usize,
@@ -1047,13 +995,12 @@ impl Cluster {
             }
         }
 
-        cluster.write_unsynced_tail();
-        if tail == MetadataTail::KeptThroughPowerLoss {
-            for node in 0..NODES {
-                cluster.sim.replicas[usize::from(node)]
-                    .metadata_journal
-                    .crash(Crash::Process);
-            }
+        cluster.write_unsynced_tail(tail);
+        if tail == MetadataTail::WrittenBack {
+            let primary = metadata_primary(&cluster.sim).expect("tail primary");
+            cluster.sim.replicas[usize::from(primary)]
+                .metadata_journal
+                .writeback();
         }
         for node in 0..NODES {
             fault.stop(&mut cluster.sim, node);
@@ -1063,9 +1010,6 @@ impl Cluster {
         for replica in &cluster.sim.replicas {
             replica.metadata_journal.release_syncs();
             cluster.counts.metadata_entries_cut += replica.metadata_journal.entries_lost_to_power();
-        }
-        if fault.loses_power() {
-            cluster.ledger.maybe_streams.clear();
         }
         cluster.trace(format!("every voter stopped by {fault:?}"));
         for node in 0..NODES {
@@ -1391,13 +1335,12 @@ impl Cluster {
         self.check_single_planned_stop()
     }
 
-    /// Boot the target build on `node`.
+    /// Restart `node` with its existing software.
     fn restart(&mut self, node: u8) -> Result<(), Violation> {
         self.note_restart_floor(node);
         self.sim.replica_restart(node);
-        self.software.replace(node);
-        self.counts.software_replacements += 1;
-        self.trace(format!("node {node} restarted on the target build"));
+        self.counts.restarts += 1;
+        self.trace(format!("node {node} restarted"));
         self.check_single_planned_stop()
     }
 
@@ -1616,14 +1559,13 @@ impl Cluster {
     /// Every acknowledged send is held once at its receipt offset. A send no
     /// stable storage promise covered may be missing, but only as a suffix.
     fn check_sends(&mut self, node: u8) -> Result<(), Violation> {
-        for namespace in self.namespaces.clone() {
+        for &namespace in &self.namespaces {
             let held = polled(&mut self.sim, node, namespace);
             let receipts = self
                 .ledger
                 .sends
                 .get(&namespace)
-                .cloned()
-                .unwrap_or_default();
+                .map_or(&[][..], Vec::as_slice);
             let expected: BTreeMap<&str, u64> = receipts
                 .iter()
                 .map(|receipt| (receipt.payload.as_str(), receipt.offset))
@@ -2038,12 +1980,17 @@ impl Cluster {
     }
 
     /// A stream create the metadata primary wrote and never synced, so it
-    /// sent no prepare and nobody acknowledged it. A power loss takes it from
-    /// the primary's WAL, a killed process may still commit it after the
-    /// restart.
-    fn write_unsynced_tail(&mut self) {
-        for replica in &self.sim.replicas {
-            replica.metadata_journal.hold_syncs();
+    /// sent no prepare and nobody acknowledged it. A background writeback
+    /// can leave it on disk even after a power loss.
+    fn write_unsynced_tail(&mut self, tail: MetadataTail) {
+        for (node, replica) in (0..NODES).zip(&self.sim.replicas) {
+            if tail == MetadataTail::WrittenBack || COORDINATED_SWEEP.contains(&self.seed) {
+                replica
+                    .metadata_journal
+                    .delay_syncs(self.sim.executor.timer(), self.seed ^ u64::from(node));
+            } else {
+                replica.metadata_journal.hold_syncs();
+            }
         }
         let name = format!("{UNSYNCED_TAIL_PREFIX}{}", self.payloads);
         let request = self.client.create_stream(&name);
@@ -2377,7 +2324,7 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
         })
         .filter_map(|observation| 1_u32.checked_shl(u32::from(observation.node)))
         .fold(0, |mask, bit| mask | bit);
-    let context = metadata.placement_context(available, shard.partition_reports_current())?;
+    let context = metadata.placement_context(available, shard.partition_report_cutoff())?;
     metadata.mux_stm.streams().read(|inner| {
         let record = inner.cluster.placement(operation)?;
         let (status, blocker) = placement_status(inner, record, Some(&context));

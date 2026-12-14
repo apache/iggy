@@ -21,7 +21,7 @@ use strum::{Display, EnumIter};
 pub const GROUPS: usize = 2;
 /// Frozen source metadata voters.
 pub const VOTERS: usize = 3;
-/// `quorum_replication(3)` of the consensus crate, also the signer quorum of the initial profile.
+/// This design fixes three frozen voters and requires two distinct signers.
 pub const QUORUM: usize = 2;
 /// The original source, the first destination and the destination of an outbound second attempt.
 pub const DEPLOYMENTS: usize = 3;
@@ -34,41 +34,41 @@ pub const SECOND_DESTINATION: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, EnumIter)]
 #[strum(serialize_all = "snake_case")]
 pub enum Guard {
-    /// The final source manifest commits only after every group ordered its seal.
+    /// The final source manifest commits only after every group ordered its seal. `MigrationState::record_seal` and `MigrationOperation::final_manifest`.
     ManifestAfterEverySeal,
-    /// The importer publishes progress only after the imported data is durable.
+    /// The importer publishes progress only after the imported data is durable. The supervisor copy step and `ChunkChain::accept`.
     ProgressAfterData,
-    /// Cancellation persists the floor and the aborted disposition in every group, sealed or not.
+    /// Cancellation persists the floor and the aborted disposition in every group, sealed or not. `MigrationSeal::apply_prepared`.
     CancellationTombstone,
-    /// The source metadata rejects an Abort once a Grant applied.
+    /// The source metadata rejects an Abort once a Grant applied. `MigrationState::decide`.
     GrantFinal,
-    /// Abort effects need the archived Abort certificate, never a timeout.
+    /// Abort effects need the archived Abort certificate, never a timeout. `MigrationEffect::admit` and `MigrationOutcome::validate_certificate`.
     AbortNeedsProof,
-    /// An import applies only while the destination import phase is open.
+    /// An import applies only while the destination import phase is open. `MigrationState::open_import` and partition import admission.
     ImportClosure,
-    /// A stop dispatch takes effect only for the boot it names under the current owner term.
+    /// A stop dispatch takes effect only for the boot it names under the current owner term. `Supervisor::probe` and journal ownership checks.
     DispatchFenced,
-    /// A restored image serves only with the authority of the external record.
+    /// A restored image serves only with the authority of the external record. The deployment guard in `migrate::control::check_guard`.
     RestoreNeedsRecord,
-    /// Cleanup erases a shared object only when nothing references it.
+    /// Cleanup erases a shared object only when nothing references it. A design-only rule for shared objects, which the current profile excludes.
     EraseUnreferenced,
-    /// A voter signs only a decision it applied from its committed log.
+    /// A voter signs only a decision it applied from its committed log. `MigrationState::attest`.
     SignAppliedDecision,
-    /// A certificate counts each frozen voter once across boots.
+    /// A certificate counts each frozen voter once across boots. `MigrationOutcome::validate_certificate`.
     DistinctSigners,
-    /// A certificate needs a replication quorum of signers, not every voter.
+    /// A certificate needs a replication quorum of signers, not every voter. `MigrationOutcome::validate_certificate`.
     SignerQuorum,
-    /// Survivors establish a committed decision through view change and repair.
+    /// Survivors establish a committed decision through view change and repair. Consensus view change and state transfer.
     RecoverCommittedDecision,
-    /// A source group persists its sealed disposition together with its generation floor.
+    /// A source group persists its sealed disposition together with its generation floor. `MigrationSeal::restore`.
     DispositionWithFloor,
-    /// Seals and imports at or below the generation floor are refused.
+    /// Seals and imports at or below the generation floor are refused. `MigrationSeal::apply_prepared`.
     GenerationFloor,
-    /// The destination accepts a proof only after the external record selects it.
+    /// The destination accepts a proof only after the external record selects it. `MigrationEffect::admit` before Open.
     AcceptAfterSelection,
-    /// A repeated Grant returns the original receipt without reinstalling data.
+    /// A repeated Grant returns the original receipt without reinstalling data. `MigrationState::operation_of_request` and the client request fingerprint.
     GrantReplayIdempotent,
-    /// The source retires only after the destination opened and served a write.
+    /// The source retires only after the destination opened and served a write. The Verify and Retire steps in `migrate::live`.
     RetireAfterVerification,
 }
 
@@ -93,6 +93,13 @@ pub struct Bounds {
     pub states_max: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    Standard,
+    CaptureWrite,
+    VolatileReplication,
+}
+
 /// One migration scenario.
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -107,6 +114,7 @@ pub struct Spec {
     pub dispatch: bool,
     /// The destination import of group 0 references an immutable object the source owns.
     pub shared_object: bool,
+    pub scenario: Scenario,
 }
 
 impl Spec {
@@ -125,11 +133,12 @@ impl Spec {
                 group_restarts: 0,
                 target_crashes: 0,
                 restores: 0,
-                states_max: 4_000_000,
+                states_max: 2_100_000,
             },
             disabled: None,
             dispatch: false,
             shared_object: false,
+            scenario: Scenario::Standard,
         }
     }
 

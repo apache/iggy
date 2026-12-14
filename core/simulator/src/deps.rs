@@ -138,11 +138,12 @@ pub struct SimJournal<S: Storage> {
     /// loss takes them.
     unsynced: RefCell<Vec<(PrepareHeader, usize)>>,
     /// Entries power losses took from the unsynced tail, for fault counts.
-    #[cfg(test)]
     lost_to_power: Cell<usize>,
     /// Appends park between their write and their sync while set. See
     /// [`SimJournal::hold_syncs`].
     sync_hold: Cell<bool>,
+    #[cfg(test)]
+    sync_delay: RefCell<Option<(TimerHandle, u64)>>,
     #[cfg(test)]
     sync_waiters: RefCell<Vec<Waker>>,
     /// Debug-only single-accessor tripwire. `entry` / `append` hold a
@@ -171,9 +172,10 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             #[cfg(test)]
             append_waiters: RefCell::new(Vec::new()),
             unsynced: RefCell::new(Vec::new()),
-            #[cfg(test)]
             lost_to_power: Cell::new(0),
             sync_hold: Cell::new(false),
+            #[cfg(test)]
+            sync_delay: RefCell::new(None),
             #[cfg(test)]
             sync_waiters: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
@@ -419,6 +421,13 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         };
         self.unsynced.borrow_mut().push((header, offset));
         #[cfg(test)]
+        let delay = self.sync_delay.borrow().clone();
+        #[cfg(test)]
+        if let Some((timer, seed)) = delay {
+            let millis = 1 + (header.op.wrapping_mul(37) ^ seed) % 5;
+            timer.sleep(Duration::from_millis(millis)).await;
+        }
+        #[cfg(test)]
         std::future::poll_fn(|context| {
             if self.sync_hold.get() {
                 self.sync_waiters.borrow_mut().push(context.waker().clone());
@@ -500,6 +509,12 @@ impl SimJournal<MemStorage> {
     /// indexes them, and are gone after a power loss. A torn tail entry is the
     /// same loss, as recovery truncates it.
     pub fn crash(&self, crash: Crash) {
+        self.sync_hold.set(false);
+        #[cfg(test)]
+        {
+            self.sync_waiters.borrow_mut().clear();
+            *self.sync_delay.borrow_mut() = None;
+        }
         let unsynced = std::mem::take(&mut *self.unsynced.borrow_mut());
         match crash {
             Crash::Process => {
@@ -507,12 +522,17 @@ impl SimJournal<MemStorage> {
                     self.index(header, offset);
                 }
             }
-            #[cfg(test)]
             Crash::PowerLoss => self
                 .lost_to_power
                 .set(self.lost_to_power.get() + unsynced.len()),
-            #[cfg(not(test))]
-            Crash::PowerLoss => drop(unsynced),
+        }
+    }
+
+    /// Simulate background writeback of a still-unacknowledged prepare.
+    #[cfg(test)]
+    pub(crate) fn writeback(&self) {
+        for (header, offset) in self.unsynced.borrow_mut().drain(..) {
+            self.index(header, offset);
         }
     }
 
@@ -521,6 +541,11 @@ impl SimJournal<MemStorage> {
     #[must_use]
     pub const fn entries_lost_to_power(&self) -> usize {
         self.lost_to_power.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_syncs(&self, timer: TimerHandle, seed: u64) {
+        *self.sync_delay.borrow_mut() = Some((timer, seed));
     }
 
     /// Park every append from now on between its write and its sync, until
@@ -542,8 +567,8 @@ impl SimJournal<MemStorage> {
     /// Whether appends park before their sync, which parks the pump that
     /// awaits them too.
     #[must_use]
-    pub const fn syncs_held(&self) -> bool {
-        self.sync_hold.get()
+    pub fn syncs_held(&self) -> bool {
+        self.sync_hold.get() || !self.unsynced.borrow().is_empty()
     }
 
     /// Entries written whose sync has not completed.

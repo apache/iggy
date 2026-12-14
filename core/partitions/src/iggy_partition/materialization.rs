@@ -324,9 +324,12 @@ where
         self.stage_materialization_chunk(inspected.next_entry, inspected.prefix_len)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the caller found a pending materialization before dispatching its next step"
+    )]
     fn materialize_roll(&mut self) -> Result<MaterializationStep, IggyError> {
         let segment = self.log.active_segment();
-        #[cfg(feature = "simulator")]
         let in_memory = self.holds_log_in_memory();
         let segment_is_empty = segment.size.as_bytes_u64() == 0;
         let next_offset = segment
@@ -336,7 +339,7 @@ where
         let pending = self
             .materialization
             .as_mut()
-            .ok_or(IggyError::CannotWriteToFile)?;
+            .expect("materialization exists");
         pending.next_entry += 1;
         if segment_is_empty {
             // The WAL treats consecutive rolls at an empty tail as one
@@ -344,7 +347,6 @@ where
             // empty segment, so materialization keeps the same layout.
             return Ok(MaterializationStep::Progress);
         }
-        #[cfg(feature = "simulator")]
         if in_memory {
             self.start_segment_after_gap(next_offset);
             self.log.active_segment_mut().starts_after_gap = false;

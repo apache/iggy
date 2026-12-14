@@ -654,14 +654,6 @@ where
         if self.has_io_dispatcher() {
             return match self.encode_retry_checkpoint(through_op) {
                 Ok(receipts) => {
-                    #[cfg(feature = "simulator")]
-                    if self.holds_log_in_memory()
-                        && (self.migration_seal().is_some() || self.import_fence().is_some())
-                    {
-                        persistence.checkpoint(through_op);
-                        self.start_persistence();
-                        return Some(self.settle_checkpoint_start(through_op));
-                    }
                     self.maintenance.checkpoint =
                         Some(PendingCheckpoint::Receipts(through_op, receipts));
                     self.notify_io();
@@ -828,12 +820,39 @@ where
             return Ok(None);
         };
         match *checkpoint {
+            // The simulator retains the receipt table with its log instead of writing
+            // a host file. Flush, index sync and WAL publication still run in order.
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
+                let Some(PendingCheckpoint::Receipts(_, bytes)) = self
+                    .maintenance
+                    .checkpoint
+                    .replace(PendingCheckpoint::Flush(through))
+                else {
+                    unreachable!("the receipt phase is still pending")
+                };
+                self.maintenance.memory_receipts = Some(bytes);
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Reclaim(_) if self.holds_log_in_memory() => {
+                self.maintenance.memory_receipts = None;
+                self.maintenance.checkpoint = None;
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Receipts(..) | PendingCheckpoint::Reclaim(_) => self
                 .io_plan(crate::PartitionIoContinuation::Checkpoint)
                 .map(Some),
             PendingCheckpoint::ReceiptsWriting(_)
             | PendingCheckpoint::Syncing(_)
             | PendingCheckpoint::Reclaiming => Ok(Some(crate::PartitionIoStep::Pending)),
+            #[cfg(feature = "simulator")]
+            PendingCheckpoint::Flush(through) if self.holds_log_in_memory() => {
+                // In-memory logs serve directly from the retained journal. Materializing
+                // without segment writers would discard the only readable message bytes.
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Index(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
             PendingCheckpoint::Flush(through) => {
                 if !self.begin_materialization(
                     through,

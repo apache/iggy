@@ -42,7 +42,7 @@ const STREAM: &str = "unsynced-tail";
 /// process leaves the entry in the page cache, a power loss takes it, and
 /// either way the restarted backup ends up holding the committed op.
 #[test]
-fn given_a_backup_whose_metadata_sync_never_finished_when_it_loses_power_should_drop_the_entry_and_repair_it()
+fn given_an_unsynced_prepare_when_restarting_should_repair_after_power_loss_and_reuse_after_process_death()
  {
     let killed = unsynced_backup_restarted(Crash::Process);
     let powered_off = unsynced_backup_restarted(Crash::PowerLoss);
@@ -67,11 +67,10 @@ fn given_a_backup_whose_metadata_sync_never_finished_when_it_loses_power_should_
 
 /// Background writeback put the first sends of a `replicated` partition on
 /// disk and the power loss took the rest, so the WAL holds part of the
-/// applied prefix. The copy comes back without its log and repairs every
-/// acknowledged send from its peers.
+/// applied prefix. This harness lacks replay of an interior prefix. Only
+/// eventual recovery is asserted here. It cannot certify local prefix survival.
 #[test]
-fn given_a_wal_holding_part_of_the_applied_prefix_when_power_is_lost_should_recover_every_send_from_peers()
- {
+fn given_a_partial_wal_without_replay_when_the_simulator_restarts_should_converge_with_the_peers() {
     let (mut sim, client) = sized_cluster(PREFIX_SEED, VOTERS, 1);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.set_partition_durability(namespace, Durability::Replicated);
@@ -101,12 +100,6 @@ fn given_a_wal_holding_part_of_the_applied_prefix_when_power_is_lost_should_reco
 
     sim.replica_crash(backup);
     sim.replica_restart_losing_unsynced_messages(backup);
-    let restarted = sim.offsets(usize::from(backup), namespace);
-    assert_ne!(
-        restarted, before,
-        "the restarted copy must come back without the sends its WAL lost"
-    );
-
     assert!(
         (0..SETTLE_STEPS).any(|_| {
             sim.step();

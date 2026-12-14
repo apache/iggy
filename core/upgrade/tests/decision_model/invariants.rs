@@ -199,6 +199,11 @@ impl Model<'_> {
                 found.push(Violation::AcknowledgedWriteLost { generation });
             }
         }
+        if world.ledger.captured & !world.group(world.ledger.owner, 0).content.captured != 0 {
+            found.push(Violation::AcknowledgedWriteLost {
+                generation: world.generation,
+            });
+        }
         if let (Some(archived), Some(committed)) = (
             world.coordinator.archive,
             world.ledger.committed[world.slot()],

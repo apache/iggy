@@ -65,6 +65,9 @@ pub enum Action {
         view: u8,
         decision: Decision,
     },
+    SyncVoter {
+        voter: usize,
+    },
     Commit {
         voter: usize,
     },
@@ -156,7 +159,7 @@ impl Model<'_> {
     #[must_use]
     pub fn expand(&self, world: &World) -> Expansion {
         let mut expansion = Expansion {
-            successors: Vec::new(),
+            successors: Vec::with_capacity(12),
             bounded: false,
         };
         for action in candidates(world) {
@@ -188,7 +191,7 @@ impl Model<'_> {
             Action::DispatchRestart => self.dispatch_restart(&mut next)?,
             Action::DeliverStop { term, boot } => self.deliver_stop(&mut next, term, boot)?,
             Action::CrashTarget => self.crash_target(&mut next)?,
-            Action::StartTarget => self.start_target(&mut next)?,
+            Action::StartTarget => self.start_target(&mut next, bounded)?,
             Action::Prepare => self.prepare(&mut next)?,
             Action::RequestDecision { decision } => request_decision(&mut next, decision)?,
             Action::Propose { voter, decision } => propose(&mut next, voter, decision)?,
@@ -196,7 +199,18 @@ impl Model<'_> {
                 voter,
                 view,
                 decision,
-            } => replicate(&mut next, voter, view, decision)?,
+            } => replicate(
+                &mut next,
+                voter,
+                view,
+                decision,
+                self.spec.scenario == crate::spec::Scenario::VolatileReplication,
+            )?,
+            Action::SyncVoter { voter } => {
+                let state = &mut next.metadata.voters[voter];
+                require(state.status == VoterStatus::Up)?;
+                state.entry = Some(state.pending.take()?);
+            }
             Action::Commit { voter } => self.commit(&mut next, voter)?,
             Action::LearnCommit { voter } => learn_commit(&mut next, voter)?,
             Action::Apply { voter } => apply_decision(&mut next, voter)?,
@@ -223,14 +237,21 @@ impl Model<'_> {
             Action::Open => self.open(&mut next)?,
             Action::OpenGroup { group } => self.open_group(&mut next, group)?,
             Action::RecordGrant { group } => record_grant(&mut next, group)?,
-            Action::Write { deployment } => write(&mut next, deployment)?,
+            Action::Write { deployment } => {
+                write(
+                    &mut next,
+                    deployment,
+                    self.spec.scenario == crate::spec::Scenario::CaptureWrite,
+                    bounded,
+                )?;
+            }
             Action::RetireSource { group } => self.retire_source(&mut next, group)?,
             Action::RestartGroup { deployment, group } => {
                 self.restart_group(&mut next, deployment, group)?;
             }
             Action::StartRestoredImage => self.start_restored_image(&mut next)?,
             Action::CrashCoordinator => crash_coordinator(&mut next)?,
-            Action::TakeOver => take_over(&mut next)?,
+            Action::TakeOver => take_over(&mut next, bounded)?,
             Action::Reserve => self.reserve(&mut next)?,
         }
         settle(&mut next);
@@ -253,6 +274,13 @@ impl Model<'_> {
         let fresh = generation > state.floor || !self.guarded(Guard::GenerationFloor);
         require(state.phase == Phase::Serving && fresh)?;
         state.phase = Phase::Sealed { generation };
+        let cut = state.content;
+        let slot = usize::from(generation - 1);
+        next.ledger.cuts[slot][group] = cut;
+        let target = next.group_mut(next.ledger.destinations[slot], group);
+        if target.progress == generation && target.content != cut {
+            target.progress = 0;
+        }
         next.ledger.sealed[usize::from(generation - 1)][group] = true;
         Some(())
     }
@@ -381,8 +409,12 @@ impl Model<'_> {
         Some(())
     }
 
-    fn start_target(&self, next: &mut World) -> Option<()> {
-        require(self.spec.dispatch && !next.process.up && next.process.boot + 1 < STOP_SLOTS)?;
+    fn start_target(&self, next: &mut World, bounded: &mut bool) -> Option<()> {
+        require(self.spec.dispatch && !next.process.up)?;
+        if next.process.boot + 1 >= STOP_SLOTS {
+            *bounded = true;
+            return None;
+        }
         next.process.up = true;
         next.process.boot += 1;
         if next.target(next.destination()).stage == Stage::Closed {
@@ -477,6 +509,7 @@ impl Model<'_> {
             state.view = view;
             state.log_view = view;
             state.entry = entry;
+            state.pending = None;
             state.commit_known = kept || (transfer && known_by_either);
         }
         Some(())
@@ -504,6 +537,7 @@ impl Model<'_> {
         state.view = leader.view;
         state.log_view = leader.view;
         state.entry = leader.entry;
+        state.pending = None;
         state.commit_known = kept || (transfer && leader.commit_known);
         Some(())
     }
@@ -790,12 +824,19 @@ impl Model<'_> {
         require(next.budget.group_restarts > 0)?;
         let forgets = !self.guarded(Guard::DispositionWithFloor);
         let state = next.group_mut(deployment, group);
-        let granted = matches!(state.phase, Phase::Granted { .. });
-        require(state.in_flight != 0 || (forgets && granted))?;
+        let restores_seal = matches!(state.phase, Phase::Granted { .. });
+        require(state.in_flight != 0 || restores_seal)?;
         state.in_flight = 0;
-        if forgets && granted {
-            state.phase = Phase::Serving;
-            state.disposition = Disposition::Undecided;
+        if restores_seal {
+            if forgets {
+                state.disposition = Disposition::Undecided;
+            }
+            state.phase = match state.disposition {
+                Disposition::Granted => Phase::Granted {
+                    generation: state.floor,
+                },
+                Disposition::Aborted | Disposition::Undecided => Phase::Serving,
+            };
         }
         next.budget.group_restarts -= 1;
         Some(())
@@ -804,11 +845,13 @@ impl Model<'_> {
     fn start_restored_image(&self, next: &mut World) -> Option<()> {
         require(next.restored == Restored::Absent && next.budget.restores > 0)?;
         next.budget.restores -= 1;
-        next.restored = if self.guarded(Guard::RestoreNeedsRecord) {
-            Restored::Isolated
-        } else {
-            Restored::Serving
-        };
+        next.restored = restore_image(
+            next.record,
+            next.generation,
+            next.source(),
+            RESTORED_DISK,
+            self.guarded(Guard::RestoreNeedsRecord),
+        );
         Some(())
     }
 
@@ -896,6 +939,7 @@ pub fn is_fault(world: &World, action: Action) -> bool {
         | Action::Prepare
         | Action::RequestDecision { .. }
         | Action::Propose { .. }
+        | Action::SyncVoter { .. }
         | Action::Replicate { .. }
         | Action::Commit { .. }
         | Action::LearnCommit { .. }
@@ -975,7 +1019,8 @@ const fn next_view_led_by(highest: u8, primary: usize) -> u8 {
 }
 
 fn candidates(world: &World) -> Vec<Action> {
-    let mut actions = vec![
+    let mut actions = Vec::with_capacity(128);
+    actions.extend([
         Action::StartSealing,
         Action::CommitManifest,
         Action::CloseImports,
@@ -994,7 +1039,7 @@ fn candidates(world: &World) -> Vec<Action> {
         Action::CrashCoordinator,
         Action::TakeOver,
         Action::Reserve,
-    ];
+    ]);
     for generation in 1..=world.generation {
         actions.push(Action::Accept { generation });
         for group in 0..GROUPS {
@@ -1022,7 +1067,10 @@ fn candidates(world: &World) -> Vec<Action> {
         actions.push(Action::RequestDecision { decision });
         actions.push(Action::Archive { decision });
     }
-    for voter in 0..VOTERS {
+    for (voter, state) in world.metadata.voters.iter().enumerate() {
+        if state.pending.is_some() {
+            actions.push(Action::SyncVoter { voter });
+        }
         actions.extend([
             Action::Commit { voter },
             Action::LearnCommit { voter },
@@ -1160,11 +1208,22 @@ fn propose(next: &mut World, voter: usize, decision: Decision) -> Option<()> {
     Some(())
 }
 
-fn replicate(next: &mut World, voter: usize, view: u8, decision: Decision) -> Option<()> {
+fn replicate(
+    next: &mut World,
+    voter: usize,
+    view: u8,
+    decision: Decision,
+    volatile: bool,
+) -> Option<()> {
     require(next.metadata.prepares & prepare_bit(view, decision) != 0)?;
     let state = &mut next.metadata.voters[voter];
     require(state.status == VoterStatus::Up && state.view == view && state.entry.is_none())?;
-    state.entry = Some(decision);
+    require(state.pending.is_none())?;
+    if volatile {
+        state.pending = Some(decision);
+    } else {
+        state.entry = Some(decision);
+    }
     state.log_view = view;
     Some(())
 }
@@ -1195,6 +1254,7 @@ fn crash_voter(next: &mut World, voter: usize) -> Option<()> {
     let state = &mut next.metadata.voters[voter];
     require(state.status == VoterStatus::Up)?;
     state.status = VoterStatus::Down;
+    state.pending = None;
     state.commit_known = state.applied.is_some();
     next.budget.voter_crashes -= 1;
     Some(())
@@ -1275,19 +1335,31 @@ fn record_grant(next: &mut World, group: usize) -> Option<()> {
     Some(())
 }
 
-/// One acknowledged write per attempt, once the record left reservation.
-fn write(next: &mut World, deployment: u8) -> Option<()> {
+/// One write during capture and a verification write after the decision.
+fn write(next: &mut World, deployment: u8, capture: bool, bounded: &mut bool) -> Option<()> {
     let generation = next.generation;
     let slot = next.slot();
-    require(next.decided() && next.ledger.acknowledged[slot].is_none())?;
-    let state = next.group_mut(deployment, 0);
-    require(
-        state.phase == Phase::Serving
-            && state.content.append(Write {
-                deployment,
-                generation,
-            }),
-    )?;
+    require(next.group(deployment, 0).phase == Phase::Serving)?;
+    if !next.decided() {
+        let bit = 1 << slot;
+        require(
+            capture
+                && deployment == next.source()
+                && !next.metadata.sealing
+                && next.ledger.captured & bit == 0,
+        )?;
+        next.group_mut(deployment, 0).content.captured |= bit;
+        next.ledger.captured |= bit;
+        return Some(());
+    }
+    require(next.ledger.acknowledged[slot].is_none())?;
+    if !next.group_mut(deployment, 0).content.append(Write {
+        deployment,
+        generation,
+    }) {
+        *bounded = true;
+        return None;
+    }
     next.ledger.acknowledged[slot] = Some(deployment);
     if deployment != next.ledger.owner {
         let _ = next
@@ -1307,9 +1379,34 @@ fn crash_coordinator(next: &mut World) -> Option<()> {
 }
 
 /// A new owner takes over under the next term and resumes from the journal.
-fn take_over(next: &mut World) -> Option<()> {
-    require(!next.coordinator.up && next.coordinator.term + 1 < STOP_SLOTS)?;
+fn take_over(next: &mut World, bounded: &mut bool) -> Option<()> {
+    require(!next.coordinator.up)?;
+    if next.coordinator.term + 1 >= STOP_SLOTS {
+        *bounded = true;
+        return None;
+    }
     next.coordinator.up = true;
     next.coordinator.term += 1;
     Some(())
+}
+
+/// Every deployment owns its own disk. The restored copy is a fourth disk.
+const RESTORED_DISK: u8 = 3;
+
+pub fn restore_image(
+    record: Record,
+    generation: u8,
+    source: u8,
+    disk: u8,
+    guarded: bool,
+) -> Restored {
+    if !guarded
+        || (record.selection == Selection::Source
+            && record.generation == generation
+            && source == disk)
+    {
+        Restored::Serving
+    } else {
+        Restored::Isolated
+    }
 }

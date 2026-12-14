@@ -26,17 +26,15 @@ use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use tempfile::TempDir;
 use upgrade::ids::{Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use upgrade::selection::{
-    DiskSet, Reconciliation, RootIdentity, STORAGE_IDENTITY_FILE, Selection, SelectionEpoch,
-    SelectionError, SelectorIo, SlotSelection, check, reconcile, selector_path,
+    DiskSet, IDENTITY_MAGIC, IDENTITY_VERSION, Reconciliation, RootIdentity, STORAGE_IDENTITY_FILE,
+    Selection, SelectionEpoch, SelectionError, SelectorIo, SlotSelection, TEMPORARY_SUFFIX, check,
+    reconcile, selector_path,
 };
 
 use crate::storage::{Crash, FaultMode, SimStorage, StorageOperation};
 
 const SLOTS: u8 = 3;
 const CLUSTER: u128 = 0x0C1C_0901;
-const IDENTITY_MAGIC: u32 = 0x5349_444E;
-const IDENTITY_VERSION: u16 = 1;
-const TEMPORARY_SUFFIX: &str = ".tmp";
 
 /// Each slot keeps its selector on its own volume. Every file operation of
 /// the update to a new selection fails in turn, before or after its effect,
@@ -48,45 +46,46 @@ const TEMPORARY_SUFFIX: &str = ".tmp";
 #[test]
 fn given_selectors_on_separate_volumes_when_any_update_operation_fails_and_machines_stop_should_start_only_whole_selectors()
  {
-    let fixture = Fixture::new();
-    let traces = fixture.clean_update_traces();
-    let mut counts = SweepCounts::default();
-    for (volume, trace) in traces.iter().enumerate() {
-        for (cut, operation) in trace.iter().enumerate() {
-            for mode in modes_for(*operation) {
-                for crash in [Crash::Process, Crash::PowerLoss] {
-                    let first = Failure {
-                        volume,
-                        cut,
-                        operation: *operation,
-                        mode,
-                        crash,
-                    };
-                    fixture.sweep_first_failure(&first, &mut counts);
+    for fixture in [Fixture::new(), Fixture::restored()] {
+        let traces = fixture.clean_update_traces();
+        let mut counts = SweepCounts::default();
+        for (volume, trace) in traces.iter().enumerate() {
+            for (cut, operation) in trace.iter().enumerate() {
+                for mode in modes_for(*operation) {
+                    for crash in [Crash::Process, Crash::PowerLoss] {
+                        let first = Failure {
+                            volume,
+                            cut,
+                            operation: *operation,
+                            mode,
+                            crash,
+                        };
+                        fixture.sweep_first_failure(&first, &mut counts);
+                    }
                 }
             }
         }
-    }
 
-    for operation in [
-        StorageOperation::Write,
-        StorageOperation::FileSync,
-        StorageOperation::Rename,
-        StorageOperation::DirectorySync,
-        StorageOperation::Unlink,
-    ] {
-        assert!(
-            counts
-                .failed
-                .get(&format!("{operation:?}"))
-                .copied()
-                .unwrap_or(0)
-                > 0,
-            "no failure hit a {operation:?}: {counts:?}"
-        );
+        for operation in [
+            StorageOperation::Write,
+            StorageOperation::FileSync,
+            StorageOperation::Rename,
+            StorageOperation::DirectorySync,
+            StorageOperation::Unlink,
+        ] {
+            assert!(
+                counts
+                    .failed
+                    .get(&format!("{operation:?}"))
+                    .copied()
+                    .unwrap_or(0)
+                    > 0,
+                "no failure hit a {operation:?}: {counts:?}"
+            );
+        }
+        assert!(counts.second_failures > 0, "{counts:?}");
+        assert!(counts.torn_selectors_refused > 0, "{counts:?}");
     }
-    assert!(counts.second_failures > 0, "{counts:?}");
-    assert!(counts.torn_selectors_refused > 0, "{counts:?}");
 }
 
 /// Without the directory sync the rename that publishes a selector is not
@@ -211,8 +210,11 @@ impl Fixture {
         for slot in 0..SLOTS {
             let directory = data_directory(&root, slot);
             fs::create_dir_all(&directory).expect("data directory");
-            fs::write(directory.join(STORAGE_IDENTITY_FILE), identity_bytes(slot))
-                .expect("identity");
+            fs::write(
+                directory.join(STORAGE_IDENTITY_FILE),
+                identity_bytes(slot, DiskIncarnation(u128::from(slot) + 1)),
+            )
+            .expect("identity");
         }
         let older = selection(&root, 1, b"source");
         let newer = selection(&root, 2, b"target");
@@ -224,16 +226,44 @@ impl Fixture {
         }
     }
 
+    fn restored() -> Self {
+        let mut fixture = Self::new();
+        fixture.newer.disks = DiskSet::Restored {
+            backup: Digest::of(b"backup"),
+        };
+        for (slot, choice) in &mut fixture.newer.slots {
+            choice
+                .data_directory
+                .set_file_name(format!("restored-{}", slot.0));
+            choice.root.disk = DiskIncarnation(u128::from(slot.0) + 101);
+            fs::create_dir_all(&choice.data_directory).expect("restored disk");
+            fs::write(
+                choice.data_directory.join(STORAGE_IDENTITY_FILE),
+                identity_bytes(slot.0, choice.root.disk),
+            )
+            .expect("restored identity");
+        }
+        fixture
+    }
+
     fn directories(&self) -> BTreeMap<NodeSlot, PathBuf> {
-        (0..SLOTS)
-            .map(|slot| (NodeSlot(slot), data_directory(&self.root, slot)))
+        self.newer
+            .slots
+            .iter()
+            .map(|(slot, choice)| (*slot, choice.data_directory.clone()))
             .collect()
     }
 
     /// Fresh volumes holding the older selection, durably.
     fn reconciled_older(&self) -> Volumes {
         let mut volumes = Volumes::new(&self.root);
-        reconcile(Some(&self.older), &self.directories(), &mut volumes)
+        let older_directories = self
+            .older
+            .slots
+            .iter()
+            .map(|(slot, choice)| (*slot, choice.data_directory.clone()))
+            .collect();
+        reconcile(Some(&self.older), &older_directories, &mut volumes)
             .expect("the older selection reconciles");
         volumes.clear_traces();
         volumes
@@ -258,6 +288,7 @@ impl Fixture {
             counts.torn_selectors_refused += 1;
         }
 
+        let image = volumes.fork();
         volumes.clear_traces();
         let _: Result<Reconciliation, SelectionError> = reconcile(
             Some(&self.newer),
@@ -267,17 +298,17 @@ impl Fixture {
         let recovery = volumes.storages[first.volume].trace();
         for (second_cut, second_operation) in recovery.iter().enumerate() {
             for mode in [FaultMode::Before, FaultMode::TornWrite] {
-                let (volumes, torn, mut expected) = self.fail_update(first);
-                volumes.clear_traces();
-                volumes.storages[first.volume].fail_at(second_cut, mode);
+                let retry = image.fork();
+                let mut after_failure = expected;
+                retry.storages[first.volume].fail_at(second_cut, mode);
                 let _: Result<Reconciliation, SelectionError> = reconcile(
                     Some(&self.newer),
                     &self.directories(),
-                    &mut Volumes::view(&volumes),
+                    &mut Volumes::view(&retry),
                 );
-                volumes.crash(Crash::PowerLoss);
-                expected[first.volume] = Expected::Either;
-                self.assert_whole_selectors(&volumes, expected, torn)
+                retry.crash(Crash::PowerLoss);
+                after_failure[first.volume] = Expected::Either;
+                self.assert_whole_selectors(&retry, after_failure, torn)
                     .unwrap_or_else(|violation| {
                         panic!(
                             "{first:?}, second failure at {second_cut} {second_operation:?} {mode:?}: {violation:?}"
@@ -292,7 +323,7 @@ impl Fixture {
                 let converged = reconcile(
                     Some(&self.newer),
                     &self.directories(),
-                    &mut Volumes::view(&volumes),
+                    &mut Volumes::view(&retry),
                 )
                 .unwrap_or_else(|error| panic!("{first:?}, second {second_cut}: {error}"));
                 assert_eq!(
@@ -304,14 +335,14 @@ impl Fixture {
                         Some(&self.newer),
                         NodeSlot(slot),
                         self.newer.build,
-                        &mut Volumes::view(&volumes),
+                        &mut Volumes::view(&retry),
                     )
                     .unwrap_or_else(|error| {
                         panic!("{first:?}, second {second_cut}, slot {slot}: {error}")
                     });
                 }
                 assert!(
-                    !volumes.holds_temporary_files(),
+                    !retry.holds_temporary_files(),
                     "{first:?}, second {second_cut}: a temporary selector survived"
                 );
             }
@@ -368,6 +399,38 @@ impl Fixture {
                 &mut Volumes::view(volumes),
             )
             .is_ok();
+            if self.newer.disks != self.older.disks {
+                let mut mixed = self.newer.clone();
+                mixed.slots.insert(slot, self.older.slots[&slot].clone());
+                assert!(
+                    check(
+                        Some(&mixed),
+                        slot,
+                        self.newer.build,
+                        &mut Volumes::view(volumes)
+                    )
+                    .is_err()
+                );
+                if newer {
+                    let chosen = &self.newer.slots[&slot];
+                    let path = chosen.data_directory.join(STORAGE_IDENTITY_FILE);
+                    fs::write(
+                        &path,
+                        identity_bytes(slot.0, self.older.slots[&slot].root.disk),
+                    )
+                    .unwrap();
+                    assert!(
+                        check(
+                            Some(&self.newer),
+                            slot,
+                            self.newer.build,
+                            &mut Volumes::view(volumes)
+                        )
+                        .is_err()
+                    );
+                    fs::write(path, identity_bytes(slot.0, chosen.root.disk)).unwrap();
+                }
+            }
             match expected {
                 Expected::Newer if !newer => {
                     return Err(SweepViolation::ReconciledSelectorLost { slot });
@@ -385,6 +448,13 @@ impl Fixture {
 }
 
 impl Volumes {
+    fn fork(&self) -> Self {
+        Self {
+            storages: self.storages.iter().map(SimStorage::fork).collect(),
+            parents: self.parents.clone(),
+        }
+    }
+
     fn new(root: &Path) -> Self {
         let parents: Vec<PathBuf> = (0..SLOTS)
             .map(|slot| {
@@ -447,10 +517,12 @@ impl Volumes {
 
     fn holds_temporary_files(&self) -> bool {
         self.parents.iter().enumerate().any(|(slot, parent)| {
-            let selector = selector_path(&parent.join(format!("slot-{slot}")));
-            let mut name = selector.into_os_string();
-            name.push(TEMPORARY_SUFFIX);
-            block_on(self.storages[slot].exists(Path::new(&name))).unwrap_or(true)
+            ["slot", "restored"].iter().any(|prefix| {
+                let mut name =
+                    selector_path(&parent.join(format!("{prefix}-{slot}"))).into_os_string();
+                name.push(TEMPORARY_SUFFIX);
+                block_on(self.storages[slot].exists(Path::new(&name))).unwrap_or(true)
+            })
         })
     }
 }
@@ -565,13 +637,13 @@ fn selection(root: &Path, epoch: u64, build: &[u8]) -> Selection {
 
 /// The disk identity layout the selection reads: magic, version, cluster,
 /// node, storage incarnation and an XXH3 checksum, little endian.
-fn identity_bytes(slot: u8) -> Vec<u8> {
+fn identity_bytes(slot: u8, disk: DiskIncarnation) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&IDENTITY_MAGIC.to_le_bytes());
     bytes.extend_from_slice(&IDENTITY_VERSION.to_le_bytes());
     bytes.extend_from_slice(&CLUSTER.to_le_bytes());
     bytes.push(slot);
-    bytes.extend_from_slice(&(u128::from(slot) + 1).to_le_bytes());
+    bytes.extend_from_slice(&disk.0.to_le_bytes());
     let checksum = calculate_checksum(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes

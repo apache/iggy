@@ -50,6 +50,8 @@ pub struct Voter {
     pub log_view: u8,
     /// The prepared decision in the log.
     pub entry: Option<Decision>,
+    /// An unsynced backup write. Only `entry` has been acknowledged.
+    pub pending: Option<Decision>,
     /// Volatile knowledge that the entry committed. A crash keeps it only once applied.
     pub commit_known: bool,
     /// Applied and durable, so it survives a restart and log rotation.
@@ -98,6 +100,7 @@ pub struct Write {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Content {
     pub baseline: bool,
+    pub captured: u8,
     pub writes: [Option<Write>; 2],
 }
 
@@ -244,6 +247,7 @@ pub struct Ledger {
     pub committed: [Option<Decision>; 2],
     /// Deployment that acknowledged the one write of each attempt.
     pub acknowledged: [Option<u8>; 2],
+    pub captured: u8,
     pub breach: Option<Violation>,
     pub promise: Option<Violation>,
 }
@@ -267,10 +271,12 @@ pub struct World {
 impl Content {
     pub const EMPTY: Self = Self {
         baseline: false,
+        captured: 0,
         writes: [None; 2],
     };
     pub const BASELINE: Self = Self {
         baseline: true,
+        captured: 0,
         writes: [None; 2],
     };
 
@@ -309,6 +315,7 @@ impl Voter {
         view: 0,
         log_view: 0,
         entry: None,
+        pending: None,
         commit_known: false,
         applied: None,
     };
@@ -397,6 +404,7 @@ impl World {
                 cancelled: [[false; GROUPS]; 2],
                 committed: [None; 2],
                 acknowledged: [None; 2],
+                captured: 0,
                 breach: None,
                 promise: None,
             },

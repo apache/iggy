@@ -16,13 +16,14 @@
 // under the License.
 
 use consensus::{MetadataHandle, PartitionsHandle};
-use futures::executor::block_on;
 use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use message_bus::AUTO_COMMIT_CLIENT_ID;
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use std::rc::Rc;
+use std::time::Duration;
 
 use super::{
     Cluster, Fault, Guards, NODES, ORDERS, Patience, SETTLE_STEPS, Topology,
@@ -158,17 +159,38 @@ impl Cluster {
             "all three copies committed the roll, {}",
             self.describe()
         );
+        for replica in &self.sim.replicas {
+            let shard = Rc::clone(replica.partition_shard(namespace));
+            let timer = self.sim.executor.timer();
+            self.sim.executor.spawn(async move {
+                loop {
+                    let completed = {
+                        let partitions = shard.plane.partitions();
+                        let partition = partitions
+                            .get_mut_by_ns(&namespace)
+                            .expect("present partition");
+                        partition
+                            .flush_committed_messages(partitions.config())
+                            .await
+                            .expect("the committed roll flushes")
+                            && partition.nth_oldest_sealed_end_offset(1) == Some(1)
+                    };
+                    if completed {
+                        break;
+                    }
+                    timer.sleep(Duration::from_millis(1)).await;
+                }
+            });
+        }
         assert!(
             step_until(&mut self.sim, SETTLE_STEPS, |sim| sim.replicas.iter().all(
-                |replica| {
-                    let partitions = replica.partition_shard(namespace).plane.partitions();
-                    let partition = partitions
-                        .get_mut_by_ns(&namespace)
-                        .expect("present partition");
-                    block_on(partition.flush_committed_messages(partitions.config()))
-                        .expect("the committed roll flushes")
-                        && partition.nth_oldest_sealed_end_offset(1) == Some(1)
-                }
+                |replica| replica
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .with_partition(&namespace, |partition| partition
+                        .nth_oldest_sealed_end_offset(1))
+                    == Some(Some(1))
             )),
             "the first two messages must be sealed on every voter, {}",
             self.describe()

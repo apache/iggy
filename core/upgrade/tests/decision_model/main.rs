@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A bounded model of the decision protocol that moves application
-//! authority from one cluster to an independent one. The search tries every
-//! order of the steps within the bounds, checks safety after every step and
-//! progress once faults stop, and each guard is disabled alone to show that
-//! the search finds the error it prevents.
+//! A bounded design model of migration authority between independent clusters.
+//! The search checks safety at every step and progress once faults stop.
+//! Deep decision tests start after a scripted preparation or loss of the only observer.
+//! Each disabled guard tests the model. Separate integration tests exercise the implementation.
+//! `IGGY_MIGRATION_MODEL_STATES_MAX` overrides the cap only for full guarded searches.
+//! A cap hit makes the result incomplete and fails the test.
 //!
 //! Assumptions: delivery is eventual but may be late, duplicated or absent
 //! until faults stop. Leadership is stable once faults stop, so an election
@@ -40,6 +41,7 @@
 )]
 
 mod actions;
+mod conformance;
 mod explore;
 mod invariants;
 mod spec;
@@ -49,7 +51,7 @@ use actions::{Action, Model};
 use explore::{Explorer, Report, Situation, Stop};
 use invariants::{Prerequisite, Violation};
 use spec::{Guard, Spec};
-use state::{Decision, World};
+use state::{Decision, Record, Restored, Selection, World};
 use strum::IntoEnumIterator;
 
 const STATES_MAX: &str = "IGGY_MIGRATION_MODEL_STATES_MAX";
@@ -630,9 +632,11 @@ fn explore(spec: &Spec, stop: Stop) -> Report {
 
 fn explore_from(spec: &Spec, root: World, stop: Stop) -> Report {
     let mut spec = spec.clone();
-    if let Some(states_max) = std::env::var(STATES_MAX)
-        .ok()
-        .and_then(|value| value.parse().ok())
+    if matches!(stop, Stop::Never)
+        && spec.disabled.is_none()
+        && let Some(states_max) = std::env::var(STATES_MAX)
+            .ok()
+            .and_then(|value| value.parse().ok())
     {
         spec.bounds.states_max = states_max;
     }
@@ -653,29 +657,31 @@ fn mutant_from(spec: &Spec, root: World, guard: Guard, stop: Stop) -> Report {
         .iter()
         .chain(&report.promise_violation)
     {
-        assert_guard_refuses_trace(spec, root, trace);
+        assert_guard_refuses_trace(spec, guard, root, trace);
     }
     report
 }
 
-fn assert_guard_refuses_trace(spec: &Spec, root: World, trace: &[Action]) {
+fn assert_guard_refuses_trace(spec: &Spec, guard: Guard, root: World, trace: &[Action]) {
     let model = Model { spec };
+    let disabled = spec.disabling(guard);
+    let mutant = Model { spec: &disabled };
     let mut world = root;
-    for action in trace {
-        let Some((_, next, _)) = model
-            .expand(&world)
-            .successors
-            .into_iter()
-            .find(|(candidate, _, _)| candidate == action)
-        else {
+    for &action in trace {
+        let changed = mutant
+            .apply(&world, action, &mut false)
+            .expect("mutant trace step enabled");
+        let guarded = model.apply(&world, action, &mut false);
+        if guarded != Some(changed) {
+            assert!(
+                guarded.is_none_or(|next| model.violations(&next).is_empty()),
+                "guarded transition violated safety at {action}"
+            );
             return;
-        };
-        world = next;
+        }
+        world = changed;
     }
-    assert!(
-        model.violations(&world).is_empty(),
-        "the guarded model reproduced the mutant counterexample"
-    );
+    panic!("disabling {guard} did not change any step of the witness");
 }
 
 fn scripted(spec: &Spec, actions: &[Action]) -> World {
@@ -783,4 +789,74 @@ fn assert_stall(report: &Report, steps: usize, missing: Prerequisite) {
         .unwrap_or_else(|| panic!("no dead end\n{}", report.render()));
     assert_eq!(*found, missing, "{}", report.render());
     assert_eq!(trace.len(), steps, "stall witness length moved");
+}
+
+#[test]
+fn given_an_external_source_record_when_restoring_should_require_the_selected_disk_and_generation()
+{
+    let source = Record {
+        selection: Selection::Source,
+        generation: 2,
+    };
+    assert_eq!(
+        actions::restore_image(source, 2, 0, 0, true),
+        Restored::Serving
+    );
+    assert_eq!(
+        actions::restore_image(source, 2, 0, 3, true),
+        Restored::Isolated
+    );
+    assert_eq!(
+        actions::restore_image(source, 1, 0, 0, true),
+        Restored::Isolated
+    );
+}
+
+#[test]
+fn given_writes_during_capture_when_sealing_should_preserve_the_acknowledged_cut() {
+    let mut spec = Spec::reference("capture writes");
+    spec.scenario = spec::Scenario::CaptureWrite;
+    let original = scripted(&spec, &[Action::Write { deployment: 0 }]);
+    let report = explore_from(&spec, original, Stop::Never);
+    assert_finishes(&report);
+    assert_reached(
+        &report,
+        &[Situation::DestinationServed, Situation::SourceResumed],
+    );
+}
+
+#[test]
+fn given_an_unsynced_replica_when_losing_power_should_never_count_it_toward_the_decision() {
+    let mut spec = Spec::reference("unsynced prepare");
+    spec.scenario = spec::Scenario::VolatileReplication;
+    spec.bounds.voter_crashes = 1;
+    spec.bounds.views = 2;
+    let mut prefix = PREPARED.to_vec();
+    prefix.extend([
+        Action::RequestDecision {
+            decision: Decision::Grant,
+        },
+        Action::Propose {
+            voter: 0,
+            decision: Decision::Grant,
+        },
+        Action::Replicate {
+            voter: 1,
+            view: 0,
+            decision: Decision::Grant,
+        },
+    ]);
+    let root = scripted(&spec, &prefix);
+    assert_eq!(root.ledger.committed[0], None);
+    let mut lost = prefix.clone();
+    lost.push(Action::CrashVoter { voter: 1 });
+    let crashed = scripted(&spec, &lost);
+    assert_eq!(crashed.metadata.voters[1].pending, None);
+    assert_eq!(crashed.metadata.voters[1].entry, None);
+    prefix.push(Action::SyncVoter { voter: 1 });
+    assert_eq!(
+        scripted(&spec, &prefix).ledger.committed[0],
+        Some(Decision::Grant)
+    );
+    assert_finishes(&explore_from(&spec, root, Stop::Never));
 }

@@ -15,17 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::network::Network;
+use crate::packet::{PacketSimulatorOptions, ProcessId};
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::options::WireOptions;
 use iggy_binary_protocol::requests::cluster::{
-    WireClusterAction, WireImportCatalog, WireImportStep, WireImportStream, WireImportTopic,
-    WireMigrationDecision,
+    ManageClusterRequest, WireClusterAction, WireImportCatalog, WireImportStep, WireImportStream,
+    WireImportTopic, WireMigrationDecision,
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
-use iggy_binary_protocol::{Operation, WireIdentifier, WireName};
+use iggy_binary_protocol::{GenericHeader, HEADER_SIZE};
+use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName};
+use iggy_common::{ClusterMigrationDecision, MigrationAttestation};
 use iggy_common::{Durability, IggyError, MigrationOpening, PollingStrategy, TopicCreateOptions};
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
 use metadata::stm::migration::{
@@ -33,11 +38,15 @@ use metadata::stm::migration::{
 };
 use partitions::migration_import::{ImportedMessage, imported_messages};
 use partitions::{PollingArgs, PollingConsumer};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
-use upgrade::ids::{Digest, MessageOffset};
+use upgrade::cluster_control::RequestKey;
+use upgrade::ids::{Digest, MessageOffset, PlanGeneration};
+use upgrade::journal::StepNumber;
+use upgrade::migrate::{MigrationEffect, MigrationIntent, MigrationOutcome, MigrationStepState};
 use upgrade::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, MessageChunk, PartitionId, PartitionKey, RecordError,
     StreamId, TopicId, genesis,
@@ -118,6 +127,7 @@ struct Transfer {
     target_progress: ChunkChain,
     proofs: BTreeMap<u8, MigrationAttestationResponse>,
     archived_grant: Option<[u8; 32]>,
+    opening_request: Option<ManageClusterRequest>,
     trace: Vec<String>,
 }
 
@@ -161,6 +171,7 @@ impl Transfer {
             target_progress: chain,
             proofs: BTreeMap::new(),
             archived_grant: None,
+            opening_request: None,
             trace: Vec::new(),
         }
     }
@@ -198,8 +209,8 @@ impl Transfer {
                     id: message.id,
                     timestamp: message.timestamp,
                     origin_timestamp: message.origin_timestamp,
-                    user_headers: message.user_headers.to_vec(),
-                    payload: message.payload.to_vec(),
+                    user_headers: message.user_headers,
+                    payload: message.payload,
                 }],
             )
             .expect("the source exports one message per chunk");
@@ -255,7 +266,39 @@ impl Transfer {
                 })
     }
 
+    fn check_exclusive_authority(&self) {
+        let writable = |cluster: &Cluster| {
+            cluster
+                .sim
+                .replicas
+                .iter()
+                .enumerate()
+                .any(|(node, replica)| {
+                    !cluster
+                        .sim
+                        .is_crashed(u8::try_from(node).expect("small cluster"))
+                        && replica.shards[0]
+                            .plane
+                            .metadata()
+                            .mux_stm
+                            .streams()
+                            .read(|state| !state.cluster.migration.refuses(Operation::SendMessages))
+                })
+        };
+        assert!(
+            !(writable(&self.source) && writable(&self.target)),
+            "both clusters admit writes: {:?}",
+            self.trace
+        );
+    }
+
     fn deliver_source(&mut self) -> bool {
+        let accepted = self.deliver_source_inner();
+        self.check_exclusive_authority();
+        accepted
+    }
+
+    fn deliver_source_inner(&mut self) -> bool {
         let delivery = self.to_source.pop_back().expect("a queued source event");
         self.trace.push(format!("source {delivery:?}"));
         let action = match delivery {
@@ -305,6 +348,12 @@ impl Transfer {
     }
 
     fn deliver_target(&mut self, lose_reply: bool) -> bool {
+        let accepted = self.deliver_target_inner(lose_reply);
+        self.check_exclusive_authority();
+        accepted
+    }
+
+    fn deliver_target_inner(&mut self, lose_reply: bool) -> bool {
         let delivery = self.to_target.pop_back().expect("a queued target event");
         self.trace.push(format!("target {delivery:?}"));
         match delivery {
@@ -323,8 +372,8 @@ impl Transfer {
                             id: message.id,
                             timestamp: message.timestamp,
                             origin_timestamp: message.origin_timestamp,
-                            user_headers: message.user_headers.clone().into(),
-                            payload: message.payload.clone().into(),
+                            user_headers: message.user_headers.clone(),
+                            payload: message.payload.clone(),
                         })
                         .collect();
                     match self
@@ -366,37 +415,50 @@ impl Transfer {
                 }
                 self.proofs.insert(proof.slot, proof).is_none()
             }
-            Delivery::Open => {
-                let Some(evidence) = self.archived_grant else {
-                    return false;
-                };
-                let request = self.target.request_id();
-                let opening = MigrationOpening {
-                    migration_id: MIGRATION.try_into().expect("migration"),
-                    generation: 1,
-                    source_cluster: self.target.operation(self.import).peer_cluster.into(),
-                    manifest: MANIFEST.0.into(),
-                    operation_id: self.import,
-                    target_root: self.target_progress.last_digest().0.into(),
-                    evidence: evidence.into(),
-                };
-                let action = WireClusterAction::OpenImport {
-                    operation_id: self.import,
-                    evidence,
-                    signature: opening.sign(&OPENING_SEED).expect("signed grant").into(),
-                };
-                match self.target.manage(request, &action, "open import") {
-                    Ok(()) => !lose_reply,
-                    Err(Violation::Refused { code, .. }) => {
-                        self.trace.push(format!("open refused {code}"));
-                        false
-                    }
-                    Err(error) => self.target.fail(&error),
-                }
-            }
+            Delivery::Open => self.deliver_open(lose_reply),
             Delivery::Receipt(..) | Delivery::Seal | Delivery::Grant | Delivery::Abort => {
                 panic!("misdirected event")
             }
+        }
+    }
+
+    fn deliver_open(&mut self, lose_reply: bool) -> bool {
+        let Some(evidence) = self.archived_grant else {
+            return false;
+        };
+        let opening = MigrationOpening {
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 2)]),
+            migration_id: MIGRATION.try_into().expect("migration"),
+            generation: 1,
+            source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            manifest: MANIFEST.0.into(),
+            operation_id: self.import,
+            target_root: self.target_progress.last_digest().0.into(),
+            evidence: evidence.into(),
+        };
+        let action = WireClusterAction::OpenImport {
+            operation_id: self.import,
+            evidence,
+            signature: opening.sign(&OPENING_SEED).expect("signed grant").into(),
+        };
+        let request = self
+            .opening_request
+            .get_or_insert_with(|| ManageClusterRequest {
+                request_id: self.target.request_id(),
+                expected_revision: self.target.streams().cluster_revision(),
+                action,
+            });
+        let message = self
+            .target
+            .client
+            .build_request(Operation::ManageCluster, &request.to_bytes());
+        match self.target.metadata_write("open import", &message) {
+            Ok(()) => !lose_reply,
+            Err(Violation::Refused { code, .. }) => {
+                self.trace.push(format!("open refused {code}"));
+                false
+            }
+            Err(error) => self.target.fail(&error),
         }
     }
 
@@ -488,10 +550,24 @@ impl Transfer {
         self.to_target.push_back(duplicate);
         assert!(self.deliver_target(false));
         assert!(!self.deliver_target(false));
-        self.to_target.push_back(Delivery::Open);
-        assert!(!self.deliver_target(false), "same voter cannot form quorum");
+        let first = *self.proofs.values().next().expect("one signer");
+        assert!(
+            !self.certificate(winner, &[first, first]),
+            "same voter cannot form quorum"
+        );
         assert!(self.deliver_target(false));
         assert_eq!(self.proofs.len(), 2);
+        let pair: [_; 2] = self
+            .proofs
+            .values()
+            .copied()
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("two signers");
+        assert!(self.certificate(winner, &pair));
+        let mut duplicate_disk = pair;
+        duplicate_disk[1].disk = duplicate_disk[0].disk;
+        assert!(!self.certificate(winner, &duplicate_disk));
         let operation = self.source.operation(self.export);
         let digest = operation.decision_digest().expect("decided");
         assert!(
@@ -504,8 +580,86 @@ impl Transfer {
         }
         self.to_target.push_back(Delivery::Open);
         if winner == Winner::Abort {
+            self.assert_abort_refused(digest);
             assert!(!self.deliver_target(false), "abort cannot open a target");
         }
+    }
+
+    fn certificate(&self, winner: Winner, proofs: &[MigrationAttestationResponse; 2]) -> bool {
+        let decision = ClusterMigrationDecision {
+            grant: winner == Winner::Grant,
+            op: proofs[0].decision_op,
+            checksum: proofs[0].decision_checksum,
+            digest: self
+                .source
+                .operation(self.export)
+                .decision_digest()
+                .expect("decision")
+                .into(),
+        };
+        let step = |step, effect, outcome| MigrationStepState {
+            intent: MigrationIntent {
+                generation: PlanGeneration(1),
+                step: StepNumber(step),
+                request: RequestKey(u128::from(step)),
+                effect,
+            },
+            outcome: Some(outcome),
+        };
+        let history = [
+            step(
+                1,
+                MigrationEffect::Capture,
+                MigrationOutcome::Capturing(self.export),
+            ),
+            match winner {
+                Winner::Grant => step(
+                    2,
+                    MigrationEffect::Grant,
+                    MigrationOutcome::Granted(decision),
+                ),
+                Winner::Abort => step(
+                    2,
+                    MigrationEffect::Abort,
+                    MigrationOutcome::Aborted(decision),
+                ),
+            },
+        ];
+        let certificate = MigrationOutcome::Certified(Box::new(
+            proofs.map(|proof| MigrationAttestation::try_from(proof).expect("attestation")),
+        ));
+        certificate.validate_certificate(&history).is_ok()
+    }
+
+    fn assert_abort_refused(&mut self, digest: [u8; 32]) {
+        let opening = MigrationOpening {
+            fence_root: MigrationOpening::fence_root([(self.namespace.inner(), 2)]),
+            migration_id: MIGRATION.try_into().expect("migration"),
+            generation: 1,
+            source_cluster: self.target.operation(self.import).peer_cluster.into(),
+            manifest: MANIFEST.0.into(),
+            operation_id: self.import,
+            target_root: self.target_progress.last_digest().0.into(),
+            evidence: MANIFEST.0.into(),
+        };
+        let request = self.target.request_id();
+        let mismatched = WireClusterAction::OpenImport {
+            operation_id: self.import,
+            evidence: digest,
+            signature: opening
+                .sign(&OPENING_SEED)
+                .expect("signature binds a different digest")
+                .into(),
+        };
+        assert!(matches!(
+            self.target.manage(
+                request,
+                &mismatched,
+                "opening with substituted abort evidence"
+            ),
+            Err(Violation::Refused { .. })
+        ));
+        self.assert_authority(true, false);
     }
 
     fn open(&mut self) {
@@ -519,6 +673,20 @@ impl Transfer {
         self.target
             .await_caught_up(&[], SETTLE_STEPS)
             .expect("target opened");
+        for node in 0..NODES {
+            self.source.sim.replica_restart(node);
+        }
+        self.source.await_export(self.export, ExportPhase::Granted);
+        self.assert_authority(false, true);
+        assert!(
+            self.source.send(self.namespace).is_err(),
+            "restarted source admitted writes"
+        );
+        self.source.sim.replica_crash(0);
+        self.source.sim.replica_restart_losing_unsynced_messages(0);
+        self.source
+            .await_rejoined(0)
+            .expect("source restarted after power loss");
         self.assert_authority(false, true);
         assert!(
             self.target
@@ -532,7 +700,23 @@ impl Transfer {
             .send(self.namespace)
             .expect("target resumes at sealed end");
         assert_eq!(self.target.ledger.sends[&self.namespace][0].offset, 2);
-        assert!(!self.deliver_target(false), "duplicate opening");
+        assert!(
+            self.deliver_target(false),
+            "the original request replays its opening"
+        );
+        let request = self
+            .opening_request
+            .as_ref()
+            .expect("original open")
+            .request_id;
+        assert_eq!(
+            self.target.streams().read(|state| state
+                .cluster
+                .migration
+                .operation_of_request(request)
+                .map(|op| op.operation_id)),
+            Some(self.import)
+        );
         assert_eq!(self.target.operation(self.import), opened);
         let reply = self
             .target
@@ -696,7 +880,7 @@ impl Cluster {
             .iter()
             .flat_map(|fragment| fragment.as_slice().iter().copied())
             .collect::<Vec<_>>();
-        imported_messages(&bytes).expect("verified stored batches")
+        imported_messages(&bytes.into()).expect("verified stored batches")
     }
 
     fn operation(&self, operation_id: u64) -> MigrationOperation {
@@ -777,8 +961,10 @@ impl Cluster {
                 })),
             "all three disk identities bound"
         );
-        for outbox in &cluster.sim.outboxes {
-            outbox.bound_links.set(true);
+        for (node, outbox) in (0..NODES).zip(&cluster.sim.outboxes) {
+            let disk = cluster.streams().static_binding(node).expect("bound disk");
+            outbox.activation_disk.set(Some(disk));
+            outbox.authenticate_links();
         }
         let request = cluster.request_id();
         cluster
@@ -811,4 +997,43 @@ impl Cluster {
         );
         cluster
     }
+}
+
+#[test]
+fn given_a_delayed_activation_frame_when_its_sender_restarts_should_keep_the_old_epoch() {
+    let mut cluster = Cluster::activated(0x5EED_0963, 0);
+    let receiver = 1;
+    let sender = 0;
+    let mut network = Network::new(PacketSimulatorOptions {
+        node_count: NODES,
+        ordered: true,
+        ..Default::default()
+    });
+    let bus = cluster.sim.replicas[usize::from(receiver)].shards[0]
+        .bus
+        .clone();
+    let old = bus.authenticated_metadata_link(sender).expect("bound link");
+    let disk = bus.release_activation_disk().expect("bound disk");
+    network.submit_link(
+        ProcessId::Replica(sender),
+        ProcessId::Replica(receiver),
+        Message::<GenericHeader>::new(HEADER_SIZE),
+        Some(old),
+    );
+    cluster.sim.replica_kill(sender);
+    cluster.sim.replica_restart(sender);
+    let delivered = (0..10)
+        .find_map(|_| {
+            network.tick();
+            network.step().pop()
+        })
+        .expect("delivered frame");
+    assert_eq!(delivered.link, Some(old));
+    assert_ne!(bus.authenticated_metadata_link(sender), delivered.link);
+    assert_eq!(bus.release_activation_disk(), Some(disk));
+    let replacement = iggy_common::StorageIncarnation::from(404_u128);
+    cluster.sim.outboxes[usize::from(receiver)]
+        .activation_disk
+        .set(Some(replacement));
+    assert_eq!(bus.release_activation_disk(), Some(replacement));
 }

@@ -1185,7 +1185,7 @@ impl Simulator {
                             }
                             ProcessId::Replica(sender) => {
                                 let shard = &replica.shards[entry];
-                                if let Some(link) = shard.bus.authenticated_metadata_link(sender) {
+                                if let Some(link) = packet.link {
                                     shard.dispatch_from_replica_link(
                                         link,
                                         packet.message.deep_copy(),
@@ -1260,7 +1260,11 @@ impl Simulator {
                         .or_default();
                     *sent = (*sent).max(view);
                 }
-                self.network.submit(from, to, message);
+                let link = envelope
+                    .to_replica
+                    .and_then(|target| self.replicas.get(usize::from(target)))
+                    .and_then(|replica| replica.shards[0].bus.authenticated_metadata_link(i as u8));
+                self.network.submit_link(from, to, message, link);
             }
         }
 
@@ -1388,11 +1392,6 @@ impl Simulator {
                 continue;
             }
             for shard in &replica.shards {
-                // A pump awaiting a held metadata sync drains nothing until the
-                // sync completes, as a process blocked in fsync does.
-                if shard.id == 0 && replica.metadata_journal.syncs_held() {
-                    continue;
-                }
                 // First and unconditional. A fenced pump has exited, so its frames
                 // pile up exactly as a missed wake does and every lane assert below
                 // would misreport the cause -- and the pump's `FatalCommit` return
@@ -1408,6 +1407,11 @@ impl Simulator {
                     self.seed,
                     self.executor.schedule_hash(),
                 );
+                // A pump awaiting a held metadata sync drains nothing until the
+                // sync completes, as a process blocked in fsync does.
+                if shard.id == 0 && replica.metadata_journal.syncs_held() {
+                    continue;
+                }
                 let pending = shard.inbox_len();
                 assert_eq!(
                     pending,
