@@ -22,6 +22,7 @@ use super::{
 };
 use partitions::state_transfer::TransferPeer;
 
+use crate::metrics::PrepareDelivery;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use consensus::{
     Consensus, DvcHeaderKind, Pipeline, RepairEvidence, ReplicationSend, Sequencer, Status,
@@ -634,6 +635,11 @@ where
             );
             return;
         }
+        self.metrics.record_partition_prepare_received(
+            PrepareDelivery::Repair,
+            u64::from(header.size),
+            partition.holds_prepare(&header),
+        );
         let closes_proof_gap = partition
             .consensus()
             .view_log_repair_op()

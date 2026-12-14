@@ -1226,6 +1226,16 @@ where
             let may_arm = group_is_gap_stopped(&probe)
                 && sweep.repair_arms < PARTITION_REPAIR_ARMS_PER_TICK_MAX;
             let mut gap_ticks = partition.gap_ticks.get();
+            if group_is_gap_stopped(&probe) {
+                let head = partition.log.journal().inner.last_op();
+                if delivers_in_order(
+                    partition.gap_journal_head.replace(head),
+                    head,
+                    probe.commit_min,
+                ) {
+                    gap_ticks = 0;
+                }
+            }
             let verdict =
                 drive_group_gap_debounce(&probe, &mut gap_ticks, sweep.gap_debounce_ticks, may_arm);
             partition.gap_ticks.set(gap_ticks);
@@ -1779,6 +1789,21 @@ impl PersistencePass {
                     .map(|member| consensus.member_node(member)),
             );
         }
+    }
+}
+
+/// Whether the journal head grew since the previous gap-stopped visit with no
+/// hole below it: the primary's replay or live prepares still deliver the next
+/// op in order, and a pull repair would fetch the same ops a second time. A
+/// head that stopped, or a hole below the head, lets the debounce run out.
+pub const fn delivers_in_order(
+    previous_head: Option<u64>,
+    head: Option<u64>,
+    commit_min: u64,
+) -> bool {
+    match (previous_head, head) {
+        (Some(previous), Some(head)) => head > previous && head <= commit_min,
+        _ => false,
     }
 }
 

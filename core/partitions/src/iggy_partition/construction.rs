@@ -140,6 +140,7 @@ where
             acknowledged_op: Cell::new(0),
             repair: None,
             gap_ticks: Cell::new(0),
+            gap_journal_head: Cell::new(None),
             catch_up: CatchUp::default(),
             primary_tenure: PrimaryTenure::default(),
             prepare_gap_drops: Cell::new(0),

@@ -913,3 +913,30 @@ async fn given_a_crash_after_a_divergent_run_truncation_when_reopening_should_ke
         );
     }
 }
+
+#[compio::test]
+async fn given_received_prepares_when_one_arrives_again_should_tell_held_from_new() {
+    let mut partition = test_partition();
+    journal_send_batch(&mut partition, 1).await;
+    commit_log(&mut partition).await;
+    journal_send_batch(&mut partition, 2).await;
+    let held = partition.log.journal().inner.header_by_op(2).unwrap();
+
+    let committed = PrepareHeader {
+        op: 1,
+        checksum: held.checksum ^ 1,
+        ..held
+    };
+    assert!(partition.holds_prepare(&committed), "a committed op");
+    assert!(partition.holds_prepare(&held), "the journaled prepare");
+    let other = PrepareHeader {
+        checksum: held.checksum ^ 1,
+        ..held
+    };
+    assert!(
+        !partition.holds_prepare(&other),
+        "another prepare at a journaled op"
+    );
+    let ahead = PrepareHeader { op: 3, ..held };
+    assert!(!partition.holds_prepare(&ahead), "an op not received yet");
+}

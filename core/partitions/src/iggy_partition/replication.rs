@@ -47,6 +47,20 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Whether this replica applied the op of `header` already or holds this
+    /// prepare, so a prepare that arrives again carries nothing new. A replay
+    /// in a newer view rewrites only the view, so the checksum still matches.
+    #[must_use]
+    pub fn holds_prepare(&self, header: &PrepareHeader) -> bool {
+        header.op <= self.consensus.commit_min()
+            || self
+                .log
+                .journal()
+                .inner
+                .header_by_op(header.op)
+                .is_some_and(|held| held.checksum == header.checksum)
+    }
+
     /// # Panics
     /// Panics on a primary when a prepare's op is ahead of the local
     /// sequencer: journaling it would make the next op assignment collide,

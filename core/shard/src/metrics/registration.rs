@@ -42,6 +42,7 @@ impl ShardMetrics {
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
         self.catch_up.register(registry);
+        self.prepare_receipts.register(registry);
         self.register_partition_io(registry);
 
         registry.register(

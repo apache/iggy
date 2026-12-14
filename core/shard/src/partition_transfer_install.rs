@@ -893,6 +893,8 @@ where
             }
             session.idle_ticks = 0;
             session.pulled_len += payload.len() as u64;
+            self.metrics
+                .record_partition_state_chunk_received(payload.len() as u64);
         }
         partition.note_transfer_progress();
         self.on_partition_transfer_progress(header.group).await;

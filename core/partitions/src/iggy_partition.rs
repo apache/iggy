@@ -328,6 +328,9 @@ where
     /// drives it from the shared borrow it probes the partition through, so the
     /// in-flight scan the arm budget needs can run without a `&mut` outstanding.
     pub gap_ticks: Cell<u32>,
+    /// The journal head the sweep saw at its last gap-stopped visit, so that
+    /// it can tell in-order delivery from a stopped one.
+    pub gap_journal_head: Cell<Option<u64>>,
     /// Whether this replica kept up with its commit point lately, which a
     /// primary move reads before it picks this replica.
     pub catch_up: CatchUp,

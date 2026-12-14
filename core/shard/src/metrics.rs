@@ -63,6 +63,8 @@ pub(crate) use link_pulls::LinkedPartitionLabel;
 mod long_term;
 mod object_store;
 mod partition_state;
+mod prepare_receipts;
+pub use prepare_receipts::PrepareDelivery;
 mod registration;
 
 /// Label for `frame_drops_total`.
@@ -596,6 +598,8 @@ pub struct ShardMetrics {
     link_holds: link_holds::LinkHoldMetrics,
     /// Primaries this node lost, and the traffic its replicas catch up with.
     catch_up: catch_up::CatchUpMetrics,
+    /// The prepares and state this node's backups received to catch up.
+    prepare_receipts: prepare_receipts::PrepareReceiptMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
     partition_wal_reload_bytes: Gauge,
@@ -926,6 +930,7 @@ impl ShardMetrics {
             link_pulls: link_pulls::LinkPullMetrics::default(),
             link_holds: link_holds::LinkHoldMetrics::default(),
             catch_up: catch_up::CatchUpMetrics::default(),
+            prepare_receipts: prepare_receipts::PrepareReceiptMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
             partition_wal_reload_bytes: Gauge::default(),
