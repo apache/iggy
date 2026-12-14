@@ -284,6 +284,13 @@ pub(in crate::http) async fn login_with_personal_access_token(
     SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
         .await
         .map_err(|_| IggyError::TransientNotAccepted)?;
+    let credentials = Credentials::PersonalAccessToken {
+        token: &command.token,
+    };
+    if let Err(error) = validate_credential_size(&credentials) {
+        tracing::debug!(error = %error, "personal access token login refused");
+        return Err(IggyError::InvalidPersonalAccessToken.into());
+    }
     match verify_pat_credentials(&state.shard, command.token.expose_secret()) {
         Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
         // Same callout as the binary path, so latency cannot tell unknown
@@ -295,14 +302,7 @@ pub(in crate::http) async fn login_with_personal_access_token(
                     .external_auth
                     .forwards(ExternalAuthCredentialType::PersonalAccessToken) =>
         {
-            SendWrapper::new(external_auth_http_login(
-                &state,
-                Credentials::PersonalAccessToken {
-                    token: &command.token,
-                },
-                &client_addr,
-            ))
-            .await
+            SendWrapper::new(external_auth_http_login(&state, credentials, &client_addr)).await
         }
         Err(error) => Err(login_error_to_iggy(&error).into()),
     }

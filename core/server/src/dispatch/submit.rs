@@ -115,6 +115,10 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    if let shard::MetadataSubmit::IsAppliedSettledPrimary { reply } = submit {
+        answer_submit(&reply, shard.plane.metadata().is_applied_settled_primary());
+        return;
+    }
     let liveness = Rc::clone(liveness);
     let relays = Rc::clone(relays);
     let bus = shard.bus.clone();
@@ -272,8 +276,8 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ForwardedCompletion(message) => {
                 propose_relayed_completion(&shard, &message).await;
             }
-            shard::MetadataSubmit::IsAppliedSettledPrimary { reply } => {
-                answer_submit(&reply, shard.plane.metadata().is_applied_settled_primary());
+            shard::MetadataSubmit::IsAppliedSettledPrimary { .. } => {
+                unreachable!("IsAppliedSettledPrimary is answered synchronously above");
             }
             shard::MetadataSubmit::ClusterEvidence {
                 user_id,

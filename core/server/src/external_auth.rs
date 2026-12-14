@@ -30,6 +30,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::marker::PhantomData;
 use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,9 @@ impl WarnThrottle {
 #[derive(Debug)]
 pub struct CalloutGuard {
     in_flight: &'static LocalKey<Cell<u32>>,
+    // Dropping on another thread would decrement that thread's counter and leak
+    // a slot on the thread that acquired it.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl CalloutGuard {
@@ -187,7 +191,10 @@ impl CalloutGuard {
             return Err(CalloutRefusal::Overloaded(current));
         }
         in_flight.set(current + 1);
-        Ok(Self { in_flight })
+        Ok(Self {
+            in_flight,
+            _not_send: PhantomData,
+        })
     }
 }
 

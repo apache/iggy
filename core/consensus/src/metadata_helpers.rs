@@ -503,7 +503,7 @@ where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
-    is_settled_primary(consensus)
+    is_unceded_normal_primary(consensus)
         && !consensus.has_observed_newer_view()
         && consensus.applied_view_start()
         && consensus.commit_min() >= consensus.recovery_barrier()
