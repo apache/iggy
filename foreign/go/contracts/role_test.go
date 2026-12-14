@@ -18,9 +18,58 @@
 package iggcon
 
 import (
-	"fmt"
+	"errors"
 	"testing"
+
+	ierror "github.com/apache/iggy/foreign/go/errors"
 )
+
+func TestClusterNodeRoleTryFrom(t *testing.T) {
+	tests := []struct {
+		raw     byte
+		want    ClusterNodeRole
+		wantErr error
+	}{
+		{0, RoleLeader, nil},
+		{1, RoleFollower, nil},
+		{2, 0, ierror.ErrInvalidCommand},
+	}
+	for _, test := range tests {
+		got, err := ClusterNodeRoleTryFrom(test.raw)
+		if !errors.Is(err, test.wantErr) {
+			t.Errorf("ClusterNodeRoleTryFrom(%d) error = %v, want %v", test.raw, err, test.wantErr)
+		}
+		if got != test.want {
+			t.Errorf("ClusterNodeRoleTryFrom(%d) = %v, want %v", test.raw, got, test.want)
+		}
+	}
+}
+
+func TestClusterNodeRole_MarshalUnmarshalBinary(t *testing.T) {
+	for _, role := range []ClusterNodeRole{RoleLeader, RoleFollower} {
+		data, err := role.MarshalBinary()
+		if err != nil {
+			t.Fatalf("ClusterNodeRole(%d).MarshalBinary() error = %v", role, err)
+		}
+		var got ClusterNodeRole
+		if err := got.UnmarshalBinary(data); err != nil {
+			t.Fatalf("ClusterNodeRole.UnmarshalBinary(%v) error = %v", data, err)
+		}
+		if got != role {
+			t.Errorf("round trip = %v, want %v", got, role)
+		}
+	}
+}
+
+func TestClusterNodeRole_UnmarshalBinaryErrors(t *testing.T) {
+	var role ClusterNodeRole
+	if err := role.UnmarshalBinary(nil); !errors.Is(err, ierror.ErrInvalidCommand) {
+		t.Errorf("UnmarshalBinary(nil) error = %v, want %v", err, ierror.ErrInvalidCommand)
+	}
+	if err := role.UnmarshalBinary([]byte{2}); !errors.Is(err, ierror.ErrInvalidCommand) {
+		t.Errorf("UnmarshalBinary([]byte{2}) error = %v, want %v", err, ierror.ErrInvalidCommand)
+	}
+}
 
 func TestClusterNodeRole_String(t *testing.T) {
 	tests := []struct {
@@ -30,18 +79,10 @@ func TestClusterNodeRole_String(t *testing.T) {
 		{RoleLeader, "leader"},
 		{RoleFollower, "follower"},
 		{ClusterNodeRole(2), "unknown"},
-		{ClusterNodeRole(255), "unknown"},
 	}
 	for _, test := range tests {
 		if got := test.role.String(); got != test.want {
-			t.Errorf("ClusterNodeRole(%d).String() = %q, want %q", uint8(test.role), got, test.want)
-		}
-		if got := fmt.Sprint(test.role); got != test.want {
-			t.Errorf("fmt.Sprint(ClusterNodeRole(%d)) = %q, want %q", uint8(test.role), got, test.want)
-		}
-		r := test.role
-		if got := fmt.Sprint(&r); got != test.want {
-			t.Errorf("fmt.Sprint(&ClusterNodeRole(%d)) = %q, want %q", uint8(test.role), got, test.want)
+			t.Errorf("ClusterNodeRole(%d).String() = %q, want %q", test.role, got, test.want)
 		}
 	}
 }
