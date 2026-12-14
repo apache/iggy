@@ -83,6 +83,9 @@ TEST_F(E2E_Message, SendAndPollMessagesRoundTrip) {
         << "The VSR server reports the written partition's offsets, so a single-partition send "
         << "must carry exactly one confirmation";
     EXPECT_EQ(sent->Confirmations().front().PartitionId(), 0u);
+    EXPECT_EQ(sent->Confirmations().front().StreamId(), stream.Id());
+    EXPECT_EQ(sent->Confirmations().front().TopicId(), 0u);
+    EXPECT_EQ(sent->Confirmations().front().BaseOffset(), 0u);
 
     auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
                                       iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
@@ -97,6 +100,136 @@ TEST_F(E2E_Message, SendAndPollMessagesRoundTrip) {
         std::string actual(polled.Messages()[i].Payload().begin(), polled.Messages()[i].Payload().end());
         ASSERT_EQ(actual, expected) << "Payload mismatch at offset " << i;
     }
+}
+
+TEST_F(E2E_Message, SendMessagesWithBalancedPartitioningDistributesBatches) {
+    RecordProperty("description", "Balances batches across partitions and confirms their IDs and advancing offsets.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = client.CreateStream(GetRandomName());
+    TrackStream(stream.Id());
+    constexpr std::uint32_t partitions_count = 3;
+    const auto topic = client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
+                                          iggy::TopicCreateOptions().SetPartitionsCount(partitions_count));
+    std::vector<std::vector<std::string>> expected_payloads(partitions_count);
+
+    for (std::uint32_t batch_index = 0; batch_index < partitions_count * 2; ++batch_index) {
+        const std::string payload                           = "balanced-" + std::to_string(batch_index);
+        const std::vector<iggy::IggyMessageToSend> messages = {iggy::IggyMessageToSend::Create(payload)};
+        const auto sent =
+            client.SendMessages(iggy::Identifier::String(stream.Name()), iggy::Identifier::String(topic.Name()),
+                                iggy::Partitioning::Balanced(), messages);
+        ASSERT_EQ(sent.Confirmations().size(), 1u);
+        const auto &confirmation = sent.Confirmations().front();
+        EXPECT_EQ(confirmation.StreamId(), stream.Id());
+        EXPECT_EQ(confirmation.TopicId(), topic.Id());
+        ASSERT_LT(confirmation.PartitionId(), partitions_count);
+        auto &partition_payloads = expected_payloads[confirmation.PartitionId()];
+        EXPECT_EQ(confirmation.BaseOffset(), partition_payloads.size());
+        partition_payloads.push_back(payload);
+    }
+
+    for (std::uint32_t partition_id = 0; partition_id < partitions_count; ++partition_id) {
+        const auto &partition_payloads = expected_payloads[partition_id];
+        ASSERT_EQ(partition_payloads.size(), 2u);
+        const auto polled =
+            client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(topic.Id()),
+                                partition_id, iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10));
+        ASSERT_EQ(polled.Messages().size(), partition_payloads.size());
+        for (std::size_t message_index = 0; message_index < partition_payloads.size(); ++message_index) {
+            const auto &message = polled.Messages()[message_index];
+            EXPECT_EQ(message.Offset(), message_index);
+            EXPECT_EQ(std::string(message.Payload().begin(), message.Payload().end()),
+                      partition_payloads[message_index]);
+        }
+    }
+}
+
+TEST_F(E2E_Message, SendMessagesWithMessagesKeyKeepsBatchesOnTheSamePartition) {
+    RecordProperty("description",
+                   "Accepts 1-byte and 255-byte binary keys and confirms successive sends to one partition.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = client.CreateStream(GetRandomName());
+    TrackStream(stream.Id());
+    constexpr std::uint32_t partitions_count = 3;
+    client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName());
+
+    for (const std::size_t key_length : {1u, 255u}) {
+        SCOPED_TRACE(key_length);
+        const auto topic = client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
+                                              iggy::TopicCreateOptions().SetPartitionsCount(partitions_count));
+        std::vector<std::uint8_t> key(key_length, 0xff);
+        key.front()             = 0;
+        const auto partitioning = iggy::Partitioning::MessagesKey(std::move(key));
+        std::optional<std::uint32_t> selected_partition;
+
+        for (std::uint32_t batch_index = 0; batch_index < 2; ++batch_index) {
+            const std::string payload                           = "keyed-" + std::to_string(batch_index);
+            const std::vector<iggy::IggyMessageToSend> messages = {iggy::IggyMessageToSend::Create(payload)};
+            const auto sent = client.SendMessages(iggy::Identifier::String(stream.Name()),
+                                                  iggy::Identifier::String(topic.Name()), partitioning, messages);
+            ASSERT_EQ(sent.Confirmations().size(), 1u);
+            const auto &confirmation = sent.Confirmations().front();
+            EXPECT_EQ(confirmation.StreamId(), stream.Id());
+            EXPECT_EQ(confirmation.TopicId(), topic.Id());
+            ASSERT_LT(confirmation.PartitionId(), partitions_count);
+            EXPECT_EQ(confirmation.BaseOffset(), batch_index);
+            if (selected_partition.has_value()) {
+                EXPECT_EQ(confirmation.PartitionId(), selected_partition.value());
+            } else {
+                selected_partition = confirmation.PartitionId();
+            }
+        }
+
+        for (std::uint32_t partition_id = 0; partition_id < partitions_count; ++partition_id) {
+            const auto polled =
+                client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                    iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(topic.Id()),
+                                    partition_id, iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10));
+            if (partition_id != selected_partition.value()) {
+                EXPECT_TRUE(polled.Messages().empty());
+                continue;
+            }
+            ASSERT_EQ(polled.Messages().size(), 2u);
+            for (std::size_t message_index = 0; message_index < polled.Messages().size(); ++message_index) {
+                const auto &message = polled.Messages()[message_index];
+                EXPECT_EQ(message.Offset(), message_index);
+                EXPECT_EQ(std::string(message.Payload().begin(), message.Payload().end()),
+                          "keyed-" + std::to_string(message_index));
+            }
+        }
+    }
+}
+
+TEST_F(E2E_Message, SendMessagesWithMessagesKeyRejectsInvalidKeyLengths) {
+    RecordProperty("description", "Rejects empty and 256-byte message keys before sending any messages.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = client.CreateStream(GetRandomName());
+    TrackStream(stream.Id());
+    const auto topic = client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
+                                          iggy::TopicCreateOptions().SetPartitionsCount(1));
+    const std::vector<iggy::IggyMessageToSend> messages = {iggy::IggyMessageToSend::Create("invalid-key")};
+
+    for (const std::size_t key_length : {0u, 256u}) {
+        SCOPED_TRACE(key_length);
+        const auto partitioning = iggy::Partitioning::MessagesKey(std::vector<std::uint8_t>(key_length, 0xff));
+        try {
+            client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(topic.Id()),
+                                partitioning, messages);
+            FAIL() << "An invalid message key length must be rejected";
+        } catch (const iggy::IggyException &error) {
+            const std::string expected_error =
+                key_length == 0 ? "messages_key requires a non-empty value" : "invalid messages key";
+            EXPECT_NE(std::string(error.what()).find(expected_error), std::string::npos);
+            EXPECT_FALSE(error.Code().has_value());
+            EXPECT_FALSE(error.OperationId().has_value());
+        }
+    }
+
+    const auto polled = client.PollMessages(
+        iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::Identifier::Numeric(stream.Id()),
+        iggy::Identifier::Numeric(topic.Id()), 0, iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10));
+    EXPECT_TRUE(polled.Messages().empty());
 }
 
 TEST_F(E2E_Message, PollMessagesVerifyMessageIds) {
@@ -241,9 +374,16 @@ TEST_F(E2E_Message, SendEmptyMessageVectorThrows) {
 
     std::vector<iggy::IggyMessageToSend> empty_messages;
 
-    ASSERT_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
-                                     iggy::Partitioning::PartitionId(0), empty_messages),
-                 std::exception);
+    try {
+        client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                            iggy::Partitioning::PartitionId(0), empty_messages);
+        FAIL() << "An empty message batch must be rejected";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t invalid_messages_count_code = 4009;
+        EXPECT_EQ(error.Code(), invalid_messages_count_code);
+        EXPECT_EQ(error.Kind(), "invalid_messages_count");
+        EXPECT_FALSE(error.OperationId().has_value());
+    }
 }
 
 TEST_F(E2E_Message, SendMessageWithEmptyPayloadSucceeds) {

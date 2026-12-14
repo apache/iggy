@@ -3067,7 +3067,15 @@ TEST_F(E2E_Client, SendBinaryRequestLoginUserCodeThrows) {
     auto client                                     = GetLoggedInHighLevelClient();
 
     const std::vector<std::uint8_t> empty_payload;
-    ASSERT_THROW(client.SendBinaryRequest(login_user_command_code, empty_payload), std::exception);
+    try {
+        client.SendBinaryRequest(login_user_command_code, empty_payload);
+        FAIL() << "A session-control command must be rejected";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t invalid_command_code = 3;
+        EXPECT_EQ(error.Code(), invalid_command_code);
+        EXPECT_EQ(error.Kind(), "invalid_command");
+        EXPECT_FALSE(error.OperationId().has_value());
+    }
 }
 
 TEST_F(E2E_Client, SendBinaryRequestUnknownCommandCodeThrows) {
@@ -3076,7 +3084,15 @@ TEST_F(E2E_Client, SendBinaryRequestUnknownCommandCodeThrows) {
     auto client                                  = GetLoggedInHighLevelClient();
 
     const std::vector<std::uint8_t> empty_payload;
-    ASSERT_THROW(client.SendBinaryRequest(unknown_command_code, empty_payload), std::exception);
+    try {
+        client.SendBinaryRequest(unknown_command_code, empty_payload);
+        FAIL() << "An unknown command must be rejected";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t invalid_command_code = 3;
+        EXPECT_EQ(error.Code(), invalid_command_code);
+        EXPECT_EQ(error.Kind(), "invalid_command");
+        EXPECT_FALSE(error.OperationId().has_value());
+    }
 }
 
 TEST_F(E2E_Client, ConsumerOffsetStoreGetDeleteRoundTrip) {
@@ -3151,7 +3167,8 @@ TEST_F(E2E_Client, ConsumerOffsetKeepsDistinctConsumersApart) {
 }
 
 TEST_F(E2E_Client, StoreConsumerOffsetRejectsMissingPartitionId) {
-    RecordProperty("description", "Storing an offset needs an explicit partition.");
+    RecordProperty("description",
+                   "Rejects a missing partition without changing the stored offset, even for a valid offset.");
     const std::string stream_name = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
 
@@ -3162,10 +3179,35 @@ TEST_F(E2E_Client, StoreConsumerOffsetRejectsMissingPartitionId) {
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
                        iggy::TopicCreateOptions().SetPartitionsCount(1));
 
+    const std::vector<iggy::IggyMessageToSend> messages = {iggy::IggyMessageToSend::Create("offset-0"),
+                                                           iggy::IggyMessageToSend::Create("offset-1")};
+    client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                        iggy::Partitioning::PartitionId(0), messages);
+
     const auto consumer = iggy::Consumer::Single(iggy::Identifier::String("offset-consumer"));
-    ASSERT_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()),
-                                            iggy::Identifier::Numeric(0), std::nullopt, 1),
-                 iggy::IggyException);
+    ASSERT_NO_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()),
+                                               iggy::Identifier::Numeric(0), 0, 0));
+
+    try {
+        client.StoreConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                   std::nullopt, 1);
+        FAIL() << "A missing partition must be rejected";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t invalid_identifier_code = 6;
+        EXPECT_EQ(error.Code(), invalid_identifier_code);
+        EXPECT_EQ(error.Kind(), "invalid_identifier");
+        EXPECT_FALSE(error.OperationId().has_value());
+    }
+
+    const auto unchanged =
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+    EXPECT_EQ(unchanged.StoredOffset(), 0u);
+
+    ASSERT_NO_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()),
+                                               iggy::Identifier::Numeric(0), 0, 1));
+    const auto updated =
+        client.GetConsumerOffset(consumer, iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
+    EXPECT_EQ(updated.StoredOffset(), 1u);
 }
 
 TEST_F(E2E_Client, SendBinaryRequestToReplicaGetStatsReturnsNonEmptyBytes) {
