@@ -24,6 +24,7 @@ use journal::durable_storage::DurableStorage;
 use partitions::{PartitionPersistence, RetainedPartitionState, WalStorage};
 use server_common::send_messages::decode_prepare_batch_trusted;
 use server_common::sharding::IggyNamespace;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -87,12 +88,14 @@ pub fn lose_unsynced(
     retained: &mut RetainedPartitionState,
     persistence: &Rc<PartitionPersistence>,
     segment_size: IggyByteSize,
+    partial_wal_resets: &Cell<usize>,
 ) {
     let synced = persistence.head();
     if synced >= retained.applied_op {
         return;
     }
     if synced > 0 {
+        partial_wal_resets.set(partial_wal_resets.get() + 1);
         persistence.reset_with_segments(0, None, None, None);
         if persistence.start() {
             block_on(Rc::clone(persistence).run());
@@ -174,7 +177,14 @@ mod tests {
         retained.consumer_group_offsets = vec![(8, 1)];
         retained.external_group_offsets = vec![(9, 1_000)];
 
-        lose_unsynced(&mut retained, &persistence, IggyByteSize::from(1024 * 1024));
+        let resets = Cell::new(0);
+        lose_unsynced(
+            &mut retained,
+            &persistence,
+            IggyByteSize::from(1024 * 1024),
+            &resets,
+        );
+        assert_eq!(resets.get(), 0);
 
         assert_eq!(retained.applied_op, 0);
         assert_eq!(retained.consumer_offsets, NO_OFFSETS);

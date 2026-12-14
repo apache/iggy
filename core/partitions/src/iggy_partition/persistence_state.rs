@@ -820,23 +820,13 @@ where
             return Ok(None);
         };
         match *checkpoint {
-            // The simulator retains the receipt table with its log instead of writing
-            // a host file. Flush, index sync and WAL publication still run in order.
             #[cfg(feature = "simulator")]
             PendingCheckpoint::Receipts(through, _) if self.holds_log_in_memory() => {
-                let Some(PendingCheckpoint::Receipts(_, bytes)) = self
-                    .maintenance
-                    .checkpoint
-                    .replace(PendingCheckpoint::Flush(through))
-                else {
-                    unreachable!("the receipt phase is still pending")
-                };
-                self.maintenance.memory_receipts = Some(bytes);
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
                 Ok(Some(crate::PartitionIoStep::Progress))
             }
             #[cfg(feature = "simulator")]
             PendingCheckpoint::Reclaim(_) if self.holds_log_in_memory() => {
-                self.maintenance.memory_receipts = None;
                 self.maintenance.checkpoint = None;
                 Ok(Some(crate::PartitionIoStep::Progress))
             }

@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::network::Network;
-use crate::packet::{PacketSimulatorOptions, ProcessId};
+use crate::bus::EnvelopePayload;
+use crate::packet::ProcessId;
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::options::WireOptions;
@@ -26,8 +26,7 @@ use iggy_binary_protocol::requests::cluster::{
 };
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
-use iggy_binary_protocol::{GenericHeader, HEADER_SIZE};
-use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName};
+use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WireName};
 use iggy_common::{ClusterMigrationDecision, MigrationAttestation};
 use iggy_common::{Durability, IggyError, MigrationOpening, PollingStrategy, TopicCreateOptions};
 use message_bus::MessageBus;
@@ -38,7 +37,6 @@ use metadata::stm::migration::{
 };
 use partitions::migration_import::{ImportedMessage, imported_messages};
 use partitions::{PollingArgs, PollingConsumer};
-use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
 use std::collections::{BTreeMap, VecDeque};
@@ -387,7 +385,7 @@ impl Transfer {
                             assert_eq!(next_offset, next.next_offset().0);
                             assert_eq!(appended, 1);
                         }
-                        MigrationImportReply::Resent { next_offset } => {
+                        MigrationImportReply::Resent { next_offset, .. } => {
                             assert_eq!(next_offset, next.next_offset().0);
                             assert_eq!(
                                 self.target.read_messages(),
@@ -949,7 +947,7 @@ impl Cluster {
 }
 
 impl Cluster {
-    fn activated(seed: u64, start_ticks: usize) -> Self {
+    fn start_activation(seed: u64, start_ticks: usize) -> Self {
         let mut cluster = Self::empty(seed, Patience::Settle, Topology::Checkpointing, start_ticks);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
@@ -977,6 +975,11 @@ impl Cluster {
                 "activate release",
             )
             .unwrap_or_else(|violation| cluster.fail(&violation));
+        cluster
+    }
+
+    fn activated(seed: u64, start_ticks: usize) -> Self {
+        let mut cluster = Self::start_activation(seed, start_ticks);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas
@@ -1000,40 +1003,74 @@ impl Cluster {
 }
 
 #[test]
-fn given_a_delayed_activation_frame_when_its_sender_restarts_should_keep_the_old_epoch() {
-    let mut cluster = Cluster::activated(0x5EED_0963, 0);
-    let receiver = 1;
-    let sender = 0;
-    let mut network = Network::new(PacketSimulatorOptions {
-        node_count: NODES,
-        ordered: true,
-        ..Default::default()
-    });
-    let bus = cluster.sim.replicas[usize::from(receiver)].shards[0]
-        .bus
-        .clone();
-    let old = bus.authenticated_metadata_link(sender).expect("bound link");
-    let disk = bus.release_activation_disk().expect("bound disk");
-    network.submit_link(
-        ProcessId::Replica(sender),
-        ProcessId::Replica(receiver),
-        Message::<GenericHeader>::new(HEADER_SIZE),
-        Some(old),
-    );
-    cluster.sim.replica_kill(sender);
-    cluster.sim.replica_restart(sender);
-    let delivered = (0..10)
+fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_old_link() {
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let sim = &mut cluster.sim;
+    let sender = metadata_primary(sim).expect("metadata primary");
+    let receiver = (sender + 1) % NODES;
+    sim.network
+        .link_filter_mut(ProcessId::Replica(sender), ProcessId::Replica(receiver))
+        .remove(Command::ActivationReadiness);
+    assert!(step_until(sim, SETTLE_STEPS, |sim| {
+        sim.replicas[usize::from(receiver)].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.activation.active().is_some())
+    }));
+    let challenge = (0..SETTLE_STEPS)
         .find_map(|_| {
-            network.tick();
-            network.step().pop()
+            sim.tick();
+            sim.outboxes[usize::from(sender)]
+                .drain()
+                .into_iter()
+                .find_map(|envelope| {
+                    if envelope.to_replica == Some(receiver)
+                        && let EnvelopePayload::Replica(message) = envelope.payload
+                        && message.header().command == Command::ActivationReadiness
+                    {
+                        Some(message)
+                    } else {
+                        None
+                    }
+                })
         })
-        .expect("delivered frame");
-    assert_eq!(delivered.link, Some(old));
-    assert_ne!(bus.authenticated_metadata_link(sender), delivered.link);
-    assert_eq!(bus.release_activation_disk(), Some(disk));
+        .expect("a challenge from the active coordinator");
+    let shard = Rc::clone(&sim.replicas[usize::from(receiver)].shards[0]);
+    let old = shard
+        .bus
+        .authenticated_metadata_link(sender)
+        .expect("link before restart");
+    let disk = shard.bus.release_activation_disk().expect("bound disk");
+    sim.replica_kill(sender);
+    sim.replica_restart(sender);
+    let current = shard
+        .bus
+        .authenticated_metadata_link(sender)
+        .expect("link after restart");
+    assert_ne!(old, current);
+    let outbox = Rc::clone(&sim.outboxes[usize::from(receiver)]);
+    let replied = || {
+        outbox.drain().into_iter().any(|envelope| {
+        envelope.to_replica == Some(sender) && matches!(envelope.payload,
+            EnvelopePayload::Replica(message) if message.header().command == Command::ActivationReadiness)
+    })
+    };
+    assert!(!replied());
+    shard.dispatch_from_replica_link(old, challenge.deep_copy());
+    sim.run_pumps();
+    assert!(!replied(), "a stale link received a readiness reply");
+    shard.dispatch_from_replica_link(current, challenge);
+    sim.run_pumps();
+    assert!(
+        replied(),
+        "the same challenge on the current link must be answered"
+    );
+    assert_eq!(shard.bus.release_activation_disk(), Some(disk));
     let replacement = iggy_common::StorageIncarnation::from(404_u128);
-    cluster.sim.outboxes[usize::from(receiver)]
+    sim.outboxes[usize::from(receiver)]
         .activation_disk
         .set(Some(replacement));
-    assert_eq!(bus.release_activation_disk(), Some(replacement));
+    assert_eq!(shard.bus.release_activation_disk(), Some(replacement));
 }

@@ -100,6 +100,10 @@ fn given_a_partial_wal_without_replay_when_the_simulator_restarts_should_converg
 
     sim.replica_crash(backup);
     sim.replica_restart_losing_unsynced_messages(backup);
+    assert_eq!(
+        sim.replicas[usize::from(backup)].partial_wal_resets.get(),
+        1
+    );
     assert!(
         (0..SETTLE_STEPS).any(|_| {
             sim.step();

@@ -155,6 +155,8 @@ pub(crate) struct SimReplica {
     /// The disk under every partition WAL of this replica, retained across a
     /// restart like `superblock`. A crash keeps only what the WAL synced.
     pub partition_storage: SimStorage,
+    /// Times the simulator discarded a synced prefix because it cannot replay an interior WAL.
+    pub partial_wal_resets: Cell<usize>,
     /// One retained message log per partition group, plus the offsets recovered from
     /// it. A real server's messages are in segment files; the simulator has none, so
     /// without this a rebuilt partition comes back empty and the monotonicity
@@ -231,6 +233,7 @@ impl SimReplica {
             metadata_incarnation,
             partition_superblocks: RefCell::new(HashMap::new()),
             partition_storage: SimStorage::default(),
+            partial_wal_resets: Cell::new(0),
             partition_logs: RefCell::new(HashMap::new()),
             unsynced_partition_logs: RefCell::new(BTreeSet::new()),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -2044,6 +2047,7 @@ impl Simulator {
             metadata_incarnation,
             partition_superblocks: RefCell::new(partition_superblocks),
             partition_storage,
+            partial_wal_resets: self.replicas[idx].partial_wal_resets.clone(),
             partition_logs: RefCell::new(partition_logs),
             unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
             deferred_partitions: RefCell::new(BTreeSet::new()),
@@ -2804,6 +2808,7 @@ fn materialise_partition(
                 retained,
                 &persistence,
                 owner_shard.plane.partitions().config().segment_size,
+                &replica.partial_wal_resets,
             );
         }
         let materialisation = if let Some((placement, resolved)) = group {

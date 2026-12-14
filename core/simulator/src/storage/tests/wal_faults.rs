@@ -496,7 +496,7 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                     for writeback in [false, true] {
                         let (storage, mut journal) = baseline().await;
                         storage.fail_at(cut, FaultMode::SilentTornWrite);
-                        let _ = mutate(&storage, &mut journal, mutation).await;
+                        let completed = mutate(&storage, &mut journal, mutation).await.is_ok();
                         drop(journal);
                         if writeback {
                             storage.writeback();
@@ -524,7 +524,7 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                             }
                             Ok(recovered) => {
                                 assert!(recovered.checkpoint_op() <= recovered.head(), "{case}");
-                                assert_head(&recovered, mutation, &case);
+                                assert_head(&recovered, mutation, completed, &case);
                                 let mut surfaced = BTreeSet::new();
                                 for entry in recovered.prepares().await.unwrap() {
                                     let header = bytemuck::checked::from_bytes::<PrepareHeader>(
@@ -542,10 +542,14 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                                         header.op
                                     );
                                 }
-                                let through = if matches!(mutation, Mutation::Truncate) {
-                                    2
-                                } else {
-                                    3
+                                let through = match mutation {
+                                    Mutation::Truncate => 2,
+                                    Mutation::Append | Mutation::CertifyView if completed => 4,
+                                    Mutation::Append
+                                    | Mutation::CertifyView
+                                    | Mutation::Checkpoint
+                                    | Mutation::CheckpointBufferedTail
+                                    | Mutation::Reset => 3,
                                 };
                                 for op in recovered.checkpoint_op() + 1..=through {
                                     assert!(
@@ -565,7 +569,12 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
     });
 }
 
-fn assert_head(recovered: &PartitionPrepareJournal<SimStorage>, mutation: Mutation, case: &str) {
+fn assert_head(
+    recovered: &PartitionPrepareJournal<SimStorage>,
+    mutation: Mutation,
+    completed: bool,
+    case: &str,
+) {
     match mutation {
         Mutation::Truncate => {
             assert!([2, 3].contains(&recovered.head()), "{case}");
@@ -575,6 +584,9 @@ fn assert_head(recovered: &PartitionPrepareJournal<SimStorage>, mutation: Mutati
         }
         Mutation::Checkpoint => {
             assert_eq!(recovered.head(), 3, "{case}");
+        }
+        Mutation::Append | Mutation::CertifyView if completed => {
+            assert_eq!(recovered.head(), 4, "{case}");
         }
         Mutation::Append | Mutation::CheckpointBufferedTail | Mutation::CertifyView => {
             assert!((3..=4).contains(&recovered.head()), "{case}");

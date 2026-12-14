@@ -906,8 +906,6 @@ struct PendingPartitionMaintenance {
     shutdown: Option<PartitionShutdownPhase>,
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
-    #[cfg(feature = "simulator")]
-    memory_receipts: Option<Vec<u8>>,
     retention: Option<u64>,
     removing: Option<Segment>,
     /// The trim point the removal appends before it unlinks.
@@ -924,8 +922,6 @@ impl PendingPartitionMaintenance {
         shutdown: None,
         shutdown_drain: None,
         checkpoint: None,
-        #[cfg(feature = "simulator")]
-        memory_receipts: None,
         retention: None,
         removing: None,
         removal_trim: None,
@@ -943,8 +939,6 @@ impl PendingPartitionMaintenance {
             shutdown,
             shutdown_drain,
             checkpoint,
-            #[cfg(feature = "simulator")]
-                memory_receipts: _,
             retention,
             removing,
             removal_trim,

@@ -301,13 +301,17 @@ impl Fixture {
                 let retry = image.fork();
                 let mut after_failure = expected;
                 retry.storages[first.volume].fail_at(second_cut, mode);
-                let _: Result<Reconciliation, SelectionError> = reconcile(
+                let retried = reconcile(
                     Some(&self.newer),
                     &self.directories(),
                     &mut Volumes::view(&retry),
                 );
                 retry.crash(Crash::PowerLoss);
-                after_failure[first.volume] = Expected::Either;
+                after_failure[first.volume] = if retried.is_ok() {
+                    Expected::Newer
+                } else {
+                    Expected::Either
+                };
                 self.assert_whole_selectors(&retry, after_failure, torn)
                     .unwrap_or_else(|violation| {
                         panic!(
@@ -368,6 +372,7 @@ impl Fixture {
         .then_some(slot);
         let expected = std::array::from_fn(|index| match index.cmp(&first.volume) {
             std::cmp::Ordering::Less => Expected::Newer,
+            std::cmp::Ordering::Equal if outcome.is_ok() && torn.is_none() => Expected::Newer,
             std::cmp::Ordering::Equal => Expected::Either,
             std::cmp::Ordering::Greater if outcome.is_ok() => Expected::Newer,
             std::cmp::Ordering::Greater => Expected::Older,
