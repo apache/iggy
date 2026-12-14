@@ -23,14 +23,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The version of the manifest layout.
 pub const MANIFEST_FORMAT: u32 = 1;
 /// The suffix of the file next to a generation that lists its entries.
 pub const MANIFEST_SUFFIX: &str = ".manifest";
-/// Why a generation is never produced by a converter.
-pub const CONVERSION_REFUSAL: &str = "offline conversion needs a qualified reader and writer for a demonstrated incompatible artifact, and no release pair in the catalog has one";
 const STAGING_SUFFIX: &str = ".staging";
 const PLAN_SUFFIX: &str = ".staging-plan";
 const PROGRESS_SUFFIX: &str = ".staging-progress";
@@ -77,8 +75,6 @@ pub struct Manifest {
     pub source: SourceIdentity,
     /// Whether the generation shares a filesystem with its source.
     pub placement: Placement,
-    /// What happened to each field of the input.
-    pub transformation: Transformation,
     /// Every entry in path order, directories before their content.
     pub entries: Vec<ManifestEntry>,
     /// The bytes of every distinct file.
@@ -111,23 +107,6 @@ pub enum Placement {
     Local,
     /// Another filesystem than the source.
     CrossVolume,
-}
-
-/// The fields a transformation preserved, rewrote, reconstructed or refused.
-///
-/// A byte copy names no converter, preserves every entry and leaves the other three empty.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Transformation {
-    /// The qualified reader and writer, `None` for a byte copy.
-    pub converter: Option<String>,
-    /// Entries copied byte for byte.
-    pub preserved: u64,
-    /// Fields a named writer rewrote.
-    pub rewritten: Vec<String>,
-    /// Artifacts rebuilt from a proven authority.
-    pub reconstructed: Vec<String>,
-    /// Inputs the transformation refused.
-    pub refused: Vec<String>,
 }
 
 /// One entry of a generation.
@@ -205,6 +184,14 @@ pub enum StagingError {
     /// The tree holds a socket, pipe or device.
     #[error("{0} is neither a directory, a regular file nor a link")]
     UnsupportedEntry(PathBuf),
+    /// An extended attribute that staging cannot preserve.
+    #[error("cannot preserve extended attribute {name} on {path}")]
+    UnsupportedAttribute {
+        /// The affected file or directory.
+        path: PathBuf,
+        /// The name of the unsupported attribute.
+        name: String,
+    },
     /// Another tree already holds the generation path.
     #[error("{0} already exists and is no published copy of this source")]
     GenerationExists(PathBuf),
@@ -242,9 +229,6 @@ pub enum StagingError {
         /// Entries copied before the stop.
         copied: usize,
     },
-    /// No converter exists.
-    #[error("{CONVERSION_REFUSAL}")]
-    ConversionUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,13 +359,6 @@ pub fn stage(
         format: MANIFEST_FORMAT,
         source: inventory.source.clone(),
         placement,
-        transformation: Transformation {
-            converter: None,
-            preserved: u64::try_from(entries.len()).unwrap_or(u64::MAX),
-            rewritten: Vec::new(),
-            reconstructed: Vec::new(),
-            refused: Vec::new(),
-        },
         entries,
         bytes,
     };
@@ -886,7 +863,7 @@ fn write_manifest(path: &Path, manifest: &Manifest) -> Result<Digest, StagingErr
     Ok(digest)
 }
 
-fn read_manifest(path: &Path) -> Result<(Manifest, Digest), StagingError> {
+pub(crate) fn read_manifest(path: &Path) -> Result<(Manifest, Digest), StagingError> {
     let bytes = fs::read(path).map_err(io_at(path))?;
     let payload = record_bytes(path, &bytes)?;
     let manifest: Manifest = serde_json::from_slice(&payload)?;
@@ -962,20 +939,35 @@ fn describes(manifest: &Manifest, inventory: &Inventory) -> bool {
             })
 }
 
-fn entry_metadata(path: &Path) -> Result<fs::Metadata, StagingError> {
+pub(crate) fn entry_metadata(path: &Path) -> Result<fs::Metadata, StagingError> {
     let metadata = fs::symlink_metadata(path).map_err(io_at(path))?;
     #[cfg(target_os = "linux")]
     match rustix::fs::llistxattr_query(path) {
         Ok(0) | Err(rustix::io::Errno::NOTSUP) => {}
-        Ok(_) => {
-            return Err(StagingError::Mismatch {
-                path: path.to_path_buf(),
-                detail: "extended attributes or access control lists cannot be preserved".into(),
-            });
+        Ok(size) => {
+            let mut names = vec![0; size];
+            let length = rustix::fs::llistxattr(path, names.as_mut_slice())
+                .map_err(|error| io_at(path)(error.into()))?;
+            check_attributes(path, &names[..length])?;
         }
         Err(error) => return Err(io_at(path)(error.into())),
     }
     Ok(metadata)
+}
+
+#[cfg(target_os = "linux")]
+fn check_attributes(path: &Path, names: &[u8]) -> Result<(), StagingError> {
+    // The destination filesystem assigns its own SELinux label at creation.
+    if let Some(name) = names
+        .split(|&byte| byte == 0)
+        .find(|name| !name.is_empty() && *name != b"security.selinux")
+    {
+        return Err(StagingError::UnsupportedAttribute {
+            path: path.to_path_buf(),
+            name: String::from_utf8_lossy(name).into_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn apply_owner(path: &Path, expected: (u32, u32)) -> Result<(), StagingError> {
@@ -1039,8 +1031,11 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             )
         } else if found.file_type().is_symlink() {
             let target = fs::read_link(&path).map_err(io_at(&path))?;
-            let resolved = normalize(&parent_of(&path).join(&target));
-            if target.is_absolute() || !resolved.starts_with(root) {
+            if target.is_absolute()
+                || !fs::canonicalize(&path)
+                    .map_err(io_at(&path))?
+                    .starts_with(root)
+            {
                 return Err(StagingError::SymlinkOutside { path, target });
             }
             ScannedKind::Symlink { target }
@@ -1091,23 +1086,6 @@ fn scan_paths(root: &Path) -> Result<Vec<String>, StagingError> {
     }
     found.sort();
     Ok(found)
-}
-
-/// `path` with `.` and `..` resolved without touching the filesystem.
-fn normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                let _: bool = normalized.pop();
-            }
-            Component::CurDir => {}
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component);
-            }
-        }
-    }
-    normalized
 }
 
 fn resolve_generation(generation: &Path) -> Result<PathBuf, StagingError> {

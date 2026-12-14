@@ -128,7 +128,7 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
         cluster.ledger(&mut controller).await,
         expected(&[(0, "before"), (1, "after")])
     );
-    let plan = controller
+    let mut plan = controller
         .journal()
         .state()
         .latest_plan()
@@ -142,6 +142,18 @@ async fn given_three_voters_of_one_build_when_restarting_together_should_back_up
         .expect("verify with later traffic");
     assert_eq!(verified.ledger, record.cutoff);
     assert_eq!(verified.additional_messages, MESSAGES_PER_ROUND as usize);
+
+    let untouched = NodeSlot(0);
+    plan.slots
+        .get_mut(&untouched)
+        .expect("planned slot")
+        .process = Some(report.verified.processes[&untouched]);
+    fs::remove_file(&cluster.launches[0].log_file).expect("service unit logs elsewhere");
+    let _source = controller
+        .executor_mut()
+        .verify(&plan, &build, &report.verified.processes, &record.cutoff)
+        .await
+        .expect("the untouched process needs no supervisor boot log");
 
     let mut settings = cluster.settings();
     settings.restart_policies_disabled = false;
@@ -241,7 +253,7 @@ async fn given_a_stopped_set_when_staging_every_disk_should_read_back_the_same_l
             |_| ControlFlow::Continue(()),
         )
         .expect("stage");
-        assert_eq!(staged.manifest.transformation.refused, Vec::<String>::new());
+        assert_ne!(staged.manifest.entries, Vec::new());
         let _: Option<staging::Manifest> = manifests.insert(launch.slot, staged.manifest);
         let mut copy = launch.clone();
         let _: Option<String> = copy
@@ -297,9 +309,12 @@ impl Cluster {
     fn start(build: &PinnedBuild, configuration: Option<&Path>) -> Self {
         let root = TempDir::new().expect("cluster root");
         let addresses = reserve_addresses();
-        let launches: Vec<SlotLaunch> = (0..VOTERS)
+        let mut launches: Vec<SlotLaunch> = (0..VOTERS)
             .map(|slot| launch(root.path(), &addresses, slot, build, configuration))
             .collect();
+        if configuration.is_none() {
+            install_file_roster(root.path(), &addresses, &mut launches);
+        }
         let endpoints = addresses
             .iter()
             .zip(0..)
@@ -451,6 +466,12 @@ impl Cluster {
         assert!(assessment.selected.is_some(), "{}", assessment.explain());
         assert_eq!(blockers, vec![BlockerKind::NoRecoveryPoint]);
         assert!(CoordinatedPlan::can_start(&assessment));
+        let mut blocked = assessment.clone();
+        blocked.blockers[0].kind = BlockerKind::MixedSource;
+        assert!(!CoordinatedPlan::can_start(&blocked));
+        blocked.selected = None;
+        blocked.blockers.clear();
+        assert!(!CoordinatedPlan::can_start(&blocked));
         let generation = controller
             .accept(
                 assessment.digest,
@@ -700,6 +721,26 @@ fn reserve_addresses() -> Vec<NodeAddresses> {
             http: chunk[2],
         })
         .collect()
+}
+
+fn install_file_roster(root: &Path, addresses: &[NodeAddresses], launches: &mut [SlotLaunch]) {
+    let path = root.join("config.toml");
+    let mut config = toml::from_str::<toml::Table>(include_str!("../../server/config.toml"))
+        .expect("server config");
+    let roster = addresses.iter().enumerate().map(|(index, address)| {
+        let node = format!("name = 'node-{index}'\nreplica_id = {index}\nip = '127.0.0.1'\nports = {{tcp = {}, http = {}, tcp_replica = {}}}", address.tcp.port(),address.http.port(),address.replica.port());
+        toml::from_str::<toml::Value>(&node).expect("roster node")
+    }).collect();
+    config["cluster"]["nodes"] = toml::Value::Array(roster);
+    fs::write(&path, toml::to_string(&config).expect("encode config")).expect("save config");
+    for slot in launches {
+        slot.configuration = Some(path.clone());
+        slot.environment
+            .retain(|key, _| !key.starts_with("IGGY_CLUSTER_NODES_"));
+        let _old = slot
+            .environment
+            .insert(CONFIG_PATH_VARIABLE.to_owned(), path.display().to_string());
+    }
 }
 
 /// The launch of `slot` with the cluster roster the integration harness builds.

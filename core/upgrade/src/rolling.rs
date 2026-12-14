@@ -66,6 +66,11 @@ pub struct RollingPlan {
     pub processes: BTreeMap<NodeSlot, ProcessIdentity>,
 }
 
+impl crate::journal::PlanPayload for RollingPlan {
+    type Effect = crate::journal::Absent;
+    type Selection = crate::journal::Absent;
+}
+
 /// How long the controller waits for each condition and how often it looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RollingPolicy {
@@ -402,8 +407,8 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             IntendedEffect::StartProcess { .. } => self.settle_start(intent).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
             IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
-            IntendedEffect::Coordinated(_) => Err(RollingError::InvalidPlan(
-                "a rolling plan holds a coordinated step".to_owned(),
+            IntendedEffect::Coordinated(_) => Err(RollingError::IncompleteStep(
+                "a rolling plan holds a coordinated step",
             )),
         }
     }

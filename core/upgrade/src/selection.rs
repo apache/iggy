@@ -313,6 +313,24 @@ pub fn read_root_identity(data_directory: &Path) -> Result<RootIdentity, Selecti
     decode_identity(&bytes).ok_or(SelectionError::CorruptIdentity(path))
 }
 
+/// Compare every selected slot and data directory with the configured deployment.
+///
+/// # Errors
+/// Returns [`Contradiction::DeploymentChanged`] for a missing, extra or relocated slot.
+pub fn check_directories(
+    slots: &BTreeMap<NodeSlot, SlotSelection>,
+    data_directories: &BTreeMap<NodeSlot, PathBuf>,
+) -> Result<(), Contradiction> {
+    if slots.len() != data_directories.len()
+        || slots
+            .iter()
+            .any(|(slot, choice)| data_directories.get(slot) != Some(&choice.data_directory))
+    {
+        return Err(Contradiction::DeploymentChanged);
+    }
+    Ok(())
+}
+
 /// Make every local selector carry its part of `selection` and prove every
 /// disk is the one it names, before any writable launch.
 ///
@@ -337,14 +355,7 @@ pub fn reconcile(
         }
         return Ok(Reconciliation::default());
     };
-    if selection.slots.len() != data_directories.len()
-        || selection
-            .slots
-            .iter()
-            .any(|(slot, choice)| data_directories.get(slot) != Some(&choice.data_directory))
-    {
-        return Err(Contradiction::DeploymentChanged.into());
-    }
+    check_directories(&selection.slots, data_directories)?;
     for (slot, choice) in &selection.slots {
         let found = read_root_identity(&choice.data_directory)?;
         if found != choice.root {

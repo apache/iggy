@@ -30,13 +30,16 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt};
 use upgrade::assessment::{
-    Assessment, AssessmentError, AssessmentRequest, Blocker, BlockerKind, BlockerOwner, NextAction, ControlProof, Supervision, assess,
+    Assessment, AssessmentError, AssessmentRequest, Blocker, BlockerKind, BlockerOwner,
+    ControlProof, NextAction, Supervision, assess,
 };
 use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
 use upgrade::cluster_control::{ClusterControl, ControlError, SdkClusterControl};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
-use upgrade::journal::{ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence};
+use upgrade::journal::{
+    ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence, RecoveryChoice,
+};
 use upgrade::matrix::StepMode;
 use upgrade::release::ReleaseKey;
 use upgrade::restart::{
@@ -50,7 +53,7 @@ use upgrade::rolling::{
     Survey, deployment_observation, rolling_plan, survey,
 };
 use upgrade::selection::{self, FileSelectors, SelectionError};
-use upgrade::staging::{self, CONVERSION_REFUSAL, StagingError, StagingRequest};
+use upgrade::staging::{self, StagingError, StagingRequest};
 use upgrade::supervisor::{
     LocalExecutor, SelectedExecutable, Supervisor, SupervisorError, digest_file,
 };
@@ -80,14 +83,14 @@ enum Command {
     Assess(AssessArguments),
     /// Plan and run a rolling upgrade to the target build, one node at a time.
     Roll(RollArguments),
-    /// Print the open or newest plan from the journal without taking it over.
+    /// Print the open or newest rolling and coordinated plans without taking ownership.
     Status(StatusArguments),
     /// Continue a halted plan once its recovery choice was taken.
     Resume,
     /// Stop dispatching, finish the step in flight and close its window.
     Cancel,
     /// Pause clients first. Stop every slot, back up, rehearse, select and start the target build together.
-    Restart(RestartArguments),
+    Restart(Box<RestartArguments>),
     /// Copy a stopped tree byte for byte into a new generation directory.
     Stage(StageArguments),
     /// Reconcile every local selector with the journal, or check one start against it.
@@ -196,9 +199,6 @@ struct StageArguments {
     /// Bytes the copy leaves free on its volume.
     #[arg(long, default_value_t = 0)]
     reserve: u64,
-    /// Convert the formats while copying. Refused: no qualified converter exists.
-    #[arg(long)]
-    convert: bool,
 }
 
 #[derive(Debug, Args)]
@@ -246,6 +246,8 @@ enum CommandError {
     Assessment(#[from] AssessmentError),
     #[error("the compiled support matrix is invalid: {0}")]
     Catalog(#[from] upgrade::matrix::MatrixError),
+    #[error(transparent)]
+    ReleaseVersion(#[from] semver::Error),
     #[error("cannot write the output: {0}")]
     Output(#[from] io::Error),
     #[error("cannot encode the output: {0}")]
@@ -300,7 +302,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
         Command::Status(arguments) => status(&deployment, arguments.json),
         Command::Resume => resume(&deployment).await,
         Command::Cancel => cancel(&deployment).await,
-        Command::Restart(arguments) => restart(&deployment, arguments).await,
+        Command::Restart(arguments) => restart(&deployment, *arguments).await,
         Command::Stage(arguments) => stage(&arguments),
         Command::Select(arguments) => select(&deployment, &arguments),
         Command::Restore(arguments) => restore(&deployment, &arguments).await,
@@ -420,11 +422,11 @@ async fn restart(
         .map(|plan| plan.generation.0);
     if arguments.cancel {
         let _: PlanGeneration = controller.cancel()?;
-        return coordinated_report(controller.run().await?);
+        return coordinated_report(controller.run().await?, &controller, true);
     }
     if arguments.resume {
         controller.resume()?;
-        return coordinated_report(controller.run().await?);
+        return coordinated_report(controller.run().await?, &controller, false);
     }
     if let Some(open) = open {
         return Err(CommandError::CoordinatedPlanOpen(open));
@@ -495,14 +497,10 @@ async fn restart(
     let _: PlanGeneration = controller.accept(assessment.digest, plan)?;
     let outcome = controller.run().await?;
     drop(rolling);
-    coordinated_report(outcome)
+    coordinated_report(outcome, &controller, false)
 }
 
 fn stage(arguments: &StageArguments) -> Result<ExitCode, CommandError> {
-    if arguments.convert {
-        print(CONVERSION_REFUSAL)?;
-        return Ok(ExitCode::from(REFUSED));
-    }
     let staged = staging::stage(
         &StagingRequest {
             source: arguments.source.clone(),
@@ -513,7 +511,7 @@ fn stage(arguments: &StageArguments) -> Result<ExitCode, CommandError> {
         |_| ControlFlow::Continue(()),
     )?;
     print(&format!(
-        "Staged {} into {}: {} entries, {} bytes, {} placement, manifest {} with digest {}. Nothing was converted.",
+        "Staged {} into {}: {} entries, {} bytes, {} placement, manifest {} with digest {}.",
         arguments.source.display(),
         staged.generation.display(),
         staged.manifest.entries.len(),
@@ -557,15 +555,21 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
         }
         let selection = state.as_ref().and_then(|state| state.selection.as_ref());
         let slot = NodeSlot(slot);
+        if let Some(selected) = selection
+            && let Err(error) =
+                selection::check_directories(&selected.slots, &deployment_directories(deployment))
+        {
+            print(&format!("{slot} stays stopped. {error}"))?;
+            return Ok(ExitCode::from(REFUSED));
+        }
         let launches = deployment.launches();
-        let launch = launches
-            .iter()
-            .find(|launch| launch.slot == slot)
-            .ok_or(selection::Contradiction::UnselectedSlot(slot))
-            .map_err(SelectionError::from)?;
+        let Some(launch) = launches.iter().find(|launch| launch.slot == slot) else {
+            let error = selection::Contradiction::UnselectedSlot(slot);
+            print(&format!("{slot} stays stopped. {error}"))?;
+            return Ok(ExitCode::from(REFUSED));
+        };
         let digest = digest_file(executable)?;
         let check = if let Some(selected) = selection {
-            check_directories(deployment, &selected.slots)?;
             let configuration = Supervisor::new(launches)?.configuration_digest(slot)?;
             selected.check_launch(slot, digest, configuration, &mut FileSelectors)
         } else {
@@ -574,22 +578,18 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
         };
         return match check {
             Ok(()) => {
-                print(&format!("Slot {slot} may start {}.", executable.display()))?;
+                print(&format!("{slot} may start {}.", executable.display()))?;
                 Ok(ExitCode::SUCCESS)
             }
             Err(error) => {
-                print(&format!("Slot {slot} stays stopped: {error}"))?;
+                print(&format!("{slot} stays stopped. {error}"))?;
                 Ok(ExitCode::from(REFUSED))
             }
         };
     }
     let (_rolling, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
     let (journal, _) = ControlJournal::<CoordinatedPlan>::open(&directory)?;
-    let directories: BTreeMap<NodeSlot, PathBuf> = deployment
-        .launches()
-        .into_iter()
-        .map(|launch| (launch.slot, launch.data_directory))
-        .collect();
+    let directories = deployment_directories(deployment);
     match selection::reconcile(
         journal.state().selection.as_ref(),
         &directories,
@@ -597,8 +597,9 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
     ) {
         Ok(reconciliation) => {
             print(&format!(
-                "Selectors rewritten: {:?}. Selectors already matching: {:?}.",
-                reconciliation.rewritten, reconciliation.matched
+                "Selectors rewritten for {}. Selectors already matching for {}.",
+                slot_list(&reconciliation.rewritten),
+                slot_list(&reconciliation.matched)
             ))?;
             Ok(ExitCode::SUCCESS)
         }
@@ -609,22 +610,23 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
     }
 }
 
-fn check_directories(
-    deployment: &Deployment,
-    slots: &BTreeMap<NodeSlot, selection::SlotSelection>,
-) -> Result<(), CommandError> {
-    if deployment.slots.len() != slots.len()
-        || deployment.slots.iter().any(|entry| {
-            slots
-                .get(&NodeSlot(entry.slot))
-                .is_none_or(|choice| choice.data_directory != entry.data_directory)
-        })
-    {
-        return Err(
-            RestartError::InvalidPlan("the recorded disks differ from the deployment").into(),
-        );
+fn slot_list(slots: &[NodeSlot]) -> String {
+    if slots.is_empty() {
+        return "no nodes".to_owned();
     }
-    Ok(())
+    slots
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn deployment_directories(deployment: &Deployment) -> BTreeMap<NodeSlot, PathBuf> {
+    deployment
+        .slots
+        .iter()
+        .map(|entry| (NodeSlot(entry.slot), entry.data_directory.clone()))
+        .collect()
 }
 
 async fn restore(
@@ -638,7 +640,7 @@ async fn restore(
     let mut controller = coordinated_controller(deployment)?;
     if arguments.resume {
         controller.resume()?;
-        return coordinated_report(controller.run().await?);
+        return coordinated_report(controller.run().await?, &controller, false);
     }
     let Some(backup) = &arguments.backup else {
         return Err(RestartError::InvalidPlan("restore requires a backup directory").into());
@@ -648,7 +650,8 @@ async fn restore(
         None => newest_recovery_record(backup)?,
     };
     let recovery = RecoveryRecord::load(&path)?;
-    check_directories(deployment, &recovery.slots)?;
+    selection::check_directories(&recovery.slots, &deployment_directories(deployment))
+        .map_err(SelectionError::from)?;
     let digest = recovery.backup.recovery_point;
     let plan = controller
         .executor_mut()
@@ -656,42 +659,96 @@ async fn restore(
     let _generation = controller.accept(digest, plan)?;
     let outcome = controller.run().await?;
     drop(rolling);
-    coordinated_report(outcome)
+    coordinated_report(outcome, &controller, false)
 }
 
 fn status(deployment: &Deployment, json: bool) -> Result<ExitCode, CommandError> {
-    let coordinated = ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?;
-    if let Some(plan) = coordinated.open_plan() {
-        if json {
-            print(&serde_json::to_string_pretty(plan)?)?;
-        } else {
-            print(&format!(
-                "Coordinated {} {} is {:?}.",
-                plan.plan.kind,
-                plan.generation,
-                plan.status()
-            ))?;
-            if let Some(reason) = &plan.recovery {
-                print(&reason.to_string())?;
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    let state = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
-    let Some(plan) = state.open_plan().or_else(|| state.latest_plan()) else {
-        print(if json {
-            "null"
-        } else {
-            "No plan was ever accepted."
-        })?;
-        return Ok(ExitCode::SUCCESS);
-    };
+    let rolls = ControlJournal::<RollingPlan>::inspect(&deployment.journal)?;
+    let restarts = ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?;
+    let rolling = rolls.open_plan().or_else(|| rolls.latest_plan());
+    let coordinated = restarts.open_plan().or_else(|| restarts.latest_plan());
     if json {
-        print(&serde_json::to_string_pretty(plan)?)?;
+        let value = match (rolling, coordinated) {
+            (None, None) => serde_json::Value::Null,
+            (Some(plan), None) => serde_json::to_value(plan)?,
+            (None, Some(plan)) => serde_json::to_value(plan)?,
+            (Some(roll), Some(restart)) => {
+                serde_json::json!({"rolling":roll,"coordinated":restart})
+            }
+        };
+        print(&serde_json::to_string_pretty(&value)?)?;
     } else {
-        print(&describe(plan))?;
+        if let Some(plan) = rolling {
+            print(&describe(plan))?;
+        }
+        if let Some(plan) = coordinated {
+            print(&describe_restart(plan))?;
+        }
+        if rolling.is_none() && coordinated.is_none() {
+            print("No plan was ever accepted.")?;
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn describe_restart(plan: &PlanState<CoordinatedPlan>) -> String {
+    let mut lines = vec![format!(
+        "Coordinated {} {} is {}.",
+        plan.plan.kind,
+        plan.generation,
+        plan.status()
+    )];
+    for step in &plan.steps {
+        let effect =
+            if let upgrade::journal::IntendedEffect::Coordinated(effect) = step.intent.effect {
+                effect.to_string()
+            } else {
+                format!("{} on {}", step.intent.effect, step.intent.target.slot)
+            };
+        let outcome = match &step.outcome {
+            None => "outcome unknown",
+            Some(upgrade::journal::StepOutcome::Coordinated(outcome)) => {
+                <&'static str>::from(outcome)
+            }
+            Some(outcome) => <&'static str>::from(outcome),
+        };
+        lines.push(format!("{} {effect} ({outcome}).", step.intent.step));
+    }
+    if let Some(recovery) = &plan.recovery {
+        lines.push(recovery.to_string());
+        lines.push(restart_guidance(plan, recovery.choice));
+    }
+    lines.join("\n")
+}
+
+fn restart_guidance(plan: &PlanState<CoordinatedPlan>, choice: RecoveryChoice) -> String {
+    if plan.plan.kind == CoordinatedKind::Restore {
+        return "Repair the cause, then run restore --resume.".to_owned();
+    }
+    match choice {
+        RecoveryChoice::ReconcileStopThenResume => {
+            "Confirm that the replica stopped safely, then run restart --resume.".to_owned()
+        }
+        RecoveryChoice::RepairForwardOrCoordinatedRestore => format!(
+            "Repair forward and run restart --resume, or run restore --backup {} --generation {}.",
+            plan.plan.backup.root.display(),
+            plan.generation.0
+        ),
+        RecoveryChoice::FixThenResumeOrCancel | RecoveryChoice::ClearBlockerThenResume => {
+            "Clear the blocker and run restart --resume, or run restart --cancel to return to the source.".to_owned()
+        }
+        RecoveryChoice::ReconcileSelectionThenResume => {
+            "Repair the selector conflict, run select, then run restart --resume.".to_owned()
+        }
+        RecoveryChoice::RestoreNodeThenResume
+        | RecoveryChoice::RemoveForeignProcessThenResume
+        | RecoveryChoice::ReattachDiskThenResume
+        | RecoveryChoice::RestoreExecutableThenResume
+        | RecoveryChoice::RestoreConnectivityThenResume
+        | RecoveryChoice::FixThenResume => {
+            "Repair the cause, then run restart --resume.".to_owned()
+        }
+    }
 }
 
 async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
@@ -702,7 +759,7 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         let (_lock, _report) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
         let mut controller = coordinated_controller(deployment)?;
         controller.resume()?;
-        return coordinated_report(controller.run().await?);
+        return coordinated_report(controller.run().await?, &controller, false);
     }
     let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
     let mut controller = controller(deployment, journal)?;
@@ -714,13 +771,17 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         .open_plan()
         .is_some()
     {
-        let Ok((_lock, _report)) = ControlJournal::<RollingPlan>::open(&deployment.journal) else {
-            print("A coordinated controller is active. Stop it and use restart --cancel.")?;
-            return Ok(ExitCode::from(REFUSED));
+        let (_lock, _report) = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
+            Ok(journal) => journal,
+            Err(JournalError::Locked(_)) => {
+                print("A coordinated controller is active. Stop it and use restart --cancel.")?;
+                return Ok(ExitCode::from(REFUSED));
+            }
+            Err(error) => return Err(error.into()),
         };
         let mut controller = coordinated_controller(deployment)?;
         let _generation = controller.cancel()?;
-        return coordinated_report(controller.run().await?);
+        return coordinated_report(controller.run().await?, &controller, true);
     }
     let journal = match ControlJournal::<RollingPlan>::open(&deployment.journal) {
         Ok((journal, _)) => journal,
@@ -834,7 +895,8 @@ fn coordinated_controller(
             )
             .into());
         }
-        check_directories(deployment, &recovery.slots)?;
+        selection::check_directories(&recovery.slots, &deployment_directories(deployment))
+            .map_err(SelectionError::from)?;
     }
     let policy = RollingPolicy::from(deployment.policy);
     let executor = LocalRestartExecutor::new(RestartSettings {
@@ -929,7 +991,11 @@ fn newest_recovery_record(backup: &Path) -> Result<PathBuf, CommandError> {
     Ok(recovery_record_path(backup, PlanGeneration(newest)))
 }
 
-fn coordinated_report(outcome: RunOutcome) -> Result<ExitCode, CommandError> {
+fn coordinated_report(
+    outcome: RunOutcome,
+    controller: &CoordinatedRestart<LocalRestartExecutor>,
+    cancelling: bool,
+) -> Result<ExitCode, CommandError> {
     match outcome {
         RunOutcome::Completed(report) => {
             print(&format!(
@@ -959,9 +1025,12 @@ fn coordinated_report(outcome: RunOutcome) -> Result<ExitCode, CommandError> {
                 }
                 for partition in &report.verified.ledger.partitions {
                     print(&format!(
-                        "{} restored through offset {:?}.",
+                        "{} restored {}.",
                         partition.canary,
-                        partition.entries.last().map(|entry| entry.offset)
+                        partition.entries.last().map_or_else(
+                            || "empty".to_owned(),
+                            |entry| format!("through offset {}", entry.offset)
+                        )
                     ))?;
                 }
                 if let Some(paths) = &report.restored {
@@ -991,10 +1060,23 @@ fn coordinated_report(outcome: RunOutcome) -> Result<ExitCode, CommandError> {
             print(&format!(
                 "Coordinated plan {generation} was cancelled. Every slot it stopped runs the source build on its own disk."
             ))?;
-            Ok(ExitCode::SUCCESS)
+            if let Some(plan) = controller.journal().state().latest_plan() {
+                let backup = plan.plan.backup.root.join(format!("g{}", generation.0));
+                if backup.try_exists()? {
+                    print(&format!("The backup was retained at {}.", backup.display()))?;
+                }
+            }
+            Ok(if cancelling {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(REFUSED)
+            })
         }
         RunOutcome::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;
+            if let Some(plan) = controller.journal().state().open_plan() {
+                print(&restart_guidance(plan, recovery.choice))?;
+            }
             Ok(ExitCode::from(HALTED))
         }
     }
@@ -1065,6 +1147,12 @@ mod restart_tests {
     use super::*;
     use tempfile::tempdir;
     #[test]
+    fn given_selector_results_when_formatting_should_show_nodes_without_debug_wrappers() {
+        assert_eq!(slot_list(&[]), "no nodes");
+        assert_eq!(slot_list(&[NodeSlot(1), NodeSlot(7)]), "node 1, node 7");
+    }
+
+    #[test]
     fn given_a_selector_or_restart_when_arguments_conflict_should_refuse_before_opening_a_journal()
     {
         let parse = |args: &[&str]| {
@@ -1079,6 +1167,17 @@ mod restart_tests {
         assert!(parse(&["restart", "--resume", "--target", "server"]).is_err());
         assert!(parse(&["restart", "--cancel", "--backup", "dir"]).is_err());
         assert!(parse(&["restart", "--resume"]).is_ok());
+        assert!(
+            parse(&[
+                "stage",
+                "--source",
+                "original",
+                "--into",
+                "copy",
+                "--convert"
+            ])
+            .is_err()
+        );
         assert!(parse(&["restore", "--resume", "--backup", "dir"]).is_err());
         assert!(parse(&["restore", "--resume"]).is_ok());
     }

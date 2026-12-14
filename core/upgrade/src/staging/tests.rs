@@ -21,8 +21,7 @@ use tempfile::TempDir;
 const SHARED_MEMORY: &str = "/dev/shm";
 
 #[test]
-fn given_a_stopped_tree_when_staging_should_publish_a_byte_copy_with_links_and_an_empty_transformation()
- {
+fn given_a_stopped_tree_when_staging_should_publish_a_byte_copy_with_links() {
     let root = TempDir::new().expect("root");
     let source = data_tree(root.path());
     let before = snapshot(&source);
@@ -35,16 +34,6 @@ fn given_a_stopped_tree_when_staging_should_publish_a_byte_copy_with_links_and_a
     .expect("stage");
 
     assert_eq!(staged.manifest.placement, Placement::Local);
-    assert_eq!(
-        staged.manifest.transformation,
-        Transformation {
-            converter: None,
-            preserved: u64::try_from(staged.manifest.entries.len()).expect("small"),
-            rewritten: Vec::new(),
-            reconstructed: Vec::new(),
-            refused: Vec::new(),
-        }
-    );
     assert_eq!(
         snapshot(&generation),
         before,
@@ -347,17 +336,6 @@ fn given_two_volumes_when_staging_across_them_should_record_the_placement() {
     assert_eq!(snapshot(&across), snapshot(&source));
 }
 
-#[test]
-fn given_no_qualified_converter_when_asked_to_convert_should_name_the_reason() {
-    let refused = StagingError::ConversionUnavailable;
-
-    assert!(
-        refused
-            .to_string()
-            .contains("demonstrated incompatible artifact")
-    );
-}
-
 fn request(source: &Path, generation: &Path) -> StagingRequest {
     StagingRequest {
         source: source.to_path_buf(),
@@ -475,4 +453,45 @@ fn given_a_verified_backup_when_making_a_rehearsal_copy_should_keep_the_layout_w
     verify_tree(&target, &staged.manifest).unwrap();
     assert!(!Paths::of(&target).plan.exists());
     assert!(!Paths::of(&target).progress.exists());
+}
+
+#[test]
+fn given_a_link_traversed_before_parent_when_staging_should_refuse_an_escape() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    symlink(".", source.join("b")).unwrap();
+    symlink("b/..", source.join("a")).unwrap();
+    assert!(matches!(
+        backup_bytes(&source),
+        Err(StagingError::SymlinkOutside { .. })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_an_unsupported_attribute_when_scanning_should_name_it() {
+    let root = TempDir::new().unwrap();
+    match rustix::fs::lsetxattr(
+        root.path(),
+        "user.iggy-test",
+        b"data",
+        rustix::fs::XattrFlags::empty(),
+    ) {
+        Err(rustix::io::Errno::NOTSUP) => return,
+        result => result.unwrap(),
+    }
+    let failure = backup_bytes(root.path()).unwrap_err().to_string();
+    assert!(failure.contains("user.iggy-test"), "{failure}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_selinux_when_checking_attributes_should_allow_only_the_host_label() {
+    let path = Path::new("backup");
+    check_attributes(path, b"security.selinux\0").unwrap();
+    let failure =
+        check_attributes(path, b"security.selinux\0system.posix_acl_default\0").unwrap_err();
+    assert!(
+        matches!(failure, StagingError::UnsupportedAttribute { name, .. } if name=="system.posix_acl_default")
+    );
 }

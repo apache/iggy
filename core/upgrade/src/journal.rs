@@ -19,8 +19,6 @@ use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
-use crate::restart::{CoordinatedEffect, CoordinatedOutcome};
-use crate::selection::Selection;
 use crate::supervisor::ProcessIdentity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -46,10 +44,68 @@ const DIGEST_BYTES: usize = 32;
 const FRAME_HEADER_BYTES: usize = LENGTH_BYTES + DIGEST_BYTES;
 
 /// What a plan record carries: the immutable inputs of one plan kind.
-pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {}
+pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug {
+    /// Steps beyond the process and maintenance actions.
+    type Effect: PlanEffect;
+    /// The durable disk choice, when the plan supports selection.
+    type Selection: PlanSelection;
+}
 
-impl<T> PlanPayload for T where T: Serialize + DeserializeOwned + Clone + PartialEq + Eq + fmt::Debug
-{}
+/// The extra steps a plan can journal and their valid outcomes.
+pub trait PlanEffect: Serialize + DeserializeOwned + Copy + Eq + fmt::Debug {
+    /// What the executor records when this action completes.
+    type Outcome: Serialize + DeserializeOwned + Clone + Eq + fmt::Debug;
+    /// Whether cancellation prevents dispatch.
+    fn disruptive(self) -> bool;
+    /// Whether the recorded outcome can complete this action.
+    fn accepts(self, outcome: &Self::Outcome) -> bool;
+}
+
+/// The plan and monotonic epoch of a disk selection.
+pub trait PlanSelection: Serialize + DeserializeOwned + Clone + Eq + fmt::Debug {
+    /// Owning plan and selection epoch.
+    fn version(&self) -> (PlanGeneration, u64);
+}
+
+/// Uninhabited for plans without extra steps or disk selections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Absent(std::convert::Infallible);
+
+impl Serialize for Absent {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        match self.0 {}
+    }
+}
+
+impl<'de> Deserialize<'de> for Absent {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "the journal does not support this plan extension",
+        ))
+    }
+}
+
+impl PlanEffect for Absent {
+    type Outcome = Self;
+    fn disruptive(self) -> bool {
+        match self.0 {}
+    }
+    fn accepts(self, _: &Self) -> bool {
+        match self.0 {}
+    }
+}
+
+impl PlanSelection for Absent {
+    fn version(&self) -> (PlanGeneration, u64) {
+        match self.0 {}
+    }
+}
+
+#[cfg(test)]
+impl PlanPayload for String {
+    type Effect = Absent;
+    type Selection = Absent;
+}
 
 /// The term of the executor that owns the journal. Every open raises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -65,8 +121,8 @@ pub struct RecordSequence(pub u64);
 
 /// One durable record: its position, the owner term that wrote it and what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound = "P: PlanPayload")]
-pub struct JournalRecord<P> {
+#[serde(bound = "")]
+pub struct JournalRecord<P: PlanPayload> {
     /// Format of this journal record.
     pub format: u32,
     /// The position of the record.
@@ -80,9 +136,9 @@ pub struct JournalRecord<P> {
 /// What one record says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 // Externally tagged: an internal tag buffers the record, and that buffer cannot carry u128 or integer map keys.
-#[serde(rename_all = "snake_case", bound = "P: PlanPayload")]
+#[serde(rename_all = "snake_case", bound = "")]
 #[strum(serialize_all = "snake_case")]
-pub enum JournalEntry<P> {
+pub enum JournalEntry<P: PlanPayload> {
     /// An executor took ownership with the next term.
     OwnerClaimed {
         /// The operating system process of the executor.
@@ -98,7 +154,7 @@ pub enum JournalEntry<P> {
         plan: P,
     },
     /// The intent of a step, written and synchronized before its effect.
-    StepIntended(StepIntent),
+    StepIntended(StepIntent<P::Effect>),
     /// The observed result of the outstanding step.
     StepFinished {
         /// The plan generation.
@@ -106,7 +162,7 @@ pub enum JournalEntry<P> {
         /// The step the result belongs to.
         step: StepNumber,
         /// What was observed.
-        outcome: StepOutcome,
+        outcome: StepOutcome<P::Effect>,
     },
     /// The operator asked to stop dispatching new disruptions.
     CancelRequested {
@@ -140,7 +196,7 @@ pub enum JournalEntry<P> {
         /// The plan generation.
         generation: PlanGeneration,
         /// The choice.
-        selection: Selection,
+        selection: P::Selection,
     },
     /// An operator assessment produced this digest of its inputs.
     Assessed {
@@ -151,7 +207,7 @@ pub enum JournalEntry<P> {
 
 /// The intent of one step, persisted before its effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepIntent {
+pub struct StepIntent<E = Absent> {
     /// The plan generation.
     pub generation: PlanGeneration,
     /// The step number, one above the previous step.
@@ -163,7 +219,7 @@ pub struct StepIntent {
     /// The slot, disk and boot the step acts on.
     pub target: StepTarget,
     /// The effect the step intends.
-    pub effect: IntendedEffect,
+    pub effect: IntendedEffect<E>,
 }
 
 /// The state a step was planned against. A changed state withholds the effect.
@@ -199,7 +255,7 @@ pub struct StepTarget {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
-pub enum IntendedEffect {
+pub enum IntendedEffect<E = Absent> {
     /// Open a maintenance window on the slot.
     OpenMaintenance,
     /// Stop the named boot gracefully.
@@ -214,14 +270,15 @@ pub enum IntendedEffect {
     /// Close the maintenance window with its own request.
     CloseMaintenance,
     /// A step of a coordinated restart or restore.
-    Coordinated(CoordinatedEffect),
+    Coordinated(E),
 }
 
 /// What a step observed once its effect ran or was withheld.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
-pub enum StepOutcome {
+#[serde(bound = "")]
+pub enum StepOutcome<E: PlanEffect = Absent> {
     /// The server opened the window.
     MaintenanceOpened {
         /// The maintenance operation.
@@ -265,7 +322,7 @@ pub enum StepOutcome {
         detail: String,
     },
     /// What a coordinated step produced.
-    Coordinated(CoordinatedOutcome),
+    Coordinated(E::Outcome),
 }
 
 /// Why a step's effect did not happen.
@@ -382,8 +439,8 @@ pub enum RecoveryChoice {
 
 /// Every plan the journal keeps and what each one did, folded from the records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound = "P: PlanPayload")]
-pub struct JournalState<P> {
+#[serde(bound = "")]
+pub struct JournalState<P: PlanPayload> {
     /// The current owner term.
     pub term: OwnerTerm,
     /// The process of the current owner.
@@ -398,7 +455,7 @@ pub struct JournalState<P> {
     pub ended_boots: BTreeSet<(NodeSlot, BootIdentity)>,
     /// The newest selection of disks and build, kept across compaction.
     #[serde(default)]
-    pub selection: Option<Selection>,
+    pub selection: Option<P::Selection>,
     /// The digest of the newest recorded operator assessment.
     #[serde(default)]
     pub assessment: Option<Digest>,
@@ -406,8 +463,8 @@ pub struct JournalState<P> {
 
 /// One plan and its steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound = "P: PlanPayload")]
-pub struct PlanState<P> {
+#[serde(bound = "")]
+pub struct PlanState<P: PlanPayload> {
     /// The generation.
     pub generation: PlanGeneration,
     /// The digest of the assessment inputs.
@@ -415,7 +472,7 @@ pub struct PlanState<P> {
     /// The plan.
     pub plan: P,
     /// The steps in order.
-    pub steps: Vec<StepState>,
+    pub steps: Vec<StepState<P::Effect>>,
     /// Whether the operator asked to stop dispatching.
     pub cancel_requested: bool,
     /// The halt that waits for the operator.
@@ -426,11 +483,12 @@ pub struct PlanState<P> {
 
 /// One step: its intent and, once observed, its outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepState {
+#[serde(bound = "")]
+pub struct StepState<E: PlanEffect = Absent> {
     /// The intent.
-    pub intent: StepIntent,
+    pub intent: StepIntent<E>,
     /// The outcome, `None` while the effect may still be in flight.
-    pub outcome: Option<StepOutcome>,
+    pub outcome: Option<StepOutcome<E>>,
 }
 
 /// How a plan ended.
@@ -635,7 +693,7 @@ pub enum Conflict {
 
 /// The single exclusively locked control journal of one deployment.
 #[derive(Debug)]
-pub struct ControlJournal<P> {
+pub struct ControlJournal<P: PlanPayload> {
     directory: PathBuf,
     lock: File,
     records_index: u64,
@@ -643,7 +701,7 @@ pub struct ControlJournal<P> {
     state: JournalState<P>,
 }
 
-impl<P> Drop for ControlJournal<P> {
+impl<P: PlanPayload> Drop for ControlJournal<P> {
     fn drop(&mut self) {
         // A concurrent fork can retain the same open file description until exec.
         if let Err(error) = self.lock.unlock() {
@@ -861,7 +919,9 @@ impl<P: PlanPayload> ControlJournal<P> {
         if halted.recovery.is_none() {
             return Err(Conflict::NoRecovery(old.0).into());
         }
-        halted.terminal = Some(Terminal::Cancelled);
+        // A restore supersedes the halted plan without applying a cancellation.
+        next.plans.retain(|previous| previous.generation != old);
+        next.min_accepted_generation = generation;
         next.accept(generation, digest, plan)?;
         self.publish_checkpoint(next.pruned())?;
         Ok(generation)
@@ -1059,17 +1119,21 @@ impl<P: PlanPayload> JournalState<P> {
                 selection,
             } => {
                 let _: &mut PlanState<P> = self.open_plan_mut(*generation)?;
-                if selection.plan != *generation {
+                let (owner, epoch) = selection.version();
+                if owner != *generation {
                     return Err(Conflict::SelectionPlan {
                         generation: generation.0,
-                        found: selection.plan.0,
+                        found: owner.0,
                     });
                 }
-                let current = self.selection.as_ref().map_or(0, |current| current.epoch.0);
-                if selection.epoch.0 <= current {
+                let current = self
+                    .selection
+                    .as_ref()
+                    .map_or(0, |current| current.version().1);
+                if epoch <= current {
                     return Err(Conflict::SelectionEpoch {
                         current,
-                        found: selection.epoch.0,
+                        found: epoch,
                     });
                 }
                 self.selection = Some(selection.clone());
@@ -1165,7 +1229,7 @@ impl<P: PlanPayload> PlanState<P> {
 
     /// The step whose outcome is still unknown.
     #[must_use]
-    pub fn outstanding(&self) -> Option<&StepIntent> {
+    pub fn outstanding(&self) -> Option<&StepIntent<P::Effect>> {
         self.steps
             .last()
             .filter(|step| step.outcome.is_none())
@@ -1184,7 +1248,7 @@ impl<P: PlanPayload> PlanState<P> {
 
     fn intend(
         &mut self,
-        intent: &StepIntent,
+        intent: &StepIntent<P::Effect>,
         ended: &BTreeSet<(NodeSlot, BootIdentity)>,
     ) -> Result<(), Conflict> {
         if self.recovery.is_some() {
@@ -1209,7 +1273,7 @@ impl<P: PlanPayload> PlanState<P> {
         }
         let disruptive = match intent.effect {
             IntendedEffect::OpenMaintenance | IntendedEffect::StopProcess => true,
-            IntendedEffect::Coordinated(effect) => effect.is_disruptive(),
+            IntendedEffect::Coordinated(effect) => effect.disruptive(),
             IntendedEffect::StartProcess { .. }
             | IntendedEffect::AwaitRejoin
             | IntendedEffect::CloseMaintenance => false,
@@ -1237,7 +1301,7 @@ impl<P: PlanPayload> PlanState<P> {
     fn finish(
         &mut self,
         step: StepNumber,
-        outcome: &StepOutcome,
+        outcome: &StepOutcome<P::Effect>,
     ) -> Result<Option<(NodeSlot, BootIdentity)>, Conflict> {
         let last = self
             .steps
@@ -1277,12 +1341,12 @@ impl<P: PlanPayload> PlanState<P> {
     }
 }
 
-impl StepOutcome {
+impl<E: PlanEffect> StepOutcome<E> {
     /// Whether this outcome can be the result of `effect`.
     #[must_use]
-    pub const fn answers(&self, effect: IntendedEffect) -> bool {
+    pub fn answers(&self, effect: IntendedEffect<E>) -> bool {
         if let (Self::Coordinated(outcome), IntendedEffect::Coordinated(effect)) = (self, effect) {
-            return outcome.answers(effect);
+            return effect.accepts(outcome);
         }
         matches!(
             (self, effect),
@@ -1324,14 +1388,14 @@ impl fmt::Display for RecoveryRequired {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(bound = "P: PlanPayload")]
-struct Checkpoint<P> {
+#[serde(bound = "")]
+struct Checkpoint<P: PlanPayload> {
     format: u32,
     records: u64,
     state: JournalState<P>,
 }
 
-struct Loaded<P> {
+struct Loaded<P: PlanPayload> {
     state: JournalState<P>,
     records_index: u64,
     valid_bytes: u64,

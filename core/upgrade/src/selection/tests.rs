@@ -165,6 +165,15 @@ fn given_a_changed_deployment_when_reconciling_should_refuse_before_writing() {
         .expect("slot")
         .push("other");
     let mut io = FaultyIo::healthy();
+    assert_eq!(
+        check_directories(&selection.slots, &directories),
+        Err(Contradiction::DeploymentChanged)
+    );
+    assert_eq!(
+        check_directories(&selection.slots, &BTreeMap::new()),
+        Err(Contradiction::DeploymentChanged)
+    );
+    assert!(check_directories(&selection.slots, &fixture.directories()).is_ok());
     assert!(reconcile(Some(&selection), &directories, &mut io).is_err());
     assert_eq!(io.mutations, Vec::<String>::new());
 }
@@ -507,4 +516,121 @@ fn given_a_changed_launch_when_authorizing_a_start_should_refuse_configuration_d
             &mut FileSelectors,
         )
         .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+mod completed_roll {
+    use super::*;
+    use crate::catalog::candidate_identity;
+    use crate::cluster_control::RequestKey;
+    use crate::ids::BootIdentity;
+    use crate::journal::{
+        ControlJournal, ExpectedPrior, IntendedEffect, JournalEntry, StepIntent, StepNumber,
+        StepOutcome, StepTarget,
+    };
+    use crate::restart::CoordinatedPlan;
+    use crate::rolling::RollingPlan;
+    use crate::supervisor::{
+        KernelBoot, ProcessId, ProcessIdentity, SelectedExecutable, SlotLaunch, StartTicks,
+        Supervisor,
+    };
+
+    #[test]
+    fn given_a_completed_roll_when_a_process_exited_before_selection_should_recover_from_started_entries()
+     {
+        let fixture = Fixture::new();
+        let selection = fixture.selection(1, Digest::of(b"old"));
+        let path = fixture.root.path().join("coordinated");
+        let (mut owner, _) = ControlJournal::<CoordinatedPlan>::open(&path).unwrap();
+        let mut state = owner.state().clone();
+        state.selection = Some(selection.clone());
+        owner.publish_checkpoint(state).unwrap();
+
+        let build = Digest::of(b"selected");
+        let identity = candidate_identity().unwrap();
+        let executable = fixture.root.path().join("server");
+        let launch = |slot| SlotLaunch {
+            slot,
+            executable: executable.clone(),
+            data_directory: fixture.directory(slot),
+            configuration: None,
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+            working_directory: fixture.directory(slot),
+            log_file: fixture.root.path().join("log"),
+        };
+        let supervisor = Supervisor::new(slots().into_iter().map(launch)).unwrap();
+        let roll = RollingPlan {
+            source: identity.key.clone(),
+            target: SelectedExecutable {
+                path: executable,
+                digest: build,
+                identity,
+            },
+            order: slots(),
+            voters: slots().into_iter().collect(),
+            disks: selection
+                .slots
+                .iter()
+                .map(|(slot, choice)| (*slot, choice.root.disk))
+                .collect(),
+            processes: BTreeMap::new(),
+        };
+        let (mut journal, _) = ControlJournal::open(&fixture.root.path().join("rolling")).unwrap();
+        let generation = journal.accept_plan(Digest::of(b"plan"), roll).unwrap();
+        for slot in slots() {
+            let step = StepNumber(u64::from(slot.0) + 1);
+            let process = ProcessIdentity {
+                slot,
+                pid: ProcessId(u32::from(slot.0) + 1),
+                start: StartTicks(1),
+                kernel_boot: KernelBoot(1),
+                boot: BootIdentity(u128::from(step.0)),
+                executable: build,
+                configuration: Digest::of(b"new"),
+            };
+            let _intent = journal
+                .append(JournalEntry::StepIntended(StepIntent {
+                    generation,
+                    step,
+                    request: RequestKey(u128::from(step.0)),
+                    expected: ExpectedPrior::default(),
+                    target: StepTarget {
+                        slot,
+                        disk: selection.slots[&slot].root.disk,
+                        boot: None,
+                    },
+                    effect: IntendedEffect::StartProcess { executable: build },
+                }))
+                .unwrap();
+            let _result = journal
+                .append(JournalEntry::StepFinished {
+                    generation,
+                    step,
+                    outcome: StepOutcome::Started {
+                        process,
+                        reconciled: false,
+                    },
+                })
+                .unwrap();
+        }
+        let _done = journal
+            .append(JournalEntry::PlanCompleted { generation })
+            .unwrap();
+        let finished = journal.state().latest_plan().unwrap();
+        owner.record_roll(finished, &supervisor).unwrap();
+        owner.record_roll(finished, &supervisor).unwrap();
+        drop(owner);
+
+        let selected = ControlJournal::<CoordinatedPlan>::inspect(&path)
+            .unwrap()
+            .selection
+            .unwrap();
+        assert_eq!(selected.epoch, SelectionEpoch(2));
+        for slot in slots() {
+            selected
+                .check_launch(slot, build, Digest::of(b"new"), &mut FileSelectors)
+                .unwrap();
+        }
+    }
 }

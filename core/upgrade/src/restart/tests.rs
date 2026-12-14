@@ -51,20 +51,15 @@ fn given_an_installed_restore_when_retrying_should_finish_the_directory_update()
         .expect("stage")
     };
     let record = copy(&source, &backup);
-    let late_occupant = local::swap_in(
-        &backup,
-        record.digest,
-        &target,
-        PlanGeneration(1),
-        0,
-        || {
+    let late_occupant = local::stage_swap(&backup, record.digest, &target, PlanGeneration(1), 0)
+        .expect("stage restore")
+        .install(|| {
             assert!(staged.exists(), "the occupant check must follow staging");
             Err(ExecutorError::Refused {
                 kind: ExecutorRefusal::VolumeHeld,
                 detail: "new occupant".to_owned(),
             })
-        },
-    );
+        });
     assert!(
         matches!(
             late_occupant,
@@ -81,15 +76,10 @@ fn given_an_installed_restore_when_retrying_should_finish_the_directory_update()
     fs::create_dir(&kept).expect("old data");
     fs::rename(staged, &target).expect("installed");
     assert!(pending.manifest_path.exists());
-    let actual = local::swap_in(
-        &backup,
-        record.digest,
-        &target,
-        PlanGeneration(1),
-        0,
-        || Ok(()),
-    )
-    .expect("resume");
+    let actual = local::stage_swap(&backup, record.digest, &target, PlanGeneration(1), 0)
+        .expect("stage restore")
+        .install(|| Ok(()))
+        .expect("resume");
     assert_eq!(actual, kept);
     assert!(!pending.manifest_path.exists());
     assert_eq!(

@@ -151,11 +151,32 @@ pub struct CoordinatedPlan {
     pub recovery: Option<RecoveryRecord>,
 }
 
+impl crate::journal::PlanPayload for CoordinatedPlan {
+    type Effect = CoordinatedEffect;
+    type Selection = Selection;
+}
+
+impl crate::journal::PlanEffect for CoordinatedEffect {
+    type Outcome = CoordinatedOutcome;
+    fn disruptive(self) -> bool {
+        self.is_disruptive()
+    }
+    fn accepts(self, outcome: &CoordinatedOutcome) -> bool {
+        outcome.answers(self)
+    }
+}
+
+impl crate::journal::PlanSelection for Selection {
+    fn version(&self) -> (PlanGeneration, u64) {
+        (self.plan, self.epoch.0)
+    }
+}
+
 impl ControlJournal<CoordinatedPlan> {
     /// Advance the selected executable after a completed roll on the same disks.
     ///
     /// # Errors
-    /// Refuses a conflicting plan, a changed disk or a process the roll did not start.
+    /// Refuses a conflicting plan, a changed disk or a missing start record.
     pub fn record_roll(
         &mut self,
         roll: &PlanState<crate::rolling::RollingPlan>,
@@ -190,14 +211,18 @@ impl ControlJournal<CoordinatedPlan> {
                 .ok_or(RestartError::InvalidPlan(
                     "missing a started process in the completed roll",
                 ))?;
-            if launch.data_directory != choice.data_directory
+            let directory =
+                fs::canonicalize(&choice.data_directory).map_err(|source| RestartError::Io {
+                    path: choice.data_directory.clone(),
+                    source,
+                })?;
+            if launch.data_directory != directory
                 || roll.plan.disks.get(slot) != Some(&choice.root.disk)
                 || started.executable != roll.plan.target.digest
-                || supervisor.occupants(*slot)?.as_slice() != [started]
                 || crate::selection::read_root_identity(&choice.data_directory)? != choice.root
             {
                 return Err(RestartError::InvalidPlan(
-                    "the roll no longer describes the selected disks and processes",
+                    "restore the selected disks and deployment paths, then run resume",
                 ));
             }
             choice.configuration = started.configuration;
@@ -472,6 +497,14 @@ pub enum RestartError {
     /// The plan is malformed.
     #[error("the plan is invalid: {0}")]
     InvalidPlan(&'static str),
+    /// The backup refers to a different directory.
+    #[error("the backup records {recorded}, but the restore path resolves to {resolved}")]
+    RestorePathChanged {
+        /// The original source.
+        recorded: PathBuf,
+        /// The directory resolved at restore time.
+        resolved: PathBuf,
+    },
     /// No fresh request identity could be drawn.
     #[error("cannot draw a request identity: {0}")]
     Request(#[from] ControlError),
@@ -592,7 +625,7 @@ enum Action {
     Step {
         slot: NodeSlot,
         boot: Option<ProcessIdentity>,
-        effect: IntendedEffect,
+        effect: IntendedEffect<CoordinatedEffect>,
     },
     Reassess(Digest),
     Halt(RecoveryRequired),
@@ -1038,7 +1071,11 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         observation.recovery_point = Some(RecoveryPoint {
             label: label.to_string(),
             metadata: rehearsal.metadata,
-            slots: backup.slots.keys().copied().collect(),
+            lifetime: observation.lifetime,
+            disks: slots
+                .iter()
+                .map(|(slot, planned)| (*slot, planned.root.disk))
+                .collect(),
         });
         let assessment = assess(&self.matrix, &inputs.request, &observation, &inputs.control)?;
         if !assessment.is_executable() {
@@ -1058,7 +1095,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     async fn settle(
         &mut self,
         plan: &PlanState<CoordinatedPlan>,
-        intent: &StepIntent,
+        intent: &StepIntent<CoordinatedEffect>,
     ) -> Result<(), RestartError> {
         let slot = intent.target.slot;
         let coordinated = &plan.plan;
@@ -1127,7 +1164,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
     async fn settle_stop(
         &mut self,
         process: &ProcessIdentity,
-    ) -> Result<StepOutcome, RecoveryRequired> {
+    ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
         let slot = process.slot;
         let occupants = self
             .executor
@@ -1181,7 +1218,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         build: &PinnedBuild,
         selection: &Selection,
         forward: bool,
-    ) -> Result<StepOutcome, RecoveryRequired> {
+    ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
         let failed = |detail: String| RecoveryRequired {
             slot: Some(slot),
             cause: RecoveryCause::TargetStartFailed,
@@ -1241,7 +1278,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         slot: NodeSlot,
         effect: CoordinatedEffect,
-    ) -> Result<StepOutcome, RecoveryRequired> {
+    ) -> Result<StepOutcome<CoordinatedEffect>, RecoveryRequired> {
         let coordinated = &plan.plan;
         let generation = plan.generation;
         let progress = Progress::of(plan);
@@ -1456,7 +1493,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         plan: &PlanState<CoordinatedPlan>,
         slot: NodeSlot,
         boot: Option<&ProcessIdentity>,
-        effect: IntendedEffect,
+        effect: IntendedEffect<CoordinatedEffect>,
     ) -> Result<(), RestartError> {
         let disk = plan
             .plan
