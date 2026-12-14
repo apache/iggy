@@ -128,7 +128,7 @@ struct StopScan {
 struct StopKey {
     static_roster: u32,
     planned: u32,
-    revisions: (u64, u64, u64, u64),
+    revisions: (u64, u64, u64),
     removals: u64,
     ready_nodes: u32,
     available: u32,
@@ -354,7 +354,6 @@ fn groups_blocker(
         static_roster,
         planned,
         revisions: (
-            inner.revision,
             inner.namespace_revision,
             inner.cluster.revision,
             inner.placement_index.layout_revision,
