@@ -181,6 +181,10 @@ export const isValidCompressionAlgorithm = (ca: number): ca is CompressionAlgori
 export const compressionAlgorithmName = (ca: CompressionAlgorithm): string =>
   ca === CompressionAlgorithm.Gzip ? 'gzip' : 'none';
 
+// id (u32), created_at (u64), partitions_count (u32), size_bytes (u64),
+// messages_count (u64), name length (u8)
+const TOPIC_FIXED_SIZE = 33;
+
 /**
  * Deserializes a topic header from a buffer.
  * Layout: 33 fixed bytes, name, then two length-prefixed options blocks
@@ -189,18 +193,30 @@ export const compressionAlgorithmName = (ca: CompressionAlgorithm): string =>
  * @param p - Buffer containing serialized topic data
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized topic data
+ * @throws DeserializeError if the buffer ends inside the fixed part or the name
  */
 export const deserializeBaseTopic = (p: Buffer, pos = 0): BaseTopicSerialized => {
   const start = pos;
+
+  // deserializeTopic owns the empty-buffer message; this is the inner decoder a
+  // loop calls, so a short buffer is only ever a truncated reply.
+  const remaining = p.length - pos;
+  if (remaining < TOPIC_FIXED_SIZE)
+    deserializeError('topic', pos, p.length, TOPIC_FIXED_SIZE);
+
+  const nameLength = p.readUInt8(pos + 32);
+  const named = TOPIC_FIXED_SIZE + nameLength;
+  if (remaining < named)
+    deserializeError('topic', pos, p.length, named, { nameLength });
+
   const id = p.readUInt32LE(pos);
   const createdAt = toDate(p.readBigUint64LE(pos + 4));
   const partitionsCount = p.readUInt32LE(pos + 12);
   const sizeBytes = p.readBigUInt64LE(pos + 16);
   const messagesCount = p.readBigUInt64LE(pos + 24);
 
-  const nameLength = p.readUInt8(pos + 32);
-  const name = p.subarray(pos + 33, pos + 33 + nameLength).toString();
-  pos += 33 + nameLength;
+  const name = p.subarray(pos + TOPIC_FIXED_SIZE, pos + named).toString();
+  pos += named;
 
   const explicit = deserializePrefixedOptions(p, pos);
   pos += explicit.bytesRead;
