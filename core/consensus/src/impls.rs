@@ -1431,6 +1431,8 @@ struct CommitAnnouncements {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ReplicaCommitProgress {
+    /// The latest heartbeat send tick and whether its reply confirmed a usable copy.
+    service_reply: Option<(u64, bool)>,
     /// Highest op the replica acknowledged in this view.
     acked: u64,
     /// Highest commit point sent to the replica in this view.
@@ -1442,6 +1444,21 @@ struct ReplicaCommitProgress {
 }
 
 impl ReplicaCommitProgress {
+    fn record_service_reply(&mut self, sent: u64, serving: bool) {
+        // A delayed reply cannot revive a copy that has since been fenced or disconnected.
+        if self
+            .service_reply
+            .is_none_or(|(last, _)| sent > last || (sent == last && !serving))
+        {
+            self.service_reply = Some((sent, serving));
+        }
+    }
+
+    fn recently_serving(self, now: u64, window: u64) -> bool {
+        self.service_reply
+            .is_some_and(|(sent, serving)| serving && sent.saturating_add(window) > now)
+    }
+
     /// Whether the replica acked an op up to `eager` that no `Commit` sent to
     /// it covers.
     fn owes(self, eager: u64) -> bool {

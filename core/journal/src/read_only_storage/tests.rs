@@ -343,3 +343,72 @@ fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
     header.checksum = header.identity_checksum();
     Message::try_from(buffer).expect("prepare")
 }
+
+#[compio::test]
+async fn given_disk_links_when_an_overlay_truncates_and_rewrites_should_share_one_inode() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("log");
+    let other = root.path().join("alias");
+    std::fs::write(&path, b"0123456789").unwrap();
+    std::fs::hard_link(&path, &other).unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    let linked = storage.open(&other, OpenMode::Read).await.unwrap();
+    let mut file = storage.open(&path, OpenMode::Create).await.unwrap();
+    assert_eq!(linked.length().await.unwrap(), 0);
+    file.write(0, b"abcdefghij".to_vec()).await.unwrap();
+    file.write(2, b"XYZ".to_vec()).await.unwrap();
+    file.write(4, b"5678".to_vec()).await.unwrap();
+    assert_eq!(linked.read(1, 8).await.unwrap(), b"bXY5678i");
+    file.truncate(5).await.unwrap();
+    file.truncate(10).await.unwrap();
+    assert_eq!(linked.read(2, 7).await.unwrap(), b"XY5\0\0\0\0");
+    assert!(file.write(u64::MAX, vec![1]).await.is_err());
+    assert_eq!(std::fs::read(&other).unwrap(), b"0123456789");
+}
+
+#[compio::test]
+async fn given_a_nested_directory_when_renaming_in_memory_should_move_only_visible_entries() {
+    let root = tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    std::fs::create_dir_all(old.join("nested")).unwrap();
+    std::fs::write(old.join("nested/file"), b"bytes").unwrap();
+    std::fs::write(old.join("removed"), b"gone").unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    storage.remove_file(&old.join("removed")).await.unwrap();
+    storage.rename(&old, &new).await.unwrap();
+    assert!(!storage.exists(&old).await.unwrap());
+    assert!(!storage.exists(&old.join("nested/file")).await.unwrap());
+    assert!(!storage.exists(&new.join("removed")).await.unwrap());
+    assert_eq!(
+        storage
+            .open(&new.join("nested/file"), OpenMode::Read)
+            .await
+            .unwrap()
+            .read(0, 5)
+            .await
+            .unwrap(),
+        b"bytes"
+    );
+    assert!(old.join("nested/file").exists() && !new.exists());
+}
+
+#[compio::test]
+async fn given_a_wal_tail_relink_when_verifying_segments_should_require_the_same_served_prefix() {
+    let root = tempdir().unwrap();
+    let original = root.path().join("archive");
+    let public = root.path().join("0.log");
+    std::fs::write(&original, b"0123456789").unwrap();
+    std::fs::hard_link(&original, &public).unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    let mut file = storage.open(&original, OpenMode::ReadWrite).await.unwrap();
+    file.truncate(8).await.unwrap();
+    storage.remove_file(&public).await.unwrap();
+    assert!(!storage.preserves_prefix(&public, &original, 8).unwrap());
+    storage.hard_link(&original, &public).await.unwrap();
+    assert!(storage.preserves_prefix(&public, &public, 8).unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 9).unwrap());
+    file.write(6, b"AB".to_vec()).await.unwrap();
+    assert!(storage.preserves_prefix(&public, &public, 6).unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 7).unwrap());
+}

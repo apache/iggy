@@ -1146,7 +1146,7 @@ fn given_a_large_catalog_with_one_layout_when_planning_should_fit_one_slice_and_
         assert_eq!(
             assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
             Some(blocked(
-                WireClusterBlocker::UnavailableVoter,
+                WireClusterBlocker::GroupBusy,
                 Some(namespace(read * STOP_GROUPS_PER_READ)),
                 None,
             ))
@@ -1350,9 +1350,9 @@ fn given_no_current_report_of_a_group_when_assessing_a_stop_should_block() {
         assert_eq!(
             assess_stop(&inner, 2, STATIC_ROSTER, 0, &context(0b1111)).blocker,
             Some(blocked(
-                WireClusterBlocker::UnavailableVoter,
+                WireClusterBlocker::GroupBusy,
                 Some(namespace(1)),
-                Some(0),
+                None,
             )),
             "{case}"
         );
@@ -1371,15 +1371,15 @@ fn given_reports_no_whole_pass_of_this_view_checked_when_assessing_a_stop_should
     assert_eq!(
         assess_stop(&inner, 2, STATIC_ROSTER, 0, &unchecked).blocker,
         Some(blocked(
-            WireClusterBlocker::UnavailableVoter,
+            WireClusterBlocker::GroupBusy,
             Some(namespace(0)),
-            Some(0),
+            None,
         ))
     );
 }
 
 #[test]
-fn given_more_groups_than_one_read_when_a_report_changes_between_reads_should_read_them_again() {
+fn given_a_partial_stop_scan_when_reports_change_should_recheck_the_prefix_and_keep_advancing() {
     const GROUPS: usize = STOP_GROUPS_PER_READ + 1;
     let mut inner = movable();
     let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
@@ -1400,16 +1400,22 @@ fn given_more_groups_than_one_read_when_a_report_changes_between_reads_should_re
     let ready = context(0b1111);
     let assess = |inner: &StreamsInner| assess_stop(inner, 2, STATIC_ROSTER, 0, &ready).blocker;
     let reading = Some(blocked(
-        WireClusterBlocker::UnavailableVoter,
+        WireClusterBlocker::GroupBusy,
         Some(namespace(STOP_GROUPS_PER_READ)),
         None,
     ));
     assert_eq!(assess(&inner), reading);
+    let mut changed = status(&inner, 1, &[0, 1, 2]);
+    changed.view += 1;
+    inner
+        .stats_registry
+        .directory()
+        .record([changed], Instant::now());
+    // Rechecking a delta still leaves budget for the last group.
     assert_eq!(assess(&inner), None);
     assert_eq!(assess(&inner), None);
 
     report_in_sync(&inner, GROUPS - 1, &[0, 2]);
-    assert_eq!(assess(&inner), reading);
     assert_eq!(
         assess(&inner),
         Some(blocked(
@@ -1418,6 +1424,21 @@ fn given_more_groups_than_one_read_when_a_report_changes_between_reads_should_re
             Some(1),
         ))
     );
+    report_in_sync(&inner, GROUPS - 1, &[0, 1, 2]);
+    assert_eq!(assess(&inner), None);
+    let directory = inner.stats_registry.directory();
+    directory.retain_chunk(None, GROUPS, |report| report.namespace != namespace(0));
+    assert_eq!(
+        assess(&inner),
+        Some(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(namespace(0)),
+            None
+        ))
+    );
+    report_in_sync(&inner, 0, &[0, 1, 2]);
+    assert_eq!(assess(&inner), reading);
+    assert_eq!(assess(&inner), None);
 }
 
 #[test]
@@ -1631,6 +1652,7 @@ fn context(available: u32) -> PlacementContext {
         metadata_primary: None,
         revisions: (0, 0),
         reports_current: true,
+        report_cutoff: None,
     }
 }
 
@@ -1661,4 +1683,34 @@ fn report_in_sync(inner: &StreamsInner, partition_id: usize, in_sync: &[u8]) {
         .stats_registry
         .directory()
         .record([status(inner, partition_id, in_sync)], Instant::now());
+}
+
+#[test]
+fn given_a_cached_stop_when_one_report_predates_the_cutoff_should_require_a_new_report() {
+    let inner = movable();
+    let directory = inner.stats_registry.directory();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(2);
+    directory.record([status(&inner, 0, &[0, 1, 2])], now);
+    directory.record([status(&inner, 1, &[0, 1, 2])], later);
+    let mut ready = context(0b1111);
+    ready.report_cutoff = Some(now);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None
+    );
+    ready.report_cutoff = Some(later);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        Some(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(namespace(0)),
+            None
+        ))
+    );
+    directory.record([status(&inner, 0, &[0, 1, 2])], later);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None
+    );
 }

@@ -99,7 +99,7 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | --- | --- | --- |
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
-| `unavailable_voter` | A voter the step needs is down. | Restore the node, wait, or cancel. |
+| `unavailable_voter` | A required voter is down or its copy is out of sync. | Check the named node and group, wait for recovery or cancel. |
 | `group_busy` | Another move, a create or a delete holds the group. | Wait, or cancel. |
 | `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
@@ -117,6 +117,8 @@ Only the metadata primary holds fresh evidence of its peers, so read with `consi
 For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. Check its node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
 
 For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) in `placement.stop` for that node with `safe` set to true at the current revision. If the verdict is missing, stale or unsafe, leave the node running. Wait for any incoming handover to settle and address the reported blocker. Other maintenance windows and unavailable voters can change the verdict.
+
+Read the status repeatedly until the scan finishes. A large catalog takes several reads. A `group_busy` result without a node means the scan needs more time or the metadata primary needs a current report. A report must have arrived in this metadata view and be within the freshness window. The partition primary counts only copies with recent heartbeat replies in its current view. An active move can still require the node, even after its primaries move elsewhere.
 
 A safe assessment requires the node to give up all primary duties. Every group must retain its failure budget and a second copy, and a group spanning multiple racks must keep copies on more than one rack.
 

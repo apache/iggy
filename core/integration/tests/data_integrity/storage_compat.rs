@@ -1224,7 +1224,7 @@ fn assert_preflight_handles_damage(source: &Path) {
         } else {
             let output = assertion.success().get_output().stdout.clone();
             assert!(
-                String::from_utf8_lossy(&output).contains("Local metadata preflight passed"),
+                String::from_utf8_lossy(&output).contains("Local storage preflight passed"),
                 "{case}: expected the preflight success report"
             );
         }

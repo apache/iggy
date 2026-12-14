@@ -95,13 +95,6 @@ async fn inspect_stopped_replica(
             &path,
         )
     })?;
-    let partitions = Box::pin(inspect_partition_copies(
-        &config,
-        &topology,
-        inspection.mux_stm.streams(),
-    ))
-    .await?;
-
     let available =
         fs2::available_space(&path).map_err(|source| ServerError::StoragePreflightCapacity {
             path: path.clone(),
@@ -125,6 +118,14 @@ async fn inspect_stopped_replica(
         | TieredStorageBackend::Gcs
         | TieredStorageBackend::MockS3 => "unverified",
     };
+    let partitions = Box::pin(inspect_partition_copies(
+        &config,
+        &topology,
+        inspection.mux_stm.streams(),
+        disk,
+    ))
+    .await?;
+
     let checkpoint = inspection
         .snapshot
         .as_ref()
@@ -140,7 +141,7 @@ async fn inspect_stopped_replica(
             )
         });
     Ok(format!(
-        "Local metadata preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.\n{partitions}",
+        "Local storage preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, applied op {applied}{unproven}, available bytes {available}, external-store authority {external}.\n{partitions}",
         topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
@@ -218,6 +219,9 @@ fn retirement(
             "a replacement of the node completed"
         };
         return Some((record.operation_id, reason));
+    }
+    if cluster.node_disk(node) == Some(disk) {
+        return None;
     }
     cluster
         .admissions

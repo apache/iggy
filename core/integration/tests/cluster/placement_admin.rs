@@ -1012,7 +1012,6 @@ async fn given_a_refused_partition_copy_when_assessing_a_stop_of_another_member_
         .maintain_cluster_node(&maintenance(revision, maintained))
         .await
         .expect("open maintenance on the other member");
-    send(&root, &stream, &topic_id, 0, 3..4).await;
     await_blocker(harness, window.operation_id, group, refused).await;
 
     drop(root);

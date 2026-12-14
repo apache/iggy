@@ -167,7 +167,11 @@ where
         Some(if sent.primary {
             let interval =
                 u64::try_from(PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS).unwrap_or(u64::MAX);
-            quiet_until.min(sent.checked_at.saturating_add(interval))
+            let counters = sent.checked_at.saturating_add(interval);
+            let confirmation = partition
+                .consensus()
+                .confirmed_node_deadline(sent.in_sync_nodes);
+            quiet_until.min(confirmation.map_or(counters, |expiry| expiry.min(counters)))
         } else {
             quiet_until
         })
@@ -471,7 +475,7 @@ where
         // `Some` exactly for an acting primary: the checks above leave no
         // other kind of primary.
         let in_sync_nodes = serving
-            .then(|| consensus.in_sync_nodes(consensus::MEMBER_LAG_MAX))
+            .then(|| consensus.confirmed_in_sync_nodes(consensus::MEMBER_LAG_MAX))
             .flatten();
         let status = in_sync_nodes.map_or_else(
             // A retraction keeps the epoch and view it retracts, so a

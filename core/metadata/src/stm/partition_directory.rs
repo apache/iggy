@@ -71,6 +71,7 @@ pub struct ReportProgress {
 #[derive(Debug, Default)]
 struct Changes {
     last: u64,
+    removals: u64,
     by_seq: BTreeMap<u64, u64>,
     by_namespace: HashMap<u64, u64>,
 }
@@ -85,6 +86,7 @@ impl Changes {
     }
 
     fn forget(&mut self, namespace: u64) {
+        self.removals += 1;
         if let Some(seq) = self.by_namespace.remove(&namespace) {
             let _: Option<u64> = self.by_seq.remove(&seq);
         }
@@ -192,6 +194,13 @@ impl PartitionDirectory {
         self.changes().last
     }
 
+    /// Removed reports are absent from `changed_after`. Their counter invalidates
+    /// stop scans that would otherwise keep counting a disappeared copy.
+    pub(crate) fn stop_version(&self) -> (u64, u64, u32) {
+        let changes = self.changes();
+        (changes.last, changes.removals, self.ready_nodes())
+    }
+
     /// Count the held reports of `namespaces` as the newest changes.
     pub fn mark_changed(&self, namespaces: impl IntoIterator<Item = u64>) {
         let entries = self.lock();
@@ -253,6 +262,14 @@ impl PartitionDirectory {
             .get(&namespace.inner())
             .filter(|recorded| recorded.report.created_revision == created_revision)
             .map(|recorded| self.narrowed(recorded))
+    }
+
+    pub(crate) fn stop_report(&self, namespace: u64) -> Option<ReportProgress> {
+        self.lock().get(&namespace).map(|recorded| ReportProgress {
+            report: self.narrowed(recorded),
+            received_at: recorded.received_at,
+            stale: recorded.stale,
+        })
     }
 
     /// Like [`Self::get`], after marking the report stale when it was received

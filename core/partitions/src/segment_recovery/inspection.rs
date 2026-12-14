@@ -37,6 +37,8 @@ use std::path::PathBuf;
 pub struct SegmentInspection {
     /// Segments whose `.log` is on this disk.
     pub local_segments: u64,
+    /// The local logs and byte ranges verified before any planned changes.
+    pub verified_prefixes: Vec<(PathBuf, u64)>,
     /// The chain records of the segments that left this disk.
     pub remote_segments: Vec<SegmentRecord>,
     /// Batches verified from the first byte of every local segment.
@@ -313,6 +315,9 @@ async fn inspect_planned_segment(
         inspection.next_offset = inspection.next_offset.max(Some(start_offset));
         return Ok(());
     }
+    inspection
+        .verified_prefixes
+        .push((PathBuf::from(&plan.messages_path), served));
     if segment.holds_placed {
         // Boot walks a placed segment from its first byte and verifies every batch.
         inspection.messages += segment

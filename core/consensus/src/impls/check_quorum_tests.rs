@@ -425,3 +425,56 @@ fn given_replies_stamped_with_another_group_when_windows_pass_should_step_down()
     }
     assert_eq!(consensus.status(), Status::Recovering);
 }
+
+#[test]
+fn given_an_idle_partition_when_a_backup_stops_replying_should_expire_its_copy() {
+    let consensus = primary(3);
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+    let mut first = true;
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&reply(1, timestamp_monotonic));
+                if first {
+                    consensus.handle_commit_reply(&reply(2, timestamp_monotonic));
+                    assert_eq!(
+                        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+                        Some(0b111)
+                    );
+                    first = false;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(0b011)
+    );
+    consensus.reset_quorum_window();
+    consensus.commit_announcements.borrow_mut().reset();
+    assert_eq!(
+        consensus.confirmed_in_sync_nodes(crate::MEMBER_LAG_MAX),
+        Some(1)
+    );
+}
+
+#[test]
+fn given_a_newer_fence_when_an_older_heartbeat_arrives_should_keep_the_copy_unconfirmed() {
+    let mut progress = ReplicaCommitProgress::default();
+    progress.record_service_reply(5, true);
+    progress.record_service_reply(8, false);
+    progress.record_service_reply(6, true);
+    progress.record_service_reply(8, true);
+    assert!(!progress.recently_serving(9, WINDOW_TICKS));
+    progress.record_service_reply(10, true);
+    progress.record_service_reply(7, false);
+    assert!(progress.recently_serving(11, WINDOW_TICKS));
+    assert!(!progress.recently_serving(10 + WINDOW_TICKS, WINDOW_TICKS));
+}

@@ -69,7 +69,7 @@ pub enum PlannedChange {
         /// The length after.
         to: u64,
     },
-    /// Rename a file.
+    /// Rename a file or directory.
     Rename {
         /// The name before.
         source: PathBuf,
@@ -107,6 +107,7 @@ struct Overlay {
     root: PathBuf,
     canonical_root: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
+    inodes: BTreeMap<(u64, u64), Rc<RefCell<Inode>>>,
     changes: Vec<PlannedChange>,
 }
 
@@ -139,6 +140,27 @@ struct Inode {
     writes: Vec<(u64, Vec<u8>)>,
 }
 
+impl Inode {
+    /// Writes are disjoint and ordered. Return the first extent containing
+    /// or following the requested byte without scanning migrated records.
+    fn first_overlap(&self, offset: u64) -> usize {
+        self.writes
+            .partition_point(|(at, data)| *at + data.len() as u64 <= offset)
+    }
+
+    fn split_at(&mut self, offset: u64) -> io::Result<usize> {
+        let index = self.first_overlap(offset);
+        if let Some((at, data)) = self.writes.get_mut(index)
+            && *at < offset
+        {
+            let suffix = data.split_off(usize::try_from(offset - *at).map_err(io::Error::other)?);
+            self.writes.insert(index + 1, (offset, suffix));
+            return Ok(index + 1);
+        }
+        Ok(index)
+    }
+}
+
 impl ReadOnlyStorage {
     /// The storage over the data directory `root`.
     ///
@@ -150,9 +172,49 @@ impl ReadOnlyStorage {
                 root: normalized(root)?,
                 canonical_root: std::fs::canonicalize(root)?,
                 entries: BTreeMap::new(),
+                inodes: BTreeMap::new(),
                 changes: Vec::new(),
             })),
         })
+    }
+
+    /// Confirm that the overlay still serves the verified prefix of a disk file.
+    /// An install rollback may expose the bytes of a different path by hard link.
+    ///
+    /// # Errors
+    /// Returns an error if either path cannot be resolved inside the storage roots.
+    pub fn preserves_prefix(&self, path: &Path, verified: &Path, bytes: u64) -> io::Result<bool> {
+        let key = self.key(path)?;
+        let original = self.key(verified)?;
+        if bytes == 0 {
+            return Ok(true);
+        }
+        let overlay = self.overlay.borrow();
+        match overlay.entries.get(&key) {
+            None if key == original => Ok(!key.ancestors().skip(1).any(|ancestor| {
+                matches!(
+                    overlay.entries.get(ancestor),
+                    Some(Entry::Directory | Entry::Removed)
+                )
+            })),
+            Some(Entry::File(inode)) => {
+                let file = inode.borrow();
+                if file.origin_length < bytes
+                    || file
+                        .writes
+                        .first()
+                        .is_some_and(|(offset, _)| *offset < bytes)
+                {
+                    return Ok(false);
+                }
+                if file.origin.as_deref() == Some(original.as_path()) {
+                    return Ok(true);
+                }
+                let disk = std::fs::metadata(&original)?;
+                Ok(file.disk_identity == Some((disk.dev(), disk.ino())))
+            }
+            None | Some(Entry::Removed | Entry::Directory) => Ok(false),
+        }
     }
 
     /// Every recorded change that leaves a path other than the disk holds
@@ -191,6 +253,7 @@ impl ReadOnlyStorage {
                 inode.disk_identity != Some((metadata.dev(), metadata.ino()))
                     || !inode.writes.is_empty()
                     || inode.length != metadata.len()
+                    || inode.origin_length != metadata.len()
             }
         }
     }
@@ -278,14 +341,23 @@ impl ReadOnlyStorage {
             Found::DiskFile => {
                 let metadata = std::fs::metadata(key)?;
                 let length = metadata.len();
-                let inode = Rc::new(RefCell::new(Inode {
-                    origin: Some(key.to_path_buf()),
-                    descriptor: Weak::new(),
-                    disk_identity: Some((metadata.dev(), metadata.ino())),
-                    origin_length: length,
-                    length,
-                    writes: Vec::new(),
-                }));
+                let identity = (metadata.dev(), metadata.ino());
+                let inode = Rc::clone(
+                    self.overlay
+                        .borrow_mut()
+                        .inodes
+                        .entry(identity)
+                        .or_insert_with(|| {
+                            Rc::new(RefCell::new(Inode {
+                                origin: Some(key.to_path_buf()),
+                                descriptor: Weak::new(),
+                                disk_identity: Some(identity),
+                                origin_length: length,
+                                length,
+                                writes: Vec::new(),
+                            }))
+                        }),
+                );
                 self.set(key, Entry::File(Rc::clone(&inode)));
                 Ok(inode)
             }
@@ -327,6 +399,19 @@ impl ReadOnlyStorage {
         })
     }
 
+    fn forget_tree(&self, key: &Path) {
+        let mut overlay = self.overlay.borrow_mut();
+        let paths: Vec<_> = overlay
+            .entries
+            .range(key.to_owned()..)
+            .take_while(|(path, _)| path.starts_with(key))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in paths {
+            let _: Option<Entry> = overlay.entries.remove(&path);
+        }
+    }
+
     fn require_parent(&self, key: &Path) -> io::Result<()> {
         match key.parent() {
             Some(parent) if parent.starts_with(&self.overlay.borrow().root) => {
@@ -363,6 +448,17 @@ impl DurableStorage for ReadOnlyStorage {
             ));
         }
         self.require_parent(&key)?;
+        if !matches!(found, Found::Absent) {
+            let inode = self.inode(&key, found)?;
+            {
+                let mut file = inode.borrow_mut();
+                file.origin_length = 0;
+                file.length = 0;
+                file.writes.clear();
+            }
+            self.record(PlannedChange::CreateFile { path: key.clone() });
+            return self.handle(key, inode).await;
+        }
         let inode = Rc::new(RefCell::new(Inode {
             origin: None,
             descriptor: Weak::new(),
@@ -415,13 +511,46 @@ impl DurableStorage for ReadOnlyStorage {
         let target = self.key(target)?;
         let found = self.find(&source)?;
         if matches!(found, Found::Directory) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "the inspection does not rename the directory {}",
-                    source.display()
-                ),
-            ));
+            if source == target {
+                return Ok(());
+            }
+            self.require_parent(&target)?;
+            if target.starts_with(&source) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory contains its destination",
+                ));
+            }
+            match self.find(&target)? {
+                Found::Directory if self.entries(&target).await?.is_empty() => {}
+                Found::Absent => {}
+                Found::Directory | Found::File(_) | Found::DiskFile => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        target.display().to_string(),
+                    ));
+                }
+            }
+            let mut pending = vec![(source.clone(), target.clone())];
+            let mut moved = Vec::new();
+            while let Some((from, to)) = pending.pop() {
+                for entry in self.entries(&from).await? {
+                    let child = from.join(&entry.name);
+                    let dest = to.join(entry.name);
+                    if entry.directory {
+                        pending.push((child, dest));
+                    } else {
+                        moved.push((dest, Entry::File(self.inode(&child, self.find(&child)?)?)));
+                    }
+                }
+                moved.push((to, Entry::Directory));
+            }
+            self.forget_tree(&source);
+            self.forget_tree(&target);
+            self.overlay.borrow_mut().entries.extend(moved);
+            self.set(&source, Entry::Removed);
+            self.record(PlannedChange::Rename { source, target });
+            return Ok(());
         }
         let inode = self.inode(&source, found)?;
         // Renaming one name of a file onto another changes nothing.
@@ -522,10 +651,8 @@ impl DurableStorage for ReadOnlyStorage {
         if matches!(self.find(&key)?, Found::Absent) {
             return Ok(());
         }
+        self.forget_tree(&key);
         let mut overlay = self.overlay.borrow_mut();
-        overlay
-            .entries
-            .retain(|child, _| !child.starts_with(&key) || *child == key);
         let _: Option<Entry> = overlay.entries.insert(key.clone(), Entry::Removed);
         overlay
             .changes
@@ -549,7 +676,7 @@ impl DurableFile for ReadOnlyFile {
         let end = offset
             .checked_add(length as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read past u64"))?;
-        let (from_origin, writes) = {
+        let from_origin = {
             let inode = self.inode.borrow();
             if end > inode.length {
                 return Err(io::Error::new(
@@ -557,14 +684,7 @@ impl DurableFile for ReadOnlyFile {
                     format!("read past the end of {}", self.path.display()),
                 ));
             }
-            let from_origin = inode.origin_length.min(end).saturating_sub(offset);
-            let writes: Vec<(u64, Vec<u8>)> = inode
-                .writes
-                .iter()
-                .filter(|(at, bytes)| *at < end && at + bytes.len() as u64 > offset)
-                .cloned()
-                .collect();
-            (from_origin, writes)
+            inode.origin_length.min(end).saturating_sub(offset)
         };
         let mut bytes = match (&self.origin, from_origin) {
             (Some(origin), visible) if visible > 0 => {
@@ -575,7 +695,11 @@ impl DurableFile for ReadOnlyFile {
             }
             _ => vec![0; length],
         };
-        for (at, written) in writes {
+        let inode = self.inode.borrow();
+        for &(at, ref written) in &inode.writes[inode.first_overlap(offset)..] {
+            if at >= end {
+                break;
+            }
             let start = at.max(offset);
             let stop = (at + written.len() as u64).min(end);
             let target = usize::try_from(start - offset).map_err(io::Error::other)?;
@@ -593,8 +717,13 @@ impl DurableFile for ReadOnlyFile {
         let length = bytes.len() as u64;
         {
             let mut inode = self.inode.borrow_mut();
-            inode.length = inode.length.max(offset + length);
-            inode.writes.push((offset, bytes));
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write past u64"))?;
+            inode.length = inode.length.max(end);
+            let first = inode.split_at(offset)?;
+            let after = inode.split_at(end)?;
+            drop(inode.writes.splice(first..after, [(offset, bytes)]));
         }
         self.record(PlannedChange::Write {
             path: self.path.clone(),
@@ -614,10 +743,8 @@ impl DurableFile for ReadOnlyFile {
             let from = inode.length;
             inode.length = length;
             inode.origin_length = inode.origin_length.min(length);
-            inode.writes.retain_mut(|(at, bytes)| {
-                bytes.truncate(usize::try_from(length.saturating_sub(*at)).unwrap_or(usize::MAX));
-                !bytes.is_empty()
-            });
+            let after = inode.split_at(length)?;
+            inode.writes.truncate(after);
             from
         };
         if from != length {

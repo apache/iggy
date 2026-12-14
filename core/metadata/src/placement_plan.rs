@@ -34,9 +34,11 @@ use iggy_binary_protocol::requests::cluster::WirePlacementStep;
 use iggy_binary_protocol::responses::cluster::{
     WireGroupMovement, WireMetadataTransitionStatus, WireNodeStop, WirePlacementStatus,
 };
+use server_common::sharding::IggyNamespace;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const INITIAL_PAGE_CAPACITY: usize = 128;
 const SLOTS: usize = CLUSTER_NODE_SLOTS as usize;
@@ -56,10 +58,9 @@ pub struct PlacementContext {
     pub primaries: [u32; SLOTS],
     pub(crate) metadata_primary: Option<u8>,
     pub(crate) revisions: (u64, u64),
-    /// A whole pass of the coordinator in its metadata view marked stale the
-    /// partition reports past its cutoff, so an unmarked report is current.
-    /// Without it no partition copy counts toward a stop.
+    /// Only the coordinator of the current metadata view can certify copies.
     pub(crate) reports_current: bool,
+    pub(crate) report_cutoff: Option<Instant>,
 }
 
 impl PlacementContext {
@@ -117,8 +118,9 @@ struct StopAssessment {
 #[derive(Debug)]
 struct StopScan {
     key: StopKey,
-    cursor: GroupPosition,
-    verdict: StopVerdict,
+    after: Option<u64>,
+    oldest: Option<Instant>,
+    checked: u64,
 }
 
 /// Everything a stop scan read besides the clock. A change restarts it.
@@ -127,10 +129,11 @@ struct StopKey {
     static_roster: u32,
     planned: u32,
     revisions: (u64, u64, u64, u64),
-    /// The last change of the partition directory and the nodes it narrows
-    /// in-sync nodes to.
-    reports: (u64, u32),
-    context: PlacementContext,
+    removals: u64,
+    ready_nodes: u32,
+    available: u32,
+    racks: Vec<Option<u32>>,
+    reports_current: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,9 +240,14 @@ pub fn plan_slice(
             PlacementPlan::Blocked(blocked(WireClusterBlocker::AwaitingMoves, None, None))
         }
         PlacementPhase::Moving => plan_move(inner, record, context, walk, limit),
-        PlacementPhase::Maintaining | PlacementPhase::Completed | PlacementPhase::Cancelled => {
+        PlacementPhase::Maintaining => {
+            if let PlacementKind::Maintain { node } = record.kind {
+                let planned = inner.cluster.maintained_nodes() & !node_mask(&[node]);
+                let _assessment = assess_stop(inner, node, record.static_roster, planned, context);
+            }
             PlacementPlan::Idle
         }
+        PlacementPhase::Completed | PlacementPhase::Cancelled => PlacementPlan::Idle,
     }
 }
 
@@ -330,9 +338,9 @@ fn assess_stop(
 /// at most [`STOP_GROUPS_PER_READ`] groups. A read that did not reach the last
 /// group names the group the next read starts at.
 ///
-/// Equal voter layouts can hide different copy health, so every group is
-/// read on its own. What the reads found is kept until anything they depend
-/// on changes.
+/// Equal voter layouts can hide different copy health. Coordinator ticks and
+/// status reads share a walk. Report deltas recheck the visited prefix, and
+/// removals or changes to the deployment invalidate the walk.
 fn groups_blocker(
     inner: &StreamsInner,
     node: u8,
@@ -341,6 +349,7 @@ fn groups_blocker(
     context: &PlacementContext,
 ) -> Option<PlacementBlocker> {
     let directory = inner.stats_registry.directory();
+    let (version, removals, ready_nodes) = directory.stop_version();
     let key = StopKey {
         static_roster,
         planned,
@@ -350,84 +359,146 @@ fn groups_blocker(
             inner.cluster.revision,
             inner.placement_index.layout_revision,
         ),
-        reports: (directory.last_change(), directory.ready_nodes()),
-        context: context.clone(),
+        ready_nodes,
+        removals,
+        available: context.available,
+        racks: context.racks.clone(),
+        reports_current: context.reports_current,
     };
     let scans = &inner.placement_index.feasibility.stops;
-    let mut scan = scans
+    let mut scans = scans
         .lock()
-        .ok()
-        .and_then(|mut scans| scans.remove(&node))
-        .filter(|scan| scan.key == key)
-        .unwrap_or_else(|| StopScan {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scan = scans
+        .remove(&node)
+        .filter(|scan| {
+            scan.key == key
+                && scan
+                    .oldest
+                    .zip(context.report_cutoff)
+                    .is_none_or(|(oldest, cutoff)| oldest >= cutoff)
+        })
+        .unwrap_or(StopScan {
             key,
-            cursor: GroupPosition::default(),
-            verdict: StopVerdict::Reading(0),
+            after: None,
+            oldest: None,
+            checked: version,
         });
-    if let StopVerdict::Reading(_) = scan.verdict {
-        scan.verdict = read_groups(
-            inner,
-            node,
-            static_roster,
-            planned,
-            context,
-            &mut scan.cursor,
-        );
-    }
-    let blocker = match scan.verdict {
+    let blocker = match scan.advance(inner, node, context) {
         StopVerdict::Clear => None,
         StopVerdict::Blocked(blocker) => Some(blocker),
         StopVerdict::Reading(namespace) => Some(blocked(
-            WireClusterBlocker::UnavailableVoter,
+            WireClusterBlocker::GroupBusy,
             Some(namespace),
             None,
         )),
     };
-    if let Ok(mut scans) = scans.lock() {
-        let _: Option<StopScan> = scans.insert(node, scan);
-    }
+    let _: Option<StopScan> = scans.insert(node, scan);
     blocker
 }
 
-/// Read the groups from `cursor` on, at most [`STOP_GROUPS_PER_READ`], for
-/// the first that holds the stop of `node`.
-fn read_groups(
-    inner: &StreamsInner,
-    node: u8,
-    static_roster: u32,
-    planned: u32,
-    context: &PlacementContext,
-    cursor: &mut GroupPosition,
-) -> StopVerdict {
-    let directory = inner.stats_registry.directory();
-    let node_bit = node_mask(&[node]);
-    let up = context.available & !planned;
-    for (visited, (next, group)) in inner
-        .placement_groups_from(static_roster, *cursor)
-        .enumerate()
-    {
-        let namespace = group.namespace.inner();
-        if visited == STOP_GROUPS_PER_READ {
-            return StopVerdict::Reading(namespace);
+impl StopScan {
+    fn advance(
+        &mut self,
+        inner: &StreamsInner,
+        node: u8,
+        context: &PlacementContext,
+    ) -> StopVerdict {
+        let directory = inner.stats_registry.directory();
+        let node_bit = node_mask(&[node]);
+        let mut budget = STOP_GROUPS_PER_READ;
+        if self.after.is_none() {
+            self.checked = directory.last_change();
+        } else if self.checked != directory.last_change() {
+            let (changes, checked) = directory.changed_after(self.checked, budget / 2, |_| true);
+            for change in changes {
+                budget -= 1;
+                let namespace = change.namespace;
+                if self.after.is_none_or(|after| namespace > after) {
+                    continue;
+                }
+                if let Some(partition) =
+                    inner.committed_partition(IggyNamespace::from_raw(namespace))
+                {
+                    let members = partition
+                        .members
+                        .map_or(self.key.static_roster, |members| node_mask(members.nodes()));
+                    if members & node_bit != 0
+                        && let Some(blocker) = self.check(inner, namespace, members, node, context)
+                    {
+                        return StopVerdict::Blocked(blocker);
+                    }
+                }
+            }
+            self.checked = checked;
         }
-        *cursor = next;
-        let members = node_mask(&group.members);
-        if members & node_bit == 0 {
-            continue;
-        }
-        let in_sync = directory
-            .get(group.namespace, group.partition_incarnation)
-            .filter(|report| {
-                context.reports_current && report.configuration_epoch == group.configuration_epoch
-            })
-            .map_or(0, |report| report.in_sync_nodes);
-        if let Some(blocker) =
-            group_stop_blocker(namespace, members, in_sync, node, up, &context.racks)
+        for (namespace, members) in inner.placement_groups_after(self.key.static_roster, self.after)
         {
-            return StopVerdict::Blocked(blocker);
+            if budget == 0 {
+                return StopVerdict::Reading(namespace);
+            }
+            budget -= 1;
+            if members & node_bit != 0
+                && let Some(blocker) = self.check(inner, namespace, members, node, context)
+            {
+                return StopVerdict::Blocked(blocker);
+            }
+            self.after = Some(namespace);
         }
+        if (self.checked, self.key.removals, self.key.ready_nodes) != directory.stop_version() {
+            return StopVerdict::Reading(self.after.unwrap_or_default());
+        }
+        StopVerdict::Clear
     }
-    StopVerdict::Clear
+    fn check(
+        &mut self,
+        inner: &StreamsInner,
+        namespace: u64,
+        members: u32,
+        node: u8,
+        context: &PlacementContext,
+    ) -> Option<PlacementBlocker> {
+        let up = context.available & !self.key.planned;
+        let partition = inner.committed_partition(IggyNamespace::from_raw(namespace))?;
+        let progress = inner
+            .stats_registry
+            .directory()
+            .stop_report(namespace)
+            .filter(|held| {
+                context.reports_current
+                    && !held.stale
+                    && held.report.created_revision == partition.created_revision
+                    && held.report.configuration_epoch == partition.configuration_epoch
+                    && context
+                        .report_cutoff
+                        .is_none_or(|cutoff| held.received_at >= cutoff)
+            });
+        if let Some(held) = progress {
+            self.oldest = Some(
+                self.oldest
+                    .map_or(held.received_at, |oldest| oldest.min(held.received_at)),
+            );
+        }
+        let blocker = group_stop_blocker(
+            namespace,
+            members,
+            progress.map_or(0, |held| held.report.in_sync_nodes),
+            node,
+            up,
+            &context.racks,
+        )?;
+        if progress.is_none()
+            && blocker.reason == WireClusterBlocker::UnavailableVoter
+            && blocker.node.is_none_or(|peer| up & node_mask(&[peer]) != 0)
+        {
+            return Some(blocked(
+                WireClusterBlocker::GroupBusy,
+                Some(namespace),
+                None,
+            ));
+        }
+        Some(blocker)
+    }
 }
 
 /// What holds the stop of `node` in one group of `members`: its only copy,
@@ -908,7 +979,7 @@ pub(crate) struct LayoutCache {
     layouts: Mutex<BTreeMap<u8, CachedLayout>>,
     searches: Mutex<BTreeMap<u8, (FeasibilityKey, MoveSearch)>>,
     offline: Mutex<BTreeMap<u8, OfflineBlocker>>,
-    stops: Mutex<BTreeMap<u8, StopScan>>,
+    stops: Arc<Mutex<BTreeMap<u8, StopScan>>>,
 }
 
 #[derive(Debug)]
@@ -928,7 +999,10 @@ struct CachedLayout {
 
 impl Clone for LayoutCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            stops: Arc::clone(&self.stops),
+            ..Self::default()
+        }
     }
 }
 

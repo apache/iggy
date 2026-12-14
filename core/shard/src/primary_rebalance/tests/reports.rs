@@ -440,8 +440,7 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
 /// A stop assessment trusts an unmarked report only once a whole pass of the
 /// coordinator's view could mark it stale.
 #[compio::test]
-async fn given_a_new_metadata_view_when_no_whole_pass_had_a_stale_cutoff_should_not_count_reports_current()
- {
+async fn given_a_new_metadata_view_when_assessing_a_stop_should_use_the_later_cutoff() {
     let (shard, _inbox) = owner();
     let streams = shard.plane.metadata().mux_stm.streams();
     streams.seed_namespace(IggyNamespace::new(1, 1, 0), 1, 0);
@@ -457,17 +456,19 @@ async fn given_a_new_metadata_view_when_no_whole_pass_had_a_stale_cutoff_should_
         }
         shard.bus.now.set(Some(at));
         shard.tick_primary_rebalance().await;
-        shard.partition_reports_current()
+        shard.partition_report_cutoff()
     };
 
-    assert!(
-        !scan(start + PROBE_INTERVAL).await,
-        "the view is younger than the wait"
+    assert_eq!(
+        scan(start + PROBE_INTERVAL).await,
+        Some(shard.primary_rebalance.borrow().view_since)
     );
-    assert!(scan(start + report_stale_after(1) + PROBE_INTERVAL).await);
-
+    assert_eq!(
+        scan(start + report_stale_after(streams.partition_status_count()) + PROBE_INTERVAL).await,
+        Some(start + PROBE_INTERVAL)
+    );
     shard.primary_rebalance.borrow_mut().view = None;
-    assert!(!shard.partition_reports_current(), "another view");
+    assert!(shard.partition_report_cutoff().is_none());
 }
 
 /// Answers the newest probe sent to `peer`, reporting `tiered_storage_ready`.

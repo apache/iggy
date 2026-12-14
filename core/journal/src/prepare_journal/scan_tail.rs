@@ -22,6 +22,8 @@ use std::io;
 #[derive(Clone, Copy)]
 pub(super) enum TailHandling {
     Repair,
+    Inspect,
+    #[cfg(test)]
     Refuse,
 }
 
@@ -34,6 +36,12 @@ impl TailHandling {
     ) -> Result<(), JournalError> {
         match self {
             Self::Repair => truncate_or_fail(storage, pos, reason).await,
+            Self::Inspect => {
+                let trailing = repairable_tail_len(storage, pos, reason).await?;
+                tracing::warn!(path=%storage.path().display(), pos, trailing,reason,"boot will truncate the torn WAL tail");
+                Ok(())
+            }
+            #[cfg(test)]
             Self::Refuse => {
                 let trailing = repairable_tail_len(storage, pos, reason).await?;
                 Err(JournalError::Io(io::Error::new(

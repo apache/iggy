@@ -192,7 +192,7 @@ Boot refuses a file written for another cluster or another node ID. The node the
 
 Boot also refuses a file that does not verify. Restore it from a backup of the same disk. Deleting `storage.identity` causes the next boot to mint a new identity. An admitted node then refuses to start because its `join.record` names the old identity. See [Clustering configuration](/docs/clustering/configuration).
 
-A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding only when the snapshot supplies it. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
+A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding after replaying the committed metadata WAL over the snapshot in memory. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
 
 `storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
 

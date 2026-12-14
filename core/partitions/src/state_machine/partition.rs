@@ -27,7 +27,6 @@ use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
 use server_common::Message;
 use tracing::{debug, error, warn};
 
-#[cfg(any(test, feature = "simulator"))]
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -44,6 +43,16 @@ use crate::release_activation::{
 use crate::tiered_floor::TieredFloor;
 use crate::types::FatalCommit;
 
+impl StateMachines {
+    pub(crate) fn register_builtins(&mut self) -> Result<(), RegistrationError> {
+        self.register(Box::new(TieredFloor::default()))?;
+        self.register(Box::new(LongTermLog::default()))?;
+        self.register(Box::new(PeerManifests::default()))?;
+        self.register(Box::new(GeoPositions::default()))?;
+        self.register(Box::new(Handover::default()))?;
+        self.register(Box::new(ReleaseActivation::default()))
+    }
+}
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -76,12 +85,7 @@ where
     /// Returns an error when called twice, or after the partition restored or
     /// applied an op.
     pub fn register_builtin_state_machines(&mut self) -> Result<(), RegistrationError> {
-        self.register_state_machine(Box::new(TieredFloor::default()))?;
-        self.register_state_machine(Box::new(LongTermLog::default()))?;
-        self.register_state_machine(Box::new(PeerManifests::default()))?;
-        self.register_state_machine(Box::new(GeoPositions::default()))?;
-        self.register_state_machine(Box::new(Handover::default()))?;
-        self.register_state_machine(Box::new(ReleaseActivation::default()))
+        self.state_machines.register_builtins()
     }
 
     /// Every registered machine, for a check of the registry itself.

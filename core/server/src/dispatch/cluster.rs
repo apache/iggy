@@ -271,7 +271,7 @@ where
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
                 .fold(0, |mask, bit| mask | bit);
             evidence.placement = metadata
-                .placement_context(available, shard.partition_reports_current())
+                .placement_context(available, shard.partition_report_cutoff())
                 .map(Box::new);
         }
     }
