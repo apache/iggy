@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::linked_append::linked_request;
+use crate::linked_append::{linked_request, linked_request_in};
 use iggy_binary_protocol::batch::decode_batch_slice;
 
 const PARTITION_ID: usize = 2;
@@ -54,6 +54,23 @@ fn given_origin_timestamps_wider_than_one_batch_when_building_should_split_and_k
 }
 
 #[test]
+fn given_an_imported_message_with_id_zero_when_building_should_keep_zero() {
+    let messages = vec![ImportedMessage {
+        id: 0,
+        ..message(3, 1, 1, b"a")
+    }];
+    let batch = import_batches(namespace(), &messages)
+        .expect("step")
+        .next()
+        .expect("one batch")
+        .expect("build");
+    assert_eq!(batch.count, 1);
+    let request = linked_request_in(namespace(), 7, 31, batch.buffer).expect("stored batch");
+    let read = imported_messages(&Bytes::copy_from_slice(request.body())).expect("messages");
+    assert_eq!(read, messages);
+}
+
+#[test]
 fn given_messages_that_no_source_stored_when_building_should_refuse_them() {
     let cases = [
         (Vec::new(), ImportBatchError::Empty),
@@ -63,13 +80,6 @@ fn given_messages_that_no_source_stored_when_building_should_refuse_them() {
                 previous: 5,
                 found: 7,
             },
-        ),
-        (
-            vec![ImportedMessage {
-                id: 0,
-                ..message(3, 1, 1, b"a")
-            }],
-            ImportBatchError::ZeroId { offset: 3 },
         ),
     ];
 

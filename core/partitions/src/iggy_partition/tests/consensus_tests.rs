@@ -16,6 +16,40 @@
 // under the License.
 
 use super::*;
+use crate::migration_seal::MigrationSealTarget;
+
+#[compio::test]
+async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let (_, mut primary) = Box::pin(replica_with_prepare_history(directory.path(), 0)).await;
+    primary
+        .register_builtin_state_machines()
+        .expect("seal machine");
+    let target = MigrationSealTarget {
+        operation_id: 40,
+        namespace: primary.namespace().inner(),
+        incarnation: primary.created_revision(),
+        configuration_epoch: primary.consensus.configuration_epoch(),
+    };
+    let request = primary
+        .migration_seal_request(target, 1)
+        .expect("seal request");
+    Box::pin(primary.on_request(request, None)).await;
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup
+        .register_builtin_state_machines()
+        .expect("seal machine");
+    Box::pin(backup.on_replicate(retained_prepare(&primary, 1))).await;
+    assert_eq!(backup.consensus.sequencer().current_sequence(), 1);
+    backup.consensus.set_view(1);
+    backup.consensus.set_log_view(1);
+    assert!(backup.consensus.is_primary());
+    assert_eq!(backup.consensus.commit_min(), 0);
+    assert_eq!(backup.migration_seal(), None);
+    let send = checksumless_send_request(backup.namespace(), 1);
+    assert!(backup.migration_seal_refusal(&send).is_some());
+}
 
 #[compio::test]
 async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle() {

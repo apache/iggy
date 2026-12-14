@@ -108,6 +108,32 @@ fn given_a_closed_import_when_root_creates_a_stream_outside_import_catalog_shoul
 }
 
 #[test]
+fn given_imported_topics_when_export_history_fills_should_keep_the_import_runtime() {
+    let (mut inner, op, import) = closed_import();
+    inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].created_op = op + 1;
+    let mut op = prepare_and_fence(&mut inner, import, op + 1);
+    let open = open_request(&inner, 3, import, EVIDENCE);
+    committed(&apply_at(&mut inner, &open, client(op)));
+    assert!(
+        inner
+            .partition_runtime(&inner.items.get(0).expect("stream").topics[0])
+            .migration_import
+    );
+    op += 1;
+    for generation in 2..=MIGRATION_HISTORY as u64 + 2 {
+        let request = u128::from(generation) * 100;
+        let export = begin(&mut inner, request, generation, op);
+        op = abort_and_unseal(&mut inner, export, request + 1, op + 1);
+    }
+    assert!(inner.cluster.validate().is_ok());
+    assert!(
+        inner
+            .partition_runtime(&inner.items.get(0).expect("stream").topics[0])
+            .migration_import
+    );
+}
+
+#[test]
 fn given_a_pruned_export_when_replaying_its_generation_or_requests_should_refuse_every_replay() {
     let (mut inner, mut op) = activated();
     let first_revision = inner.cluster.revision;

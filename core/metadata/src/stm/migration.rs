@@ -27,7 +27,6 @@ use crate::stm::placement_operation::PlacementRecord;
 use crate::stm::result::{ApplyReply, ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::StreamsInner;
-use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::cluster::WireMigrationPhase;
 use iggy_binary_protocol::requests::cluster::{
     MIGRATION_DIGEST_SIZE, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
@@ -37,15 +36,16 @@ use iggy_binary_protocol::responses::cluster::{
     MigrationAttestationResponse, WireMigrationBlocker, WireMigrationBlockerReason,
     WireMigrationDecisionRecord, WireMigrationStatus,
 };
+use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, Operation};
 use iggy_common::{
     IggyTimestamp, MigrationId, MigrationOpening, MigrationSignature, StorageIncarnation,
     StreamEncryption,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Most migration operations retained. The oldest finished one goes first.
+/// Most migration operations retained. The oldest finished export goes first.
 pub const MIGRATION_HISTORY: usize = 8;
 /// Most partition groups one export freezes.
 pub const MAX_FROZEN_GROUPS: usize = MAX_CLUSTER_OPERATIONS * u32::BITS as usize;
@@ -190,12 +190,29 @@ pub struct ExportRecord {
     pub metadata: FrozenMetadata,
     /// Frozen partition groups in namespace order.
     pub groups: BTreeMap<ActivationGroupKey, FrozenGroup>,
+    /// Fully sealed groups, rebuilt from their receipts on restore.
+    #[serde(skip)]
+    pub sealed_groups: usize,
+    /// Groups that reported an unseal after the abort.
+    #[serde(skip)]
+    pub unsealed_groups: usize,
     /// Request that sealed the export.
     pub seal_request: Option<MigrationRequest>,
     /// Digest of the sealed groups, recorded with the last seal receipt.
     pub final_manifest: Option<MigrationDigest>,
     /// The one decision of the export.
     pub decision: Option<DecisionRecord>,
+}
+
+impl ExportRecord {
+    fn restore<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut export = Self::deserialize(deserializer)?;
+        for group in export.groups.values() {
+            export.sealed_groups += usize::from(group.all_sealed());
+            export.unsealed_groups += usize::from(group.unsealed_op.is_some());
+        }
+        Ok(export)
+    }
 }
 
 /// The metadata voters an export froze.
@@ -230,7 +247,7 @@ pub struct ImportRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MigrationRole {
     /// This cluster is the source.
-    Export(ExportRecord),
+    Export(#[serde(deserialize_with = "ExportRecord::restore")] ExportRecord),
     /// This cluster is the destination.
     Import(ImportRecord),
 }
@@ -387,6 +404,9 @@ impl MigrationState {
             None => MigrationGate::Open,
             Some(MigrationRole::Export(export)) => match export.phase {
                 ExportPhase::Capturing => MigrationGate::CatalogFrozen,
+                ExportPhase::Aborting if export.seal_request.is_none() => {
+                    MigrationGate::CatalogFrozen
+                }
                 ExportPhase::Sealing
                 | ExportPhase::Sealed
                 | ExportPhase::Granted
@@ -398,6 +418,10 @@ impl MigrationState {
                 ImportPhase::Opened => MigrationGate::Open,
             },
         }
+    }
+
+    pub(crate) fn granted(&self) -> bool {
+        self.active().is_some_and(MigrationOperation::is_granted)
     }
 
     /// Whether the gate refuses `operation`.
@@ -501,7 +525,8 @@ impl MigrationState {
             let finished = self
                 .operations
                 .iter()
-                .find(|(_, old)| old.is_finished())
+                // The sole import identifies which topics retain their linked batches.
+                .find(|(_, old)| old.is_finished() && old.export().is_some())
                 .map(|(&id, _)| id)
                 .ok_or(MigrationError::HistoryFull)?;
             let _dropped = self.operations.remove(&finished);
@@ -648,6 +673,9 @@ impl MigrationState {
         }
         group.seal = Some(receipt.seal);
         group.sealed_slots |= bit;
+        if group.all_sealed() {
+            export.sealed_groups += 1;
+        }
         operation.updated_op = metadata_op;
         operation.complete_seal();
         Ok(())
@@ -683,6 +711,7 @@ impl MigrationState {
             return Ok(());
         }
         frozen.unsealed_op = Some(unseal_op);
+        export.unsealed_groups += 1;
         operation.updated_op = metadata_op;
         if operation.complete_unseal() {
             self.finish(operation_id, generation, false);
@@ -833,7 +862,7 @@ impl MigrationOperation {
     #[must_use]
     pub fn final_manifest(&self) -> Option<MigrationDigest> {
         let export = self.export()?;
-        if !export.groups.values().all(FrozenGroup::all_sealed) {
+        if export.sealed_groups != export.groups.len() {
             return None;
         }
         let mut hash = blake3::Hasher::new_derive_key("apache.iggy migration final manifest v1");
@@ -1019,12 +1048,7 @@ impl MigrationOperation {
         let MigrationRole::Export(export) = &mut self.role else {
             return false;
         };
-        if export.phase == ExportPhase::Aborting
-            && export
-                .groups
-                .values()
-                .all(|group| group.unsealed_op.is_some())
-        {
+        if export.phase == ExportPhase::Aborting && export.unsealed_groups == export.groups.len() {
             export.phase = ExportPhase::Aborted;
             return true;
         }
@@ -1221,6 +1245,13 @@ impl ClusterState {
         }
         if request.expected_revision != self.revision {
             return Some(ApplyReply::err(ManageClusterResult::RevisionChanged));
+        }
+        if matches!(
+            request.action,
+            WireClusterAction::BeginMigration { .. } | WireClusterAction::BeginImport { .. }
+        ) && self.migration.granted()
+        {
+            return Some(ApplyReply::err(ManageClusterResult::Migrated));
         }
         let (metadata_op, now_us) = (context.metadata_op, timestamp.as_micros());
         let roster = resolved.static_roster;
@@ -1440,7 +1471,8 @@ impl ClusterState {
             }
             for (_, topic) in &stream.topics {
                 let resolved = &topic.resolved;
-                if topic.shadow.is_some()
+                if topic.partitions.len() > MAX_PARTITIONS_PER_REQUEST as usize
+                    || topic.shadow.is_some()
                     || resolved.tiered_storage
                     || resolved.geo_mode.is_some()
                     || resolved.runtime.geo_topic
@@ -1497,6 +1529,8 @@ impl ClusterState {
                 catalog_revision: streams.namespace_revision,
                 metadata,
                 groups,
+                sealed_groups: 0,
+                unsealed_groups: 0,
                 seal_request: None,
                 final_manifest: None,
                 decision: None,

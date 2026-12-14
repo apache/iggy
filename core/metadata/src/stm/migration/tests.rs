@@ -84,6 +84,23 @@ fn given_an_export_when_sealing_and_granting_should_walk_every_phase_and_bind_th
     assert_eq!(inner.cluster.migration.generation_floor(), 1);
     assert_eq!(inner.cluster.migration.gate(), MigrationGate::Sealed);
     assert!(inner.cluster.validate().is_ok());
+    for (id, action) in [
+        (4, WireClusterAction::CancelAdmission { operation_id: 1 }),
+        (
+            5,
+            WireClusterAction::ActivateRelease {
+                source_level: 1,
+                target_level: 2,
+            },
+        ),
+        (6, begin_action(2)),
+    ] {
+        let request = resolved_request(id, inner.cluster.revision, action);
+        assert_eq!(
+            apply_at(&mut inner, &request, client(op + 1)).code,
+            IggyError::ClusterMigrated.as_code()
+        );
+    }
 }
 
 #[test]
@@ -116,13 +133,16 @@ fn given_an_export_when_aborting_should_unseal_every_group_before_reaching_abort
 }
 
 #[test]
-fn given_an_export_without_a_seal_when_aborting_should_still_wait_for_every_unseal() {
+fn given_an_export_without_a_seal_when_aborting_should_keep_serving_traffic() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
     op += 1;
     let abort = decide_request(2, &inner, export, WireMigrationDecision::Abort);
     committed(&apply_at(&mut inner, &abort, checksummed(op)));
     assert_eq!(phase(&inner, export), ExportPhase::Aborting);
+    assert_eq!(inner.cluster.migration.gate(), MigrationGate::CatalogFrozen);
+    assert!(!inner.cluster.migration.refuses(Operation::SendMessages));
+    assert!(inner.cluster.migration.refuses(Operation::CreateStream));
     for key in frozen_groups(&inner, export) {
         op += 1;
         assert_eq!(report(&mut inner, unseal(export, key, op), op).code, 0);
@@ -349,6 +369,30 @@ fn given_a_full_history_when_beginning_should_drop_the_oldest_finished_attempt()
 }
 
 #[test]
+fn given_partial_seal_receipts_when_recovering_should_count_each_group_once() {
+    let (mut inner, mut op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    op += 1;
+    seal(&mut inner, 2, export, op);
+    let (key, group) = first_group(&inner, export);
+    for member in group.participants {
+        op += 1;
+        let receipt = sealed(export, key, member.slot, u128::from(member.disk), 9);
+        assert_eq!(report(&mut inner, receipt, op).code, 0);
+    }
+    assert_eq!(phase(&inner, export), ExportPhase::Sealing);
+    let snapshot = rmp_serde::to_vec(&inner.cluster.migration).expect("snapshot");
+    let restored = rmp_serde::from_slice::<MigrationState>(&snapshot).expect("restore");
+    assert_eq!(restored, inner.cluster.migration);
+    inner.cluster.migration = restored;
+    op = seal_every_group(&mut inner, export, op);
+    assert_eq!(phase(&inner, export), ExportPhase::Sealed);
+    assert_ne!(final_manifest(&inner, export), NO_DIGEST);
+    assert_eq!(inner.cluster.revision, op);
+    assert!(inner.cluster.validate().is_ok());
+}
+
+#[test]
 fn given_a_seal_receipt_when_it_names_another_disk_or_seal_should_refuse_it() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
@@ -383,6 +427,24 @@ fn given_an_export_when_the_catalog_lacks_the_transfer_profile_should_refuse_to_
         .resolved
         .runtime
         .durability = Durability::Replicated;
+    let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+    assert_refused(
+        &apply_at(&mut inner, &request, client(op)),
+        ManageClusterResult::InvalidCommand,
+    );
+    assert!(inner.cluster.migration.is_empty());
+}
+
+#[test]
+fn given_too_many_partitions_in_a_topic_when_beginning_should_leave_the_catalog_open() {
+    let (mut inner, op) = activated();
+    let partitions = &mut inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].partitions;
+    let first = partitions[0].clone();
+    let count = iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST as usize + 1;
+    partitions.resize(count, first);
+    for (id, partition) in partitions.iter_mut().enumerate() {
+        partition.id = id;
+    }
     let request = resolved_request(1, inner.cluster.revision, begin_action(1));
     assert_refused(
         &apply_at(&mut inner, &request, client(op)),

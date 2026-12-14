@@ -256,6 +256,8 @@ async fn given_an_import_partition_when_the_import_stores_offsets_without_an_own
     for (kind, id, offset) in [
         (ConsumerKind::ConsumerGroup, 7, 3),
         (ConsumerKind::Consumer, 2, 4),
+        (ConsumerKind::ExternalGroup, 7, 1 << 40),
+        (ConsumerKind::ExternalGroup, 1, 0),
     ] {
         let request = partition.imported_offset_request(kind, id, offset).unwrap();
         let (sender, stored) = consensus::oneshot_channel();
@@ -269,6 +271,7 @@ async fn given_an_import_partition_when_the_import_stores_offsets_without_an_own
         StoredOffsets {
             consumers: vec![(2, 4)],
             groups: vec![(7, 3)],
+            external_groups: vec![(1, 0), (7, 1 << 40)],
         }
     );
 }
@@ -281,7 +284,11 @@ async fn given_a_partition_without_an_import_when_the_import_stores_an_offset_sh
         .await;
     commit_all(&mut partition).await;
 
-    for kind in [ConsumerKind::ConsumerGroup, ConsumerKind::Consumer] {
+    for kind in [
+        ConsumerKind::ConsumerGroup,
+        ConsumerKind::Consumer,
+        ConsumerKind::ExternalGroup,
+    ] {
         let request = partition.imported_offset_request(kind, 7, 0).unwrap();
         let (sender, refused) = consensus::oneshot_channel();
         partition.on_request(request, Some(sender)).await;

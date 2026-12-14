@@ -21,7 +21,6 @@ use crate::{
     IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame, bus_timeout, channel,
 };
 use consensus::{MetadataHandle, PartitionsHandle};
-use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
 use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
@@ -31,7 +30,7 @@ use partitions::migration_import::{
     ImportFenceTarget, ImportPlacement, ImportedMessage, StoredOffsets, import_batches,
     place_import,
 };
-use partitions::{IggyPartition, LinkedGap, linked_request};
+use partitions::{IggyPartition, LinkedGap, linked_request_in};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::Duration;
@@ -74,6 +73,8 @@ pub enum MigrationImportReply {
     /// The log holds offsets below `next_offset` that the step repeats. The
     /// caller compares them with what the log holds before it goes on.
     Resent {
+        /// The original step, returned for duplicate verification.
+        messages: Vec<ImportedMessage>,
         /// The offset after the last message of the log.
         next_offset: u64,
     },
@@ -234,7 +235,7 @@ where
         };
         match step {
             MigrationImportStep::Messages(messages) => {
-                self.propose_messages(namespace, created_revision, &messages)
+                self.propose_messages(namespace, created_revision, messages)
                     .await
             }
             MigrationImportStep::Offsets(offsets) => {
@@ -252,7 +253,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        messages: &[ImportedMessage],
+        messages: Vec<ImportedMessage>,
     ) -> Started {
         let Some(first) = messages.first() else {
             return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
@@ -276,7 +277,10 @@ where
         let gap = match place_import(first.offset, next_offset) {
             Ok(ImportPlacement::Append(gap)) => gap,
             Ok(ImportPlacement::Resent) => {
-                return Started::Done(MigrationImportReply::Resent { next_offset });
+                return Started::Done(MigrationImportReply::Resent {
+                    next_offset,
+                    messages,
+                });
             }
             Err(_) => {
                 return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidOffset(
@@ -284,7 +288,7 @@ where
                 )));
             }
         };
-        let Ok(mut batches) = import_batches(namespace, messages) else {
+        let Ok(mut batches) = import_batches(namespace, &messages) else {
             return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
         };
         let metadata_op = self.plane.metadata().applied_frontier().get();
@@ -305,10 +309,9 @@ where
             let Ok(batch) = batch else {
                 return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
             };
-            let Some(count) = batch_message_count(&batch) else {
-                break;
-            };
-            let Ok(request) = linked_request(namespace, created_revision, metadata_op, &batch)
+            let count = batch.count;
+            let Ok(request) =
+                linked_request_in(namespace, created_revision, metadata_op, batch.buffer)
             else {
                 break;
             };
@@ -353,6 +356,12 @@ where
                     .groups
                     .iter()
                     .map(|&(id, offset)| (ConsumerKind::ConsumerGroup, id, offset)),
+            )
+            .chain(
+                offsets
+                    .external_groups
+                    .iter()
+                    .map(|&(id, offset)| (ConsumerKind::ExternalGroup, id, offset)),
             );
         let mut proposed = Vec::new();
         for (kind, id, offset) in entries {
@@ -385,7 +394,10 @@ where
         }
         if proposed.is_empty() {
             return Started::Done(
-                if offsets.consumers.is_empty() && offsets.groups.is_empty() {
+                if offsets.consumers.is_empty()
+                    && offsets.groups.is_empty()
+                    && offsets.external_groups.is_empty()
+                {
                     MigrationImportReply::Installed { stored: 0 }
                 } else {
                     MigrationImportReply::Rejected(IggyError::TransientNotAccepted)
@@ -427,10 +439,4 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
         },
         (false, None) => MigrationImportReply::Rejected(IggyError::TransientNotAccepted),
     }
-}
-
-fn batch_message_count(batch: &[u8]) -> Option<u32> {
-    BatchHeader::decode(batch)
-        .ok()
-        .map(|header| header.message_count)
 }

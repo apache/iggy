@@ -950,6 +950,9 @@
     "15054": "cluster_activation_level_mismatch",
     "15055": "cluster_activation_cancellation_closed",
     "15056": "cluster_store_authority_unknown",
+    "15057": "cluster_migrated",
+    "15058": "cluster_import_closed",
+    "15059": "cluster_migration_producer_state",
     "15060": "cluster_attestation_mismatch"
   },
   "vectors": {

@@ -625,6 +625,8 @@ pub struct LocalPipeline {
     prepare_queue: VecDeque<PipelineEntry>,
     /// Requests awaiting a prepare slot; cap [`Self::request_queue_max`].
     request_queue: VecDeque<RequestEntry>,
+    /// A mutable borrow can replace a request, so count again after one.
+    queued_commands: Cell<Option<usize>>,
     /// Depth bound for `prepare_queue`; [`PIPELINE_PREPARE_QUEUE_MAX`]
     /// unless the operator overrode it (`[metadata]` in the server
     /// config).
@@ -681,6 +683,7 @@ impl LocalPipeline {
         Self {
             prepare_queue: VecDeque::new(),
             request_queue: VecDeque::new(),
+            queued_commands: Cell::new(Some(0)),
             prepare_queue_max,
             request_queue_max,
         }
@@ -747,13 +750,36 @@ impl LocalPipeline {
         if self.request_queue_full() {
             return Err(entry);
         }
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value + 1));
+        }
         self.request_queue.push_back(entry);
         Ok(())
     }
 
     /// Pop request-queue head. Called when a prepare commits and frees a slot.
     pub fn pop_request(&mut self) -> Option<RequestEntry> {
-        self.request_queue.pop_front()
+        let entry = self.request_queue.pop_front()?;
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value - 1));
+        }
+        Some(entry)
+    }
+
+    /// Whether a state machine command is parked behind the prepare queue.
+    #[must_use]
+    pub fn has_queued_commands(&self) -> bool {
+        self.queued_commands.get().unwrap_or_else(|| {
+            let count = self
+                .request_queue
+                .iter()
+                .filter(|entry| entry.message.header().operation == Operation::StateMachineCommand)
+                .count();
+            self.queued_commands.set(Some(count));
+            count
+        }) != 0
     }
 
     /// The parked requests, oldest first.
@@ -770,6 +796,7 @@ impl LocalPipeline {
             .iter_mut()
             .rev()
             .find(|request| matches(request))
+            .inspect(|_| self.queued_commands.set(None))
     }
 
     /// The oldest parked request.
@@ -975,6 +1002,7 @@ impl LocalPipeline {
     pub fn clear(&mut self) {
         self.prepare_queue = VecDeque::new();
         self.request_queue = VecDeque::new();
+        self.queued_commands.set(Some(0));
     }
 
     /// Drop reply senders on all prepare entries; receivers wake with
@@ -991,6 +1019,7 @@ impl LocalPipeline {
     /// Removed entries drop their reply senders and automatic commit reservations.
     /// Prepare entries are unaffected.
     pub fn retain_requests(&mut self, mut keep: impl FnMut(&RequestEntry) -> bool) {
+        self.queued_commands.set(None);
         self.request_queue.retain(|request| keep(request));
     }
 
@@ -1003,6 +1032,7 @@ impl LocalPipeline {
     /// `is_primary() && is_normal()` and panics the shard pump.
     pub fn clear_request_queue(&mut self) {
         self.request_queue.clear();
+        self.queued_commands.set(Some(0));
     }
 }
 

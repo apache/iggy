@@ -41,9 +41,7 @@ use std::sync::Arc;
 /// Server-originated command that installs the users of one import step at
 /// their ids, with the read-grant index of each user that has stream grants.
 ///
-/// Never decoded from the wire: [`apply_user_import`] builds it from a
-/// committed `ManageClusterResolved` prepare, so every replica and WAL replay
-/// apply the same one.
+/// Each replica reconstructs the request from the committed `ManageClusterResolved` prepare, including during WAL replay.
 #[derive(Debug, Clone)]
 pub struct ImportUsersRequest {
     users: Vec<WireImportUser>,

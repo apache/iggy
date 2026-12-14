@@ -17,20 +17,21 @@
 
 use crate::IggyPartition;
 use crate::linked_append::LinkedGap;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, MAX_TIMESTAMP_DELTA_MICROS};
+use iggy_binary_protocol::batch::{
+    BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, MAX_TIMESTAMP_DELTA_MICROS,
+};
 use iggy_binary_protocol::requests::cluster::{
     WireImportedMessage, WireStoredOffset, WireStoredOffsets,
 };
-use iggy_common::{ConsumerKind, IggyError};
+use iggy_common::{ConsumerKind, IggyError, calculate_checksum};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::Message;
-use server_common::send_messages::{
-    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, decode_batch_slice,
-};
+use server_common::iobuf::Owned;
+use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::IggyNamespace;
+use server_common::{MESSAGE_ALIGN, Message};
 use std::sync::atomic::Ordering;
 
 pub(crate) use fence::{ImportFence, mark_import_resumption};
@@ -49,6 +50,8 @@ pub struct StoredOffsets {
     pub consumers: Vec<(u32, u64)>,
     /// Offsets of consumer groups, by group id.
     pub groups: Vec<(u32, u64)>,
+    /// External positions keyed by group id in their own offset space.
+    pub external_groups: Vec<(u32, u64)>,
 }
 
 /// One message of another cluster's partition, as a read of it returns it.
@@ -56,7 +59,7 @@ pub struct StoredOffsets {
 pub struct ImportedMessage {
     /// The offset the source assigned.
     pub offset: u64,
-    /// The message id the source stored. Never zero.
+    /// The message id the source stored, including zero.
     pub id: u128,
     /// The time the source stored the message's batch, in microseconds.
     pub timestamp: u64,
@@ -81,12 +84,6 @@ pub enum ImportBatchError {
         previous: u64,
         /// The offset that does not follow it.
         found: u64,
-    },
-    /// A stored message never has id zero, so the source did not store this one.
-    #[error("the message at offset {offset} has id zero")]
-    ZeroId {
-        /// The offset of the message.
-        offset: u64,
     },
     /// A message is too large for a stored batch.
     #[error("the message at offset {offset} does not fit a stored batch")]
@@ -169,7 +166,15 @@ where
                 ))
             })
             .collect();
-        StoredOffsets { consumers, groups }
+        let mut external_groups = self
+            .durable_consumer_offsets
+            .committed_entries(ConsumerKind::ExternalGroup);
+        external_groups.sort_unstable_by_key(|&(id, _)| id);
+        StoredOffsets {
+            consumers,
+            groups,
+            external_groups,
+        }
     }
 
     /// The request that stores `offset` for the consumer or group
@@ -218,6 +223,7 @@ impl From<WireStoredOffsets> for StoredOffsets {
         Self {
             consumers: pairs(offsets.consumers),
             groups: pairs(offsets.groups),
+            external_groups: pairs(offsets.external_groups),
         }
     }
 }
@@ -233,6 +239,7 @@ impl From<StoredOffsets> for WireStoredOffsets {
         Self {
             consumers: entries(offsets.consumers),
             groups: entries(offsets.groups),
+            external_groups: entries(offsets.external_groups),
         }
     }
 }
@@ -344,18 +351,30 @@ pub fn stored_batches(
     namespace: IggyNamespace,
     messages: &[ImportedMessage],
 ) -> Result<Vec<Vec<u8>>, ImportBatchError> {
-    import_batches(namespace, messages)?.collect()
+    import_batches(namespace, messages)?
+        .map(|batch| {
+            batch.map(|batch| batch.buffer.as_slice()[size_of::<RoutedRequestHeader>()..].to_vec())
+        })
+        .collect()
+}
+
+/// A batch ready for [`crate::linked_request_in`].
+pub struct ImportBatch {
+    /// Storage for the request header followed by the batch and its frames.
+    pub buffer: Owned<MESSAGE_ALIGN>,
+    /// Messages in this batch.
+    pub count: u32,
 }
 
 /// Build each batch only when its primary has room to propose it.
 ///
 /// # Errors
-/// Returns an error before any proposal for a noncontiguous step or an invalid id.
+/// Returns an error before any proposal for an empty or noncontiguous step.
 /// Each item may also fail if the batch does not fit.
 pub fn import_batches(
     namespace: IggyNamespace,
     mut messages: &[ImportedMessage],
-) -> Result<impl Iterator<Item = Result<Vec<u8>, ImportBatchError>> + '_, ImportBatchError> {
+) -> Result<impl Iterator<Item = Result<ImportBatch, ImportBatchError>> + '_, ImportBatchError> {
     check_contiguous(messages)?;
     Ok(std::iter::from_fn(move || {
         if messages.is_empty() {
@@ -370,11 +389,6 @@ pub fn import_batches(
 fn check_contiguous(messages: &[ImportedMessage]) -> Result<(), ImportBatchError> {
     if messages.is_empty() {
         return Err(ImportBatchError::Empty);
-    }
-    if let Some(message) = messages.iter().find(|message| message.id == 0) {
-        return Err(ImportBatchError::ZeroId {
-            offset: message.offset,
-        });
     }
     for pair in messages.windows(2) {
         if pair[0].offset.checked_add(1) != Some(pair[1].offset) {
@@ -406,37 +420,56 @@ fn run_length(messages: &[ImportedMessage]) -> usize {
 fn stored_batch(
     namespace: IggyNamespace,
     messages: &[ImportedMessage],
-) -> Result<Vec<u8>, ImportBatchError> {
+) -> Result<ImportBatch, ImportBatchError> {
+    const REQUEST: usize = size_of::<RoutedRequestHeader>();
+    const PREFIX: usize = REQUEST + BATCH_HEADER_SIZE;
     let first = &messages[0];
     let too_large = |message: &ImportedMessage| ImportBatchError::TooLarge {
         offset: message.offset,
     };
-    let mut batch = IggyMessages::with_capacity(messages.len());
+    let mut origin = first.origin_timestamp;
+    let mut size = PREFIX;
     for message in messages {
-        batch.push(IggyMessage {
-            header: IggyMessageHeader {
-                id: message.id,
-                origin_timestamp: message.origin_timestamp,
-                user_headers_length: u32::try_from(message.user_headers.len())
-                    .map_err(|_| too_large(message))?,
-                payload_length: u32::try_from(message.payload.len())
-                    .map_err(|_| too_large(message))?,
-                ..IggyMessageHeader::default()
-            },
-            payload: message.payload.clone(),
-            user_headers: (!message.user_headers.is_empty()).then(|| message.user_headers.clone()),
-        });
+        origin = origin.min(message.origin_timestamp);
+        size = size
+            .checked_add(BATCH_MESSAGE_HEADER_SIZE)
+            .and_then(|size| size.checked_add(message.payload.len()))
+            .and_then(|size| size.checked_add(message.user_headers.len()))
+            .filter(|&size| u32::try_from(size).is_ok())
+            .ok_or_else(|| too_large(message))?;
     }
-    let mut owned =
-        SendMessagesOwned::from_messages(namespace, &batch).map_err(|_| too_large(first))?;
-    owned.header.base_offset = first.offset;
-    owned.header.base_timestamp = first.timestamp;
-    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
-    let mut bytes = Vec::with_capacity(BATCH_HEADER_SIZE + owned.blob.len());
-    bytes.resize(BATCH_HEADER_SIZE, 0);
-    owned.header.encode_into(&mut bytes);
-    bytes.extend_from_slice(&owned.blob);
-    Ok(bytes)
+    let count = u32::try_from(messages.len()).map_err(|_| too_large(first))?;
+    let mut buffer = Owned::with_capacity(size);
+    buffer.extend_from_slice(&[0; PREFIX]);
+    for (index, message) in (0..count).zip(messages) {
+        let start = buffer.as_slice().len();
+        let mut frame = [0; BATCH_MESSAGE_HEADER_SIZE];
+        let mut fields = &mut frame[size_of::<u64>()..];
+        fields.put_u128_le(message.id);
+        fields.put_u32_le(index);
+        fields.put_u32_le(
+            u32::try_from(message.origin_timestamp - origin).map_err(|_| too_large(message))?,
+        );
+        fields
+            .put_u32_le(u32::try_from(message.user_headers.len()).map_err(|_| too_large(message))?);
+        fields.put_u32_le(u32::try_from(message.payload.len()).map_err(|_| too_large(message))?);
+        buffer.extend_from_slice(&frame);
+        buffer.extend_from_slice(&message.payload);
+        buffer.extend_from_slice(&message.user_headers);
+        let (checksum, content) = buffer.as_mut_slice()[start..].split_at_mut(size_of::<u64>());
+        checksum.copy_from_slice(&calculate_checksum(content).to_le_bytes());
+    }
+    let mut header = BatchHeader::new(
+        namespace.partition_id() as u64,
+        origin,
+        (size - REQUEST) as u64,
+        count,
+    );
+    header.base_offset = first.offset;
+    header.base_timestamp = first.timestamp;
+    header.batch_checksum = header.checksum_for_blob(&buffer.as_slice()[PREFIX..]);
+    header.encode_into(&mut buffer.as_mut_slice()[REQUEST..PREFIX]);
+    Ok(ImportBatch { buffer, count })
 }
 
 #[cfg(test)]

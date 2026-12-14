@@ -16,11 +16,9 @@
 // under the License.
 
 use crate::dispatch::authz::authorize_attached;
-use crate::dispatch::failure::{
-    ClientOrigin, FrameChannel, send_non_replicated_bytes, send_non_replicated_deny,
-};
+use crate::dispatch::failure::{ClientOrigin, FrameChannel, send_non_replicated_result};
 use crate::shell::{ShellBus, ShellShard};
-use crate::wire::request_body;
+use bytes::Bytes;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
@@ -29,7 +27,7 @@ use iggy_binary_protocol::codes::{
 use iggy_binary_protocol::requests::cluster::{
     ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
 };
-use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode};
+use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireEncode};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
@@ -53,7 +51,7 @@ use std::rc::Rc;
 pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
-    request: &Message<RoutedRequestHeader>,
+    request: Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
 ) where
@@ -63,20 +61,20 @@ pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    match import_partition(shard, request, user_id, attachment).await {
-        Ok(response) => {
-            send_non_replicated_bytes(
-                shard,
-                request,
-                origin,
-                response.to_bytes(),
-                FrameChannel::Reply,
-                "import_partition",
-            )
-            .await;
-        }
-        Err(error) => send_non_replicated_deny(shard, request, origin, error.as_code()).await,
-    }
+    let header = *request.header();
+    let result = import_partition(shard, request, user_id, attachment)
+        .await
+        .map(|response| response.to_bytes())
+        .map_err(|error| error.as_code());
+    send_non_replicated_result(
+        shard,
+        &header,
+        origin,
+        result,
+        FrameChannel::Reply,
+        "import_partition",
+    )
+    .await;
 }
 
 /// Why a closed import refuses the read `code` of `user_id`, if it does.
@@ -122,7 +120,7 @@ where
 
 async fn import_partition<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    request: &Message<RoutedRequestHeader>,
+    request: Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
 ) -> Result<ImportPartitionResponse, IggyError>
@@ -138,8 +136,10 @@ where
             .then_some(())
             .ok_or(IggyError::Unauthorized)
     })?;
-    let import = ImportPartitionRequest::decode_from(request_body(request))
-        .map_err(|_| IggyError::InvalidCommand)?;
+    let body = size_of::<RoutedRequestHeader>()..request.header().size as usize;
+    let frame = Bytes::from_owner(request.into_frozen().slice(body));
+    let import =
+        ImportPartitionRequest::decode_bytes(&frame).map_err(|_| IggyError::InvalidCommand)?;
     let namespace = IggyNamespace::try_new(
         import.stream_id as usize,
         import.topic_id as usize,
@@ -322,8 +322,8 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let next_offset = match shard
-        .migration_import(namespace, MigrationImportStep::Messages(messages.clone()))
+    let (next_offset, mut messages) = match shard
+        .migration_import(namespace, MigrationImportStep::Messages(messages))
         .await
     {
         MigrationImportReply::Appended {
@@ -335,7 +335,10 @@ where
                 appended,
             });
         }
-        MigrationImportReply::Resent { next_offset } => next_offset,
+        MigrationImportReply::Resent {
+            next_offset,
+            messages,
+        } => (next_offset, messages),
         MigrationImportReply::Rejected(error) => return Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
@@ -344,17 +347,18 @@ where
         }
     };
     let held = messages.partition_point(|message| message.offset < next_offset);
-    let (resent, rest) = messages.split_at(held);
+    let resent = &messages[..held];
     let stored = committed_messages(shard, namespace, resent).await?;
     verify_resent(&stored, resent, next_offset).map_err(|_| IggyError::ClusterRequestMismatch)?;
-    if rest.is_empty() {
+    if held == messages.len() {
         return Ok(ImportPartitionResponse::Appended {
             next_offset,
             appended: 0,
         });
     }
+    drop(messages.drain(..held));
     match shard
-        .migration_import(namespace, MigrationImportStep::Messages(rest.to_vec()))
+        .migration_import(namespace, MigrationImportStep::Messages(messages))
         .await
     {
         MigrationImportReply::Appended {

@@ -452,6 +452,9 @@ impl ClusterState {
         if request.expected_revision != self.revision {
             return ApplyReply::err(ManageClusterResult::RevisionChanged);
         }
+        if self.migration.granted() {
+            return ApplyReply::err(ManageClusterResult::Migrated);
+        }
         if self.metadata_sealed()
             || self.activation.active().is_some()
             || self.migration.active().is_some()
@@ -567,6 +570,9 @@ impl ClusterState {
         }
         if request.expected_revision != self.revision {
             return Some(ApplyReply::err(ManageClusterResult::RevisionChanged));
+        }
+        if self.migration.granted() {
+            return Some(ApplyReply::err(ManageClusterResult::Migrated));
         }
         if self.migration.active().is_some() {
             return Some(ApplyReply::err(ManageClusterResult::OperationActive));

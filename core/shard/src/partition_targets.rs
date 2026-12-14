@@ -228,7 +228,7 @@ where
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| topic.resolved.runtime)
+                .map_or_default(|topic| inner.partition_runtime(topic))
         })
     }
 

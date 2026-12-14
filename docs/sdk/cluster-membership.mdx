@@ -105,7 +105,9 @@ Client protocol 0.12.6 adds migration export and import operations. Rust, Java, 
 
 ## Export a cluster
 
-A migration export hands the authority over this cluster's data to another cluster. It needs release level 2, three metadata voters, authenticated replica links, and topics with three replicas and persisted message and offset durability. A topic with another replica count fails with `InvalidReplicationFactor`. Encrypted streams, tiered storage, geo topics, shadow topics and long-term logs fail with `InvalidCommand`. A generation at or below a finished attempt fails with `ClusterOperationFinished`.
+A migration export transfers authority over the source cluster's data to the destination. It requires release level 2, three metadata voters and authenticated replica links. Each topic needs three replicas and persisted message and offset durability.
+
+A topic with a different replica count fails with `InvalidReplicationFactor`. The source rejects encrypted streams, tiered storage, geo topics, shadow topics, long-term logs and topics with more than 1,000 partitions before the catalog freezes. These return `InvalidCommand`. A generation at or below a finished attempt fails with `ClusterOperationFinished`.
 
 Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
 
@@ -115,7 +117,9 @@ From `begin_migration`, creating or deleting streams, topics, partitions, groups
 
 Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the final copy can start.
 
-After the final copy, grant the export with its sealed manifest, the evidence digest and the target root, or abort it. An abort unseals every partition and lets writes resume. A grant permanently hands authority to the destination. A source that returns `ClusterMigrated` (15057) cannot accept another write. Direct clients to the destination after it opens.
+You can abort until the source grants the export. An abort during capture lets ordinary sends and offset commits continue while each partition confirms the abort. Once sealing starts, writes resume only after all partitions unseal.
+
+After the final copy, grant the export with its sealed manifest, the evidence digest and the target root. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
 
 After the grant, `attest_migration(node_id, &request)` asks one voter for its attestation of the decision. Each voter answers for itself. Send `POST /cluster/migrations/attest` directly to each node over HTTP. Check each node ID, operation ID and challenge against the request. Each node signs its answer using the key in the file named by `cluster.migration.attestation_key`. A node without a key returns `FeatureUnavailable`.
 
@@ -125,7 +129,7 @@ Use an empty destination with three metadata voters and authenticated replica li
 
 1. Call `begin_import` or `POST /cluster/imports` with the migration identity, generation, source cluster, manifest and verification key for this transfer. Keep the signing key with the supervisor.
 2. Install streams, topics, consumer groups and users at their source IDs with the binary `ImportCatalog` action. Supply a new password for each imported user. The source stores only hashes. Send at most two users per step over a protected connection. The destination hashes their plaintext passwords before replication. Personal access tokens do not transfer.
-3. Use the binary `ImportPartition` request (704) to copy messages and stored offsets and read them back. Compare the retained range and content of every partition with the sealed source, then call `prepare_import` or `POST /cluster/imports/prepare` with the root computed from that readback. Fence every partition at the source's exclusive end and wait for every replica to confirm.
+3. Use `ImportPartition` (704) to copy messages and offsets and read them back. Compare each partition's retained range and content against the sealed source. Check consumer, group and external group offsets separately. External group offsets can exceed the local log end. Call `prepare_import` or `POST /cluster/imports/prepare` with the root computed from that readback. Fence each partition at the source's exclusive end and wait for every replica to confirm.
 4. Verify the committed grant and archive its certificate before signing. Call `open_import` or `POST /cluster/imports/open` with the destination operation, the verified grant decision digest and the signature. The destination binds the signature to this migration, the source, the manifest, the target root and all durable fence ends. It trusts the holder of the signing key to verify the source decision and does not contact the source. Never sign after an abort or without a verified grant.
 
 There is no destination abort. Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.

@@ -426,10 +426,11 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             .inner
             .any_command(consensus.commit_min().saturating_add(1), matches)
             || consensus.with_pipeline(|pipeline| {
-                pipeline.pending_requests().any(|request| {
-                    request.message.header().operation == Operation::StateMachineCommand
-                        && matches(request.message.body())
-                })
+                pipeline.has_queued_commands()
+                    && pipeline.pending_requests().any(|request| {
+                        request.message.header().operation == Operation::StateMachineCommand
+                            && matches(request.message.body())
+                    })
             })
     }
 

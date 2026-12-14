@@ -744,4 +744,16 @@ Use the native batch layout with the source offsets and timestamps. Each batch m
 
 A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
 
-This server returns `FeatureUnavailable` (5) for migration requests.
+Migration needs authenticated replica links and release level 2. A source topic with more than 1,000 partitions returns `InvalidCommand` before capture. Import at most two users per step over a protected connection. The destination hashes passwords before replication.
+
+| Error | When it occurs |
+| --- | --- |
+| `FeatureUnavailable` (5) | The voter cannot attest without its key, disk identity or active cluster. |
+| `ClusterRequestMismatch` (15001) | A transfer step names the wrong generation or disagrees with stored data. |
+| `ClusterOperationActive` (15002) | The voter has no applied decision to attest, or the migration blocks a change. |
+| `ClusterOperationNotFound` (15003) | The operation is unknown. |
+| `ClusterActivationRequiresAuth` (15053) | Replica authentication is disabled. |
+| `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
+| `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |
+| `ClusterMigrationProducerState` (15059) | The export or seal cannot preserve producer state. |
+| `TransientNotAccepted` | A fence is waiting for durable receipts. Retry the same step. |

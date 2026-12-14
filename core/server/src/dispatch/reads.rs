@@ -514,7 +514,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             serve_attest_migration(shard, read, attachment, watermark).await;
         }
         IMPORT_PARTITION_CODE => {
-            serve_import_partition(shard, origin, &request, user_id, attachment).await;
+            serve_import_partition(shard, origin, request, user_id, attachment).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(

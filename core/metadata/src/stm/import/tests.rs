@@ -331,6 +331,23 @@ fn given_a_feature_outside_the_profile_when_installing_should_refuse_it() {
 }
 
 #[test]
+fn given_an_empty_topic_when_installing_should_create_it_without_assignments() {
+    let mut state = importing_state();
+    install(&mut state, &stream_step(0, "orders")).expect("stream");
+    let step = topic_step(0, 1, "empty", 0);
+    assert_eq!(
+        import_partitions_to_assign(&resolved(step.clone()), 1 << 20),
+        Ok(Some(0))
+    );
+    install(&mut state, &step).expect("empty topic");
+    assert!(
+        state.items.get(0).expect("stream").topics[1]
+            .partitions
+            .is_empty()
+    );
+}
+
+#[test]
 fn given_a_topic_step_when_the_primary_admits_it_should_assign_and_record_its_groups() {
     let mut unassigned = resolved(topic_step(0, 1, "eu", 3));
     if let WireClusterAction::ImportCatalog(import) = &mut unassigned.request.action
@@ -428,6 +445,8 @@ fn given_an_export_when_a_topic_was_created_after_it_began_should_not_take_impor
                 voters: Vec::new(),
             },
             groups: BTreeMap::new(),
+            sealed_groups: 0,
+            unsealed_groups: 0,
             seal_request: None,
             final_manifest: None,
             decision: None,
