@@ -191,6 +191,50 @@ func TestSerialize_SendMessagesMatchesTheGoldenVector(t *testing.T) {
 	}
 }
 
+// TestSerialize_SendMessagesChecksumsTheFramesBehindUserHeaders pins the walk that gathers the frame checksums: the user headers of a frame move every frame after it
+func TestSerialize_SendMessagesChecksumsTheFramesBehindUserHeaders(t *testing.T) {
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(2))
+	request := SendMessages{
+		StreamId:     streamId,
+		TopicId:      topicId,
+		Partitioning: iggcon.None(),
+		Messages: []iggcon.IggyMessage{
+			{Header: iggcon.MessageHeader{Id: iggcon.MessageID{1}}, Payload: []byte("first-payload"), UserHeaders: []byte("first-user-header-bytes")},
+			{Header: iggcon.MessageHeader{Id: iggcon.MessageID{2}}, Payload: []byte("second-payload"), UserHeaders: []byte("second")},
+			{Header: iggcon.MessageHeader{Id: iggcon.MessageID{3}}, Payload: []byte("third-payload")},
+		},
+		Compression: iggcon.MESSAGE_COMPRESSION_NONE,
+	}
+
+	serialized, err := request.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	metadataLength := binary.LittleEndian.Uint32(serialized[0:4])
+	record := serialized[4+metadataLength:]
+	header, err := batch.DecodeHeader(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frameChecksums []byte
+	for frames := record[batch.HeaderSize:]; len(frames) > 0; {
+		frame, err := batch.DecodeMessageHeader(frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frameChecksums = append(frameChecksums, frames[:8]...)
+		frames = frames[batch.MessageHeaderSize+int(frame.PayloadLength)+int(frame.UserHeadersLength):]
+	}
+	if len(frameChecksums) != 8*len(request.Messages) {
+		t.Fatalf("the record holds %d frames, want %d", len(frameChecksums)/8, len(request.Messages))
+	}
+	if got := header.Checksum(frameChecksums); got != header.BatchChecksum {
+		t.Errorf("batch checksum = %d, recomputed %d", header.BatchChecksum, got)
+	}
+}
+
 func TestSerialize_SendMessagesRequest(t *testing.T) {
 	message1 := generateTestMessage(t, "data1")
 	streamId, _ := iggcon.NewIdentifier("test_stream_id")

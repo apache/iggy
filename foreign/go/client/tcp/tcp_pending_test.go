@@ -23,15 +23,15 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestOperationFramePool_ReturnedBytesAllocateNothingForTheNextFrame pins the frame pool's promise: every way a frame gives up its bytes returns them, so the copy the next operation owns allocates nothing
-func TestOperationFramePool_ReturnedBytesAllocateNothingForTheNextFrame(t *testing.T) {
+// TestFramePool_ReturnedBytesServeTheNextFrame pins the frame pool's promise: every way a frame gives up its bytes returns them, so the next frame of that size allocates only itself
+func TestFramePool_ReturnedBytesServeTheNextFrame(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector makes sync.Pool drop entries at random")
 	}
 	registry := newOperationRegistry(DefaultMaxPendingOperations, DefaultMaxPendingOperationBytes)
+	reservation := &frameReservation{owner: registry}
 	request := make([]byte, 64<<10)
 	for name, giveUp := range map[string]func(*operationFrame){
-		"no operation took the copy":  func(f *operationFrame) { putFrameBytes(f.pooled, f.data) },
 		"its last holder released it": func(f *operationFrame) { f.release() },
 		"the registry released it last": func(f *operationFrame) {
 			registry.mu.Lock()
@@ -39,15 +39,28 @@ func TestOperationFramePool_ReturnedBytesAllocateNothingForTheNextFrame(t *testi
 			registry.mu.Unlock()
 		},
 	} {
-		// The frame is reused so that only its bytes are counted
-		frame := operationFrame{reservation: &frameReservation{owner: registry}}
 		allocs := testing.AllocsPerRun(100, func() {
-			// The copy is taken the way driveWithProtocol takes it
-			pooled := operationFramePool.Get().(*[]byte)
-			frame.data, frame.pooled = append((*pooled)[:0], request...), pooled
-			frame.refs.Store(1)
-			giveUp(&frame)
+			frame := copyFrame(request)
+			frame.reservation = reservation
+			giveUp(frame)
 		})
-		assert.Zero(t, allocs, name)
+		assert.Equal(t, 1.0, allocs, name)
+	}
+}
+
+// TestFramePool_AFrameHoldsLessThanTwiceItsLength pins the bound that the byte limit of the registry relies on: whatever bytes the frame before it returned, a frame takes only bytes of its own size class
+func TestFramePool_AFrameHoldsLessThanTwiceItsLength(t *testing.T) {
+	source := make([]byte, maxPooledBufSize+1)
+	for boundary := 1; boundary <= maxPooledBufSize; boundary *= 2 {
+		for _, size := range []int{boundary, boundary + 1} {
+			for _, earlier := range []int{min(2*boundary, maxPooledBufSize), maxPooledBufSize} {
+				// sync.Pool hands the bytes that a goroutine returned last to its next take
+				copyFrame(source[:earlier]).release()
+				frame := copyFrame(source[:size])
+				assert.Less(t, cap(frame.data), 2*size, "a frame of %d bytes after one of %d", size, earlier)
+				assert.Equal(t, size <= maxPooledBufSize, frame.pooled != nil, "only a frame within the ceiling takes pooled bytes, size %d", size)
+				frame.release()
+			}
+		}
 	}
 }
