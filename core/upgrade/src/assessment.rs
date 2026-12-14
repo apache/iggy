@@ -93,6 +93,8 @@ pub struct GroupEvidence {
 /// One volume and what the route needs on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeCapacity {
+    /// All slots that use this volume, including shared backup volumes.
+    pub slots: BTreeSet<NodeSlot>,
     /// The mount point or device of the volume.
     pub volume: String,
     /// Bytes available now, after earlier reservations.
@@ -110,8 +112,10 @@ pub struct RecoveryPoint {
     pub label: String,
     /// The metadata position the backup ends at.
     pub metadata: MetadataPosition,
-    /// The slots the backup covers.
-    pub slots: BTreeSet<NodeSlot>,
+    /// The cluster lifetime from the backup.
+    pub lifetime: ClusterLifetime,
+    /// The exact storage incarnation saved for each slot.
+    pub disks: BTreeMap<NodeSlot, DiskIncarnation>,
 }
 
 /// What the deployment looked like when the assessment ran.
@@ -121,7 +125,9 @@ pub struct DeploymentObservation {
     pub lifetime: ClusterLifetime,
     /// Every slot, voters and learners.
     pub slots: Vec<SlotObservation>,
-    /// Every replicated group with fresh copy evidence.
+    /// The group roster from committed metadata, independent of the sampled reports.
+    pub committed_groups: BTreeSet<GroupNamespace>,
+    /// Evidence for every committed group, including metadata. Omitting a group blocks execution.
     pub groups: Vec<GroupEvidence>,
     /// Membership, placement or activation work still running.
     pub pending_operations: Vec<String>,
@@ -168,7 +174,9 @@ pub enum BlockerKind {
     ArtifactDrift,
     /// A slot is not ready.
     UnhealthySlot,
-    /// A group lacks an eligible copy on every other voter.
+    /// The observation lacks a required group, slot or volume binding.
+    IncompleteObservation,
+    /// One or more voters cannot serve their copy.
     GroupDegraded,
     /// A group has fewer than three voters, so one stop loses its quorum or its only copy.
     GroupTooSmall,
@@ -210,6 +218,8 @@ pub enum NextAction {
     ChooseAnotherRoute,
     /// Bring every slot to the same build line first.
     UnifySource,
+    /// Repeat the observation with complete evidence.
+    ObserveAgain,
     /// Restore the slot or the copy, then reassess.
     RestoreHealth,
     /// Wait for the cluster to finish recovering, then reassess.
@@ -337,14 +347,14 @@ impl Assessment {
     }
 }
 
-/// An assessment that could not encode its inputs.
+/// Duplicate observations or an input encoding failure.
 #[derive(Debug, thiserror::Error)]
 pub enum AssessmentError {
     /// Each slot may occur only once in the observation.
-    #[error("duplicate deployment slot {0}")]
+    #[error("duplicate {0}")]
     DuplicateSlot(NodeSlot),
     /// Each group must have a single set of observed voters.
-    #[error("duplicate group {0}")]
+    #[error("duplicate {0}")]
     DuplicateGroup(GroupNamespace),
     /// The canonical input encoding failed.
     #[error("cannot encode the assessment inputs: {0}")]
@@ -354,7 +364,7 @@ pub enum AssessmentError {
 /// Assess `request` against `observation` under `control` without changing anything.
 ///
 /// # Errors
-/// Returns [`AssessmentError`] when the inputs cannot be encoded for the digest.
+/// Returns [`AssessmentError`] for duplicate slots or groups, or if digest encoding fails.
 pub fn assess(
     matrix: &SupportMatrix,
     request: &AssessmentRequest,
@@ -451,29 +461,49 @@ fn evidence_blockers(
     blockers: &mut Vec<Blocker>,
 ) {
     let known: BTreeSet<_> = observation.slots.iter().map(|slot| slot.slot).collect();
-    if observation.groups.is_empty() {
-        blockers.push(Blocker {
-            kind: BlockerKind::GroupDegraded,
-            owner: BlockerOwner::Cluster,
-            subject: "missing group evidence".to_owned(),
-            next_action: NextAction::RestoreHealth,
-        });
+    let reported: BTreeSet<_> = observation
+        .groups
+        .iter()
+        .map(|group| group.namespace)
+        .collect();
+    let incomplete = |subject| Blocker {
+        kind: BlockerKind::IncompleteObservation,
+        owner: BlockerOwner::Operator,
+        subject,
+        next_action: NextAction::ObserveAgain,
+    };
+    if observation.committed_groups.is_empty() {
+        blockers.push(incomplete("committed group roster".into()));
     }
-    if observation.volumes.is_empty()
-        && (modes.contains(&StepMode::CoordinatedRestart)
-            || modes.contains(&StepMode::OfflineConversion))
-    {
-        blockers.push(Blocker {
-            kind: BlockerKind::InsufficientCapacity,
-            owner: BlockerOwner::Operator,
-            subject: "missing capacity evidence".to_owned(),
-            next_action: NextAction::FreeSpace,
-        });
+    for missing in observation.committed_groups.symmetric_difference(&reported) {
+        blockers.push(incomplete(missing.to_string()));
+    }
+    let stopped = modes.contains(&StepMode::CoordinatedRestart)
+        || modes.contains(&StepMode::OfflineConversion);
+    if stopped {
+        let covered: BTreeSet<_> = observation
+            .volumes
+            .iter()
+            .flat_map(|volume| volume.slots.iter().copied())
+            .collect();
+        for slot in known.symmetric_difference(&covered) {
+            blockers.push(incomplete(format!("volume for {slot}")));
+        }
     }
     for group in &observation.groups {
-        if group.voters.is_empty()
-            || !group.voters.is_subset(&known)
-            || !group.eligible.is_subset(&group.voters)
+        if group.voters.is_empty() {
+            blockers.push(incomplete(format!("voters of {}", group.namespace)));
+        }
+        for slot in group
+            .voters
+            .difference(&known)
+            .chain(group.eligible.difference(&group.voters))
+        {
+            blockers.push(incomplete(format!("{} on {slot}", group.namespace)));
+        }
+        if stopped
+            && !modes.contains(&StepMode::Rolling)
+            && !group.voters.is_subset(&group.eligible)
         {
             blockers.push(Blocker {
                 kind: BlockerKind::GroupDegraded,
@@ -494,6 +524,7 @@ fn evidence_blockers(
         }
     }
 }
+
 fn deployment_blockers(
     route: &Route,
     observation: &DeploymentObservation,
@@ -533,21 +564,23 @@ fn deployment_blockers(
     }
     let stops_everything = modes.contains(&StepMode::CoordinatedRestart)
         || modes.contains(&StepMode::OfflineConversion);
-    if stops_everything {
-        let all_slots: BTreeSet<NodeSlot> =
-            observation.slots.iter().map(|slot| slot.slot).collect();
-        if !observation
-            .recovery_point
-            .as_ref()
-            .is_some_and(|point| point.slots.is_superset(&all_slots))
-        {
-            blockers.push(Blocker {
-                kind: BlockerKind::NoRecoveryPoint,
-                owner: BlockerOwner::Operator,
-                subject: "deployment".to_owned(),
-                next_action: NextAction::TakeBackup,
-            });
-        }
+    if stops_everything
+        && !observation.recovery_point.as_ref().is_some_and(|point| {
+            let all_slots = point.disks.len() == observation.slots.len();
+            point.lifetime == observation.lifetime
+                && all_slots
+                && observation
+                    .slots
+                    .iter()
+                    .all(|slot| point.disks.get(&slot.slot) == Some(&slot.disk))
+        })
+    {
+        blockers.push(Blocker {
+            kind: BlockerKind::NoRecoveryPoint,
+            owner: BlockerOwner::Operator,
+            subject: "deployment".to_owned(),
+            next_action: NextAction::TakeBackup,
+        });
     }
     if control.supervision != Supervision::ExclusiveLocal || !control.restart_policies_disabled {
         blockers.push(Blocker {
@@ -671,6 +704,7 @@ struct DigestInputs<'inputs> {
     matrix: &'inputs SupportMatrix,
     lifetime: ClusterLifetime,
     slots: Vec<DigestSlot<'inputs>>,
+    committed_groups: &'inputs BTreeSet<GroupNamespace>,
     groups: Vec<(GroupNamespace, &'inputs BTreeSet<NodeSlot>)>,
     recovery_point: Option<&'inputs RecoveryPoint>,
     control: &'inputs ControlProof,
@@ -727,6 +761,7 @@ fn input_digest(
         matrix,
         lifetime: observation.lifetime,
         slots,
+        committed_groups: &observation.committed_groups,
         groups,
         recovery_point: observation.recovery_point.as_ref(),
         control,

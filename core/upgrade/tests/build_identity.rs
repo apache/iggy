@@ -28,7 +28,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use upgrade::catalog::candidate_identity;
-use upgrade::release::{ReleaseIdentity, ReportedIdentity};
+use upgrade::release::ReleaseIdentity;
 
 #[test]
 fn given_the_built_server_when_reporting_identity_should_match_the_candidate_catalog() {
@@ -39,11 +39,10 @@ fn given_the_built_server_when_reporting_identity_should_match_the_candidate_cat
         .output()
         .expect("run iggy-server --build-identity");
     assert!(output.status.success(), "{output:?}");
-    let reported: ReportedIdentity =
-        serde_json::from_slice(&output.stdout).expect("one JSON identity line");
-
-    let reported = ReleaseIdentity::try_from(reported).expect("a parsable identity");
-
+    let reported: ReleaseIdentity = std::str::from_utf8(&output.stdout)
+        .expect("UTF-8 build identity")
+        .parse()
+        .expect("build identity");
     assert_eq!(reported, candidate_identity().expect("catalog"));
 }
 
@@ -68,10 +67,9 @@ fn server_executable() -> PathBuf {
 
 #[test]
 fn given_the_current_server_when_reading_its_identity_should_match_the_catalog_in_process() {
-    let reported: ReportedIdentity =
-        serde_json::from_str(&BuildIdentity::current().to_string()).expect("server identity");
-    assert_eq!(
-        ReleaseIdentity::try_from(reported).expect("reported version"),
-        candidate_identity().expect("catalog")
-    );
+    let reported: ReleaseIdentity = BuildIdentity::current()
+        .to_string()
+        .parse()
+        .expect("build identity");
+    assert_eq!(reported, candidate_identity().expect("catalog"));
 }

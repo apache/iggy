@@ -282,12 +282,32 @@ pub struct ReportedIdentity {
 /// Why a server's build identity cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
+    /// The report does not match the advertised schema.
+    #[error("invalid build identity JSON: {0}")]
+    Json(#[from] serde_json::Error),
     /// An unsupported build identity schema.
     #[error("unsupported build identity format {0}")]
     Format(u8),
     /// A malformed server version and the parser error.
     #[error("invalid build identity server field {0:?}: {1}")]
     Server(String, #[source] semver::Error),
+}
+
+impl std::str::FromStr for ReleaseIdentity {
+    type Err = IdentityError;
+
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        #[derive(Deserialize)]
+        struct Schema {
+            format: u8,
+        }
+
+        let schema: Schema = serde_json::from_str(line)?;
+        if schema.format != 1 {
+            return Err(IdentityError::Format(schema.format));
+        }
+        Self::try_from(serde_json::from_str::<ReportedIdentity>(line)?)
+    }
 }
 
 impl TryFrom<ReportedIdentity> for ReleaseIdentity {
@@ -322,6 +342,12 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_an_unknown_format_when_fields_changed_should_report_the_unsupported_version_first() {
+        let result = r#"{"format":2,"version":"future"}"#.parse::<ReleaseIdentity>();
+        assert!(matches!(result, Err(IdentityError::Format(2))));
+    }
 
     #[test]
     fn given_a_reported_build_identity_when_converting_should_keep_every_format() {

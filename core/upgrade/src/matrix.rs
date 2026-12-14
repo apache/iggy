@@ -196,6 +196,8 @@ pub enum RouteRefusal {
     },
     /// The storage markers differ, and no conversion qualifies the pair.
     StorageMarkerChanged,
+    /// The client table or state manifest differs.
+    PersistedFormatChanged,
     /// The step needs replica authentication, which the deployment has off.
     ReplicaAuthRequired,
     /// The deployment runs an activated level the step cannot take.
@@ -231,33 +233,66 @@ pub struct SupportMatrix {
     listed: BTreeMap<Version, Vec<Version>>,
 }
 
+/// A malformed release or two incompatible descriptions of one matrix entry.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    /// A release in the catalog is malformed.
+    #[error(transparent)]
+    Release(#[from] semver::Error),
+    /// The build line has conflicting executable properties.
+    #[error("conflicting identities for {0}")]
+    Identity(ReleaseKey),
+    /// Two definitions disagree about the same directed step.
+    #[error("conflicting {mode} steps from {from} to {to}")]
+    Step {
+        /// The starting release.
+        from: ReleaseKey,
+        /// The destination release.
+        to: ReleaseKey,
+        /// The upgrade mode.
+        mode: StepMode,
+    },
+}
+
 impl SupportMatrix {
-    /// A matrix over `steps` between builds with `identities`, with `listed`
-    /// as the compiled compatibility rows.
-    #[must_use]
+    /// Construct a canonical matrix, coalescing identical definitions.
+    ///
+    /// # Errors
+    /// Returns a conflict for differing identities or steps with the same key.
     pub fn new(
-        steps: Vec<MigrationStep>,
+        mut steps: Vec<MigrationStep>,
         identities: impl IntoIterator<Item = ReleaseIdentity>,
         listed: BTreeMap<Version, Vec<Version>>,
-    ) -> Self {
-        let mut steps = steps;
+    ) -> Result<Self, MatrixError> {
         steps.sort_by(|left, right| {
             (&left.from, &left.to, left.mode).cmp(&(&right.from, &right.to, right.mode))
         });
+        steps.dedup();
+        for pair in steps.windows(2) {
+            let first = &pair[0];
+            let second = &pair[1];
+            if first.from == second.from && first.to == second.to && first.mode == second.mode {
+                return Err(MatrixError::Step {
+                    from: first.from.clone(),
+                    to: first.to.clone(),
+                    mode: first.mode,
+                });
+            }
+        }
         let mut identities: Vec<ReleaseIdentity> = identities.into_iter().collect();
         identities.sort_by(|left, right| left.key.cmp(&right.key));
         identities.dedup();
-        let conflicts: BTreeSet<_> = identities
+        if let Some(pair) = identities
             .windows(2)
-            .filter(|pair| pair[0].key == pair[1].key)
-            .map(|pair| pair[0].key.clone())
-            .collect();
-        identities.retain(|identity| !conflicts.contains(&identity.key));
-        Self {
+            .find(|pair| pair[0].key == pair[1].key)
+        {
+            return Err(MatrixError::Identity(pair[0].key.clone()));
+        }
+        Ok(Self {
             steps,
             identities,
             listed,
-        }
+        })
     }
 
     /// The steps of the matrix in canonical order.
@@ -321,11 +356,11 @@ impl SupportMatrix {
         visited: &mut BTreeSet<ReleaseKey>,
         search: &mut RouteSearch,
     ) {
+        let start = self.steps.partition_point(|step| &step.from < current);
+        let end = self.steps.partition_point(|step| &step.from <= current);
+        let mut outgoing = self.steps[start..end].iter().zip(&refusals[start..end]);
         if path.len() >= MAX_ROUTE_STEPS {
-            if self
-                .steps
-                .iter()
-                .any(|step| &step.from == current && !visited.contains(&step.to))
+            if outgoing.any(|(step, refusal)| refusal.is_none() && !visited.contains(&step.to))
                 && !search
                     .refused
                     .iter()
@@ -339,12 +374,7 @@ impl SupportMatrix {
             return;
         }
         let same_build = current == target;
-        for (step, refusal) in self
-            .steps
-            .iter()
-            .zip(refusals)
-            .filter(|(candidate, _)| &candidate.from == current)
-        {
+        for (step, refusal) in outgoing {
             // A same-build step is a route of its own, never a hop inside a chain.
             if (step.from == step.to) != (same_build && path.is_empty()) {
                 continue;
@@ -444,12 +474,14 @@ fn mode_refusal(
                 Some(RouteRefusal::MixedServiceRefused { refusal })
             }
         },
+        StepMode::CoordinatedRestart if from.storage_marker != to.storage_marker => {
+            Some(RouteRefusal::StorageMarkerChanged)
+        }
         StepMode::CoordinatedRestart
-            if from.storage_marker != to.storage_marker
-                || from.client_table_magic != to.client_table_magic
+            if from.client_table_magic != to.client_table_magic
                 || from.state_manifest_magic != to.state_manifest_magic =>
         {
-            Some(RouteRefusal::StorageMarkerChanged)
+            Some(RouteRefusal::PersistedFormatChanged)
         }
         StepMode::CoordinatedRestart if !to.snapshots.reads(from.snapshots.written) => {
             Some(RouteRefusal::TargetCannotRead {
@@ -488,10 +520,10 @@ impl fmt::Display for RouteRefusal {
                     "the target cannot read metadata snapshot format {format}"
                 )
             }
-            Self::StorageMarkerChanged => write!(
-                formatter,
-                "the storage marker, client table or state manifest differs"
-            ),
+            Self::StorageMarkerChanged => formatter.write_str("the storage marker differs"),
+            Self::PersistedFormatChanged => {
+                formatter.write_str("the client table or state manifest differs")
+            }
             Self::ReplicaAuthRequired => write!(formatter, "the step needs replica authentication"),
             Self::ActivationLevelTooHigh { level, max } => write!(
                 formatter,

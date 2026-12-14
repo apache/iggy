@@ -102,7 +102,7 @@ first_geo=server::geo_grow_partitions_fs::audit_old_shadow_first_adopts_after_gr
 existing_geo=server::geo_grow_partitions_fs::given_an_existing_revision_eight_shadow_when_its_origin_grows_should_keep_its_original_partitions
 growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_support_when_its_origin_grows_should_serve_every_new_partition
 activation=cluster::release_activation
-stopped_voters=cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks
+stopped_voters=$(<"$repo/core/upgrade/src/stopped_voters.txt")
 chain=cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record
 
 build_server() (
@@ -409,7 +409,7 @@ candidate_case 'Revision 10 to candidate three-voter restart' "$voters"
 
 use_pair 12 candidate
 candidate_case 'Candidate preflight and restart of stopped revision 12 voters' \
-  'cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks'
+  "$stopped_voters"
 use_pair 12 candidate
 candidate_case 'Revision 12 to candidate interrupted partition move' "$cut"
 use_pair 12 candidate

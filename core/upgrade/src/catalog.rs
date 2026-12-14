@@ -16,7 +16,8 @@
 // under the License.
 
 use crate::matrix::{
-    Interruption, MigrationStep, Qualification, Rollback, StepConditions, StepMode, SupportMatrix,
+    Interruption, MatrixError, MigrationStep, Qualification, Rollback, StepConditions, StepMode,
+    SupportMatrix,
 };
 use crate::release::{
     ActivationLevel, ProtocolRange, ReleaseIdentity, ReleaseKey, SnapshotFormats, StorageMarker,
@@ -43,8 +44,8 @@ pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
 
 /// The test that restarts one stopped three-voter history through every adjacent revision.
 pub const STOPPED_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record";
-/// The test that restarts stopped revision 12 voters on the candidate after preflight.
-pub const STOPPED_REVISION_12_EVIDENCE: &str = "cluster::partition_move_storage::given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks";
+/// Preflight and restart of three stopped voters on the selected destination build.
+pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").trim_ascii_end();
 /// The test that restarts stopped revision 10 voters on a later build.
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
     "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
@@ -113,8 +114,8 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
 /// The directed steps this build knows, with the evidence behind each.
 ///
 /// # Errors
-/// Returns the parse error of a malformed server version.
-pub fn compiled_matrix() -> Result<SupportMatrix, semver::Error> {
+/// Returns the release parse error or a conflicting catalog entry.
+pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
@@ -127,7 +128,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, semver::Error> {
             WireRevision(13) => (Some(14), &[]),
             WireRevision(14..=16) => (
                 Some(from.wire.0 + 1),
-                &[STOPPED_CHAIN_EVIDENCE, STOPPED_REVISION_12_EVIDENCE],
+                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
             ),
             _ => (None, &[]),
         };
@@ -145,8 +146,8 @@ pub fn compiled_matrix() -> Result<SupportMatrix, semver::Error> {
         }
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
-            WireRevision(12) => &[STOPPED_REVISION_12_EVIDENCE],
-            WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_REVISION_12_EVIDENCE],
+            WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
+            WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
             _ => continue,
         };
         if *from != candidate_key {
@@ -162,16 +163,12 @@ pub fn compiled_matrix() -> Result<SupportMatrix, semver::Error> {
         candidate_key.clone(),
         candidate_key,
         1,
-        &[STOPPED_REVISION_12_EVIDENCE],
+        &[STOPPED_VOTERS_EVIDENCE],
     ));
     let mut identities = historical;
     identities.retain(|identity| identity.key != candidate.key);
     identities.push(candidate);
-    Ok(SupportMatrix::new(
-        steps,
-        identities,
-        BTreeMap::<Version, Vec<Version>>::new(),
-    ))
+    SupportMatrix::new(steps, identities, BTreeMap::<Version, Vec<Version>>::new())
 }
 
 /// A coordinated restart step, qualified by the tests that ran it when there are any.

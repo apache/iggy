@@ -995,8 +995,8 @@ async fn audit_stopped_three_voter_cluster() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires revision 12 and candidate server builds"]
-async fn given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks() {
+#[ignore = "requires source and destination server builds"]
+async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
     restart_three_voter_cluster(true).await;
 }
 

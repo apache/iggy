@@ -18,7 +18,7 @@
 use super::*;
 use crate::catalog::{compiled_matrix, historical_identities};
 use crate::matrix::{
-    Interruption, MigrationStep, Qualification, Rollback, RouteRefusal, StepConditions,
+    Interruption, MatrixError, MigrationStep, Qualification, Rollback, RouteRefusal, StepConditions,
 };
 use crate::release::{
     ActivationLevel, ProtocolRange, ReleaseIdentity, SnapshotFormats, StorageMarker, WireRevision,
@@ -49,7 +49,7 @@ fn given_a_claimed_rolling_step_between_wire_revisions_when_assessing_should_ref
     let historical = historical_identities().expect("catalog");
     let mut steps = compiled_matrix().expect("catalog").steps().to_vec();
     steps.push(step(wire_key(15), wire_key(16), StepMode::Rolling, true));
-    let matrix = SupportMatrix::new(steps, historical, BTreeMap::new());
+    let matrix = SupportMatrix::new(steps, historical, BTreeMap::new()).unwrap();
     let request = request(wire_key(16), &[StepMode::Rolling]);
 
     let assessment = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
@@ -115,7 +115,8 @@ fn given_a_chain_through_an_unknown_build_when_assessing_should_refuse_the_missi
         .into_iter()
         .filter_map(|release| complete.identity(&illustrative_key(release)).cloned())
         .collect();
-    let matrix = SupportMatrix::new(complete.steps().to_vec(), identities, BTreeMap::new());
+    let matrix =
+        SupportMatrix::new(complete.steps().to_vec(), identities, BTreeMap::new()).unwrap();
     let request = AssessmentRequest {
         target: illustrative_key(3),
         ..request(illustrative_key(3), &[StepMode::CoordinatedRestart])
@@ -155,7 +156,7 @@ fn given_a_shorter_pause_with_a_weaker_way_back_when_assessing_should_let_the_op
                 .cloned()
         })
         .collect();
-    let matrix = SupportMatrix::new(steps, identities, BTreeMap::new());
+    let matrix = SupportMatrix::new(steps, identities, BTreeMap::new()).unwrap();
     let both = AssessmentRequest {
         target: illustrative_key(2),
         ..request(
@@ -330,12 +331,14 @@ fn observation(wire: u32) -> DeploymentObservation {
     DeploymentObservation {
         lifetime: ClusterLifetime(7),
         slots: slots(&wire_key(wire)),
+        committed_groups: BTreeSet::from([GroupNamespace(0), GroupNamespace(9)]),
         groups: vec![
             group(0, &[0, 1, 2], &[0, 1, 2]),
             group(9, &[0, 1, 2], &[0, 1, 2]),
         ],
         pending_operations: Vec::new(),
         volumes: vec![VolumeCapacity {
+            slots: BTreeSet::from([NodeSlot(0), NodeSlot(1), NodeSlot(2)]),
             volume: "/var/lib/iggy".to_owned(),
             available: 1_000,
             required: 400,
@@ -344,7 +347,11 @@ fn observation(wire: u32) -> DeploymentObservation {
         recovery_point: Some(RecoveryPoint {
             label: "before-upgrade".to_owned(),
             metadata: MetadataPosition(42),
-            slots: BTreeSet::from([NodeSlot(0), NodeSlot(1), NodeSlot(2)]),
+            lifetime: ClusterLifetime(7),
+            disks: slots(&wire_key(wire))
+                .into_iter()
+                .map(|slot| (slot.slot, slot.disk))
+                .collect(),
         }),
     }
 }
@@ -457,6 +464,7 @@ fn illustrative_matrix(first_exports: bool) -> SupportMatrix {
         ],
         BTreeMap::new(),
     )
+    .unwrap()
 }
 
 fn step(from: ReleaseKey, to: ReleaseKey, mode: StepMode, qualified: bool) -> MigrationStep {
@@ -524,4 +532,130 @@ fn given_duplicate_evidence_when_assessing_should_reject_ambiguous_inputs() {
         assess(&matrix, &request, &observed, &exclusive()),
         Err(AssessmentError::DuplicateGroup(_))
     ));
+}
+
+#[test]
+fn given_missing_or_degraded_evidence_when_planning_a_restart_should_identify_who_can_clear_it() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let blockers = |snapshot: &DeploymentObservation| {
+        assess(&matrix, &request, snapshot, &exclusive())
+            .unwrap()
+            .blockers
+    };
+    let mut observation = observation(15);
+    observation.groups[0].eligible = BTreeSet::from([NodeSlot(1)]);
+    assert!(
+        blockers(&observation)
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::GroupDegraded)
+    );
+    observation.groups[0].eligible.clear();
+    assert!(
+        blockers(&observation)
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::GroupDegraded)
+    );
+    let _omitted = observation.groups.remove(0);
+    assert!(observation.volumes[0].slots.remove(&NodeSlot(2)));
+    let _absent = observation.slots.remove(1);
+    let evidence = blockers(&observation);
+    for subject in ["group 0", "volume for node 2", "group 9 on node 1"] {
+        assert!(
+            evidence
+                .iter()
+                .any(|item| item.kind == BlockerKind::IncompleteObservation
+                    && item.owner == BlockerOwner::Operator
+                    && item.next_action == NextAction::ObserveAgain
+                    && item.subject == subject),
+            "{evidence:?}"
+        );
+    }
+}
+
+#[test]
+fn given_a_foreign_or_replaced_disk_when_assessing_a_backup_should_require_another_backup() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut observed = observation(15);
+    let original = observed.lifetime;
+    observed.lifetime = ClusterLifetime(8);
+    let refused = |input: &DeploymentObservation| {
+        assess(&matrix, &request, input, &exclusive())
+            .unwrap()
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::NoRecoveryPoint)
+    };
+    assert!(refused(&observed));
+    observed.lifetime = original;
+    assert!(!refused(&observed));
+    observed.slots[2].disk = DiskIncarnation(55);
+    assert!(refused(&observed));
+}
+
+#[test]
+fn given_conflicting_identity_or_step_definitions_when_compiling_should_name_the_conflict() {
+    let source = illustrative_key(1);
+    let target = illustrative_key(2);
+    let first = step(
+        source.clone(),
+        target.clone(),
+        StepMode::CoordinatedRestart,
+        true,
+    );
+    let other = step(source.clone(), target, StepMode::CoordinatedRestart, false);
+    let build = illustrative_matrix(true).identity(&source).unwrap().clone();
+    let mut conflicting = build.clone();
+    conflicting.exporter = false;
+    assert!(matches!(
+        SupportMatrix::new(vec![], [build.clone(), conflicting], BTreeMap::new()),
+        Err(MatrixError::Identity(_))
+    ));
+    assert!(matches!(
+        SupportMatrix::new(vec![first.clone(), other], [build.clone()], BTreeMap::new()),
+        Err(MatrixError::Step { .. })
+    ));
+    let matrix = SupportMatrix::new(
+        vec![first.clone(), first],
+        [build.clone(), build],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(matrix.steps().len(), 1);
+}
+
+#[test]
+fn given_a_seventh_hop_when_searching_should_only_report_a_limit_for_an_eligible_step() {
+    let initial = illustrative_matrix(true)
+        .identity(&illustrative_key(1))
+        .unwrap()
+        .clone();
+    for qualified in [false, true] {
+        let steps = (1..=7)
+            .map(|from| {
+                step(
+                    illustrative_key(from),
+                    illustrative_key(from + 1),
+                    StepMode::CoordinatedRestart,
+                    from != 7 || qualified,
+                )
+            })
+            .collect();
+        let identities = (1..=8).map(|id| ReleaseIdentity {
+            key: illustrative_key(id),
+            ..initial.clone()
+        });
+        let matrix = SupportMatrix::new(steps, identities, BTreeMap::new()).unwrap();
+        let request = request(illustrative_key(8), &[StepMode::CoordinatedRestart]);
+        let routes = matrix.routes(&illustrative_key(1), &request.target, &request.profile);
+        assert_eq!(routes.feasible.len(), 0);
+        assert_eq!(
+            routes
+                .refused
+                .iter()
+                .any(|entry| entry.reason == RouteRefusal::LimitReached),
+            qualified
+        );
+    }
 }
