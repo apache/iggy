@@ -553,6 +553,78 @@ func TestSerialize_SendMessagesAllocatesNothingIntoAReusedBuffer(t *testing.T) {
 	}
 }
 
+// TestSerialize_SendMessagesKeepsAGrownBufferWithinItsCeiling pins the growth of a pooled buffer: a batch that fits the ceiling grows the buffer that a shorter batch left, and the grown buffer stays within the ceiling
+func TestSerialize_SendMessagesKeepsAGrownBufferWithinItsCeiling(t *testing.T) {
+	const ceiling = 4 << 20
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(1))
+	payload := make([]byte, 204)
+	batchOf := func(count int) *SendMessages {
+		messages := make([]iggcon.IggyMessage, count)
+		for i := range messages {
+			messages[i] = iggcon.IggyMessage{Header: iggcon.MessageHeader{Id: iggcon.MessageID{1}}, Payload: payload}
+		}
+		return &SendMessages{StreamId: streamId, TopicId: topicId, Partitioning: iggcon.PartitionId(0), Messages: messages}
+	}
+	shorter, longer := batchOf(13500), batchOf(16384)
+
+	buffer, err := shorter.AppendBinaryWithin(nil, ceiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := cap(buffer)
+	if left+left/4 <= ceiling {
+		t.Fatalf("a quarter over the %d bytes of the shorter batch must pass the ceiling", left)
+	}
+	buffer, err = longer.AppendBinaryWithin(buffer[:0], ceiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(buffer) <= left || len(buffer) > ceiling {
+		t.Fatalf("the longer batch is %d bytes, it must pass the %d of the shorter one and fit the ceiling", len(buffer), left)
+	}
+	if cap(buffer) > ceiling {
+		t.Errorf("the buffer grew to %d bytes, past the ceiling of %d", cap(buffer), ceiling)
+	}
+	want, err := longer.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buffer, want) {
+		t.Error("the grown buffer must hold the request that a fresh buffer holds")
+	}
+}
+
+// TestReserve_GrowsByAQuarterUpToTheCeiling pins the capacity that a buffer takes when a request does not fit it
+func TestReserve_GrowsByAQuarterUpToTheCeiling(t *testing.T) {
+	const length, ceiling = 8, 1000
+	for name, test := range map[string]struct{ capacity, size, want int }{
+		"a request that fits keeps the buffer":                 {100, 92, 100},
+		"a little more takes a quarter more":                   {100, 93, 125},
+		"more than a quarter takes the request":                {100, 400, 408},
+		"the quarter stops at the ceiling":                     {900, 893, 1000},
+		"a request of the ceiling takes the ceiling":           {900, 992, 1000},
+		"a request past the ceiling takes a quarter more":      {900, 993, 1125},
+		"a request far past the ceiling takes its own length":  {900, 2000, 2008},
+		"a buffer past the ceiling grows as if without a pool": {1200, 1193, 1500},
+	} {
+		buffer := make([]byte, length, test.capacity)
+		for i := range buffer {
+			buffer[i] = byte(i + 1)
+		}
+
+		grown := reserve(buffer, test.size, ceiling)
+
+		if cap(grown) != test.want {
+			t.Errorf("%s: capacity %d, want %d", name, cap(grown), test.want)
+		}
+		if !bytes.Equal(grown, buffer) {
+			t.Errorf("%s: the bytes ahead of the request changed to %v", name, grown)
+		}
+	}
+}
+
 func createDefaultMessageHeaders() []iggcon.HeaderEntry {
 	return []iggcon.HeaderEntry{
 		{Key: iggcon.HeaderKey{Kind: iggcon.String, Value: []byte("HeaderKey1")}, Value: iggcon.HeaderValue{Kind: iggcon.String, Value: []byte("Value 1")}},

@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2098,7 +2099,10 @@ func BenchmarkAcceptRouteFullCache(b *testing.B) {
 // with their route cached. The server reads into one buffer and answers with
 // fixed replies, so allocs/op and B/op count the client. The frame of the
 // larger send is just under the ceiling of the buffer pools, so its B/op
-// shows whether the buffers of such a send go back to them.
+// shows whether the buffers of such a send go back to them. The last case
+// sends a shorter batch and then that one as one operation, so each longer
+// send grows the buffer that the shorter one left. Its B/op shows whether the
+// grown buffer stays within the ceiling.
 func BenchmarkRoutedOperation(b *testing.B) {
 	stream, _ := iggcon.NewIdentifier(uint32(1))
 	topic, _ := iggcon.NewIdentifier(uint32(2))
@@ -2119,6 +2123,7 @@ func BenchmarkRoutedOperation(b *testing.B) {
 			return err
 		}
 	}
+	shorter, longer := send(13500), send(16384)
 	for _, bench := range []struct {
 		name string
 		call func(client *IggyTcpClient) error
@@ -2135,6 +2140,12 @@ func BenchmarkRoutedOperation(b *testing.B) {
 		}},
 		{"send_1000_messages", send(1000)},
 		{"send_16384_messages", send(16384)},
+		{"send_13500_then_16384_messages", func(client *IggyTcpClient) error {
+			if err := shorter(client); err != nil {
+				return err
+			}
+			return longer(client)
+		}},
 	} {
 		b.Run(bench.name, func(b *testing.B) {
 			client, serverConn := newPipeClient(b)
@@ -2156,6 +2167,10 @@ func BenchmarkRoutedOperation(b *testing.B) {
 					return nil
 				}
 			})
+			// Two collections empty the buffer pools, so a case starts on
+			// fresh buffers and not on those that the case before it left.
+			runtime.GC()
+			runtime.GC()
 			if err := bench.call(client); err != nil {
 				b.Fatal(err)
 			}

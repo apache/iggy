@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"slices"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/contracts"
@@ -64,6 +63,13 @@ func (s *SendMessages) MarshalBinary() ([]byte, error) {
 // [stream id][topic id][partitioning][messages_count u32], then one canonical
 // batch record: a 256-byte batch header followed by one frame per message.
 func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
+	return s.AppendBinaryWithin(b, math.MaxInt)
+}
+
+// AppendBinaryWithin is AppendBinary for a buffer of a pool that takes back
+// at most ceiling bytes of capacity. A request that fits within ceiling
+// leaves b within it, so the pool takes the buffer back.
+func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error) {
 	// The server rejects an empty batch at admission. Refuse it before the
 	// wire, matching every other SDK encoder.
 	if len(s.Messages) == 0 {
@@ -77,7 +83,7 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 		return b, err
 	}
 	// One reservation holds the whole request, so encoding never regrows b.
-	b = slices.Grow(b, size)
+	b = reserve(b, size, ceiling)
 
 	metadataStart := len(b)
 	b = binary.LittleEndian.AppendUint32(b, 0)
@@ -200,6 +206,25 @@ func (s *SendMessages) measure(prologue int) (int, uint64, error) {
 		return 0, 0, fmt.Errorf("a batch of %d messages is longer than a request can be", len(s.Messages))
 	}
 	return int(end) - prologue, earliest, nil
+}
+
+// reserve returns b with room for size more bytes. A buffer that is too short
+// grows by a quarter at least, so a run of batches that each grow a little
+// does not allocate for every batch. That quarter stops at ceiling when the
+// request fits within it. The caller guarantees that len(b)+size fits an int.
+func reserve(b []byte, size, ceiling int) []byte {
+	need := len(b) + size
+	if need <= cap(b) {
+		return b
+	}
+	quarter := min(cap(b)/4, math.MaxInt-cap(b))
+	capacity := max(need, cap(b)+quarter)
+	if need <= ceiling {
+		capacity = min(capacity, ceiling)
+	}
+	grown := make([]byte, len(b), capacity)
+	copy(grown, b)
+	return grown
 }
 
 // compressPayloads compresses each payload in place. The header length is

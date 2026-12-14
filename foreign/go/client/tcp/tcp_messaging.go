@@ -74,10 +74,11 @@ func (c *IggyTcpClient) SendMessages(
 	}
 	// The request is encoded once, behind the room of its frame header, into a
 	// pooled buffer. Each attempt copies the frame that it sends, so nothing
-	// holds the buffer once this call returns.
+	// holds the buffer once this call returns. The encoder keeps the buffer of
+	// a frame that fits the pool within the capacity that the pool takes back.
 	bp := acquireRequestBuf()
 	defer releaseRequestBuf(bp)
-	frame, err := request.AppendBinary(reserveHeader(*bp))
+	frame, err := request.AppendBinaryWithin(reserveHeader(*bp), maxPooledBufSize)
 	*bp = frame
 	if err != nil {
 		return nil, err

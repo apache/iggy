@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"runtime"
+	"runtime/debug"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -522,6 +524,61 @@ func TestSendMessages_RetainedReplayOutlivesItsRequestBuffer(t *testing.T) {
 	sends := requestsFor(server.recorded(), vsr.OperationSendMessages)
 	require.Greater(t, len(sends), 1)
 	require.Equal(t, sends[0], sends[len(sends)-1], "the replay is the frame that the server first read")
+}
+
+// largestPooledRequestBuf is the most capacity among the buffers that the
+// request pool hands out next.
+func largestPooledRequestBuf() int {
+	taken := make([]*[]byte, 8)
+	largest := 0
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		largest = max(largest, cap(*taken[index]))
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+	return largest
+}
+
+// TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled pins the growth of
+// the request buffer. A batch that fits the ceiling of the pool grows the
+// buffer that a shorter batch left, and the pool takes the grown buffer back.
+func TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop entries at random")
+	}
+	// One P and no collection, so an acquire takes the buffer that the
+	// release before it put back. The two collections empty the pool first.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.GC()
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	client, serverConn := newOfflinePipeClient(t)
+	servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		if read.operation() != vsr.OperationSendMessages {
+			return nil
+		}
+		return committedReply(read, 0)
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	payload := make([]byte, 204)
+	send := func(count int) {
+		messages := make([]iggcon.IggyMessage, count)
+		for index := range messages {
+			messages[index].Payload = payload
+		}
+		_, err := client.SendMessages(context.Background(), stream, topic, iggcon.PartitionId(0), messages)
+		require.NoError(t, err)
+	}
+
+	send(13500)
+	left := largestPooledRequestBuf()
+	require.Greater(t, left+left/4, maxPooledBufSize, "a quarter over the buffer of the shorter batch passes the ceiling")
+
+	send(16384)
+
+	assert.Greater(t, largestPooledRequestBuf(), left, "the pool holds the buffer that the longer batch grew")
 }
 
 func TestExchange_LostLinkKeepsTheSessionAndTheSentWrite(t *testing.T) {
