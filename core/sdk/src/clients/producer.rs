@@ -23,6 +23,7 @@ use crate::clients::producer_config::DirectConfig;
 use crate::clients::producer_dispatcher::ProducerDispatcher;
 use crate::clients::producer_idempotence::{Idempotence, PendingChunk, RESENDS, TopicProducer};
 use crate::driver::operation_deadline;
+use crate::links::{RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, backoff};
 use bytes::Bytes;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
@@ -105,6 +106,11 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
             Some(Arc::new(Partitioning::partition_id(partition_id))),
         )
     }
+
+    /// Ends the retries of background writes: a write that fails from now on reports its error
+    /// at once. A background worker calls it when it stops, so its last writes end within one
+    /// operation deadline. The default does nothing.
+    fn end_write_retries(&self) {}
 }
 
 /// Where a batch goes, as [`ProducerCoreBackend::target_partition`] tells a background worker
@@ -142,6 +148,7 @@ impl MockProducerCoreBackend {
         let mut mock = Self::new();
         mock.expect_target_partition()
             .returning(|_, _, _, _| Box::pin(async { SendTarget::Unknown }));
+        mock.expect_end_write_retries().returning(|| ());
         mock
     }
 }
@@ -168,6 +175,7 @@ pub struct ProducerCore {
     default_partitioning: Arc<Partitioning>,
     last_sent_at: Arc<AtomicU64>,
     uncertain_operations: Mutex<HashSet<u64>>,
+    write_retries_ended: AtomicBool,
     direct_config: Option<DirectConfig>,
     idempotence: Option<Idempotence>,
 }
@@ -661,6 +669,10 @@ impl ProducerCoreBackend for ProducerCore {
         self.send_selected(stream, topic, msgs, partitioning, Some(partition_id))
             .await
     }
+
+    fn end_write_retries(&self) {
+        self.write_retries_ended.store(true, Ordering::Release);
+    }
 }
 
 impl ProducerCore {
@@ -732,9 +744,8 @@ impl ProducerCore {
                 }
                 Ok(SendMessagesResponse { confirmations })
             } else {
-                // background send on
                 let response = self
-                    .send_chunk(stream, topic, &part, selected, &mut msgs)
+                    .send_until_settled(stream, topic, &part, selected, &mut msgs)
                     .await
                     .map_err(|err| {
                         let sent = msgs.len();
@@ -747,6 +758,79 @@ impl ProducerCore {
         })
         .await
     }
+
+    /// Sends one chunk of a background write until it commits. Nothing of a refused chunk
+    /// reached a partition, so it goes out again after a pause. A chunk with an unknown outcome
+    /// is replayed until its commit is proved, and its messages never go out as a new request.
+    /// Both stop once [`ProducerCoreBackend::end_write_retries`] is called.
+    async fn send_until_settled(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Arc<Partitioning>,
+        selected: Option<u32>,
+        messages: &mut [IggyMessage],
+    ) -> Result<SendMessagesResponse, IggyError> {
+        let mut retry = 0_u32;
+        loop {
+            let error = match self
+                .send_chunk(stream, topic, partitioning, selected, messages)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if self.write_retries_ended.load(Ordering::Acquire) {
+                return Err(error);
+            }
+            if let IggyError::OperationUncertain(op) = error {
+                return self
+                    .resolve_uncertain(op)
+                    .await
+                    .map(|()| no_confirmations());
+            }
+            let blocked_by_own_write = if let IggyError::LaneBlocked(op) = error {
+                self.uncertain_operations().contains(&op)
+            } else {
+                false
+            };
+            if !matches!(error, IggyError::TransientNotAccepted) && !blocked_by_own_write {
+                return Err(error);
+            }
+            sleep(write_retry_pause(retry)).await;
+            retry = retry.saturating_add(1);
+        }
+    }
+
+    /// Replays the uncertain chunk `op` until a replay proves its commit. A commit is the only
+    /// outcome a replay of a send proves, so any other answer once retries end leaves it unknown.
+    async fn resolve_uncertain(&self, op: u64) -> Result<(), IggyError> {
+        let mut retry = 0_u32;
+        loop {
+            let resolved = super::with_client!(self, client => {
+                client
+                    .resolve_operation(op, operation_deadline().into_std())
+                    .await
+            });
+            match resolved {
+                Ok(()) => {
+                    let _: bool = self.uncertain_operations().remove(&op);
+                    return Ok(());
+                }
+                Err(IggyError::OperationUncertain(_) | IggyError::TransientNotAccepted)
+                    if !self.write_retries_ended.load(Ordering::Acquire) => {}
+                Err(_) => return Err(IggyError::OperationUncertain(op)),
+            }
+            sleep(write_retry_pause(retry)).await;
+            retry = retry.saturating_add(1);
+        }
+    }
+}
+
+/// The pause before retry `retry` of a background write, as a request pauses between its
+/// attempts.
+fn write_retry_pause(retry: u32) -> Duration {
+    backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, rand::random())
 }
 
 /// Appends messages to one topic of one stream.
@@ -1001,7 +1085,10 @@ impl ProducerCore {
 ///   [`BackgroundConfig::error_callback`] as an
 ///   [`ErrorCtx`](crate::clients::producer_error_callback::ErrorCtx) instead, once no further
 ///   automatic retry will be attempted. The default callback logs the failure and drops the context.
-///   Implement [`ErrorCallback`] when failed sends must be retained.
+///   Implement [`ErrorCallback`] when failed sends must be retained. Until
+///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
+///   stored, and replays a write with an unknown outcome until a replay proves its commit. Its
+///   partition stays busy meanwhile, so the later sends of that partition keep their order.
 ///
 /// # Idempotent sends
 ///
@@ -1167,6 +1254,7 @@ impl IggyProducer {
             default_partitioning: Arc::new(Partitioning::balanced()),
             last_sent_at: Arc::new(AtomicU64::new(0)),
             uncertain_operations: Mutex::default(),
+            write_retries_ended: AtomicBool::new(false),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
                 SendMode::Background(_) => None,
@@ -2921,5 +3009,114 @@ mod tests {
 
         assert_eq!(target, SendTarget::Unknown);
         assert_eq!(partitioner.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// More refusals than one operation deadline retries.
+    const REFUSALS: usize = 120;
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_background_write_refused_past_its_deadline_when_the_partition_accepts_should_deliver_it()
+     {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals.take(REFUSALS).chain([confirmation(0)]),
+        );
+        let started = Instant::now();
+
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                vec![message(b"new")],
+                None,
+                0,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() > OPERATION_TIMEOUT);
+        assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), REFUSALS + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_background_write_with_an_unknown_outcome_when_a_replay_proves_the_commit_should_not_send_it_again()
+     {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Silence, confirmation(0)],
+        );
+
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                vec![message(b"new")],
+                None,
+                0,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let requests: Vec<_> = cluster
+            .received(SEND_MESSAGES_CODE)
+            .iter()
+            .map(|sent| sent.header.request)
+            .collect();
+        assert!(requests.len() >= 2, "{requests:?}");
+        assert!(requests.iter().all(|request| *request == requests[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_ended_write_retries_when_a_background_write_is_refused_should_report_it() {
+        let (cluster, plain) = connected_producer().await;
+        let producer = background_producer(plain.core.client.clone());
+        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            refusals.take(REFUSALS).chain([confirmation(0)]),
+        );
+        producer.core.end_write_retries();
+
+        let result = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                vec![message(b"new")],
+                None,
+                0,
+            )
+            .await;
+
+        let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
+            panic!("expected a failed send, got {result:?}");
+        };
+        assert_eq!(*cause, IggyError::TransientNotAccepted);
+        assert!(cluster.received(SEND_MESSAGES_CODE).len() < REFUSALS);
+    }
+
+    fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
+        IggyProducerBuilder::new(
+            client,
+            Identifier::numeric(1).unwrap(),
+            "stream".to_owned(),
+            Identifier::numeric(1).unwrap(),
+            "topic".to_owned(),
+            None,
+            None,
+        )
+        .partitioning(Partitioning::partition_id(0))
+        .background(BackgroundConfig::builder().build())
+        .build()
     }
 }

@@ -113,8 +113,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         self.start_ready().await;
     }
 
-    /// Writes everything routed so far.
+    /// Writes everything routed so far, and retries none of it once it fails.
     pub(super) async fn finish(&mut self) {
+        self.core.end_write_retries();
         self.start_ready().await;
         while let Some(lane) = self.writes.next().await {
             self.written(lane).await;
