@@ -375,15 +375,15 @@ TEST_F(E2E_Topic, CreateTopicWithTypedOptionHelpersReportsThemAsExplicitOptions)
         << "segment_size was set explicitly, so it cannot be derived";
 }
 
-TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
+TEST_F(E2E_Topic, DescribeOptionsServesTopicAndStreamCatalogs) {
     RecordProperty("description",
-                   "Serves the topic option catalog with each key's kind, default and description, serves the "
-                   "stream catalog, and rejects an unknown scope name.");
+                   "Serves the topic option catalog with each key's kind, default and description, and serves the "
+                   "stream catalog.");
 
     auto client = GetLoggedInHighLevelClient();
 
     std::vector<iggy::OptionSpec> topic_options;
-    ASSERT_NO_THROW({ topic_options = client.DescribeOptions("topic"); });
+    ASSERT_NO_THROW({ topic_options = client.DescribeOptions(iggy::OptionsScope::Topic); });
 
     const iggy::OptionSpec *segment_size = nullptr;
     bool found_durability                = false;
@@ -403,13 +403,11 @@ TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
     EXPECT_FALSE(segment_size->Description().empty());
 
     ASSERT_NO_THROW({
-        const auto stream_options = client.DescribeOptions("stream");
+        const auto stream_options = client.DescribeOptions(iggy::OptionsScope::Stream);
         ASSERT_FALSE(stream_options.empty());
         EXPECT_EQ(stream_options[0].Key(), "name");
         EXPECT_TRUE(stream_options[0].Updatable());
     });
-
-    ASSERT_THROW(client.DescribeOptions("not_a_scope"), std::exception);
 }
 
 TEST_F(E2E_Topic, CreateTopicWithMaxTopicSizeBelowSegmentSizeThrows) {

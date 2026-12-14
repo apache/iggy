@@ -9779,20 +9779,6 @@ class IggyBlockingClient final {
                                 bool auto_commit);
 
     /**
-     * @brief Retrieves the server's option catalog for one resource type.
-     *
-     * The catalog describes accepted create-option keys, their HeaderKind
-     * encodings, defaults, and descriptions. A supported scope with no option
-     * keys returns an empty collection.
-     *
-     * @param scope Resource scope. Must be `topic`, `stream`, or `user`.
-     * @return Option specifications for the requested scope.
-     * @throws IggyException if the client is unavailable or unauthenticated;
-     *         @p scope is invalid; or the request fails.
-     */
-    std::vector<OptionSpec> DescribeOptions(std::string scope);
-
-    /**
      * @brief Checks whether the configured server can answer a request.
      *
      * Ping does not require authentication and returns no server data.

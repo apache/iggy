@@ -848,18 +848,6 @@ PolledMessages IggyBlockingClient::PollMessages(const Identifier &stream,
     });
 }
 
-std::vector<OptionSpec> IggyBlockingClient::DescribeOptions(std::string scope) {
-    return RethrowAsIggyException([this, &scope](ffi::ErrorInfo &error_info) {
-        std::vector<OptionSpec> specs;
-        auto ffi_specs = Handle()->describe_options(scope, error_info);
-        specs.reserve(ffi_specs.size());
-        for (auto &spec : ffi_specs) {
-            specs.push_back(OptionSpec::FromFfi(std::move(spec)));
-        }
-        return specs;
-    });
-}
-
 void IggyBlockingClient::Ping() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->ping(error_info); });
 }
