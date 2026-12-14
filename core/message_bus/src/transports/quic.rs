@@ -62,6 +62,7 @@
 //! `QUIC_PROTOCOL_VIOLATION`. Per-command 0-RTT enablement requires a
 //! per-command idempotence audit before being turned on.
 
+use super::tls::TlsServerCredentials;
 use super::{ActorContext, TransportConn, TransportListener};
 use crate::config::QuicTuning;
 use crate::framing;
@@ -762,10 +763,11 @@ pub fn server_config_with_cert(
     key_der: rustls::pki_types::PrivateKeyDer<'static>,
     tuning: &QuicTuning,
 ) -> Result<compio_quic::ServerConfig, rustls::Error> {
-    let mut rustls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key_der)?;
-    rustls_cfg.max_early_data_size = 0; // 0-RTT off by default
+    let rustls_cfg = TlsServerCredentials {
+        cert_chain,
+        key_der,
+    }
+    .into_server_config()?;
     let crypto = QuicServerConfig::try_from(rustls_cfg)
         .map_err(|e| rustls::Error::General(format!("QUIC crypto: {e}")))?;
     let mut server_cfg = compio_quic::ServerConfig::with_crypto(Arc::new(crypto));

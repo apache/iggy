@@ -694,7 +694,7 @@ mod tests {
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
-    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+    use crate::transports::tls::{client_config_builder, self_signed_for_loopback};
     use async_channel::{Receiver, Sender, bounded};
     use compio::io::compat::AsyncStream;
     use compio::net::TcpListener;
@@ -706,47 +706,36 @@ mod tests {
     use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
     use std::pin::Pin;
-    use std::sync::OnceLock;
-
-    fn ensure_provider() {
-        static GUARD: OnceLock<()> = OnceLock::new();
-        GUARD.get_or_init(install_default_crypto_provider);
-    }
 
     fn server_cfg() -> (
         Arc<rustls::ServerConfig>,
         Vec<rustls::pki_types::CertificateDer<'static>>,
     ) {
-        ensure_provider();
         let creds = self_signed_for_loopback();
         let cert_chain = creds.cert_chain.clone();
-        let mut cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), creds.key_der)
-            .expect("server config");
-        cfg.max_early_data_size = 0;
+        let cfg = creds.into_server_config().expect("server config");
         (Arc::new(cfg), cert_chain)
     }
 
     fn client_cfg_trusting(
         server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
     ) -> Arc<rustls::ClientConfig> {
-        ensure_provider();
         let mut roots = RootCertStore::empty();
         for cert in server_cert_chain {
             roots.add(cert.clone()).expect("add cert");
         }
         Arc::new(
-            rustls::ClientConfig::builder()
+            client_config_builder(rustls::DEFAULT_VERSIONS)
+                .expect("client TLS versions")
                 .with_root_certificates(Arc::new(roots))
                 .with_no_client_auth(),
         )
     }
 
     fn client_cfg_with_empty_roots() -> Arc<rustls::ClientConfig> {
-        ensure_provider();
         Arc::new(
-            rustls::ClientConfig::builder()
+            client_config_builder(rustls::DEFAULT_VERSIONS)
+                .expect("client TLS versions")
                 .with_root_certificates(Arc::new(RootCertStore::empty()))
                 .with_no_client_auth(),
         )

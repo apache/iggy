@@ -18,7 +18,10 @@
 use configs::cluster::ClusterTlsConfig;
 use configs::server::ServerConfig;
 use message_bus::replica::auth::ReplicaAuth;
-use message_bus::transports::tls::{AcceptAnyServerCert, REPLICA_ALPN, load_ca_pem, load_pem};
+use message_bus::transports::tls::{
+    AcceptAnyServerCert, REPLICA_ALPN, REPLICA_TLS_VERSIONS, client_config_builder, load_ca_pem,
+    load_pem,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,8 +49,7 @@ pub fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
 pub fn replica_tls_client(
     tls: &ClusterTlsConfig,
 ) -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
-    message_bus::transports::tls::install_default_crypto_provider();
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = client_config_builder(REPLICA_TLS_VERSIONS).map_err(std::io::Error::other)?;
     let mut client = if tls.self_signed {
         builder
             .dangerous()

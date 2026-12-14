@@ -37,7 +37,7 @@ use crate::AcceptedTlsClientFn;
 use crate::accept::pause_after_accept_error;
 use crate::client_listener::bind_nodelay_listener;
 use crate::lifecycle::ShutdownToken;
-use crate::transports::tls::{TlsServerCredentials, install_default_crypto_provider};
+use crate::transports::tls::TlsServerCredentials;
 use compio::net::TcpListener;
 use futures::FutureExt;
 use iggy_common::IggyError;
@@ -71,16 +71,9 @@ pub fn bind(
     addr: SocketAddr,
     credentials: TlsServerCredentials,
 ) -> Result<(TcpListener, Arc<rustls::ServerConfig>, SocketAddr), IggyError> {
-    install_default_crypto_provider();
-    let mut cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(credentials.cert_chain, credentials.key_der)
+    let cfg = credentials
+        .into_server_config()
         .map_err(|e| IggyError::IoError(format!("TCP-TLS server config build failed: {e}")))?;
-    // Defense-in-depth alongside the quic plane: TLS 1.3 0-RTT is off by
-    // default for the in-process TCP-TLS transport. The driver does not
-    // expose an early-data API; pin to zero so a future rustls default
-    // cannot enable it accidentally.
-    cfg.max_early_data_size = 0;
 
     let (listener, actual) = bind_nodelay_listener(addr)?;
     Ok((listener, Arc::new(cfg), actual))

@@ -1391,8 +1391,8 @@ async fn given_a_tls_peer_when_fetched_should_verify_it_and_decode_the_records()
     ca_file
         .write_all(certificate.cert.pem().as_bytes())
         .unwrap();
-    message_bus::transports::tls::install_default_crypto_provider();
-    let server = rustls::ServerConfig::builder()
+    let server = message_bus::transports::tls::server_config_builder(rustls::DEFAULT_VERSIONS)
+        .expect("server TLS versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(certificate.cert.der().to_vec())],

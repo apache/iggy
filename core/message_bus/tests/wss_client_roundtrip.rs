@@ -45,7 +45,7 @@ use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::replica::io::start_on_shard_zero;
 use message_bus::replica::listener::MessageHandler;
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{client_config_builder, self_signed_for_loopback};
 use message_bus::transports::wss::WssTransportConn;
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, Shutdown, framing};
@@ -60,8 +60,6 @@ const CLUSTER: u128 = 0xBEEF;
 
 #[compio::test]
 async fn start_on_shard_zero_wss_round_trip() {
-    install_default_crypto_provider();
-
     let bus = Rc::new(IggyMessageBus::new(0));
 
     let on_message: MessageHandler = Rc::new(|_, _| {});
@@ -121,7 +119,8 @@ async fn start_on_shard_zero_wss_round_trip() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder(rustls::DEFAULT_VERSIONS)
+            .expect("client TLS versions")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );
