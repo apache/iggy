@@ -9,6 +9,8 @@ Iggy Web UI provides a comprehensive dashboard for Iggy server. It allows you to
 
 These instructions target Iggy server 0.10.0. Use a matching source checkout for local builds.
 
+On master (edge builds), the Web UI is a Rust and WebAssembly app built with [Dioxus](https://dioxuslabs.com/) in `core/web_ui`, and the `web/` folder is gone. The notes marked "On master" below cover the edge build. The image contract stays the same: port 3050, `/healthz` and `PUBLIC_IGGY_API_URL`.
+
 Log in again after upgrading from 0.9. Existing self-issued access and refresh tokens are not valid for the new release.
 
 ## How it connects
@@ -40,6 +42,15 @@ npm --prefix web run build:static
 cargo build --bin iggy-server
 ```
 
+On master, build the assets with the Dioxus CLI instead. `install-dx.sh` installs the `dx` version that matches `Cargo.lock`:
+
+```bash
+./scripts/ci/install-dx.sh
+rustup target add wasm32-unknown-unknown
+./scripts/build-web-ui.sh
+cargo build --bin iggy-server
+```
+
 The feature alone does not generate these assets. A server binary built without them returns 404 at `/ui`.
 
 If the server is compiled without the `iggy-web` feature and `web_ui = true`, a warning is logged but the server continues to run normally.
@@ -66,6 +77,13 @@ npm run dev
 ```
 
 Point the UI at your Iggy server's HTTP API via a `.env` file in the `web/` folder, e.g. `PUBLIC_IGGY_API_URL=http://127.0.0.1:3000`.
+
+On master, serve the Dioxus UI with hot reload from `core/web_ui`, then open `http://localhost:8080/ui/`:
+
+```bash
+cd core/web_ui
+IGGY_WEB_UI_API_URL=http://127.0.0.1:3000 dx serve
+```
 
 ## Features
 

@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
  *
  * <p>The format is {@code iggy://<username>:<password>@<host>:<port>?<options>}, where
  * {@code iggy+tcp://} is accepted as well and the host may be an IPv6 address in brackets.
+ * The port must be between 1 and 65535.
  * The supported options are {@code tls=true|false} and {@code tls_ca_file=<path>}, each at most once.
  * {@code tls_ca_file} requires {@code tls=true}.
  * Error messages never include the connection string, because it contains the password.
@@ -196,8 +197,8 @@ public final class TcpConnectionString {
             throw invalid("server address must be <host>:<port> or [<ipv6>]:<port>");
         }
         int port = Integer.parseInt(address.group(3));
-        if (port > MAX_PORT) {
-            throw invalid("port must be at most " + MAX_PORT);
+        if (port == 0 || port > MAX_PORT) {
+            throw invalid("port must be between 1 and " + MAX_PORT);
         }
         String host = address.group(1) != null ? address.group(1) : address.group(2);
         return new Address(host, port);

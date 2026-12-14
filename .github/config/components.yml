@@ -258,7 +258,6 @@ components:
       - "Dockerfile*"
       - ".config/**" # nextest and cargo-rail configuration
       - "!foreign/**" # Exclude foreign SDKs
-      - "!web/**" # Exclude web UI
     tasks:
       - "check"
       - "fmt"
@@ -593,11 +592,6 @@ components:
       - ".github/workflows/_test_docs.yml"
     tasks: ["build"]
 
-  web-ui:
-    paths:
-      - "web/**"
-    tasks: ["lint", "test", "build"]
-
   helm:
     paths:
       - "helm/**"
@@ -624,7 +618,7 @@ components:
     paths:
       - "core/web_ui/**"
 
-  # wasm32 lints and the dx bundle the server will embed. A leaf, so an edit to
+  # wasm32 lints and the dx bundle that the server embeds. A leaf, so an edit to
   # the bundle scripts alone does not start the full Rust matrix.
   rust-web-ui-bundle:
     depends_on:
