@@ -102,6 +102,7 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
         progress_directory.path(),
     )
     .await;
+    expect_independent_offsets(&target_link, &first_chunks[0]).await;
     expect_resends(
         &target_link,
         &manifest,
@@ -123,6 +124,7 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
         .await
         .expect("target root");
     assert_eq!(source_root, target_root);
+    append_suffix_and_seal(&source_link).await;
     prepare_and_open(
         &source_link,
         &target_link,
@@ -131,12 +133,61 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
         progress_directory.path(),
     )
     .await;
-    send(&target_client, ALPHA, ORDERS, 0, vec![small_message(14)]).await;
-    let last = target_link
-        .poll(first_chunks[0].key, PollingStrategy::offset(10), 1)
+    send(&target_client, ALPHA, ORDERS, 0, vec![small_message(15)]).await;
+    for (offset, payload) in [(10, "import-14"), (11, "import-15")] {
+        let messages = target_link
+            .poll(first_chunks[0].key, PollingStrategy::offset(offset), 1)
+            .await
+            .expect("read transferred suffix and first new append");
+        assert_eq!(messages[0].offset.0, offset);
+        assert_eq!(messages[0].payload.as_ref(), payload.as_bytes());
+    }
+}
+
+async fn expect_independent_offsets(target_link: &ClusterLink<'_>, first: &MessageChunk) {
+    let transferred = target_link
+        .stored_offsets(first.key)
         .await
-        .expect("new append");
-    assert_eq!(last[0].offset.0, 10);
+        .expect("offset tables");
+    let external = transferred
+        .external_groups
+        .first()
+        .expect("external group offset");
+    assert_eq!(external.offset, 42);
+    assert!(
+        transferred
+            .groups
+            .iter()
+            .any(|entry| entry.id == external.id && entry.offset == 6)
+    );
+    assert!(
+        transferred
+            .consumers
+            .iter()
+            .any(|entry| entry.id == 7 && entry.offset == 4)
+    );
+}
+
+async fn append_suffix_and_seal(source: &ClusterLink<'_>) {
+    let source_client = source.client();
+    let export_operation = source.binding().operation_id;
+    send(source_client, ALPHA, ORDERS, 0, vec![small_message(14)]).await;
+    submit(source_client, async |request_id, expected_revision| {
+        source_client
+            .seal_migration(&SealMigration {
+                request_id,
+                expected_revision,
+                operation_id: export_operation,
+            })
+            .await
+    })
+    .await;
+    await_phase(
+        source_client,
+        export_operation,
+        ClusterMigrationPhase::Sealed,
+    )
+    .await;
 }
 
 async fn prepare_and_open(
@@ -226,13 +277,24 @@ async fn prepare_and_open(
         ClusterMigrationPhase::Opened,
     )
     .await;
+    let external = target_client
+        .get_consumer_offset(
+            &Consumer::external_group(named("group-a")),
+            &named(ALPHA),
+            &named(ORDERS),
+            Some(0),
+        )
+        .await
+        .expect("external group fetch")
+        .expect("imported external position");
+    assert_eq!(external.stored_offset, 42);
     assert!(matches!(
         resumed.install_catalog(mapping).await,
         Err(TransferError::Client(_))
     ));
 }
 
-/// Begin and seal the export of the source and read its manifest.
+/// Capture the manifest while application writes are still accepted.
 async fn export_source<'c>(
     source_client: &'c IggyClient,
     target_client: &IggyClient,
@@ -253,20 +315,10 @@ async fn export_source<'c>(
             .await
     })
     .await;
-    submit(source_client, async |request_id, expected_revision| {
-        source_client
-            .seal_migration(&SealMigration {
-                request_id,
-                expected_revision,
-                operation_id: export_operation,
-            })
-            .await
-    })
-    .await;
     await_phase(
         source_client,
         export_operation,
-        ClusterMigrationPhase::Sealed,
+        ClusterMigrationPhase::Capturing,
     )
     .await;
     let source_link = ClusterLink::new(source_client, binding(export_operation))
@@ -656,6 +708,15 @@ async fn seed_offsets(client: &IggyClient) {
         .await
         .expect("delete the highest group");
     store(client, Consumer::new(numeric(7)), ALPHA, ORDERS, 0, 4).await;
+    store(
+        client,
+        Consumer::external_group(named("group-a")),
+        ALPHA,
+        ORDERS,
+        0,
+        42,
+    )
+    .await;
     store(client, Consumer::new(numeric(9)), ALPHA, ORDERS, 1, 1).await;
     let group = named("group-a");
     client

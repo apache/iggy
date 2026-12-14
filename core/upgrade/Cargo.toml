@@ -28,6 +28,7 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 fs2 = { workspace = true }
+futures-util = { workspace = true }
 getrandom = { workspace = true }
 iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }

@@ -17,7 +17,7 @@
 
 use super::control::{self, Inventory, MigrationError, Plan, Result, Settings};
 use super::{MigrationEffect as Effect, MigrationIntent, MigrationOutcome as Outcome};
-use crate::deployment::{Deployment, SlotSettings};
+use crate::deployment::{Deployment, SlotSettings, read_password_file};
 use crate::ids::{ClusterLifetime, Digest, DiskIncarnation, NodeSlot};
 use crate::migration::export::{
     ClusterLink, MigrationBinding, TargetUser, UserMapping, export_manifest,
@@ -38,6 +38,10 @@ use iggy::prelude::{
     TopicClient, TopicResolvedOptions, UserClient,
 };
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
+use iggy_common::defaults::{
+    DEFAULT_ROOT_USER_ID, MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH,
+    MIN_USERNAME_LENGTH,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -112,6 +116,7 @@ impl World for Deployments<'_> {
                 let source =
                     ClusterLink::new(self.source_client(plan).await?, plan.source_binding()?)
                         .await?;
+                check_topics(source.client()).await?;
                 let manifest = export_manifest(&source, plan.identity(), &mapping).await?;
                 control::archive(&path, &manifest.encode())?;
                 Ok(Outcome::Manifest(manifest.digest))
@@ -310,10 +315,8 @@ impl Deployments<'_> {
             .await?;
             if effect == Effect::Copy {
                 importer.install_catalog(&mapping).await?;
-                for partition in &manifest.partitions {
-                    importer
-                        .copy_partition(&source, partition.key, partition.retained)
-                        .await?;
+                if !importer.copy_prefix(&source).await? {
+                    return Err(MigrationError::Pending);
                 }
                 return Ok(Outcome::Copied);
             }
@@ -326,7 +329,8 @@ impl Deployments<'_> {
         }
         let record = self.final_manifest(plan)?;
         if effect == Effect::Prepare {
-            let target_root = MigrationDigest::from(importer.verify_transfer(&record).await?.0);
+            // Prepare closes the import to new writes. Verify the destination after every fence is durable.
+            let target_root = MigrationDigest::from(record.root.0);
             let _operation = submit(client, request, async |expected_revision| {
                 client
                     .prepare_import(&PrepareImport {
@@ -510,25 +514,7 @@ impl Deployments<'_> {
             .as_ref()
             .ok_or(MigrationError::Missing)?
             .settings
-            .users
-            .iter()
-            .map(|(name, user)| {
-                let contents = fs::read_to_string(&user.password_file)?;
-                let mut lines = contents.lines();
-                let password = lines
-                    .next()
-                    .filter(|line| !line.is_empty() && lines.next().is_none())
-                    .ok_or_else(|| MigrationError::Password(user.password_file.clone()))?;
-                Ok((
-                    name.clone(),
-                    TargetUser {
-                        id: user.id,
-                        username: user.username.clone(),
-                        password: password.to_owned(),
-                    },
-                ))
-            })
-            .collect()
+            .mapping()
     }
 
     async fn source_client(&mut self, plan: &Plan) -> Result<&IggyClient> {
@@ -849,12 +835,125 @@ pub(super) fn keys(source: &Deployment) -> Result<BTreeMap<NodeSlot, [u8; 32]>> 
     Ok(keys)
 }
 
-pub(super) async fn inventory(deployment: &Deployment, empty: bool) -> Result<Inventory> {
-    let (client, inventory) = connect(deployment).await?;
-    let streams = client.get_streams().await?;
-    if empty && (!streams.is_empty() || client.get_users().await?.len() != 1) {
-        return Err(MigrationError::Occupied);
+impl Settings {
+    pub(super) fn mapping(&self) -> Result<UserMapping> {
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        self.users
+            .iter()
+            .map(|(name, user)| {
+                if user.id == DEFAULT_ROOT_USER_ID || !ids.insert(user.id) {
+                    return Err(MigrationError::InvalidProfile(
+                        "target user ids must be distinct and nonzero",
+                    ));
+                }
+                if !(MIN_USERNAME_LENGTH..=MAX_USERNAME_LENGTH).contains(&user.username.len())
+                    || !names.insert(&user.username)
+                {
+                    return Err(MigrationError::InvalidProfile(
+                        "target usernames must be distinct and within the server length limits",
+                    ));
+                }
+                let contents = read_password_file(&user.password_file)?;
+                let mut lines = contents.lines();
+                let password = lines
+                    .next()
+                    .filter(|line| {
+                        (MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&line.len())
+                            && lines.next().is_none()
+                    })
+                    .ok_or_else(|| MigrationError::Password(user.password_file.clone()))?;
+                Ok((
+                    name.clone(),
+                    TargetUser {
+                        id: user.id,
+                        username: user.username.clone(),
+                        password: password.to_owned(),
+                    },
+                ))
+            })
+            .collect()
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    Source,
+    Target,
+}
+
+pub(super) fn check_users<'a>(
+    side: Side,
+    mapping: &UserMapping,
+    users: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    match side {
+        Side::Source => {
+            let mut count = 0;
+            for username in users {
+                if !mapping.contains_key(username) {
+                    return Err(MigrationError::InvalidProfile(
+                        "a source user has no mapping",
+                    ));
+                }
+                count += 1;
+            }
+            if count != mapping.len() {
+                return Err(MigrationError::InvalidProfile(
+                    "the mapping lists an unknown source user",
+                ));
+            }
+        }
+        Side::Target => {
+            let mut names = users.into_iter();
+            let bootstrap = names.next().ok_or(MigrationError::Occupied)?;
+            if names.next().is_some() {
+                return Err(MigrationError::Occupied);
+            }
+            if mapping.values().any(|entry| entry.username == bootstrap) {
+                return Err(MigrationError::InvalidProfile(
+                    "a mapped username conflicts with the destination bootstrap account",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn inventory(
+    deployment: &Deployment,
+    side: Side,
+    mapping: &UserMapping,
+) -> Result<Inventory> {
+    let (client, inventory) = connect(deployment).await?;
+    let users = client.get_users().await?;
+    check_users(
+        side,
+        mapping,
+        users.iter().map(|user| user.username.as_str()),
+    )?;
+    match side {
+        Side::Target if !client.get_streams().await?.is_empty() => {
+            return Err(MigrationError::Occupied);
+        }
+        Side::Target => {}
+        Side::Source => check_topics(&client).await?,
+    }
+    for entry in &deployment.slots {
+        let root = read_root_identity(&entry.data_directory)?;
+        if entry.slot != root.node
+            || inventory.voters.get(&NodeSlot(entry.slot)) != Some(&root.disk)
+        {
+            return Err(MigrationError::Changed(
+                "slot or disk differs from the live cluster",
+            ));
+        }
+    }
+    Ok(inventory)
+}
+
+async fn check_topics(client: &IggyClient) -> Result<()> {
+    let streams = client.get_streams().await?;
     for stream in streams {
         let stream_id = Identifier::numeric(stream.id)?;
         for topic in client.get_topics(&stream_id).await? {
@@ -877,17 +976,7 @@ pub(super) async fn inventory(deployment: &Deployment, empty: bool) -> Result<In
             }
         }
     }
-    for entry in &deployment.slots {
-        let root = read_root_identity(&entry.data_directory)?;
-        if entry.slot != root.node
-            || inventory.voters.get(&NodeSlot(entry.slot)) != Some(&root.disk)
-        {
-            return Err(MigrationError::Changed(
-                "slot or disk differs from the live cluster",
-            ));
-        }
-    }
-    Ok(inventory)
+    Ok(())
 }
 
 pub(super) const fn check_topic(

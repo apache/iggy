@@ -81,6 +81,8 @@ fn given_written_progress_when_reading_it_back_should_return_the_same_prefix() {
         topic: 1,
         partition: 0,
         ordinal: 0,
+        chunks: 1,
+        message_root: Some(Digest::of(b"prefix")),
         first: 40,
         next_offset: 42,
         chunk: Digest::of(b"one"),
@@ -96,21 +98,29 @@ fn given_written_progress_when_reading_it_back_should_return_the_same_prefix() {
     };
     let mut chains = chain();
     read_progress(&path, manifest, &mut chains).unwrap();
-    write_progress(&path, &first).unwrap();
+    write_progress(&path, &[first]).unwrap();
     let valid = fs::metadata(&path).unwrap().len();
-    write_progress(&path, &second).unwrap();
+    write_progress(&path, &[second]).unwrap();
     let full = fs::metadata(&path).unwrap().len();
     let file = File::options().write(true).open(&path).unwrap();
     file.set_len(full - 5).unwrap();
     read_progress(&path, manifest, &mut chains).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().len(), valid);
     assert_eq!(chains[&key].next_offset(), MessageOffset(42));
-    write_progress(&path, &second).unwrap();
+    write_progress(&path, &[second]).unwrap();
     let mut replayed = chain();
     read_progress(&path, manifest, &mut replayed).unwrap();
     assert_eq!(replayed[&key].next_ordinal(), 2);
     assert_eq!(replayed[&key].last_digest(), second.chunk);
     assert_eq!(replayed[&key].appended(), (5, 21));
+    let compact = fs::read(&path).unwrap();
+    assert_eq!(scan_frames(&compact).payloads.len(), 1);
+    let mut resumed = chain();
+    read_progress(&path, manifest, &mut resumed).unwrap();
+    assert_eq!(resumed[&key].next_ordinal(), 2);
+    assert_eq!(resumed[&key].appended(), (5, 21));
+    assert_eq!(resumed[&key].message_root, second.message_root);
+    assert_eq!(resumed[&key].accepted(), []);
     let mut bytes = fs::read(&path).unwrap();
     bytes[10] ^= 1;
     fs::write(&path, bytes).unwrap();
@@ -162,4 +172,106 @@ fn given_a_target_user_when_formatting_debug_should_hide_the_password() {
     let output = format!("{user:?}");
     assert!(output.contains("alice"));
     assert!(!output.contains("not-for-logs"));
+}
+
+#[test]
+fn given_users_when_deriving_a_request_id_should_exclude_their_passwords() {
+    let identity = |generation, id, first: &str, second: &str| {
+        let users = [(1, first), (id, second)]
+            .into_iter()
+            .map(|(user_id, password)| WireImportUser {
+                user_id,
+                user: CreateUserRequest {
+                    username: wire_name(&format!("user-{user_id}")).unwrap(),
+                    password: password.to_owned(),
+                    status: ACTIVE_STATUS,
+                    permissions: None,
+                    options: WireOptions::empty(),
+                },
+            })
+            .collect();
+        catalog_request_id(&WireImportCatalog {
+            operation_id: 7,
+            generation,
+            step: WireImportStep::Users(WireImportUsers { users }),
+        })
+    };
+    let initial = identity(1, 2, "first", "second");
+    assert_eq!(initial, identity(1, 2, "changed", "changed too"));
+    assert_ne!(initial, identity(2, 2, "first", "second"));
+    assert_ne!(initial, identity(1, 3, "first", "second"));
+}
+
+#[test]
+fn given_an_emptied_partition_when_catching_up_should_preserve_the_trim_floor() {
+    let descriptor = PartitionDescriptor {
+        key: PartitionKey {
+            stream: StreamId(1),
+            topic: TopicId(2),
+            partition: PartitionId(3),
+        },
+        retained: RetainedRange::Emptied {
+            next_offset: MessageOffset(10),
+        },
+    };
+    assert!(matches!(
+        live_range(descriptor, 9),
+        Err(TransferError::Record(RecordError::FinalMismatch { .. }))
+    ));
+    assert_eq!(live_range(descriptor, 10).unwrap(), descriptor);
+    assert_eq!(
+        live_range(descriptor, 14).unwrap().retained,
+        RetainedRange::Messages(OffsetInterval {
+            first: MessageOffset(10),
+            last: MessageOffset(13)
+        })
+    );
+}
+
+#[test]
+fn given_a_checkpoint_batch_when_restarting_should_recover_the_source_root_and_tip() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("progress");
+    let manifest = Digest::of(b"manifest");
+    let key = PartitionKey {
+        stream: StreamId(1),
+        topic: TopicId(2),
+        partition: PartitionId(3),
+    };
+    let start = || ChunkChain::resume(manifest, key, MessageOffset(20), vec![]);
+    let mut entry = ProgressEntry::start(manifest, &start());
+    for ordinal in 0..CHECKPOINT_CHUNKS {
+        let chunk = MessageChunk::new(
+            manifest,
+            key,
+            ordinal,
+            entry.chunk,
+            vec![message(20 + ordinal, 3)],
+        )
+        .unwrap();
+        entry.extend(&chunk).unwrap();
+    }
+    write_progress(&path, &[entry]).unwrap();
+    let mut chains = BTreeMap::from([(key, start())]);
+    read_progress(&path, manifest, &mut chains).unwrap();
+    let resumed = &chains[&key];
+    assert_eq!(resumed.next_ordinal(), CHECKPOINT_CHUNKS);
+    assert_eq!(resumed.last_digest(), entry.chunk);
+    assert_eq!(resumed.next_offset(), MessageOffset(20 + CHECKPOINT_CHUNKS));
+    assert_eq!(
+        resumed.appended(),
+        (CHECKPOINT_CHUNKS, 3 * CHECKPOINT_CHUNKS)
+    );
+    let expected = (20..20 + CHECKPOINT_CHUNKS).fold(Digest([0; 32]), |root, offset| {
+        extend_root(root, &message(offset, 3))
+    });
+    assert_eq!(resumed.message_root, Some(expected));
+    let mut skipped = ProgressEntry::start(manifest, resumed);
+    skipped.ordinal += 1;
+    skipped.next_offset += 1;
+    skipped.chunks = 1;
+    assert!(matches!(
+        skipped.apply(manifest, &mut chains, &path),
+        Err(TransferError::CorruptProgress { .. })
+    ));
 }

@@ -407,6 +407,8 @@ pub struct OffsetsRecord {
     pub consumers: Vec<ConsumerOffset>,
     /// The offsets of consumer groups, ascending by group.
     pub groups: Vec<GroupOffset>,
+    /// The offsets of external groups, ascending by group.
+    pub external_groups: Vec<GroupOffset>,
 }
 
 /// Where one partition ended at the seal.
@@ -1347,18 +1349,27 @@ impl MessageChunk {
 }
 
 impl OffsetsRecord {
-    /// Check both tables ascend strictly.
+    /// Check each table ascends strictly.
     ///
     /// # Errors
     /// The first violation found.
     pub fn validate(&self) -> Result<(), RecordError> {
         check_cap("consumer offsets", self.consumers.len(), MAX_OFFSET_ENTRIES)?;
         check_cap("group offsets", self.groups.len(), MAX_OFFSET_ENTRIES)?;
+        check_cap(
+            "external group offsets",
+            self.external_groups.len(),
+            MAX_OFFSET_ENTRIES,
+        )?;
         check_ascending(
             "consumer offsets",
             self.consumers.iter().map(|entry| entry.consumer),
         )?;
-        check_ascending("group offsets", self.groups.iter().map(|entry| entry.group))
+        check_ascending("group offsets", self.groups.iter().map(|entry| entry.group))?;
+        check_ascending(
+            "external group offsets",
+            self.external_groups.iter().map(|entry| entry.group),
+        )
     }
 
     /// The digest the final manifest states for this record.
@@ -1378,10 +1389,12 @@ impl OffsetsRecord {
                 encoder.u32(entry.consumer.0);
                 encoder.u64(entry.offset.0);
             }
-            encoder.count(self.groups.len());
-            for entry in &self.groups {
-                encoder.u32(entry.group.0);
-                encoder.u64(entry.offset.0);
+            for groups in [&self.groups, &self.external_groups] {
+                encoder.count(groups.len());
+                for entry in groups {
+                    encoder.u32(entry.group.0);
+                    encoder.u64(entry.offset.0);
+                }
             }
         })
     }
@@ -1403,20 +1416,26 @@ impl OffsetsRecord {
                 offset: MessageOffset(decoder.u64()?),
             });
         }
-        let groups_count = decoder.count("group offsets", OFFSET_ENTRY_SIZE, MAX_OFFSET_ENTRIES)?;
-        let mut groups = Vec::with_capacity(groups_count);
-        for _ in 0..groups_count {
-            groups.push(GroupOffset {
-                group: ConsumerGroupId(decoder.u32()?),
-                offset: MessageOffset(decoder.u64()?),
-            });
-        }
+        let mut table = |name| -> Result<Vec<GroupOffset>, RecordError> {
+            let count = decoder.count(name, OFFSET_ENTRY_SIZE, MAX_OFFSET_ENTRIES)?;
+            let mut groups = Vec::with_capacity(count);
+            for _ in 0..count {
+                groups.push(GroupOffset {
+                    group: ConsumerGroupId(decoder.u32()?),
+                    offset: MessageOffset(decoder.u64()?),
+                });
+            }
+            Ok(groups)
+        };
+        let groups = table("group offsets")?;
+        let external_groups = table("external group offsets")?;
         decoder.finish()?;
         let record = Self {
             manifest,
             key,
             consumers,
             groups,
+            external_groups,
         };
         record.validate()?;
         Ok(record)
@@ -1587,7 +1606,9 @@ pub struct ChunkChain {
     key: PartitionKey,
     next_offset: MessageOffset,
     accepted: Vec<Digest>,
-    genesis: Digest,
+    base: Digest,
+    checkpoint: u64,
+    pub(super) message_root: Option<Digest>,
     messages: u64,
     payload_bytes: u64,
 }
@@ -1604,7 +1625,9 @@ impl ChunkChain {
             key: descriptor.key,
             next_offset: descriptor.retained.chain_start()?,
             accepted: Vec::new(),
-            genesis: genesis(manifest, descriptor.key),
+            base: genesis(manifest, descriptor.key),
+            checkpoint: 0,
+            message_root: Some(Digest([0; 32])),
             messages: 0,
             payload_bytes: 0,
         })
@@ -1624,7 +1647,9 @@ impl ChunkChain {
             key,
             next_offset,
             accepted,
-            genesis: genesis(manifest, key),
+            base: genesis(manifest, key),
+            checkpoint: 0,
+            message_root: Some(Digest([0; 32])),
             messages: 0,
             payload_bytes: 0,
         }
@@ -1639,7 +1664,7 @@ impl ChunkChain {
     /// The ordinal the next chunk takes.
     #[must_use]
     pub const fn next_ordinal(&self) -> u64 {
-        self.accepted.len() as u64
+        self.checkpoint + self.accepted.len() as u64
     }
 
     /// The offset the next chunk starts at.
@@ -1657,7 +1682,7 @@ impl ChunkChain {
     /// The digest the next chunk chains to.
     #[must_use]
     pub fn last_digest(&self) -> Digest {
-        self.accepted.last().copied().unwrap_or(self.genesis)
+        self.accepted.last().copied().unwrap_or(self.base)
     }
 
     /// Messages and payload bytes the chain appended since it was built.
@@ -1695,9 +1720,15 @@ impl ChunkChain {
         chunk.validate()?;
         let expected = self.next_ordinal();
         if chunk.ordinal < expected {
-            let held = usize::try_from(chunk.ordinal)
-                .ok()
-                .and_then(|ordinal| self.accepted.get(ordinal));
+            let held = if chunk.ordinal + 1 == self.checkpoint {
+                Some(&self.base)
+            } else {
+                chunk
+                    .ordinal
+                    .checked_sub(self.checkpoint)
+                    .and_then(|ordinal| usize::try_from(ordinal).ok())
+                    .and_then(|ordinal| self.accepted.get(ordinal))
+            };
             return if held == Some(&chunk.digest()) {
                 Ok(ChunkVerdict::Duplicate)
             } else {
@@ -1740,6 +1771,23 @@ impl ChunkChain {
         }
         let _next = chunk.interval.next()?;
         Ok(ChunkVerdict::Appended)
+    }
+
+    pub(super) fn checkpoint(
+        &mut self,
+        count: u64,
+        next: MessageOffset,
+        last: Digest,
+        bytes: u64,
+        message_root: Option<Digest>,
+    ) {
+        self.checkpoint = self.next_ordinal() + count;
+        self.base = last;
+        self.accepted.clear();
+        self.messages += next.0 - self.next_offset.0;
+        self.next_offset = next;
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+        self.message_root = message_root;
     }
 
     pub(super) fn advance(

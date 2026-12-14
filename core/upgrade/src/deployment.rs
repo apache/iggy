@@ -344,39 +344,11 @@ impl Deployment {
         let password = match &self.cluster.password {
             CredentialSource::Environment { variable } => env::var(variable)
                 .map_err(|_| DeploymentError::MissingPassword(format!("variable {variable}")))?,
-            CredentialSource::File { path } => {
-                let file = fs::File::open(path).map_err(|source| DeploymentError::Read {
-                    path: path.clone(),
-                    source,
-                })?;
-                if file
-                    .metadata()
-                    .map_err(|source| DeploymentError::Read {
-                        path: path.clone(),
-                        source,
-                    })?
-                    .mode()
-                    & 0o077
-                    != 0
-                {
-                    return Err(DeploymentError::Read {
-                        path: path.clone(),
-                        source: io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "password file must be private",
-                        ),
-                    });
-                }
-                std::io::read_to_string(file)
-                    .map_err(|source| DeploymentError::Read {
-                        path: path.clone(),
-                        source,
-                    })?
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            }
+            CredentialSource::File { path } => read_password_file(path)?
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
         };
         if password.is_empty() {
             return Err(DeploymentError::MissingPassword(
@@ -468,6 +440,21 @@ impl fmt::Debug for SlotSettings {
             .field("http", &self.http)
             .finish()
     }
+}
+
+pub(crate) fn read_password_file(path: &Path) -> Result<String, DeploymentError> {
+    let failed = |source| DeploymentError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.mode() & 0o077 != 0 {
+        return Err(failed(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "password file must be private",
+        )));
+    }
+    io::read_to_string(file).map_err(failed)
 }
 
 impl fmt::Display for CredentialSource {

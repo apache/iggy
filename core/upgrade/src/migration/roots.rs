@@ -100,6 +100,7 @@ struct OpenPartition {
     first: Option<MessageOffset>,
     last: Option<MessageOffset>,
     count: u64,
+    messages: Digest,
 }
 
 impl RootBuilder {
@@ -145,6 +146,7 @@ impl RootBuilder {
             first: None,
             last: None,
             count: 0,
+            messages: Digest([0; 32]),
         });
         Ok(())
     }
@@ -176,8 +178,25 @@ impl RootBuilder {
         let _: &mut MessageOffset = open.first.get_or_insert(message.offset);
         open.last = Some(message.offset);
         open.count = open.count.saturating_add(1);
-        let _: &mut blake3::Hasher = self.hasher.update(&[MESSAGE_TAG]);
-        message.hash_into(&mut self.hasher);
+        open.messages = extend_root(open.messages, message);
+        Ok(())
+    }
+
+    pub(super) fn copied_partition(
+        &mut self,
+        key: PartitionKey,
+        retained: RetainedRange,
+        messages: Digest,
+    ) -> Result<(), RootError> {
+        self.begin_partition(key)?;
+        if let Some(open) = self.open.as_mut()
+            && let RetainedRange::Messages(interval) = retained
+        {
+            open.first = Some(interval.first);
+            open.last = Some(interval.last);
+            open.count = retained.messages();
+            open.messages = messages;
+        }
         Ok(())
     }
 
@@ -191,6 +210,7 @@ impl RootBuilder {
         &mut self,
         consumers: &[ConsumerOffset],
         groups: &[GroupOffset],
+        external_groups: &[GroupOffset],
     ) -> Result<RetainedRange, RootError> {
         let Some(open) = self.open.take() else {
             return Err(RootError::OutOfOrder { read: "offsets" });
@@ -198,7 +218,9 @@ impl RootBuilder {
         let ascending = consumers
             .windows(2)
             .all(|pair| pair[0].consumer < pair[1].consumer)
-            && groups.windows(2).all(|pair| pair[0].group < pair[1].group);
+            && [groups, external_groups]
+                .iter()
+                .all(|table| table.windows(2).all(|pair| pair[0].group < pair[1].group));
         if !ascending {
             return Err(RootError::OutOfOrder { read: "offsets" });
         }
@@ -208,6 +230,7 @@ impl RootBuilder {
         };
         let mut encoder = Encoder::new();
         encoder.u8(PARTITION_END_TAG);
+        encoder.digest(&open.messages);
         encoder.u64(open.count);
         encoder.u64(open.first.map_or(0, |offset| offset.0));
         encoder.u64(open.last.map_or(0, |offset| offset.0));
@@ -216,10 +239,12 @@ impl RootBuilder {
             encoder.u32(entry.consumer.0);
             encoder.u64(entry.offset.0);
         }
-        encoder.count(groups.len());
-        for entry in groups {
-            encoder.u32(entry.group.0);
-            encoder.u64(entry.offset.0);
+        for table in [groups, external_groups] {
+            encoder.count(table.len());
+            for entry in table {
+                encoder.u32(entry.group.0);
+                encoder.u64(entry.offset.0);
+            }
         }
         self.update(encoder);
         Ok(retained)
@@ -243,6 +268,14 @@ impl RootBuilder {
     fn update(&mut self, encoder: Encoder) {
         let _: &mut blake3::Hasher = self.hasher.update(&encoder.into_bytes());
     }
+}
+
+// The prefix can be checkpointed at any page boundary and resumed after a restart.
+pub(super) fn extend_root(previous: Digest, message: &ChunkMessage) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    let _input = hasher.update(&[MESSAGE_TAG]).update(&previous.0);
+    message.hash_into(&mut hasher);
+    Digest(*hasher.finalize().as_bytes())
 }
 
 /// The catalog as a client of the target reads it: users by their target

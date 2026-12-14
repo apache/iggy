@@ -43,7 +43,7 @@ async fn given_two_clusters_when_handing_over_should_open_the_destination_once()
         "orders",
         "paid",
         &TopicCreateOptions {
-            partitions_count: Some(1),
+            partitions_count: Some(2),
             replication_factor: Some(3),
             durability: Durability::Persisted,
             consumer_offset_durability: Durability::Persisted,
@@ -54,6 +54,8 @@ async fn given_two_clusters_when_handing_over_should_open_the_destination_once()
     let stream = Identifier::named("orders").expect("stream");
     let topic = Identifier::named("paid").expect("topic");
     send(&source_client, &stream, &topic, 0, 0..8).await;
+    send(&source_client, &stream, &topic, 1, 0..750).await;
+    send(&source_client, &stream, &topic, 1, 750..1_500).await;
     let config = path.join("migration.toml");
     fs::write(
         &config,
@@ -70,6 +72,7 @@ password_file = "{}"
         ),
     )
     .expect("migration settings");
+    expect_bootstrap_collision(path, &source_path, &config).await;
     migrate::execute(&source_path, Action::Start(config))
         .await
         .expect("transfer");
@@ -96,7 +99,7 @@ password_file = "{}"
         .await
         .expect("read topic")
         .expect("imported topic");
-    assert_eq!(topic_info.messages_count, 9);
+    assert_eq!(topic_info.messages_count, 1_509);
     for slot in 0..3 {
         source.node_mut(slot).expect_exit();
     }
@@ -116,6 +119,22 @@ password_file = "{}"
         assert!(!server.data_path().exists());
     }
     send(&target_client, &stream, &topic, 0, 9..10).await;
+}
+
+async fn expect_bootstrap_collision(path: &Path, source_path: &Path, config: &Path) {
+    let invalid = path.join("invalid.toml");
+    let settings = fs::read_to_string(config).expect("migration settings");
+    fs::write(
+        &invalid,
+        settings.replace("original-root", DEFAULT_ROOT_USERNAME),
+    )
+    .expect("collision");
+    assert!(matches!(
+        migrate::execute(source_path, Action::Start(invalid)).await,
+        Err(migrate::MigrationError::InvalidProfile(_))
+    ));
+    let deployment = upgrade::deployment::Deployment::load(source_path).expect("source");
+    assert!(!migrate::pending(&deployment).expect("no accepted plan"));
 }
 
 async fn deployment(path: &Path, name: &str) -> (TestHarness, PathBuf) {

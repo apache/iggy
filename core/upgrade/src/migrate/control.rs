@@ -27,7 +27,7 @@ use crate::migration::export::TransferError;
 use crate::migration::records::RecordError;
 use crate::restart::{COORDINATED_JOURNAL, CoordinatedPlan};
 use crate::rolling::RollingPlan;
-use crate::selection::SelectionError;
+use crate::selection::{SelectionError, read_root_identity};
 use crate::supervisor::SupervisorError;
 use iggy::prelude::{IggyError, MigrationDigest, MigrationId, MigrationOpening};
 use serde::{Deserialize, Serialize};
@@ -132,8 +132,8 @@ pub enum MigrationError {
         /// Reason for the refusal.
         reason: String,
     },
-    /// A mapped user password is empty or spans multiple lines.
-    #[error("password file {0} must contain one nonempty line")]
+    /// A mapped user password has an invalid length or spans multiple lines.
+    #[error("password file {0} must contain one line within the server password length limits")]
     Password(PathBuf),
     /// An expiry or size cap can trim the frozen transfer.
     #[error("topic {stream}/{topic} has expiry or a finite size limit")]
@@ -230,6 +230,8 @@ pub(super) struct Transfer {
     pub verification_key: MigrationDigest,
     pub source: Inventory,
     pub target: Inventory,
+    target_journal: PathBuf,
+    previous_target_guard: Option<Digest>,
     pub keys: BTreeMap<NodeSlot, Digest>,
     config: PathBuf,
     inputs: Digest,
@@ -319,10 +321,18 @@ pub fn opened_operation(source: &Path) -> Result<u64> {
 /// # Errors
 /// Returns the first journal, deployment or migration failure.
 pub fn ensure_available(deployment: &Deployment) -> Result<()> {
-    check_available(&deployment.journal)
+    check_available(&deployment.journal, None)
 }
 
-fn check_available(directory: &Path) -> Result<()> {
+/// Check whether a voter can restart on its original disk during a transfer.
+///
+/// # Errors
+/// Refuses a broken reservation or a voter outside the frozen inventory.
+pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()> {
+    check_available(&deployment.journal, Some((deployment, slot)))
+}
+
+fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> Result<()> {
     let path = directory.join(POINTER);
     let local = DeploymentJournal::inspect(directory)?;
     let expected = local.migration_guard;
@@ -333,11 +343,9 @@ fn check_available(directory: &Path) -> Result<()> {
         return Ok(());
     }
     let bytes = fs::read(path)?;
-    if expected != Some(Digest::of(&bytes)) {
-        return Err(MigrationError::Reserved);
-    }
+    let matches = expected == Some(Digest::of(&bytes));
     let guard: Guard = serde_json::from_slice(&bytes)?;
-    if local.migration_release == expected {
+    if matches && local.migration_release == expected {
         return Ok(());
     }
     let state = Journal::inspect(&guard.journal).map_err(|_| MigrationError::GuardHeld {
@@ -359,7 +367,50 @@ fn check_available(directory: &Path) -> Result<()> {
             || plan
                 .outcomes()
                 .any(|outcome| matches!(outcome, MigrationOutcome::Source)));
+    if !matches {
+        // A crash can publish the destination pointer before the local guard reaches disk.
+        // Accept only that exact transition after a source-only abort.
+        if target
+            && cancelled
+            && plan.plan.target_journal == directory
+            && plan.plan.previous_target_guard == expected
+            && plan.migration.len() == 1
+            && plan.migration[0].intent.effect == MigrationEffect::Reserve
+            && matches!(
+                plan.migration[0].outcome,
+                Some(MigrationOutcome::NotStarted)
+            )
+        {
+            return Ok(());
+        }
+        return Err(MigrationError::Reserved);
+    }
     if (source || target) && cancelled {
+        return Ok(());
+    }
+    if let Some((deployment, slot)) = start
+        && (source || target)
+        && plan.terminal.is_none()
+        && plan.plan.retire.is_none()
+    {
+        let inventory = if source {
+            &plan.plan.source
+        } else {
+            &plan.plan.target
+        };
+        let launch = deployment
+            .slots
+            .iter()
+            .find(|entry| entry.slot == slot.0)
+            .ok_or(MigrationError::Changed(
+                "slot is absent from the deployment",
+            ))?;
+        let root = read_root_identity(&launch.data_directory)?;
+        if root.node != slot.0 || inventory.voters.get(&slot) != Some(&root.disk) {
+            return Err(MigrationError::Changed(
+                "voter must restart on its original disk",
+            ));
+        }
         return Ok(());
     }
     if target && plan.verified().is_some() && plan.terminal == Some(Terminal::Completed) {
@@ -451,7 +502,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
             config,
             source_input,
             inputs,
-            settings.recovery_window_seconds,
+            &settings,
         )
         .await?;
     } else {
@@ -501,12 +552,13 @@ async fn begin(
     config: PathBuf,
     source_input: Digest,
     inputs: Digest,
-    window: u64,
+    settings: &Settings,
 ) -> Result<()> {
     ensure_available(destination)?;
     let id = MigrationId::generate()?;
-    let source_inventory = live::inventory(source, false).await?;
-    let target_inventory = live::inventory(destination, true).await?;
+    let mapping = settings.mapping()?;
+    let source_inventory = live::inventory(source, live::Side::Source, &mapping).await?;
+    let target_inventory = live::inventory(destination, live::Side::Target, &mapping).await?;
     if source_inventory.uid == target_inventory.uid
         || source_inventory
             .voters
@@ -524,15 +576,17 @@ async fn begin(
     let generation = next_generation(source, journal.state())?;
     let transfer = Transfer {
         id,
-        verification_key: create_signing_key(journal.directory(), id)?,
-
         source: source_inventory,
         target: target_inventory,
+        target_journal: destination.journal.clone(),
+        previous_target_guard: DeploymentJournal::inspect(&destination.journal)?.migration_guard,
+        verification_key: create_signing_key(journal.directory(), id)?,
+
         keys,
         config,
         inputs,
         source_input,
-        window,
+        window: settings.recovery_window_seconds,
         retire: None,
     };
     let _sequence = journal.append(JournalEntry::PlanAccepted {
@@ -704,7 +758,7 @@ pub(super) fn reserve(
     } else if plan.cancel_requested {
         return Ok(());
     } else {
-        check_available(deployment.directory())?;
+        check_available(deployment.directory(), None)?;
         archive(&path, &bytes)?;
     }
     let digest = Digest::of(&bytes);

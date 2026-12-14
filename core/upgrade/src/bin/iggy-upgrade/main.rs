@@ -313,7 +313,48 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             eprintln!("The upgrade command failed: {error}");
-            ExitCode::FAILURE
+            error.exit_code()
+        }
+    }
+}
+
+impl CommandError {
+    fn exit_code(&self) -> ExitCode {
+        let Self::Migration(error) = self else {
+            return ExitCode::FAILURE;
+        };
+        match error.as_ref() {
+            MigrationError::Pending => ExitCode::from(HALTED),
+            MigrationError::Window
+            | MigrationError::Reserved
+            | MigrationError::GuardHeld { .. }
+            | MigrationError::Occupied
+            | MigrationError::InputChanged(_)
+            | MigrationError::Settings
+            | MigrationError::Configuration { .. }
+            | MigrationError::InvalidProfile(_)
+            | MigrationError::Key { .. }
+            | MigrationError::Password(_)
+            | MigrationError::Tiered { .. }
+            | MigrationError::Retention { .. }
+            | MigrationError::UnsupportedTopic { .. }
+            | MigrationError::Encrypted(_)
+            | MigrationError::Missing
+            | MigrationError::Order(_) => ExitCode::from(REFUSED),
+            MigrationError::Journal(_)
+            | MigrationError::Deployment(_)
+            | MigrationError::Control(_)
+            | MigrationError::Transfer(_)
+            | MigrationError::Record(_)
+            | MigrationError::Client(_)
+            | MigrationError::Selection(_)
+            | MigrationError::Supervisor(_)
+            | MigrationError::Io(_)
+            | MigrationError::Clock(_)
+            | MigrationError::Codec(_)
+            | MigrationError::Unreachable { .. }
+            | MigrationError::Changed(_)
+            | MigrationError::Certificate => ExitCode::FAILURE,
         }
     }
 }
@@ -579,7 +620,7 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
     if let (true, Some(slot), Some(executable)) =
         (arguments.check, arguments.slot, &arguments.executable)
     {
-        migrate::ensure_available(deployment)?;
+        migrate::ensure_voter_start(deployment, NodeSlot(slot))?;
         let state = if directory.try_exists().map_err(CommandError::Output)? {
             Some(ControlJournal::<CoordinatedPlan>::inspect(&directory)?)
         } else {
@@ -1213,6 +1254,18 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use upgrade::ids::Digest;
+
+    #[test]
+    fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
+        for (error, code) in [
+            (MigrationError::Pending, HALTED),
+            (MigrationError::Window, REFUSED),
+            (MigrationError::Occupied, REFUSED),
+            (MigrationError::Certificate, 1),
+        ] {
+            assert_eq!(CommandError::from(error).exit_code(), ExitCode::from(code));
+        }
+    }
 
     #[test]
     fn given_migration_arguments_when_parsing_should_require_config_or_abort() {

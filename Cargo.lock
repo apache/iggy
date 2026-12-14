@@ -11634,6 +11634,7 @@ dependencies = [
  "bytes",
  "clap",
  "fs2",
+ "futures-util",
  "getrandom 0.4.3",
  "iggy",
  "iggy_binary_protocol",

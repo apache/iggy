@@ -18,9 +18,9 @@
 use crate::ids::{Digest, MessageOffset, PlanGeneration};
 use crate::migration::records::{
     Catalog, ChunkMessage, ConsumerGroupEntry, ConsumerGroupId, ConsumerId, ConsumerOffset,
-    GroupOffset, HeaderBytes, Manifest, MessageChunk, OffsetInterval, OffsetsRecord, OptionEntry,
-    PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange, StreamEntry,
-    StreamId, TopicEntry, TopicId, TransferIdentity, UserEntry, UserId, genesis,
+    FinalManifest, GroupOffset, HeaderBytes, Manifest, MessageChunk, OffsetInterval, OffsetsRecord,
+    OptionEntry, PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange,
+    StreamEntry, StreamId, TopicEntry, TopicId, TransferIdentity, UserEntry, UserId, genesis,
 };
 use crate::migration::roots::{RootBuilder, RootError};
 use iggy::prelude::{
@@ -30,7 +30,8 @@ use iggy::prelude::{
 };
 use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
 use iggy_binary_protocol::requests::cluster::{
-    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireStoredOffsets,
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireStoredOffset,
+    WireStoredOffsets,
 };
 use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::wire_conversions::permissions_to_wire;
@@ -264,6 +265,30 @@ impl<'c> ClusterLink<'c> {
         key: PartitionKey,
         step: WireImportPartitionStep,
     ) -> Result<ImportPartitionResponse, TransferError> {
+        self.request_rounds(key, step, PARTITION_REQUEST_ROUNDS)
+            .await
+    }
+
+    pub(super) async fn start_fence(
+        &self,
+        key: PartitionKey,
+        next_offset: u64,
+    ) -> Result<bool, TransferError> {
+        let step = WireImportPartitionStep::Fence { next_offset };
+        match self.request_rounds(key, step, 1).await {
+            Ok(ImportPartitionResponse::End { next_offset: end }) if end == next_offset => Ok(true),
+            Ok(_) => Err(RecordError::FinalMismatch { key }.into()),
+            Err(TransferError::Client(error)) if retries(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn request_rounds(
+        &self,
+        key: PartitionKey,
+        step: WireImportPartitionStep,
+        rounds: u32,
+    ) -> Result<ImportPartitionResponse, TransferError> {
         let payload = ImportPartitionRequest {
             operation_id: self.binding.operation_id,
             generation: self.binding.generation.0,
@@ -274,7 +299,10 @@ impl<'c> ClusterLink<'c> {
         }
         .to_bytes();
         let mut last = IggyError::NotPrimary;
-        for _ in 0..PARTITION_REQUEST_ROUNDS {
+        for round in 0..rounds {
+            if round > 0 {
+                sleep(PARTITION_REQUEST_PAUSE).await;
+            }
             let previous = self
                 .leaders
                 .lock()
@@ -305,9 +333,18 @@ impl<'c> ClusterLink<'c> {
                     Err(error) => return Err(error.into()),
                 }
             }
-            sleep(PARTITION_REQUEST_PAUSE).await;
         }
         Err(last.into())
+    }
+
+    pub(super) async fn read_end(&self, key: PartitionKey) -> Result<u64, TransferError> {
+        let ImportPartitionResponse::End { next_offset } = self
+            .partition_request(key, WireImportPartitionStep::ReadEnd)
+            .await?
+        else {
+            return Err(TransferError::UnexpectedReply { key });
+        };
+        Ok(next_offset)
     }
 
     /// Every stored offset of `key`, each table ascending.
@@ -325,6 +362,7 @@ impl<'c> ClusterLink<'c> {
             ImportPartitionResponse::Offsets(mut offsets) => {
                 offsets.consumers.sort_unstable();
                 offsets.groups.sort_unstable();
+                offsets.external_groups.sort_unstable();
                 Ok(offsets)
             }
             ImportPartitionResponse::Appended { .. }
@@ -488,12 +526,7 @@ pub async fn export_manifest(
     let catalog = read_catalog(link, CatalogSide::Source(mapping)).await?;
     let mut partitions = Vec::new();
     for key in catalog.partitions() {
-        let ImportPartitionResponse::End { next_offset } = link
-            .partition_request(key, WireImportPartitionStep::ReadEnd)
-            .await?
-        else {
-            return Err(TransferError::UnexpectedReply { key });
-        };
+        let next_offset = link.read_end(key).await?;
         let retained = if next_offset == 0 {
             RetainedRange::NeverWritten
         } else {
@@ -523,9 +556,17 @@ pub async fn export_offsets(
     manifest: &Manifest,
     key: PartitionKey,
 ) -> Result<OffsetsRecord, TransferError> {
+    read_offsets(link, manifest.digest, key).await
+}
+
+async fn read_offsets(
+    link: &ClusterLink<'_>,
+    manifest: Digest,
+    key: PartitionKey,
+) -> Result<OffsetsRecord, TransferError> {
     let offsets = link.stored_offsets(key).await?;
     let record = OffsetsRecord {
-        manifest: manifest.digest,
+        manifest,
         key,
         consumers: offsets
             .consumers
@@ -535,14 +576,8 @@ pub async fn export_offsets(
                 offset: MessageOffset(entry.offset),
             })
             .collect(),
-        groups: offsets
-            .groups
-            .iter()
-            .map(|entry| GroupOffset {
-                group: ConsumerGroupId(entry.id),
-                offset: MessageOffset(entry.offset),
-            })
-            .collect(),
+        groups: group_offsets(&offsets.groups),
+        external_groups: group_offsets(&offsets.external_groups),
     };
     record.validate()?;
     Ok(record)
@@ -613,16 +648,17 @@ pub async fn logical_root(
     link: &ClusterLink<'_>,
     catalog: &Catalog,
 ) -> Result<Digest, TransferError> {
-    readback(link, catalog).await.map(|(root, _)| root)
+    readback(link, catalog, None).await.map(|(root, _)| root)
 }
 
 pub(super) async fn readback(
     link: &ClusterLink<'_>,
     catalog: &Catalog,
+    expected: Option<&FinalManifest>,
 ) -> Result<(Digest, u64), TransferError> {
     let mut payload_bytes = 0u64;
     let mut builder = RootBuilder::new(catalog)?;
-    for key in catalog.partitions() {
+    for (index, key) in catalog.partitions().enumerate() {
         builder.begin_partition(key)?;
         let mut strategy = PollingStrategy::first();
         loop {
@@ -636,26 +672,35 @@ pub(super) async fn readback(
             }
             strategy = PollingStrategy::offset(last + 1);
         }
-        let offsets = link.stored_offsets(key).await?;
-        let consumers = offsets
-            .consumers
-            .iter()
-            .map(|entry| ConsumerOffset {
-                consumer: ConsumerId(entry.id),
-                offset: MessageOffset(entry.offset),
-            })
-            .collect::<Vec<_>>();
-        let groups = offsets
-            .groups
-            .iter()
-            .map(|entry| GroupOffset {
-                group: ConsumerGroupId(entry.id),
-                offset: MessageOffset(entry.offset),
-            })
-            .collect::<Vec<_>>();
-        let _: RetainedRange = builder.end_partition(&consumers, &groups)?;
+        let manifest = expected.map_or(Digest([0; 32]), |record| record.manifest);
+        let offsets = read_offsets(link, manifest, key).await?;
+        if let Some(record) = expected {
+            let entry = record
+                .partitions
+                .get(index)
+                .filter(|entry| entry.key == key)
+                .ok_or(TransferError::ManifestMismatch)?;
+            if offsets.digest() != entry.offsets {
+                return Err(TransferError::OffsetsDiffer { key });
+            }
+        }
+        let _range = builder.end_partition(
+            &offsets.consumers,
+            &offsets.groups,
+            &offsets.external_groups,
+        )?;
     }
     Ok((builder.finish()?, payload_bytes))
+}
+
+fn group_offsets(entries: &[WireStoredOffset]) -> Vec<GroupOffset> {
+    entries
+        .iter()
+        .map(|entry| GroupOffset {
+            group: ConsumerGroupId(entry.id),
+            offset: MessageOffset(entry.offset),
+        })
+        .collect()
 }
 
 impl From<IggyMessage> for ChunkMessage {

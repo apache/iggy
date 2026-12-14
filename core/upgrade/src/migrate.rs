@@ -27,7 +27,8 @@ use crate::cluster_control::RequestKey;
 use crate::ids::{Digest, PlanGeneration};
 use crate::journal::StepNumber;
 pub use control::{
-    Action, MigrationError, ensure_available, execute, opened_operation, pending, status, summary,
+    Action, MigrationError, ensure_available, ensure_voter_start, execute, opened_operation,
+    pending, status, summary,
 };
 use iggy::prelude::{ClusterMigrationDecision, MigrationAttestation};
 use serde::{Deserialize, Serialize};
@@ -71,9 +72,9 @@ pub enum MigrationEffect {
     Seal,
     /// Transfer the suffix and final offsets.
     Finish,
-    /// Verify native destination reads.
+    /// Close import writes against the expected root.
     Prepare,
-    /// Fence each imported partition.
+    /// Fence imported partitions and verify native destination reads.
     Fence,
     /// Grant write ownership to the destination.
     Grant,

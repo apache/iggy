@@ -627,6 +627,10 @@ fn offsets(manifest: &Manifest, key: PartitionKey) -> OffsetsRecord {
             group: ConsumerGroupId(5),
             offset: MessageOffset(42),
         }],
+        external_groups: vec![GroupOffset {
+            group: ConsumerGroupId(5),
+            offset: MessageOffset(40),
+        }],
     }
 }
 
@@ -664,4 +668,14 @@ fn final_manifest(
         chunks: 1,
     };
     FinalManifest::new(manifest.digest, partitions, totals, Digest([5; 32]))
+}
+
+#[test]
+fn given_external_group_offsets_when_hashing_should_distinguish_them_from_native_groups() {
+    let mut record = offsets(&manifest(), key(1, 2, 0));
+    let before = record.digest();
+    std::mem::swap(&mut record.groups, &mut record.external_groups);
+    assert_ne!(before, record.digest());
+    record.external_groups.push(record.external_groups[0]);
+    assert!(OffsetsRecord::decode(&record.encode()).is_err());
 }

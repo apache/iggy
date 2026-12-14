@@ -18,11 +18,14 @@
 use super::*;
 use crate::deployment::SlotSettings;
 use crate::migrate::{MigrationEffect as Effect, MigrationOutcome as Outcome};
+use crate::selection::STORAGE_IDENTITY_FILE;
 use iggy::prelude::{
     ClusterMigrationDecision, ClusterNodeId, MigrationAttestation, MigrationDigest,
     StorageIncarnation,
 };
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
+use iggy_common::calculate_checksum;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 use tokio::task::yield_now;
 
@@ -399,6 +402,8 @@ fn accepted(directory: &Path) -> Journal {
         verification_key: [1; 32].into(),
         source: inventory(42),
         target: inventory(44),
+        target_journal: directory.parent().unwrap().parent().unwrap().join("target"),
+        previous_target_guard: None,
         keys: BTreeMap::from([
             (NodeSlot(0), Digest::of(&[1; 32])),
             (NodeSlot(1), Digest::of(&[2; 32])),
@@ -756,9 +761,11 @@ http="http://127.0.0.1:3000"
         ),
     )
     .unwrap();
+    let target = deployment(directory.path(), "target");
     let template = accepted(&directory.path().join("fixture"));
     let mut transfer = template.state().open_plan().unwrap().plan.clone();
     transfer.source_input = Digest::of(&fs::read(&file).unwrap());
+    transfer.target_journal = target.journal.clone();
     let (mut journal, _) = Journal::open(&source.journal.join(DIRECTORY)).unwrap();
     let _generation = journal.accept_plan(Digest::of(b"test"), transfer).unwrap();
     let plan = journal.state().open_plan().unwrap();
@@ -769,14 +776,32 @@ http="http://127.0.0.1:3000"
         plan.plan.source.uid,
     )
     .unwrap();
+    let pointer = Guard {
+        journal: journal.directory().to_owned(),
+        generation: plan.generation,
+        uid: plan.plan.target.uid,
+        id: plan.plan.id,
+    };
+    archive(
+        &target.journal.join(POINTER),
+        &serde_json::to_vec(&pointer).unwrap(),
+    )
+    .unwrap();
     let mut world = Fake {
         fail: Some(Effect::Reserve),
         ..Default::default()
     };
     assert!(drive(&mut journal, &mut world, false).await.is_err());
+    assert!(ensure_available(&target).is_err());
     drop(journal);
     execute(&file, Action::Abort).await.unwrap();
     ensure_available(&source).unwrap();
+    ensure_available(&target).unwrap();
+    let mut replacement = lock(&target).unwrap();
+    let _sequence = replacement
+        .append(JournalEntry::MigrationGuard(Digest::of(b"new transfer")))
+        .unwrap();
+    assert!(ensure_available(&target).is_err());
 }
 
 #[tokio::test]
@@ -832,4 +857,102 @@ async fn given_a_transient_capture_refusal_when_resuming_should_keep_the_same_tr
     assert_eq!(completed.migration[1].intent.request, pending);
     assert_eq!(completed.terminal, Some(Terminal::Completed));
     assert_eq!(world.captures, 2);
+}
+
+#[test]
+fn given_user_mappings_when_planning_should_check_file_access_coverage_and_target_conflicts() {
+    let directory = tempdir().unwrap();
+    let password_file = directory.path().join("mapped");
+    fs::write(&password_file, "sufficient\n").unwrap();
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let user = |id, name: &str| User {
+        id,
+        username: name.to_owned(),
+        password_file: password_file.clone(),
+    };
+    let mut settings = Settings {
+        destination: directory.path().join("target.toml"),
+        recovery_window_seconds: 10,
+        users: BTreeMap::from([("source".into(), user(1, "original-root"))]),
+    };
+    assert!(matches!(
+        settings.mapping(),
+        Err(MigrationError::Deployment(DeploymentError::Read { .. }))
+    ));
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mapping = settings.mapping().unwrap();
+    live::check_users(live::Side::Source, &mapping, ["source"]).unwrap();
+    live::check_users(live::Side::Target, &mapping, ["bootstrap"]).unwrap();
+    assert!(live::check_users(live::Side::Target, &mapping, ["original-root"]).is_err());
+    assert!(live::check_users(live::Side::Source, &mapping, ["missing"]).is_err());
+    assert!(live::check_users(live::Side::Source, &mapping, []).is_err());
+    for candidate in [
+        user(0, "writer"),
+        user(1, "writer"),
+        user(2, "original-root"),
+        user(2, "ab"),
+        user(2, &"a".repeat(51)),
+    ] {
+        let _prior = settings.users.insert("second".into(), candidate);
+        assert!(matches!(
+            settings.mapping(),
+            Err(MigrationError::InvalidProfile(_))
+        ));
+    }
+    let _second = settings.users.remove("second");
+    for invalid in ["", "ab", "multiple\nlines", &"a".repeat(101)] {
+        fs::write(&password_file, invalid).unwrap();
+        assert!(matches!(
+            settings.mapping(),
+            Err(MigrationError::Password(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn given_an_active_transfer_when_starting_should_allow_only_an_original_voter() {
+    let directory = tempdir().unwrap();
+    let mut source = deployment(directory.path(), "source");
+    let mut target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().unwrap();
+    for (deployment, uid) in [
+        (&mut source, plan.plan.source.uid),
+        (&mut target, plan.plan.target.uid),
+    ] {
+        let mut slot = voter(0, directory.path());
+        slot.data_directory = directory.path().join(uid.0.to_string());
+        fs::create_dir(&slot.data_directory).unwrap();
+        let path = slot.data_directory.join(STORAGE_IDENTITY_FILE);
+        deployment.slots.push(slot);
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).unwrap(),
+            uid,
+        )
+        .unwrap();
+        assert!(ensure_available(deployment).is_err());
+        let disk = |incarnation: u128| {
+            let mut identity = Vec::new();
+            identity.extend_from_slice(&0x5349_444eu32.to_le_bytes());
+            identity.extend_from_slice(&1u16.to_le_bytes());
+            identity.extend_from_slice(&uid.0.to_le_bytes());
+            identity.push(0);
+            identity.extend_from_slice(&incarnation.to_le_bytes());
+            identity.extend_from_slice(&calculate_checksum(&identity).to_le_bytes());
+            fs::write(&path, identity).unwrap();
+        };
+        disk(15);
+        assert!(ensure_voter_start(deployment, NodeSlot(0)).is_err());
+        disk(11);
+        ensure_voter_start(deployment, NodeSlot(0)).unwrap();
+    }
+    drive(&mut journal, &mut Fake::default(), false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ensure_voter_start(&source, NodeSlot(0)),
+        Err(MigrationError::GuardHeld { .. })
+    ));
 }

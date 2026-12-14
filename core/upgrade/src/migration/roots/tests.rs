@@ -42,7 +42,7 @@ fn given_users_under_other_source_ids_when_building_roots_should_match() {
 #[test]
 fn given_one_changed_field_when_building_roots_should_differ() {
     let root = State::new().root();
-    let changes: [Change; 10] = [
+    let changes: [Change; 11] = [
         ("payload", |state| {
             state.messages[1].payload = vec![0, 2, 3].into();
         }),
@@ -64,6 +64,9 @@ fn given_one_changed_field_when_building_roots_should_differ() {
         }),
         ("option", |state| {
             state.catalog.streams[0].topics[0].options[0].explicit = true;
+        }),
+        ("external group offset", |state| {
+            state.external_groups[0].offset.0 += 1;
         }),
         ("stored offset", |state| state.consumers[0].offset.0 += 1),
         ("username", |state| {
@@ -122,7 +125,9 @@ fn given_reads_that_stop_early_when_finishing_should_name_the_first_partition_no
     let state = State::new();
     let mut builder = RootBuilder::new(&state.catalog).expect("catalog is valid");
     builder.begin_partition(key(0)).expect("first partition");
-    let retained = builder.end_partition(&[], &[]).expect("partition ends");
+    let retained = builder
+        .end_partition(&[], &[], &[])
+        .expect("partition ends");
 
     assert_eq!(retained, RetainedRange::NeverWritten);
     assert_eq!(builder.finish(), Err(RootError::Incomplete { key: key(1) }));
@@ -133,6 +138,7 @@ struct State {
     messages: Vec<ChunkMessage>,
     consumers: Vec<ConsumerOffset>,
     groups: Vec<GroupOffset>,
+    external_groups: Vec<GroupOffset>,
 }
 
 impl State {
@@ -191,6 +197,10 @@ impl State {
                 consumer: ConsumerId(8),
                 offset: MessageOffset(41),
             }],
+            external_groups: vec![GroupOffset {
+                group: ConsumerGroupId(2),
+                offset: MessageOffset(40),
+            }],
             groups: vec![GroupOffset {
                 group: ConsumerGroupId(2),
                 offset: MessageOffset(42),
@@ -205,11 +215,11 @@ impl State {
             builder.message(message).expect("messages ascend");
         }
         let _: RetainedRange = builder
-            .end_partition(&self.consumers, &self.groups)
+            .end_partition(&self.consumers, &self.groups, &self.external_groups)
             .expect("first partition ends");
         builder.begin_partition(key(1)).expect("second partition");
         let _: RetainedRange = builder
-            .end_partition(&[], &[])
+            .end_partition(&[], &[], &[])
             .expect("second partition ends");
         builder.finish().expect("every partition read")
     }
@@ -220,5 +230,36 @@ fn key(partition: u32) -> PartitionKey {
         stream: StreamId(3),
         topic: TopicId(5),
         partition: PartitionId(partition),
+    }
+}
+
+#[test]
+fn given_a_copied_prefix_when_hashing_the_suffix_should_match_native_readback() {
+    let state = State::new();
+    for cut in 0..=state.messages.len() {
+        let prefix = state.messages[..cut]
+            .iter()
+            .fold(Digest([0; 32]), extend_root);
+        let resumed = state.messages[cut..].iter().fold(prefix, extend_root);
+        let mut builder = RootBuilder::new(&state.catalog).unwrap();
+        let retained = RetainedRange::Messages(
+            OffsetInterval::new(MessageOffset(40), MessageOffset(42)).unwrap(),
+        );
+        builder.copied_partition(key(0), retained, resumed).unwrap();
+        assert_eq!(
+            builder
+                .end_partition(&state.consumers, &state.groups, &state.external_groups)
+                .unwrap(),
+            retained
+        );
+        builder
+            .copied_partition(key(1), RetainedRange::NeverWritten, Digest([0; 32]))
+            .unwrap();
+        let _empty = builder.end_partition(&[], &[], &[]).unwrap();
+        assert_eq!(
+            builder.finish().unwrap(),
+            state.root(),
+            "resumed after {cut} messages"
+        );
     }
 }

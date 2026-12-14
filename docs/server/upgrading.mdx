@@ -345,7 +345,9 @@ Producer continuity is unsupported. Drain idempotent producers before starting. 
 
 Give each source voter its own random 32-byte attestation key in a file containing 64 hexadecimal characters. Restrict access to the voter and supervisor. In that voter's `[[slots]]` table set `environment = { IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY = "/etc/iggy/voter-0.key" }`, using a different absolute path for each voter. Start the server with the same setting. It reads the key once at startup. Set `replica_auth = true` and `activation_level = 2` under `[cluster]` in both deployment files.
 
-Create a migration file with the destination deployment, the recovery window in seconds and one mapping per source username. Assign each user a distinct nonzero target ID and provision a new password through a file containing one nonempty line. A trailing newline is optional. Restrict the password files to their owner. Map the source root to a separate account. Leave the destination bootstrap account in place. Tokens and sessions do not move.
+Create a migration file with the destination deployment, the recovery window in seconds and one mapping per source username. Give each user a distinct nonzero ID and a unique target username of 3 to 50 bytes. Map the source root to a separate account and leave the destination bootstrap username free. Tokens and sessions do not move.
+
+Give each target user a new password of 3 to 100 bytes in an owner-only file. Use one line with an optional trailing newline. The supervisor checks the user mappings and files before it accepts the plan.
 
 ```toml
 destination = "/etc/iggy-upgrade/destination.toml"
@@ -359,15 +361,17 @@ password_file = "/etc/iggy-upgrade/original-root-password"
 
 Run `iggy-upgrade --deployment /etc/iggy-upgrade/source.toml migrate --config /etc/iggy-upgrade/migration.toml`. Keep these files and the journal paths unchanged through retirement. The supervisor reserves both deployments before capture. It creates a private signing key for this transfer in the migration journal directory and registers the public key when the destination closes. Restrict that directory to the supervisor and keep the key available for recovery.
 
-The source freezes catalog changes and accepts ordinary sends during the initial copy. The destination stays closed. A checksummed progress file records the next offset, chunk number, digest and byte count after each confirmed chunk. The copy resumes at that offset even if poll page sizes change.
+The source freezes catalog changes and accepts ordinary sends during the initial copy. The destination stays closed. The supervisor copies up to four partitions together. It checkpoints each partition after at most 16 confirmed chunks, including the next offset, chunk number, digest, byte count and running message hash. A restart can resend a batch. The destination checks the stored messages before accepting the rest.
 
-Sealing pauses writes. The supervisor copies the remaining suffix and final offsets. It also reads the entire retained source history to compute the logical root and reads the destination before and after fencing. Allow downtime for these full reads as well as the final copy.
+Before sealing, the supervisor checks how far the copy trails current writes. If more than 1,000 messages remain across all partitions after four passes, it exits with code 3 and leaves the source writable. Reduce the incoming rate and use `resume`.
+
+Sealing pauses writes. The supervisor copies the suffix and final offsets for consumers, consumer groups and external groups. It uses the message hashes saved during the copy to finish the source root. It requests every destination fence before waiting for missing receipts. Allow downtime for one full destination read after fencing. The source grants ownership only if the destination data and offsets match.
 
 Use `status` with the source deployment to inspect the journal. After an interruption use `resume` with that same deployment. A lost grant reply leaves the decision unknown. Resume reconciles the recorded request.
 
 Before dispatching a grant, `migrate --abort` requests an abort and waits for the source to unseal. Abort uses the source deployment and its journal even if the destination is unavailable. A verified abort releases the deployment reservations. Keep the abandoned destination isolated and reprovision it empty before another transfer.
 
-A restore is refused on both sides while the reservation is unresolved. Use `migrate --abort` for a migration and `cancel` for a rolling upgrade.
+A restore is refused on both sides while the reservation is unresolved. Use `migrate --abort` for a migration and `cancel` for a rolling upgrade. While a transfer is open, `select --check` can admit a voter on its original disk for recovery. The selector checks still apply.
 
 After a grant the source stays sealed, including after retirement. Its guard blocks rolling upgrades, coordinated restarts, selection, restore and another migration.
 
