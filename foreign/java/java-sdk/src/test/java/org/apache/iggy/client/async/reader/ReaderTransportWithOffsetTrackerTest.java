@@ -1,0 +1,145 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.iggy.client.async.reader;
+
+import org.apache.iggy.client.async.reader.FakeTransport.Read;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.message.CommitPolicy;
+import org.apache.iggy.message.DeferredPollOptions;
+import org.apache.iggy.message.FetchedMessages;
+import org.apache.iggy.message.PollingStrategy;
+import org.apache.iggy.partition.PartitionContext;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigInteger;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
+import static org.apache.iggy.client.async.reader.FakeTransport.section;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The offset tracker records only what the server stored, once its request succeeded. */
+class ReaderTransportWithOffsetTrackerTest {
+    private static final Map<Long, PollingStrategy> FROM_ZERO = Map.of(
+            1L, PollingStrategy.offset(BigInteger.ZERO),
+            2L, PollingStrategy.offset(BigInteger.ZERO),
+            3L, PollingStrategy.offset(BigInteger.ZERO),
+            4L, PollingStrategy.offset(BigInteger.ZERO));
+
+    private final FakeTransport transport = new FakeTransport(false);
+    private final ReaderTransportWithOffsetTracker tracker =
+            new ReaderTransportWithOffsetTracker(transport, CommitPolicy.onRead());
+
+    /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */
+    @Test
+    void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() {
+        tracker.trackRead(CompletableFuture.completedFuture(List.of(
+                        section(1, 4, 5),
+                        FakeTransport.empty(2, 3),
+                        FakeTransport.refused(3, IggyErrorCode.INVALID_COMMAND.getCode()),
+                        FakeTransport.lost(4, 42))))
+                .join();
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.getStoredOffset(2L)).isEmpty();
+        assertThat(tracker.getStoredOffset(3L)).isEmpty();
+        assertThat(tracker.getStoredOffset(4L)).isEmpty();
+    }
+
+    /** The server keeps a higher stored offset over the end of a committing read from an explicit offset. */
+    @Test
+    void shouldKeepAHigherStoredOffsetOverTheEndOfACommittingReadBelowIt() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(99), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        CompletableFuture<List<FetchedMessages>> below =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 5, 6));
+        tracker.trackRead(below).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(99));
+        assertThat(transport.offsets).containsEntry(1L, 99L);
+
+        CompletableFuture<List<FetchedMessages>> above =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 100, 101));
+        tracker.trackRead(above).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
+    }
+
+    @Test
+    void shouldPassTheCancelOfACommittingReadOnToTheTransport() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        Read sent = transport.nextRead();
+
+        read.cancel(false);
+
+        assertThat(sent.reply()).isCancelled();
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /**
+     * The transport keeps a lost read for abandonLost only if it saw the cancel, and the reader abandons one that it
+     * did not keep from the outcome. So the reader cancels the read of the transport and sees its outcome.
+     */
+    @Test
+    void shouldHandTheReadOfTheTransportToTheReader() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        Read sent = transport.nextRead();
+        assertThat(read).isSameAs(sent.reply());
+
+        sent.reply().completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 42));
+
+        assertThat(read.cancel(false)).isFalse();
+        assertThatThrownBy(() -> read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyOperationException.class);
+    }
+
+    @Test
+    void shouldRecordOnlyTheWritesThatSucceed() throws Exception {
+        transport.ends.put(1L, 5L);
+        PartitionContext context = FakeTransport.CONTEXT;
+
+        tracker.store(1L, BigInteger.TWO, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThatThrownBy(
+                        () -> tracker.store(1L, BigInteger.TEN, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .as("the server refuses a store past the last message")
+                .hasCauseInstanceOf(IggyServerException.class);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.TWO);
+
+        tracker.delete(1L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+
+        tracker.store(2L, BigInteger.ONE, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        transport.offsets.remove(2L);
+        assertThatThrownBy(() -> tracker.delete(2L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .as("the server refuses a delete of a missing offset")
+                .hasCauseInstanceOf(IggyServerException.class);
+        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.ONE);
+    }
+}
