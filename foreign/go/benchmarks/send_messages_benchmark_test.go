@@ -37,12 +37,13 @@ const (
 	messageSize      = 1000
 	producerCount    = 10
 	startingStreamId = 100
-	topicId          = 1
+	topicName        = "benchmarkTopic"
 )
 
 func BenchmarkSendMessage(b *testing.B) {
 	rand.New(rand.NewSource(42)) // Seed the random number generator for consistent results
 	clients := make([]iggcon.Client, producerCount)
+	streamIds := make([]uint32, producerCount)
 
 	for i := 0; i < producerCount; i++ {
 		cli, err := client.NewIggyClient(
@@ -64,29 +65,42 @@ func BenchmarkSendMessage(b *testing.B) {
 	}
 
 	for index, value := range clients {
-		err := ensureInfrastructureIsInitialized(value, uint32(startingStreamId+index))
-		if err != nil {
-			panic("COULD NOT INITIALIZE INFRASTRUCTURE")
+		streamId, created, err := ensureInfrastructureIsInitialized(value, uint32(startingStreamId+index))
+		if created {
+			streamIdent, _ := iggcon.NewIdentifier(streamId)
+			b.Cleanup(func() {
+				err := value.DeleteStream(context.Background(), streamIdent)
+				if err != nil {
+					b.Errorf("Error while deleting stream %d, %v", streamId, err)
+				}
+			})
 		}
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		streamIds[index] = streamId
 	}
 
 	resultChannel := make(chan struct {
 		avgLatency    float64
 		avgThroughput float64
+		err           error
 	}, producerCount)
 
 	wg := sync.WaitGroup{}
-	for i := 0; i < producerCount; i++ {
+	for i, id := range streamIds {
 		wg.Add(1)
-		go func(i int) {
+		go func(i int, id uint32) {
 			defer wg.Done()
-			avgLatency, avgThroughput := SendMessage(clients[i], i, messagesCount, messagesBatch, messageSize)
+			avgLatency, avgThroughput, err := SendMessage(clients[i], id, i, messagesCount, messagesBatch, messageSize)
 
 			resultChannel <- struct {
 				avgLatency    float64
 				avgThroughput float64
-			}{avgLatency, avgThroughput}
-		}(i)
+				err           error
+			}{avgLatency, avgThroughput, err}
+		}(i, id)
 	}
 
 	wg.Wait()
@@ -94,64 +108,56 @@ func BenchmarkSendMessage(b *testing.B) {
 
 	aggregateThroughput := 0.0
 	for result := range resultChannel {
+		if result.err != nil {
+			b.Fatal(result.err)
+		}
 		aggregateThroughput += result.avgThroughput
 	}
 	// Print the final results
 	fmt.Printf("Summarized Average Throughput: %.2f MB/s\n", aggregateThroughput)
-
-	for index, value := range clients {
-		err := cleanupInfrastructure(value, uint32(startingStreamId+index))
-		if err != nil {
-			panic("COULD NOT CLEANUP INFRASTRUCTURE")
-		}
-	}
 }
 
-func ensureInfrastructureIsInitialized(cli iggcon.Client, streamId uint32) error {
-	streamIdentifier, _ := iggcon.NewIdentifier(streamId)
-	stream, streamErr := cli.GetStream(context.Background(), streamIdentifier)
+func ensureInfrastructureIsInitialized(cli iggcon.Client, streamId uint32) (uint32, bool, error) {
+	streamIdent, _ := iggcon.NewIdentifier(streamId)
+	stream, streamErr := cli.GetStream(context.Background(), streamIdent)
 	if streamErr != nil {
-		return streamErr
+		return 0, false, streamErr
 	}
+	created := false
 	if stream == nil {
-		_, streamErr = cli.CreateStream(context.Background(), "benchmark"+fmt.Sprint(streamId), nil)
+		stream, streamErr = cli.CreateStream(context.Background(), "benchmark"+fmt.Sprint(streamId), nil)
 		if streamErr != nil {
-			panic(streamErr)
+			return 0, false, streamErr
 		}
+		created = true
 	}
 
-	topicIdentifier, _ := iggcon.NewIdentifier(uint32(0))
+	streamIdentifier, _ := iggcon.NewIdentifier(stream.Id)
+	topicIdentifier, _ := iggcon.NewIdentifier(topicName)
 	topic, topicErr := cli.GetTopic(context.Background(), streamIdentifier, topicIdentifier)
 	if topicErr != nil {
-		return topicErr
+		return stream.Id, created, topicErr
 	}
 	if topic == nil {
 		partitions := uint32(1)
 		compression := iggcon.CompressionAlgorithmNone
 		expiry := iggcon.IggyExpiryServerDefault
-		maxTopicSize := uint64(1)
 		_, topicErr = cli.CreateTopic(
 			context.Background(),
 			streamIdentifier,
-			"benchmark",
+			topicName,
 			&iggcon.TopicOptions{
 				PartitionsCount:      &partitions,
 				CompressionAlgorithm: &compression,
 				MessageExpiry:        &expiry,
-				MaxTopicSize:         &maxTopicSize,
 			},
 		)
 
 		if topicErr != nil {
-			panic(topicErr)
+			return stream.Id, created, topicErr
 		}
 	}
-	return nil
-}
-
-func cleanupInfrastructure(cli iggcon.Client, streamId uint32) error {
-	streamIdent, _ := iggcon.NewIdentifier(streamId)
-	return cli.DeleteStream(context.Background(), streamIdent)
+	return stream.Id, created, nil
 }
 
 // CreateMessages creates messages with random payloads.
@@ -174,25 +180,32 @@ func CreateMessages(messagesCount, messageSize int) []iggcon.IggyMessage {
 }
 
 // SendMessage performs the message sending operation.
-func SendMessage(cli iggcon.Client, producerNumber, messagesCount, messagesBatch, messageSize int) (avgLatency float64, avgThroughput float64) {
+func SendMessage(cli iggcon.Client, streamId uint32, producerNumber, messagesCount, messagesBatch, messageSize int) (avgLatency float64, avgThroughput float64, err error) {
 	totalMessages := messagesBatch * messagesCount
 	totalMessagesBytes := int64(totalMessages * messageSize)
 	fmt.Printf("Executing Send Messages command for producer %d, messages count %d, with size %d bytes\n", producerNumber, totalMessages, totalMessagesBytes)
 
-	streamId, _ := iggcon.NewIdentifier(uint32(startingStreamId + producerNumber))
+	streamIdent, _ := iggcon.NewIdentifier(streamId)
 	messages := CreateMessages(messagesCount, messageSize)
 	latencies := make([]time.Duration, 0)
 
+	topicIdentifier, err := iggcon.NewIdentifier(topicName)
+	if err != nil {
+		return 0, 0, err
+	}
+
 	for i := 0; i < messagesBatch; i++ {
 		startTime := time.Now()
-		topicIdentifier, _ := iggcon.NewIdentifier(uint32(topicId))
-		_, _ = cli.SendMessages(
+		_, err = cli.SendMessages(
 			context.Background(),
-			streamId,
+			streamIdent,
 			topicIdentifier,
-			iggcon.PartitionId(1),
+			iggcon.PartitionId(0),
 			messages,
 		)
+		if err != nil {
+			return 0, 0, err
+		}
 		elapsedTime := time.Since(startTime)
 		latencies = append(latencies, elapsedTime)
 	}
@@ -207,5 +220,5 @@ func SendMessage(cli iggcon.Client, producerNumber, messagesCount, messagesBatch
 	fmt.Printf("Total message bytes: %d, average latency: %.2f ms.\n", totalMessagesBytes, avgLatency)
 	fmt.Printf("Producer number: %d send Messages: %d in %d batches, with average throughput %.2f MB/s\n", producerNumber, messagesCount, messagesBatch, avgThroughput)
 
-	return avgLatency, avgThroughput
+	return avgLatency, avgThroughput, nil
 }
