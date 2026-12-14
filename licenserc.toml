@@ -31,7 +31,6 @@ excludes = [
     "**/.idea/**",
     "**/.vscode/**",
     "**/.gradle/**",
-    "**/.svelte-kit/**",
     "**/bin/**",
     "**/obj/**",
     "**/local_data*/**",
@@ -158,7 +157,6 @@ extensions = [
     "html",
     "props",
     "slnx",
-    "svelte",
     "xml",
 ]
 style_out = "xml"

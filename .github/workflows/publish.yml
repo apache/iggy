@@ -258,6 +258,12 @@ jobs:
               if (img === 'rust-connectors') {
                 throw new Error('rust-connectors moved to apache/iggy-connectors. Publish the image from that repository.');
               }
+              // The latest server and web UI Dockerfiles build the Dioxus UI. A commit that still
+              // holds web/ embeds the Svelte build, which only its own Dockerfiles produce.
+              if (['rust-server', 'web-ui'].includes(img) && '${{ inputs.use_latest_ci }}' === 'true' &&
+                  require('node:fs').existsSync('web/package.json')) {
+                throw new Error(`${img}: this commit still has the Svelte web UI. Publish it with use_latest_ci off.`);
+              }
               if (cfg[img]?.registry === 'dockerhub') wants.push(img);
               else core.warning(`Unknown Docker image: ${img}`);
             });
