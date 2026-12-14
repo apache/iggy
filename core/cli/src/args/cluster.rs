@@ -140,7 +140,7 @@ pub enum ClusterAction {
     ///  iggy cluster migration begin 000000000000000000000000000000bb 1
     ///  iggy cluster migration seal 12
     ///  iggy cluster migration abort 12
-    ///  iggy cluster migration attest 12 <CHALLENGE> --node 1
+    ///  iggy cluster migration attest 12 CHALLENGE --node 1
     #[clap(verbatim_doc_comment, subcommand)]
     Migration(ClusterMigrationAction),
 }

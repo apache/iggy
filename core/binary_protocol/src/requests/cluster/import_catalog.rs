@@ -316,8 +316,7 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
     let (derived_options, derived_size) = decode_options_prefixed(body, 4 + request_size)?;
     let count_at = 4 + request_size + derived_size;
     let count = read_u32_le(body, count_at)? as usize;
-    if request.partitions_count == 0
-        || request.partitions_count > crate::MAX_PARTITIONS_PER_REQUEST
+    if request.partitions_count > crate::MAX_PARTITIONS_PER_REQUEST
         || (count != 0 && count != request.partitions_count as usize)
     {
         return Err(WireError::Validation(
@@ -518,14 +517,24 @@ mod tests {
     #[test]
     fn given_an_unassigned_topic_when_decoding_should_bound_its_partition_count() {
         let mut topic = topic(Vec::new());
-        for count in [0, crate::MAX_PARTITIONS_PER_REQUEST + 1, u32::MAX] {
+        for count in [
+            0,
+            crate::MAX_PARTITIONS_PER_REQUEST,
+            crate::MAX_PARTITIONS_PER_REQUEST + 1,
+            u32::MAX,
+        ] {
             topic.request.partitions_count = count;
             let input = WireImportCatalog {
                 operation_id: 1,
                 generation: 1,
                 step: WireImportStep::Topic(topic.clone()),
             };
-            assert!(WireImportCatalog::decode_from(&input.to_bytes()).is_err());
+            let decoded = WireImportCatalog::decode_from(&input.to_bytes());
+            if count <= crate::MAX_PARTITIONS_PER_REQUEST {
+                assert_eq!(decoded, Ok(input));
+            } else {
+                assert!(decoded.is_err());
+            }
         }
     }
 
