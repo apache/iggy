@@ -573,6 +573,9 @@ pub enum ClusterOperationKind {
     MigrationExport,
     /// An import from an independent cluster, started by `BeginImport`.
     MigrationImport,
+    /// An operation kind added by a newer HTTP server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a cluster operation stands.
@@ -709,6 +712,19 @@ pub enum ClusterOperationBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::primitives::cluster::WireClusterOperationKind;
+
+    #[test]
+    fn given_an_unknown_cluster_operation_kind_over_http_when_reading_should_keep_binary_encoding_closed()
+     {
+        let kind: ClusterOperationKind =
+            serde_json::from_str(r#""future_kind""#).expect("HTTP extension");
+        assert_eq!(kind, ClusterOperationKind::Unknown);
+        assert_eq!(
+            WireClusterOperationKind::try_from(kind),
+            Err(IggyError::InvalidFormat)
+        );
+    }
 
     #[test]
     fn given_a_release_activation_over_http_when_serializing_should_preserve_request_and_blocker_types()

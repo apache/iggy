@@ -128,7 +128,7 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// adds `GetPartitions` (404).
 /// Version 0.12.4 adds epoch-aware routes and placement operation status.
 /// Version 0.12.5 adds release activation operation status.
-/// Version 0.12.6 adds migration export and import operation status, the
+/// Version 0.12.6 adds `ManageCluster` actions 19 through 25, migration status, the
 /// `AttestMigration` command (703) and the `ImportPartition` command (704).
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an

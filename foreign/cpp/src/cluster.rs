@@ -385,9 +385,9 @@ impl From<ClusterOperationKind> for ffi::ClusterOperationKind {
             ClusterOperationKind::Maintenance => Self::Maintenance,
             ClusterOperationKind::MetadataMembership => Self::MetadataMembership,
             ClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
-            ClusterOperationKind::MigrationExport | ClusterOperationKind::MigrationImport => {
-                Self::Unknown
-            }
+            ClusterOperationKind::MigrationExport
+            | ClusterOperationKind::MigrationImport
+            | ClusterOperationKind::Unknown => Self::Unknown,
         }
     }
 }

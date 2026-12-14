@@ -434,6 +434,13 @@ fn router(
         .route("/metadata/changes", get(get_metadata_changes))
         .route("/cluster/metadata", get(get_cluster_metadata))
         .route("/cluster/identity", get(get_cluster_identity))
+        .route("/cluster/migrations", post(migration_unavailable))
+        .route("/cluster/migrations/seal", post(migration_unavailable))
+        .route("/cluster/migrations/decisions", post(migration_unavailable))
+        .route("/cluster/migrations/attest", post(migration_unavailable))
+        .route("/cluster/imports", post(migration_unavailable))
+        .route("/cluster/imports/prepare", post(migration_unavailable))
+        .route("/cluster/imports/open", post(migration_unavailable))
         .route(
             forward::METADATA_FLOOR_PATH,
             get(forward::answer_metadata_floor),
@@ -622,6 +629,10 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
             post(manage_cluster_with::<RemoveMetadataVoter>),
         )
         .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+}
+
+async fn migration_unavailable() -> error::CustomError {
+    IggyError::FeatureUnavailable.into()
 }
 
 /// Close the connection after a 413, which rejects its request body unread.

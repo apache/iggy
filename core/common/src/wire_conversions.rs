@@ -603,20 +603,40 @@ mirror_wire_enum!(
     Backup,
     Learner
 );
-mirror_wire_enum!(
-    ClusterOperationKind,
-    WireClusterOperationKind,
-    Admission,
-    PartitionMove,
-    Evacuation,
-    Redistribution,
-    Replacement,
-    Maintenance,
-    MetadataMembership,
-    ReleaseActivation,
-    MigrationExport,
-    MigrationImport
-);
+impl From<WireClusterOperationKind> for ClusterOperationKind {
+    fn from(value: WireClusterOperationKind) -> Self {
+        match value {
+            WireClusterOperationKind::Admission => Self::Admission,
+            WireClusterOperationKind::PartitionMove => Self::PartitionMove,
+            WireClusterOperationKind::Evacuation => Self::Evacuation,
+            WireClusterOperationKind::Redistribution => Self::Redistribution,
+            WireClusterOperationKind::Replacement => Self::Replacement,
+            WireClusterOperationKind::Maintenance => Self::Maintenance,
+            WireClusterOperationKind::MetadataMembership => Self::MetadataMembership,
+            WireClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            WireClusterOperationKind::MigrationExport => Self::MigrationExport,
+            WireClusterOperationKind::MigrationImport => Self::MigrationImport,
+        }
+    }
+}
+impl TryFrom<ClusterOperationKind> for WireClusterOperationKind {
+    type Error = IggyError;
+    fn try_from(value: ClusterOperationKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            ClusterOperationKind::Admission => Self::Admission,
+            ClusterOperationKind::PartitionMove => Self::PartitionMove,
+            ClusterOperationKind::Evacuation => Self::Evacuation,
+            ClusterOperationKind::Redistribution => Self::Redistribution,
+            ClusterOperationKind::Replacement => Self::Replacement,
+            ClusterOperationKind::Maintenance => Self::Maintenance,
+            ClusterOperationKind::MetadataMembership => Self::MetadataMembership,
+            ClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
+            ClusterOperationKind::MigrationExport => Self::MigrationExport,
+            ClusterOperationKind::MigrationImport => Self::MigrationImport,
+            ClusterOperationKind::Unknown => return Err(IggyError::InvalidFormat),
+        })
+    }
+}
 mirror_wire_enum!(
     ClusterOperationState,
     WireClusterOperationState,

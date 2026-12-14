@@ -30,7 +30,7 @@ use semver::Version;
 use std::collections::BTreeMap;
 
 /// The server version of this build.
-pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.5";
+pub const CANDIDATE_SERVER_RELEASE: &str = "0.10.1-edge.6";
 /// The storage marker every build line in the catalog writes.
 pub const METADATA_SEGMENTS_MARKER: &str = "IGGY-METADATA-SEGMENTS-1";
 /// The metadata snapshot formats this build reads and writes.
@@ -113,6 +113,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 15, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
+        historical("0.10.1-edge.5", 17, v0_12_5, 25, 26, 2),
     ]
     .into_iter()
     .collect()

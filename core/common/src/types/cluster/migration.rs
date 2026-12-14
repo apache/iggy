@@ -117,7 +117,7 @@ impl TryFrom<u128> for MigrationId {
 
     fn try_from(value: u128) -> Result<Self, Self::Error> {
         if value == 0 {
-            return Err(IggyError::InvalidCommand);
+            return Err(IggyError::InvalidFormat);
         }
         Ok(Self(value))
     }
@@ -367,11 +367,21 @@ impl TryFrom<String> for MigrationSignature {
     type Error = IggyError;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        let (first, last) = text.split_at_checked(64).ok_or(IggyError::InvalidFormat)?;
+        text.parse()
+    }
+}
+
+impl Display for MigrationSignature {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&hex(&self.0))
+    }
+}
+
+impl FromStr for MigrationSignature {
+    type Err = IggyError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut bytes = [0; 64];
-        let (halves, _) = bytes.as_chunks_mut::<32>();
-        parse_hex(first, &mut halves[0])?;
-        parse_hex(last, &mut halves[1])?;
+        parse_hex(text, &mut bytes)?;
         Ok(Self(bytes))
     }
 }
@@ -624,6 +634,31 @@ impl From<&AttestMigration> for AttestMigrationRequest {
     }
 }
 
+impl MigrationAttestation {
+    /// Check that the selected node answered this challenge for this operation.
+    ///
+    /// # Errors
+    /// Returns an error when the node, operation or challenge differs.
+    pub fn checked(
+        self,
+        node: ClusterNodeId,
+        request: &AttestMigration,
+    ) -> Result<Self, IggyError> {
+        if self.node_id != node {
+            tracing::warn!(
+                requested_node = u8::from(node),
+                answering_node = u8::from(self.node_id),
+                "migration attestation came from another node"
+            );
+            return Err(IggyError::InvalidIdentifier);
+        }
+        if self.operation_id != request.operation_id || self.challenge != request.challenge {
+            return Err(IggyError::ClusterRequestMismatch);
+        }
+        Ok(self)
+    }
+}
+
 impl TryFrom<MigrationAttestationResponse> for MigrationAttestation {
     type Error = IggyError;
 
@@ -742,6 +777,24 @@ mod u128_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_signature_when_parsing_hex_should_require_exactly_64_bytes() {
+        let signature = MigrationSignature::from([0xab; 64]);
+        let text = signature.to_string();
+        assert_eq!(text, "ab".repeat(64));
+        assert_eq!(text.parse::<MigrationSignature>(), Ok(signature));
+        for malformed in [text[..126].to_owned(), format!("{text}00"), "gz".repeat(64)] {
+            assert_eq!(
+                malformed.parse::<MigrationSignature>(),
+                Err(IggyError::InvalidFormat)
+            );
+        }
+        assert_eq!(
+            "0".repeat(32).parse::<MigrationId>(),
+            Err(IggyError::InvalidFormat)
+        );
+    }
 
     #[test]
     fn given_an_opening_when_round_tripping_http_should_bind_every_identity_field() {

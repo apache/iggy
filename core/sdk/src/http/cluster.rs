@@ -225,10 +225,7 @@ impl ClusterClient for HttpClient {
             .json()
             .await
             .map_err(|_| IggyError::InvalidJsonResponse)?;
-        if attestation.node_id != node_id {
-            return Err(IggyError::InvalidIdentifier);
-        }
-        Ok(attestation)
+        attestation.checked(node_id, request)
     }
 }
 
@@ -398,6 +395,8 @@ mod tests {
             Reply::text(200, MUTATION),
             Reply::text(200, attestation),
             Reply::text(200, attestation),
+            Reply::text(200, attestation),
+            Reply::text(200, attestation),
         ])
         .await;
         let client = server.client();
@@ -441,6 +440,21 @@ mod tests {
             Err(IggyError::InvalidIdentifier),
             "a reply from another node than the one asked"
         );
+        for mismatch in [
+            AttestMigration {
+                operation_id: attest.operation_id + 1,
+                ..attest
+            },
+            AttestMigration {
+                challenge: [3; 32].into(),
+                ..attest
+            },
+        ] {
+            assert_eq!(
+                client.attest_migration(node, &mismatch).await,
+                Err(IggyError::ClusterRequestMismatch)
+            );
+        }
     }
 
     #[tokio::test]

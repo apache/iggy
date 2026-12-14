@@ -141,8 +141,7 @@ pub struct WireImportConsumerGroup {
     pub name: WireName,
 }
 
-/// Users at their target ids. A client sends each password in plain text,
-/// and the node that takes the request hashes it before it replicates.
+/// Users at their target ids. Requests carry plaintext passwords and must be refused until the server can hash them before replication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireImportUsers {
     /// The users, ascending by id.
@@ -317,7 +316,10 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
     let (derived_options, derived_size) = decode_options_prefixed(body, 4 + request_size)?;
     let count_at = 4 + request_size + derived_size;
     let count = read_u32_le(body, count_at)? as usize;
-    if count != 0 && count != request.partitions_count as usize {
+    if request.partitions_count == 0
+        || request.partitions_count > crate::MAX_PARTITIONS_PER_REQUEST
+        || (count != 0 && count != request.partitions_count as usize)
+    {
         return Err(WireError::Validation(
             "imported topic assignment count mismatch".into(),
         ));
@@ -380,9 +382,26 @@ fn decode_consumer_groups(buf: &[u8], start: usize) -> Result<(WireImportStep, u
     ));
     for _ in 0..count {
         let group_id = read_u32_le(buf, offset)?;
+        if groups
+            .last()
+            .is_some_and(|group: &WireImportConsumerGroup| group.group_id >= group_id)
+        {
+            return Err(WireError::Validation(
+                "imported group ids must increase".into(),
+            ));
+        }
         let (name, name_size) = WireName::decode(buf.get(offset + 4..).unwrap_or_default())?;
         offset += 4 + name_size;
         groups.push(WireImportConsumerGroup { group_id, name });
+    }
+    if next_consumer_group_id > u64::from(u32::MAX) + 1
+        || groups
+            .last()
+            .is_some_and(|group| u64::from(group.group_id) >= next_consumer_group_id)
+    {
+        return Err(WireError::Validation(
+            "invalid imported group counter".into(),
+        ));
     }
     Ok((
         WireImportStep::ConsumerGroups(WireImportConsumerGroups {
@@ -408,6 +427,15 @@ fn decode_users(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
     ));
     for _ in 0..count {
         let user_id = read_u32_le(buf, offset)?;
+        if user_id == 0
+            || users
+                .last()
+                .is_some_and(|user: &WireImportUser| user.user_id >= user_id)
+        {
+            return Err(WireError::Validation(
+                "imported user ids must increase and exclude root".into(),
+            ));
+        }
         let size = read_u32_le(buf, offset + 4)? as usize;
         let (user, consumed) = CreateUserRequest::decode(slice(buf, offset + 8, size)?)?;
         if consumed != size {
@@ -485,6 +513,41 @@ mod tests {
             WireImportCatalog::decode_from(&bytes),
             Err(WireError::UnknownDiscriminant { value: 9, .. })
         ));
+    }
+
+    #[test]
+    fn given_an_unassigned_topic_when_decoding_should_bound_its_partition_count() {
+        let mut topic = topic(Vec::new());
+        for count in [0, crate::MAX_PARTITIONS_PER_REQUEST + 1, u32::MAX] {
+            topic.request.partitions_count = count;
+            let input = WireImportCatalog {
+                operation_id: 1,
+                generation: 1,
+                step: WireImportStep::Topic(topic.clone()),
+            };
+            assert!(WireImportCatalog::decode_from(&input.to_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn given_unordered_duplicate_or_reserved_ids_when_decoding_should_refuse_the_step() {
+        for id in [0, 3, 2] {
+            let mut input = steps().pop().expect("users step");
+            let WireImportStep::Users(users) = &mut input.step else {
+                panic!("users")
+            };
+            users.users[1].user_id = id;
+            assert!(WireImportCatalog::decode_from(&input.to_bytes()).is_err());
+        }
+        for (id, next) in [(3, 12), (1, 12), (11, 11), (11, u64::MAX)] {
+            let mut input = steps().remove(3);
+            let WireImportStep::ConsumerGroups(groups) = &mut input.step else {
+                panic!("groups")
+            };
+            groups.groups[1].group_id = id;
+            groups.next_consumer_group_id = next;
+            assert!(WireImportCatalog::decode_from(&input.to_bytes()).is_err());
+        }
     }
 
     fn steps() -> Vec<WireImportCatalog> {

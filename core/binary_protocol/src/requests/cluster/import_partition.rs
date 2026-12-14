@@ -25,7 +25,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 /// The most messages one request carries.
 pub const MAX_IMPORT_REQUEST_MESSAGES: usize = 65_536;
 /// The most stored offsets of one kind one request or reply carries.
-pub const MAX_IMPORT_OFFSETS: usize = 1 << 20;
+pub const MAX_IMPORT_OFFSETS: usize = 65_536;
 
 const HEAD_SIZE: usize = 8 + 8 + 4 + 4 + 4 + 1;
 const MESSAGES_KIND: u8 = 1;
@@ -49,6 +49,8 @@ const OFFSET_SIZE: usize = 4 + 8;
 ///   2 Offsets:          offsets
 ///   3 ReadOffsets:      nothing
 ///   4 ReadGroupCounter: nothing
+///   5 ReadEnd:          nothing
+///   6 Fence:            [next_offset:8]
 /// message: [offset:8][id:16][timestamp:8][origin_timestamp:8]
 ///          [headers_len:4][headers][payload_len:4][payload]
 /// offsets: [consumers:4] x [id:4][offset:8], [groups:4] x [id:4][offset:8]
@@ -124,7 +126,8 @@ pub struct WireStoredOffset {
     pub offset: u64,
 }
 
-/// The reply to an [`ImportPartitionRequest`], by the kind of its step.
+/// The reply to an [`ImportPartitionRequest`]. Replies reuse their request
+/// kinds. A fence returns the resulting end with the same tag as a read of the end.
 ///
 /// ```text
 /// [kind:1] then
@@ -132,6 +135,7 @@ pub struct WireStoredOffset {
 ///   2 Installed:    [stored:4]
 ///   3 Offsets:      offsets
 ///   4 GroupCounter: [next_consumer_group_id:8]
+///   5 End:          [next_offset:8]
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportPartitionResponse {
@@ -197,8 +201,17 @@ impl WireStoredOffsets {
                 OFFSET_SIZE,
             ));
             for _ in 0..count {
+                let id = read_u32_le(buf, offset)?;
+                if table
+                    .last()
+                    .is_some_and(|entry: &WireStoredOffset| entry.id >= id)
+                {
+                    return Err(WireError::Validation(
+                        "imported offset ids must increase".into(),
+                    ));
+                }
                 table.push(WireStoredOffset {
-                    id: read_u32_le(buf, offset)?,
+                    id,
                     offset: read_u64_le(buf, offset + 4)?,
                 });
                 offset += OFFSET_SIZE;
@@ -276,6 +289,11 @@ impl WireEncode for ImportPartitionRequest {
 
 impl WireDecode for ImportPartitionRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        if buf.len() > crate::MAX_RECORD_REPLY_SIZE {
+            return Err(WireError::Validation(
+                "import request exceeds the record size limit".into(),
+            ));
+        }
         let kind = read_u8(buf, HEAD_SIZE - 1)?;
         let (step, consumed) = match kind {
             MESSAGES_KIND => decode_messages(buf, HEAD_SIZE)?,
@@ -403,28 +421,57 @@ impl WireDecode for ImportPartitionResponse {
 }
 
 fn decode_messages(
-    buf: &[u8],
+    input: &[u8],
     start: usize,
 ) -> Result<(WireImportPartitionStep, usize), WireError> {
-    let count = read_u32_le(buf, start)? as usize;
-    if count > MAX_IMPORT_REQUEST_MESSAGES {
-        return Err(WireError::Validation("too many imported messages".into()));
-    }
+    let count = read_u32_le(input, start)? as usize;
     let mut offset = start + 4;
-    let mut messages = Vec::with_capacity(bounded_capacity(
-        count,
-        buf.len().saturating_sub(offset),
-        MESSAGE_HEAD_SIZE,
-    ));
+    if count == 0
+        || count > MAX_IMPORT_REQUEST_MESSAGES
+        || count > input.len().saturating_sub(offset) / MESSAGE_HEAD_SIZE
+    {
+        return Err(WireError::Validation(
+            "invalid imported message count".into(),
+        ));
+    }
+    // WireDecode borrows its input. Keep the two variable fields of every message
+    // in the same allocation so the decoded step can outlive that input.
+    let bytes = Bytes::copy_from_slice(input);
+    let buf = bytes.as_ref();
+    let mut messages = Vec::with_capacity(count);
     for _ in 0..count {
+        let message_offset = read_u64_le(buf, offset)?;
+        let id = read_u128_le(buf, offset + 8)?;
+        if id == 0
+            || message_offset == u64::MAX
+            || messages
+                .last()
+                .is_some_and(|previous: &WireImportedMessage| {
+                    previous.offset.checked_add(1) != Some(message_offset)
+                })
+        {
+            return Err(WireError::Validation(
+                "invalid imported message identity or offset".into(),
+            ));
+        }
         let headers_len = read_u32_le(buf, offset + 40)? as usize;
-        let user_headers = Bytes::copy_from_slice(read_bytes(buf, offset + 44, headers_len)?);
+        if headers_len > crate::MAX_MESSAGE_USER_HEADERS_SIZE {
+            return Err(WireError::Validation(
+                "imported user headers are too large".into(),
+            ));
+        }
+        let user_headers = bytes.slice_ref(read_bytes(buf, offset + 44, headers_len)?);
         let payload_at = offset + 44 + headers_len;
         let payload_len = read_u32_le(buf, payload_at)? as usize;
-        let payload = Bytes::copy_from_slice(read_bytes(buf, payload_at + 4, payload_len)?);
+        if payload_len > crate::MAX_MESSAGE_PAYLOAD_SIZE {
+            return Err(WireError::Validation(
+                "imported payload is too large".into(),
+            ));
+        }
+        let payload = bytes.slice_ref(read_bytes(buf, payload_at + 4, payload_len)?);
         messages.push(WireImportedMessage {
-            offset: read_u64_le(buf, offset)?,
-            id: read_u128_le(buf, offset + 8)?,
+            offset: message_offset,
+            id,
             timestamp: read_u64_le(buf, offset + 24)?,
             origin_timestamp: read_u64_le(buf, offset + 32)?,
             user_headers,
@@ -497,6 +544,45 @@ mod tests {
             ImportPartitionRequest::decode_from(&bytes),
             Err(WireError::UnknownDiscriminant { value: 9, .. })
         ));
+    }
+
+    #[test]
+    fn given_a_noncontiguous_or_invalid_batch_when_decoding_should_refuse_it() {
+        for (offset, id) in [(42, 1), (40, 1), (41, 0), (u64::MAX, 1)] {
+            let mut input = requests().remove(0);
+            let WireImportPartitionStep::Messages(messages) = &mut input.step else {
+                panic!("messages")
+            };
+            messages[1].offset = offset;
+            messages[1].id = id;
+            assert!(ImportPartitionRequest::decode_from(&input.to_bytes()).is_err());
+        }
+        for count in [0, u32::MAX] {
+            let mut bytes = requests()[0].to_bytes().to_vec();
+            bytes[HEAD_SIZE..HEAD_SIZE + 4].copy_from_slice(&count.to_le_bytes());
+            assert!(ImportPartitionRequest::decode_from(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn given_repeated_or_unordered_offsets_when_decoding_should_refuse_both_tables() {
+        for id in [0, 1] {
+            let mut held = offsets();
+            held.consumers[1].id = id;
+            for table in [
+                held.clone(),
+                WireStoredOffsets {
+                    consumers: Vec::new(),
+                    groups: held.consumers.clone(),
+                },
+            ] {
+                let mut input = requests().remove(1);
+                input.step = WireImportPartitionStep::Offsets(table.clone());
+                assert!(ImportPartitionRequest::decode_from(&input.to_bytes()).is_err());
+                let reply = ImportPartitionResponse::Offsets(table);
+                assert!(ImportPartitionResponse::decode_from(&reply.to_bytes()).is_err());
+            }
+        }
     }
 
     fn requests() -> Vec<ImportPartitionRequest> {

@@ -906,7 +906,8 @@ impl From<RustClusterOperationKind> for ClusterOperationKind {
             RustClusterOperationKind::MetadataMembership => Self::MetadataMembership,
             RustClusterOperationKind::ReleaseActivation => Self::ReleaseActivation,
             RustClusterOperationKind::MigrationExport
-            | RustClusterOperationKind::MigrationImport => Self::Unknown,
+            | RustClusterOperationKind::MigrationImport
+            | RustClusterOperationKind::Unknown => Self::Unknown,
         }
     }
 }

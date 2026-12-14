@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::args::common::{ListMode, PageArgs};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
     AdvertisedAddress, ClusterNodeId, ClusterRequestId, ClusterUid, IggyDuration, JoinGrantSecret,
@@ -156,12 +156,13 @@ pub enum ClusterMigrationAction {
     Grant(ClusterMigrationGrantArgs),
     /// Abort an export and unseal every partition
     Abort(ClusterMigrationStepArgs),
-    /// Ask the connected node to attest the decision it applied
+    /// Ask the replica selected by --node to attest the decision it applied
     Attest(ClusterMigrationAttestArgs),
 }
 
 /// Arguments for the start of an export.
 #[derive(Debug, Clone, Args)]
+#[command(group = ArgGroup::new("migration_retry").arg("request_id").requires("migration_id"))]
 pub struct ClusterMigrationBeginArgs {
     /// Uid of the target cluster, 32 hex characters
     #[clap(value_parser = cluster_uid)]
@@ -734,6 +735,36 @@ mod tests {
         );
         assert_eq!(args.request_id.expect("request ID").to_string(), REQUEST_ID);
         assert!(parse(&["activate-release", "1", "2", "--request-id", REQUEST_ID]).is_err());
+    }
+
+    #[test]
+    fn given_a_migration_begin_retry_when_parsing_should_require_the_original_migration_id() {
+        const TARGET: &str = "000000000000000000000000000000bb";
+        let retry = [
+            "migration",
+            "begin",
+            TARGET,
+            "1",
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "11",
+        ];
+        assert_eq!(
+            parse(&retry).expect_err("missing migration id").kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse(&[retry.as_slice(), &["--migration-id", REQUEST_ID]].concat()).is_ok());
+        assert!(
+            parse(
+                &[
+                    retry.as_slice(),
+                    &["--migration-id", "00000000000000000000000000000000"]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
     }
 
     #[test]

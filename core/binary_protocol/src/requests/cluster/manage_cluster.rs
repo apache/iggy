@@ -286,6 +286,7 @@ impl WireClusterAction {
                 | Self::BeginImport { .. }
                 | Self::PrepareImport { .. }
                 | Self::OpenImport { .. }
+                | Self::ImportCatalog(_)
         )
     }
 }
@@ -1052,7 +1053,7 @@ mod tests {
 
     #[test]
     fn given_an_unknown_action_or_a_slot_of_32_when_decoding_should_refuse() {
-        for unknown in [4, 7, 12, 25] {
+        for unknown in [4, 7, 12, 26] {
             let mut unknown_action = admit().to_bytes().to_vec();
             unknown_action[24] = unknown;
             assert!(ManageClusterRequest::decode(&unknown_action).is_err());

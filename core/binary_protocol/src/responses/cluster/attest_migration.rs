@@ -31,7 +31,10 @@ use std::borrow::Cow;
 /// [configuration_epoch:8][decision_digest:32][challenge:32][mac:32]
 /// ```
 ///
-/// `mac` is keyed BLAKE3 over every byte before it.
+/// `mac` covers the versioned attestation domain followed by every byte before it.
+/// The decision digest binds the source operation, migration ID, generation,
+/// destination cluster, decision kind and contents, and decision op and checksum.
+/// Verify the voter and disk against the expected source cluster before counting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationAttestationResponse {
     /// Id of the export operation.
@@ -59,13 +62,15 @@ pub struct MigrationAttestationResponse {
 impl MigrationAttestationResponse {
     /// Encoded size in bytes.
     pub const SIZE: usize = Self::SIGNED_SIZE + MIGRATION_DIGEST_SIZE;
-    /// Bytes covered by the keyed digest.
+    /// Number of response bytes after the domain tag in the signed input.
     pub const SIGNED_SIZE: usize = 8 + 1 + 16 + 16 + 8 + 16 + 8 + 2 * MIGRATION_DIGEST_SIZE;
 
     /// The canonical bytes the keyed digest covers.
     #[must_use]
     pub fn signed_bytes(&self) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(Self::SIGNED_SIZE);
+        const DOMAIN: &[u8] = b"iggy/migration/attestation/v1\0";
+        let mut buf = BytesMut::with_capacity(DOMAIN.len() + Self::SIGNED_SIZE);
+        buf.put_slice(DOMAIN);
         self.encode_signed(&mut buf);
         buf
     }
@@ -148,7 +153,10 @@ mod tests {
         assert_eq!(bytes.len(), MigrationAttestationResponse::SIZE);
         assert_eq!(
             &bytes[..MigrationAttestationResponse::SIGNED_SIZE],
-            &response.signed_bytes()[..]
+            response
+                .signed_bytes()
+                .strip_prefix(b"iggy/migration/attestation/v1\0")
+                .unwrap()
         );
         assert_eq!(bytes[8], 2);
         assert_eq!(&bytes[105..137], &[9; MIGRATION_DIGEST_SIZE]);

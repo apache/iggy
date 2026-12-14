@@ -196,6 +196,10 @@ Revisions 16 and 17 refuse each other's replica links. Finish membership changes
 
 To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
+## Restart from client protocol 0.12.5 to 0.12.6
+
+Server 0.10.1-edge.5 and 0.10.1-edge.6 use replica wire revision 17. They advertise different maximum client protocols. Replica handshakes include that maximum, so the two builds refuse each other as peers. Pause clients, stop all replicas, back up the stopped set and run storage preflight on every disk. Restart the entire cluster on the new build and check quorum and partition availability before resuming clients. Existing clients can keep using the commands supported by their negotiated version.
+
 ## Plan and run upgrades with iggy-upgrade
 
 `iggy-upgrade` supervises one deployment on one host. It starts and stops `iggy-server` itself. Disable automatic restarts in every service manager before the upgrade. Run the supervisor as the operating system user that owns the data directories. It starts each server with the user and group of its data directory and refuses the start if it cannot assume them.

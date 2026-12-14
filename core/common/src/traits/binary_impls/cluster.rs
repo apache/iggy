@@ -248,10 +248,19 @@ impl<B: BinaryClient> ClusterClient for B {
                 u8::from(node_id),
             )
             .await?;
-        MigrationAttestation::try_from(super::decode_response::<MigrationAttestationResponse>(
-            &response,
-        )?)
+        read_attestation(&response, node_id, request)
     }
+}
+
+fn read_attestation(
+    response: &[u8],
+    node_id: ClusterNodeId,
+    request: &AttestMigration,
+) -> Result<MigrationAttestation, IggyError> {
+    MigrationAttestation::try_from(super::decode_response::<MigrationAttestationResponse>(
+        response,
+    )?)?
+    .checked(node_id, request)
 }
 
 async fn manage_cluster<B: BinaryClient>(
@@ -262,4 +271,54 @@ async fn manage_cluster<B: BinaryClient>(
         .send_raw_with_response(MANAGE_CLUSTER_CODE, request.to_bytes())
         .await?;
     ClusterMutation::try_from(super::decode_response::<ManageClusterResponse>(&response)?)
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::*;
+    #[test]
+    fn given_a_binary_attestation_when_the_request_differs_should_refuse_the_reply() {
+        let node = ClusterNodeId::try_from(1).unwrap();
+        let reply = MigrationAttestationResponse {
+            operation_id: 12,
+            slot: 1,
+            disk: 2,
+            boot: 3,
+            decision_op: 4,
+            decision_checksum: 5,
+            configuration_epoch: 6,
+            decision_digest: [7; 32],
+            challenge: [8; 32],
+            mac: [9; 32],
+        }
+        .to_bytes();
+        let request = AttestMigration {
+            operation_id: 12,
+            challenge: [8; 32].into(),
+        };
+        assert!(read_attestation(&reply, node, &request).is_ok());
+        assert!(read_attestation(&reply, ClusterNodeId::try_from(2).unwrap(), &request).is_err());
+        assert!(
+            read_attestation(
+                &reply,
+                node,
+                &AttestMigration {
+                    operation_id: 13,
+                    ..request
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            read_attestation(
+                &reply,
+                node,
+                &AttestMigration {
+                    challenge: [0; 32].into(),
+                    ..request
+                }
+            )
+            .is_err()
+        );
+    }
 }

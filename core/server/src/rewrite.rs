@@ -940,7 +940,9 @@ mod tests {
     use bytes::Bytes;
     use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::cluster::WireAdmitNode;
+    use iggy_binary_protocol::requests::cluster::{
+        WireAdmitNode, WireImportCatalog, WireImportStep, WireImportUsers, WireMigrationDecision,
+    };
     use iggy_binary_protocol::requests::system::WireResetKeys;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicWithAssignmentsRequest, UpdateTopicResolvedRequest,
@@ -1056,6 +1058,25 @@ mod tests {
                 manifest: [1; 32],
                 verification_key: [2; 32],
             },
+            WireClusterAction::SealMigration { operation_id: 1 },
+            WireClusterAction::DecideMigration {
+                operation_id: 1,
+                decision: WireMigrationDecision::Abort,
+            },
+            WireClusterAction::PrepareImport {
+                operation_id: 1,
+                target_root: [1; 32],
+            },
+            WireClusterAction::OpenImport {
+                operation_id: 1,
+                evidence: [1; 32],
+                signature: [1; 64],
+            },
+            WireClusterAction::ImportCatalog(WireImportCatalog {
+                operation_id: 1,
+                generation: 1,
+                step: WireImportStep::Users(WireImportUsers { users: Vec::new() }),
+            }),
         ] {
             let request = ManageClusterRequest {
                 request_id: 10,

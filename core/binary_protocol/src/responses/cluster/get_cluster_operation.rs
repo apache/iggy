@@ -1022,6 +1022,7 @@ impl ClusterOperationResponse {
         if let Some(activation) = &self.activation {
             activation.encode(buf);
         }
+        debug_assert_eq!(self.migration.is_some(), self.kind.is_migration());
         if let Some(migration) = &self.migration {
             migration.encode(buf);
         }

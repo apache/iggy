@@ -99,15 +99,13 @@ Each partition reserves one entry plus two per participant. With three metadata 
 
 An inventory too large to fit returns `ClusterHistoryFull` before activation starts. Cancellation releases the partition inventory and preserves the request identities until a later activation needs the space. An evicted request retried with its original revision fails with `ClusterRevisionChanged`.
 
-## Export a cluster
+## Operation kind compatibility
 
-A migration export hands the authority over this cluster's data to another cluster. It needs release level 2, three metadata voters, authenticated replica links, and topics with three replicas and persisted message and offset durability. A topic with another replica count fails with `InvalidReplicationFactor`. Encrypted streams, tiered storage, geo topics, shadow topics and long-term logs fail with `InvalidCommand`. A generation at or below a finished attempt fails with `ClusterOperationFinished`.
+Client protocol 0.12.6 adds migration export and import operations. Java, Swift, C++ and Python expose an unknown operation kind for cases they do not model. Update exhaustive switches and matches before upgrading those SDKs. Rust preserves unknown operation kinds in HTTP responses as `ClusterOperationKind::Unknown`. Binary decoding rejects an unrecognized kind because it cannot determine the layout of its operation-specific section.
 
-Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
+## Migration requests
 
-From `begin_migration` the catalog is frozen: creating or deleting streams, topics, partitions, groups, users and tokens fails with `ClusterOperationActive`, and so do idempotent producer batches. Other sends and offset commits continue. `seal_migration` stops application writes on every node and waits for a durable seal from every replica of every partition. Its status reports the final manifest once every group is sealed. Grant the export with that manifest, the evidence digest and the target root, or abort it. An abort unseals every partition and writes resume.
-
-After the grant, `attest_migration(node_id, &request)` asks one voter for its attestation of the decision. Each voter answers for itself and the request is never forwarded. Over HTTP, send `POST /cluster/migrations/attest` to each node. The SDK refuses a reply from another node than the one named with `InvalidIdentifier`. The reply is keyed with the node's `cluster.migration.attestation_key`. A node without a key returns `FeatureUnavailable`.
+Client protocol 0.12.6 defines migration requests and status. This server returns `FeatureUnavailable` for export, import and attestation requests. The existing cluster commands remain available.
 
 ## Retry a membership change
 

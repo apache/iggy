@@ -143,6 +143,17 @@ impl CliCommand for MigrateClusterCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
+        if self.request_id.is_some()
+            && matches!(
+                self.step,
+                ClusterMigrationStep::Begin {
+                    migration_id: None,
+                    ..
+                }
+            )
+        {
+            anyhow::bail!("begin with --request-id also requires --migration-id");
+        }
         let request_id = match self.request_id {
             Some(id) => id,
             None => ClusterRequestId::generate()?,
@@ -174,7 +185,7 @@ impl CliCommand for MigrateClusterCmd {
         let committed = self
             .submit(client, request_id, expected_revision, migration_id)
             .await
-            .with_context(|| format!("Problem starting to {}", self.explain()))?;
+            .with_context(|| format!("Problem trying to {}", self.explain()))?;
 
         print_mutation(&committed);
         Ok(())
