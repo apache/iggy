@@ -113,6 +113,14 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
     }
 
     @Test
+    void shouldRejectNamesThatCannotBeEncodedAsUtf8() {
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(StreamId.of("orders\uD800"), TOPIC_NAME, 0L, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThatThrownBy(() -> partitionsClient.deleteSegments(STREAM_NAME, TopicId.of("orders\uD800"), 0L, 1L))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+    }
+
+    @Test
     void shouldDeleteSegments() throws InterruptedException {
         // given
         var topicId = TopicId.of("segments-topic");
@@ -125,12 +133,11 @@ public abstract class PartitionsClientBaseTest extends IntegrationTest {
                         .messagesRequiredToSave(1)
                         .build());
         var message = Message.of("a".repeat(MESSAGE_SIZE_BYTES));
-        long segments = 1L;
-        for (int count = 0; count < MESSAGES_PER_SEGMENT && segments < 2; count++) {
+        for (int count = 0; count < MESSAGES_PER_SEGMENT; count++) {
             client.messages().sendMessages(STREAM_NAME, topicId, Partitioning.partitionId(0L), List.of(message));
-            segments = topicsClient.getTopic(STREAM_NAME, topicId)
-                                   .orElseThrow().partitions().get(0).segmentsCount();
         }
+        long segments =
+                awaitSegmentsCount(STREAM_NAME, topicId, 2L).partitions().get(0).segmentsCount();
         assertThat(segments).isGreaterThanOrEqualTo(2L);
 
         // when
