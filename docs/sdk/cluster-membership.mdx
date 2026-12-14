@@ -111,9 +111,11 @@ A topic with a different replica count fails with `InvalidReplicationFactor`. Th
 
 Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
 
-A partition with retained idempotent producer history cannot migrate. The server checks its local copies before admitting a new export or seal and returns `ClusterMigrationProducerState` (15059) when it finds such history. An in-flight producer batch may still commit. If a partition retains producer state when it seals, its replicas withhold their receipts. Abort the export to resume service. Waiting for the partition to become idle does not discard its deduplication history.
+A partition with retained idempotent producer history cannot migrate. The receiving server checks only its own copies before admitting a new export or seal and returns `ClusterMigrationProducerState` (15059) when it finds such history. An in-flight producer batch may still commit. If a partition retains producer state when it seals, its replicas withhold their receipts. Abort the export to resume service. Waiting for the partition to become idle does not discard its deduplication history.
 
-From `begin_migration`, creating or deleting streams, topics, partitions, groups, users and tokens fails with `ClusterOperationActive`. New idempotent producer batches also fail. Other sends and offset commits continue.
+From `begin_migration`, every catalog, user and token change returns `ClusterOperationActive`. This includes password and permission changes, updates to streams and topics, segment deletion and partition truncation. Idempotent sends return `ClusterMigrationProducerState` (15059) during capture. Other sends and offset commits continue.
+
+A partition stored on other nodes may still hold producer history. A `ProducerState` blocker during sealing identifies the copy. Abort the export and address the retained history before trying again.
 
 Pause clients before sealing. From `seal_migration`, the server refuses application writes, including polls and fetches that commit offsets. Reads without an offset commit remain possible. A shard checks up to 16 local partition slots per tick and reports a receipt only after a durable checkpoint. Allow for several passes over all slots, checkpoint I/O and replication before the final copy can start.
 
@@ -121,7 +123,7 @@ You can abort until the source grants the export. An abort during capture lets o
 
 After the final copy, grant the export with its sealed manifest, the evidence digest and the target root. A grant permanently transfers authority to the destination. The source returns `ClusterMigrated` (15057) for writes and new cluster changes, including membership and release activation. Direct clients to the destination after it opens.
 
-After the grant, `attest_migration(node_id, &request)` asks one voter for its attestation of the decision. Each voter answers for itself. Send `POST /cluster/migrations/attest` directly to each node over HTTP. Check each node ID, operation ID and challenge against the request. Each node signs its answer using the key in the file named by `cluster.migration.attestation_key`. A node without a key returns `FeatureUnavailable`.
+After the grant, `attest_migration(node_id, &request)` asks one voter for its attestation of the decision. Each voter answers for itself. Send `POST /cluster/migrations/attest` directly to each node over HTTP. Check each node ID, operation ID and challenge against the request. Each node signs its answer using the key in the file named by `cluster.migration.attestation_key_file`. A node without a key returns `FeatureUnavailable`.
 
 ## Import a cluster
 
@@ -131,6 +133,8 @@ Use an empty destination with three metadata voters and authenticated replica li
 2. Install streams, topics, consumer groups and users at their source IDs with the binary `ImportCatalog` action. Supply a new password for each imported user. The source stores only hashes. Send at most two users per step over a protected connection. The destination hashes their plaintext passwords before replication. Personal access tokens do not transfer.
 3. Use `ImportPartition` (704) to copy messages and offsets and read them back. Compare each partition's retained range and content against the sealed source. Check consumer, group and external group offsets separately. External group offsets can exceed the local log end. Call `prepare_import` or `POST /cluster/imports/prepare` with the root computed from that readback. Fence each partition at the source's exclusive end and wait for every replica to confirm.
 4. Verify the committed grant and archive its certificate before signing. Call `open_import` or `POST /cluster/imports/open` with the destination operation, the verified grant decision digest and the signature. The destination binds the signature to this migration, the source, the manifest, the target root and all durable fence ends. It trusts the holder of the signing key to verify the source decision and does not contact the source. Never sign after an abort or without a verified grant.
+
+Use `iggy-upgrade` to verify the certificate and sign the opening. The [binary protocol reference](/docs/binary-protocol/commands#migration-status-and-requests) gives the statement layout for independent signers. A signature mismatch returns `ClusterImportSignatureInvalid` (15064) and leaves the destination closed.
 
 There is no destination abort. Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.
 

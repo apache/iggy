@@ -226,7 +226,13 @@ where
     /// The partition of a linked shadow topic takes its log from the link,
     /// see [`Self::set_linked`], so every build of it calls this before the
     /// partition opens its WAL and restores its offsets.
-    pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
+    pub fn set_runtime_options(
+        &mut self,
+        runtime: impl Into<server_common::PartitionRuntimeOptions>,
+    ) {
+        let partition = runtime.into();
+        let runtime_options = partition.topic;
+        self.migration_import = partition.migration_import;
         self.runtime_options = runtime_options;
         self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
@@ -318,7 +324,7 @@ where
     /// takes both, and any other only the clients'.
     pub(super) const fn holds_batches_from(&self, linked: bool) -> bool {
         if linked {
-            self.linked || self.runtime_options.migration_import
+            self.linked || self.migration_import
         } else {
             !self.linked
         }

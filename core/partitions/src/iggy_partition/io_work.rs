@@ -53,7 +53,7 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        if self.linked || (self.runtime_options.migration_import && prepare_is_linked(&message)) {
+        if self.linked || (self.migration_import && prepare_is_linked(&message)) {
             return self.append_linked_messages(message).await;
         }
 

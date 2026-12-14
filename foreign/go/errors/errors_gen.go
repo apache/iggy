@@ -3281,7 +3281,7 @@ func (e ClusterStoreObjectsHeld) Is(target error) bool {
 type ClusterActivationRequiresAuth struct{}
 
 func (e ClusterActivationRequiresAuth) Error() string {
-	return "release activation requires authenticated replica links"
+	return "this operation requires authenticated replica links"
 }
 func (e ClusterActivationRequiresAuth) Code() Code { return 15053 }
 func (e ClusterActivationRequiresAuth) Is(target error) bool {
@@ -3292,7 +3292,7 @@ func (e ClusterActivationRequiresAuth) Is(target error) bool {
 type ClusterActivationLevelMismatch struct{}
 
 func (e ClusterActivationLevelMismatch) Error() string {
-	return "release activation source level differs from the active cluster level"
+	return "this operation requires a different active cluster level"
 }
 func (e ClusterActivationLevelMismatch) Code() Code { return 15054 }
 func (e ClusterActivationLevelMismatch) Is(target error) bool {
@@ -3361,6 +3361,50 @@ func (e ClusterAttestationMismatch) Error() string {
 func (e ClusterAttestationMismatch) Code() Code { return 15060 }
 func (e ClusterAttestationMismatch) Is(target error) bool {
 	_, ok := target.(ClusterAttestationMismatch)
+	return ok
+}
+
+type ClusterMigrationUnsupportedProfile struct{}
+
+func (e ClusterMigrationUnsupportedProfile) Error() string {
+	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+}
+func (e ClusterMigrationUnsupportedProfile) Code() Code { return 15061 }
+func (e ClusterMigrationUnsupportedProfile) Is(target error) bool {
+	_, ok := target.(ClusterMigrationUnsupportedProfile)
+	return ok
+}
+
+type ClusterImportNotEmpty struct{}
+
+func (e ClusterImportNotEmpty) Error() string {
+	return "import requires an empty destination with no previous migration"
+}
+func (e ClusterImportNotEmpty) Code() Code { return 15062 }
+func (e ClusterImportNotEmpty) Is(target error) bool {
+	_, ok := target.(ClusterImportNotEmpty)
+	return ok
+}
+
+type ClusterMigrationReceiptMismatch struct{}
+
+func (e ClusterMigrationReceiptMismatch) Error() string {
+	return "migration receipt or manifest differs from the frozen inventory"
+}
+func (e ClusterMigrationReceiptMismatch) Code() Code { return 15063 }
+func (e ClusterMigrationReceiptMismatch) Is(target error) bool {
+	_, ok := target.(ClusterMigrationReceiptMismatch)
+	return ok
+}
+
+type ClusterImportSignatureInvalid struct{}
+
+func (e ClusterImportSignatureInvalid) Error() string {
+	return "import signature does not verify the prepared destination and grant evidence"
+}
+func (e ClusterImportSignatureInvalid) Code() Code { return 15064 }
+func (e ClusterImportSignatureInvalid) Is(target error) bool {
+	_, ok := target.(ClusterImportSignatureInvalid)
 	return ok
 }
 
@@ -3669,6 +3713,10 @@ var (
 	ErrClusterImportClosed                        = ClusterImportClosed{}
 	ErrClusterMigrationProducerState              = ClusterMigrationProducerState{}
 	ErrClusterAttestationMismatch                 = ClusterAttestationMismatch{}
+	ErrClusterMigrationUnsupportedProfile         = ClusterMigrationUnsupportedProfile{}
+	ErrClusterImportNotEmpty                      = ClusterImportNotEmpty{}
+	ErrClusterMigrationReceiptMismatch            = ClusterMigrationReceiptMismatch{}
+	ErrClusterImportSignatureInvalid              = ClusterImportSignatureInvalid{}
 )
 
 type Code uint32
@@ -3978,6 +4026,10 @@ const (
 	ClusterImportClosedCode                        Code = 15058
 	ClusterMigrationProducerStateCode              Code = 15059
 	ClusterAttestationMismatchCode                 Code = 15060
+	ClusterMigrationUnsupportedProfileCode         Code = 15061
+	ClusterImportNotEmptyCode                      Code = 15062
+	ClusterMigrationReceiptMismatchCode            Code = 15063
+	ClusterImportSignatureInvalidCode              Code = 15064
 )
 
 func (c Code) String() string {
@@ -4590,6 +4642,14 @@ func (c Code) String() string {
 		return "ClusterMigrationProducerState"
 	case ClusterAttestationMismatchCode:
 		return "ClusterAttestationMismatch"
+	case ClusterMigrationUnsupportedProfileCode:
+		return "ClusterMigrationUnsupportedProfile"
+	case ClusterImportNotEmptyCode:
+		return "ClusterImportNotEmpty"
+	case ClusterMigrationReceiptMismatchCode:
+		return "ClusterMigrationReceiptMismatch"
+	case ClusterImportSignatureInvalidCode:
+		return "ClusterImportSignatureInvalid"
 	default:
 		return "Unknown error code"
 	}
@@ -5205,6 +5265,14 @@ func FromCode(code Code) IggyError {
 		return ErrClusterMigrationProducerState
 	case ClusterAttestationMismatchCode:
 		return ErrClusterAttestationMismatch
+	case ClusterMigrationUnsupportedProfileCode:
+		return ErrClusterMigrationUnsupportedProfile
+	case ClusterImportNotEmptyCode:
+		return ErrClusterImportNotEmpty
+	case ClusterMigrationReceiptMismatchCode:
+		return ErrClusterMigrationReceiptMismatch
+	case ClusterImportSignatureInvalidCode:
+		return ErrClusterImportSignatureInvalid
 	default:
 		return ErrError
 	}

@@ -285,15 +285,12 @@ pub struct ReportedIdentity {
     pub client_table_magic: String,
     /// State manifest magic.
     pub state_manifest_magic: String,
-    /// Whether the build exports and imports online transfers. Older builds omit it.
-    #[serde(default)]
-    pub transfer: bool,
     /// Explicit source capability when reported separately.
     #[serde(default)]
-    pub exporter: Option<bool>,
+    pub exporter: bool,
     /// Explicit destination capability when reported separately.
     #[serde(default)]
-    pub importer: Option<bool>,
+    pub importer: bool,
 }
 
 /// Why a server's build identity cannot be used.
@@ -351,8 +348,8 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
             client_table_magic: reported.client_table_magic,
             state_manifest_magic: reported.state_manifest_magic,
             activation_level: ActivationLevel(reported.activation_level),
-            exporter: reported.exporter.unwrap_or(reported.transfer),
-            importer: reported.importer.unwrap_or(reported.transfer),
+            exporter: reported.exporter,
+            importer: reported.importer,
         })
     }
 }
@@ -527,9 +524,8 @@ mod tests {
             activation_level: 0,
             client_table_magic: String::new(),
             state_manifest_magic: String::new(),
-            transfer: false,
-            exporter: None,
-            importer: None,
+            exporter: false,
+            importer: false,
         };
 
         assert!(ReleaseIdentity::try_from(reported).is_err());

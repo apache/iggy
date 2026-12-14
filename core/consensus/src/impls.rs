@@ -42,6 +42,7 @@ use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -618,6 +619,37 @@ pub enum PrepareRollback {
     TailMismatch,
 }
 
+/// A queued request whose operation can change during an in-place update.
+pub struct QueuedRequestMut<'queue> {
+    entry: &'queue mut RequestEntry,
+    queued_commands: &'queue Cell<Option<usize>>,
+    other_commands: Option<usize>,
+}
+
+impl Deref for QueuedRequestMut<'_> {
+    type Target = RequestEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry
+    }
+}
+
+impl DerefMut for QueuedRequestMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.entry
+    }
+}
+
+impl Drop for QueuedRequestMut<'_> {
+    fn drop(&mut self) {
+        let command = self.entry.message.header().operation == Operation::StateMachineCommand;
+        self.queued_commands.set(
+            self.other_commands
+                .map(|count| count + usize::from(command)),
+        );
+    }
+}
+
 /// Two-queue pipeline: in-flight prepares + buffered requests.
 #[derive(Debug)]
 pub struct LocalPipeline {
@@ -625,7 +657,7 @@ pub struct LocalPipeline {
     prepare_queue: VecDeque<PipelineEntry>,
     /// Requests awaiting a prepare slot; cap [`Self::request_queue_max`].
     request_queue: VecDeque<RequestEntry>,
-    /// A mutable borrow can replace a request, so count again after one.
+    /// Recount lazily after a retain or an update whose guard never returned.
     queued_commands: Cell<Option<usize>>,
     /// Depth bound for `prepare_queue`; [`PIPELINE_PREPARE_QUEUE_MAX`]
     /// unless the operator overrode it (`[metadata]` in the server
@@ -791,12 +823,22 @@ impl LocalPipeline {
     pub fn last_request_mut(
         &mut self,
         mut matches: impl FnMut(&RequestEntry) -> bool,
-    ) -> Option<&mut RequestEntry> {
-        self.request_queue
+    ) -> Option<QueuedRequestMut<'_>> {
+        let entry = self
+            .request_queue
             .iter_mut()
             .rev()
-            .find(|request| matches(request))
-            .inspect(|_| self.queued_commands.set(None))
+            .find(|request| matches(request))?;
+        let command = entry.message.header().operation == Operation::StateMachineCommand;
+        let other_commands = self
+            .queued_commands
+            .take()
+            .map(|count| count - usize::from(command));
+        Some(QueuedRequestMut {
+            entry,
+            queued_commands: &self.queued_commands,
+            other_commands,
+        })
     }
 
     /// The oldest parked request.

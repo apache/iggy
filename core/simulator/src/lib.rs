@@ -2777,6 +2777,7 @@ fn materialise_partition(
             && let Some(retained) = retained.as_mut()
             && !owner_shard
                 .topic_runtime_options(namespace)
+                .topic
                 .durability
                 .is_persisted()
         {

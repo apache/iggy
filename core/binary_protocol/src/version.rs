@@ -249,7 +249,7 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 18 runs migration actions 19 through 25, including `ImportCatalog`,
 /// and serves `AttestMigration` (703) and `ImportPartition` (704). Revision 17
 /// builds with client protocol 0.12.6 can decode these client requests but
-/// cannot apply the replica transitions 30 and 31 or the new partition commands.
+/// cannot apply the replica transitions 30 through 32 or the new partition commands.
 /// Machine 7 seals and unseals with commands 13 and 14. Machine 8 fences imports
 /// with command 15. Imported logs accept linked batches before the fence and
 /// client batches afterwards. Partition checkpoints preserve both machines.

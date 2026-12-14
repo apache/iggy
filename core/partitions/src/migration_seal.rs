@@ -132,9 +132,16 @@ pub struct MigrationSealReceipt {
 pub(crate) struct MigrationSeal {
     sealed: Option<MigrationSealRecord>,
     unsealed: Option<MigrationUnsealRecord>,
+    unseal_without_space: bool,
 }
 
 impl MigrationSeal {
+    pub(crate) const fn note_unseal_without_space(&mut self) {
+        // No seal ever fit on this copy. The ordered unseal can still acknowledge the abort.
+        // If the process exits first, the aborting metadata asks the recovered copy to unseal again.
+        self.unseal_without_space = true;
+    }
+
     fn floor(&self) -> u64 {
         self.unsealed.map_or(0, |unsealed| unsealed.operation_id)
     }
@@ -170,7 +177,11 @@ impl MigrationSeal {
             };
             (record.operation_id != 0 && record.op != 0).then_some(Some(record))?
         };
-        let state = Self { sealed, unsealed };
+        let state = Self {
+            sealed,
+            unsealed,
+            unseal_without_space: false,
+        };
         state
             .sealed
             .is_none_or(|record| record.target.operation_id > state.floor())
@@ -207,6 +218,7 @@ impl PartitionStateMachine for MigrationSeal {
             if self.sealed.is_some() {
                 return Applied::Refused;
             }
+            self.unseal_without_space = false;
             self.sealed = Some(MigrationSealRecord {
                 target,
                 op: header.op,
@@ -221,6 +233,7 @@ impl PartitionStateMachine for MigrationSeal {
             return Applied::Refused;
         }
         self.sealed = None;
+        self.unseal_without_space = false;
         self.unsealed = Some(MigrationUnsealRecord {
             operation_id: target.operation_id,
             op: header.op,
@@ -262,7 +275,7 @@ impl PartitionStateMachine for MigrationSeal {
     }
 
     fn holds_state(&self) -> bool {
-        self.sealed.is_some() || self.unsealed.is_some()
+        self.sealed.is_some() || (self.unsealed.is_some() && !self.unseal_without_space)
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
@@ -317,6 +330,15 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     #[must_use]
     pub fn migration_unsealed(&self) -> Option<MigrationUnsealRecord> {
         self.migration_seal_machine()?.unsealed
+    }
+
+    /// Whether this copy of the frozen group still holds producer history.
+    #[must_use]
+    pub fn migration_has_producers(&self, target: MigrationSealTarget) -> bool {
+        target.namespace == self.consensus().group()
+            && target.incarnation == self.created_revision()
+            && target.configuration_epoch == self.consensus().configuration_epoch()
+            && self.holds_producers()
     }
 
     /// The seal receipt once a durable checkpoint covers the seal and no
@@ -375,7 +397,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         {
             return Some("migration seal does not match the partition configuration");
         }
-        (!self.migration_seal_checkpoint_fits())
+        (command.kind == MIGRATION_SEAL && !self.migration_seal_checkpoint_fits())
             .then_some("migration seal does not fit its checkpoint")
     }
 

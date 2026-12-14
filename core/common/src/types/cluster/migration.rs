@@ -519,7 +519,7 @@ pub struct ClusterMigrationDecision {
 /// A participant receipt a migration waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMigrationBlocker {
-    /// Whether the seal or the unseal is outstanding.
+    /// Why the participant cannot finish the export.
     pub reason: ClusterMigrationBlockerReason,
     /// Partition group of the participant.
     pub namespace: u64,
@@ -541,6 +541,8 @@ pub enum ClusterMigrationBlockerReason {
     Seal,
     /// The unseal of the group after an abort.
     Unseal,
+    /// Producer history on this copy cannot cross the migration.
+    ProducerState,
 }
 
 impl From<&BeginMigration> for ManageClusterRequest {
@@ -729,6 +731,9 @@ impl TryFrom<WireMigrationStatus> for ClusterMigrationStatus {
                     reason: match blocker.reason {
                         WireMigrationBlockerReason::Seal => ClusterMigrationBlockerReason::Seal,
                         WireMigrationBlockerReason::Unseal => ClusterMigrationBlockerReason::Unseal,
+                        WireMigrationBlockerReason::ProducerState => {
+                            ClusterMigrationBlockerReason::ProducerState
+                        }
                     },
                     namespace: blocker.namespace,
                     incarnation: blocker.incarnation,

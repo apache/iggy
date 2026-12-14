@@ -118,6 +118,14 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.4", 16, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.4", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.5", 17, v0_12_5, 25, 26, 2),
+        historical(
+            "0.10.1-edge.6",
+            17,
+            pack_protocol_version(0, 12, 6),
+            25,
+            26,
+            2,
+        ),
     ]
     .into_iter()
     .collect()
@@ -131,8 +139,12 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate = candidate_identity()?;
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
-    let protocol_source = ReleaseKey::parse("0.10.1-edge.5", 17)?;
-    let mut steps = Vec::new();
+    let mut steps = vec![coordinated_restart(
+        ReleaseKey::parse("0.10.1-edge.5", 17)?,
+        ReleaseKey::parse("0.10.1-edge.6", 17)?,
+        1,
+        &[PROTOCOL_RESTART_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
+    )];
     for identity in &historical {
         let from = &identity.key;
         let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
@@ -168,11 +180,6 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         let direct: &[&str] = match from.wire {
             WireRevision(10) => &[STOPPED_REVISION_10_EVIDENCE],
             WireRevision(12) => &[STOPPED_VOTERS_EVIDENCE],
-            WireRevision(17) if *from == protocol_source => &[
-                STOPPED_CHAIN_EVIDENCE,
-                STOPPED_VOTERS_EVIDENCE,
-                PROTOCOL_RESTART_EVIDENCE,
-            ],
             WireRevision(17) => &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
             _ => continue,
         };

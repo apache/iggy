@@ -175,7 +175,7 @@ fn given_recovered_prepares_when_inspecting_should_follow_replay_and_skip_the_ch
         namespace,
         7,
         4,
-        TopicRuntimeOptions::default(),
+        PartitionRuntimeOptions::default(),
         false,
     )
     .expect("replay");
@@ -203,7 +203,7 @@ fn given_invalid_partition_prepares_when_inspecting_should_report_the_operation_
             namespace,
             7,
             8,
-            TopicRuntimeOptions::default(),
+            PartitionRuntimeOptions::default(),
             false,
         )
         .expect_err("malformed prepare");
@@ -221,7 +221,7 @@ fn given_an_unusable_send_when_inspecting_should_reject_its_body_or_incarnation(
             namespace,
             revision,
             8,
-            TopicRuntimeOptions::default(),
+            PartitionRuntimeOptions::default(),
             false,
         )
     };

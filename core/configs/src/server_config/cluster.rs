@@ -560,7 +560,7 @@ pub struct ClusterMigrationConfig {
     /// Path to a file containing 64 hexadecimal characters (32 bytes).
     /// Each node reads its own key once at boot. An empty path disables attestation.
     #[serde(default)]
-    pub attestation_key: String,
+    pub attestation_key_file: String,
 }
 
 /// Admission of a node that no `cluster.nodes` entry lists. Once admitted,

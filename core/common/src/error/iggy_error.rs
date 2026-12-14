@@ -1327,10 +1327,10 @@ pub enum IggyError {
     #[error("Cluster node has store objects that it has not settled or handed to a successor")]
     ClusterStoreObjectsHeld = 15052,
     /// Activation requires authenticated connections between replicas.
-    #[error("Release activation requires authenticated replica links")]
+    #[error("This operation requires authenticated replica links")]
     ClusterActivationRequiresAuth = 15053,
     /// The requested source level differs from the published cluster level.
-    #[error("Release activation source level differs from the active cluster level")]
+    #[error("This operation requires a different active cluster level")]
     ClusterActivationLevelMismatch = 15054,
     /// The operation already authorized barrier dispatch and can no longer be cancelled.
     #[error("Release activation cancellation closed when dispatch was authorized")]
@@ -1350,6 +1350,20 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
+    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    #[error(
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+    )]
+    ClusterMigrationUnsupportedProfile = 15061,
+    /// Import requires an empty destination with no previous migration.
+    #[error("Import requires an empty destination with no previous migration")]
+    ClusterImportNotEmpty = 15062,
+    /// Migration receipt or manifest differs from the frozen inventory.
+    #[error("Migration receipt or manifest differs from the frozen inventory")]
+    ClusterMigrationReceiptMismatch = 15063,
+    /// Import signature does not verify the prepared destination and grant evidence.
+    #[error("Import signature does not verify the prepared destination and grant evidence")]
+    ClusterImportSignatureInvalid = 15064,
 }
 
 impl IggyError {

@@ -45,6 +45,8 @@ use std::borrow::Cow;
 ///   MetadataVoters: [primary:1]
 /// MigrationSealed:   [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
 ///                    [node:1][disk:16][seal_op:8][seal_checksum:16][end_offset:8]
+/// MigrationProducerState: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
+///                         [node:1][disk:16]
 /// MigrationUnsealed: [operation_id:8][namespace:8][incarnation:8][configuration_epoch:8]
 ///                    [node:1][unseal_op:8]
 /// ```
@@ -240,6 +242,21 @@ pub enum ReportClusterTransitionRequest {
         /// Next offset the partition would have assigned at the seal.
         end_offset: u64,
     },
+    /// One frozen participant still holds producer history.
+    MigrationProducerState {
+        /// Export operation.
+        operation_id: u64,
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Group creation revision.
+        incarnation: u64,
+        /// Frozen configuration epoch.
+        configuration_epoch: u64,
+        /// Participant reporting its own copy.
+        node: u8,
+        /// Disk that holds the producer history.
+        disk: u128,
+    },
     /// A frozen partition committed its migration unseal after an abort.
     MigrationUnsealed {
         /// Id of the export operation.
@@ -343,6 +360,7 @@ const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
 const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
 const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
 const FINISH_ACTIVATION_SIZE: usize = 8;
+const MIGRATION_PRODUCER_STATE_SIZE: usize = 8 * 4 + 1 + 16;
 const MIGRATION_SEALED_SIZE: usize = 8 * 6 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 
@@ -370,6 +388,9 @@ impl ReportClusterTransitionRequest {
                 WireClusterTransitionKind::OrderMetadataActivationBarrier
             }
             Self::MigrationSealed { .. } => WireClusterTransitionKind::MigrationSealed,
+            Self::MigrationProducerState { .. } => {
+                WireClusterTransitionKind::MigrationProducerState
+            }
             Self::MigrationUnsealed { .. } => WireClusterTransitionKind::MigrationUnsealed,
         }
     }
@@ -391,6 +412,7 @@ impl ReportClusterTransitionRequest {
                     | PARTITION_STORE_CHECKED_SIZE
                     | STORE_DUTY_SIZE
                     | ACTIVATION_CROSSED_SIZE
+                    | MIGRATION_PRODUCER_STATE_SIZE
                     | MIGRATION_SEALED_SIZE
                     | MIGRATION_UNSEALED_SIZE
             )
@@ -432,6 +454,7 @@ impl ReportClusterTransitionRequest {
             | Self::ActivationCrossed { .. }
             | Self::FinishActivation { .. }
             | Self::OrderMetadataActivationBarrier { .. }
+            | Self::MigrationProducerState { .. }
             | Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
             | Self::AdvancePlacement { .. } => None,
@@ -471,6 +494,7 @@ impl ReportClusterTransitionRequest {
             Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
                 FINISH_ACTIVATION_SIZE
             }
+            Self::MigrationProducerState { .. } => MIGRATION_PRODUCER_STATE_SIZE,
             Self::MigrationSealed { .. } => MIGRATION_SEALED_SIZE,
             Self::MigrationUnsealed { .. } => MIGRATION_UNSEALED_SIZE,
         }
@@ -659,6 +683,21 @@ impl WireEncode for ReportClusterTransitionRequest {
             Self::FinishActivation { generation }
             | Self::OrderMetadataActivationBarrier { generation } => {
                 buf.put_u64_le(generation);
+            }
+            Self::MigrationProducerState {
+                operation_id,
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                disk,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(namespace);
+                buf.put_u64_le(incarnation);
+                buf.put_u64_le(configuration_epoch);
+                buf.put_u8(node);
+                buf.put_u128_le(disk);
             }
             Self::MigrationSealed {
                 operation_id,
@@ -857,6 +896,14 @@ impl WireDecode for ReportClusterTransitionRequest {
                     generation: read_u64_le(buf, at)?,
                 }
             }
+            WireClusterTransitionKind::MigrationProducerState => Self::MigrationProducerState {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                incarnation: read_u64_le(buf, at + 16)?,
+                configuration_epoch: read_u64_le(buf, at + 24)?,
+                node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
+                disk: read_u128_le(buf, at + 33)?,
+            },
             WireClusterTransitionKind::MigrationSealed => Self::MigrationSealed {
                 operation_id: read_u64_le(buf, at)?,
                 namespace: read_u64_le(buf, at + 8)?,
@@ -1008,8 +1055,16 @@ mod tests {
         ]
     }
 
-    fn migration_reports() -> [ReportClusterTransitionRequest; 2] {
+    fn migration_reports() -> [ReportClusterTransitionRequest; 3] {
         [
+            ReportClusterTransitionRequest::MigrationProducerState {
+                operation_id: 0x0102,
+                namespace: 0x0304,
+                incarnation: 6,
+                configuration_epoch: 7,
+                node: 31,
+                disk: u128::MAX - 1,
+            },
             ReportClusterTransitionRequest::MigrationSealed {
                 operation_id: 0x0102,
                 namespace: 0x0304,
@@ -1034,7 +1089,16 @@ mod tests {
 
     #[test]
     fn given_migration_reports_when_encoding_should_pin_the_seal_identity() {
-        let [sealed, unsealed] = migration_reports();
+        let [producer, sealed, unsealed] = migration_reports();
+        let mut blocked = producer.to_bytes().to_vec();
+        assert_eq!(blocked.len(), 50);
+        assert_eq!(blocked[0], 32);
+        assert!(ReportClusterTransitionRequest::is_encoded_size(
+            blocked.len()
+        ));
+        assert_eq!(&blocked[1..], &sealed.to_bytes()[1..50]);
+        blocked[33] = 32;
+        assert!(ReportClusterTransitionRequest::decode_from(&blocked).is_err());
         let mut seal = sealed.to_bytes().to_vec();
         assert_eq!(seal.len(), 82);
         assert_eq!(seal[0], 30);

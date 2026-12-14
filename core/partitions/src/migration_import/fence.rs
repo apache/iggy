@@ -256,7 +256,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         {
             return Some("migration import fence does not match the partition configuration");
         }
-        if !self.runtime_options.migration_import {
+        if !self.migration_import {
             return Some("partition takes no migration import");
         }
         if self.import_fenced() {

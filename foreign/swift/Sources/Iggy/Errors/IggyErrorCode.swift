@@ -337,6 +337,10 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterImportClosed = 15058
     case clusterMigrationProducerState = 15059
     case clusterAttestationMismatch = 15060
+    case clusterMigrationUnsupportedProfile = 15061
+    case clusterImportNotEmpty = 15062
+    case clusterMigrationReceiptMismatch = 15063
+    case clusterImportSignatureInvalid = 15064
 }
 
 extension IggyErrorCode {
@@ -653,6 +657,10 @@ extension IggyErrorCode {
         case .clusterImportClosed: "cluster_import_closed"
         case .clusterMigrationProducerState: "cluster_migration_producer_state"
         case .clusterAttestationMismatch: "cluster_attestation_mismatch"
+        case .clusterMigrationUnsupportedProfile: "cluster_migration_unsupported_profile"
+        case .clusterImportNotEmpty: "cluster_import_not_empty"
+        case .clusterMigrationReceiptMismatch: "cluster_migration_receipt_mismatch"
+        case .clusterImportSignatureInvalid: "cluster_import_signature_invalid"
         }
     }
 }

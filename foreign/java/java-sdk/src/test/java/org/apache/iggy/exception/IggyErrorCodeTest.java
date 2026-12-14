@@ -272,6 +272,10 @@ class IggyErrorCodeTest {
         "15058, CLUSTER_IMPORT_CLOSED",
         "15059, CLUSTER_MIGRATION_PRODUCER_STATE",
         "15060, CLUSTER_ATTESTATION_MISMATCH",
+        "15061, CLUSTER_MIGRATION_UNSUPPORTED_PROFILE",
+        "15062, CLUSTER_IMPORT_NOT_EMPTY",
+        "15063, CLUSTER_MIGRATION_RECEIPT_MISMATCH",
+        "15064, CLUSTER_IMPORT_SIGNATURE_INVALID",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

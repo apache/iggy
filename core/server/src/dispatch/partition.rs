@@ -32,6 +32,7 @@ use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_deny_reply, send_host_frame, send_non_replicated_bytes,
     send_non_replicated_deny, send_result_rejection,
 };
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::migration::migration_refusal;
 use crate::dispatch::submit::submit_client_request_on_owner;
 use crate::dispatch::{ClientDrain, ConsumerProgress, InFlight, ProgressKeys};
@@ -959,6 +960,7 @@ pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
         &wire.stream_id,
         &wire.topic_id,
         user_id,
+        ReadEffect::poll(wire.auto_commit),
         |permissioner, uid, stream_id, topic_id| {
             permissioner.poll_messages(uid, stream_id, topic_id)
         },
@@ -1042,6 +1044,7 @@ where
         &wire.poll.stream_id,
         &wire.poll.topic_id,
         Some(user_id),
+        ReadEffect::poll(wire.poll.auto_commit),
         |permissioner, user_id, stream_id, topic_id| {
             permissioner.poll_messages(user_id, stream_id, topic_id)
         },
@@ -1095,11 +1098,6 @@ where
 {
     if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         return Err(IggyError::FeatureUnavailable);
-    }
-    if wire.auto_commit
-        && let Some(error) = migration_refusal(shard, Operation::StoreConsumerOffset, &[])
-    {
-        return Err(error);
     }
     let strategy = polling_strategy_from_wire(&wire.strategy)?;
     let args = PollingArgs::new(strategy, wire.count, wire.auto_commit);
@@ -1464,6 +1462,7 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
             &wire.stream_id,
             &wire.topic_id,
             user_id,
+            ReadEffect::Read,
             |permissioner, uid, stream_id, topic_id| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             },
@@ -1746,11 +1745,6 @@ where
     // An external group only holds offsets. Nothing in Iggy may poll with it.
     if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         return Err(IggyError::FeatureUnavailable);
-    }
-    if wire.auto_commit
-        && let Some(error) = migration_refusal(shard, Operation::StoreConsumerOffset, &[])
-    {
-        return Err(error);
     }
     let strategy = polling_strategy_from_wire(&wire.strategy)?;
     let args = PollingArgs::new(strategy, wire.count, wire.auto_commit);

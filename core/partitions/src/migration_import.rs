@@ -119,18 +119,18 @@ where
     SB: SuperblockStore,
 {
     /// Whether a migration import feeds this partition, see
-    /// [`iggy_common::TopicRuntimeOptions::migration_import`], and no fence
+    /// [`server_common::PartitionRuntimeOptions::migration_import`], and no fence
     /// ended it yet. Its log takes linked batches at their own offsets and
     /// the sends of clients.
     #[must_use]
     pub fn takes_imports(&self) -> bool {
-        self.runtime_options.migration_import && !self.import_fenced()
+        self.migration_import && !self.import_fenced()
     }
 
     /// Whether the applied history still takes import writes. Commits decide
     /// on it, so every replica decides the same.
     pub(crate) fn imports_open(&self) -> bool {
-        self.runtime_options.migration_import && self.import_fence().is_none()
+        self.migration_import && self.import_fence().is_none()
     }
 
     /// Whether the partition proposes an import prepare now: an import feeds
@@ -347,7 +347,8 @@ pub fn verify_resent(
 ///
 /// # Errors
 /// See [`ImportBatchError`].
-pub fn stored_batches(
+#[cfg(test)]
+fn stored_batches(
     namespace: IggyNamespace,
     messages: &[ImportedMessage],
 ) -> Result<Vec<Vec<u8>>, ImportBatchError> {

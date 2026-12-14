@@ -21,21 +21,18 @@ use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
-use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-};
 use iggy_binary_protocol::requests::cluster::{
     ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
 };
-use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireEncode};
+use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireEncode, WireIdentifier};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::ActivationGroupKey;
-use metadata::stm::migration::{ImportPhase, MigrationGate, MigrationOperation};
-use metadata::stm::stream::StreamsInner;
+use metadata::stm::migration::{ImportPhase, MigrationClass, MigrationGate, MigrationOperation};
+use metadata::stm::stream::{Streams, StreamsInner};
 use partitions::migration_import::{
     ImportedMessage, StoredOffsets, imported_messages, verify_resent,
 };
@@ -77,45 +74,51 @@ pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     .await;
 }
 
-/// Why a closed import refuses the read `code` of `user_id`, if it does.
-/// Only root, the importer, reads messages and offsets before the opening.
-pub fn import_read_refusal<B, MJ, S, SB>(
-    shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    code: u32,
-    user_id: Option<u32>,
-) -> Option<IggyError>
-where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    let reads = matches!(
-        code,
-        POLL_MESSAGES_CODE
-            | POLL_MESSAGES_DEFERRED_CODE
-            | FETCH_MESSAGES_CODE
-            | GET_CONSUMER_OFFSET_CODE
-    );
-    (reads && user_id != Some(DEFAULT_ROOT_USER_ID) && import_closed(shard))
-        .then_some(IggyError::ClusterImportClosed)
+/// How a partition read affects a migration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadEffect {
+    Route,
+    Read,
+    AutoCommit,
 }
 
-fn import_closed<B, MJ, S, SB>(shard: &Rc<ShellShard<B, MJ, S, SB>>) -> bool
-where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
+impl ReadEffect {
+    pub(crate) const fn poll(auto_commit: bool) -> Self {
+        if auto_commit {
+            Self::AutoCommit
+        } else {
+            Self::Read
+        }
+    }
+
+    fn refused_by(self, gate: MigrationGate, user_id: u32) -> bool {
+        match self {
+            Self::Route => false,
+            Self::Read => gate == MigrationGate::ImportClosed && user_id != DEFAULT_ROOT_USER_ID,
+            Self::AutoCommit => gate.refuses(MigrationClass::Traffic),
+        }
+    }
+
+    /// Check both migration gates under the read guard that resolves the topic for authorization.
+    pub(crate) fn topic(
+        self,
+        streams: &Streams,
+        user_id: u32,
+        stream: &WireIdentifier,
+        topic: &WireIdentifier,
+    ) -> Result<Option<(usize, usize)>, IggyError> {
+        streams.read(|state| {
+            let migration = &state.cluster.migration;
+            if self.refused_by(migration.gate(), user_id) {
+                return Err(migration.refusal());
+            }
+            Ok(state.resolve_stream_id(stream).and_then(|stream_id| {
+                state
+                    .resolve_topic_id(stream_id, topic)
+                    .map(|topic_id| (stream_id, topic_id))
+            }))
+        })
+    }
 }
 
 async fn import_partition<B, MJ, S, SB>(
@@ -278,7 +281,7 @@ fn import_admission(
         .and_then(MigrationOperation::import)
         .ok_or(IggyError::ClusterOperationNotFound)?;
     if record.phase == ImportPhase::Closed {
-        return Err(IggyError::TransientNotAccepted);
+        return Err(IggyError::ClusterOperationActive);
     }
     if record.phase != ImportPhase::Prepared {
         return Err(IggyError::ClusterOperationFinished);
@@ -432,4 +435,24 @@ where
         );
     }
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_migration_gates_when_reading_should_allow_root_inspection_without_offset_writes() {
+        let user = DEFAULT_ROOT_USER_ID + 1;
+        assert!(!ReadEffect::Route.refused_by(MigrationGate::ImportClosed, user));
+        assert!(ReadEffect::Read.refused_by(MigrationGate::ImportClosed, user));
+        assert!(!ReadEffect::Read.refused_by(MigrationGate::ImportClosed, DEFAULT_ROOT_USER_ID));
+        for id in [user, DEFAULT_ROOT_USER_ID] {
+            assert!(ReadEffect::poll(true).refused_by(MigrationGate::ImportClosed, id));
+            assert!(ReadEffect::poll(true).refused_by(MigrationGate::Sealed, id));
+            assert!(!ReadEffect::poll(false).refused_by(MigrationGate::Sealed, id));
+            assert!(!ReadEffect::poll(true).refused_by(MigrationGate::CatalogFrozen, id));
+            assert!(!ReadEffect::poll(true).refused_by(MigrationGate::Open, id));
+        }
+    }
 }

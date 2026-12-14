@@ -28,11 +28,12 @@ use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
 use crate::state_machine::{CommandKind, MachineCommand, RegistrationError, StateMachines};
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{ConsumerKind, IggyError, TopicRuntimeOptions};
+use iggy_common::{ConsumerKind, IggyError};
 use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
+use server_common::PartitionRuntimeOptions;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
@@ -156,7 +157,7 @@ pub fn prepared_data_end(
     namespace: IggyNamespace,
     created_revision: u64,
     checkpoint: u64,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     linked: bool,
 ) -> Result<Option<u64>, ReplayError> {
     let mut end = None;
@@ -178,7 +179,7 @@ pub fn prepared_data_end(
             ReplicatedOperation::Send
         ) {
             let batch = decode_prepare_batch(prepare.as_slice()).map_err(refusal)?;
-            if (batch.placement.is_some() && !runtime.keeps_long_term_log())
+            if (batch.placement.is_some() && !runtime.topic.keeps_long_term_log())
                 || (!runtime.migration_import && batch.linked.is_some() != linked)
             {
                 return Err(refusal(IggyError::CannotAppendMessage));

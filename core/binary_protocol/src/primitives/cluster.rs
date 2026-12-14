@@ -284,6 +284,8 @@ wire_code_enum! {
         MigrationSealed = 30,
         /// Record a frozen partition's durable migration unseal after an abort.
         MigrationUnsealed = 31,
+        /// A frozen participant cannot seal while it holds producer history.
+        MigrationProducerState = 32,
     }
 }
 
@@ -610,7 +612,11 @@ mod tests {
             WireClusterTransitionKind::from_code(31).expect("a migration unseal"),
             WireClusterTransitionKind::MigrationUnsealed
         );
-        assert!(WireClusterTransitionKind::from_code(32).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(32).expect("a migration producer blocker"),
+            WireClusterTransitionKind::MigrationProducerState
+        );
+        assert!(WireClusterTransitionKind::from_code(33).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

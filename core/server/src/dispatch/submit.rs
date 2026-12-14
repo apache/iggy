@@ -948,6 +948,7 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         | ReportClusterTransitionRequest::BoundSourceReleased { node, .. }
         | ReportClusterTransitionRequest::MetadataStaged { node, .. }
         | ReportClusterTransitionRequest::ActivationCrossed { node, .. }
+        | ReportClusterTransitionRequest::MigrationProducerState { node, .. }
         | ReportClusterTransitionRequest::MigrationSealed { node, .. }
         | ReportClusterTransitionRequest::MigrationUnsealed { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {

@@ -24,7 +24,7 @@ use crate::dispatch::authz::{
 };
 
 use crate::dispatch::failure::ClientOrigin;
-use crate::dispatch::migration::migration_refusal;
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::partition::{
     fence_poll_context, polling_consumer_from_wire, refuse_view_routes, resolve_poll_target,
 };
@@ -47,8 +47,7 @@ use iggy_binary_protocol::requests::messages::{
 };
 use iggy_binary_protocol::responses::messages::FetchMessagesSectionHeader;
 use iggy_binary_protocol::{
-    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation, PrepareHeader, RoutedRequestHeader,
-    STATUS_OK,
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, PrepareHeader, RoutedRequestHeader, STATUS_OK,
 };
 use iggy_common::{DeferredPollOptions, EncryptorKind, IggyError, PollingStrategy};
 use journal::superblock::SuperblockStore;
@@ -1254,16 +1253,12 @@ where
         &wire.stream_id,
         &wire.topic_id,
         Some(user_id),
+        ReadEffect::poll(wire.auto_commit),
         |permissioner, user_id, stream_id, topic_id| {
             permissioner.poll_messages(user_id, stream_id, topic_id)
         },
     ) {
         return Err(IggyError::from_code(status));
-    }
-    if wire.auto_commit
-        && let Some(error) = migration_refusal(shard, Operation::StoreConsumerOffset, &[])
-    {
-        return Err(error);
     }
     if wire.consumer.kind == KIND_EXTERNAL_GROUP {
         return Err(IggyError::FeatureUnavailable);

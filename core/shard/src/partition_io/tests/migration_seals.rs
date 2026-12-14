@@ -214,6 +214,7 @@ fn sealing_export(group: ActivationGroupKey) -> MigrationOperation {
                     participants,
                     seal: None,
                     sealed_slots: 0,
+                    producer_slots: 0,
                     unsealed_op: None,
                 },
             )]),

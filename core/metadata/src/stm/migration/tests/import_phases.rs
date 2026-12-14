@@ -60,7 +60,7 @@ fn given_a_fenced_import_when_opening_with_unverified_evidence_should_remain_clo
         );
         assert_refused(
             &apply_at(&mut inner, &request, client(op)),
-            ManageClusterResult::InvalidCommand,
+            ManageClusterResult::ImportSignatureInvalid,
         );
     }
     assert_eq!(inner.cluster.migration.gate(), MigrationGate::ImportClosed);

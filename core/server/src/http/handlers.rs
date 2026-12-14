@@ -142,6 +142,7 @@ use shard::{
 use crate::dispatch::cluster::{
     ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
 };
+use crate::dispatch::import::ReadEffect;
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
 use crate::dispatch::migration::attest_migration_on_owner;
@@ -166,7 +167,7 @@ use crate::http::reads::{
     authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
     await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
     gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
-    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
+    resolve_gate_user, resolve_read_topic, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
@@ -1480,10 +1481,16 @@ async fn poll_messages_impl(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
-            .map_or(Ok(()), |(stream_id, topic_id)| {
-                permissioner.poll_messages(uid, stream_id, topic_id)
-            })
+        resolve_read_topic(
+            &state,
+            uid,
+            &stream_id,
+            &topic_id,
+            ReadEffect::poll(query.auto_commit),
+        )?
+        .map_or(Ok(()), |(stream_id, topic_id)| {
+            permissioner.poll_messages(uid, stream_id, topic_id)
+        })
     };
     SendWrapper::new(gate_local_read(
         &state,
@@ -1729,7 +1736,7 @@ pub(in crate::http) async fn get_consumer_offset(
     ))
     .await?;
     let gate_rule = |permissioner: &Permissioner, uid| {
-        resolve_gate_topic_ids(&state, &stream_id, &topic_id)
+        resolve_read_topic(&state, uid, &stream_id, &topic_id, ReadEffect::Read)?
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
             })

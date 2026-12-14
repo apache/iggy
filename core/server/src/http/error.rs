@@ -90,6 +90,10 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterMigrated
                     | IggyError::ClusterImportClosed
                     | IggyError::ClusterMigrationProducerState
+                    | IggyError::ClusterMigrationUnsupportedProfile
+                    | IggyError::ClusterImportNotEmpty
+                    | IggyError::ClusterMigrationReceiptMismatch
+                    | IggyError::ClusterImportSignatureInvalid
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
                     | IggyError::ClusterAdmissionRefused

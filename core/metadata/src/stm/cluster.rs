@@ -2325,7 +2325,9 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .activation_report(generation, metadata_op, result)
             }
-            Self::MigrationSealed { .. } | Self::MigrationUnsealed { .. } => {
+            Self::MigrationSealed { .. }
+            | Self::MigrationUnsealed { .. }
+            | Self::MigrationProducerState { .. } => {
                 state.cluster.migration_report(self, metadata_op)
             }
         };

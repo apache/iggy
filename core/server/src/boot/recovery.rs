@@ -40,7 +40,7 @@ use consensus::{
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
-    TopicRuntimeOptions, check_critical_options,
+    check_critical_options,
 };
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
@@ -53,6 +53,7 @@ use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
     StreamKeyIdentity,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
 use shard::config::DeferredPollConfig;
@@ -75,7 +76,7 @@ struct OwnedPartition {
     topic_id: usize,
     stats: Arc<PartitionStats>,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     /// The peer's log that a partition of a shadow topic follows.
     peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
     identity: StreamKeyIdentity,

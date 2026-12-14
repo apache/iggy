@@ -57,8 +57,6 @@ pub struct BuildIdentity {
     pub client_table_magic: String,
     /// Magic of the persisted state manifest.
     pub state_manifest_magic: String,
-    /// Whether this build exports and imports online transfers.
-    pub transfer: bool,
     /// Whether this build can export data to another cluster.
     pub exporter: bool,
     /// Whether this build can import another cluster's data.
@@ -85,7 +83,6 @@ impl BuildIdentity {
             activation_level: TARGET_RELEASE_LEVEL,
             client_table_magic: String::from_utf8_lossy(&CLIENT_TABLE_MAGIC).into_owned(),
             state_manifest_magic: String::from_utf8_lossy(&STATE_MANIFEST_MAGIC).into_owned(),
-            transfer: true,
             exporter: true,
             importer: true,
         }
@@ -108,6 +105,13 @@ mod tests {
         let identity = BuildIdentity::current();
 
         assert_eq!(identity.server, crate::VERSION);
+        assert!(identity.exporter && identity.importer);
+        assert!(
+            serde_json::to_value(&identity)
+                .unwrap()
+                .get("transfer")
+                .is_none()
+        );
         assert_eq!(identity.replica_wire_revision, REPLICA_WIRE_REVISION);
         assert_eq!(identity.storage_marker, "IGGY-METADATA-SEGMENTS-1");
         assert_eq!(identity.client_table_magic, "ICT6");
@@ -116,7 +120,6 @@ mod tests {
             identity.snapshot_migration,
             MIGRATION_SNAPSHOT_FORMAT_VERSION
         );
-        assert!(identity.transfer);
         assert!(identity.to_string().contains("\"replica_wire_revision\""));
     }
 }

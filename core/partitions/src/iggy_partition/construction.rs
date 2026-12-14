@@ -97,6 +97,7 @@ where
             peer_copy: None,
             peer_log: None,
             linked: false,
+            migration_import: false,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
             local_envelope: None,

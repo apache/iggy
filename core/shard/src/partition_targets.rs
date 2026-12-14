@@ -219,7 +219,7 @@ where
     pub fn topic_runtime_options(
         &self,
         namespace: IggyNamespace,
-    ) -> iggy_common::TopicRuntimeOptions
+    ) -> server_common::PartitionRuntimeOptions
     where
         M: metadata::impls::metadata::StreamsFrontend,
     {

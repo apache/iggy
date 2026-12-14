@@ -700,7 +700,7 @@ decision record: [decision:1][decision_op:8][decision_checksum:16][decision_dige
 blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][disk:16]
 ```
 
-Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1) or unseal receipt (2). Use the sealed export's manifest in the grant.
+Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared and 18 Opened. A blocker names a missing seal receipt (1), a missing unseal receipt (2) or retained producer state (3). Use the sealed export's manifest in the grant.
 
 The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
 
@@ -744,16 +744,29 @@ Use the native batch layout with the source offsets and timestamps. Each batch m
 
 A fence returns the same End reply as ReadEnd. An exact message resend can return zero appended messages. Continue a partial install from the returned count. Invalid layouts return `InvalidCommand`.
 
-Migration needs authenticated replica links and release level 2. A source topic with more than 1,000 partitions returns `InvalidCommand` before capture. Import at most two users per step over a protected connection. The destination hashes passwords before replication.
+For OpenImport, the supervisor verifies the source grant before signing. The destination verifies the Ed25519 signature over the ASCII domain `apache.iggy migration opening v1` without a terminator followed by these fields in wire order.
+
+```text
+[migration_id:16][generation:8][source_cluster:16][manifest:32]
+[operation_id:8][target_root:32][fence_root:32][evidence:32]
+```
+
+Derive the fence root with BLAKE3 context `apache.iggy import fence ends v1`. Sort by packed partition namespace and feed each namespace and its exclusive end as two little-endian 64-bit integers. The packed namespace is `(stream_id << 32) | (topic_id << 20) | partition_id`. Rust signers can use `iggy_binary_protocol::namespace::partition_namespace` and `MigrationOpening::fence_root`.
+
+Migration needs authenticated replica links and release level 2. A source topic with more than 1,000 partitions returns `ClusterMigrationUnsupportedProfile` before capture. Import at most two users per step over a protected connection. The destination hashes passwords before replication.
 
 | Error | When it occurs |
 | --- | --- |
 | `FeatureUnavailable` (5) | The voter cannot attest without its key, disk identity or active cluster. |
 | `ClusterRequestMismatch` (15001) | A transfer step names the wrong generation or disagrees with stored data. |
-| `ClusterOperationActive` (15002) | The voter has no applied decision to attest, or the migration blocks a change. |
+| `ClusterOperationActive` (15002) | The voter has no applied decision to attest, the migration blocks a change, or a fence arrived before PrepareImport applied. |
 | `ClusterOperationNotFound` (15003) | The operation is unknown. |
 | `ClusterActivationRequiresAuth` (15053) | Replica authentication is disabled. |
 | `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
 | `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |
 | `ClusterMigrationProducerState` (15059) | The export or seal cannot preserve producer state. |
+| `ClusterMigrationUnsupportedProfile` (15061) | A source stream or topic falls outside the supported migration profile. |
+| `ClusterImportNotEmpty` (15062) | The destination has existing state or a previous migration. |
+| `ClusterMigrationReceiptMismatch` (15063) | The manifest or receipt differs from the frozen inventory. |
+| `ClusterImportSignatureInvalid` (15064) | The opening signature does not match the prepared import and grant evidence. |
 | `TransientNotAccepted` | A fence is waiting for durable receipts. Retry the same step. |

@@ -307,7 +307,12 @@ where
                 break;
             };
             let Ok(batch) = batch else {
-                return Started::Done(MigrationImportReply::Rejected(IggyError::InvalidCommand));
+                if proposed.is_empty() {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::InvalidCommand,
+                    ));
+                }
+                break;
             };
             let count = batch.count;
             let Ok(request) =

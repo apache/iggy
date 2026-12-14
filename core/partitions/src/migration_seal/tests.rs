@@ -335,3 +335,61 @@ async fn given_a_queued_seal_when_a_send_arrives_should_refuse_before_a_prepare_
         IggyError::ClusterOperationActive.as_code()
     );
 }
+
+struct FullCheckpoint;
+
+impl PartitionStateMachine for FullCheckpoint {
+    fn id(&self) -> MachineId {
+        MachineId(90)
+    }
+    fn command_kinds(&self) -> &[CommandKind] {
+        &[]
+    }
+    fn apply(&mut self, _: u64, _: MachineCommand<'_>) -> Applied {
+        Applied::Refused
+    }
+    fn snapshot_size(&self) -> usize {
+        SNAPSHOT_BYTES_MAX - 32
+    }
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        out.resize(out.len() + self.snapshot_size(), 0);
+    }
+    fn holds_state(&self) -> bool {
+        true
+    }
+    fn restore(&mut self, _: &[u8]) -> Result<(), MachineRestoreError> {
+        Ok(())
+    }
+    fn reset(&mut self) {}
+}
+
+#[compio::test]
+async fn given_no_space_for_a_seal_when_aborting_should_acknowledge_without_enlarging_the_checkpoint()
+ {
+    let mut partition = sealable_partition(1);
+    partition
+        .register_state_machine(Box::new(FullCheckpoint))
+        .expect("register");
+    let before = partition.state_machines.snapshot_size();
+    assert!(before <= SNAPSHOT_BYTES_MAX);
+    assert!(!partition.migration_seal_checkpoint_fits());
+    let target = partition_target(&partition);
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .expect("seal");
+    assert_eq!(
+        refusal(&mut partition, seal).await,
+        IggyError::InvalidCommand.as_code()
+    );
+    let unseal = partition
+        .command_request(MIGRATION_UNSEAL, &target.encode(), 2)
+        .expect("unseal");
+    Box::pin(partition.on_request(unseal, None)).await;
+    commit_all(&mut partition).await;
+    assert_eq!(
+        partition.migration_unsealed().expect("unseal").operation_id,
+        OPERATION
+    );
+    assert_eq!(partition.state_machines.snapshot_size(), before);
+    assert!(partition.migration_seal().is_none());
+}

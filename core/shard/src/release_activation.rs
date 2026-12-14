@@ -412,6 +412,7 @@ where
             && matches!(
                 ReportClusterTransitionRequest::decode_from(frame.body()),
                 Ok(ReportClusterTransitionRequest::ActivationCrossed { .. }
+                    | ReportClusterTransitionRequest::MigrationProducerState { .. }
                     | ReportClusterTransitionRequest::MigrationSealed { .. }
                     | ReportClusterTransitionRequest::MigrationUnsealed { .. })
             )

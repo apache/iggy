@@ -32,7 +32,9 @@ use crate::stm::stream::Streams;
 use crate::stm::user::Users;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
-use iggy_common::{Durability, IggyError, variadic};
+use iggy_common::{
+    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError, variadic,
+};
 use server_common::Message;
 use server_common::iobuf::Owned;
 
@@ -303,7 +305,7 @@ fn given_an_unsealed_export_when_granting_should_refuse_until_sealed_with_the_sa
     let wrong = decide_request(5, &inner, export, grant([7; MIGRATION_DIGEST_SIZE]));
     assert_refused(
         &apply_at(&mut inner, &wrong, checksummed(op)),
-        ManageClusterResult::InvalidCommand,
+        ManageClusterResult::MigrationReceiptMismatch,
     );
     assert_eq!(phase(&inner, export), ExportPhase::Sealed);
 }
@@ -430,7 +432,7 @@ fn given_an_export_when_the_catalog_lacks_the_transfer_profile_should_refuse_to_
     let request = resolved_request(1, inner.cluster.revision, begin_action(1));
     assert_refused(
         &apply_at(&mut inner, &request, client(op)),
-        ManageClusterResult::InvalidCommand,
+        ManageClusterResult::MigrationUnsupportedProfile,
     );
     assert!(inner.cluster.migration.is_empty());
 }
@@ -448,7 +450,7 @@ fn given_too_many_partitions_in_a_topic_when_beginning_should_leave_the_catalog_
     let request = resolved_request(1, inner.cluster.revision, begin_action(1));
     assert_refused(
         &apply_at(&mut inner, &request, client(op)),
-        ManageClusterResult::InvalidCommand,
+        ManageClusterResult::MigrationUnsupportedProfile,
     );
     assert!(inner.cluster.migration.is_empty());
 }
@@ -470,7 +472,7 @@ fn given_an_import_when_preparing_and_opening_should_walk_its_phases_on_an_empty
     let request = resolved_request(1, inner.cluster.revision, import_action());
     assert_refused(
         &apply_at(&mut inner, &request, client(op)),
-        ManageClusterResult::InvalidCommand,
+        ManageClusterResult::ImportNotEmpty,
     );
     inner.items = StampedSlab::default();
     let import = reply(&apply_at(&mut inner, &request, client(op))).operation_id;
@@ -1051,4 +1053,92 @@ fn prepare(op: u64, operation: Operation, body: &[u8]) -> Message<PrepareHeader>
     }
     buffer.as_mut_slice()[PREPARE_HEADER_SIZE..].copy_from_slice(body);
     Message::try_from(buffer).expect("prepare")
+}
+
+#[test]
+fn given_producer_history_when_reporting_a_frozen_copy_should_name_it_after_snapshot_restore() {
+    let (mut inner, op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    seal(&mut inner, 2, export, op + 1);
+    let operation = inner.cluster.migration.operation(export).expect("export");
+    let (key, group) = operation
+        .export()
+        .expect("record")
+        .groups
+        .last_key_value()
+        .expect("group");
+    let key = *key;
+    let member = group.participants[2];
+    let disk = u128::from(member.disk);
+    let producer = |disk| ReportClusterTransitionRequest::MigrationProducerState {
+        operation_id: export,
+        namespace: key.namespace,
+        incarnation: key.incarnation,
+        configuration_epoch: key.configuration_epoch,
+        node: member.slot,
+        disk,
+    };
+    assert_eq!(
+        report(&mut inner, producer(0xdead), op + 2).code,
+        u32::from(ReportClusterTransitionResult::TransitionMismatch)
+    );
+    assert_eq!(report(&mut inner, producer(disk), op + 3).code, 0);
+    assert_eq!(report(&mut inner, producer(disk), op + 4).code, 0);
+    assert_eq!(inner.cluster.revision, op + 3);
+    assert!(inner.cluster.validate().is_ok());
+    let streams: Streams = inner.clone().into();
+    let snapshot = IggySnapshot::create(&streams, op + 4, 0).expect("snapshot");
+    let decoded = MetadataSnapshot::decode(&snapshot.encode().expect("encode")).expect("decode");
+    assert_eq!(decoded.version, MIGRATION_SNAPSHOT_FORMAT_VERSION);
+    let state = decoded.streams.expect("streams").cluster.migration;
+    let status = WireMigrationStatus::from(state.operation(export).expect("restored export"));
+    assert_eq!(status.receipts_present, 0);
+    assert_eq!(
+        status.blocker,
+        Some(WireMigrationBlocker {
+            reason: WireMigrationBlockerReason::ProducerState,
+            namespace: key.namespace,
+            incarnation: key.incarnation,
+            configuration_epoch: key.configuration_epoch,
+            node_id: member.slot,
+            disk,
+        })
+    );
+    let client = ClusterMigrationStatus::try_from(status).expect("SDK status");
+    assert_eq!(
+        client.blocker.expect("client blocker").reason,
+        ClusterMigrationBlockerReason::ProducerState
+    );
+    inner.cluster.migration = state;
+    let receipt = sealed(export, key, member.slot, disk, 9);
+    assert_eq!(report(&mut inner, receipt, op + 5).code, 0);
+    assert_eq!(report(&mut inner, producer(disk), op + 6).code, 0);
+    let status =
+        WireMigrationStatus::from(inner.cluster.migration.operation(export).expect("export"));
+    assert_eq!(status.receipts_present, 1);
+    assert_eq!(
+        status.blocker.expect("another copy").reason,
+        WireMigrationBlockerReason::Seal
+    );
+}
+
+#[test]
+fn given_frozen_groups_before_producer_reports_when_restoring_should_default_to_no_blockers() {
+    let (mut inner, op) = activated();
+    let export = begin(&mut inner, 1, 1, op);
+    let (_, group) = first_group(&inner, export);
+    let bytes = rmp_serde::to_vec(&(
+        &group.participants,
+        group.seal,
+        group.sealed_slots,
+        group.unsealed_op,
+    ))
+    .expect("encode");
+    assert_eq!(
+        rmp_serde::from_slice::<FrozenGroup>(&bytes).expect("earlier group"),
+        group
+    );
+    let mut inconsistent = group;
+    inconsistent.producer_slots = 1 << 31;
+    assert!(!inconsistent.is_valid());
 }

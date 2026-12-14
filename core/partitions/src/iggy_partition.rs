@@ -192,6 +192,7 @@ where
     /// Whether a link feeds this partition's log with the batches of another
     /// cluster, see [`Self::set_linked`].
     pub(crate) linked: bool,
+    pub(crate) migration_import: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.

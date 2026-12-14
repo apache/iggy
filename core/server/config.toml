@@ -739,7 +739,7 @@ secret = ""
 [cluster.migration]
 # Path to a file containing 64 hexadecimal characters (32 bytes).
 # Each node reads its own key once at boot. An empty path disables attestation.
-attestation_key = ""
+attestation_key_file = ""
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]

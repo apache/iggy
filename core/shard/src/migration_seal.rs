@@ -50,6 +50,10 @@ enum SealStep {
         node: u8,
         target: MigrationSealTarget,
     },
+    ProducerState {
+        node: u8,
+        target: MigrationSealTarget,
+    },
     Unseal {
         node: u8,
         target: MigrationSealTarget,
@@ -129,13 +133,21 @@ where
                     };
                     if sealing {
                         let node = member.slot;
-                        (group.sealed_slots & (1 << node) == 0).then_some(
-                            if operation.import().is_some() {
-                                SealStep::Fence { node, target }
-                            } else {
-                                SealStep::Seal { node, target }
-                            },
-                        )
+                        let bit = 1 << node;
+                        if group.sealed_slots & bit != 0 {
+                            return None;
+                        }
+                        if operation.import().is_some() {
+                            Some(SealStep::Fence { node, target })
+                        } else if partitions
+                            .get_by_ns(&namespace)
+                            .is_some_and(|copy| copy.migration_has_producers(target))
+                        {
+                            (group.producer_slots & bit == 0)
+                                .then_some(SealStep::ProducerState { node, target })
+                        } else {
+                            Some(SealStep::Seal { node, target })
+                        }
                     } else {
                         group.unsealed_op.is_none().then_some(SealStep::Unseal {
                             node: member.slot,
@@ -151,6 +163,9 @@ where
                 SealStep::Seal { node, target } => {
                     self.migration_seal_partition(node, disk, target).await;
                 }
+                SealStep::ProducerState { node, target } => {
+                    self.report_producer_state(node, disk, target);
+                }
                 SealStep::Fence { node, target } => {
                     self.report_import_fence(node, disk, target);
                 }
@@ -159,6 +174,24 @@ where
                 }
             }
         }
+    }
+
+    fn report_producer_state(
+        &self,
+        node: u8,
+        disk: iggy_common::StorageIncarnation,
+        target: MigrationSealTarget,
+    ) {
+        self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+            ReportClusterTransitionRequest::MigrationProducerState {
+                operation_id: target.operation_id,
+                namespace: target.namespace,
+                incarnation: target.incarnation,
+                configuration_epoch: target.configuration_epoch,
+                node,
+                disk: disk.into(),
+            },
+        ));
     }
 
     fn report_import_fence(

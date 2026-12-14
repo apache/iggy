@@ -51,6 +51,7 @@ use partitions::{
     read_revision_record,
 };
 use partitions::{PartitionRecoveryError, SegmentInspectionError};
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
 use std::fmt;
 use std::io;
@@ -156,7 +157,7 @@ struct WalFacts {
 struct OwnedCopy {
     namespace: IggyNamespace,
     metadata: Partition,
-    runtime: TopicRuntimeOptions,
+    runtime: PartitionRuntimeOptions,
     linked: bool,
     movement: Option<MoveRecord>,
 }
@@ -293,7 +294,7 @@ impl Preflight<'_> {
             Located::Present(located) => located,
         };
         let state = self.superblock(&located.effective, copy, placement).await?;
-        if initialized && keeps_chain(copy.runtime) {
+        if initialized && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
                 .entries(&self.partition_directory(copy.namespace))
@@ -480,6 +481,7 @@ impl Preflight<'_> {
             located.storage.clone(),
             self.config.partition.wal_bytes_max.as_bytes_u64(),
             runtime
+                .topic
                 .preallocate_segments
                 .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
         )
@@ -558,6 +560,7 @@ impl Preflight<'_> {
         let OwnedCopy {
             namespace, runtime, ..
         } = copy;
+        let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
         let files = if runtime.keeps_long_term_log() {
             SegmentFiles::EitherShape
@@ -966,7 +969,7 @@ mod tests {
         let mut copy = OwnedCopy {
             namespace,
             metadata: Partition::new(0, namespace.inner(), IggyTimestamp::from(1), 4, 0),
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
         };
@@ -1058,7 +1061,7 @@ mod tests {
         let copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
         };
@@ -1120,7 +1123,8 @@ mod tests {
             runtime: TopicRuntimeOptions {
                 tiered_storage: true,
                 ..TopicRuntimeOptions::default()
-            },
+            }
+            .into(),
             linked: false,
             movement: None,
         };
@@ -1210,7 +1214,7 @@ mod tests {
         let mut copy = OwnedCopy {
             namespace,
             metadata,
-            runtime: TopicRuntimeOptions::default(),
+            runtime: TopicRuntimeOptions::default().into(),
             linked: false,
             movement: None,
         };

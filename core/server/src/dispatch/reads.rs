@@ -37,7 +37,7 @@ use crate::dispatch::failure::{
     send_non_replicated_deny,
 };
 use crate::dispatch::fetch::fetch_messages;
-use crate::dispatch::import::{import_read_refusal, serve_import_partition};
+use crate::dispatch::import::{ReadEffect, serve_import_partition};
 use crate::dispatch::metadata_changes::metadata_changes_reply;
 use crate::dispatch::migration::attest_migration_on_owner;
 use crate::dispatch::partition::{
@@ -471,10 +471,6 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             IggyError::TransientNotAccepted.as_code(),
         )
         .await;
-        return;
-    }
-    if let Some(error) = import_read_refusal(shard, code, user_id) {
-        send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
         return;
     }
     let read = ClientRead {
@@ -1403,6 +1399,7 @@ where
             &wire.stream_id,
             &wire.topic_id,
             acting_user_id,
+            ReadEffect::Route,
             |permissioner, user_id, stream_id, topic_id| {
                 permissioner
                     .append_messages(user_id, stream_id, topic_id)

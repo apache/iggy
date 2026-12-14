@@ -42,9 +42,9 @@ use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CO
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_common::wire_conversions::resource_options_from_wire;
 use iggy_common::{
-    Durability, HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions,
-    TopicRuntimeOptions, stream_wrap_set,
+    Durability, HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions, stream_wrap_set,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::{IggyNamespace, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -126,14 +126,14 @@ impl StreamsInner {
     /// exists, so a replica that builds the partition before it applies the
     /// open and one that builds it after decide the same.
     #[must_use]
-    pub fn partition_runtime(&self, topic: &Topic) -> TopicRuntimeOptions {
-        TopicRuntimeOptions {
+    pub fn partition_runtime(&self, topic: &Topic) -> PartitionRuntimeOptions {
+        PartitionRuntimeOptions {
             migration_import: self
                 .cluster
                 .migration
                 .operations()
                 .any(|operation| created_during_import(operation, topic.created_op)),
-            ..topic.resolved.runtime
+            topic: topic.resolved.runtime,
         }
     }
 
@@ -200,6 +200,7 @@ impl ClusterState {
                         participants,
                         seal: None,
                         sealed_slots: 0,
+                        producer_slots: 0,
                         unsealed_op: None,
                     };
                     if groups.insert(key, group).is_some() {

@@ -74,10 +74,10 @@ pub enum AttestationKeyError {
 /// # Errors
 /// The file cannot be read or does not hold 64 hex characters.
 pub fn init_attestation_key(config: &ClusterMigrationConfig) -> Result<(), AttestationKeyError> {
-    if config.attestation_key.is_empty() {
+    if config.attestation_key_file.is_empty() {
         return Ok(());
     }
-    let text = std::fs::read_to_string(&config.attestation_key)
+    let text = std::fs::read_to_string(&config.attestation_key_file)
         .map_err(|source| AttestationKeyError::Read { source })?;
     let key = parse_key(text.trim()).ok_or(AttestationKeyError::Format)?;
     // A later call keeps the key that the first one set.
@@ -199,6 +199,7 @@ where
             | MigrationError::StaleGeneration
             | MigrationError::OutOfOrder
             | MigrationError::Decided
+            | MigrationError::InvalidSignature
             | MigrationError::ReceiptMismatch => IggyError::ClusterOperationActive,
         })
 }
@@ -271,11 +272,11 @@ where
 {
     shard.plane.metadata().mux_stm.streams().read(|state| {
         let migration = &state.cluster.migration;
-        (migration.refuses(operation)
-            || (migration.exporting()
-                && operation == Operation::SendMessages
-                && carries_producer(body)))
-        .then(|| migration.refusal())
+        if migration.refuses(operation) {
+            return Some(migration.refusal());
+        }
+        (operation == Operation::SendMessages && migration.exporting() && carries_producer(body))
+            .then_some(IggyError::ClusterMigrationProducerState)
     })
 }
 

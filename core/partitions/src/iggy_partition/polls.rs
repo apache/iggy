@@ -399,7 +399,7 @@ where
             return Err(request);
         }
         self.consensus.with_pipeline_mut(|pipeline| {
-            let Some(queued) = pipeline.last_request_mut(|queued| {
+            let Some(mut queued) = pipeline.last_request_mut(|queued| {
                 Self::parse_consumer_offset_request(
                     queued.message.header().operation,
                     &queued.message,

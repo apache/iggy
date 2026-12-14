@@ -61,6 +61,7 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
             .expect_err("a frozen catalog refuses a new stream"),
         IggyError::ClusterOperationActive
     );
+    assert_producer_refused(&client, &stream, &topic).await;
     send(&client, &stream, &topic, 0, 8..10).await;
 
     seal(&client, first).await;
@@ -138,6 +139,18 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
     );
 }
 
+async fn assert_producer_refused(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
+    let producer = BatchProducer::new(7000, 2, 0).expect("producer");
+    let mut batch = vec![IggyMessage::from_str("producer during capture").expect("message")];
+    let rejected = client
+        .send_producer_messages(stream, topic, 0, producer, &mut batch)
+        .await;
+    assert_eq!(
+        rejected.expect_err("capture refuses producer history"),
+        IggyError::ClusterMigrationProducerState
+    );
+}
+
 async fn migration_cluster(key_path: &str) -> TestHarness {
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
@@ -148,7 +161,7 @@ async fn migration_cluster(key_path: &str) -> TestHarness {
             "migration-source-test-secret-0123456789abcdef".to_owned(),
         ),
         (
-            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY".to_owned(),
+            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE".to_owned(),
             key_path.to_owned(),
         ),
     ]);

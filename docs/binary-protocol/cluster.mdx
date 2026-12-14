@@ -426,6 +426,8 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.5 and the protocol-only 0.10.1-edge.6 build use revision 17.
 
+Server 0.10.1-edge.6 with migration support uses revision 18. Check the build identity before selecting a restart path.
+
 No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 17 uses the formats below.
 
 | Kind | Artifact | Current format |

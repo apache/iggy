@@ -303,9 +303,9 @@ async fn given_a_partition_without_an_import_when_the_import_stores_an_offset_sh
 }
 
 fn import_partition<B: MessageBus>(mut partition: IggyPartition<B>) -> IggyPartition<B> {
-    partition.set_runtime_options(TopicRuntimeOptions {
+    partition.set_runtime_options(server_common::PartitionRuntimeOptions {
         migration_import: true,
-        ..partition.runtime_options()
+        topic: partition.runtime_options(),
     });
     partition
 }

@@ -79,7 +79,11 @@ fn given_queued_commands_when_the_queue_changes_should_count_only_pending_comman
     *pipeline
         .last_request_mut(|_| true)
         .expect("one parked request") = command(7);
+    assert_eq!(pipeline.queued_commands.get(), Some(1));
     assert!(pipeline.has_queued_commands());
+    *pipeline.last_request_mut(|_| true).expect("one command") =
+        RequestEntry::new(make_request(8, 1));
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
     pipeline.clear();
     assert!(!pipeline.has_queued_commands());
 }
@@ -499,11 +503,13 @@ fn given_two_queued_requests_of_one_client_when_updating_should_reach_the_newest
             .push_request(RequestEntry::new(make_request(client, request)))
             .expect("room in the request queue");
     }
-    let newest = pipeline
+    let mut newest = pipeline
         .last_request_mut(|entry| entry.message.header().client == 1)
         .expect("client 1 queued requests");
     assert_eq!(newest.message.header().request, 2);
     newest.received_at = STAMP;
+    drop(newest);
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
 
     let stamps: Vec<u64> = pipeline
         .pending_requests()

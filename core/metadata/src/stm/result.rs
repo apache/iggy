@@ -406,6 +406,10 @@ result_enum!(ManageClusterResult {
     ActivationCancellationClosed = 15055,
     StoreAuthorityUnknown = 15056,
     Migrated = 15057,
+    MigrationUnsupportedProfile = 15061,
+    ImportNotEmpty = 15062,
+    MigrationReceiptMismatch = 15063,
+    ImportSignatureInvalid = 15064,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
@@ -854,6 +858,10 @@ mod tests {
             ManageClusterResult::ActivationCancellationClosed,
             ManageClusterResult::StoreAuthorityUnknown,
             ManageClusterResult::Migrated,
+            ManageClusterResult::MigrationUnsupportedProfile,
+            ManageClusterResult::ImportNotEmpty,
+            ManageClusterResult::MigrationReceiptMismatch,
+            ManageClusterResult::ImportSignatureInvalid,
         ]
         .map(u32::from);
         let manage_errors = [
@@ -890,8 +898,23 @@ mod tests {
             IggyError::ClusterActivationCancellationClosed,
             IggyError::ClusterStoreAuthorityUnknown,
             IggyError::ClusterMigrated,
+            IggyError::ClusterMigrationUnsupportedProfile,
+            IggyError::ClusterImportNotEmpty,
+            IggyError::ClusterMigrationReceiptMismatch,
+            IggyError::ClusterImportSignatureInvalid,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
+        for code in manage {
+            assert!(result_code_recognized(Operation::ManageCluster, code));
+            assert!(result_code_recognized(
+                Operation::ManageClusterResolved,
+                code
+            ));
+        }
+    }
+
+    #[test]
+    fn given_bind_cluster_node_results_then_match_iggy_error_codes() {
         let bind = [
             BindClusterNodeResult::Unauthorized,
             BindClusterNodeResult::OperationNotFound,
@@ -904,13 +927,6 @@ mod tests {
             IggyError::ClusterAdmissionRefused,
         ];
         assert_eq!(bind, bind_errors.map(|error| error.as_code()));
-        for code in manage {
-            assert!(result_code_recognized(Operation::ManageCluster, code));
-            assert!(result_code_recognized(
-                Operation::ManageClusterResolved,
-                code
-            ));
-        }
         for code in bind {
             assert!(result_code_recognized(Operation::BindClusterNode, code));
         }
