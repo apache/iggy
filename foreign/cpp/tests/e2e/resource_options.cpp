@@ -283,8 +283,9 @@ class E2E_ResourceOptionsTransport : public E2ETestFixture,
         auto client = GetLoggedInHighLevelClient();
         std::vector<std::string> payloads;
         const auto polled = client.PollMessages(
-            iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::PollingStrategy::Offset(0), 10, false);
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1)), iggy::Identifier::Numeric(stream_id),
+            iggy::Identifier::Numeric(topic_id), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(10).SetCommit(iggy::CommitPolicy::Manual));
         for (const auto &message : polled.Messages()) {
             payloads.emplace_back(message.Payload().begin(), message.Payload().end());
         }

@@ -2271,8 +2271,9 @@ TEST_F(E2E_Client, DeleteSegmentsWithZeroCountIsNoOp) {
     std::optional<iggy::PolledMessages> polled_before_delete;
     ASSERT_NO_THROW({
         polled_before_delete.emplace(client.PollMessages(
-            iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1005)), iggy::PollingStrategy::Offset(0), 1000, false));
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1005)), iggy::Identifier::Numeric(stream_id),
+            iggy::Identifier::Numeric(topic_id), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(1000).SetCommit(iggy::CommitPolicy::Manual)));
     });
 
     ASSERT_NO_THROW(
@@ -2283,8 +2284,9 @@ TEST_F(E2E_Client, DeleteSegmentsWithZeroCountIsNoOp) {
     std::optional<iggy::PolledMessages> polled_after_delete;
     ASSERT_NO_THROW({
         polled_after_delete.emplace(client.PollMessages(
-            iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1006)), iggy::PollingStrategy::Offset(0), 1000, false));
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1006)), iggy::Identifier::Numeric(stream_id),
+            iggy::Identifier::Numeric(topic_id), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(1000).SetCommit(iggy::CommitPolicy::Manual)));
     });
 
     EXPECT_EQ(partition_after_delete.SegmentsCount(), partition_before_delete.SegmentsCount());
@@ -2339,8 +2341,9 @@ TEST_F(E2E_Client, DeleteSegmentsWhenOnlyActiveSegmentRemainsIsNoOp) {
     std::optional<iggy::PolledMessages> polled_before_delete;
     ASSERT_NO_THROW({
         polled_before_delete.emplace(client.PollMessages(
-            iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1007)), iggy::PollingStrategy::Offset(0), 1000, false));
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1007)), iggy::Identifier::Numeric(stream_id),
+            iggy::Identifier::Numeric(topic_id), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(1000).SetCommit(iggy::CommitPolicy::Manual)));
     });
 
     ASSERT_NO_THROW(
@@ -2351,8 +2354,9 @@ TEST_F(E2E_Client, DeleteSegmentsWhenOnlyActiveSegmentRemainsIsNoOp) {
     std::optional<iggy::PolledMessages> polled_after_delete;
     ASSERT_NO_THROW({
         polled_after_delete.emplace(client.PollMessages(
-            iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id), 0,
-            iggy::Consumer::Single(iggy::Identifier::Numeric(1008)), iggy::PollingStrategy::Offset(0), 1000, false));
+            iggy::Consumer::Single(iggy::Identifier::Numeric(1008)), iggy::Identifier::Numeric(stream_id),
+            iggy::Identifier::Numeric(topic_id), 0, iggy::PollingStrategy::Offset(0),
+            iggy::PollOptions().SetCount(1000).SetCommit(iggy::CommitPolicy::Manual)));
     });
 
     EXPECT_EQ(partition_after_delete.SegmentsCount(), partition_before_delete.SegmentsCount());
