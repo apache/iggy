@@ -22,7 +22,7 @@ use iggy_binary_protocol::consensus::{Operation, PrepareHeader};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterResolvedRequest, ReportClusterTransitionRequest, WireClusterAction,
-    WirePlacementStep,
+    WireImportStep, WirePlacementStep,
 };
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
@@ -274,6 +274,22 @@ impl UnprovenAssignments {
     }
 
     fn management(&mut self, op: u64, action: &WireClusterAction) {
+        if let WireClusterAction::ImportCatalog(catalog) = action
+            && let WireImportStep::Topic(topic) = &catalog.step
+        {
+            let WireIdentifier::Numeric(stream) = topic.request.stream_id else {
+                self.unresolved.push(op);
+                return;
+            };
+            self.created(
+                op,
+                Scope::Fixed {
+                    stream: stream as usize,
+                    topic: topic.topic_id as usize,
+                },
+                &topic.partitions,
+            );
+        }
         if let WireClusterAction::MovePartition(movement) = action
             && movement.target_nodes.contains(&self.node)
             && let Some(namespace) = IggyNamespace::try_new(
@@ -308,6 +324,45 @@ impl UnprovenAssignments {
 mod tests {
     use super::*;
     use crate::stm::stream::Streams;
+    use iggy_binary_protocol::requests::cluster::{WireImportCatalog, WireImportTopic};
+    use iggy_binary_protocol::requests::topics::CreateTopicRequest;
+    use iggy_binary_protocol::{WireName, WireOptions};
+    #[test]
+    fn given_an_unproven_import_topic_when_inspecting_should_keep_its_explicit_namespace() {
+        let mut hints = UnprovenAssignments::default();
+        hints.management(
+            9,
+            &WireClusterAction::ImportCatalog(WireImportCatalog {
+                operation_id: 1,
+                generation: 2,
+                step: WireImportStep::Topic(WireImportTopic {
+                    topic_id: 17,
+                    created_at_us: 1,
+                    request: CreateTopicRequest {
+                        stream_id: WireIdentifier::numeric(8),
+                        partitions_count: 1,
+                        name: WireName::new("prepared").unwrap(),
+                        options: WireOptions::empty(),
+                    },
+                    derived_options: WireOptions::empty(),
+                    partitions: vec![CreatedPartitionAssignment {
+                        partition_id: 0,
+                        consensus_group_id: 700,
+                        initial_view: 0,
+                        members: vec![0, 1, 2],
+                    }],
+                }),
+            }),
+        );
+        let streams = Streams::default();
+        let (namespaces, unresolved) = streams.read(|inner| hints.local(inner));
+        assert_eq!(
+            namespaces,
+            BTreeMap::from([(IggyNamespace::new(8, 17, 0), 9)])
+        );
+        assert_eq!(unresolved, Vec::<u64>::new());
+    }
+
     #[test]
     fn given_assigned_creates_when_resolving_hints_should_use_committed_slots_and_relative_offsets()
     {

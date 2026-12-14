@@ -179,7 +179,7 @@ pub fn prepared_data_end(
         ) {
             let batch = decode_prepare_batch(prepare.as_slice()).map_err(refusal)?;
             if (batch.placement.is_some() && !runtime.keeps_long_term_log())
-                || batch.linked.is_some() != linked
+                || (!runtime.migration_import && batch.linked.is_some() != linked)
             {
                 return Err(refusal(IggyError::CannotAppendMessage));
             }
