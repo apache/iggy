@@ -28,7 +28,7 @@ use super::ipc_link::{
 use iggy::prelude::*;
 use integration::harness::handle::common::SIGTERM_TIMEOUT;
 use integration::harness::{
-    ClientConfig, ClientHandle, ServerHandle, TestBinary, TestHarness, create_user, login_user,
+    ClientConfig, ClientHandle, ServerHandle, TestBinary, create_user, login_user,
 };
 use integration::iggy_harness;
 use std::collections::{BTreeSet, HashMap};
@@ -59,10 +59,6 @@ const DISCONNECTED_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PARKED_STREAM_NAME: &str = "ipc-lifecycle";
 const PARKED_TOPIC_NAME: &str = "ipc-lifecycle";
 const USERNAME: &str = "link-user";
-/// The log of this test. The clients of the test run in this process and
-/// log there.
-const CLIENT_LOG_FILE: &str = "test_stdout.log";
-const LINK_READY: &str = "The shared memory link to replica 0 is ready.";
 const DEAD_PROCESSES_CLEANED: &str = "removed the shared memory objects of dead processes";
 /// The server writes its log on another thread, so a line can reach the
 /// file a moment after the boot.
@@ -249,11 +245,7 @@ async fn given_a_client_on_the_link_when_it_signs_in_as_another_user_should_keep
         moves_to_the_link(tcp).await,
         "the client did not move to the link within {MOVE_TIMEOUT:?}"
     );
-    assert_eq!(
-        client_log_count(harness, LINK_READY),
-        1,
-        "the client did not log exactly one link before the sign-in"
-    );
+    let starts = tcp.tcp_link_starts();
 
     create_user(&*client, USERNAME).await;
     let identity = login_user(&*client, USERNAME).await;
@@ -265,10 +257,9 @@ async fn given_a_client_on_the_link_when_it_signs_in_as_another_user_should_keep
         "the client is not signed in as {USERNAME}"
     );
     assert!(tcp.uses_ipc(), "the sign-in moved the client back to TCP");
-    // A new link could come up before the check above, so count the links.
     assert_eq!(
-        client_log_count(harness, LINK_READY),
-        1,
+        tcp.tcp_link_starts(),
+        starts,
         "the sign-in replaced the link"
     );
     client.shutdown().await.unwrap();
@@ -297,7 +288,7 @@ async fn given_a_client_on_the_link_when_both_stop_should_leave_no_file_of_the_s
 
 /// Each process with the link removes the files of dead processes too.
 /// So this test has no client, and nextest runs it alone.
-#[iggy_harness(serial, cluster_nodes = 1)]
+#[iggy_harness(serial, cluster_nodes = 1, server(logging.level = "info"))]
 async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_left(
     harness: &mut TestHarness,
 ) {
@@ -343,6 +334,7 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
     serial,
     cluster_nodes = 1,
     server(
+        logging.level = "info",
         sharding.cpu_allocation = "0..3",
         cluster.coordinator.skip_shard_zero_for_clients = true
     )
@@ -392,6 +384,7 @@ async fn given_clients_on_two_shards_when_they_move_should_put_each_link_on_the_
     serial,
     cluster_nodes = 1,
     server(
+        logging.level = "info",
         sharding.cpu_allocation = "0..2",
         cluster.coordinator.skip_shard_zero_for_clients = true
     )
@@ -494,13 +487,6 @@ async fn empty_topic(client: &ClientWrapper) -> (Identifier, Identifier) {
         .await
         .unwrap();
     (stream, Identifier::named(PARKED_TOPIC_NAME).unwrap())
-}
-
-fn client_log_count(harness: &TestHarness, line: &str) -> usize {
-    fs::read_to_string(harness.test_dir().join(CLIENT_LOG_FILE))
-        .unwrap_or_default()
-        .matches(line)
-        .count()
 }
 
 /// A process with one client on the link. The drop kills it with SIGKILL

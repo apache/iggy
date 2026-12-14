@@ -44,7 +44,7 @@ const IPC_TRANSPORT: &str = "IPC";
 /// The log line of a server for each client that it moves to the link.
 const ACCEPTED_LOG: &str = "shared memory client accepted";
 
-#[iggy_harness(serial, cluster_nodes = [1, 3])]
+#[iggy_harness(serial, cluster_nodes = [1, 3], server(logging.level = "info"))]
 async fn given_a_server_with_the_link_when_the_client_asks_for_it_should_send_and_poll_over_it(
     harness: &TestHarness,
 ) {
@@ -124,7 +124,7 @@ async fn given_a_client_on_the_link_when_reading_client_details_should_report_th
 
 /// A client next to a backup asks that backup for the key, so a backup must
 /// answer with its own key, as the primary does.
-#[iggy_harness(serial, cluster_nodes = 3)]
+#[iggy_harness(serial, cluster_nodes = 3, server(logging.level = "info"))]
 async fn given_a_cluster_when_a_client_asks_each_replica_for_the_key_should_get_the_key_of_that_replica(
     harness: &TestHarness,
 ) {

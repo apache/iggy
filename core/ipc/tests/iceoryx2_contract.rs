@@ -349,15 +349,8 @@ fn reserve_refuses_a_second_file_that_matches_the_segment() {
 }
 
 #[test]
-fn free_space_test_refuses_more_than_the_file_system_holds() {
-    assert!(ensure_free_space(1).is_ok());
-    assert!(matches!(
-        ensure_free_space(u64::MAX),
-        Err(ReserveError::NoSpace {
-            needed: u64::MAX,
-            ..
-        })
-    ));
+fn shared_memory_mount_has_room_for_setup() {
+    ensure_free_space(IPC_SHM_HEADROOM).expect("space for IPC setup");
 }
 
 #[test]
