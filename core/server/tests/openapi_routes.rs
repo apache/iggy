@@ -24,7 +24,10 @@
 //! given as a `const` (for example `PING_PATH`) is resolved from its
 //! definition in the same file. The resulting (path, method) pairs must equal
 //! the operations in `openapi.json`, and each operation's `operationId` must
-//! name the handler registered for it.
+//! name the handler registered for it. A generic handler such as
+//! `manage_cluster_with::<MoveClusterPartition>` is named by its function and
+//! its type argument, `manage_cluster_with_move_cluster_partition`, so each
+//! specialization has its own `operationId`.
 //!
 //! Three surfaces are left out of the comparison:
 //! - The metrics scrape route. It is mounted at the configurable
@@ -36,6 +39,15 @@
 //! - The web UI routes under `/ui`. `merge_web_ui` merges them from
 //!   `src/http/web.rs`, which this test does not parse, and the document does
 //!   not describe them.
+
+#![expect(
+    clippy::panic,
+    clippy::expect_used,
+    clippy::wildcard_enum_match_arm,
+    unused_results,
+    reason = "test code stops at the first broken assumption, matches only the token trees that \
+              it parses and discards the results that it does not assert on"
+)]
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -269,15 +281,7 @@ fn method_router(tokens: &[TokenTree]) -> Vec<(String, String)> {
             "unsupported method router call `{method}` in `{}`",
             tokens_to_string(tokens)
         );
-        let handler = group
-            .stream()
-            .into_iter()
-            .filter_map(|tree| match tree {
-                TokenTree::Ident(ident) => Some(ident.to_string()),
-                _ => None,
-            })
-            .last()
-            .unwrap_or_else(|| panic!("`{method}(...)` has no handler"));
+        let handler = handler_operation_id(group.stream());
         methods.push((method, handler));
 
         index += 2;
@@ -287,6 +291,84 @@ fn method_router(tokens: &[TokenTree]) -> Vec<(String, String)> {
             Some(_) => panic!("unsupported method router `{}`", tokens_to_string(tokens)),
         }
     }
+}
+
+/// The `operationId` of a handler path: the function's name, the last segment
+/// before any turbofish. A generic handler adds `_` and the snake case name of
+/// its one type argument, so `manage_cluster_with::<MoveClusterPartition>`
+/// gives `manage_cluster_with_move_cluster_partition`, and a change to either
+/// the function or the type argument fails the comparison.
+fn handler_operation_id(tokens: TokenStream) -> String {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_punct = |tree: &TokenTree, wanted: char| matches!(tree, TokenTree::Punct(punct) if punct.as_char() == wanted);
+    let (path, arguments) = trees
+        .iter()
+        .position(|tree| is_punct(tree, '<'))
+        .map_or((&trees[..], None), |open| {
+            (&trees[..open], Some(&trees[open + 1..]))
+        });
+    let function =
+        last_ident(path).unwrap_or_else(|| panic!("no handler in `{}`", tokens_to_string(&trees)));
+    let Some(arguments) = arguments else {
+        return function;
+    };
+    let Some((close, argument)) = arguments.split_last() else {
+        panic!("unclosed type arguments in `{}`", tokens_to_string(&trees));
+    };
+    assert!(
+        is_punct(close, '>')
+            && !argument
+                .iter()
+                .any(|tree| is_punct(tree, ',') || is_punct(tree, '<')),
+        "handler `{}` must take exactly one type argument that is not itself generic",
+        tokens_to_string(&trees)
+    );
+    let type_name = last_ident(argument)
+        .unwrap_or_else(|| panic!("no type argument in `{}`", tokens_to_string(&trees)));
+    format!("{function}_{}", snake_case(&type_name))
+}
+
+fn last_ident(tokens: &[TokenTree]) -> Option<String> {
+    tokens.iter().rev().find_map(|tree| {
+        let TokenTree::Ident(ident) = tree else {
+            return None;
+        };
+        Some(ident.to_string())
+    })
+}
+
+fn snake_case(name: &str) -> String {
+    let mut snake = String::with_capacity(name.len() + 4);
+    for (index, letter) in name.chars().enumerate() {
+        if letter.is_ascii_uppercase() {
+            if index > 0 {
+                snake.push('_');
+            }
+            snake.push(letter.to_ascii_lowercase());
+        } else {
+            snake.push(letter);
+        }
+    }
+    snake
+}
+
+#[test]
+fn handler_operation_id_names_the_function_and_its_type_argument() {
+    let id = |source: &str| handler_operation_id(source.parse().expect("valid tokens"));
+    assert_eq!(id("get_streams"), "get_streams");
+    assert_eq!(id("handlers::get_metrics"), "get_metrics");
+    assert_eq!(
+        id("manage_cluster_with::<MoveClusterPartition>"),
+        "manage_cluster_with_move_cluster_partition"
+    );
+    assert_eq!(
+        id("manage_cluster_with::<iggy_common::MoveClusterPartition>"),
+        "manage_cluster_with_move_cluster_partition"
+    );
+    assert_ne!(
+        id("manage_cluster::<MoveClusterPartition>"),
+        id("manage_cluster_with::<MoveClusterPartition>")
+    );
 }
 
 fn split_top_level_commas(tokens: TokenStream) -> Vec<Vec<TokenTree>> {
