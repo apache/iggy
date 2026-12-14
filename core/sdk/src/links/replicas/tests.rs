@@ -1122,8 +1122,7 @@ async fn given_connection_info_when_slots_change_should_name_the_metadata_primar
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_cluster_that_shrinks_when_only_a_non_seed_voter_remains_should_keep_its_link()
-{
+async fn given_a_cluster_that_shrinks_when_only_a_non_seed_voter_remains_should_keep_its_link() {
     let cluster = FakeCluster::new(2);
     let links = connected(&cluster, 2).await;
     let survivor = links.link(Target::Replica(1)).unwrap();

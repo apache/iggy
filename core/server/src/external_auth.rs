@@ -463,8 +463,8 @@ mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, create_reader_request, prepare_message};
     use iggy_binary_protocol::{Operation, WireEncode};
-    use message_bus::transports::tls::install_default_crypto_provider;
     use message_bus::installer::conn_info::ClientTransportKind;
+    use message_bus::transports::tls::install_default_crypto_provider;
     use metadata::impls::metadata::StreamsFrontend as _;
     use metadata::stm::StateMachine as _;
 
