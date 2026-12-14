@@ -426,10 +426,13 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Returns one page of the nodes in node ID order, with what the answering node observed of them. Only the metadata primary holds fresh evidence of the other nodes, so ask with `consistency=linearizable` when that matters.",
+        "description": "Requires root or the global `manage_servers` permission. Returns one page of the nodes in node ID order, or in reverse with `descending=true`, with what the answering node observed of them. Only the metadata primary holds fresh evidence of the other nodes, so ask with `consistency=linearizable` when that matters.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
+          },
+          {
+            "$ref": "#/components/parameters/PageDescending"
           },
           {
             "$ref": "#/components/parameters/PageLimit"
@@ -509,22 +512,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -588,22 +576,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation, with one page of its partition group progress.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterOperation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterOperation"
           },
           "307": {
             "$ref": "#/components/responses/TemporaryRedirect"
@@ -661,22 +634,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation, with one page of its partition group progress.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterOperation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterOperation"
           },
           "307": {
             "$ref": "#/components/responses/TemporaryRedirect"
@@ -734,22 +692,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation, with one page of its partition group progress.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterOperation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterOperation"
           },
           "307": {
             "$ref": "#/components/responses/TemporaryRedirect"
@@ -808,22 +751,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -886,22 +814,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -964,22 +877,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1042,22 +940,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1120,22 +1003,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1198,22 +1066,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1276,22 +1129,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1354,22 +1192,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1432,22 +1255,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
-            "headers": {
-              "Iggy-View": {
-                "$ref": "#/components/headers/IggyView"
-              },
-              "Iggy-Applied-Op": {
-                "$ref": "#/components/headers/IggyAppliedOp"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ClusterMutation"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ClusterMutation"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -4946,6 +4754,9 @@
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
+          "424": {
+            "$ref": "#/components/responses/FailedDependency"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -5276,7 +5087,7 @@
         "name": "name",
         "in": "query",
         "required": false,
-        "description": "Only entities with this name, 1 to 255 bytes.",
+        "description": "Only entities whose name contains this text, case-sensitive, 1 to 255 bytes.",
         "schema": {
           "type": "string",
           "minLength": 1,
@@ -5541,6 +5352,42 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "ClusterMutation": {
+        "description": "The operation the request started. A retry of the same request answers with the operation it started before, and `existing` set.",
+        "headers": {
+          "Iggy-View": {
+            "$ref": "#/components/headers/IggyView"
+          },
+          "Iggy-Applied-Op": {
+            "$ref": "#/components/headers/IggyAppliedOp"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ClusterMutation"
+            }
+          }
+        }
+      },
+      "ClusterOperation": {
+        "description": "The operation, with one page of its partition group progress.",
+        "headers": {
+          "Iggy-View": {
+            "$ref": "#/components/headers/IggyView"
+          },
+          "Iggy-Applied-Op": {
+            "$ref": "#/components/headers/IggyAppliedOp"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ClusterOperation"
             }
           }
         }
@@ -7713,19 +7560,11 @@
         "description": "A 128-bit value as exactly 32 hex characters, so that no JSON number reader rounds it. The server writes lowercase."
       },
       "ClusterRequestId": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Hex128"
-          }
-        ],
+        "$ref": "#/components/schemas/Hex128",
         "description": "Identity of one membership change, kept across its retries, reconnects and logins. A retry with it returns the operation the first attempt started. Never all zeros."
       },
       "StorageIncarnation": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Hex128"
-          }
-        ],
+        "$ref": "#/components/schemas/Hex128",
         "description": "Identity of a node's disk. All zeros means no disk is bound."
       },
       "ClusterNodeId": {
@@ -7843,11 +7682,7 @@
         "description": "Who made the observations of a read, in which view, and when.",
         "properties": {
           "observer": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node that made the observations."
           },
           "observer_role": {
@@ -7873,11 +7708,7 @@
             "description": "Configuration epoch of the metadata group as the observer knows it."
           },
           "served_at": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              }
-            ],
+            "$ref": "#/components/schemas/Timestamp",
             "description": "Realtime of the observer, for display only."
           }
         },
@@ -7929,11 +7760,7 @@
         "description": "One node of the cluster.",
         "properties": {
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node's slot."
           },
           "endpoint": {
@@ -7968,11 +7795,7 @@
             "description": "The membership the metadata group committed for the node."
           },
           "storage_incarnation": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/StorageIncarnation"
-              }
-            ],
+            "$ref": "#/components/schemas/StorageIncarnation",
             "description": "The disk bound to the slot, all zeros for a static slot that no disk is bound to yet."
           },
           "observation": {
@@ -7991,7 +7814,7 @@
       },
       "ClusterMemberPage": {
         "type": "object",
-        "description": "One page of the cluster's nodes, in node ID order.",
+        "description": "One page of the cluster's nodes, in node ID order, or in reverse when the query sets `descending`.",
         "properties": {
           "items": {
             "type": "array",
@@ -8001,11 +7824,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -8018,11 +7837,7 @@
         "description": "One page of the cluster's nodes, with who observed them and when.",
         "properties": {
           "cluster_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Hex128"
-              }
-            ],
+            "$ref": "#/components/schemas/Hex128",
             "description": "The domain of the cluster's join grant verifiers."
           },
           "revision": {
@@ -8097,11 +7912,7 @@
         "description": "A node whose partition store check could not complete, which holds the move of its group back.",
         "properties": {
           "node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node that reported the check, a source or a target of the move."
           },
           "reason": {
@@ -8199,11 +8010,7 @@
             "description": "Source-only nodes that released their copy."
           },
           "store_blocker": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterStoreBlocker"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterStoreBlocker",
             "description": "A failed store check that holds the move back. Absent when no check failed or the move ended."
           }
         },
@@ -8270,11 +8077,7 @@
             "description": "Commit op of the partition group on the primary."
           },
           "age": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Microseconds"
-              }
-            ],
+            "$ref": "#/components/schemas/Microseconds",
             "description": "How long ago the observer received the report."
           },
           "stale": {
@@ -8293,11 +8096,7 @@
             "description": "Where the move of the group stands. Null when no move of the group runs and the operation plans none."
           },
           "activation": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterGroupActivation"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterGroupActivation",
             "description": "Barrier progress when the group belongs to the activation inventory. Absent otherwise."
           }
         },
@@ -8323,11 +8122,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -8347,19 +8142,11 @@
                 "const": "removed"
               },
               "node_id": {
-                "allOf": [
-                  {
-                    "$ref": "#/components/schemas/ClusterNodeId"
-                  }
-                ],
+                "$ref": "#/components/schemas/ClusterNodeId",
                 "description": "The node that left."
               },
               "incarnation": {
-                "allOf": [
-                  {
-                    "$ref": "#/components/schemas/StorageIncarnation"
-                  }
-                ],
+                "$ref": "#/components/schemas/StorageIncarnation",
                 "description": "The disk that the removal released."
               },
               "decided_op": {
@@ -8385,11 +8172,7 @@
                 "const": "assessed"
               },
               "node_id": {
-                "allOf": [
-                  {
-                    "$ref": "#/components/schemas/ClusterNodeId"
-                  }
-                ],
+                "$ref": "#/components/schemas/ClusterNodeId",
                 "description": "The node in the maintenance window."
               },
               "safe": {
@@ -8601,11 +8384,7 @@
             "description": "The voters after the change, in ascending order."
           },
           "primary_node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The target voter that leads the target configuration first."
           },
           "staged_nodes": {
@@ -8670,19 +8449,11 @@
             "description": "Configuration epoch captured for the group."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "Slot of the participant whose evidence is missing."
           },
           "storage_incarnation": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/StorageIncarnation"
-              }
-            ],
+            "$ref": "#/components/schemas/StorageIncarnation",
             "description": "Disk bound to that participant when the inventory was frozen."
           }
         },
@@ -8760,11 +8531,7 @@
             "description": "Capacity in bytes left after used and reserved entries."
           },
           "blocker": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterActivationBlocker"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterActivationBlocker",
             "description": "Participant whose readiness or durable barrier crossing is outstanding. Absent when none is."
           }
         },
@@ -8792,11 +8559,7 @@
             "description": "ID of the operation."
           },
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "`request_id` of the request that started the operation."
           },
           "kind": {
@@ -8833,27 +8596,15 @@
             "description": "The membership revision now."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node the operation names: the slot an admission admits, the primary node of a move's target, the evacuated, replaced or maintained node, the lowest node of a redistribution, or the lowest node that joins or leaves the metadata voters."
           },
           "created_at": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              }
-            ],
+            "$ref": "#/components/schemas/Timestamp",
             "description": "Prepare timestamp of the commit that started the operation."
           },
           "expires_at": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              }
-            ],
+            "$ref": "#/components/schemas/Timestamp",
             "description": "The end of an admission's join grant, after which no disk binds. 0 for every other kind."
           },
           "updated_op": {
@@ -8863,11 +8614,7 @@
             "description": "The metadata op of the operation's last change."
           },
           "bound_incarnation": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/StorageIncarnation"
-              }
-            ],
+            "$ref": "#/components/schemas/StorageIncarnation",
             "description": "The disk bound by the operation, all zeros until one is bound."
           },
           "blocker": {
@@ -8918,11 +8665,7 @@
             "description": "Set for a change of the metadata voters."
           },
           "activation": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterActivationStatus"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterActivationStatus",
             "description": "Set for a release activation. Absent otherwise."
           },
           "groups": {
@@ -8964,11 +8707,7 @@
             "description": "The membership revision after the change."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The slot of the operation's node."
           },
           "existing": {
@@ -8988,11 +8727,7 @@
         "description": "Admit a node absent from the static roster. It joins as a nonvoting learner once it presents the grant that `grant_verifier` verifies.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9013,17 +8748,15 @@
             "description": "The slot to admit the node to. Null or absent takes the lowest free slot."
           },
           "endpoint": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeEndpoint"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeEndpoint",
             "description": "Addresses of the joining node. The server requires a literal `ip` other than the unspecified address, and a nonzero `replica` port."
           },
           "rack": {
             "oneOf": [
               {
-                "type": "string"
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
               },
               {
                 "type": "null"
@@ -9037,11 +8770,7 @@
             "description": "The verifier of the join secret, 64 hex characters. The secret itself never leaves the operator's client and the joining node."
           },
           "expires_at": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Timestamp"
-              }
-            ],
+            "$ref": "#/components/schemas/Timestamp",
             "description": "After this time the grant binds no disk."
           }
         },
@@ -9058,11 +8787,7 @@
         "description": "Cancel the operation the path names.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9082,11 +8807,7 @@
         "description": "Move one partition's consensus group to another ordered set of nodes. A partition takes one move at a time.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9118,14 +8839,12 @@
             "items": {
               "$ref": "#/components/schemas/ClusterNodeId"
             },
-            "description": "The nodes that store the partition once the move completes, in member order, as many as it has now. Each needs its disk recorded."
+            "description": "The nodes that store the partition once the move completes, in member order, as many as it has now. Each needs its disk recorded.",
+            "minItems": 1,
+            "maxItems": 32
           },
           "primary_node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The target node that leads the target configuration first."
           }
         },
@@ -9144,11 +8863,7 @@
         "description": "Move every copy off a node, then retire it. A metadata voter leaves the voters last. The operation completes once no group stores the node, and its stop status then reports a durable removal.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9158,11 +8873,7 @@
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node to empty and retire. It needs a recorded disk."
           }
         },
@@ -9177,11 +8888,7 @@
         "description": "Spread copies onto nodes that joined with their disks recorded. Nodes that are not metadata voters yet become voters first.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9196,7 +8903,8 @@
               "$ref": "#/components/schemas/ClusterNodeId"
             },
             "description": "The nodes that receive copies, at least one, in strictly ascending order.",
-            "minItems": 1
+            "minItems": 1,
+            "maxItems": 32
           }
         },
         "required": [
@@ -9210,11 +8918,7 @@
         "description": "Move every copy of a node to a spare node.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9224,19 +8928,11 @@
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node whose copies move and whose disk leaves the cluster."
           },
           "spare_node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "A reserved slot whose new disk was admitted under its own identity and stores nothing yet. It takes each copy in the same member position, and must differ from `node_id`."
           }
         },
@@ -9252,11 +8948,7 @@
         "description": "Open a maintenance window on a node. Its primary duties drain, and the operation's stop status is a live assessment to read again before stopping the node. Cancel the operation to close the window.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9266,11 +8958,7 @@
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "node_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The node to drain, a static roster node or an admitted node with its disk bound."
           }
         },
@@ -9285,11 +8973,7 @@
         "description": "Make bound learners voters of the metadata group. The operation completes once the new metadata configuration confirms.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9304,14 +8988,11 @@
               "$ref": "#/components/schemas/ClusterNodeId"
             },
             "description": "The learners that become voters, at least one and each once, in the order they take member slots after the current voters. Each needs its disk recorded.",
-            "minItems": 1
+            "minItems": 1,
+            "maxItems": 32
           },
           "primary_node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The voter that leads the new configuration."
           }
         },
@@ -9327,11 +9008,7 @@
         "description": "Take one node out of the voters of the metadata group. The node stays a member of the cluster.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9341,19 +9018,11 @@
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "The voter that leaves. It must store no partition copy and hold no duty in the object store."
           },
           "primary_node": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterNodeId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterNodeId",
             "description": "One of the voters that stay, which leads the new configuration first."
           }
         },
@@ -9369,11 +9038,7 @@
         "description": "Move the cluster from its current release level to the next.",
         "properties": {
           "request_id": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ClusterRequestId"
-              }
-            ],
+            "$ref": "#/components/schemas/ClusterRequestId",
             "description": "Identity of the request. Send the same value on every retry of it."
           },
           "expected_revision": {
@@ -9414,11 +9079,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -9438,11 +9099,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -9462,11 +9119,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -9486,11 +9139,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
@@ -9510,11 +9159,7 @@
             "description": "The entries of the page, in the order of the query."
           },
           "next": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PageCursor"
-              }
-            ],
+            "$ref": "#/components/schemas/PageCursor",
             "description": "The cursor of the next page. Absent on the last page."
           }
         },
