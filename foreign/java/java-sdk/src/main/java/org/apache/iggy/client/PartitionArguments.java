@@ -20,6 +20,11 @@
 package org.apache.iggy.client;
 
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.identifier.Identifier;
+import org.apache.iggy.identifier.StreamId;
+import org.apache.iggy.identifier.TopicId;
+
+import java.nio.charset.StandardCharsets;
 
 /** Wire-level validation shared by the transports. */
 public final class PartitionArguments {
@@ -28,12 +33,29 @@ public final class PartitionArguments {
 
     private PartitionArguments() {}
 
+    public static void validateSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        validateName(streamId, "Stream");
+        validateName(topicId, "Topic");
+        validateSegments(partitionId, segmentsCount);
+    }
+
     public static void validateSegments(Long partitionId, Long segmentsCount) {
         if (partitionId == null || partitionId < 0 || partitionId > U32_MAX) {
             throw new IggyInvalidArgumentException("Partition ID must be between 0 and 4294967295");
         }
         if (segmentsCount == null || segmentsCount < 0 || segmentsCount > U32_MAX) {
             throw new IggyInvalidArgumentException("Segments count must be between 0 and 4294967295");
+        }
+    }
+
+    private static void validateName(Identifier identifier, String field) {
+        String name = identifier.getName();
+        if (name == null) {
+            return;
+        }
+        // A lone surrogate is replaced with '?' when encoded, which can name another resource.
+        if (!name.equals(new String(name.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8))) {
+            throw new IggyInvalidArgumentException(field + " name must be valid Unicode");
         }
     }
 }

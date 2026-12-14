@@ -81,7 +81,7 @@ public interface PartitionsClient {
      *
      * <p>The active segment is never deleted. Deletion stops at the lowest offset any consumer or
      * consumer group has committed, so fewer than the requested number of segments may be removed.
-     * Requires authentication and the permission to manage segments.
+     * Requires authentication and the same permission to manage the topic as {@code updateTopic}.
      *
      * @param streamId The stream identifier (numeric ID)
      * @param topicId The topic identifier (numeric ID)
