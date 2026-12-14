@@ -9,13 +9,16 @@ The Swift SDK 0.2.0 provides an async TCP client with optional TLS, resource man
 
 The SDK requires Swift 6.0 or later. Supported platforms are macOS 13, iOS 16, tvOS 16, watchOS 9, visionOS 1 and Linux. The runnable examples require Swift 6.1 or later.
 
-The repository root contains the Swift Package Manager manifest and exports the `Iggy` product. The package dependency below names the 0.10.0 release tag:
+Install [Swift SDK 0.2.0](https://github.com/apache/iggy-swift-sdk/tree/v0.2.0) with Swift Package Manager.
+This version contains the SDK shipped with Iggy server 0.10.0.
 
 ```swift
-.package(url: "https://github.com/apache/iggy.git", revision: "server-0.10.0")
+.package(url: "https://github.com/apache/iggy-swift-sdk.git", exact: "0.2.0")
 ```
 
-Add `.product(name: "Iggy", package: "iggy")` to your target dependencies. Build the server and client from the same release source.
+Add `.product(name: "Iggy", package: "iggy-swift-sdk")` to your target dependencies.
+If you previously used `apache/iggy`, update both the repository URL and the package
+identity, then run `swift package resolve`. The module name stays `Iggy`.
 
 ## Connect and create resources
 

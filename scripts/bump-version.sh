@@ -56,6 +56,7 @@ Components:
   sdk-go               foreign/go/contracts/version.go
   sdk-csharp           foreign/csharp/Iggy_SDK/Iggy_SDK.csproj
   sdk-java             foreign/java/gradle.properties
+  sdk-php              foreign/php/Cargo.toml
   sdk-swift            foreign/swift/Sources/Iggy/Iggy.swift + regenerated golden vectors
   web-ui               core/web_ui/Cargo.toml
 
@@ -85,7 +86,7 @@ EOF
 }
 
 RUST_COMPONENTS="rust-sdk rust-common rust-binary-protocol rust-ipc rust-server rust-cli rust-mcp rust-kafka-gateway rust-bench rust-bench-dashboard-frontend rust-bench-dashboard-server rust-bench-report"
-SDK_COMPONENTS="sdk-python sdk-node sdk-go sdk-csharp sdk-java sdk-swift"
+SDK_COMPONENTS="sdk-python sdk-node sdk-go sdk-csharp sdk-java sdk-php sdk-swift"
 ALL_COMPONENTS="${RUST_COMPONENTS} ${SDK_COMPONENTS} web-ui"
 
 # Returns "file:format" lines per component.
@@ -150,6 +151,9 @@ get_version_files() {
             ;;
         sdk-java)
             echo "foreign/java/gradle.properties:gradle"
+            ;;
+        sdk-php)
+            echo "foreign/php/Cargo.toml:cargo"
             ;;
         sdk-swift)
             echo "${SWIFT_VERSION_FILE}:swift"
@@ -327,7 +331,7 @@ read_current_version() {
 
 # Portable sed -i wrapper (works on both GNU and BSD/macOS sed).
 sedi() {
-    if sed --version 2>/dev/null | grep -q 'GNU'; then
+    if [[ $(sed --version 2>/dev/null) == *GNU* ]]; then
         sed -i "$@"
     else
         sed -i '' "$@"

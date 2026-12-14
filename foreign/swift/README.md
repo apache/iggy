@@ -8,6 +8,10 @@
 
 # Swift SDK for Iggy
 
+[apache/iggy-swift-sdk](https://github.com/apache/iggy-swift-sdk) is a mirror of
+[apache/iggy/foreign/swift](https://github.com/apache/iggy/tree/master/foreign/swift).
+Open issues and pull requests in [apache/iggy](https://github.com/apache/iggy).
+
 Official Swift client SDK for [Apache Iggy](https://iggy.apache.org) message streaming.
 
 The client is a TCP connection with optional TLS that speaks the consensus protocol,
@@ -15,9 +19,9 @@ signs in, keeps the session alive with a heartbeat, reconnects, and follows the 
 leader. It manages streams, topics, partitions, segments, users, personal access tokens,
 and consumer groups, sends and polls messages, stores consumer offsets, produces with a
 batching producer, and consumes with a consumer that tracks and commits its position.
-A runnable producer and consumer live in [`examples/swift`](../../examples/swift), and the
+A runnable producer and consumer live in [`examples/swift`](https://github.com/apache/iggy/tree/master/examples/swift), and the
 conformance corpus that every SDK shares runs against this one through
-[`conformance/agents/swift`](../../conformance/agents/swift).
+[`conformance/agents/swift`](https://github.com/apache/iggy/tree/master/conformance/agents/swift).
 
 Swift supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
@@ -30,7 +34,7 @@ Rust SDK. Unlike the Rust SDK, it keeps no offset store or delete with an unknow
 
 - Swift 6.0 or later (Swift 6 language mode, strict concurrency)
 - macOS 13, iOS 16, tvOS 16, watchOS 9, visionOS 1, or Linux with a Swift 6 toolchain
-- An Iggy server that speaks the consensus protocol (`iggy-server` from this repository)
+- An Iggy server that speaks the consensus protocol (`iggy-server` from `apache/iggy`)
 
 The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 [swift-nio-ssl](https://github.com/apple/swift-nio-ssl),
@@ -39,32 +43,33 @@ The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 
 ## Installation
 
-Swift Package Manager resolves a package from the root of a git repository, so the Iggy repository root carries a `Package.swift` that publishes this SDK. Depend on the Iggy repository itself.
-
-There is no stable Swift release yet. Until there is, pin a development snapshot exactly, replacing `0.1.10-edge.1` with the newest `vX.Y.Z-edge.N` tag:
+Add the SDK to your Swift package and the `Iggy` product to your target.
 
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/apache/iggy.git", exact: "0.1.10-edge.1")
+    .package(url: "https://github.com/apache/iggy-swift-sdk.git", exact: "0.2.0")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy-swift-sdk")])
 ]
 ```
 
-Stable Swift releases use `vX.Y.Z` tags after PMC approval. An `X.Y.Z-edge.N` tag is a development snapshot of unreleased changes, not an Apache release, and a version range never selects one. Once a stable release exists, depend on it with `.upToNextMinor(from: "X.Y.Z")`: while the SDK is 0.x, `from:` would also take the next minor release. A requirement must start at the first stable `v0.1.x` tag, because the repository's `0.0.4` to `0.0.52` tags predate the Swift SDK and have no root manifest.
+If you previously depended on `apache/iggy`, change the URL and the package identity
+from `iggy` to `iggy-swift-sdk`, then run `swift package resolve`. Keep `import Iggy`.
+SwiftPM versions are available only in the SDK mirror.
 
-The first resolve mirror-clones the whole Iggy repository, about 145 MiB with every pull request ref, and checks out its 67 MiB tree for a 0.8 MiB SDK. SwiftPM keeps the clone in its cache, so later resolves fetch only new commits.
+For development, replace `exact: "0.2.0"` with `branch: "main"` or pin an
+[edge snapshot](https://github.com/apache/iggy-swift-sdk/tags) such as `exact: "0.2.1-edge.4"`.
 
-From a checkout of this repository, depend on its root by path. SwiftPM names a path dependency after its directory, so the package is `iggy` for a checkout in `../iggy`:
+For local development in a checkout of `apache/iggy`, SwiftPM names a path dependency after its directory.
 
 ```swift
 dependencies: [
-    .package(path: "../iggy")
+    .package(path: "../iggy/foreign/swift")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "swift")])
 ]
 ```
 
@@ -582,15 +587,18 @@ Three codes tell what happened to a request that did not complete:
 A lost reply followed by session end remains uncertain, including after account
 reactivation or a new login. No resolution reaches a write of a session that ended, so
 a fresh send can duplicate the earlier write. See the server's
-[session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
+[session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
 
 Each node counts the messages in its stream, topic and system stats. After a
 successful send, a node that is not the partition primary shows the new count
 only after the next prepare or commit broadcast. When no other write follows,
 this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
-See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+See [metadata freshness and counters](https://github.com/apache/iggy/blob/master/core/server/README.md#metadata-freshness-and-counters).
 
 ## Testing
+
+Run the development commands below in `apache/iggy`. The server, Rust fixture generator
+dependencies and conformance tests live there. The mirror can run `swift test` from its root.
 
 ```bash
 cd foreign/swift
@@ -643,7 +651,7 @@ scripts/run-conformance-tests.sh swift
 ```
 
 On macOS, the cluster tests also need a loopback alias for the proxy host. See
-[Run the suite](../../conformance/README.md#run-the-suite) for both steps. The examples run with
+[Run the suite](https://github.com/apache/iggy/blob/master/conformance/README.md#run-the-suite) for both steps. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing
@@ -657,22 +665,30 @@ swift format lint --strict --recursive Sources Tests Package.swift
 swift build -Xswiftc -warnings-as-errors
 ```
 
-The same configuration covers the examples and the root manifest, from the repository root:
+To check the examples, run this command from the root of `apache/iggy`.
 
 ```bash
 swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
   examples/swift/getting-started/Sources examples/swift/getting-started/Package.swift
-swift format lint --strict --configuration foreign/swift/.swift-format Package.swift
 ```
 
 ### Releasing
 
-`IggyVersion.sdkVersion` in `Sources/Iggy/Iggy.swift` is the SDK version. Change it only with `scripts/bump-version.sh sdk-swift` from the repository root, which also regenerates the golden vectors that embed it: `--edge` for the next development snapshot, `--patch --edge` for the first snapshot after a stable release, `--strip-edge` for the version that goes to a release vote.
+Run `scripts/bump-version.sh sdk-swift` in `apache/iggy` to update `IggyVersion.sdkVersion`
+and regenerate its golden vectors. Use `--edge` for the next snapshot, `--patch --edge`
+for the first snapshot after a stable release, or `--strip-edge` to prepare a vote.
 
-After a merge to master, CI tags an untagged `X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`.
+The [mirror](https://github.com/apache/iggy-swift-sdk/actions/workflows/mirror.yml)
+checks `master` every 15 minutes. It tags the first SDK snapshot for each new
+`X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`. Later commits with the same version
+advance `main` without moving the tag.
 
-For a stable release, the PMC vote must cover the Swift version and source archive, including the root manifest. The release manager verifies the vote result and publishes the signed source release through Apache's release process. The workflow does not verify the vote automatically. Merging a plain `X.Y.Z` version to master does not publish a stable Swift tag.
+Stable releases require PMC approval of the source archive, including `foreign/swift/Package.swift`.
+The release manager verifies the vote and publishes the signed source release.
+The workflow checks the source and version but cannot verify the vote.
 
-After that, run the Publish workflow on the voted commit with `publish_other=swift` and `create_edge_docker_tag=false`. Run with `dry_run=true` first, then `dry_run=false` and `skip_tag_creation=false` to publish the tag.
-
-The root `Package.swift` declares only the library. Its tools version, platforms, dependencies and `Iggy` target must match this package's manifest, and CI fails when they differ.
+1. Open [Publish](https://github.com/apache/iggy-swift-sdk/actions/workflows/publish.yml)
+   in `apache/iggy-swift-sdk` and select `main`.
+2. Enter the full approved `apache/iggy` commit SHA and version `X.Y.Z` without a `v` prefix.
+3. Run with `dry_run=true` to validate the commit and build the package.
+4. Repeat with the same inputs and `dry_run=false` to create `vX.Y.Z` in the mirror.
