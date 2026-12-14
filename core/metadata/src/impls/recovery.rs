@@ -643,6 +643,10 @@ pub struct RecoveryInspection<M> {
     pub unproven: UnprovenAssignments,
     /// The repair boot would make to a torn final entry, if present.
     pub wal_repair: Option<String>,
+    /// First uncertified journal operation that boot discards.
+    pub truncate_from: Option<u64>,
+    /// Files absent from the trusted snapshot that boot attempts to remove.
+    pub unlisted_segments: Vec<PathBuf>,
 }
 
 /// Apply a stopped replica's committed WAL prefix in memory, writing nothing.
@@ -681,17 +685,18 @@ where
         MetadataRecoveryIdentity::AdmittedLearner(..) => false,
     };
     // Recovery truncates entries of a view this replica never proved.
-    let proven_below = match journal_history(&journal, recovered_state.as_ref(), solo) {
-        HistoryRecovery::Certified {
-            truncate_from: Some(from),
-            ..
-        } => from,
-        HistoryRecovery::Certified { .. } | HistoryRecovery::Unproven => u64::MAX,
+    let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
+        HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
+        HistoryRecovery::Unproven => None,
     };
+    let unlisted_segments = unlisted_segment_files(
+        &dir,
+        snapshot.as_ref().map_or_default(IggySnapshot::segments),
+    )?;
     let headers: Vec<PrepareHeader> = journal
         .iter_headers_from(snapshot_op)
         .into_iter()
-        .filter(|header| header.op < proven_below)
+        .filter(|header| truncate_from.is_none_or(|from| header.op < from))
         .collect();
     let prefix = replay_prefix(&headers, snapshot_op, solo);
     let log_id = snapshot
@@ -754,6 +759,8 @@ where
         last_journaled_op,
         unproven,
         wal_repair,
+        truncate_from,
+        unlisted_segments,
     })
 }
 
@@ -1810,16 +1817,7 @@ pub fn remove_unlisted_segment_files(
     // sync left a root that a power loss can still revert. The removal trusts
     // the root that was loaded, so that root must be durable first.
     std::fs::File::open(metadata_dir)?.sync_all()?;
-    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
-    for entry in std::fs::read_dir(metadata_dir)? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !is_segment_write_file_name(name) || listed.contains(name) {
-            continue;
-        }
-        let path = metadata_dir.join(name);
+    for path in unlisted_segment_files(metadata_dir, listed)? {
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "an unlisted segment file was removed");
@@ -1832,6 +1830,27 @@ pub fn remove_unlisted_segment_files(
     // No second directory sync: a power loss can bring back a removed file, and
     // the next boot removes it again.
     Ok(())
+}
+
+fn unlisted_segment_files(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_segment_write_file_name(name) || listed.contains(name) {
+            continue;
+        }
+        let path = metadata_dir.join(name);
+        paths.push(path);
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 /// Whether `name` is the name of a segment file or of the temporary file of

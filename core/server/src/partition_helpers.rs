@@ -1226,10 +1226,11 @@ impl LoadScope<'_> {
             })) => self.rebuild_refused_chain(dir, reason, bus, chain).await,
             // No guess about a damaged history mark is safe. One lets a copy that
             // lost its history acknowledge, the other lets its group start empty.
-            Err(ref error @ ServerError::PartitionCreatedRevisionIo { ref source, .. })
-                if source.kind() == std::io::ErrorKind::InvalidData =>
-            {
-                error!(%error, namespace_raw = namespace.inner(), "unreadable history mark; refusing partition");
+            Err(
+                ref error @ (ServerError::PartitionCreatedRevisionIo { ref source, .. }
+                | ServerError::PartitionHistoryIo { ref source, .. }),
+            ) if source.kind() == std::io::ErrorKind::InvalidData => {
+                error!(%error, %source, namespace_raw = namespace.inner(), "unreadable history mark, refusing partition");
                 self.load.partition_stats.zero_out_all();
                 self.refuse().await?;
                 Ok(None)
@@ -2856,7 +2857,7 @@ pub async fn history_record_pending(
     partitions::read_revision_record(&directory, HISTORY_PENDING_FILE)
         .await
         .map(|marked| marked.is_some_and(|marked| marked.revision == created_revision))
-        .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+        .map_err(|source| ServerError::PartitionHistoryIo {
             dir: PathBuf::from(directory),
             source,
         })

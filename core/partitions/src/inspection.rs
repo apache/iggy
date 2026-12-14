@@ -85,7 +85,7 @@ pub enum RemoteMismatch {
         finding: Finding,
     },
     /// The store could not answer the inspection.
-    #[error("remote segment {start_offset} could not be verified: {source}")]
+    #[error("remote segment {start_offset} could not be verified")]
     Unavailable {
         /// First offset of the segment.
         start_offset: u64,
@@ -136,7 +136,7 @@ pub fn unowned_commands(
 
 /// A prepare that the partition cannot replay after reopening the WAL.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot replay {operation:?} at op {op}: {source}")]
+#[error("cannot replay operation {} at op {op}", *operation as u8)]
 pub struct ReplayError {
     /// The prepare's operation number.
     pub op: u64,

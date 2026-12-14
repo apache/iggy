@@ -120,26 +120,20 @@ async fn inspect_stopped_replica(
         | TieredStorageBackend::Gcs
         | TieredStorageBackend::MockS3 => "unverified",
     };
-    let mut hints = inspection
-        .mux_stm
-        .streams()
-        .read(|inner| unproven_report(inspection.unproven, inner));
-    if let Some(repair) = inspection.wal_repair {
-        hints.push('\n');
-        hints.push_str(&repair);
-    }
-    let partitions = Box::pin(inspect_partition_copies(
-        &config,
-        &topology,
-        inspection.mux_stm.streams(),
-        disk,
-    ))
-    .await
-    .inspect_err(|_| {
-        if !hints.is_empty() {
-            eprintln!("{hints}");
-        }
-    })?;
+    let streams = inspection.mux_stm.streams();
+    let hints = metadata_report(
+        streams.read(|inner| unproven_report(inspection.unproven, inner)),
+        inspection.wal_repair.as_deref(),
+        inspection.truncate_from,
+        &inspection.unlisted_segments,
+    );
+    let partitions = Box::pin(inspect_partition_copies(&config, &topology, streams, disk))
+        .await
+        .inspect_err(|_| {
+            if !hints.is_empty() {
+                eprintln!("{hints}");
+            }
+        })?;
 
     let checkpoint = inspection
         .snapshot
@@ -152,6 +146,32 @@ async fn inspect_stopped_replica(
         topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
+}
+
+fn metadata_report(
+    mut hints: String,
+    wal_repair: Option<&str>,
+    truncate_from: Option<u64>,
+    unlisted: &[PathBuf],
+) -> String {
+    if let Some(repair) = wal_repair {
+        hints.push('\n');
+        hints.push_str(repair);
+    }
+    if let Some(from) = truncate_from {
+        let _written = write!(
+            hints,
+            "\nBoot would truncate the metadata WAL from op {from}."
+        );
+    }
+    for path in unlisted {
+        let _written = write!(
+            hints,
+            "\nBoot would remove unlisted metadata segment {}.",
+            path.display()
+        );
+    }
+    hints
 }
 
 fn unproven_range(last_journaled_op: Option<u64>, applied: u64) -> String {
@@ -660,12 +680,25 @@ mod tests {
         assert_eq!(every_file(directory.path()), before_refusal);
 
         std::fs::write(&identity, identity_bytes).unwrap();
+        let orphan = directory
+            .path()
+            .join("metadata/streams-00000000000000ab.seg");
+        std::fs::write(&orphan, b"unlisted").unwrap();
         let before_report = every_file(directory.path());
         let report = inspect_stopped_replica(config, Some(0)).await.unwrap();
         assert!(
             report.contains(
                 "checkpoint op 0, applied op 2, unproven WAL ops 3 through 3 not applied"
             ),
+            "{report}"
+        );
+        assert!(
+            report.contains("Boot would remove unlisted metadata segment"),
+            "{report}"
+        );
+        assert!(report.contains("streams-00000000000000ab.seg"), "{report}");
+        assert!(
+            report.contains("Learner copies staged by open moves"),
             "{report}"
         );
         assert_eq!(every_file(directory.path()), before_report);
