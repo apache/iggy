@@ -57,6 +57,7 @@ class ExternalGroupHttpTest {
 
     private final List<String> queries = new CopyOnWriteArrayList<>();
     private final List<String> bodies = new CopyOnWriteArrayList<>();
+    private final List<String> requests = new CopyOnWriteArrayList<>();
     private HttpServer server;
     private IggyHttpClient client;
 
@@ -140,10 +141,39 @@ class ExternalGroupHttpTest {
         assertThat(queries).isEmpty();
     }
 
+    @Test
+    void shouldDeleteAnOffsetAtThePathOfItsConsumer() {
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(2L), EXTERNAL);
+
+        assertThat(requests.get(0)).isEqualTo("DELETE /streams/orders/topics/payments/consumer-offsets/flink-job");
+        assertThat(queries.get(0))
+                .contains("consumer_kind=external_group")
+                .contains("partition_id=2")
+                .doesNotContain("consumer_id");
+    }
+
+    @Test
+    void shouldDeleteTheOffsetOfPartitionZeroWhenNoPartitionIsNamed() {
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.empty(), Consumer.of(7L));
+
+        assertThat(queries.get(0)).contains("partition_id=0").contains("consumer_kind=consumer");
+    }
+
+    @Test
+    void shouldEscapeTheConsumerNameInTheDeletePath() {
+        var named = Consumer.externalGroup(ConsumerId.of("flink job/1"));
+
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(2L), named);
+
+        assertThat(requests.get(0)).endsWith("/consumer-offsets/flink%20job%2F1");
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
         try {
             queries.add(String.valueOf(exchange.getRequestURI().getRawQuery()));
             bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            requests.add(
+                    exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath());
             if ("GET".equals(exchange.getRequestMethod())) {
                 byte[] reply = "{\"partition_id\":2,\"current_offset\":9,\"stored_offset\":4}"
                         .getBytes(StandardCharsets.UTF_8);

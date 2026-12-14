@@ -79,6 +79,18 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         return httpClient.executeWithOptionalResponse(request, ConsumerOffsetInfo.class);
     }
 
+    @Override
+    public void deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        httpClient.checkProgress(InternalHttpClient.ProgressKey.of(streamId, topicId, partitionId, Optional.empty()));
+        var request = httpClient.prepareDeleteRequest(
+                path(streamId, topicId) + "/" + PathSegment.encode(consumer.id().toString(), "Consumer id"),
+                new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
+                new BasicNameValuePair(
+                        "partition_id", partitionId.map(Object::toString).orElse("0")));
+        httpClient.execute(request);
+    }
+
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {
         httpClient.checkProgress(
                 InternalHttpClient.ProgressKey.of(streamId, topicId, command.partitionId(), command.context()));
