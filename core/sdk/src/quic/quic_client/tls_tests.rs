@@ -23,19 +23,19 @@
 
 use super::*;
 use quinn::{Connection, ConnectionError, Endpoint, ServerConfig};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384};
 use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::CertificateDer;
 use tokio::time::timeout;
 
-fn server(name: &str) -> (Endpoint, CertificateDer<'static>) {
+fn server(name: &str, key: KeyPair) -> (Endpoint, CertificateDer<'static>) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let certified = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
-    let certificate = certified.cert.der().clone();
-    let config = ServerConfig::with_single_cert(
-        vec![certificate.clone()],
-        PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    let certificate: CertificateDer<'static> = CertificateParams::new(vec![name.to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap()
+        .into();
+    let config = ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
     (
         Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap(),
         certificate,
@@ -107,7 +107,7 @@ async fn connection_string_verification_flags_control_quic_certificate_acceptanc
             true,
         ),
     ] {
-        let (server, _) = server("localhost");
+        let (server, _) = server("localhost", KeyPair::generate().unwrap());
         let client = QuicClient::from_connection_string(&format!(
             "iggy+quic://user:secret@{}?{options}",
             server.local_addr().unwrap()
@@ -119,6 +119,21 @@ async fn connection_string_verification_flags_control_quic_certificate_acceptanc
         } else {
             assert_certificate_failure(result);
         }
+        server.close(0u32.into(), b"test complete");
+    }
+}
+
+#[tokio::test]
+async fn given_self_signed_quic_when_validation_is_disabled_should_connect_with_p256_and_p384() {
+    let config = QuicClientConfig {
+        validate_certificate: false,
+        ..Default::default()
+    };
+    for scheme in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+        let key = KeyPair::generate_for(scheme).unwrap();
+        let (server, _) = server("localhost", key);
+        let result = handshake(&server, &config, configure(&config).unwrap()).await;
+        assert!(result.is_ok(), "{scheme:?}: {result:?}");
         server.close(0u32.into(), b"test complete");
     }
 }
@@ -148,7 +163,7 @@ fn invalid_booleans_fail_before_quic_transport_initialization() {
 
 #[tokio::test]
 async fn explicit_quic_server_name_controls_hostname_verification() {
-    let (server, certificate) = server("remote.example");
+    let (server, certificate) = server("remote.example", KeyPair::generate().unwrap());
     // Trust only this fixture to isolate hostname matching from trust-chain
     // rejection. Production verification above still uses platform roots.
     let mut roots = RootCertStore::empty();

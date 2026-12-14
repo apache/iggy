@@ -624,6 +624,21 @@ mod tests {
     use message_bus::transports::tls::install_default_crypto_provider;
 
     #[test]
+    fn given_self_signed_quic_when_a_client_only_offers_p256_should_find_a_signer() {
+        let mut config = ServerConfig::default();
+        config.quic.certificate.self_signed = true;
+        let credentials = load_quic_server_credentials(&config).unwrap();
+        let key = rustls::sign::CertifiedKey::from_der(
+            credentials.cert_chain,
+            credentials.key_der,
+            &rustls::crypto::aws_lc_rs::default_provider(),
+        )
+        .unwrap();
+        let offered = [rustls::SignatureScheme::ECDSA_NISTP256_SHA256];
+        assert!(key.key.choose_scheme(&offered).is_some());
+    }
+
+    #[test]
     fn given_a_mapped_ipv6_peer_when_loading_tls_should_preserve_the_original_ip_family() {
         install_default_crypto_provider();
         let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();

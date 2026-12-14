@@ -22,15 +22,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 ///
 /// # Errors
 ///
-/// Returns an error if `rcgen` cannot generate the certificate or if the
-/// generated key is not a valid private key.
+/// Returns an error if `rcgen` cannot generate the key or certificate.
 pub fn generate_self_signed_certificate(
     domain: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error>> {
-    let cert = rcgen::generate_simple_self_signed(vec![domain.to_string()])?;
-    let cert_der = cert.cert.der();
-    let key_der = cert.signing_key.serialize_der();
-    let key = PrivateKeyDer::try_from(key_der)?;
-
-    Ok((vec![cert_der.clone()], key))
+    // Older Rust QUIC clients only advertise P-256 for self-signed servers.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let cert = rcgen::CertificateParams::new(vec![domain.to_owned()])?.self_signed(&key)?;
+    Ok((vec![cert.into()], key.into()))
 }
