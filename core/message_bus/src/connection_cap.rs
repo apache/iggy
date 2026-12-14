@@ -207,9 +207,9 @@ mod tests {
         );
     }
 
-    // One test, because every cap shares the process-wide count and the test
-    // harness runs tests in parallel.
+    // The IPC listener tests take slots from the same process-wide counter.
     #[test]
+    #[serial_test::serial(connection_cap)]
     fn given_cap_when_sockets_open_and_close_should_count_every_permit() {
         let cap = ConnectionCap::new(NonZeroUsize::new(2));
         let first = cap.try_acquire().expect("the first slot is free");

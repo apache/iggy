@@ -29,6 +29,7 @@ use crate::installer::install_client_conn;
 use crate::transports::ipc::{IpcAcceptError, IpcEndpoint, IpcEndpointError};
 use crate::{ConnectionPermit, IggyMessageBus};
 use async_channel::Sender;
+use futures::FutureExt;
 use iggy_ipc::handshake::ConnectStatus;
 use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
 use iggy_ipc::iceoryx2::prelude::Config;
@@ -125,6 +126,9 @@ impl IggyMessageBus {
             permit,
             reply,
         } = setup;
+        if reply.is_closed() {
+            return;
+        }
         let client_id = meta.client_id;
         let accepted = self
             .ipc
@@ -150,7 +154,13 @@ impl IggyMessageBus {
         };
         let bus = Rc::clone(self);
         self.track_background(compio::runtime::spawn(async move {
-            let conn = match pending.reserve().await {
+            // Dropping a queued reserve frees the slot. Once started, the
+            // filesystem worker owns its permit until the operation ends.
+            let reserved = futures::select_biased! {
+                () = reply.closed().fuse() => return,
+                result = pending.reserve().fuse() => result,
+            };
+            let conn = match reserved {
                 Ok(conn) => conn,
                 Err(error) => {
                     let _: Option<()> = reply.try_send(Err(refused(client_id, &error))).ok();
@@ -176,19 +186,17 @@ fn refused(client_id: u128, error: &IpcAcceptError) -> ConnectStatus {
 }
 
 impl From<&IpcAcceptError> for ConnectStatus {
-    /// A full shard and a pool that does not fit pass with time. A stopped
-    /// wake pump stays for this shard, but another shard can take a later
-    /// request. So the client can try again after these. Every other
-    /// failure needs an operator.
+    /// Retries reach the same TCP shard, whose stopped pump cannot restart.
     fn from(error: &IpcAcceptError) -> Self {
         match error {
-            IpcAcceptError::Full | IpcAcceptError::PumpStopped => Self::Busy,
+            IpcAcceptError::Full => Self::Busy,
             IpcAcceptError::Setup(LinkSetupError::Reserve(reserve)) if reserve.is_transient() => {
                 Self::Busy
             }
-            IpcAcceptError::Setup(_) | IpcAcceptError::Worker(_) | IpcAcceptError::Closed => {
-                Self::Failed
-            }
+            IpcAcceptError::PumpStopped
+            | IpcAcceptError::Setup(_)
+            | IpcAcceptError::Worker(_)
+            | IpcAcceptError::Closed => Self::Failed,
         }
     }
 }
@@ -200,14 +208,14 @@ mod tests {
     use std::io;
 
     #[test]
-    fn only_a_full_shard_a_stopped_pump_and_a_lack_of_space_answer_busy() {
+    fn only_a_full_shard_and_a_lack_of_space_answer_busy() {
         let reserve = |error| IpcAcceptError::Setup(LinkSetupError::Reserve(error));
         let busy = [
             IpcAcceptError::Full,
-            IpcAcceptError::PumpStopped,
             reserve(ReserveError::NoSpace { free: 0, needed: 1 }),
         ];
         let failed = [
+            IpcAcceptError::PumpStopped,
             reserve(ReserveError::SegmentNotFound(1)),
             IpcAcceptError::Setup(LinkSetupError::ServerLeft),
             IpcAcceptError::Worker(io::Error::from(io::ErrorKind::WouldBlock)),

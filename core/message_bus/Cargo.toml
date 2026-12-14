@@ -61,6 +61,7 @@ iggy_ipc = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+serial_test = { workspace = true }
 server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 

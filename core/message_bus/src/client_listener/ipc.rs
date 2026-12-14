@@ -355,6 +355,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_a_connect_request_when_the_shard_accepts_should_reply_and_carry_requests() {
         let server = Server::new();
         let endpoint = server.start();
@@ -395,6 +396,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_an_installed_client_when_its_node_is_dead_should_close_the_connection() {
         let server = Server::new();
         let endpoint = server.start();
@@ -417,6 +419,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_a_bus_without_an_endpoint_when_a_setup_arrives_should_answer_failed() {
         let server = Server::new();
         let dialer = Dialer::new(&server.prefix.config, 3);
@@ -429,6 +432,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_a_setup_that_shard_zero_gave_up_when_it_arrives_should_keep_no_connection() {
         let server = Server::new();
         let _endpoint = server.start();
@@ -454,6 +458,33 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
+    async fn given_a_queued_reserve_when_the_handshake_expires_should_release_the_permit() {
+        let server = Server::new();
+        let _endpoint = server.start();
+        let dialer = Dialer::new(&server.prefix.config, 8);
+        let release = hold_blocking_worker().await;
+        let (frame, answer) = setup(dialer.node_id(), 8);
+        let cap = ConnectionCap::new(None);
+        server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
+        compio::time::sleep(STEP).await;
+        assert_eq!(cap.live(), 1);
+        drop(answer);
+
+        compio::time::timeout(QUIET, async {
+            while cap.live() != 0 {
+                compio::time::sleep(STEP).await;
+            }
+        })
+        .await
+        .expect("an abandoned setup must release its permit before the worker is free");
+        release.send(()).unwrap();
+        assert!(server.bus.client_meta(CLIENT_ID).is_none());
+        let _: DrainOutcome = server.bus.shutdown(LIMIT).await;
+    }
+
+    #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_a_busy_blocking_worker_when_a_setup_arrives_should_answer_after_the_reserve() {
         let server = Server::new();
         let endpoint = server.start();
@@ -475,6 +506,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[serial_test::serial(connection_cap)]
     async fn given_a_setup_that_waits_for_its_reserve_when_its_node_dies_should_answer_failed() {
         let server = Server::new();
         let _endpoint = server.start();

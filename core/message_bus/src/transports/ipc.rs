@@ -54,6 +54,7 @@ use iggy_ipc::stream::{ChunkSample, StreamLimits};
 use iggy_ipc::wake::{IPC_MAX_CONNECTIONS_PER_SHARD, WakeError, WakeLimits, WakeListener};
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
+use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future;
@@ -67,6 +68,10 @@ use tracing::{debug, error, warn};
 /// The thread that reserves the pool of a new connection, under the 15
 /// bytes of a thread name that Linux keeps.
 const RESERVE_THREAD_NAME: &str = "iggy-ipc-pool";
+
+/// Yield at the first chunk boundary after this many bytes, even if the
+/// client returns credit faster than the shard fills the next chunk.
+const WRITE_BUDGET: usize = 1024 * 1024;
 
 /// Why the shared memory endpoint of a shard cannot start.
 #[derive(Debug, Error)]
@@ -561,17 +566,26 @@ async fn writer_loop(
     let mut cursor = FragmentCursor::default();
     let mut queue: VecDeque<(NonZeroUsize, BusMessage)> = VecDeque::with_capacity(max_batch);
     let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut budget = WRITE_BUDGET;
 
-    loop {
+    while !shutdown.is_triggered() {
         while queue.len() < max_batch {
             match rx.try_recv() {
                 Ok(frame) => push_frame(&mut queue, frame),
                 Err(_) => break,
             }
         }
-        match write_pass(&sender, &mut packer, &mut cursor, &mut queue) {
-            Ok(true) => continue,
-            Ok(false) => {}
+        match write_pass(&sender, &mut packer, &mut cursor, &mut queue, budget) {
+            Ok(0) => budget = WRITE_BUDGET,
+            Ok(sent) => {
+                if sent >= budget {
+                    yield_to_reactor().await;
+                    budget = WRITE_BUDGET;
+                } else {
+                    budget -= sent;
+                }
+                continue;
+            }
             Err(fault) => {
                 error!(%label, %peer, error = %fault, "ipc writer: send failed, closing");
                 return;
@@ -647,16 +661,17 @@ impl FragmentCursor {
     }
 }
 
-/// Sends what the credit allows, or a report if one is due and no data
-/// chunk went out. Returns true if it sent a chunk.
+/// Returns the payload bytes sent. A chunk larger than the budget goes
+/// out whole so the configured chunk size still controls packing.
 fn write_pass(
     sender: &LinkSender<ServerService>,
     packer: &mut ChunkPacker,
     cursor: &mut FragmentCursor,
     queue: &mut VecDeque<(NonZeroUsize, BusMessage)>,
-) -> Result<bool, LinkFault> {
-    let mut sent = false;
-    while sender.may_send() {
+    budget: usize,
+) -> Result<usize, LinkFault> {
+    let mut sent = 0;
+    while sent < budget && sender.may_send() {
         let Some(span) = packer.next_span(queue.iter().map(|(len, _)| *len)) else {
             break;
         };
@@ -680,12 +695,9 @@ fn write_pass(
                 receipt.complete();
             }
         }
-        sent = true;
+        sent += span.len;
     }
-    if !sent {
-        sent = sender.report_if_due()?;
-    }
-    if sent {
+    if sent > 0 || sender.report_if_due()? {
         sender.notify()?;
     }
     Ok(sent)
@@ -1023,6 +1035,44 @@ pub(crate) mod tests {
 
         driven.out_tx.send(reply.clone().into()).await.unwrap();
         assert_eq!(client.receive(reply.len()).await, reply.as_slice());
+    }
+
+    #[compio::test]
+    async fn given_credit_for_a_whole_reply_when_the_budget_runs_out_should_resume_at_the_next_chunk()
+     {
+        let shard = Shard::new();
+        let dialer = Dialer::new(&shard.prefix.config, 1);
+        let (slot, pending) = shard.endpoint.accept(1, dialer.node_id()).unwrap();
+        let conn = pending.reserve().await.unwrap();
+        let mut client = dialer.join(WAKE_NAME, slot).unwrap();
+        let chunk = DOWN.chunk();
+        let reply = frame(Command::Reply, chunk.get() + HEADER_SIZE);
+        let mut queue = VecDeque::new();
+        push_frame(&mut queue, reply.clone().into());
+        let mut packer = ChunkPacker::new(chunk);
+        let mut cursor = FragmentCursor::default();
+        let mut pass = || {
+            write_pass(
+                &conn.sender,
+                &mut packer,
+                &mut cursor,
+                &mut queue,
+                chunk.get(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(pass(), chunk.get());
+        assert!(conn.sender.may_send());
+        assert_eq!(
+            client.receive(chunk.get()).await,
+            &reply.as_slice()[..chunk.get()]
+        );
+        assert_eq!(pass(), HEADER_SIZE);
+        assert_eq!(
+            client.receive(HEADER_SIZE).await,
+            &reply.as_slice()[chunk.get()..]
+        );
     }
 
     /// A poll reply of small batches has many fragments. The edges of the

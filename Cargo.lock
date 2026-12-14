@@ -7326,6 +7326,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "scopeguard",
+ "serial_test",
  "server_common",
  "socket2",
  "tempfile",
