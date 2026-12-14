@@ -35,7 +35,6 @@ genrule(
         "include/lib.rs.h",
         "cxxbridge/rust/cxx.h",
         "cxxbridge/sources/lib.rs.cc",
-        "rust_unit_tests",
     ],
     cmd = """
         set -euo pipefail
@@ -48,7 +47,6 @@ genrule(
         OUT_RS="$$EXECROOT/$(location include/lib.rs.h)"
         OUT_CXX="$$EXECROOT/$(location cxxbridge/rust/cxx.h)"
         OUT_CC="$$EXECROOT/$(location cxxbridge/sources/lib.rs.cc)"
-        OUT_TESTS="$$EXECROOT/$(location rust_unit_tests)"
 
         PROJECT_ROOT="$$(dirname $$(readlink -f $(location Cargo.toml)))"
         cd "$$PROJECT_ROOT"
@@ -65,11 +63,6 @@ genrule(
             CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" \
             RUSTC="$$RUSTC" \
             "$$CARGO" build --quiet --lib $$FLAGS
-
-        env -u PWD \
-            CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" \
-            RUSTC="$$RUSTC" \
-            "$$CARGO" rustc --quiet --tests $$FLAGS -- --emit="link=$$OUT_TESTS"
 
         cp "$$CARGO_TARGET_DIR/$$PROFILE/libiggy_cpp.a" "$$OUT_LIB"
 
@@ -95,6 +88,46 @@ genrule(
         cp "$$CC_SRC" "$$OUT_CC"
     """,
     local = 1,
+    tools = [
+        "@rs_host_tools//:cargo",
+        "@rs_host_tools//:rust_toolchain",
+        "@rs_host_tools//:rustc",
+    ],
+)
+
+genrule(
+    name = "cargo_build_tests",
+    srcs = glob(["src/**/*.rs"]) + [
+        "Cargo.toml",
+        "build.rs",
+        "@iggy_source//:cpp_rust_dependencies",
+    ],
+    outs = ["rust_unit_tests"],
+    cmd = """
+        set -euo pipefail
+
+        EXECROOT="$$(pwd)"
+        CARGO="$$EXECROOT/$(execpath @rs_host_tools//:cargo)"
+        RUSTC="$$EXECROOT/$(execpath @rs_host_tools//:rustc)"
+        CARGO_TARGET_DIR="$$EXECROOT/$(@D)/cargo_test_target"
+        OUT_TESTS="$$EXECROOT/$(location rust_unit_tests)"
+
+        PROJECT_ROOT="$$(dirname $$(readlink -f $(location Cargo.toml)))"
+        cd "$$PROJECT_ROOT"
+
+        FLAGS=""
+        if [ "$(COMPILATION_MODE)" = "opt" ]; then
+            FLAGS="--release"
+        fi
+
+        mkdir -p "$$CARGO_TARGET_DIR"
+        env -u PWD \
+            CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" \
+            RUSTC="$$RUSTC" \
+            "$$CARGO" rustc --quiet --tests $$FLAGS -- --emit="link=$$OUT_TESTS"
+    """,
+    local = 1,
+    testonly = True,
     tools = [
         "@rs_host_tools//:cargo",
         "@rs_host_tools//:rust_toolchain",
