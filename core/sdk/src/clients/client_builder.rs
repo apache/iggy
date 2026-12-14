@@ -170,7 +170,8 @@ pub struct TcpClientBuilder {
 }
 
 impl TcpClientBuilder {
-    /// Sets the server address for the TCP client.
+    /// Sets the server address for the TCP client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -281,7 +282,8 @@ pub struct QuicClientBuilder {
 }
 
 impl QuicClientBuilder {
-    /// Sets the server address for the QUIC client.
+    /// Sets the server address for the QUIC client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -407,7 +409,8 @@ pub struct WebSocketClientBuilder {
 }
 
 impl WebSocketClientBuilder {
-    /// Sets the server address for the WebSocket client.
+    /// Sets the server address for the WebSocket client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);

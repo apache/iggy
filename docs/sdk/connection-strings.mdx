@@ -13,7 +13,7 @@ The tables below describe the Rust SDK and its Python, C++ and PHP bindings. Nat
 iggy[+transport]://credentials@host:port[?option=value&option=value]
 ```
 
-The host and port are **always required**. Use a hostname, IPv4 address or bracketed IPv6 address such as `[::1]:8090`. Options are appended as `key=value` pairs separated by `&`. Scheme names and option keys are case-sensitive.
+The host and port are **always required**. Use a hostname, IPv4 address or bracketed IPv6 address such as `[::1]:8090`. The Rust SDK also accepts several nodes of one cluster separated by commas for TCP, QUIC and WebSocket, such as `iggy://iggy:iggy@10.0.0.1:8090,10.0.0.2:8090,10.0.0.3:8090`. The client signs in on the first node that answers, see [Signing in on a cluster](/docs/sdk/rust/high-level-sdk#signing-in-on-a-cluster). HTTP takes one node. Options are appended as `key=value` pairs separated by `&`. Scheme names and option keys are case-sensitive.
 
 The parser does not percent-decode credentials or option values. Reserved separators such as `:` and `@` cannot be escaped inside a username or password. Use a PAT for credentials that contain them. In Rust TCP, QUIC and WebSocket connection strings, Boolean options accept only the case-sensitive literals `true` and `false`. Other values, including `TRUE`, `1` and empty values, are rejected with `InvalidConnectionString`. Valid duplicate options use the last occurrence, including canonical names and their deprecated aliases. Each occurrence of a parsed Boolean, numeric or duration option must be valid; a later valid value does not rescue an earlier malformed value. For example, `tls=TRUE&tls=true` is rejected.
 

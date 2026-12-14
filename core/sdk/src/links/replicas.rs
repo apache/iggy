@@ -48,7 +48,8 @@ use iggy_binary_protocol::version::server_protocol;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, sign_in_request,
+    binary_operation_deadline, decode_session_binding, server_endpoints, sign_in_request,
+    with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -70,6 +71,11 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
+/// deadline, while a healthy node answers in milliseconds.
+const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 const TEST_JITTER_DRAW: f64 = 0.5;
@@ -144,7 +150,10 @@ pub struct ReplicaLinks {
 #[derive(Debug)]
 struct LinksShared {
     dialer: Dialer,
+    /// The first node of the configured server address.
     configured_endpoint: String,
+    /// Every node of the configured server address, in its order.
+    seed_endpoints: Vec<String>,
     policy: ReconnectPolicy,
     session: Arc<SessionOwner>,
     /// Never held across an await. The epoch of the session is read before
@@ -253,6 +262,13 @@ impl ReplicaLinks {
         session: Arc<SessionOwner>,
     ) -> Self {
         let (events, subscribers) = event_channel();
+        let seed_endpoints: Vec<String> = server_endpoints(&configured_endpoint)
+            .map(str::to_owned)
+            .collect();
+        let configured_endpoint = seed_endpoints
+            .first()
+            .cloned()
+            .unwrap_or(configured_endpoint);
         let table = Table {
             state: ClientState::Disconnected,
             shutdown_complete: false,
@@ -266,6 +282,7 @@ impl ReplicaLinks {
             shared: Arc::new(LinksShared {
                 dialer,
                 configured_endpoint,
+                seed_endpoints,
                 policy,
                 session,
                 table: Mutex::new(table),
@@ -674,8 +691,12 @@ impl LinksShared {
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
-            for endpoint in &candidates {
-                match self.try_endpoint(endpoint, automatic_sign_in).await {
+            for (index, endpoint) in candidates.iter().enumerate() {
+                let followed = index + 1 < candidates.len();
+                match self
+                    .try_endpoint(endpoint, automatic_sign_in, followed)
+                    .await
+                {
                     Ok(()) => return Ok(()),
                     Err(Attempt::EndpointFailed) => {}
                     Err(Attempt::ConfigFault(error)) => config_fault = Some(error),
@@ -717,11 +738,11 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The configured endpoint, then the endpoints of the last roster, each
+    /// The configured endpoints, then the endpoints of the last roster, each
     /// spelling once. Spellings need no name lookup, which can stall a sweep.
     fn candidates(&self, roster: &[String]) -> Vec<String> {
         let mut candidates = vec![self.configured_endpoint.clone()];
-        for endpoint in roster {
+        for endpoint in self.seed_endpoints.iter().chain(roster) {
             if !candidates
                 .iter()
                 .any(|known| is_same_spelling(known, endpoint))
@@ -732,10 +753,14 @@ impl LinksShared {
         candidates
     }
 
+    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
+    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
+    /// refusal, gives that endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
+        followed: bool,
     ) -> Result<(), Attempt> {
         sweeping(self.table().state).map_err(Attempt::Failed)?;
         info!("Connecting to {endpoint}...");
@@ -758,8 +783,20 @@ impl LinksShared {
         if !self.session.epoch().bound {
             self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
         }
-        if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
-            if failure.link_lost {
+        let sign_in_deadline = followed.then(|| Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT);
+        let signed_in = within(
+            sign_in_deadline,
+            self.resume_or_sign_in(&link, automatic_sign_in),
+        )
+        .await;
+        if let Err(failure) = signed_in {
+            if failure.link_lost
+                || (followed
+                    && matches!(
+                        failure.error,
+                        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+                    ))
+            {
                 warn!(
                     "The sign-in on {endpoint} did not complete: {}",
                     failure.error
@@ -773,7 +810,7 @@ impl LinksShared {
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = self.refresh_roster(&link).await
+            && let Err(error) = within(sign_in_deadline, self.refresh_roster(&link)).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
             self.lose_bootstrap(&link);
@@ -1004,7 +1041,7 @@ impl LinksShared {
         let info = self.session.sdk_version_info(SDK_VERSION)?;
         let declared = info.protocol_version;
         let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
             let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
@@ -1089,7 +1126,7 @@ impl LinksShared {
             link,
             BIND_SESSION_CODE,
             request.to_bytes(),
-            Instant::now() + BIND_TIMEOUT,
+            binary_operation_deadline().min(Instant::now() + BIND_TIMEOUT),
         )
         .await?;
         decode_session_binding(&identity, &reply)
@@ -1101,7 +1138,7 @@ impl LinksShared {
             link,
             GET_CLUSTER_METADATA_CODE,
             GetClusterMetadataRequest.to_bytes(),
-            Instant::now() + OPERATION_TIMEOUT,
+            binary_operation_deadline(),
         )
         .await?;
         let roster =
@@ -1614,6 +1651,14 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
+/// Runs `future` with every request of it bound by `deadline`, if any.
+async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
+    match deadline {
+        Some(deadline) => with_binary_deadline(deadline, future).await,
+        None => future.await,
+    }
+}
+
 const fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
         ClientState::Connecting => Ok(()),
@@ -1649,6 +1694,9 @@ const fn rejects_credentials(error: &IggyError) -> bool {
             | IggyError::InvalidFormat
     )
 }
+
+#[cfg(test)]
+mod sweep_failover_tests;
 
 #[cfg(test)]
 #[expect(

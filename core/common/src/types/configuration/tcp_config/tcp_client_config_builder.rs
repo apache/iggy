@@ -17,7 +17,7 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    TcpClientConfig, validate_server_address,
+    TcpClientConfig, validate_server_addresses,
 };
 
 /// Builder for the TCP client configuration.
@@ -132,11 +132,11 @@ impl TcpClientConfigBuilder {
     ///
     /// # Errors
     ///
-    /// `IggyError::InvalidIpAddress` when the trimmed server address is not
-    /// `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
+    /// address is not `host:port` or `[ipv6]:port` with a valid port.
     pub fn build(mut self) -> Result<TcpClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
-        validate_server_address(&self.config.server_address)?;
+        validate_server_addresses(&self.config.server_address)?;
 
         Ok(self.config)
     }

@@ -27,7 +27,9 @@ use std::str::FromStr;
 pub struct QuicClientConfig {
     /// The address to bind the QUIC client to.
     pub client_address: String,
-    /// The address of the QUIC server to connect to.
+    /// The address of the QUIC server to connect to, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// The server name to use.
     pub server_name: String,

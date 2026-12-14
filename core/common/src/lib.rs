@@ -183,7 +183,7 @@ pub use utils::duration::{IggyDuration, NonZeroDurationError, NonZeroIggyDuratio
 pub use utils::expiry::IggyExpiry;
 pub use utils::hash::*;
 pub use utils::net::validate_api_url;
-pub use utils::net::validate_server_address;
+pub use utils::net::{server_endpoints, validate_server_address, validate_server_addresses};
 pub use utils::personal_access_token_expiry::PersonalAccessTokenExpiry;
 pub use utils::random_id;
 pub use utils::serde_secret;
