@@ -166,7 +166,7 @@ impl Rewrapper {
                         ),
                     }
                 }
-                stuck.insert(incarnation);
+                let _: bool = stuck.insert(incarnation);
             }
             if entries.is_empty() {
                 continue;
@@ -253,8 +253,7 @@ fn planned_entries(
                 kek_fingerprints: stream_wrap_set(&stream.options)
                     .ok()
                     .flatten()
-                    .map(|set| set.kek_fingerprints().join(","))
-                    .unwrap_or_default(),
+                    .map_or_default(|set| set.kek_fingerprints().join(",")),
                 error,
             }),
         }
@@ -283,6 +282,12 @@ fn planned_entry(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{

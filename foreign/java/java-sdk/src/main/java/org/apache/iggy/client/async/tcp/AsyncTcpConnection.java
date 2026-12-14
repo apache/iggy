@@ -66,8 +66,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLException;
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -111,7 +111,6 @@ public class AsyncTcpConnection {
     private static final int STALE_CLIENT = 30;
     private static final int UNAUTHENTICATED = 40;
     private static final int LIFECYCLE_BUSY = 88;
-    private static final int REGISTER_RESPONSE_MIN_BYTES = 17;
     private static final Logger log = LoggerFactory.getLogger(AsyncTcpConnection.class);
     private static final Duration DEFAULT_CONNECTION_TIMEOUT = Duration.ofMillis(3000);
     // A missing reply must not hold the single VSR-pinned channel forever.
@@ -135,6 +134,7 @@ public class AsyncTcpConnection {
     private final VsrRequestEncoder vsrEncoder;
     private final ConsensusSession consensusSession;
     private volatile boolean sharedSession;
+    private volatile InetSocketAddress reachedAddress;
     private final TransientFailoverHandler transientFailoverHandler;
     private final IntConsumer sessionResetListener;
     private final BiConsumer<AsyncTcpConnection, Throwable> connectionFailureListener;
@@ -149,6 +149,7 @@ public class AsyncTcpConnection {
 
     private volatile boolean authenticated = false;
     private volatile long authenticatedUserId;
+    private final SessionProtocol protocol = new SessionProtocol();
 
     public AsyncTcpConnection(
             String host,
@@ -238,7 +239,8 @@ public class AsyncTcpConnection {
                         consensusSession,
                         maxVsrFrameSize,
                         this::onSessionEvicted,
-                        channels::add),
+                        channels::add,
+                        address -> reachedAddress = address),
                 ChannelHealthChecker.ACTIVE,
                 FixedChannelPool.AcquireTimeoutAction.FAIL,
                 poolConfig.getAcquireTimeoutMillis(),
@@ -375,6 +377,14 @@ public class AsyncTcpConnection {
         return consensusSession.owner();
     }
 
+    int protocolVersion() {
+        return protocol.version();
+    }
+
+    long operationDeadline() {
+        return System.nanoTime() + requestTimeoutNanos;
+    }
+
     long metadataWatermark() {
         return consensusSession.metadataWatermark();
     }
@@ -410,6 +420,11 @@ public class AsyncTcpConnection {
         return authenticated;
     }
 
+    /** The address that the last channel of this connection connected to, kept after the channel closes. */
+    Optional<InetSocketAddress> reachedAddress() {
+        return Optional.ofNullable(reachedAddress);
+    }
+
     /** Whether a channel of this connection is open. The group drops a channel once it closes. */
     boolean hasOpenChannel() {
         return !channels.isEmpty();
@@ -423,21 +438,6 @@ public class AsyncTcpConnection {
                     throw new IggyEmptyResponseException(commandCode.toString());
                 }
                 return func.apply(response);
-            } finally {
-                response.release();
-            }
-        });
-    }
-
-    public <T> CompletableFuture<List<T>> exchangeForList(
-            CommandCode commandCode, ByteBuf payload, Function<ByteBuf, T> func) {
-        return mapResponse(send(commandCode, payload), response -> {
-            try {
-                var result = new ArrayList<T>();
-                while (response.isReadable()) {
-                    result.add(func.apply(response));
-                }
-                return result;
             } finally {
                 response.release();
             }
@@ -480,7 +480,7 @@ public class AsyncTcpConnection {
             } else {
                 try {
                     result.complete(decode.apply(response));
-                } catch (RuntimeException decodeError) {
+                } catch (RuntimeException | Error decodeError) {
                     result.completeExceptionally(decodeError);
                 }
             }
@@ -511,7 +511,7 @@ public class AsyncTcpConnection {
             long requestDeadlineNanos,
             TransientFailoverState failoverState,
             long requiredSessionGeneration) {
-        long deadline = requestDeadlineNanos == 0 ? System.nanoTime() + requestTimeoutNanos : requestDeadlineNanos;
+        long deadline = requestDeadlineNanos == 0 ? operationDeadline() : requestDeadlineNanos;
         if (isLoginCode(commandCode) && authenticated) {
             return logoutThenLogin(commandCode, payload, deadline);
         }
@@ -923,7 +923,6 @@ public class AsyncTcpConnection {
         ByteBuf payload = authentication.payload();
         if (consensusSession.isBound()) {
             long[] identity = consensusSession.identity();
-            long expectedSession = identity[2];
             ByteBuf binding = vsrEncoder.bindSession(channel.alloc());
             CompletableFuture<ByteBuf> bindingFuture = new CompletableFuture<>();
             TransientFailoverState bindState = new TransientFailoverState();
@@ -939,11 +938,6 @@ public class AsyncTcpConnection {
                     .handle((response, error) -> {
                         if (error == null) {
                             payload.release();
-                            if (response.readableBytes() < REGISTER_RESPONSE_MIN_BYTES
-                                    || response.getLongLE(response.readerIndex() + Integer.BYTES) != expectedSession) {
-                                response.release();
-                                throw new IggyNotConnectedException("BindSession returned a different session epoch");
-                            }
                             return CompletableFuture.completedFuture(response);
                         }
                         IggyServerException serverError = findServerError(error);
@@ -1065,7 +1059,8 @@ public class AsyncTcpConnection {
     private static boolean isPollRoutingCode(int commandCode) {
         return commandCode == CommandCode.System.GET_CLUSTER_METADATA.getValue()
                 || commandCode == CommandCode.System.BIND_SESSION.getValue()
-                || commandCode == CommandCode.Messages.GET_PARTITION_ROUTE.getValue();
+                || commandCode == CommandCode.Messages.GET_PARTITION_ROUTE.getValue()
+                || commandCode == CommandCode.Messages.GET_PARTITION_EPOCH_ROUTE.getValue();
     }
 
     private boolean isRoutedExchange(int commandCode) {
@@ -1078,7 +1073,8 @@ public class AsyncTcpConnection {
                 || code == CommandCode.Messages.POLL_DEFERRED.getValue()
                 || code == CommandCode.Messages.FETCH_MESSAGES.getValue()
                 || code == CommandCode.ConsumerOffset.GET.getValue()
-                || isOffsetWriteCode(code);
+                || code == CommandCode.ConsumerOffset.STORE.getValue()
+                || code == CommandCode.ConsumerOffset.DELETE.getValue();
     }
 
     private static boolean mutatesSessionState(int commandCode) {
@@ -1092,11 +1088,6 @@ public class AsyncTcpConnection {
                                 || isPartitionCommand(commandCode)));
     }
 
-    private static boolean isOffsetWriteCode(int commandCode) {
-        return commandCode == CommandCode.ConsumerOffset.STORE.getValue()
-                || commandCode == CommandCode.ConsumerOffset.DELETE.getValue();
-    }
-
     /** Writes the first attempt; an authentication step holds the response future as its caller future. */
     @SuppressWarnings("checkstyle:CyclomaticComplexity")
     private void sendFrame(
@@ -1107,6 +1098,12 @@ public class AsyncTcpConnection {
             CompletableFuture<ByteBuf> callerFuture,
             long deadline,
             TransientFailoverState state) {
+        if (isLoginCode(commandCode) || commandCode == CommandCode.System.BIND_SESSION.getValue()) {
+            var registration =
+                    protocol.register(this, vsrEncoder, channel, deadline, responseFuture, isLoginCode(commandCode));
+            sendAdmittedFrame(channel, payload, commandCode, registration, callerFuture, deadline, state);
+            return;
+        }
         int operation = VsrOperation.operationForCode(commandCode);
         boolean mutation = operation != VsrOperation.NON_REPLICATED && !mutatesSessionState(commandCode);
         if (state.ticket == null && (mutation || !state.lanes.isEmpty())) {
@@ -1140,7 +1137,7 @@ public class AsyncTcpConnection {
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
-    private void sendAdmittedFrame(
+    void sendAdmittedFrame(
             Channel channel,
             ByteBuf payload,
             int commandCode,
@@ -1278,6 +1275,7 @@ public class AsyncTcpConnection {
                 return;
             }
         }
+        exchange.failoverState().replyProtocol = protocol.version();
         channel.writeAndFlush(frame.retainedDuplicate()).addListener((ChannelFutureListener) future -> {
             if (writerTicket != null) {
                 writerTicket.finishWrite();
@@ -1628,10 +1626,6 @@ public class AsyncTcpConnection {
             }
         }
         if (commandCode == CommandCode.System.BIND_SESSION.getValue() && ex == null) {
-            if (response.readableBytes() < REGISTER_RESPONSE_MIN_BYTES
-                    || response.getLongLE(response.readerIndex() + Integer.BYTES) != consensusSession.boundSession()) {
-                throw new IggyNotConnectedException("BindSession returned a different session epoch");
-            }
             IggyAuthenticator.setAuthGeneration(channel, authGeneration.get());
         }
         if (commandCode == CommandCode.User.LOGOUT.getValue() && ex == null) {
@@ -1789,6 +1783,7 @@ public class AsyncTcpConnection {
         private long requestId;
         private boolean committed;
         private long replyCommit;
+        private int replyProtocol;
         private boolean linkFailed;
         private boolean detachedSession;
         private boolean uncertain;
@@ -1902,6 +1897,10 @@ public class AsyncTcpConnection {
 
         long replyCommit() {
             return replyCommit;
+        }
+
+        int replyProtocol() {
+            return replyProtocol;
         }
 
         void setLanes(List<ConsensusSession.LaneKey> lanes) {

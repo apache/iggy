@@ -18,7 +18,6 @@
 use super::*;
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
     const CLIENT: u128 = 42;
     const CONSUMER: u32 = 7;
@@ -57,7 +56,16 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
                     crate::PartitionIoStep::Ready(plan) => {
                         break partition.capture_io(plan, &config).unwrap().unwrap();
                     }
-                    _ => panic!("admitted store did not reach file execution"),
+                    crate::PartitionIoStep::WireActions(_)
+                    | crate::PartitionIoStep::Pending
+                    | crate::PartitionIoStep::Transition(_)
+                    | crate::PartitionIoStep::PrimaryTransfer(_)
+                    | crate::PartitionIoStep::ViewApplied { .. }
+                    | crate::PartitionIoStep::QuarantineFinished(_)
+                    | crate::PartitionIoStep::TransferReady
+                    | crate::PartitionIoStep::InstallFinished { .. } => {
+                        panic!("admitted store did not reach file execution")
+                    }
                 }
             };
             assert_eq!(
@@ -87,7 +95,7 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
             assert!(
                 !partition
                     .consumer_offsets
-                    .pin()
+                    .borrow()
                     .contains_key(&(CONSUMER as usize))
             );
             assert!(matches!(
@@ -106,7 +114,7 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
             assert_eq!(
                 partition
                     .consumer_offsets
-                    .pin()
+                    .borrow()
                     .contains_key(&(CONSUMER as usize)),
                 !fail_write
             );
@@ -140,7 +148,16 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
                         }
                     }
                     crate::PartitionIoStep::Pending if replies.borrow().len() == 2 => break,
-                    _ => panic!("ordered offset work stalled before both replies"),
+                    crate::PartitionIoStep::WireActions(_)
+                    | crate::PartitionIoStep::Pending
+                    | crate::PartitionIoStep::Transition(_)
+                    | crate::PartitionIoStep::PrimaryTransfer(_)
+                    | crate::PartitionIoStep::ViewApplied { .. }
+                    | crate::PartitionIoStep::QuarantineFinished(_)
+                    | crate::PartitionIoStep::TransferReady
+                    | crate::PartitionIoStep::InstallFinished { .. } => {
+                        panic!("ordered offset work stalled before both replies")
+                    }
                 }
             }
             assert_eq!(replies.borrow().len(), 2);
@@ -163,7 +180,7 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
             assert!(
                 !partition
                     .consumer_offsets
-                    .pin()
+                    .borrow()
                     .contains_key(&(CONSUMER as usize))
             );
             assert_eq!(

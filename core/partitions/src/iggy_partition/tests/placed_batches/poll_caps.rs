@@ -1,0 +1,258 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// Bytes of the buffer a poll holds one batch of [`whole_and_placed`] in.
+fn held_batch_bytes(whole: &[Vec<u8>]) -> usize {
+    size_of::<PrepareHeader>() + whole[0].len()
+}
+
+/// Poll from `offset` on with `max_bytes` of read buffers, and return the
+/// last offset, the bytes and whether the read was truncated.
+async fn polled_within(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    offset: u64,
+    max_bytes: usize,
+) -> (Option<u64>, Vec<u8>, bool) {
+    let args = PollingArgs::new(iggy_common::PollingStrategy::offset(offset), 10, false);
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute_with_limit(max_bytes, usize::MAX)
+        .await;
+    assert_eq!(result.read_error, None);
+    let truncated = result.truncated();
+    let last_matching_offset = result.last_matching_offset;
+    let bytes = partition
+        .complete_poll(result)
+        .unwrap()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().iter().copied())
+        .collect();
+    (last_matching_offset, bytes, truncated)
+}
+
+/// A placing partition that committed [`RECEIVER_OPS`] batches whose
+/// messages its store holds, with the size of the buffer of one batch and
+/// the bytes a partition of whole batches returns for a poll of all of them.
+async fn placing_partition_to_poll() -> (
+    tempfile::TempDir,
+    IggyPartition<IggyMessageBus>,
+    usize,
+    Vec<u8>,
+) {
+    let (whole, placed, object) = whole_and_placed(RECEIVER_OPS);
+    let (last, expected) = Box::pin(polls_of_whole_batches(&whole))
+        .await
+        .swap_remove(0);
+    assert_eq!(last, Some(RECEIVER_OPS - 1));
+    let (directory, mut partition) = Box::pin(placing_partition_with(&placed)).await;
+    super::remote_poll::attach(&mut partition, Box::pin(store_with(object)).await);
+    (directory, partition, held_batch_bytes(&whole), expected)
+}
+
+/// A poll holds every batch it reads until it answers, so its read buffers
+/// are capped as those of a poll of whole batches are. It stops between two
+/// batches, and the next poll goes on from there.
+#[compio::test]
+async fn given_a_cap_inside_the_run_when_polling_placed_batches_should_return_the_batches_that_fit_and_continue_from_them()
+ {
+    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
+    // Two batches and half of the third.
+    let max_bytes = 2 * held + held / 2;
+
+    let mut polled = Vec::new();
+    let mut polls = Vec::new();
+    let mut offset = 0;
+    while offset < RECEIVER_OPS {
+        let (last, bytes, truncated) =
+            Box::pin(polled_within(&mut partition, offset, max_bytes)).await;
+        let last = last.expect("each poll returns a batch");
+        polls.push((last, truncated));
+        polled.extend(bytes);
+        offset = last + 1;
+    }
+
+    const { assert!(RECEIVER_OPS == 5) };
+    assert_eq!(polls, [(1, true), (3, true), (4, false)]);
+    assert_eq!(
+        polled, expected,
+        "the polls together return every batch once, in order"
+    );
+}
+
+/// The batch that holds the first message of a poll is returned whatever the
+/// cap, or the same poll would return nothing each time it is sent.
+#[compio::test]
+async fn given_a_cap_below_one_batch_when_polling_placed_batches_should_return_one_batch_a_poll() {
+    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
+
+    let mut polled = Vec::new();
+    for offset in 0..RECEIVER_OPS {
+        let (last, bytes, truncated) =
+            Box::pin(polled_within(&mut partition, offset, held - 1)).await;
+        assert_eq!(last, Some(offset));
+        assert_eq!(truncated, offset + 1 < RECEIVER_OPS, "the poll at {offset}");
+        polled.extend(bytes);
+    }
+
+    assert_eq!(polled, expected);
+}
+
+#[compio::test]
+async fn given_a_cap_that_covers_the_run_when_polling_placed_batches_should_return_them_all_untruncated()
+ {
+    let (_directory, mut partition, held, expected) = Box::pin(placing_partition_to_poll()).await;
+    let max_bytes = usize::try_from(RECEIVER_OPS).unwrap() * held;
+
+    let (last, bytes, truncated) = Box::pin(polled_within(&mut partition, 0, max_bytes)).await;
+
+    assert_eq!(last, Some(RECEIVER_OPS - 1));
+    assert!(!truncated);
+    assert_eq!(bytes, expected);
+}
+
+/// The selection of a reply is capped apart from the read buffers, and a
+/// poll that stops at it says so too.
+#[compio::test]
+async fn given_a_reply_that_is_full_when_polling_placed_batches_should_stop_and_report_truncation()
+{
+    let (_directory, mut partition, _held, expected) = Box::pin(placing_partition_to_poll()).await;
+    let args = PollingArgs::new(iggy_common::PollingStrategy::offset(0), 10, false);
+
+    let result = partition
+        .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+        .execute_with_limit(usize::MAX, 1)
+        .await;
+
+    assert_eq!(result.read_error, None);
+    assert_eq!(result.last_matching_offset, Some(0));
+    assert!(result.truncated());
+    assert!(result.encoded_bytes() < expected.len());
+}
+
+/// Primacy moved while the messages of a send were on their way to the
+/// store. The object is stored, and the replica that stored it no longer
+/// leads: it prepares nothing for the request, so nothing commits where
+/// those messages sit and the producer sends them again to the primary.
+#[compio::test]
+async fn given_a_replica_that_lost_primacy_when_a_placed_request_arrives_should_admit_nothing() {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(placing_partition()).await;
+    let placed = placed_client_request(&partition, 1, 2);
+    assert!(partition.takes_placed_sends() && partition.has_request_room());
+    let view = partition.consensus.view() + 1;
+    partition.consensus.set_view(view);
+    assert!(!partition.consensus.is_primary());
+    assert!(!partition.takes_placed_sends());
+
+    Box::pin(partition.on_placed_request(placed, None)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.consensus().sequencer().current_sequence(), 0);
+    assert_eq!(partition.log.active_segment().current_position, 0);
+}
+
+/// A backup whose ring released the body of a committed placed batch still
+/// acknowledges the retransmit of that op. Only the placed batch's own
+/// checksum can tell it from another batch under the same header.
+#[compio::test]
+async fn given_a_released_committed_placed_batch_when_retransmitted_should_ack_only_the_same_prepare()
+ {
+    const LATER_VIEW: u32 = 3;
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(placing_backup_with_wal(root.path())).await;
+    let sent = partition.consensus().message_bus().sent_to_replicas.clone();
+    // No room for a body, so only the newest one stays in memory.
+    partition
+        .log
+        .journal()
+        .inner
+        .set_ring_caps(crate::EVICTED_RING_CAPACITY, 1);
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let released = placed_segment_prepare(1, 0, 0);
+    let in_memory = placed_segment_prepare(2, released.header().checksum, 1);
+    let mut writer = hold_wal_writer(&persistence);
+    for prepare in [&released, &in_memory] {
+        Box::pin(partition.on_replicate(prepare.clone())).await;
+        writer.await;
+        writer = hold_wal_writer(&persistence);
+        Box::pin(commit_on_heartbeat(
+            &mut partition,
+            &config,
+            prepare.header().op,
+        ))
+        .await;
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+    }
+    writer.await;
+    let journal = &partition.log.journal().inner;
+    assert!(
+        journal.evicted_header(1).is_some() && journal.repair_entry(1).is_none(),
+        "the ring keeps op 1 as a header only"
+    );
+
+    partition.consensus.set_view(LATER_VIEW);
+    partition.consensus.set_log_view(LATER_VIEW);
+    if !partition.persist_superblock_if_needed().await {
+        persistence
+            .drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+    }
+    assert!(partition.persist_superblock_if_needed().await);
+    let resent = |prepare: &Message<PrepareHeader>| {
+        prepare
+            .clone()
+            .transmute_header(|original, header: &mut PrepareHeader| {
+                *header = original;
+                header.view = LATER_VIEW;
+            })
+    };
+    let acknowledged = || -> Vec<(u64, u128)> {
+        sent.borrow_mut()
+            .drain(..)
+            .filter_map(|(_, frame)| {
+                bytemuck::checked::try_from_bytes::<PrepareOkHeader>(frame.as_slice())
+                    .ok()
+                    .filter(|header| header.command == Command::PrepareOk)
+                    .map(|header| (header.op, header.prepare_checksum))
+            })
+            .collect()
+    };
+    sent.borrow_mut().clear();
+
+    for (prepare, body) in [(&in_memory, "in memory"), (&released, "in its segment")] {
+        Box::pin(partition.on_replicate(resent(prepare))).await;
+        assert_eq!(
+            acknowledged(),
+            vec![(prepare.header().op, prepare.header().checksum)],
+            "a committed placed retransmit must be acknowledged when its body is {body}"
+        );
+    }
+
+    let mut other_placement = released.clone();
+    let placement_byte = size_of::<PrepareHeader>() + PLACED_BATCH_SIZE - 1;
+    other_placement.as_mut_slice()[placement_byte] ^= 1;
+    Box::pin(partition.on_replicate(resent(&other_placement))).await;
+    assert!(
+        acknowledged().is_empty(),
+        "a placed batch that fails its checksum must not be acknowledged"
+    );
+}

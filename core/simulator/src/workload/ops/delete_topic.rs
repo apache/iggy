@@ -31,14 +31,15 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::DeleteTopicResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub topic: String,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) topic: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::StreamNotFound, Outcome::TopicNotFound];
+pub(crate) const OUTCOMES: &[Outcome] =
+    &[Outcome::Ok, Outcome::StreamNotFound, Outcome::TopicNotFound];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -59,11 +60,13 @@ pub fn sample(
                 topic: shadow.fabricate_absent_name("topic"),
             })
         }
+        // The sim cluster has no geo peers, so it holds no shadow stream.
+        Outcome::ShadowStreamReadOnly => None,
     }
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.delete_topic(&input.stream, &input.topic)
 }
 
@@ -77,12 +80,14 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::RemoveTopic {
             stream: input.stream.clone(),
             name: input.topic.clone(),
         },
-        _ => Effect::None,
+        Outcome::StreamNotFound | Outcome::ShadowStreamReadOnly | Outcome::TopicNotFound => {
+            Effect::None
+        }
     }
 }

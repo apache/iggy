@@ -33,13 +33,13 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::CreateStreamResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub name: String,
+pub(crate) struct Input {
+    pub(crate) name: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::NameAlreadyExists];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::NameAlreadyExists];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -54,12 +54,15 @@ pub fn sample(
         }),
         // Not targeted, as for `create_stream`: the fixed wrap set is always a
         // valid option, and the slab ceiling is out of a run's reach.
-        Outcome::InvalidOptionValue | Outcome::TooManyStreams => None,
+        Outcome::InvalidOptionValue
+        | Outcome::TooManyStreams
+        // The sim client names no stream with the shadow prefix.
+        | Outcome::InvalidStreamName => None,
     }
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.create_keyed_stream(&input.name)
 }
 
@@ -73,13 +76,14 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::AddStream {
             name: input.name.clone(),
         },
-        Outcome::NameAlreadyExists | Outcome::InvalidOptionValue | Outcome::TooManyStreams => {
-            Effect::None
-        }
+        Outcome::NameAlreadyExists
+        | Outcome::InvalidOptionValue
+        | Outcome::TooManyStreams
+        | Outcome::InvalidStreamName => Effect::None,
     }
 }

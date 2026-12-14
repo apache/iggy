@@ -29,7 +29,9 @@ use iggy::prelude::defaults::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
 use iggy::prelude::{
     IggyMessage, Partitioning, StreamClient, StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
-use integration::harness::{TestHarnessBuilder, TestServerConfig, wait_for_topic_messages_count};
+use integration::harness::{
+    TestHarnessBuilder, TestServerConfig, cargo_bin_path, wait_for_topic_messages_count,
+};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::{contains, starts_with};
 use serial_test::parallel;
@@ -51,7 +53,7 @@ struct TestTopicGetCmd {
 }
 
 impl TestTopicGetCmd {
-    fn new(
+    const fn new(
         stream_name: String,
         topic_name: String,
         using_stream_id: TestStreamId,
@@ -73,7 +75,7 @@ impl TestTopicGetCmd {
         }
     }
 
-    fn with_topic_options(
+    const fn with_topic_options(
         mut self,
         partitions_count: u32,
         durability: Durability,
@@ -413,13 +415,12 @@ pub async fn should_report_missing_topic() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["topic", "get", "--help"],
-            format!(
-                r#"Get topic detail for given topic ID and stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["topic", "get", "--help"],
+        format!(
+            r"Get topic detail for given topic ID and stream ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -430,7 +431,7 @@ Examples
  iggy topic get test debugs
  iggy topic get 2 debugs
 
-{USAGE_PREFIX} topic get <STREAM_ID> <TOPIC_ID>
+{USAGE_PREFIX} topic get [OPTIONS] <STREAM_ID> <TOPIC_ID>
 
 Arguments:
   <STREAM_ID>
@@ -444,37 +445,43 @@ Arguments:
           Topic ID can be specified as a topic name or ID
 
 Options:
+  -o, --output <OUTPUT>
+          Output format (table or json)
+{CLAP_INDENT}
+          [default: table]
+          [possible values: table, json]
+
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "get", "-h"],
             format!(
-                r#"Get topic detail for given topic ID and stream ID
+                r"Get topic detail for given topic ID and stream ID
 
-{USAGE_PREFIX} topic get <STREAM_ID> <TOPIC_ID>
+{USAGE_PREFIX} topic get [OPTIONS] <STREAM_ID> <TOPIC_ID>
 
 Arguments:
   <STREAM_ID>  Stream ID to get topic
   <TOPIC_ID>   Topic ID to get
 
 Options:
-  -h, --help  Print help (see more with '--help')
-"#,
+  -o, --output <OUTPUT>  Output format (table or json) [default: table] [possible values: table, json]
+  -h, --help             Print help (see more with '--help')
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
@@ -495,8 +502,7 @@ pub async fn should_show_persisted_durability_created_through_cli() {
     let socket_address = harness.server().tcp_addr().unwrap();
     clear_session_entry(socket_address);
     let cli = || {
-        #[allow(deprecated)]
-        let mut command = Command::cargo_bin("iggy").unwrap();
+        let mut command = Command::new(cargo_bin_path("iggy").unwrap());
         command.env("IGGY_TOKEN", "").env("COLUMNS", "200").args([
             "--tcp-server-address",
             &address,

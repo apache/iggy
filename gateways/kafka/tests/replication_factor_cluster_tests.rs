@@ -17,6 +17,17 @@
 
 //! A Kafka replication factor on a cluster of three Iggy nodes. Iggy stores it (#4692) and
 //! refuses one above the node count, and Metadata reports as many replicas.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,6 +126,7 @@ async fn given_three_nodes_when_creating_topics_should_store_the_factor_and_repo
     let outcome = create_topics::handle(
         &state,
         &ConnectionState::default(),
+        None,
         CREATE_TOPICS_VERSION,
         encode(&request, CREATE_TOPICS_VERSION),
     )

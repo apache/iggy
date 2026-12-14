@@ -21,6 +21,18 @@
 //! `replica_user_timeout`.
 
 #![cfg(target_os = "linux")]
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 
 mod common;
 
@@ -50,7 +62,6 @@ const POLL: Duration = Duration::from_millis(1);
 const SHUTDOWN: Duration = Duration::from_secs(2);
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn peer_that_stops_reading_loses_its_link() {
     let bus = Rc::new(IggyMessageBus::with_tunables(
         0,
@@ -69,7 +80,7 @@ async fn peer_that_stops_reading_loses_its_link() {
     start_connector(
         &bus,
         0,
-        vec![(PEER, addr)],
+        vec![(PEER, addr.try_into().unwrap())],
         install_dialed_replicas_locally(Rc::clone(&bus), on_message),
         bus.config().reconnect_period,
     )
@@ -103,7 +114,7 @@ async fn peer_that_stops_reading_loses_its_link() {
     drop(stalled);
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`FRAME_SIZE` is 64 KiB")]
 fn frame() -> Message<GenericHeader> {
     Message::<GenericHeader>::new(FRAME_SIZE).transmute_header(|_, header: &mut GenericHeader| {
         header.command = Command::Prepare;

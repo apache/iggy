@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Creates a stream and a user for each tenant, where each user can reach only
+//! the stream of its tenant, and sends messages to three topics of each stream.
+//! Run `multi-tenant-consumer` to read them. The environment variables
+//! `TENANTS_COUNT`, `PRODUCERS_COUNT`, `PARTITIONS_COUNT` and `ENSURE_ACCESS`
+//! change the setup, and `--help` lists the flags.
+
 use futures_util::future::join_all;
 use iggy::prelude::*;
 use iggy_examples::shared::args::Args;
@@ -23,7 +29,7 @@ use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::str::FromStr;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -41,7 +47,7 @@ struct Tenant {
 }
 
 impl Tenant {
-    pub fn new(id: u32, stream: String, user: String, client: IggyClient) -> Self {
+    pub const fn new(id: u32, stream: String, user: String, client: IggyClient) -> Self {
         Self {
             id,
             stream,
@@ -64,7 +70,7 @@ struct TenantProducer {
 }
 
 impl TenantProducer {
-    pub fn new(id: u32, stream: String, topic: String, producer: IggyProducer) -> Self {
+    pub const fn new(id: u32, stream: String, topic: String, producer: IggyProducer) -> Self {
         Self {
             id,
             stream,
@@ -75,35 +81,41 @@ impl TenantProducer {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`tenants` moves into the producer tasks and each list of producers moves into \
+              its tenant, so neither is dropped at the end of its scope"
+)]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("multi-tenant-producer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     let tenants_count = env::var("TENANTS_COUNT")
         .unwrap_or_else(|_| 3.to_string())
         .parse::<u32>()
-        .expect("Invalid tenants count");
+        .map_err(|error| format!("Invalid tenants count: {error}"))?;
 
     let producers_count = env::var("PRODUCERS_COUNT")
         .unwrap_or_else(|_| 3.to_string())
         .parse::<u32>()
-        .expect("Invalid producers count");
+        .map_err(|error| format!("Invalid producers count: {error}"))?;
 
     let partitions_count = env::var("PARTITIONS_COUNT")
         .unwrap_or_else(|_| 3.to_string())
         .parse::<u32>()
-        .expect("Invalid partitions count");
+        .map_err(|error| format!("Invalid partitions count: {error}"))?;
 
     let ensure_access = env::var("ENSURE_ACCESS")
         .unwrap_or_else(|_| "true".to_string())
         .parse::<bool>()
-        .expect("Invalid ensure stream access");
+        .map_err(|error| format!("Invalid ensure stream access: {error}"))?;
 
     print_info(&format!(
         "Multi-tenant producer has started, tenants: {tenants_count}, producers: {producers_count}, partitions: {partitions_count}"
     ));
+    let linger_time = args.get_interval()?.unwrap_or_default();
     let address = args.tcp_server_address;
 
     print_info("Creating root client to manage streams and users");
@@ -116,7 +128,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         let stream = format!("{name}_stream");
         let user = format!("{name}_producer");
         create_stream_and_user(&stream, &user, &root_client).await?;
-        streams_with_users.insert(stream, user);
+        let _: Option<String> = streams_with_users.insert(stream, user);
     }
 
     print_info("Disconnecting root client");
@@ -131,7 +143,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
 
     if ensure_access {
         print_info("Ensuring access to streams for each tenant");
-        for tenant in tenants.iter() {
+        for tenant in &tenants {
             let unavailable_streams = tenants
                 .iter()
                 .filter(|t| t.stream != tenant.stream)
@@ -144,7 +156,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     print_info(&format!(
         "Creating {producers_count} producer(s) for each tenant"
     ));
-    for tenant in tenants.iter_mut() {
+    for tenant in &mut tenants {
         let producers = create_producers(
             &tenant.client,
             producers_count,
@@ -152,7 +164,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
             &tenant.stream,
             TOPICS,
             args.messages_per_batch,
-            &args.interval,
+            linger_time,
         )
         .await?;
         tenant.add_producers(producers);
@@ -166,7 +178,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         "Starting {producers_count} producer(s) for each tenant"
     ));
     let mut tasks = Vec::new();
-    for tenant in tenants.into_iter() {
+    for tenant in tenants {
         let producers_tasks = start_producers(
             tenant.id,
             tenant.producers,
@@ -176,11 +188,19 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         tasks.extend(producers_tasks);
     }
 
-    join_all(tasks).await;
+    let _: Vec<Result<(), JoinError>> = join_all(tasks).await;
     print_info("Disconnecting clients");
     Ok(())
 }
 
+#[expect(
+    clippy::panic,
+    reason = "each producer writes to one of TOPICS, and the match lists all of them"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the payload is a short text that is not empty, so it is a valid message"
+)]
 fn start_producers(
     tenant_id: u32,
     producers: Vec<TenantProducer>,
@@ -220,8 +240,8 @@ fn start_producers(
                 let mut messages = Vec::with_capacity(batch_length as usize);
                 for _ in 1..=batch_length {
                     let payload = format!("{message}-{producer_id}-{message_id}");
-                    let message = IggyMessage::from_str(&payload).expect("Invalid message");
-                    messages.push(message);
+                    let iggy_message = IggyMessage::from_str(&payload).expect("Invalid message");
+                    messages.push(iggy_message);
                 }
 
                 if let Err(error) = producer.producer.send(messages).await {
@@ -251,8 +271,8 @@ async fn create_producers(
     stream: &str,
     topics: &[&str],
     batch_length: u32,
-    interval: &str,
-) -> Result<Vec<TenantProducer>, IggyError> {
+    linger_time: IggyDuration,
+) -> Result<Vec<TenantProducer>, Box<dyn Error>> {
     let mut producers = Vec::new();
     for topic in topics {
         for id in 1..=producers_count {
@@ -261,7 +281,7 @@ async fn create_producers(
                 .direct(
                     DirectConfig::builder()
                         .batch_length(batch_length)
-                        .linger_time(IggyDuration::from_str(interval).expect("Invalid duration"))
+                        .linger_time(linger_time)
                         .build(),
                 )
                 .partitioning(Partitioning::balanced())
@@ -287,11 +307,11 @@ async fn ensure_stream_access(
     client: &IggyClient,
     available_stream: &str,
     unavailable_streams: &[&str],
-) -> Result<(), IggyError> {
-    client
+) -> Result<(), Box<dyn Error>> {
+    let _: StreamDetails = client
         .get_stream(&available_stream.try_into()?)
         .await?
-        .unwrap_or_else(|| panic!("No access to stream: {available_stream}"));
+        .ok_or_else(|| format!("No access to stream: {available_stream}"))?;
     info!("Ensured access to stream: {available_stream}");
     for stream in unavailable_streams {
         match client.get_stream(&Identifier::named(stream)?).await {
@@ -302,9 +322,9 @@ async fn ensure_stream_access(
                 info!("Ensured no access to stream: {stream} (not visible)");
             }
             Ok(Some(_)) => {
-                panic!("Access to stream: {stream} should not be allowed");
+                return Err(format!("Access to stream: {stream} should not be allowed").into());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -330,15 +350,14 @@ async fn create_stream_and_user(
         .create_stream(stream_name, &StreamCreateOptions::default())
         .await?;
     info!("Created stream: {stream_name} with ID: {}", stream.id);
-    let mut streams_permissions = BTreeMap::new();
-    streams_permissions.insert(
+    let streams_permissions = BTreeMap::from([(
         stream.id as usize,
         StreamPermissions {
             read_stream: true,
             manage_topics: true,
             ..Default::default()
         },
-    );
+    )]);
     let permissions = Permissions {
         streams: Some(streams_permissions),
         ..Default::default()

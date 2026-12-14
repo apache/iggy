@@ -53,7 +53,7 @@ async fn should_block_deletion_until_all_consumers_pass_segment(
     delete_segments_scenario::run_multi_consumer_barrier(harness, restart_server).await;
 }
 
-fn restart_off() -> bool {
+const fn restart_off() -> bool {
     false
 }
 
@@ -64,6 +64,6 @@ async fn given_empty_active_segment_after_retention_when_fetching_should_advance
     delete_segments_scenario::run_fetch_after_retention(harness).await;
 }
 
-fn restart_on() -> bool {
+const fn restart_on() -> bool {
     true
 }

@@ -210,6 +210,7 @@ public class MessagesTcpClient implements MessagesClient {
             PollingStrategy strategy,
             long count,
             DeferredPollOptions options) {
+        consumer.requirePollable();
         options.validate(count);
         long deadline = System.nanoTime() + options.requestTimeout().toNanos();
         return pollRouter.onClientLoop(pollPartition(
@@ -236,6 +237,7 @@ public class MessagesTcpClient implements MessagesClient {
             Long count,
             boolean autoCommit,
             DeferredPollOptions options) {
+        consumer.requirePollable();
         long deadline = options == null
                 ? pollRouter.operationDeadline()
                 : System.nanoTime() + options.requestTimeout().toNanos();
@@ -385,6 +387,7 @@ public class MessagesTcpClient implements MessagesClient {
             boolean autoCommit,
             DeferredPollOptions options,
             AsyncTcpConnection.TransientFailoverState state) {
+        consumer.requirePollable();
         requireWirePartitionIds(targets.keySet(), FETCH);
         FetchMessages.validate(targets, count, options);
         long deadline = System.nanoTime() + options.requestTimeout().toNanos();

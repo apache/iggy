@@ -43,6 +43,10 @@ runs:
       uses: ./.github/actions/utils/setup-rust
       with:
         read-cache: "false"
+        # cargo-about reads `cargo metadata` and compiles nothing, so the job
+        # needs no native libraries and no extra disk.
+        install-system-dependencies: "false"
+        free-disk-space: "false"
 
     - name: Install cargo-about
       shell: bash
@@ -61,7 +65,7 @@ runs:
       run: ./scripts/ci/third-party-licenses.sh --validate
            --manifest core/server/Cargo.toml
            --manifest core/cli/Cargo.toml
-           --manifest web
+           --manifest core/web_ui/Cargo.toml
 
     - name: Validate iggy-mcp bundle
       shell: bash
@@ -81,4 +85,4 @@ runs:
 
     - name: Validate web UI bundle
       shell: bash
-      run: ./scripts/ci/third-party-licenses.sh --validate --manifest web
+      run: ./scripts/ci/third-party-licenses.sh --validate --manifest core/web_ui/Cargo.toml

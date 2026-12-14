@@ -44,29 +44,39 @@ use crate::stream_keys::{
 };
 use crate::users::maybe_rewrite_user_password_request;
 use crate::wire::{request_body, rewrite_request_body};
+use configs::cluster::ClusterConfig;
+use configs::geo::check_origin;
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, DeletePartitionsRequest,
 };
-use iggy_binary_protocol::requests::streams::CreateStreamRequest;
-use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceRequest};
-use iggy_binary_protocol::requests::topics::CreateTopicRequest;
+use iggy_binary_protocol::requests::segments::DeleteSegmentsRequest;
+use iggy_binary_protocol::requests::streams::{CreateStreamRequest, DeleteStreamRequest};
+use iggy_binary_protocol::requests::system::{
+    ResourceTarget, RetireGeoOriginRequest, UpdateResourceRequest,
+};
+use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, Operation, PrepareHeader, RoutedRequestHeader, WireDecode,
     WireEncode, WireIdentifier, WireOptions,
 };
+use iggy_common::ReplicaEndpoint;
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
     AdmittedOptions, IggyByteSize, IggyError, MaxTopicSize, OptionAdmissionContext, OptionColumns,
     OptionOperation, OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions,
-    TopicResolvedOptions, UserStatus, admit, derived_defaults, validate_preallocated_topic_bytes,
+    TopicResolvedOptions, UserStatus, admit, admit_geo_link_origin, derived_defaults,
+    validate_geo_mode_switch, validate_geo_topic, validate_local_retention,
+    validate_preallocated_topic_bytes, validate_read_cache, validate_segment_max_age,
     validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::shadow::is_shadow_stream_name;
 use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use server_common::Message;
@@ -120,8 +130,9 @@ pub struct RewriteDeny {
 pub fn tcp_chain<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
+    cluster: &ClusterConfig,
     transport_client_id: u128,
-    request: Message<RoutedRequestHeader>,
+    client_request: Message<RoutedRequestHeader>,
 ) -> Result<(Message<RoutedRequestHeader>, Option<String>), RewriteDeny>
 where
     B: ShellBus,
@@ -130,8 +141,8 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let (request, raw_pat_token) =
-        maybe_rewrite_pat_request(sessions, transport_client_id, request)
+    let (pat_rewritten, raw_pat_token) =
+        maybe_rewrite_pat_request(sessions, transport_client_id, client_request)
             // Malformed body or a lost session binding.
             .map_err(|error| RewriteDeny {
                 stage: RewriteStage::PersonalAccessToken,
@@ -142,15 +153,17 @@ where
     // hash directly. A wrong current password is not denied here: it rides
     // consensus and applies as a committed InvalidCredentials no-op, so the only
     // Err returned is a malformed body.
-    let request =
-        maybe_rewrite_user_password_request(shard, request).map_err(|error| RewriteDeny {
+    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, true)
+        .map_err(|error| RewriteDeny {
             stage: RewriteStage::UserPassword,
             error,
         })?;
     let user_id = sessions.borrow().get_user_id(transport_client_id);
-    let bounded = static_bounds(shard, user_id, request).map_err(|error| RewriteDeny {
-        stage: RewriteStage::StaticBounds,
-        error,
+    let bounded = static_bounds(shard, user_id, cluster, password_rewritten).map_err(|error| {
+        RewriteDeny {
+            stage: RewriteStage::StaticBounds,
+            error,
+        }
     })?;
     let key_context = shard.plane.partitions().key_context();
     let request = maybe_rewrite_secret_options_request(&key_context, bounded, || {
@@ -185,7 +198,8 @@ where
 pub fn http_chain<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
-    request: Message<RoutedRequestHeader>,
+    cluster: &ClusterConfig,
+    client_request: Message<RoutedRequestHeader>,
 ) -> Result<(Message<RoutedRequestHeader>, Option<String>), IggyError>
 where
     B: ShellBus,
@@ -194,9 +208,9 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let (request, raw_token) = rewrite_pat_request_for_user(user_id, request)?;
-    let request = maybe_rewrite_user_password_request(shard, request)?;
-    let bounded = static_bounds(shard, Some(user_id), request)?;
+    let (pat_rewritten, raw_token) = rewrite_pat_request_for_user(user_id, client_request)?;
+    let password_rewritten = maybe_rewrite_user_password_request(shard, pat_rewritten, false)?;
+    let bounded = static_bounds(shard, Some(user_id), cluster, password_rewritten)?;
     let key_context = shard.plane.partitions().key_context();
     let request = maybe_rewrite_secret_options_request(&key_context, bounded, || {
         shard
@@ -361,9 +375,14 @@ pub fn warn_unenforceable_topic_size_on_partition_add(
 /// stage builds its body without encoding a client key again, and a refused
 /// one has its copies of the key erased. `user_id` is the acting user, `None`
 /// when the transport has not bound one.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the `Operation`s named here have static bounds, and every other operation passes unchanged"
+)]
 fn static_bounds<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: Option<u32>,
+    cluster: &ClusterConfig,
     request: Message<RoutedRequestHeader>,
 ) -> Result<Bounded, IggyError>
 where
@@ -373,6 +392,7 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    refuse_shadow_write(shard.plane.metadata().mux_stm.streams(), &request)?;
     match request.header().operation {
         Operation::CreateTopic => CreateTopicRequest::decode_from(request_body(&request))
             .map_err(|_| IggyError::InvalidCommand)
@@ -403,13 +423,22 @@ where
                     );
                     return Err(IggyError::InvalidReplicationFactor);
                 }
+                validate_geo_topic(&admitted.explicit)?;
+                refuse_geo_link_without_origin(shard, &admitted.explicit)?;
+                // No ruling on `tiered_storage` or a geo `topic_type` here:
+                // whether the cluster can tier or hold a geo topic is known to
+                // the metadata primary alone, and it checks every request it
+                // prepares.
                 let mut stored = derived_defaults(OptionsScope::Topic, &admitted.explicit)?;
                 stored.extend(admitted.explicit);
+                validate_local_retention(&stored)?;
+                validate_read_cache(&stored)?;
                 let resolved = TopicResolvedOptions::from(&stored);
                 let segment_size = resolved.runtime.effective_segment_size().as_bytes_u64();
                 if resolved.runtime.preallocate_segments == Some(true) {
                     validate_preallocated_topic_bytes(segment_size, create_topic.partitions_count)?;
                 }
+                validate_segment_max_age(resolved.runtime)?;
                 let max_topic_size = resolved.max_topic_size;
                 validate_topic_bounds(create_topic.partitions_count, max_topic_size, segment_size)?;
                 warn_unenforceable_topic_size(
@@ -443,6 +472,8 @@ where
             .map_err(|_| IggyError::InvalidCommand)
             .and_then(|patch| patch_bounds(shard, user_id, &patch))?,
         Operation::CreateStream => return bound_stream_create(request),
+        Operation::RetireGeoOrigin => bound_geo_retirement(&request)?,
+        Operation::ManageCluster => bound_cluster_management(shard, user_id, cluster, &request)?,
         Operation::CreateUser => {
             let mut create_user = CreateUserRequest::decode_from(request_body(&request))
                 .map_err(|_| IggyError::InvalidCommand)?;
@@ -454,7 +485,8 @@ where
                     ..OptionColumns::default()
                 },
             )?;
-            UserStatus::from_code(create_user.status).map_err(|_| IggyError::InvalidUserStatus)?;
+            let _: UserStatus = UserStatus::from_code(create_user.status)
+                .map_err(|_| IggyError::InvalidUserStatus)?;
             if let Some(options) = canonical_block(&create_user.options, &admitted)? {
                 create_user.options = options;
                 return rewrite_request_body(&request, &create_user.to_bytes())
@@ -466,6 +498,198 @@ where
     Ok(Bounded::Request(request))
 }
 
+/// Refuse a create of a `geo_link` topic on a node that sets no `[geo]
+/// origin`.
+///
+/// The primary answers a request it refuses for anything but readiness by
+/// ending the session, so the missing origin is refused here, with this
+/// node's setting, which every node of a cluster shares.
+fn refuse_geo_link_without_origin<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    explicit: &ResourceOptions,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let has_origin = shard.plane.metadata().geo_topic_admission().has_origin;
+    admit_geo_link_origin(explicit, has_origin).inspect_err(|_| {
+        warn!(
+            "refusing a geo topic in the geo_link mode: this node sets no [geo] origin, and no \
+             peer can link a topic without it"
+        );
+    })
+}
+
+/// Refuse a client write to a shadow stream before it takes a replicated
+/// log entry. Apply refuses the same, for a request that reached the primary
+/// before this node learned of the stream. A body that does not decode passes,
+/// for the stage that decodes it to refuse. A delete of a shadow stream or
+/// topic passes once the stream's origin retired.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the `Operation`s named here are the writes that this check refuses on a shadow stream, and every other operation passes"
+)]
+fn refuse_shadow_write(
+    streams: &Streams,
+    request: &Message<RoutedRequestHeader>,
+) -> Result<(), IggyError> {
+    let body = request_body(request);
+    let stream_id = match request.header().operation {
+        Operation::CreateTopic => CreateTopicRequest::decode_from(body)
+            .ok()
+            .map(|create| create.stream_id),
+        Operation::CreatePartitions => CreatePartitionsRequest::decode_from(body)
+            .ok()
+            .map(|create| create.stream_id),
+        Operation::DeletePartitions => DeletePartitionsRequest::decode_from(body)
+            .ok()
+            .map(|delete| delete.stream_id),
+        Operation::DeleteTopic => {
+            return refuse_shadow_delete(
+                streams,
+                DeleteTopicRequest::decode_from(body)
+                    .ok()
+                    .map(|delete| delete.stream_id),
+            );
+        }
+        Operation::DeleteStream => {
+            return refuse_shadow_delete(
+                streams,
+                DeleteStreamRequest::decode_from(body)
+                    .ok()
+                    .map(|delete| delete.stream_id),
+            );
+        }
+        Operation::DeleteSegments => DeleteSegmentsRequest::decode_from(body)
+            .ok()
+            .map(|delete| delete.stream_id),
+        Operation::UpdateResource => {
+            UpdateResourceRequest::decode_from(body)
+                .ok()
+                .and_then(|patch| match patch.target {
+                    ResourceTarget::Stream { stream_id }
+                    | ResourceTarget::Topic { stream_id, .. } => Some(stream_id),
+                    ResourceTarget::User { .. } => None,
+                })
+        }
+        _ => None,
+    };
+    if stream_id.is_some_and(|stream_id| streams.is_shadow_stream(&stream_id)) {
+        return Err(IggyError::ShadowStreamReadOnly);
+    }
+    Ok(())
+}
+
+/// Refuse the retirement of an origin whose name no cluster can take.
+fn bound_geo_retirement(request: &Message<RoutedRequestHeader>) -> Result<(), IggyError> {
+    let retire = RetireGeoOriginRequest::decode_from(request_body(request))
+        .map_err(|_| IggyError::InvalidCommand)?;
+    check_origin(retire.origin.as_str()).map_err(|reason| {
+        debug!(
+            origin = retire.origin.as_str(),
+            reason, "refusing to retire a geo origin whose name no cluster can take"
+        );
+        IggyError::InvalidFormat
+    })
+}
+
+/// Refuse a membership change no replica could apply. An admission needs a
+/// literal replica address other than the unspecified one and a nonzero
+/// replica port, as a roster node does.
+///
+/// The cluster configuration is read only for a caller this node lets manage
+/// the cluster: an admission then also needs a clustered server that
+/// authenticates its replica links, and a slot and a replica endpoint no
+/// roster node holds. Apply checks the permission again at commit.
+fn bound_cluster_management<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    user_id: Option<u32>,
+    cluster: &ClusterConfig,
+    request: &Message<RoutedRequestHeader>,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let manage = ManageClusterRequest::decode_from(request_body(request))
+        .map_err(|_| IggyError::InvalidCommand)?;
+    if manage.request_id == 0 {
+        return Err(IggyError::InvalidCommand);
+    }
+    if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
+        let users = shard.plane.metadata().mux_stm.users();
+        if !user_id.is_some_and(|user_id| {
+            users
+                .authorize(|permissioner| permissioner.manage_cluster(user_id))
+                .is_ok()
+        }) {
+            return Err(IggyError::Unauthorized);
+        }
+        if !cluster.enabled {
+            return Err(IggyError::FeatureUnavailable);
+        }
+        if !cluster.auth.enabled {
+            return Err(IggyError::ClusterActivationRequiresAuth);
+        }
+        return Ok(());
+    }
+    let WireClusterAction::AdmitNode(admission) = &manage.action else {
+        return Ok(());
+    };
+    let target = ReplicaEndpoint::new(admission.endpoint.ip.as_str(), admission.endpoint.replica)
+        .map_err(|_| IggyError::InvalidFormat)?;
+    let users = shard.plane.metadata().mux_stm.users();
+    let authorized = user_id.is_some_and(|user_id| {
+        users
+            .authorize(|permissioner| permissioner.manage_cluster(user_id))
+            .is_ok()
+    });
+    if !authorized {
+        return Err(IggyError::Unauthorized);
+    }
+    if !cluster.enabled {
+        return Err(IggyError::FeatureUnavailable);
+    }
+    if !cluster.auth.enabled {
+        return Err(IggyError::ClusterJoinRequiresAuth);
+    }
+    let released = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| inner.cluster.released_slots());
+    let conflicts = cluster.roster_replica_endpoints().any(|(slot, endpoint)| {
+        released & (1 << slot) == 0
+            && (admission.requested_slot == Some(slot) || endpoint == target)
+    });
+    if conflicts {
+        return Err(IggyError::ClusterNodeConflict);
+    }
+    Ok(())
+}
+
+/// Refuse a client delete of a shadow stream, or of a topic in one, whose
+/// origin has not retired.
+fn refuse_shadow_delete(
+    streams: &Streams,
+    stream_id: Option<WireIdentifier>,
+) -> Result<(), IggyError> {
+    if stream_id.is_some_and(|stream_id| {
+        streams.is_shadow_stream(&stream_id) && !streams.is_retired_shadow_stream(&stream_id)
+    }) {
+        return Err(IggyError::ShadowStreamReadOnly);
+    }
+    Ok(())
+}
+
 /// Decode and admit a stream create, handed on decoded with its admitted
 /// options. A refused one has its copies of a client key erased.
 fn bound_stream_create(request: Message<RoutedRequestHeader>) -> Result<Bounded, IggyError> {
@@ -473,6 +697,10 @@ fn bound_stream_create(request: Message<RoutedRequestHeader>) -> Result<Bounded,
         erase_stream_create(request, None);
         return Err(IggyError::InvalidCommand);
     };
+    if is_shadow_stream_name(create.name.as_str()) {
+        erase_stream_create(request, Some(create));
+        return Err(IggyError::InvalidStreamName);
+    }
     let admitted = admit_create(
         OptionsScope::Stream,
         &create.options,
@@ -527,9 +755,28 @@ where
     let users = metadata.mux_stm.users();
     let authorized_user_id =
         user_id.filter(|user_id| may_update(streams, users, *user_id, &patch.target));
-    let current = authorized_user_id.and_then(|_| stored_options(streams, users, &patch.target));
-    let stored_state_visible = current.is_some();
-    let admitted = admit_patch(patch, current)?;
+    let stored = authorized_user_id.and_then(|_| stored_options(streams, users, &patch.target));
+    let stored_state_visible = stored.is_some();
+    let is_topic_patch = matches!(patch.target, ResourceTarget::Topic { .. });
+    let patched_from = is_topic_patch.then(|| stored.clone()).flatten();
+    let admitted = admit_patch(patch, stored)?;
+    if let Some(current) = patched_from {
+        // A rule between two keys reads the one this patch leaves alone from
+        // the stored map, so a patch of either key meets it.
+        let patched = admitted.patched(&current)?;
+        validate_local_retention(&patched)?;
+        validate_read_cache(&patched)?;
+        validate_geo_mode_switch(&current, &patched)?;
+    }
+    if matches!(patch.target, ResourceTarget::Stream { .. })
+        && admitted
+            .columns
+            .name
+            .as_deref()
+            .is_some_and(is_shadow_stream_name)
+    {
+        return Err(IggyError::InvalidStreamName);
+    }
     if let (Some(actor_id), ResourceTarget::User { user_id: target_id }) =
         (authorized_user_id, &patch.target)
     {
@@ -674,22 +921,35 @@ fn admit_patch(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{
         SpyBus, TestShard, create_one_partition, create_reader_request, prepare_message,
         register_reply, request_message, test_shard, test_shard_with_key_context,
     };
+    use crate::session_manager::SessionBinding;
     use bytes::Bytes;
+    use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
+    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::cluster::WireAdmitNode;
     use iggy_binary_protocol::requests::system::WireResetKeys;
-    use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
-    use iggy_binary_protocol::{MAX_OPTIONS, WireName};
+    use iggy_binary_protocol::requests::topics::{
+        CreateTopicWithAssignmentsRequest, UpdateTopicResolvedRequest,
+    };
+    use iggy_binary_protocol::{Command, MAX_OPTIONS, WireName};
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
     use iggy_common::wire_conversions::resource_options_from_wire;
     use iggy_common::{
-        HeaderKey, HeaderValue, IggyDuration, IggyExpiry, OptionKey, OptionValue, OptionsUpdate,
-        ServerKeyContext, StreamCreateOptions, StreamEncryptionKey, StreamKeyOrigin,
-        TopicUpdateOptions, UserUpdateOptions, stream_wrap_set, text,
+        GeoMode, GeoTopicDurations, HeaderKey, HeaderValue, IggyDuration, IggyExpiry, OptionKey,
+        OptionValue, OptionsUpdate, PartitionResizePolicy, ServerKeyContext, StreamCreateOptions,
+        StreamEncryptionKey, StreamKeyOrigin, TopicReadCache, TopicType, TopicUpdateOptions,
+        UserUpdateOptions, stream_wrap_set, text,
     };
     use message_bus::installer::conn_info::ClientTransportKind;
     use metadata::stm::StateMachine as _;
@@ -700,19 +960,207 @@ mod tests {
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
 
+    fn joining_cluster(auth: bool) -> ClusterConfig {
+        let node = |replica_id: u8, ip: &str| configs::cluster::ClusterNodeConfig {
+            name: format!("node-{replica_id}"),
+            ip: Some(ip.to_owned()),
+            hostname: None,
+            advertised_address: None,
+            advertised_addresses: Vec::new(),
+            replica_id,
+            ports: configs::cluster::TransportPorts {
+                tcp_replica: Some(8091),
+                ..configs::cluster::TransportPorts::default()
+            },
+            rack: None,
+        };
+        ClusterConfig {
+            enabled: true,
+            auth: configs::cluster::ClusterAuthConfig {
+                enabled: auth,
+                ..configs::cluster::ClusterAuthConfig::default()
+            },
+            nodes: vec![node(0, "10.0.0.1"), node(2, "10.0.0.3")],
+            ..ClusterConfig::default()
+        }
+    }
+
+    fn admission(slot: Option<u8>, ip: &str) -> ManageClusterRequest {
+        ManageClusterRequest {
+            request_id: 7,
+            expected_revision: 0,
+            action: WireClusterAction::AdmitNode(WireAdmitNode {
+                requested_slot: slot,
+                endpoint: WireNodeEndpoint {
+                    name: WireName::new("joiner").unwrap(),
+                    ip: WireName::new(ip).unwrap(),
+                    tcp: 8090,
+                    quic: 0,
+                    http: 0,
+                    websocket: 0,
+                    replica: 8091,
+                },
+                rack: None,
+                grant_verifier: [1; 32],
+                expires_at_us: u64::MAX,
+            }),
+        }
+    }
+
+    /// Bound `request` for `user_id` on a node that holds the root user and a
+    /// reader without `manage_servers`.
+    fn bound(
+        user_id: u32,
+        cluster: &ClusterConfig,
+        request: &ManageClusterRequest,
+    ) -> Result<ManageClusterRequest, IggyError> {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        let created = metadata
+            .mux_stm
+            .update(prepare_message(
+                Operation::CreateUser,
+                1,
+                3,
+                &create_reader_request().to_bytes(),
+            ))
+            .expect("the reader is created");
+        assert_eq!(created.code, 0);
+        let (bounded, _) = http_chain(
+            &shard,
+            user_id,
+            cluster,
+            request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
+        )?;
+        Ok(ManageClusterRequest::decode_from(request_body(&bounded)).unwrap())
+    }
+
     #[test]
-    #[allow(clippy::too_many_lines)]
+    fn given_a_membership_change_when_bounding_should_pass_the_body_unchanged_or_refuse_what_no_replica_applies()
+     {
+        let cluster = joining_cluster(true);
+        let joiner = admission(None, "10.0.0.9");
+        let named = admission(None, "joiner.example");
+        let mut mixed = cluster.clone();
+        mixed.nodes[0].ip = None;
+        mixed.nodes[0].hostname = Some("VOTER.example".to_owned());
+        let anonymous = ManageClusterRequest {
+            request_id: 0,
+            ..joiner.clone()
+        };
+        let cancel = ManageClusterRequest {
+            request_id: 8,
+            expected_revision: 3,
+            action: WireClusterAction::CancelAdmission { operation_id: 1 },
+        };
+        let conflict = Err(IggyError::ClusterNodeConflict);
+        let cases = [
+            (&cluster, joiner.clone(), Ok(joiner.clone())),
+            (&cluster, cancel.clone(), Ok(cancel)),
+            (&cluster, named.clone(), Ok(named)),
+            (&mixed, admission(None, "voter.example"), conflict.clone()),
+            (
+                &joining_cluster(false),
+                joiner.clone(),
+                Err(IggyError::ClusterJoinRequiresAuth),
+            ),
+            (
+                &ClusterConfig::default(),
+                joiner,
+                Err(IggyError::FeatureUnavailable),
+            ),
+            (&cluster, admission(Some(2), "10.0.0.9"), conflict.clone()),
+            (&cluster, admission(None, "10.0.0.3"), conflict.clone()),
+            (&cluster, admission(None, "::ffff:10.0.0.3"), conflict),
+            (
+                &cluster,
+                admission(None, "joiner..example"),
+                Err(IggyError::InvalidFormat),
+            ),
+            (&cluster, anonymous, Err(IggyError::InvalidCommand)),
+        ];
+        for (cluster, request, expected) in cases {
+            assert_eq!(
+                bound(DEFAULT_ROOT_USER_ID, cluster, &request),
+                expected,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_unspecified_joiner_address_when_bounding_an_admission_should_refuse_it_for_any_caller()
+     {
+        const READER: u32 = 1;
+        let cluster = joining_cluster(true);
+        for ip in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            for user_id in [DEFAULT_ROOT_USER_ID, READER] {
+                assert_eq!(
+                    bound(user_id, &cluster, &admission(None, ip)),
+                    Err(IggyError::InvalidFormat),
+                    "{ip} for user {user_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_caller_without_manage_servers_when_bounding_an_admission_should_deny_before_consensus()
+     {
+        const READER: u32 = 1;
+        let conflicting = admission(Some(2), "10.0.0.3");
+        for (setup, cluster) in [
+            ("no clustering", ClusterConfig::default()),
+            ("no replica auth", joining_cluster(false)),
+            ("a taken slot and endpoint", joining_cluster(true)),
+        ] {
+            assert_eq!(
+                bound(READER, &cluster, &conflicting),
+                Err(IggyError::Unauthorized),
+                "{setup}"
+            );
+        }
+    }
+
+    #[test]
     fn given_patch_constraints_when_using_either_chain_should_return_same_error() {
         let bus = SpyBus::default();
         let shard = Rc::new(test_shard(&bus, 0, 1, 1));
         create_one_partition(&shard);
         let sessions = root_sessions(&shard, 1);
+        let cases = option_patch_cases()
+            .into_iter()
+            .chain(option_request_cases());
+
+        for (operation, body, expected) in cases {
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(operation, 1, 1, 1, &body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(operation, 1, 1, 1, &body),
+            )
+            .map(|_| ());
+            assert_eq!(tcp, Err(expected.clone()), "binary chain, {operation:?}");
+            assert_eq!(http, Err(expected), "HTTP chain, {operation:?}");
+        }
+    }
+
+    /// Update patches that each chain must refuse, with the error it returns.
+    fn option_patch_cases() -> Vec<(Operation, Bytes, IggyError)> {
         let topic = || ResourceTarget::Topic {
             stream_id: WireIdentifier::numeric(0),
             topic_id: WireIdentifier::numeric(0),
-        };
-        let stream = || ResourceTarget::Stream {
-            stream_id: WireIdentifier::numeric(0),
         };
         let raw_topic_patch = |key: OptionKey, value: &str| {
             let patch = TopicUpdateOptions {
@@ -728,17 +1176,6 @@ mod tests {
             }
             .to_bytes()
         };
-        let short_username = UserUpdateOptions {
-            raw: BTreeMap::from([(OptionKey::Username.to_string(), "ab".to_owned())]),
-            ..UserUpdateOptions::default()
-        }
-        .to_patch()
-        .unwrap();
-        let mut name_column = ResourceOptions::new();
-        name_column.insert(
-            HeaderKey::from(OptionKey::Name),
-            OptionValue::explicit(HeaderValue::try_from("shadow").unwrap()),
-        );
         let json_patch = |target: ResourceTarget, body: &str| {
             let patch = serde_json::from_str::<OptionsUpdate>(body)
                 .unwrap()
@@ -754,7 +1191,7 @@ mod tests {
         let user = || ResourceTarget::User {
             user_id: WireIdentifier::numeric(0),
         };
-        let cases: Vec<(Operation, Bytes, IggyError)> = vec![
+        vec![
             (
                 Operation::UpdateResource,
                 json_patch(topic(), r#"{"name": 42}"#),
@@ -778,6 +1215,27 @@ mod tests {
                     IggyByteSize::from(iggy_common::DEFAULT_SEGMENT_SIZE),
                 ),
             ),
+        ]
+    }
+
+    /// Resource updates and stream creations that each chain must refuse,
+    /// with the error it returns.
+    fn option_request_cases() -> Vec<(Operation, Bytes, IggyError)> {
+        let stream = || ResourceTarget::Stream {
+            stream_id: WireIdentifier::numeric(0),
+        };
+        let short_username = UserUpdateOptions {
+            raw: BTreeMap::from([(OptionKey::Username.to_string(), "ab".to_owned())]),
+            ..UserUpdateOptions::default()
+        }
+        .to_patch()
+        .unwrap();
+        let mut name_column = ResourceOptions::new();
+        name_column.insert(
+            HeaderKey::from(OptionKey::Name),
+            OptionValue::explicit(HeaderValue::try_from("shadow").unwrap()),
+        );
+        vec![
             (
                 Operation::UpdateResource,
                 UpdateResourceRequest {
@@ -843,26 +1301,882 @@ mod tests {
                 .to_bytes(),
                 IggyError::StreamEncryptionUnavailable,
             ),
-        ];
+        ]
+    }
 
-        for (operation, body, expected) in cases {
+    /// The edge cannot tell whether the cluster can tier, so turning tiered
+    /// storage on passes both chains and the metadata primary refuses it, as
+    /// a reply that leaves the session in place.
+    #[compio::test]
+    async fn given_tiered_storage_when_turned_on_should_pass_either_chain_and_be_refused_by_the_primary()
+     {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let sessions = root_sessions(&shard, 1);
+        let create = CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("tiered").unwrap(),
+            options: TopicCreateOptions {
+                tiered_storage: Some(true),
+                ..TopicCreateOptions::default()
+            }
+            .to_wire()
+            .unwrap(),
+        }
+        .to_bytes();
+        let patch = topic_patch(&[(OptionKey::TieredStorage, "true")], &[]);
+
+        for (operation, body) in [
+            (Operation::CreateTopic, &create),
+            (Operation::UpdateResource, &patch),
+        ] {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
-                request_message(operation, 1, 1, 1, &body),
+                request_message(operation, 1, 1, 1, body),
+            );
+            assert!(tcp.is_ok(), "binary chain, {operation:?}");
+            let (admitted, _) = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(operation, 1, 1, 1, body),
+            )
+            .unwrap_or_else(|error| panic!("HTTP chain, {operation:?}: {error}"));
+
+            let metadata = shard.plane.metadata();
+            assert!(!metadata.tiered_storage_cluster_ready());
+            let reply = metadata
+                .submit_request_in_process(admitted)
+                .await
+                .expect("the primary answers");
+            assert_eq!(reply.header().command, Command::Reply, "{operation:?}");
+            assert_eq!(
+                iggy_binary_protocol::result_code(reply.body()),
+                Some(IggyError::FeatureUnavailable.as_code()),
+                "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_tiered_storage_when_a_patch_turns_it_off_should_refuse_it_on_either_chain() {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let sessions = root_sessions(&shard, 1);
+        let expected = IggyError::OptionNotUpdatable(OptionKey::TieredStorage.to_string());
+        let body = topic_patch(&[(OptionKey::TieredStorage, "false")], &[]);
+        let tcp = tcp_chain(
+            &shard,
+            &sessions,
+            &ClusterConfig::default(),
+            1,
+            request_message(Operation::UpdateResource, 1, 1, 1, &body),
+        )
+        .map(|_| ())
+        .map_err(|deny| deny.error);
+        let http = http_chain(
+            &shard,
+            DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
+            request_message(Operation::UpdateResource, 1, 1, 1, &body),
+        )
+        .map(|_| ());
+        assert_eq!(tcp, Err(expected.clone()), "binary chain");
+        assert_eq!(http, Err(expected), "HTTP chain");
+    }
+
+    fn create_topic_body(name: &str, options: &TopicCreateOptions) -> Bytes {
+        CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new(name).unwrap(),
+            options: options.to_wire().unwrap(),
+        }
+        .to_bytes()
+    }
+
+    /// The edge cannot tell whether the cluster can hold a geo topic, so a
+    /// geo create passes both chains. A primary whose cluster cannot tier
+    /// refuses it, as a reply that leaves the session in place.
+    #[compio::test]
+    async fn given_a_geo_topic_when_created_should_pass_either_chain_and_be_refused_by_the_primary()
+    {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let sessions = root_sessions(&shard, 1);
+
+        for geo_mode in [None, Some(GeoMode::Geo), Some(GeoMode::GeoTiered)] {
+            let body = create_topic_body(
+                "geo",
+                &TopicCreateOptions {
+                    topic_type: Some(TopicType::Geo),
+                    geo_mode,
+                    ..TopicCreateOptions::default()
+                },
+            );
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::CreateTopic, 1, 1, 1, &body),
+            );
+            assert!(tcp.is_ok(), "binary chain, {geo_mode:?}");
+            let (admitted, _) = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::CreateTopic, 1, 1, 1, &body),
+            )
+            .unwrap_or_else(|error| panic!("HTTP chain, {geo_mode:?}: {error}"));
+
+            let reply = shard
+                .plane
+                .metadata()
+                .submit_request_in_process(admitted)
+                .await
+                .expect("the primary answers");
+            assert_eq!(reply.header().command, Command::Reply, "{geo_mode:?}");
+            assert_eq!(
+                iggy_binary_protocol::result_code(reply.body()),
+                Some(IggyError::FeatureUnavailable.as_code()),
+                "{geo_mode:?}"
+            );
+        }
+    }
+
+    /// The primary would evict a client over these refusals, so the edge must
+    /// answer them.
+    #[test]
+    fn given_a_setting_its_type_cannot_have_when_creating_a_topic_should_refuse_it_on_either_chain()
+    {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let sessions = root_sessions(&shard, 1);
+        let geo = |options: TopicCreateOptions| TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            ..options
+        };
+        let cases = [
+            (
+                TopicCreateOptions {
+                    geo_mode: Some(GeoMode::Geo),
+                    ..TopicCreateOptions::default()
+                },
+                OptionKey::GeoMode,
+            ),
+            (
+                TopicCreateOptions {
+                    topic_type: Some(TopicType::Normal),
+                    geo_mode: Some(GeoMode::GeoTiered),
+                    ..TopicCreateOptions::default()
+                },
+                OptionKey::GeoMode,
+            ),
+            (
+                geo(TopicCreateOptions {
+                    tiered_storage: Some(true),
+                    ..TopicCreateOptions::default()
+                }),
+                OptionKey::TieredStorage,
+            ),
+            (
+                geo(TopicCreateOptions {
+                    partition_resize_policy: Some(PartitionResizePolicy::Mutable),
+                    ..TopicCreateOptions::default()
+                }),
+                OptionKey::PartitionResizePolicy,
+            ),
+        ];
+
+        for (options, key) in cases {
+            let body = create_topic_body("topic", &options);
+            let expected = IggyError::InvalidOptionValue(key.to_string());
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::CreateTopic, 1, 1, 1, &body),
             )
             .map(|_| ())
             .map_err(|deny| deny.error);
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
-                request_message(operation, 1, 1, 1, &body),
+                &ClusterConfig::default(),
+                request_message(Operation::CreateTopic, 1, 1, 1, &body),
             )
             .map(|_| ());
-            assert_eq!(tcp, Err(expected.clone()), "binary chain, {operation:?}");
-            assert_eq!(http, Err(expected), "HTTP chain, {operation:?}");
+            assert_eq!(tcp, Err(expected.clone()), "binary chain, {key}");
+            assert_eq!(http, Err(expected), "HTTP chain, {key}");
         }
+    }
+
+    /// An edge that reads a geo topic refuses a patch of it by key, so the
+    /// client learns which key it may not change. Only its durations change.
+    #[test]
+    fn given_a_geo_topic_when_patching_it_should_refuse_any_key_but_its_durations_on_either_chain()
+    {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        commit_geo_topic(&shard, 3);
+        let sessions = root_sessions(&shard, 1);
+        let patch_geo = |update: TopicUpdateOptions| {
+            let patch = update.to_patch().expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(1),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let cases = [
+            (
+                patch_geo(TopicUpdateOptions {
+                    message_expiry: Some(IggyExpiry::ExpireDuration(
+                        IggyDuration::from_str("1h").unwrap(),
+                    )),
+                    ..TopicUpdateOptions::default()
+                }),
+                OptionKey::MessageExpiry,
+            ),
+            (
+                patch_geo(TopicUpdateOptions {
+                    raw_reset: [OptionKey::MessageExpiry.to_string()].into(),
+                    ..TopicUpdateOptions::default()
+                }),
+                OptionKey::MessageExpiry,
+            ),
+            (
+                patch_geo(TopicUpdateOptions {
+                    name: Some("renamed".to_owned()),
+                    ..TopicUpdateOptions::default()
+                }),
+                OptionKey::Name,
+            ),
+        ];
+
+        for (body, key) in cases {
+            let expected = IggyError::OptionNotUpdatable(key.to_string());
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::UpdateResource, 1, 1, 1, &body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, &body),
+            )
+            .map(|_| ());
+            assert_eq!(tcp, Err(expected.clone()), "binary chain, {key}");
+            assert_eq!(http, Err(expected), "HTTP chain, {key}");
+        }
+        // The normal topic beside it takes a patch.
+        assert_eq!(
+            http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(
+                    Operation::UpdateResource,
+                    1,
+                    1,
+                    1,
+                    &topic_patch(&[(OptionKey::MessageExpiry, "1h")], &[])
+                ),
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+    }
+
+    /// A geo topic takes a change of its durations, and refuses their reset
+    /// as no default exists. The normal topic beside it takes none.
+    #[test]
+    fn given_a_geo_topic_when_patching_its_durations_should_take_them_and_refuse_a_reset_on_either_chain()
+     {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        commit_geo_topic(&shard, 3);
+        let sessions = root_sessions(&shard, 1);
+        let patch_geo = |update: TopicUpdateOptions| {
+            let patch = update.to_patch().expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(1),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let both_chains = |body: &Bytes| {
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ());
+            (tcp, http)
+        };
+        let durations = patch_geo(TopicUpdateOptions {
+            geo_durations: GeoTopicDurations {
+                tombstone_grace: Some(IggyDuration::from_str("6h").unwrap()),
+                consumer_offset_upload_interval: Some(IggyDuration::from_str("0").unwrap()),
+                ..GeoTopicDurations::default()
+            },
+            ..TopicUpdateOptions::default()
+        });
+        assert_eq!(both_chains(&durations), (Ok(()), Ok(())));
+        let reset = patch_geo(TopicUpdateOptions {
+            raw_reset: [OptionKey::TombstoneGrace.to_string()].into(),
+            ..TopicUpdateOptions::default()
+        });
+        let not_resettable = IggyError::OptionNotResettable(OptionKey::TombstoneGrace.to_string());
+        assert_eq!(
+            both_chains(&reset),
+            (Err(not_resettable.clone()), Err(not_resettable))
+        );
+        // The normal topic beside it has no durations.
+        assert_eq!(
+            http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(
+                    Operation::UpdateResource,
+                    1,
+                    1,
+                    1,
+                    &topic_patch(&[(OptionKey::TombstoneGrace, "6h")], &[])
+                ),
+            )
+            .map(|_| ()),
+            Err(IggyError::InvalidOptionValue(
+                OptionKey::TombstoneGrace.to_string()
+            ))
+        );
+    }
+
+    /// A geo topic in the `geo` mode switches to `geo_tiered` on either
+    /// chain, and refuses `geo_link`. A normal topic refuses any mode.
+    #[test]
+    fn given_a_geo_topic_when_patching_its_mode_should_take_only_geo_tiered_on_either_chain() {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        commit_geo_topic(&shard, 3);
+        let sessions = root_sessions(&shard, 1);
+        let patch_mode = |topic_id: u32, geo_mode: GeoMode| {
+            let patch = TopicUpdateOptions {
+                geo_mode: Some(geo_mode),
+                ..TopicUpdateOptions::default()
+            }
+            .to_patch()
+            .expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(topic_id),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let both_chains = |body: &Bytes| {
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ());
+            (tcp, http)
+        };
+        let refused = IggyError::InvalidOptionValue(OptionKey::GeoMode.to_string());
+
+        assert_eq!(
+            both_chains(&patch_mode(1, GeoMode::GeoTiered)),
+            (Ok(()), Ok(()))
+        );
+        assert_eq!(
+            both_chains(&patch_mode(1, GeoMode::GeoLink)),
+            (Err(refused.clone()), Err(refused.clone()))
+        );
+        assert_eq!(
+            both_chains(&patch_mode(0, GeoMode::GeoTiered)),
+            (Err(refused.clone()), Err(refused))
+        );
+    }
+
+    /// Commits a one-partition geo topic as topic 1 of stream 0, with the
+    /// defaults a primary that can tier derives for it.
+    fn commit_geo_topic(shard: &Rc<TestShard>, op: u64) {
+        let explicit = TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            ..TopicCreateOptions::default()
+        };
+        let derived = derived_defaults(OptionsScope::Topic, &explicit.to_option_map().unwrap())
+            .expect("the defaults derive");
+        let body = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+                name: WireName::new("geo").unwrap(),
+                options: explicit.to_wire().unwrap(),
+            },
+            derived_options: resource_options_to_wire(&derived, OptionsProvenance::All).unwrap(),
+            partitions: vec![CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id: 0,
+                consensus_group_id: 1 << 20,
+                members: Vec::new(),
+            }],
+            initial_segments_count: 1,
+        }
+        .to_bytes();
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(prepare_message(
+                Operation::CreateTopicWithAssignments,
+                1,
+                op,
+                &body,
+            ))
+            .expect("the create applies");
+        assert_eq!(applied.code, 0);
+    }
+
+    /// The edge rules on the request alone, so a patch that turns tiered
+    /// storage on passes both chains whether or not its topic exists or its
+    /// caller may see it. The metadata primary refuses it as a reply, which
+    /// leaves the session in place: an eviction here would disconnect a client
+    /// for naming a topic it cannot know to be missing.
+    #[compio::test]
+    async fn given_tiered_storage_on_when_patching_a_missing_or_hidden_topic_should_be_refused_by_the_primary_as_a_reply()
+     {
+        const READER: u32 = 1;
+        const MISSING_TOPIC: u32 = 99;
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let created = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(prepare_message(
+                Operation::CreateUser,
+                1,
+                3,
+                &create_reader_request().to_bytes(),
+            ))
+            .expect("the reader is created");
+        assert_eq!(created.code, 0);
+        let sessions = root_sessions(&shard, 1);
+        let patch = |topic_id: u32, key: OptionKey, value: &str| {
+            let patch = TopicUpdateOptions {
+                raw: BTreeMap::from([(key.to_string(), value.to_owned())]),
+                ..TopicUpdateOptions::default()
+            }
+            .to_patch()
+            .expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(topic_id),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let http = |user_id: u32, body: &Bytes| {
+            http_chain(
+                &shard,
+                user_id,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|(admitted, _)| admitted)
+        };
+
+        let missing = patch(MISSING_TOPIC, OptionKey::TieredStorage, "true");
+        let hidden = patch(0, OptionKey::TieredStorage, "true");
+        let tcp = tcp_chain(
+            &shard,
+            &sessions,
+            &ClusterConfig::default(),
+            1,
+            request_message(Operation::UpdateResource, 1, 1, 1, &missing),
+        );
+        assert!(tcp.is_ok(), "binary chain");
+        let metadata = shard.plane.metadata();
+        let refused = [
+            (DEFAULT_ROOT_USER_ID, &missing, "a missing topic"),
+            (READER, &hidden, "a hidden topic"),
+        ];
+
+        assert!(!metadata.tiered_storage_cluster_ready());
+        for (user_id, body, case) in refused {
+            let admitted = http(user_id, body).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let reply = metadata
+                .submit_request_in_process(admitted)
+                .await
+                .expect("the primary answers");
+            assert_eq!(reply.header().command, Command::Reply, "{case}");
+            assert_eq!(
+                iggy_binary_protocol::result_code(reply.body()),
+                Some(IggyError::FeatureUnavailable.as_code()),
+                "{case}"
+            );
+        }
+
+        // A cluster that can tier leaves the target to apply, which answers
+        // a missing topic with a result as for any other patch of it.
+        let admitted = http(DEFAULT_ROOT_USER_ID, &missing).expect("the patch is admitted");
+        let admitted = UpdateResourceRequest::decode_from(crate::wire::request_body(&admitted))
+            .expect("the admitted patch decodes");
+        let resolved = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(MISSING_TOPIC),
+            name: None,
+            explicit_options: admitted.options,
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes();
+        let applied = metadata
+            .mux_stm
+            .update(prepare_message(
+                Operation::UpdateTopicResolved,
+                1,
+                4,
+                &resolved,
+            ))
+            .expect("apply answers with a result");
+        assert_ne!(applied.code, 0);
+        // Without the option the missing topic stays the apply's to report.
+        assert!(
+            http(
+                DEFAULT_ROOT_USER_ID,
+                &patch(MISSING_TOPIC, OptionKey::MessageExpiry, "1h")
+            )
+            .is_ok()
+        );
+    }
+
+    /// The rule spans two keys, so a patch of either one must meet it against
+    /// the value the topic already stores for the other.
+    #[test]
+    fn given_stored_retention_when_patching_either_key_should_refuse_a_local_retention_above_it() {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let chain = |set: &[(OptionKey, &str)], reset: &[OptionKey]| {
+            http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, reset)),
+            )
+            .map(|_| ())
+        };
+        let commit = |op: u64, set: &[(OptionKey, &str)]| commit_topic_patch(&shard, op, set);
+        let age_refused = Err(IggyError::InvalidOptionValue(
+            OptionKey::LocalRetentionAge.to_string(),
+        ));
+        let size_refused = Err(IggyError::InvalidOptionValue(
+            OptionKey::LocalRetentionSize.to_string(),
+        ));
+
+        // The topic keeps everything, so any local retention fits.
+        assert_eq!(chain(&[(OptionKey::LocalRetentionAge, "2h")], &[]), Ok(()));
+        commit(
+            3,
+            &[
+                (OptionKey::MessageExpiry, "1h"),
+                (OptionKey::MaxTopicSize, "4 GiB"),
+            ],
+        );
+        assert_eq!(
+            chain(&[(OptionKey::LocalRetentionAge, "2h")], &[]),
+            age_refused
+        );
+        assert_eq!(
+            chain(&[(OptionKey::LocalRetentionSize, "8 GiB")], &[]),
+            size_refused
+        );
+        assert_eq!(
+            chain(
+                &[
+                    (OptionKey::LocalRetentionAge, "30m"),
+                    (OptionKey::LocalRetentionSize, "2 GiB")
+                ],
+                &[]
+            ),
+            Ok(())
+        );
+        // One patch that raises both the topic's retention and the local one.
+        assert_eq!(
+            chain(
+                &[
+                    (OptionKey::MessageExpiry, "3h"),
+                    (OptionKey::LocalRetentionAge, "2h")
+                ],
+                &[]
+            ),
+            Ok(())
+        );
+
+        commit(
+            4,
+            &[
+                (OptionKey::LocalRetentionAge, "30m"),
+                (OptionKey::LocalRetentionSize, "2 GiB"),
+            ],
+        );
+        assert_eq!(
+            chain(&[(OptionKey::MessageExpiry, "10m")], &[]),
+            age_refused
+        );
+        assert_eq!(
+            chain(&[(OptionKey::MaxTopicSize, "1 GiB")], &[]),
+            size_refused
+        );
+        assert_eq!(chain(&[(OptionKey::MessageExpiry, "45m")], &[]), Ok(()));
+        assert_eq!(chain(&[], &[OptionKey::MessageExpiry]), Ok(()));
+        // A reset returns the local retention to a default, which yields.
+        assert_eq!(
+            chain(
+                &[(OptionKey::MessageExpiry, "10m")],
+                &[OptionKey::LocalRetentionAge]
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn given_a_stored_read_cache_when_patching_either_key_should_refuse_a_read_ahead_above_an_eighth_of_it()
+     {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        let chain = |set: &[(OptionKey, &str)]| {
+            http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, &[])),
+            )
+            .map(|_| ())
+        };
+        let refused = Err(IggyError::InvalidOptionValue(
+            OptionKey::ReadAhead.to_string(),
+        ));
+
+        // Alone, a readahead is judged against each node's own cache.
+        assert_eq!(chain(&[(OptionKey::ReadAhead, "64 MiB")]), Ok(()));
+        assert_eq!(
+            chain(&[
+                (OptionKey::ReadCacheSize, "8 MiB"),
+                (OptionKey::ReadAhead, "2 MiB")
+            ]),
+            refused
+        );
+        commit_topic_patch(&shard, 3, &[(OptionKey::ReadCacheSize, "8 MiB")]);
+        assert_eq!(chain(&[(OptionKey::ReadAhead, "2 MiB")]), refused);
+        assert_eq!(chain(&[(OptionKey::ReadAhead, "1 MiB")]), Ok(()));
+        // A cache of zero keeps nothing, so no readahead runs to bound.
+        assert_eq!(
+            chain(&[
+                (OptionKey::ReadCacheSize, "0"),
+                (OptionKey::ReadAhead, "2 MiB")
+            ]),
+            Ok(())
+        );
+        commit_topic_patch(&shard, 4, &[(OptionKey::ReadAhead, "1 MiB")]);
+        assert_eq!(chain(&[(OptionKey::ReadCacheSize, "4 MiB")]), refused);
+        assert_eq!(chain(&[(OptionKey::ReadCacheSize, "0")]), Ok(()));
+    }
+
+    /// A geo topic takes a change of its read cache, beside its durations or
+    /// alone, and refuses its reset as no default exists.
+    #[test]
+    fn given_a_geo_topic_when_patching_its_read_cache_should_take_it_and_refuse_a_reset_on_either_chain()
+     {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        create_one_partition(&shard);
+        commit_geo_topic(&shard, 3);
+        let sessions = root_sessions(&shard, 1);
+        let patch_geo = |update: TopicUpdateOptions| {
+            let patch = update.to_patch().expect("the patch encodes");
+            UpdateResourceRequest {
+                target: ResourceTarget::Topic {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(1),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes()
+        };
+        let both_chains = |body: &Bytes| {
+            let tcp = tcp_chain(
+                &shard,
+                &sessions,
+                &ClusterConfig::default(),
+                1,
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ())
+            .map_err(|deny| deny.error);
+            let http = http_chain(
+                &shard,
+                DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
+                request_message(Operation::UpdateResource, 1, 1, 1, body),
+            )
+            .map(|_| ());
+            (tcp, http)
+        };
+        let read_cache = TopicReadCache {
+            size: Some(IggyByteSize::from(0u64)),
+            read_ahead: Some(IggyByteSize::from(1u64 << 20)),
+        };
+
+        for update in [
+            TopicUpdateOptions {
+                read_cache,
+                ..TopicUpdateOptions::default()
+            },
+            TopicUpdateOptions {
+                read_cache,
+                geo_durations: GeoTopicDurations {
+                    tombstone_grace: Some(IggyDuration::from_str("6h").unwrap()),
+                    ..GeoTopicDurations::default()
+                },
+                ..TopicUpdateOptions::default()
+            },
+        ] {
+            assert_eq!(both_chains(&patch_geo(update)), (Ok(()), Ok(())));
+        }
+        let beside_expiry = patch_geo(TopicUpdateOptions {
+            read_cache,
+            message_expiry: Some(IggyExpiry::from_str("1h").unwrap()),
+            ..TopicUpdateOptions::default()
+        });
+        let not_updatable = IggyError::OptionNotUpdatable(OptionKey::MessageExpiry.to_string());
+        assert_eq!(
+            both_chains(&beside_expiry),
+            (Err(not_updatable.clone()), Err(not_updatable))
+        );
+        let reset = patch_geo(TopicUpdateOptions {
+            raw_reset: [OptionKey::ReadCacheSize.to_string()].into(),
+            ..TopicUpdateOptions::default()
+        });
+        let not_resettable = IggyError::OptionNotResettable(OptionKey::ReadCacheSize.to_string());
+        assert_eq!(
+            both_chains(&reset),
+            (Err(not_resettable.clone()), Err(not_resettable))
+        );
+    }
+
+    /// Admits `set` at the edge and applies it to the topic, as a commit does.
+    fn commit_topic_patch(shard: &Rc<TestShard>, op: u64, set: &[(OptionKey, &str)]) {
+        let (request, _) = http_chain(
+            shard,
+            DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
+            request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, &[])),
+        )
+        .expect("the patch is admitted");
+        let patch = UpdateResourceRequest::decode_from(crate::wire::request_body(&request))
+            .expect("the admitted patch decodes");
+        let body = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: patch.options,
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes();
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(prepare_message(
+                Operation::UpdateTopicResolved,
+                1,
+                op,
+                &body,
+            ))
+            .expect("the patch applies");
+        assert_eq!(applied.code, 0);
+    }
+
+    fn topic_patch(set: &[(OptionKey, &str)], reset: &[OptionKey]) -> Bytes {
+        let patch = TopicUpdateOptions {
+            raw: set
+                .iter()
+                .map(|(key, value)| (key.to_string(), (*value).to_owned()))
+                .collect(),
+            raw_reset: reset.iter().map(ToString::to_string).collect(),
+            ..TopicUpdateOptions::default()
+        }
+        .to_patch()
+        .expect("the patch encodes");
+        UpdateResourceRequest {
+            target: ResourceTarget::Topic {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+            },
+            reset: patch.reset,
+            options: patch.set,
+        }
+        .to_bytes()
     }
 
     #[test]
@@ -903,6 +2217,7 @@ mod tests {
             http_chain(
                 &shard,
                 user_id,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             )
             .map(|_| ())
@@ -950,6 +2265,7 @@ mod tests {
         let result = http_chain(
             &shard,
             DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         );
         assert!(
@@ -1007,6 +2323,7 @@ mod tests {
             let result = http_chain(
                 &shard,
                 1,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             );
             assert!(matches!(result, Err(IggyError::CannotModifyRootUser)));
@@ -1032,6 +2349,7 @@ mod tests {
         let tcp = tcp_chain(
             &shard,
             &sessions,
+            &ClusterConfig::default(),
             1,
             request_message(Operation::CreateUser, 1, 1, 1, &body),
         )
@@ -1040,6 +2358,7 @@ mod tests {
         let http = http_chain(
             &shard,
             0,
+            &ClusterConfig::default(),
             request_message(Operation::CreateUser, 1, 1, 1, &body),
         )
         .map(|_| ());
@@ -1061,8 +2380,13 @@ mod tests {
 
         let sent = request_message(Operation::CreateStream, 1, 1, 1, &body);
 
-        let bounded = static_bounds(&shard, Some(DEFAULT_ROOT_USER_ID), sent.clone())
-            .expect("the create admits");
+        let bounded = static_bounds(
+            &shard,
+            Some(DEFAULT_ROOT_USER_ID),
+            &ClusterConfig::default(),
+            sent.clone(),
+        )
+        .expect("the create admits");
 
         let Bounded::StreamCreate {
             request, options, ..
@@ -1111,6 +2435,7 @@ mod tests {
             let (tcp, _) = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::CreateStream, 1, 1, 1, &body),
             )
@@ -1119,6 +2444,7 @@ mod tests {
             let (http, _) = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::CreateStream, 1, 1, 1, &body),
             )
             .expect("HTTP chain");
@@ -1171,6 +2497,7 @@ mod tests {
                     },
                     derived_options: WireOptions::empty(),
                     partitions: Vec::new(),
+                    initial_segments_count: 1,
                 }
                 .to_bytes(),
             ))
@@ -1196,6 +2523,7 @@ mod tests {
         let bounded = static_bounds(
             &shard,
             Some(DEFAULT_ROOT_USER_ID),
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         )
         .map(|_| ());
@@ -1341,9 +2669,11 @@ mod tests {
             .borrow_mut()
             .bind_authenticated_connection(
                 transport,
-                CLIENT,
-                SESSION,
-                DEFAULT_ROOT_USER_ID,
+                SessionBinding {
+                    client_id: CLIENT,
+                    session: SESSION,
+                    user_id: DEFAULT_ROOT_USER_ID,
+                },
                 attachment,
                 SESSION,
                 Instant::now(),

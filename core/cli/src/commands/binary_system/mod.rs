@@ -15,13 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy login`: start a login session.
 pub mod login;
+/// `iggy logout`: end the login session.
 pub mod logout;
+/// `iggy me`: the client of this connection.
 pub mod me;
+/// `iggy metadata changes`: read the metadata change log.
 pub mod metadata_changes;
+/// `iggy options`: the option catalog of a scope.
 pub mod options;
+/// `iggy ping`.
 pub mod ping;
+/// The login session token in the OS keyring.
 pub mod session;
+/// `iggy session status`.
 pub mod session_status;
+/// `iggy snapshot`: collect troubleshooting data of the server.
 pub mod snapshot;
+/// `iggy stats`.
 pub mod stats;

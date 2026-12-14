@@ -25,8 +25,11 @@ use crate::{WireError, WireIdentifier};
 /// [`PartitionRouteResponse`](crate::responses::messages::PartitionRouteResponse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetPartitionRouteRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition id within the topic.
     pub partition_id: u32,
 }
 
@@ -80,8 +83,8 @@ mod tests {
             let bytes = request.to_bytes();
             assert_eq!(bytes.len(), request.encoded_size());
             assert_eq!(
-                GetPartitionRouteRequest::decode_from(&bytes).unwrap(),
-                request
+                GetPartitionRouteRequest::decode(&bytes),
+                Ok((request, bytes.len()))
             );
             for length in 0..bytes.len() {
                 assert!(

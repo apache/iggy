@@ -21,12 +21,16 @@ use async_trait::async_trait;
 use iggy_common::{Client, Identifier, UserStatus, UserUpdateOptions};
 use tracing::{Level, event};
 
+/// The one property of a user that [`UpdateUserCmd`] changes.
 #[derive(Debug, Clone)]
 pub enum UpdateUserType {
+    /// The new user name.
     Name(String),
+    /// The new status.
     Status(UserStatus),
 }
 
+/// Changes the name or the status of a user.
 pub struct UpdateUserCmd {
     user_id: Identifier,
     update_type: UpdateUserType,
@@ -34,6 +38,8 @@ pub struct UpdateUserCmd {
 }
 
 impl UpdateUserCmd {
+    /// Creates the command that applies `update_type` to the user `user_id`.
+    #[must_use]
     pub fn new(user_id: Identifier, update_type: UpdateUserType) -> Self {
         let options = match update_type.clone() {
             UpdateUserType::Name(username) => UserUpdateOptions {
@@ -45,7 +51,7 @@ impl UpdateUserCmd {
                 ..UserUpdateOptions::default()
             },
         };
-        UpdateUserCmd {
+        Self {
             user_id,
             update_type,
             options,

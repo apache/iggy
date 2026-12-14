@@ -129,11 +129,12 @@ impl Codec {
         HeaderValue::from_str(&self.to_string()).expect("failed generating HeaderValue.")
     }
 
-    pub fn from_header_value(value: &HeaderValue) -> Self {
+    pub fn from_header_value(value: &HeaderValue) -> Result<Self, Box<dyn Error>> {
         let name = value
             .as_str()
-            .expect("could not convert HeaderValue into str.");
-        Self::from_str(name).expect("compression algorithm not available.")
+            .map_err(|error| format!("could not convert HeaderValue into str: {error}"))?;
+        Self::from_str(name)
+            .map_err(|error| format!("compression algorithm not available: {error}").into())
     }
 ```
 
@@ -142,45 +143,52 @@ The example Codec implements two. *None*, where data is not compressed and *Lz4*
 Note, that this can be easily extended to more algorithms.
 It might be reasonable to limit the number of bytes that can be decompressed to avoid large memory footprints, or even crashing the consumer.
 The `decompress` method, therefore takes one more byte as defined by the `MAX_PAYLOAD_SIZE` which is [64MB](https://github.com/apache/iggy/blob/05243138255349a78bd1e086a0d7fb264682f980/core/common/src/types/message/iggy_message.rs#L46).
-If the decoder read the full `MAX_PAYLOAD_SIZE` + 1 bytes, the payload exceeds the limit and the program panics.
+If the decoder read the full `MAX_PAYLOAD_SIZE` + 1 bytes, the payload exceeds the limit and `decompress` returns an error.
 Note, that only the Lz4 branch in the match statement applies this logic.
 This is safe, because an `IggyMessage` ensures that the payload does not exceed `MAX_PAYLOAD_SIZE`, when using the builder.
 A compressed message that meets the limit of `MAX_PAYLOAD_SIZE`, however, can decompress into much more bytes.
-In a productive environment panics would be replaced with informative errors that can be properly handled.
-You would most likely want to continue reading messages from the server, even if one of them exceeds the limit.
+The consumer of this example stops at the first such error.
+In a productive environment you would most likely want to continue reading messages from the server, even if one of them exceeds the limit.
 
 ```rust
 impl Codec {
-    pub fn compress(&self, data: &[u8]) -> Vec<u8> {
+    pub fn compress(&self, data: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Codec::None => Ok(data.to_vec()),
-            Codec::Lz4 => {
-                let mut compressed_data = Vec::new();
-                let mut encoder = FrameEncoder::new(&mut compressed_data);
-                encoder
-                    .write_all(data)
-                    .expect("Cannot write into buffer using Lz4 compression.");
-                encoder.finish().expect("Cannot finish Lz4 compression.");
-                Ok(compressed_data)
+            Self::None => Ok(data.to_vec()),
+            Self::Lz4 => {
+                let mut encoder = FrameEncoder::new(Vec::new());
+                encoder.write_all(data).map_err(|error| {
+                    io::Error::other(format!(
+                        "Cannot write into buffer using Lz4 compression: {error}"
+                    ))
+                })?;
+                encoder.finish().map_err(|error| {
+                    io::Error::other(format!("Cannot finish Lz4 compression: {error}"))
+                })
             }
         }
     }
 
-    pub fn decompress(&self, data: &[u8]) -> Vec<u8> {
+    pub fn decompress(&self, data: &[u8]) -> io::Result<Vec<u8>> {
         match self {
-            Codec::None => data.to_vec(),
-            Codec::Lz4 => {
+            Self::None => Ok(data.to_vec()),
+            Self::Lz4 => {
                 let decoder = FrameDecoder::new(data);
                 let mut decompressed_data = Vec::new();
                 let bytes_read = decoder
-                    .take(MAX_PAYLOAD_SIZE as u64 + 1)
+                    .take(u64::from(MAX_PAYLOAD_SIZE) + 1)
                     .read_to_end(&mut decompressed_data)
-                    .expect("Cannot decode payload using Lz4.");
+                    .map_err(|error| {
+                        io::Error::other(format!("Cannot decode payload using Lz4: {error}"))
+                    })?;
 
                 if bytes_read > MAX_PAYLOAD_SIZE as usize {
-                    panic!("Decompressed message exceeds MAX_PAYLOAD_SIZE!")
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Decompressed message exceeds MAX_PAYLOAD_SIZE!",
+                    ));
                 }
-                decompressed_data
+                Ok(decompressed_data)
             }
         }
     }
@@ -211,7 +219,7 @@ let msg = IggyMessage::builder()
     .payload(compressed_bytes)
     .user_headers(compression_headers.clone())
     .build()
-    .expect("IggyMessage should be buildable.");
+    .context("IggyMessage should be buildable.")?;
 ```
 
 Once all messages are generated they are send to the server.
@@ -256,9 +264,9 @@ In a next and final step we update the user_headers. Since the message is now de
 If the compression key-value pair was the only user header the user_headers are set to None, otherwise we just remove the compression key-value pair from the HashMap.
 
 ```rust
-fn handle_payload_compression(msg: &mut ReceivedMessage) -> Result<(), IggyError> {
+fn handle_payload_compression(msg: &mut ReceivedMessage) -> Result<(), Box<dyn Error>> {
     if let Ok(Some(algorithm)) = msg.message.get_user_header(&Codec::header_key()) {
-        let codec = Codec::from_header_value(&algorithm);
+        let codec = Codec::from_header_value(&algorithm)?;
 
         let decompressed_payload = codec.decompress(&msg.message.payload)?;
         msg.message.payload = Bytes::from(decompressed_payload);

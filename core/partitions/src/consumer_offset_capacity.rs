@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use iggy_common::ConsumerKind;
-pub use server_common::poll::AutoCommitReservation;
+use server_common::poll::AutoCommitReservation;
 use server_common::poll::AutoCommitReservationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ impl DurableConsumerOffsets {
                 state.persisted_high_water = state.persisted_high_water.max(persisted_high_water);
             }
             Entry::Vacant(entry) => {
-                entry.insert(DurableOffsetState {
+                let _: &mut DurableOffsetState = entry.insert(DurableOffsetState {
                     committed_offset,
                     persisted_high_water,
                 });
@@ -178,11 +178,11 @@ pub struct ExplicitOffsetStores {
 
 impl ExplicitOffsetStores {
     pub(crate) fn record_store(&self, kind: ConsumerKind, id: u32, now: u64) {
-        self.stored_at.borrow_mut().insert((kind, id), now);
+        let _: Option<u64> = self.stored_at.borrow_mut().insert((kind, id), now);
     }
 
     pub(crate) fn record_delete(&self, kind: ConsumerKind, id: u32, now: u64) {
-        self.stored_at.borrow_mut().remove(&(kind, id));
+        let _: Option<u64> = self.stored_at.borrow_mut().remove(&(kind, id));
         self.deleted_at.set(Some(now));
     }
 
@@ -369,7 +369,7 @@ impl ConsumerOffsetCapacity {
                 self.note_local_key_change();
             }
         } else {
-            self.pending.borrow_mut().insert(id, count);
+            let _: Option<usize> = self.pending.borrow_mut().insert(id, count);
         }
     }
 
@@ -404,11 +404,11 @@ impl ConsumerOffsetCapacity {
     }
 
     pub(crate) fn record_stranded(&self, id: u32) {
-        self.stranded.borrow_mut().insert(id);
+        let _: bool = self.stranded.borrow_mut().insert(id);
     }
 
     pub(crate) fn clear_stranded(&self, id: u32) {
-        self.stranded.borrow_mut().remove(&id);
+        let _: bool = self.stranded.borrow_mut().remove(&id);
     }
 
     pub(crate) fn is_stranded(&self, id: u32) -> bool {
@@ -469,7 +469,7 @@ impl ConsumerOffsetCapacity {
             .get(&id)
             .is_some_and(|token| token.active_count() == 0)
         {
-            provisional.remove(&id);
+            let _: Option<Rc<AutoCommitReservationToken>> = provisional.remove(&id);
         }
     }
 
@@ -504,6 +504,10 @@ impl ConsumerOffsetCapacity {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

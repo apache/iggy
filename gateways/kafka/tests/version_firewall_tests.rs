@@ -16,6 +16,16 @@
 // under the License.
 
 //! Version negotiation firewall - boundary tests for every scoped API key.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -72,8 +82,8 @@ use wire::{
 };
 
 #[test]
-fn supported_ranges_table_has_twenty_four_entries() {
-    assert_eq!(supported_api_ranges().len(), 24);
+fn supported_ranges_table_has_twenty_five_entries() {
+    assert_eq!(supported_api_ranges().len(), 25);
 }
 
 #[test]
@@ -113,9 +123,9 @@ fn is_supported_version_matches_scope_table() {
 /// in that order (Produce, Fetch, `ListOffsets`, Metadata, `OffsetCommit`, `OffsetFetch`,
 /// `FindCoordinator`, `JoinGroup`, Heartbeat, `LeaveGroup`, `SyncGroup`, `DescribeGroups`,
 /// `ListGroups`, `ApiVersions`, `CreateTopics`, `DeleteTopics`, `InitProducerId`,
-/// `DescribeConfigs`, `AlterConfigs`, `CreatePartitions`, `DeleteGroups`,
+/// `DescribeConfigs`, `AlterConfigs`, `DescribeLogDirs`, `CreatePartitions`, `DeleteGroups`,
 /// `IncrementalAlterConfigs`, `OffsetDelete`, `DescribeCluster`).
-/// `supported_ranges_table_has_twenty_four_entries` and `is_supported_version_matches_scope_table`
+/// `supported_ranges_table_has_twenty_five_entries` and `is_supported_version_matches_scope_table`
 /// pin that both tables cover the same keys.
 #[tokio::test]
 async fn apiversions_advertises_exact_supported_ranges_v1() {

@@ -38,10 +38,17 @@ use bytes::{BufMut, Bytes, BytesMut};
 /// and is a build constant rather than a per-node value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionDescriptor {
+    /// Option key, 1 to 255 bytes.
     pub key: WireName,
+    /// Canonical header kind code of the key: the encoding of its default and of every value
+    /// stored for it.
     pub kind: u8,
+    /// Bits: 0 updatable, 1 resettable, 2 secret (write-only), 3 read-only (server-computed),
+    /// 4 critical. Readers ignore the higher bits.
     pub flags: u8,
+    /// The default in the encoding of `kind`, empty when the key has none. A build constant.
     pub default_value: Bytes,
+    /// Human-readable description of the key. The decoder replaces invalid UTF-8.
     pub description: String,
 }
 
@@ -50,14 +57,18 @@ impl WireEncode for OptionDescriptor {
         self.key.encoded_size() + 1 + 1 + 4 + self.default_value.len() + 4 + self.description.len()
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server fills the entries from the option catalog of its build, with defaults \
+                  of a few bytes and one-sentence descriptions, and a decoded entry came with u32 \
+                  lengths"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         self.key.encode(buf);
         buf.put_u8(self.kind);
         buf.put_u8(self.flags);
-        #[allow(clippy::cast_possible_truncation)]
         buf.put_u32_le(self.default_value.len() as u32);
         buf.put_slice(&self.default_value);
-        #[allow(clippy::cast_possible_truncation)]
         buf.put_u32_le(self.description.len() as u32);
         buf.put_slice(self.description.as_bytes());
     }
@@ -127,6 +138,7 @@ impl WireDecode for OptionDescriptor {
 /// Wire format: `[count:u32][OptionDescriptor]*`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescribeOptionsResponse {
+    /// The catalog of the scope, one entry per key.
     pub entries: Vec<OptionDescriptor>,
 }
 
@@ -140,7 +152,11 @@ impl WireEncode for DescribeOptionsResponse {
     }
 
     fn encode(&self, buf: &mut BytesMut) {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the catalog of one scope holds a few dozen keys, and a decoded list came \
+                      with a u32 count"
+        )]
         buf.put_u32_le(self.entries.len() as u32);
         for entry in &self.entries {
             entry.encode(buf);
@@ -224,5 +240,35 @@ mod tests {
                 "expected error for truncation at byte {i}"
             );
         }
+    }
+
+    #[test]
+    fn given_the_smallest_descriptor_when_encoding_should_take_the_size_the_count_bound_assumes() {
+        let smallest = OptionDescriptor {
+            key: WireName::new("k").unwrap(),
+            kind: 2,
+            flags: 0,
+            default_value: Bytes::new(),
+            description: String::new(),
+        };
+        assert_eq!(smallest.to_bytes().len(), MIN_DESCRIPTOR_SIZE);
+    }
+
+    #[test]
+    fn given_a_descriptor_cut_after_its_default_when_decoding_should_report_the_description_length()
+    {
+        let descriptor = sample().entries.swap_remove(0);
+        let bytes = descriptor.to_bytes();
+        // "partitions_count" with its length byte, kind, flags, then the
+        // default length and its four bytes.
+        let default_end = 17 + 1 + 1 + 4 + 4;
+        assert_eq!(
+            OptionDescriptor::decode(&bytes[..default_end]),
+            Err(WireError::UnexpectedEof {
+                offset: default_end,
+                need: 4,
+                have: 0
+            })
+        );
     }
 }

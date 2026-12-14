@@ -32,19 +32,24 @@ use bytes::{Bytes, BytesMut};
 use chrono::Local;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
+    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITIONS_CODE,
     GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAM_CODE,
     GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
     POLL_MESSAGES_CODE,
 };
+use iggy_binary_protocol::primitives::page::WirePageQuery;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+use iggy_binary_protocol::requests::cluster::{
+    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+};
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, GetConsumerGroupRequest,
     GetConsumerGroupsRequest,
 };
 use iggy_binary_protocol::requests::partitions::{
-    CreatePartitionsRequest, DeletePartitionsRequest,
+    CreatePartitionsRequest, DeletePartitionsRequest, GetPartitionsRequest,
 };
 use iggy_binary_protocol::requests::personal_access_tokens::{
     CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -55,30 +60,35 @@ use iggy_binary_protocol::requests::streams::{
     CreateStreamRequest, DeleteStreamRequest, GetStreamRequest, GetStreamsRequest,
 };
 use iggy_binary_protocol::requests::system::{
-    DescribeOptionsRequest, GetStatsRequest, ResourceTarget, UpdateResourceRequest,
+    DescribeOptionsRequest, GetStatsRequest, ResourceTarget, RetireGeoOriginRequest,
+    UpdateResourceRequest,
 };
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, DeleteTopicRequest, GetTopicRequest, GetTopicsRequest,
 };
+use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::requests::users::{
     ChangePasswordRequest, CreateUserRequest, DeleteUserRequest, GetUserRequest, GetUsersRequest,
     UpdatePermissionsRequest,
 };
+use iggy_binary_protocol::responses::PageResponse;
 use iggy_binary_protocol::responses::clients::client_response::ConsumerGroupInfoResponse;
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
+use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
+use iggy_binary_protocol::responses::consumer_groups::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupDetailsResponse;
-use iggy_binary_protocol::responses::consumer_groups::get_consumer_groups::GetConsumerGroupsResponse;
 use iggy_binary_protocol::responses::personal_access_tokens::GetPersonalAccessTokensResponse;
 use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
-use iggy_binary_protocol::responses::streams::get_streams::GetStreamsResponse;
+use iggy_binary_protocol::responses::streams::{StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
 use iggy_binary_protocol::responses::system::get_stats::StatsResponse;
-use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
-use iggy_binary_protocol::responses::topics::get_topics::GetTopicsResponse;
+use iggy_binary_protocol::responses::topics::get_topic::{GetTopicResponse, PartitionResponse};
+use iggy_binary_protocol::responses::users::UserResponse;
 use iggy_binary_protocol::responses::users::get_user::UserDetailsResponse;
-use iggy_binary_protocol::responses::users::get_users::GetUsersResponse;
-use iggy_binary_protocol::{Operation, WireDecode, WireEncode, WireIdentifier, WireName};
+use iggy_binary_protocol::{
+    Operation, ReplyHeader, WireDecode, WireEncode, WireIdentifier, WireName,
+};
 use iggy_common::change_password::ChangePassword;
 use iggy_common::create_consumer_group::CreateConsumerGroup;
 use iggy_common::create_partitions::CreatePartitions;
@@ -96,28 +106,41 @@ use iggy_common::login_with_personal_access_token::LoginWithPersonalAccessToken;
 use iggy_common::store_consumer_offset::StoreConsumerOffset;
 use iggy_common::update_permissions::UpdatePermissions;
 use iggy_common::wire_conversions::{
-    clients_from_wire, consumer_groups_from_wire, identifier_to_wire, option_specs_from_wire,
-    permissions_to_wire, personal_access_tokens_from_wire, streams_from_wire, topics_from_wire,
-    users_from_wire,
+    clients_from_wire, identifier_to_wire, option_specs_from_wire, page_from_wire,
+    permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    ClientInfo, ClientInfoDetails, ClusterMetadata, Consumer, ConsumerGroup, ConsumerGroupDetails,
-    ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, IggyTimestamp,
-    MetadataChanges, MetadataChangesQuery, OptionSpec, OptionStorage, OptionsScope, Partitioning,
-    PersonalAccessTokenInfo, PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
-    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
-    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
+    AdmitClusterNode, CancelClusterOperation, ClientInfo, ClientInfoDetails, ClusterIdentity,
+    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
+    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
+    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
+    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
+    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
+    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
+    descriptors_for, erase_buffer,
 };
+use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
+use metadata::stm::stream::{PollMetadata, StreamsInner};
+use partitions::{PollingArgs, PollingConsumer};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use server_common::MESSAGE_ALIGN;
+use server_common::iobuf::Frozen;
+use server_common::sharding::IggyNamespace;
+use shard::metrics::LongTermLag;
 use shard::{
     DeferredPollContext, DeferredPollRequest, PartitionRead, PartitionReadReply, PollQuotaIdentity,
 };
 
+use crate::dispatch::cluster::{
+    ClusterReadRule, evidence_on_shard_zero, members_from_shard, operation_from_shard,
+};
 use crate::dispatch::login_error::LoginRegisterError;
 use crate::dispatch::metadata_changes::metadata_changes_page;
 use crate::dispatch::partition::{
@@ -127,7 +150,7 @@ use crate::dispatch::partition::{
 use crate::dispatch::session_ops::{verify_login_credentials, verify_pat_credentials};
 use crate::http::error::{
     Consistency, ConsistencyQuery, CustomError, PartitionWriteError, ProduceAck, ProduceQuery,
-    ReadError, WriteError,
+    ReadError, WriteError, split_list_query,
 };
 use crate::http::extractor::{
     Authenticated, Credential, Identity, JsonMembers, JsonSendMessages, JsonUpdate,
@@ -136,17 +159,18 @@ use crate::http::forward::{
     FirstAttempt, PartitionEffect, PartitionHop, PartitionRequest, require_local_primary,
     serve_partition,
 };
-use crate::http::metrics::{TopicUsageSample, gauge_value};
+use crate::http::metrics::{LongTermLagSample, TopicUsageSample, gauge_value};
 use crate::http::reads::{
-    authorize_data_plane, authorize_read, await_metadata_floor, await_recovery_barrier,
-    check_partition_freshness, check_partition_incarnation, gate_local_read, read_local,
-    resolve_gate_stream, resolve_gate_topic, resolve_gate_topic_ids, resolve_gate_user,
-    topic_durability,
+    authorize_data_plane, authorize_offset_write, authorize_read, await_metadata_floor,
+    await_recovery_barrier, check_partition_freshness, check_partition_incarnation,
+    gate_local_read, read_local, read_whole_list, resolve_gate_stream, resolve_gate_topic,
+    resolve_gate_topic_ids, resolve_gate_user, topic_durability,
 };
 use crate::http::reply::{
     committed_payload, decode_consumer_group_details, decode_raw_pat_token, decode_stream_details,
     decode_topic_details, decode_user_details, login_error_to_iggy, send_confirmations,
 };
+use crate::http::state::ensure_active_user;
 use crate::http::state::{DURABILITY_HEADER, HttpInner, HttpState};
 use crate::http::submit::{
     capture_partition_write, logout_session, partition_write_replicated, produce_unacked,
@@ -188,6 +212,14 @@ pub(in crate::http) async fn ping(State(_state): State<HttpState>) -> &'static s
     PONG
 }
 
+pub(in crate::http) async fn ready(State(state): State<HttpState>) -> StatusCode {
+    if state.shard.metadata_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 pub(in crate::http) async fn login_user(
     State(state): State<HttpState>,
     ConnectInfo(client_addr): ConnectInfo<crate::http::ClientAddr>,
@@ -210,7 +242,7 @@ pub(in crate::http) async fn login_user(
         &command.username,
         command.password.expose_secret(),
     ) {
-        Ok((user_id, created_at)) => issue_identity(&state, user_id, created_at),
+        Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
         Err(LoginRegisterError::UserNotFound) if state.server_config.external_auth.enabled => {
             if state.is_normal_primary() {
                 SendWrapper::new(try_external_auth_http_login(
@@ -237,9 +269,9 @@ pub(in crate::http) async fn login_with_personal_access_token(
     SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
         .await
         .map_err(|_| IggyError::TransientNotAccepted)?;
-    let (user_id, created_at) = verify_pat_credentials(&state.shard, command.token.expose_secret())
+    let (user_id, credential) = verify_pat_credentials(&state.shard, command.token.expose_secret())
         .map_err(|error| login_error_to_iggy(&error))?;
-    issue_identity(&state, user_id, created_at)
+    issue_identity(&state, user_id, &credential)
 }
 
 /// `POST /users/refresh-token` body. The route is unauthenticated, so the
@@ -252,12 +284,7 @@ pub(in crate::http) struct RefreshToken {
 /// `POST /users/refresh-token`: re-issue an access token from a still-valid one,
 /// answering the same `IdentityInfo` shape as login.
 ///
-/// Stateless by design: server has no replicated revocation list (the P3
-/// roadmap item), so refreshing cannot invalidate the presented token - it stays
-/// valid until its own `exp`, the same posture as logout ending a session
-/// without revoking its bearer. Per-node revocation would be false security in a
-/// cluster, so legacy's one-shot revoke-old-jti behavior is deliberately dropped
-/// rather than ported.
+/// Refresh leaves the presented token subject to its original expiry and credential checks.
 pub(in crate::http) async fn refresh_token(
     State(state): State<HttpState>,
     Json(command): Json<RefreshToken>,
@@ -268,9 +295,15 @@ pub(in crate::http) async fn refresh_token(
     // Refresh rejects trusted-issuer tokens (they keep their own lifecycle);
     // `decode_for_refresh` is `!Send` (a trusted-issuer token may await a JWKS
     // fetch), so bridge it like every other shard-0 path (see [`logout_user`]).
-    let (user_id, user_created_at) =
+    let (user_id, credential, cluster_uid) =
         SendWrapper::new(state.jwt.decode_for_refresh(&command.token)).await?;
-    issue_identity(&state, user_id, user_created_at)
+    SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?;
+    if state.lags_behind(user_id, &credential, cluster_uid)? {
+        return Err(IggyError::TransientNotAccepted.into());
+    }
+    issue_identity(&state, user_id, &credential)
 }
 
 /// `DELETE /users/logout`: end the caller's session and answer 204 - the status
@@ -317,28 +350,24 @@ pub(in crate::http) async fn describe_options(
     ))
 }
 
-/// `GET /streams`: list every stream as the same `Vec<Stream>` JSON the legacy
-/// server returns. A consensus-free local STM read via [`read_local`].
+/// `GET /streams`: the streams the caller may read as the `Vec<Stream>` JSON
+/// of the legacy server, or one page of them. See [`read_list`].
 pub(in crate::http) async fn get_streams(
     State(state): State<HttpState>,
     identity: Identity,
-    Query(query): Query<ConsistencyQuery>,
-) -> Result<Json<Vec<Stream>>, ReadError> {
-    let body = GetStreamsRequest.to_bytes();
-    let bytes = SendWrapper::new(read_local(
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ListReply<Stream>>, ReadError> {
+    SendWrapper::new(read_list::<StreamResponse, _>(
         &state,
         &identity,
-        query.consistency,
+        &pairs,
         GET_STREAMS_CODE,
-        &body,
-        Permissioner::get_streams,
+        |page| GetStreamsRequest { page }.to_bytes(),
+        // The builder returns only the streams the caller may read.
+        |_, _| Ok(()),
+        Stream::try_from,
     ))
-    .await?;
-    let response = GetStreamsResponse::decode_from(&bytes)
-        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-    Ok(Json(
-        streams_from_wire(response).map_err(ReadError::Rejected)?,
-    ))
+    .await
 }
 
 /// `GET /streams/{stream_id}`: fetch one stream by numeric id or name as the
@@ -347,11 +376,11 @@ pub(in crate::http) async fn get_streams(
 pub(in crate::http) async fn get_stream(
     State(state): State<HttpState>,
     identity: Identity,
-    Path(stream_id): Path<String>,
+    Path(raw_stream_id): Path<String>,
     Query(query): Query<ConsistencyQuery>,
 ) -> Result<Json<StreamDetails>, ReadError> {
-    let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
-    let wire_stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
+    let stream = Identifier::from_str_value(&raw_stream_id).map_err(ReadError::Rejected)?;
+    let wire_stream_id = identifier_to_wire(&stream).map_err(ReadError::Rejected)?;
     let request = GetStreamRequest {
         stream_id: wire_stream_id,
     };
@@ -380,38 +409,34 @@ pub(in crate::http) async fn get_stream(
     ))
 }
 
-/// `GET /streams/{stream_id}/topics`: list a stream's topics as the same
-/// `Vec<Topic>` JSON the legacy server returns. A consensus-free local STM read
-/// via [`read_local`].
+/// `GET /streams/{stream_id}/topics`: the topics of a stream the caller may
+/// read as the `Vec<Topic>` JSON of the legacy server, or one page of them. See
+/// [`read_list`].
 pub(in crate::http) async fn get_topics(
     State(state): State<HttpState>,
     identity: Identity,
     Path(stream_id): Path<String>,
-    Query(query): Query<ConsistencyQuery>,
-) -> Result<Json<Vec<Topic>>, ReadError> {
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ListReply<Topic>>, ReadError> {
     let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
-    let wire_stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
-    let request = GetTopicsRequest {
-        stream_id: wire_stream_id,
-    };
-    let body = request.to_bytes();
-    let bytes = SendWrapper::new(read_local(
+    let stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
+    SendWrapper::new(read_list::<TopicResponse, _>(
         &state,
         &identity,
-        query.consistency,
+        &pairs,
         GET_TOPICS_CODE,
-        &body,
-        |permissioner, uid| {
-            resolve_gate_stream(&state, &request.stream_id)
-                .map_or(Ok(()), |stream_id| permissioner.get_topics(uid, stream_id))
+        |page| {
+            GetTopicsRequest {
+                stream_id: stream_id.clone(),
+                page,
+            }
+            .to_bytes()
         },
+        // The builder returns only the topics the caller may read.
+        |_, _| Ok(()),
+        Topic::try_from,
     ))
-    .await?;
-    let response = GetTopicsResponse::decode_from(&bytes)
-        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-    Ok(Json(
-        topics_from_wire(response).map_err(ReadError::Rejected)?,
-    ))
+    .await
 }
 
 /// `GET /streams/{stream_id}/topics/{topic_id}`: fetch one topic by numeric id
@@ -420,13 +445,13 @@ pub(in crate::http) async fn get_topics(
 pub(in crate::http) async fn get_topic(
     State(state): State<HttpState>,
     identity: Identity,
-    Path((stream_id, topic_id)): Path<(String, String)>,
+    Path((raw_stream_id, raw_topic_id)): Path<(String, String)>,
     Query(query): Query<ConsistencyQuery>,
 ) -> Result<Json<TopicDetails>, ReadError> {
-    let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
-    let topic_id = Identifier::from_str_value(&topic_id).map_err(ReadError::Rejected)?;
-    let wire_stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
-    let wire_topic_id = identifier_to_wire(&topic_id).map_err(ReadError::Rejected)?;
+    let stream = Identifier::from_str_value(&raw_stream_id).map_err(ReadError::Rejected)?;
+    let topic = Identifier::from_str_value(&raw_topic_id).map_err(ReadError::Rejected)?;
+    let wire_stream_id = identifier_to_wire(&stream).map_err(ReadError::Rejected)?;
+    let wire_topic_id = identifier_to_wire(&topic).map_err(ReadError::Rejected)?;
     let request = GetTopicRequest {
         stream_id: wire_stream_id,
         topic_id: wire_topic_id,
@@ -453,28 +478,23 @@ pub(in crate::http) async fn get_topic(
     ))
 }
 
-/// `GET /users`: list every user as the same `Vec<UserInfo>` JSON the legacy
-/// server returns. A consensus-free local STM read via [`read_local`].
+/// `GET /users`: every user as the `Vec<UserInfo>` JSON of the legacy server,
+/// or one page of them. See [`read_list`].
 pub(in crate::http) async fn get_users(
     State(state): State<HttpState>,
     identity: Identity,
-    Query(query): Query<ConsistencyQuery>,
-) -> Result<Json<Vec<UserInfo>>, ReadError> {
-    let body = GetUsersRequest.to_bytes();
-    let bytes = SendWrapper::new(read_local(
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ListReply<UserInfo>>, ReadError> {
+    SendWrapper::new(read_list::<UserResponse, _>(
         &state,
         &identity,
-        query.consistency,
+        &pairs,
         GET_USERS_CODE,
-        &body,
+        |page| GetUsersRequest { page }.to_bytes(),
         Permissioner::get_users,
+        UserInfo::try_from,
     ))
-    .await?;
-    let response = GetUsersResponse::decode_from(&bytes)
-        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-    Ok(Json(
-        users_from_wire(response).map_err(ReadError::Rejected)?,
-    ))
+    .await
 }
 
 /// `GET /users/{user_id}`: fetch one user by numeric id or name as the same
@@ -505,7 +525,6 @@ pub(in crate::http) async fn get_user(
         GET_USER_CODE,
         &body,
         |permissioner, uid| {
-            #[allow(clippy::cast_possible_truncation)]
             let is_self =
                 resolve_gate_user(&state, &request.user_id) == Some(identity.user_id as usize);
             if is_self {
@@ -523,41 +542,88 @@ pub(in crate::http) async fn get_user(
     ))
 }
 
-/// `GET /streams/{stream_id}/topics/{topic_id}/consumer-groups`: list a topic's
-/// consumer groups as the same `Vec<ConsumerGroup>` JSON the legacy server
-/// returns. A consensus-free local STM read via [`read_local`].
+/// `GET /streams/{stream_id}/topics/{topic_id}/consumer-groups`: every
+/// consumer group of a topic as the `Vec<ConsumerGroup>` JSON of the legacy
+/// server, or one page of them. See [`read_list`].
 pub(in crate::http) async fn get_cgs(
     State(state): State<HttpState>,
     identity: Identity,
     Path((stream_id, topic_id)): Path<(String, String)>,
-    Query(query): Query<ConsistencyQuery>,
-) -> Result<Json<Vec<ConsumerGroup>>, ReadError> {
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ListReply<ConsumerGroup>>, ReadError> {
     let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
     let topic_id = Identifier::from_str_value(&topic_id).map_err(ReadError::Rejected)?;
-    let wire_stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
-    let wire_topic_id = identifier_to_wire(&topic_id).map_err(ReadError::Rejected)?;
-    let request = GetConsumerGroupsRequest {
-        stream_id: wire_stream_id,
-        topic_id: wire_topic_id,
-    };
-    let body = request.to_bytes();
-    let bytes = SendWrapper::new(read_local(
+    let stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
+    let topic_id = identifier_to_wire(&topic_id).map_err(ReadError::Rejected)?;
+    SendWrapper::new(read_list::<ConsumerGroupResponse, _>(
         &state,
         &identity,
-        query.consistency,
+        &pairs,
         GET_CONSUMER_GROUPS_CODE,
-        &body,
+        |page| {
+            GetConsumerGroupsRequest {
+                stream_id: stream_id.clone(),
+                topic_id: topic_id.clone(),
+                page,
+            }
+            .to_bytes()
+        },
         |permissioner, uid| {
-            resolve_gate_topic(&state, &request.stream_id, &request.topic_id)
+            resolve_gate_topic(&state, &stream_id, &topic_id)
                 .map_or(Ok(()), |(stream_id, topic_id)| {
                     permissioner.get_consumer_groups(uid, stream_id, topic_id)
                 })
         },
+        |group| Ok(ConsumerGroup::from(group)),
     ))
-    .await?;
-    let response = GetConsumerGroupsResponse::decode_from(&bytes)
+    .await
+}
+
+/// The JSON of a list route: the bare array of every item, or one page.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(in crate::http) enum ListReply<T> {
+    Whole(Vec<T>),
+    Page(Page<T>),
+}
+
+/// Serves one of the four list routes. A query with `limit` or `cursor` gets
+/// the one page that its keys name. A query without both gets every item as
+/// the bare array of the legacy server, in the order of its `order` and
+/// `descending` keys and filtered by its `name` key, built from the server's
+/// own pages by [`read_whole_list`]. The query is strict: an unknown,
+/// repeated or malformed key is a 400.
+async fn read_list<W: WireDecode, T>(
+    state: &HttpInner,
+    identity: &Identity,
+    pairs: &[(String, String)],
+    code: u32,
+    request: impl Fn(WirePageQuery) -> Bytes,
+    rule: impl Fn(&Permissioner, u32) -> Result<(), IggyError>,
+    convert: impl FnMut(W) -> Result<T, IggyError>,
+) -> Result<Json<ListReply<T>>, ReadError> {
+    let (consistency, page_pairs) = split_list_query(pairs).map_err(ReadError::Rejected)?;
+    let selects_page = NamedPageQuery::selects_page(&page_pairs);
+    let query = NamedPageQuery::from_http_query(page_pairs).map_err(ReadError::Rejected)?;
+    let wire_page = WirePageQuery::try_from(&query).map_err(ReadError::Rejected)?;
+    if !selects_page {
+        let items =
+            read_whole_list::<W>(state, identity, consistency, code, wire_page, request, rule)
+                .await?;
+        return items
+            .into_iter()
+            .map(convert)
+            .collect::<Result<_, _>>()
+            .map(|items| Json(ListReply::Whole(items)))
+            .map_err(ReadError::Rejected);
+    }
+    let body = request(wire_page);
+    let bytes = read_local(state, identity, consistency, code, &body, rule).await?;
+    let page = PageResponse::<W>::decode_from(&bytes)
         .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-    Ok(Json(consumer_groups_from_wire(response)))
+    page_from_wire(page, convert)
+        .map(|page| Json(ListReply::Page(page)))
+        .map_err(ReadError::Rejected)
 }
 
 /// `GET /streams/{stream_id}/topics/{topic_id}/consumer-groups/{group_id}`:
@@ -567,14 +633,14 @@ pub(in crate::http) async fn get_cgs(
 pub(in crate::http) async fn get_cg(
     State(state): State<HttpState>,
     identity: Identity,
-    Path((stream_id, topic_id, group_id)): Path<(String, String, String)>,
+    Path((raw_stream_id, raw_topic_id, group_id)): Path<(String, String, String)>,
     Query(query): Query<ConsistencyQuery>,
 ) -> Result<Json<ConsumerGroupDetails>, ReadError> {
-    let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
-    let topic_id = Identifier::from_str_value(&topic_id).map_err(ReadError::Rejected)?;
+    let stream = Identifier::from_str_value(&raw_stream_id).map_err(ReadError::Rejected)?;
+    let topic = Identifier::from_str_value(&raw_topic_id).map_err(ReadError::Rejected)?;
     let group_id = Identifier::from_str_value(&group_id).map_err(ReadError::Rejected)?;
-    let wire_stream_id = identifier_to_wire(&stream_id).map_err(ReadError::Rejected)?;
-    let wire_topic_id = identifier_to_wire(&topic_id).map_err(ReadError::Rejected)?;
+    let wire_stream_id = identifier_to_wire(&stream).map_err(ReadError::Rejected)?;
+    let wire_topic_id = identifier_to_wire(&topic).map_err(ReadError::Rejected)?;
     let request = GetConsumerGroupRequest {
         stream_id: wire_stream_id,
         topic_id: wire_topic_id,
@@ -661,8 +727,7 @@ pub(in crate::http) async fn get_metrics(
     let clients_count = SendWrapper::new(state.shard.count_all_clients()).await as u64;
     // Both waits can outlast the account the token was issued for, and the
     // grant below is looked up by numeric ID alone.
-    state
-        .ensure_active_user(identity.user_id, Some(identity.user_created_at))
+    let _: u64 = ensure_active_user(&state.shard, identity.user_id, &identity.credential)
         .map_err(ReadError::Rejected)?;
     let exports_stats = state
         .shard
@@ -672,64 +737,30 @@ pub(in crate::http) async fn get_metrics(
         .users()
         .authorize(|permissioner| permissioner.get_stats(identity.user_id))
         .is_ok();
-    let (
-        (streams_count, topics_count, partitions_count, segments_count, messages_count),
-        topic_usage,
-    ) = state
+    let topic_gauges = exports_stats && state.server_config.http.metrics.topic_gauges;
+    let lags = if topic_gauges {
+        state.metrics.shard_long_term_lags()
+    } else {
+        Vec::new()
+    };
+    let (counts, segments_count, messages_count, topic_usage, long_term_lags) = state
         .shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .read(|streams| {
-            let mut topics_count = 0u64;
-            let mut partitions_count = 0u64;
-            let mut segments_count = 0u64;
-            let mut messages_count = 0u64;
-            let mut topic_usage = if exports_stats {
-                Vec::with_capacity(
-                    streams
-                        .items
-                        .iter()
-                        .map(|(_, stream)| stream.topics.len())
-                        .sum(),
-                )
-            } else {
-                Vec::new()
-            };
-            for (_, stream) in &streams.items {
-                topics_count = topics_count.saturating_add(stream.topics.len() as u64);
-                segments_count = segments_count
-                    .saturating_add(u64::from(stream.stats.segments_count_inconsistent()));
-                messages_count =
-                    messages_count.saturating_add(stream.stats.messages_count_inconsistent());
-                for (_, topic) in &stream.topics {
-                    partitions_count =
-                        partitions_count.saturating_add(topic.partitions.len() as u64);
-                    if !exports_stats {
-                        continue;
-                    }
-                    topic_usage.push(TopicUsageSample {
-                        stream: Arc::clone(&stream.name),
-                        topic: Arc::clone(&topic.name),
-                        size_bytes: topic.stats.size_bytes_inconsistent(),
-                        messages: topic.stats.messages_count_inconsistent(),
-                        max_size_bytes: topic
-                            .resolved
-                            .max_topic_size
-                            .resolve(DEFAULT_MAX_TOPIC_SIZE),
-                    });
-                }
-            }
+            let node = streams.stats_registry.node();
             (
-                (
-                    streams.items.len() as u64,
-                    topics_count,
-                    partitions_count,
-                    segments_count,
-                    messages_count,
-                ),
-                topic_usage,
+                streams.resource_counts(),
+                node.segments_count_inconsistent(),
+                node.messages_count_inconsistent(),
+                if topic_gauges {
+                    topic_usage_samples(streams)
+                } else {
+                    Vec::new()
+                },
+                long_term_lag_samples(streams, &lags),
             )
         });
     let users_count = state
@@ -741,15 +772,57 @@ pub(in crate::http) async fn get_metrics(
         .read(|users| users.items.len() as u64);
 
     let metrics = &state.metrics;
-    metrics.streams.set(gauge_value(streams_count));
-    metrics.topics.set(gauge_value(topics_count));
-    metrics.partitions.set(gauge_value(partitions_count));
-    metrics.segments.set(gauge_value(segments_count));
-    metrics.messages.set(gauge_value(messages_count));
-    metrics.users.set(gauge_value(users_count));
-    metrics.clients.set(gauge_value(clients_count));
+    let _: i64 = metrics.streams.set(gauge_value(counts.streams as u64));
+    let _: i64 = metrics.topics.set(gauge_value(counts.topics as u64));
+    let _: i64 = metrics
+        .partitions
+        .set(gauge_value(counts.partitions as u64));
+    let _: i64 = metrics.segments.set(gauge_value(segments_count));
+    let _: i64 = metrics.messages.set(gauge_value(messages_count));
+    let _: i64 = metrics.users.set(gauge_value(users_count));
+    let _: i64 = metrics.clients.set(gauge_value(clients_count));
     metrics.topic_usage.replace(topic_usage);
+    metrics.long_term_lags.replace(long_term_lags);
     Ok(metrics.formatted_output(exports_stats))
+}
+
+/// One sample per topic for the per-topic series, the only part of a scrape
+/// that walks the topics.
+fn topic_usage_samples(streams: &StreamsInner) -> Vec<TopicUsageSample> {
+    let mut samples = Vec::with_capacity(streams.resource_counts().topics);
+    for (_, stream) in &streams.items {
+        for (_, topic) in &stream.topics {
+            samples.push(TopicUsageSample {
+                stream: Arc::clone(&stream.name),
+                topic: Arc::clone(&topic.name),
+                size_bytes: topic.stats.size_bytes_inconsistent(),
+                messages: topic.stats.messages_count_inconsistent(),
+                max_size_bytes: topic
+                    .resolved
+                    .max_topic_size
+                    .resolve(DEFAULT_MAX_TOPIC_SIZE),
+            });
+        }
+    }
+    samples
+}
+
+/// One sample per lag, named by its stream and topic. A partition whose
+/// topic the metadata does not hold is left out.
+fn long_term_lag_samples(streams: &StreamsInner, lags: &[LongTermLag]) -> Vec<LongTermLagSample> {
+    lags.iter()
+        .filter_map(|lag| {
+            let stream = streams.items.get(lag.namespace.stream_id())?;
+            let topic = stream.topics.get(lag.namespace.topic_id())?;
+            Some(LongTermLagSample {
+                stream: Arc::clone(&stream.name),
+                topic: Arc::clone(&topic.name),
+                partition: lag.namespace.partition_id(),
+                messages: lag.messages,
+                bytes: lag.bytes,
+            })
+        })
+        .collect()
 }
 
 /// `POST /snapshot`: collect a diagnostic archive and return it as a ZIP
@@ -791,7 +864,7 @@ pub(in crate::http) async fn get_snapshot(
 
     let filename = format!("iggy_snapshot_{}.zip", Local::now().format("%Y%m%d_%H%M%S"));
     let mut headers = HeaderMap::new();
-    headers.insert(
+    let _: Option<HeaderValue> = headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),
     );
@@ -799,7 +872,7 @@ pub(in crate::http) async fn get_snapshot(
     // fallback total: a bare attachment still downloads correctly.
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    let _: Option<HeaderValue> = headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((headers, Body::from(archive)))
 }
 
@@ -834,20 +907,23 @@ pub(in crate::http) async fn get_metadata_changes(
         .map_err(ReadError::Rejected)
 }
 
-/// `GET /cluster/metadata`: report the live cluster topology as the same
-/// `ClusterMetadata` JSON the legacy server returns.
-///
-/// Auth-only: any valid token serves. Unlike the entity reads it bypasses both
-/// the per-op authorization gate and the consistency gate, and serves from the
-/// roster captured at listener start plus the sync consensus getters, so it
-/// never touches the metadata STM, consensus, or a VSR session and stays fully
-/// synchronous. The caller's peer IP picks each node's advertised address from
-/// its per-client-network selectors.
 pub(in crate::http) async fn get_cluster_metadata(
     State(state): State<HttpState>,
     identity: Identity,
 ) -> Json<ClusterMetadata> {
     Json(state.build_cluster_metadata(identity.client_ip))
+}
+
+/// `GET /cluster/identity`: what tells this cluster apart from every other
+/// one, as the binary `GetClusterIdentity` read reports it.
+///
+/// Auth-only like [`get_cluster_metadata`]: it answers from the roster and
+/// the id of the metadata change log, which never changes once it is set.
+pub(in crate::http) async fn get_cluster_identity(
+    State(state): State<HttpState>,
+    _identity: Identity,
+) -> Json<ClusterIdentity> {
+    Json(state.build_cluster_identity())
 }
 
 /// `GET /clients`: list every connected client across all shards as the same
@@ -918,8 +994,11 @@ pub(in crate::http) async fn get_client(
         query.consistency,
         Permissioner::get_client,
     )?;
-    // The wire client id is the u32 seq tail of the u128 transport id.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                  transport id, so the cast drops the shard tag and the nonce on purpose"
+    )]
     let info = infos
         .iter()
         .find(|info| info.client_id as u32 == client_id)
@@ -1007,7 +1086,7 @@ pub(in crate::http) async fn delete_stream(
         stream_id: identifier_to_wire(&stream_id).map_err(WriteError::Rejected)?,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeleteStream,
@@ -1088,7 +1167,7 @@ pub(in crate::http) async fn delete_topic(
         topic_id: identifier_to_wire(&topic_id).map_err(WriteError::Rejected)?,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeleteTopic,
@@ -1096,6 +1175,47 @@ pub(in crate::http) async fn delete_topic(
     ))
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /streams/{stream_id}/topics/{topic_id}/partitions`: one page of a
+/// topic's partitions, as `{ "items": [...], "next": "pg1_..." }`. A request
+/// without page keys reads the first page with the default limit. The query
+/// is strict: an unknown, repeated or malformed key is a 400.
+pub(in crate::http) async fn get_partitions(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Path((raw_stream_id, raw_topic_id)): Path<(String, String)>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<Page<Partition>>, ReadError> {
+    let (consistency, page_pairs) = split_list_query(&pairs).map_err(ReadError::Rejected)?;
+    let query = PageQuery::from_http_query(page_pairs).map_err(ReadError::Rejected)?;
+    let stream = Identifier::from_str_value(&raw_stream_id).map_err(ReadError::Rejected)?;
+    let topic = Identifier::from_str_value(&raw_topic_id).map_err(ReadError::Rejected)?;
+    let request = GetPartitionsRequest {
+        stream_id: identifier_to_wire(&stream).map_err(ReadError::Rejected)?,
+        topic_id: identifier_to_wire(&topic).map_err(ReadError::Rejected)?,
+        page: WirePageQuery::try_from(&query).map_err(ReadError::Rejected)?,
+    };
+    let body = request.to_bytes();
+    let bytes = SendWrapper::new(read_local(
+        &state,
+        &identity,
+        consistency,
+        GET_PARTITIONS_CODE,
+        &body,
+        |permissioner, uid| {
+            resolve_gate_topic(&state, &request.stream_id, &request.topic_id)
+                .map_or(Ok(()), |(stream_id, topic_id)| {
+                    permissioner.get_topic(uid, stream_id, topic_id)
+                })
+        },
+    ))
+    .await?;
+    let page = PageResponse::<PartitionResponse>::decode_from(&bytes)
+        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
+    page_from_wire(page, |partition| Ok(Partition::from(partition)))
+        .map(Json)
+        .map_err(ReadError::Rejected)
 }
 
 /// `POST /streams/{stream_id}/topics/{topic_id}/partitions`: add partitions to a
@@ -1118,7 +1238,7 @@ pub(in crate::http) async fn create_partitions(
         partitions_count: command.partitions_count,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::CreatePartitions,
@@ -1146,7 +1266,7 @@ pub(in crate::http) async fn delete_partitions(
         partitions_count: query.partitions_count,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeletePartitions,
@@ -1180,7 +1300,7 @@ pub(in crate::http) async fn delete_segments(
         segments_count: query.segments_count,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeleteSegments,
@@ -1235,12 +1355,14 @@ pub(in crate::http) async fn poll_messages_committing(
     poll_messages_impl(
         state,
         identity,
-        stream_id,
-        topic_id,
-        query,
-        consistency,
-        request,
-        Some(options),
+        HttpPoll {
+            stream_id,
+            topic_id,
+            query,
+            consistency,
+            request,
+            options: Some(options),
+        },
     )
     .await
 }
@@ -1274,12 +1396,14 @@ pub(in crate::http) async fn poll_messages(
     poll_messages_impl(
         state,
         identity,
-        stream_id,
-        topic_id,
-        query,
-        consistency,
-        request,
-        None,
+        HttpPoll {
+            stream_id,
+            topic_id,
+            query,
+            consistency,
+            request,
+            options: None,
+        },
     )
     .await
 }
@@ -1293,20 +1417,28 @@ const fn refuse_committing_get(query: &PollMessages) -> Result<(), ReadError> {
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Immediate and deferred polls share one authorization, fencing and relay path"
-)]
-#[allow(clippy::too_many_arguments)]
-async fn poll_messages_impl(
-    state: HttpState,
-    identity: Identity,
+/// One HTTP poll: the stream and topic of the path, the query, the read
+/// consistency, the partition request, and the options of a deferred poll.
+struct HttpPoll {
     stream_id: String,
     topic_id: String,
     query: PollMessages,
     consistency: ConsistencyQuery,
     request: Arc<PartitionRequest>,
     options: Option<iggy_common::DeferredPollOptions>,
+}
+
+async fn poll_messages_impl(
+    state: HttpState,
+    identity: Identity,
+    HttpPoll {
+        stream_id,
+        topic_id,
+        query,
+        consistency,
+        request,
+        options,
+    }: HttpPoll,
 ) -> Result<Response, ReadError> {
     let started = std::time::Instant::now();
     let stream_id = Identifier::from_str_value(&stream_id).map_err(ReadError::Rejected)?;
@@ -1317,7 +1449,7 @@ async fn poll_messages_impl(
         consistency.consistency,
     ))
     .await?;
-    let rule = |permissioner: &Permissioner, uid| {
+    let gate_rule = |permissioner: &Permissioner, uid| {
         resolve_gate_topic_ids(&state, &stream_id, &topic_id)
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.poll_messages(uid, stream_id, topic_id)
@@ -1328,31 +1460,12 @@ async fn poll_messages_impl(
         &identity,
         consistency,
         POLL_MESSAGES_CODE,
-        &rule,
+        &gate_rule,
     ))
     .await?;
 
-    let wire = match poll_wire_request(&stream_id, &topic_id, &query) {
-        Ok(request) => request,
-        Err(error) => return Err(ReadError::Rejected(error)),
-    };
-
     let (namespace, partition_id, consumer, args) =
-        match resolve_poll_request(&state.shard, &wire, HTTP_UNREGISTERED_CLIENT_ID) {
-            Ok(decoded) => decoded,
-            // A partition id the topic does not have, or a consumer kind HTTP
-            // can't poll with, is a client addressing error with its own code;
-            // collapsing it into the generic 404 body told an SDK "no such
-            // stream/topic" for a request whose stream and topic both
-            // resolved. TCP parity: the dispatch denies typed here.
-            Err(error @ (IggyError::PartitionNotFound(..) | IggyError::FeatureUnavailable)) => {
-                return Err(ReadError::Rejected(error));
-            }
-            // The remaining resolver failures are STM lookups that came up
-            // empty (unknown stream, topic, or consumer group), so they render
-            // as the legacy 404 body.
-            Err(_) => return Err(ReadError::NotFound),
-        };
+        resolve_http_poll(&state, &stream_id, &topic_id, &query)?;
     let rule = |permissioner: &Permissioner, uid| {
         permissioner.poll_messages(uid, namespace.stream_id(), namespace.topic_id())
     };
@@ -1370,12 +1483,12 @@ async fn poll_messages_impl(
         let local = metadata.context(state.shard.plane.metadata().applied_frontier().get());
         Ok::<_, ReadError>((metadata, local))
     };
-    let (_, local) = local_metadata()?;
+    let (_, initial_local) = local_metadata()?;
     let requested = request
         .route()
         .map(|route| route.context)
         .or_else(|| query.strategy.context())
-        .unwrap_or(local);
+        .unwrap_or(initial_local);
     let requested = PartitionContext {
         metadata_op: requested.metadata_op.max(metadata_floor),
         ..requested
@@ -1393,47 +1506,22 @@ async fn poll_messages_impl(
         // member and names client 0, the HTTP read client.
         fence_poll_context(requested, local, HTTP_UNREGISTERED_CLIENT_ID, partition_id)
             .map_err(ReadError::Rejected)?;
-        let read = if let Some(options) = options {
-            let mut options = options
-                .remaining(started.elapsed())
-                .map_err(ReadError::Rejected)?;
-            let remaining = request
-                .deadline
-                .saturating_duration_since(std::time::Instant::now());
-            options.request_timeout = options.request_timeout.get_duration().min(remaining).into();
-            // A binding HTTP deadline shortens the wait, not its reply margin.
-            options.max_wait = options
-                .max_wait
-                .get_duration()
-                .min(options.request_timeout.get_duration().saturating_sub(
-                    std::time::Duration::from_micros(
-                        iggy_common::MIN_DEFERRED_POLL_REPLY_MARGIN_US,
-                    ),
-                ))
-                .into();
-            PartitionRead::DeferredPoll(Box::new(DeferredPollRequest::new(
-                consumer,
-                args.clone(),
-                metadata,
-                DeferredPollContext {
-                    session: None,
-                    user_id: identity.user_id,
-                    user_created_at: Some(identity.user_created_at.as_micros()),
-                    quota: PollQuotaIdentity::User(identity.user_id),
-                    primary: true,
-                },
-                options,
-            )))
-        } else {
-            PartitionRead::UnboundPollOnPrimary {
-                consumer,
-                args: args.clone(),
-                user_id: identity.user_id,
-                user_created_at: identity.user_created_at.as_micros(),
-                metadata,
-            }
-        };
-        let reply = state.shard.partition_read(namespace, read).await;
+        let read = poll_partition_read(
+            options,
+            started,
+            request.deadline,
+            consumer,
+            &args,
+            metadata,
+            &identity,
+        )?;
+        let budget = request
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        let reply = state
+            .shard
+            .partition_read_budgeted(namespace, read, budget)
+            .await;
         // The owner may already have auto-committed. At-most-once polls can
         // lose a batch here, but revoked credentials must never receive it.
         authorize_read(&state, &identity, consistency, rule)?;
@@ -1450,6 +1538,83 @@ async fn poll_messages_impl(
         serve_locally,
     ))
     .await
+}
+
+/// The namespace, partition id, consumer and arguments that a poll names.
+fn resolve_http_poll(
+    state: &HttpInner,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    query: &PollMessages,
+) -> Result<(IggyNamespace, u32, PollingConsumer, PollingArgs), ReadError> {
+    let wire = poll_wire_request(stream_id, topic_id, query).map_err(ReadError::Rejected)?;
+
+    match resolve_poll_request(&state.shard, &wire, HTTP_UNREGISTERED_CLIENT_ID) {
+        Ok(decoded) => Ok(decoded),
+        // A partition id the topic does not have, or a consumer kind HTTP
+        // can't poll with, is a client addressing error with its own code;
+        // collapsing it into the generic 404 body told an SDK "no such
+        // stream/topic" for a request whose stream and topic both
+        // resolved. TCP parity: the dispatch denies typed here.
+        Err(error @ (IggyError::PartitionNotFound(..) | IggyError::FeatureUnavailable)) => {
+            Err(ReadError::Rejected(error))
+        }
+        // The remaining resolver failures are STM lookups that came up
+        // empty (unknown stream, topic, or consumer group), so they render
+        // as the legacy 404 body.
+        Err(_) => Err(ReadError::NotFound),
+    }
+}
+
+/// The read one poll attempt asks of the partition. With wait `options` it is a
+/// deferred poll whose timeout is what is left of the request since `started`,
+/// cut to the HTTP `deadline`. Without them it is an unbound poll.
+fn poll_partition_read(
+    options: Option<iggy_common::DeferredPollOptions>,
+    started: std::time::Instant,
+    deadline: std::time::Instant,
+    consumer: PollingConsumer,
+    args: &PollingArgs,
+    metadata: PollMetadata,
+    identity: &Identity,
+) -> Result<PartitionRead, ReadError> {
+    let read = if let Some(options) = options {
+        let mut options = options
+            .remaining(started.elapsed())
+            .map_err(ReadError::Rejected)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        options.request_timeout = options.request_timeout.get_duration().min(remaining).into();
+        // A binding HTTP deadline shortens the wait, not its reply margin.
+        options.max_wait = options
+            .max_wait
+            .get_duration()
+            .min(options.request_timeout.get_duration().saturating_sub(
+                std::time::Duration::from_micros(iggy_common::MIN_DEFERRED_POLL_REPLY_MARGIN_US),
+            ))
+            .into();
+        PartitionRead::DeferredPoll(Box::new(DeferredPollRequest::new(
+            consumer,
+            args.clone(),
+            metadata,
+            DeferredPollContext {
+                session: None,
+                user_id: identity.user_id,
+                credential: Some(identity.credential),
+                quota: PollQuotaIdentity::User(identity.user_id),
+                primary: true,
+            },
+            options,
+        )))
+    } else {
+        PartitionRead::UnboundPollOnPrimary {
+            consumer,
+            args: args.clone(),
+            user_id: identity.user_id,
+            credential: identity.credential,
+            metadata,
+        }
+    };
+    Ok(read)
 }
 
 /// The HTTP answer to the owner's reply to a poll from `strategy`.
@@ -1529,7 +1694,7 @@ pub(in crate::http) async fn get_consumer_offset(
         consistency.consistency,
     ))
     .await?;
-    let rule = |permissioner: &Permissioner, uid| {
+    let gate_rule = |permissioner: &Permissioner, uid| {
         resolve_gate_topic_ids(&state, &stream_id, &topic_id)
             .map_or(Ok(()), |(stream_id, topic_id)| {
                 permissioner.get_consumer_offset(uid, stream_id, topic_id)
@@ -1540,19 +1705,28 @@ pub(in crate::http) async fn get_consumer_offset(
         &identity,
         consistency,
         GET_CONSUMER_OFFSET_CODE,
-        &rule,
+        &gate_rule,
     ))
     .await?;
     let wire =
         consumer_offset_wire_request(&stream_id, &topic_id, &query).map_err(ReadError::Rejected)?;
-    let namespace = match resolve_consumer_offset_request(&state.shard, &wire) {
-        Ok((namespace, _, target)) if !matches!(target, ConsumerOffsetTarget::MissingGroup) => {
+    let resolved_namespace = match resolve_consumer_offset_request(&state.shard, &wire) {
+        Ok((namespace, _, target))
+            if !matches!(
+                target,
+                ConsumerOffsetTarget::MissingGroup | ConsumerOffsetTarget::MissingExternalGroup(_)
+            ) =>
+        {
             namespace
         }
         _ => return Err(ReadError::NotFound),
     };
     let rule = |permissioner: &Permissioner, uid| {
-        permissioner.get_consumer_offset(uid, namespace.stream_id(), namespace.topic_id())
+        permissioner.get_consumer_offset(
+            uid,
+            resolved_namespace.stream_id(),
+            resolved_namespace.topic_id(),
+        )
     };
     let context = match request.route() {
         Some(route) => route.context,
@@ -1562,7 +1736,7 @@ pub(in crate::http) async fn get_consumer_offset(
             .metadata()
             .mux_stm
             .streams()
-            .poll_metadata(namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
+            .poll_metadata(resolved_namespace, None, HTTP_UNREGISTERED_CLIENT_ID)
             .ok_or(ReadError::Rejected(IggyError::TransientNotAccepted))?
             .context(state.shard.plane.metadata().applied_frontier().get()),
     };
@@ -1572,7 +1746,13 @@ pub(in crate::http) async fn get_consumer_offset(
         let (namespace, partition_id, read) =
             resolve_primary_consumer_offset_request(&state.shard, &wire, context)
                 .map_err(ReadError::Rejected)?;
-        let reply = state.shard.partition_read(namespace, read).await;
+        let budget = request
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        let reply = state
+            .shard
+            .partition_read_budgeted(namespace, read, budget)
+            .await;
         authorize_read(&state, &identity, consistency, rule)?;
         check_partition_incarnation(&state, namespace, context.incarnation)?;
         consumer_offset_reply(partition_id, reply).map(IntoResponse::into_response)
@@ -1580,7 +1760,7 @@ pub(in crate::http) async fn get_consumer_offset(
     SendWrapper::new(serve_partition(
         &state,
         &request,
-        namespace,
+        resolved_namespace,
         context,
         PartitionEffect::Read,
         FirstAttempt::Local,
@@ -1738,14 +1918,13 @@ pub(in crate::http) async fn send_messages(
                 // An unreadable confirmation still answers 201: the batch committed,
                 // only its offsets did not survive the reply.
                 let confirmations = send_confirmations(&reply, &header)
-                    .map(SendMessagesConfirmations::from)
-                    .unwrap_or_default();
+                    .map_or_default(SendMessagesConfirmations::from);
                 Ok::<_, PartitionWriteError>(
                     (StatusCode::CREATED, durability, Json(confirmations)).into_response(),
                 )
             }
             ProduceAck::None => {
-                require_local_primary(&state, namespace)
+                require_local_primary(&state, namespace, request.deadline)
                     .await
                     .map_err(PartitionWriteError::Rejected)?;
                 produce_unacked(
@@ -1801,18 +1980,18 @@ pub(in crate::http) async fn store_consumer_offset(
     let stream_id =
         Identifier::from_str_value(&stream_id).map_err(PartitionWriteError::Rejected)?;
     let topic_id = Identifier::from_str_value(&topic_id).map_err(PartitionWriteError::Rejected)?;
+    let wire = store_offset_wire_request(&stream_id, &topic_id, &command)
+        .map_err(PartitionWriteError::Rejected)?;
     // RBAC: authorize the offset write on (stream, topic) handler-side.
-    authorize_data_plane(
+    authorize_offset_write(
         &state,
         credential.user_id,
-        &stream_id,
-        &topic_id,
+        (&stream_id, &topic_id),
+        &wire.consumer,
         Permissioner::store_consumer_offset,
     )
     .map_err(PartitionWriteError::Rejected)?;
-    let body = store_offset_wire_request(&stream_id, &topic_id, &command)
-        .map_err(PartitionWriteError::Rejected)?
-        .to_bytes();
+    let body = wire.to_bytes();
     let (namespace, context) = capture_partition_write(
         &state,
         HTTP_UNREGISTERED_CLIENT_ID,
@@ -1825,7 +2004,7 @@ pub(in crate::http) async fn store_consumer_offset(
     )?;
     let serve_locally = async || {
         let session = credential.session(&state).await?;
-        partition_write_replicated(
+        let _: (Frozen<MESSAGE_ALIGN>, ReplyHeader) = partition_write_replicated(
             &state,
             &session,
             Operation::StoreConsumerOffset,
@@ -1868,22 +2047,22 @@ pub(in crate::http) async fn delete_consumer_offset(
     let stream_id =
         Identifier::from_str_value(&stream_id).map_err(PartitionWriteError::Rejected)?;
     let topic_id = Identifier::from_str_value(&topic_id).map_err(PartitionWriteError::Rejected)?;
-    // RBAC: authorize the offset delete on (stream, topic) handler-side.
-    authorize_data_plane(
-        &state,
-        credential.user_id,
-        &stream_id,
-        &topic_id,
-        Permissioner::delete_consumer_offset,
-    )
-    .map_err(PartitionWriteError::Rejected)?;
     let consumer = Consumer {
         kind: query.consumer_kind,
         id: Identifier::from_str_value(&consumer_id).map_err(PartitionWriteError::Rejected)?,
     };
-    let body = delete_offset_wire_request(&stream_id, &topic_id, &consumer, query.partition_id)
-        .map_err(PartitionWriteError::Rejected)?
-        .to_bytes();
+    let wire = delete_offset_wire_request(&stream_id, &topic_id, &consumer, query.partition_id)
+        .map_err(PartitionWriteError::Rejected)?;
+    // RBAC: authorize the offset delete on (stream, topic) handler-side.
+    authorize_offset_write(
+        &state,
+        credential.user_id,
+        (&stream_id, &topic_id),
+        &wire.consumer,
+        Permissioner::delete_consumer_offset,
+    )
+    .map_err(PartitionWriteError::Rejected)?;
+    let body = wire.to_bytes();
     let (namespace, context) = capture_partition_write(
         &state,
         HTTP_UNREGISTERED_CLIENT_ID,
@@ -1893,7 +2072,7 @@ pub(in crate::http) async fn delete_consumer_offset(
     )?;
     let serve_locally = async || {
         let session = credential.session(&state).await?;
-        partition_write_replicated(
+        let _: (Frozen<MESSAGE_ALIGN>, ReplyHeader) = partition_write_replicated(
             &state,
             &session,
             Operation::DeleteConsumerOffset,
@@ -1979,7 +2158,7 @@ pub(in crate::http) async fn delete_cg(
         group_id: identifier_to_wire(&group_id).map_err(WriteError::Rejected)?,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeleteConsumerGroup,
@@ -2059,7 +2238,7 @@ async fn submit_update(
     };
     let body = erasing_body(&request);
     erase_buffer(request.options.into_bytes());
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         state,
         &identity.session,
         Operation::UpdateResource,
@@ -2104,7 +2283,7 @@ pub(in crate::http) async fn delete_user(
         user_id: identifier_to_wire(&user_id).map_err(WriteError::Rejected)?,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeleteUser,
@@ -2139,7 +2318,7 @@ pub(in crate::http) async fn change_password(
         new_password: command.new_password.expose_secret().to_string(),
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::ChangePassword,
@@ -2163,7 +2342,7 @@ pub(in crate::http) async fn update_permissions(
         permissions: command.permissions.as_ref().map(permissions_to_wire),
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::UpdatePermissions,
@@ -2237,7 +2416,7 @@ pub(in crate::http) async fn create_pat(
     .await?;
     // Reject a committed business error before splicing the secret; the success
     // payload is empty, so the returned slice is discarded.
-    committed_payload(&committed).map_err(|error| match error {
+    let _: &[u8] = committed_payload(&committed).map_err(|error| match error {
         // The reply carries only the error code, so name the caller and the cap.
         WriteError::Rejected(IggyError::PersonalAccessTokensLimitReached(..)) => {
             WriteError::Rejected(IggyError::PersonalAccessTokensLimitReached(
@@ -2245,7 +2424,10 @@ pub(in crate::http) async fn create_pat(
                 state.shard.plane.metadata().max_tokens_per_user(),
             ))
         }
-        error => error,
+        error @ (WriteError::Rejected(_)
+        | WriteError::MalformedMember(_)
+        | WriteError::Evicted(_)
+        | WriteError::Unavailable) => error,
     })?;
     let reply =
         build_raw_pat_reply(&request_header, committed, raw_token).map_err(WriteError::Rejected)?;
@@ -2267,7 +2449,7 @@ pub(in crate::http) async fn delete_pat(
             .map_err(|_| WriteError::Rejected(IggyError::InvalidPersonalAccessTokenName))?,
     };
     let body = request.to_bytes();
-    SendWrapper::new(submit_write(
+    let _: Bytes = SendWrapper::new(submit_write(
         &state,
         &identity.session,
         Operation::DeletePersonalAccessToken,
@@ -2277,15 +2459,196 @@ pub(in crate::http) async fn delete_pat(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Mint a token only while the account verified by login or named by the
-/// refresh token still occupies its user id.
+pub(in crate::http) async fn delete_pat_named_login(
+    state: State<HttpState>,
+    identity: Authenticated,
+) -> Result<StatusCode, WriteError> {
+    delete_pat(state, identity, Path("login".to_owned())).await
+}
+
+/// Retire the geo peer `origin`, which never returns.
+pub(in crate::http) async fn retire_geo_origin(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Path(origin): Path<String>,
+) -> Result<StatusCode, WriteError> {
+    let request = RetireGeoOriginRequest {
+        origin: WireName::new(&origin)
+            .map_err(|_| WriteError::Rejected(IggyError::InvalidFormat))?,
+    };
+    let _: Bytes = SendWrapper::new(submit_write(
+        &state,
+        &identity.session,
+        Operation::RetireGeoOrigin,
+        request.to_bytes(),
+    ))
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /cluster/members`: one page of the cluster's nodes in node id order.
+/// Only the metadata primary holds fresh evidence, so a caller that needs it
+/// asks with `consistency=linearizable`.
+pub(in crate::http) async fn get_cluster_members(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterMembers>, ReadError> {
+    let rule = Permissioner::get_cluster_members;
+    let read = cluster_read_evidence(&state, &identity, &pairs, GET_CLUSTER_MEMBERS_CODE, rule);
+    let (page, evidence) = SendWrapper::new(read).await?;
+    let request = GetClusterMembersRequest { page };
+    let response = members_from_shard(&state.shard, &state.roster, &evidence, &request)
+        .map_err(ReadError::Rejected)?;
+    ClusterMembers::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
+/// `GET /cluster/operations/active`: the operation in progress, with one
+/// page of the group progress this node observed. A 404 without one.
+pub(in crate::http) async fn get_active_cluster_operation(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let selector = ClusterOperationSelector::Active;
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+/// `GET /cluster/operations/{operation_id}`: one cluster operation.
+pub(in crate::http) async fn get_cluster_operation(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Path(operation_id): Path<u64>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let selector = ClusterOperationSelector::Operation(operation_id);
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+/// `GET /cluster/operations/requests/{request_id}`: the operation a request
+/// started, so a caller that lost the reply finds it from any login.
+pub(in crate::http) async fn get_cluster_operation_of_request(
+    State(state): State<HttpState>,
+    identity: Identity,
+    Path(request_id): Path<String>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let request_id = ClusterRequestId::from_str(&request_id).map_err(ReadError::Rejected)?;
+    let selector = ClusterOperationSelector::Request(request_id);
+    SendWrapper::new(cluster_operation(&state, &identity, &pairs, selector)).await
+}
+
+async fn cluster_operation(
+    state: &HttpInner,
+    identity: &Identity,
+    pairs: &[(String, String)],
+    selector: ClusterOperationSelector,
+) -> Result<Json<ClusterOperation>, ReadError> {
+    let rule = Permissioner::get_cluster_operation;
+    let read = cluster_read_evidence(state, identity, pairs, GET_CLUSTER_OPERATION_CODE, rule);
+    let (page, evidence) = read.await?;
+    let request = GetClusterOperationRequest {
+        selector: selector.into(),
+        page,
+    };
+    let response =
+        operation_from_shard(&state.shard, &evidence, &request).map_err(ReadError::Rejected)?;
+    ClusterOperation::try_from(response)
+        .map(Json)
+        .map_err(ReadError::Rejected)
+}
+
+/// The page of a membership read, the read gate, then the evidence of shard 0.
+async fn cluster_read_evidence(
+    state: &HttpInner,
+    identity: &Identity,
+    pairs: &[(String, String)],
+    code: u32,
+    rule: ClusterReadRule,
+) -> Result<(WirePageQuery, ClusterEvidence), ReadError> {
+    let (consistency, page_pairs) = split_list_query(pairs).map_err(ReadError::Rejected)?;
+    let query = PageQuery::from_http_query(page_pairs).map_err(ReadError::Rejected)?;
+    let page = WirePageQuery::try_from(&query).map_err(ReadError::Rejected)?;
+    gate_local_read(state, identity, consistency, code, rule).await?;
+    let evidence = evidence_on_shard_zero(
+        &state.shard,
+        identity.user_id,
+        rule,
+        code == GET_CLUSTER_OPERATION_CODE,
+    )
+    .map_err(ReadError::Rejected)?;
+    Ok((page, evidence))
+}
+
+/// `POST /cluster/members`: admit a node absent from the static roster as a
+/// nonvoting learner. The same request sent again returns its operation.
+pub(in crate::http) async fn admit_cluster_node(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Json(admission): Json<AdmitClusterNode>,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let request = ManageClusterRequest::try_from(&admission).map_err(WriteError::Rejected)?;
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+/// `POST /cluster/operations/{operation_id}/cancel` cancels a cluster operation while its current phase permits cancellation.
+pub(in crate::http) async fn cancel_cluster_operation(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Path(operation_id): Path<u64>,
+    Json(cancellation): Json<CancelClusterOperation>,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let request = ManageClusterRequest::from(&CancelClusterOperation {
+        operation_id,
+        ..cancellation
+    });
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+/// `POST` of one placement or metadata voter action, the body naming it.
+pub(in crate::http) async fn manage_cluster_with<T>(
+    State(state): State<HttpState>,
+    identity: Authenticated,
+    Json(action): Json<T>,
+) -> Result<Json<ClusterMutation>, WriteError>
+where
+    T: DeserializeOwned + Send + 'static,
+    for<'a> ManageClusterRequest: From<&'a T>,
+{
+    let request = ManageClusterRequest::from(&action);
+    SendWrapper::new(manage_cluster(&state, &identity, &request)).await
+}
+
+async fn manage_cluster(
+    state: &HttpInner,
+    identity: &Authenticated,
+    request: &ManageClusterRequest,
+) -> Result<Json<ClusterMutation>, WriteError> {
+    let body = request.to_bytes();
+    let payload = submit_write(state, &identity.session, Operation::ManageCluster, body).await?;
+    let response = ManageClusterResponse::decode_from(&payload)
+        .map_err(|_| WriteError::Rejected(IggyError::InvalidCommand))?;
+    ClusterMutation::try_from(response)
+        .map(Json)
+        .map_err(WriteError::Rejected)
+}
+
+/// Mint a token only while what login verified, or what the refresh token
+/// proves, still holds for its account. A refreshed token keeps the revision
+/// and the source token of the one it replaces, and never outlives that source.
 fn issue_identity(
     inner: &HttpInner,
     user_id: u32,
-    expected_created_at: IggyTimestamp,
+    credential: &CredentialProof,
 ) -> Result<Json<IdentityInfo>, CustomError> {
-    let user_created_at = inner.ensure_active_user(user_id, Some(expected_created_at))?;
-    let generated = inner.jwt.generate(user_id, user_created_at)?;
+    let (credential, source_expiry) = inner.issuable_credential(user_id, credential)?;
+    let cluster_uid = crate::store_identity::own_cluster_uid(&inner.shard)
+        .ok_or(IggyError::TransientNotAccepted)?;
+    let generated = inner
+        .jwt
+        .generate(user_id, credential, cluster_uid, source_expiry)?;
     Ok(Json(IdentityInfo {
         user_id: generated.user_id,
         access_token: Some(TokenInfo {
@@ -2304,7 +2667,8 @@ async fn try_external_auth_http_login(
     client_addr: &crate::http::ClientAddr,
 ) -> Result<Json<IdentityInfo>, CustomError> {
     use crate::external_auth::{
-        Credentials, ExternalAuthRequest, HTTP_TRANSPORT, ValidatedDecision, callout_external_auth,
+        AccountRejection, Credentials, ExternalAuthRequest, HTTP_TRANSPORT, ValidatedDecision,
+        callout_external_auth,
     };
 
     let ext_config = &state.server_config.external_auth;
@@ -2317,6 +2681,7 @@ async fn try_external_auth_http_login(
         credentials: Credentials::UsernamePassword { username, password },
     };
 
+    let started_at_op = state.shard.plane.metadata().applied_frontier().get();
     let decision = callout_external_auth(ext_config, ext_request)
         .await
         .map_err(|error| {
@@ -2332,20 +2697,23 @@ async fn try_external_auth_http_login(
         ValidatedDecision::Allow {
             username: ext_username,
         } => {
-            let (user_id, created_at) = state
+            let (user_id, credential) = state
                 .shard
                 .plane
                 .metadata()
                 .mux_stm
                 .users()
-                .read(|users| crate::external_auth::resolve_username(users, &ext_username))
-                .inspect_err(|_| {
-                    tracing::warn!(
-                        ext_username = %ext_username,
-                        "ext-auth user resolution failed"
-                    );
+                .read(|users| {
+                    crate::external_auth::resolve_username(users, &ext_username, started_at_op)
+                })
+                .map_err(|reason| match reason {
+                    AccountRejection::CredentialChanged => IggyError::TransientNotAccepted,
+                    AccountRejection::NotFound
+                    | AccountRejection::Root
+                    | AccountRejection::Inactive
+                    | AccountRejection::CriticalOptions => IggyError::InvalidCredentials,
                 })?;
-            issue_identity(state, user_id, created_at)
+            issue_identity(state, user_id, &credential)
         }
         ValidatedDecision::Deny { reason } => {
             tracing::warn!(reason = %reason, "external auth denied login");
@@ -2355,6 +2723,10 @@ async fn try_external_auth_http_login(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
 
@@ -2365,11 +2737,49 @@ mod tests {
         SendMessagesConfirmationResponse, SendMessagesResponse,
     };
     use iggy_common::{OptionInputMap, OptionInputValue, OptionKey, SendMessages};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
+    use metadata::stm::stream::{Stream, Topic};
     use serde_json::Value;
+    use server_common::sharding::IggyNamespace;
 
     use crate::http::reply::classify_partition_reply;
     use crate::http::wire::build_request_message;
     use crate::reply_frame::build_deny_reply;
+
+    #[test]
+    fn given_lags_when_sampling_them_should_name_each_by_its_stream_and_topic_and_drop_the_unknown()
+    {
+        let mut streams = StreamsInner::default();
+        let mut stream = Stream::default();
+        stream.name = Arc::from("orders");
+        let topic_id = stream.topics.insert(Topic {
+            name: Arc::from("eu"),
+            ..Topic::default()
+        });
+        let stream_id = streams.items.insert(Arc::new(stream), WITHOUT_OP);
+        let lag = |stream_id, topic_id, partition_id, bytes| LongTermLag {
+            namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
+            messages: 7,
+            bytes,
+        };
+
+        let samples = long_term_lag_samples(
+            &streams,
+            &[
+                lag(stream_id, topic_id, 2, Some(4096)),
+                lag(stream_id, topic_id + 1, 0, None),
+                lag(stream_id + 1, topic_id, 0, None),
+            ],
+        );
+
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        let sample = &samples[0];
+        assert_eq!((&*sample.stream, &*sample.topic), ("orders", "eu"));
+        assert_eq!(
+            (sample.partition, sample.messages, sample.bytes),
+            (2, 7, Some(4096))
+        );
+    }
 
     #[tokio::test]
     async fn given_a_committing_poll_when_sent_as_get_should_refuse_it_and_name_the_post_route() {

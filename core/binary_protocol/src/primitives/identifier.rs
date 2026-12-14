@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_bytes, read_str, read_u8};
+use crate::codec::{WireDecode, WireEncode, read_bytes, read_str, read_u8, read_u32_le};
 use bytes::{BufMut, BytesMut};
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -49,11 +49,13 @@ impl WireName {
         Ok(Self(s))
     }
 
+    /// Borrows the name, 1 to 255 bytes of UTF-8.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Length in bytes, 1 to 255: the value of the `u8` length prefix on the wire.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
@@ -92,8 +94,10 @@ impl WireEncode for WireName {
     }
 
     fn encode(&self, buf: &mut BytesMut) {
-        // Length guaranteed <= 255 by construction, truncation impossible.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`WireName::new` and `decode` keep the length within 1 to 255 bytes"
+        )]
         buf.put_u8(self.0.len() as u8);
         buf.put_slice(self.0.as_bytes());
     }
@@ -125,7 +129,9 @@ const NUMERIC_VALUE_LEN: u8 = 4;
 /// - String:  kind=2, length=1..255, value=UTF-8 bytes
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireIdentifier {
+    /// Kind 1, length 4, then the id as a little-endian `u32`.
     Numeric(u32),
+    /// Kind 2, length 1 to 255, then the UTF-8 bytes of the name.
     String(WireName),
 }
 
@@ -138,6 +144,7 @@ impl WireIdentifier {
     /// Kind and length bytes, then the `u32` value.
     pub(crate) const NUMERIC_ENCODED_SIZE: usize = 2 * size_of::<u8>() + NUMERIC_VALUE_LEN as usize;
 
+    /// Builds a numeric identifier, encoded in 6 bytes.
     #[must_use]
     pub const fn numeric(id: u32) -> Self {
         Self::Numeric(id)
@@ -150,6 +157,7 @@ impl WireIdentifier {
         Ok(Self::String(wire_name))
     }
 
+    /// The id of a numeric identifier, `None` for a name.
     #[must_use]
     pub const fn as_u32(&self) -> Option<u32> {
         match self {
@@ -158,6 +166,7 @@ impl WireIdentifier {
         }
     }
 
+    /// The name of a named identifier, `None` for a numeric id.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -183,11 +192,7 @@ impl WireIdentifier {
                         "numeric identifier must be {NUMERIC_VALUE_LEN} bytes, got {length}"
                     ))));
                 }
-                let id = u32::from_le_bytes(
-                    value
-                        .try_into()
-                        .expect("length already validated as 4 bytes"),
-                );
+                let id = read_u32_le(value, 0)?;
                 Ok((BorrowedIdentifier::Numeric(id), consumed))
             }
             KIND_STRING => {
@@ -215,11 +220,13 @@ impl WireIdentifier {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a `WireName` is 1 to 255 bytes long"
+    )]
     const fn value_len(&self) -> u8 {
         match self {
             Self::Numeric(_) => NUMERIC_VALUE_LEN,
-            // WireName guarantees len <= 255, truncation impossible.
             Self::String(s) => s.len() as u8,
         }
     }
@@ -275,6 +282,14 @@ mod tests {
         assert_eq!(name.as_str(), "test");
         assert_eq!(name.len(), 4);
         assert_eq!(&*name, "test");
+    }
+
+    #[test]
+    fn given_a_wire_name_when_inspecting_should_be_non_empty_and_debug_its_text() {
+        let name = WireName::new("orders").unwrap();
+
+        assert!(!name.is_empty());
+        assert_eq!(format!("{name:?}"), r#"WireName("orders")"#);
     }
 
     #[test]

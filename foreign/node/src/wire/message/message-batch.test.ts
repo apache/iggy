@@ -254,4 +254,55 @@ describe("message batch golden vectors", () => {
     assert.equal(second.userHeaders[0].key.value, "trace");
     assert.equal(second.userHeaders[0].value.value, "golden");
   });
+
+  it("decodes a 0-byte payload with and without user headers from a poll response", () => {
+    const userHeaders = [
+      {
+        key: HeaderKeyFactory.String("tombstone"),
+        value: HeaderValue.Bool(true),
+      },
+    ];
+    const batch = encodeMessagesBatch([
+      {
+        id: u128ToBuf(7n),
+        payload: Buffer.alloc(0),
+        userHeaders: Buffer.alloc(0),
+        originTimestamp: 3_000_000n,
+      },
+      {
+        id: u128ToBuf(8n),
+        payload: Buffer.alloc(0),
+        userHeaders: serializeHeaders(userHeaders),
+        originTimestamp: 3_000_000n,
+      },
+    ]);
+    const stamped = deserializeBatchHeader(batch);
+    stamped.baseOffset = 100n;
+    serializeBatchHeader(stamped).copy(batch);
+
+    const envelope = Buffer.alloc(40);
+    envelope.writeUInt32LE(1, 0);
+    envelope.writeBigUInt64LE(101n, 4);
+    envelope.writeUInt32LE(2, 12);
+    const response = deserializePollMessages(
+      Buffer.concat([envelope, batch]),
+    );
+
+    assert.equal(response.messages.length, 2);
+    const [bare, withHeaders] = response.messages;
+    assert.equal(bare.headers.id, 7n);
+    assert.equal(bare.headers.offset, 100n);
+    assert.equal(bare.headers.payloadLength, 0);
+    assert.equal(bare.headers.userHeadersLength, 0);
+    assert.equal(bare.payload.length, 0);
+    assert.deepEqual(bare.userHeaders, []);
+
+    assert.equal(withHeaders.headers.id, 8n);
+    assert.equal(withHeaders.headers.offset, 101n);
+    assert.equal(withHeaders.headers.payloadLength, 0);
+    assert.equal(withHeaders.payload.length, 0);
+    assert.equal(withHeaders.userHeaders.length, 1);
+    assert.equal(withHeaders.userHeaders[0].key.value, "tombstone");
+    assert.equal(withHeaders.userHeaders[0].value.value, true);
+  });
 });

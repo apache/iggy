@@ -180,7 +180,7 @@ Key new minimums:
 | Key | API Name | Min (4.0) | Max (4.0) | Flexible From | Gateway Action |
 | :---: | ---------- | :---------: | :---------: | :-------------: | :--------------: |
 | 34 | **AlterReplicaLogDirs** | 0 | 2 | v2 | 🟡 Optional Stub |
-| 35 | **DescribeLogDirs** | 0 | 4 | v2 | 🟡 Optional Stub |
+| 35 | **DescribeLogDirs** | 1 | 4 | v2 | Implemented |
 | 43 | **ElectLeaders** | 0 | 2 | v2 | 🟡 Optional Stub |
 | 45 | **AlterPartitionReassignments** | 0 | 0 | v0 | 🟡 Optional Stub |
 | 46 | **ListPartitionReassignments** | 0 | 0 | v0 | 🟡 Optional Stub |
@@ -273,8 +273,8 @@ Key new minimums:
 | ---------- | :-----: | ------- |
 | 🔴 Bridge (data path) | 10 | Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, SaslHandshake, ApiVersions, SaslAuthenticate, ShareFetch |
 | 🟠 Required Stub (client state machine) | 10 | Consumer group (10-14), CreateTopics (19), InitProducerId (22), ConsumerGroupHeartbeat (68), ShareGroupHeartbeat (77), ShareAcknowledge (80) |
-| Implemented | 3 | DescribeGroups (15), ListGroups (16), DescribeCluster (60) |
-| 🟡 Optional Stub (admin/observability) | 39 | Can return `UNSUPPORTED_VERSION` or `NOT_CONTROLLER` safely |
+| Implemented | 6 | DescribeGroups (15), ListGroups (16), DescribeLogDirs (35), DeleteGroups (42), OffsetDelete (47), DescribeCluster (60) |
+| 🟡 Optional Stub (admin/observability) | 35 | Can return `UNSUPPORTED_VERSION` or `NOT_CONTROLLER` safely |
 | ❌ Unadvertised | 5 | AddPartitionsToTxn (24), AddOffsetsToTxn (25), EndTxn (26), TxnOffsetCommit (28), and DeleteRecords (21). Absent from ApiVersions, so a conforming client never sends one |
 | ❌ Reject (broker/KRaft internal) | 22 | Return `INVALID_REQUEST` with valid frame — never close the TCP connection |
 | **Total API Keys in this document** | **88** | Key IDs 0-88 with a gap at 73 |

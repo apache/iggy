@@ -109,7 +109,7 @@ async fn assert_message_count(client: &IggyClient, expected_count: u32) {
         if polled_messages.messages.is_empty() {
             break;
         }
-        polled_count += polled_messages.messages.len() as u32;
+        polled_count += u32::try_from(polled_messages.messages.len()).unwrap();
         strategy = polled_messages.continuation();
     }
 
@@ -253,16 +253,9 @@ fn create_message(
     header_size: Option<usize>,
     payload_size: usize,
 ) -> Result<IggyMessage, IggyError> {
-    let headers = match header_size {
-        Some(header_size) => {
-            if header_size > 0 {
-                Some(create_message_header_of_size(header_size))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
+    let headers = header_size
+        .filter(|&header_size| header_size > 0)
+        .map(create_message_header_of_size);
 
     let payload = create_string_of_size(payload_size);
 

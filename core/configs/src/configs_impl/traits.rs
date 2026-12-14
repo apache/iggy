@@ -28,6 +28,7 @@ impl<T: Serialize + DeserializeOwned + Default + Display> ConfigurationType for 
 
 /// Trait for configuration providers that can load a configuration.
 pub trait ConfigProvider {
+    /// Load the config of type `T` from the sources of this provider.
     fn load_config<T: ConfigurationType>(
         &self,
     ) -> impl Future<Output = Result<T, ConfigurationError>>;

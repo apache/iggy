@@ -30,13 +30,13 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::DeleteStreamResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub name: String,
+pub(crate) struct Input {
+    pub(crate) name: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::StreamNotFound];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::StreamNotFound];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -47,11 +47,13 @@ pub fn sample(
         Outcome::StreamNotFound => Some(Input {
             name: shadow.fabricate_absent_name("stream"),
         }),
+        // The sim cluster has no geo peers, so it holds no shadow stream.
+        Outcome::ShadowStreamReadOnly => None,
     }
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.delete_stream(&input.name)
 }
 
@@ -65,11 +67,11 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::RemoveStream {
             name: input.name.clone(),
         },
-        Outcome::StreamNotFound => Effect::None,
+        Outcome::StreamNotFound | Outcome::ShadowStreamReadOnly => Effect::None,
     }
 }

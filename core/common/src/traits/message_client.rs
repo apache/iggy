@@ -23,6 +23,7 @@ use async_trait::async_trait;
 
 /// This trait defines the methods to interact with the messaging module.
 #[async_trait]
+#[whichever::dispatchable]
 pub trait MessageClient {
     /// Read up to `options.count` messages of one partition, from `strategy`.
     ///
@@ -171,7 +172,13 @@ pub trait MessageClient {
         producer: BatchProducer,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        let _ = (stream_id, topic_id, partition_id, producer, messages);
+        let _: (
+            &Identifier,
+            &Identifier,
+            u32,
+            BatchProducer,
+            &mut [IggyMessage],
+        ) = (stream_id, topic_id, partition_id, producer, messages);
         Err(IggyError::FeatureUnavailable)
     }
 

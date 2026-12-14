@@ -24,6 +24,8 @@ use iggy_common::create_personal_access_token::CreatePersonalAccessToken;
 use keyring_core::Entry;
 use tracing::{Level, event};
 
+/// Creates a personal access token, and prints it or stores it in the OS
+/// keyring.
 pub struct CreatePersonalAccessTokenCmd {
     create_token: CreatePersonalAccessToken,
     token_expiry: Option<PersonalAccessTokenExpiry>,
@@ -33,7 +35,14 @@ pub struct CreatePersonalAccessTokenCmd {
 }
 
 impl CreatePersonalAccessTokenCmd {
-    pub fn new(
+    /// Creates the command for the token `name`, which never expires when
+    /// `pat_expiry` is `None`.
+    ///
+    /// With `store_token` the token goes to the OS keyring under the service
+    /// `iggy:<server_address>`, and is not printed. With `quiet_mode` only the
+    /// token is printed.
+    #[must_use]
+    pub const fn new(
         name: String,
         pat_expiry: Option<PersonalAccessTokenExpiry>,
         quiet_mode: bool,
@@ -59,10 +68,10 @@ impl CreatePersonalAccessTokenCmd {
 #[async_trait]
 impl CliCommand for CreatePersonalAccessTokenCmd {
     fn explain(&self) -> String {
-        let expiry_text = match &self.token_expiry {
-            Some(value) => format!("token expire time: {value}"),
-            None => String::from("without token expire time"),
-        };
+        let expiry_text = self.token_expiry.as_ref().map_or_else(
+            || String::from("without token expire time"),
+            |value| format!("token expire time: {value}"),
+        );
         format!(
             "create personal access token with name: {} and {}",
             self.create_token.name, expiry_text
@@ -89,10 +98,10 @@ impl CliCommand for CreatePersonalAccessTokenCmd {
             event!(target: PRINT_TARGET, Level::INFO,
                 "Personal access token with name: {} and {} created",
                 self.create_token.name,
-                match &self.token_expiry {
-                    Some(value) => format!("token expire time: {value}"),
-                    None => String::from("without token expire time"),
-                },
+                self.token_expiry.as_ref().map_or_else(
+                    || String::from("without token expire time"),
+                    |value| format!("token expire time: {value}"),
+                ),
             );
         } else if self.quiet_mode {
             println!("{}", token.token);
@@ -100,10 +109,10 @@ impl CliCommand for CreatePersonalAccessTokenCmd {
             event!(target: PRINT_TARGET, Level::INFO,
                 "Personal access token with name: {} and {} created",
                 self.create_token.name,
-                match &self.token_expiry {
-                    Some(value) => format!("token expire time: {value}"),
-                    None => String::from("without token expire time"),
-                },
+                self.token_expiry.as_ref().map_or_else(
+                    || String::from("without token expire time"),
+                    |value| format!("token expire time: {value}"),
+                ),
             );
             event!(target: PRINT_TARGET, Level::INFO,"Token: {}",
                             &token.token);

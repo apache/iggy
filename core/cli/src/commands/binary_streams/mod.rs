@@ -15,8 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy stream create`.
 pub mod create_stream;
+/// `iggy stream delete`.
 pub mod delete_stream;
+/// `iggy stream get`.
 pub mod get_stream;
+/// `iggy stream list`.
 pub mod get_streams;
+/// `iggy stream update`.
 pub mod update_stream;

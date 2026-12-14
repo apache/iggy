@@ -16,6 +16,15 @@
 // under the License.
 
 //! The SASL credential check against a real, spawned `iggy-server`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use secrecy::SecretString;
 use serial_test::serial;

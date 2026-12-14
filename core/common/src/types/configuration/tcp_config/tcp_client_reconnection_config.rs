@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::{IggyDuration, NonZeroIggyDuration};
-use std::str::FromStr;
 
+/// Reconnection settings of the TCP client.
 #[derive(Debug, Clone)]
 pub struct TcpClientReconnectionConfig {
     /// Whether to retry failed bootstrap passes and maintain replica links.
@@ -39,12 +39,12 @@ pub struct TcpClientReconnectionConfig {
 }
 
 impl Default for TcpClientReconnectionConfig {
-    fn default() -> TcpClientReconnectionConfig {
-        TcpClientReconnectionConfig {
+    fn default() -> Self {
+        Self {
             enabled: true,
             max_retries: None,
-            interval: NonZeroIggyDuration::from_str("1s").unwrap(),
-            reestablish_after: IggyDuration::from_str("5s").unwrap(),
+            interval: NonZeroIggyDuration::ONE_SECOND,
+            reestablish_after: IggyDuration::new_from_secs(5),
         }
     }
 }

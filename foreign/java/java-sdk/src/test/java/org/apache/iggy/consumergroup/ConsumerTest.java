@@ -20,6 +20,7 @@
 package org.apache.iggy.consumergroup;
 
 import org.apache.iggy.consumergroup.Consumer.Kind;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ConsumerTest {
     @Test
@@ -61,10 +63,27 @@ class ConsumerTest {
         assertThat(consumer.kind()).isEqualTo(Consumer.Kind.ConsumerGroup);
     }
 
+    @Test
+    void externalGroupCreatesExpectedConsumerWithExternalGroupKind() {
+        var consumer = Consumer.externalGroup(ConsumerId.of("flink-job"));
+
+        assertThat(consumer.id().getName()).isEqualTo("flink-job");
+        assertThat(consumer.kind()).isEqualTo(Consumer.Kind.ExternalGroup);
+    }
+
+    @Test
+    void requirePollableRefusesOnlyAnExternalGroup() {
+        Consumer.of(1L).requirePollable();
+        Consumer.group(1L).requirePollable();
+
+        assertThatThrownBy(() -> Consumer.externalGroup(ConsumerId.of(1L)).requirePollable())
+                .isInstanceOf(IggyOperationNotSupportedException.class);
+    }
+
     @Nested
     class ConsumerKindTest {
         @ParameterizedTest
-        @CsvSource({"Consumer, 1", "ConsumerGroup, 2"})
+        @CsvSource({"Consumer, 1", "ConsumerGroup, 2", "ExternalGroup, 3"})
         void asCodeReturnsExpectedCode(Consumer.Kind kind, int expectedCode) {
             var code = kind.asCode();
 

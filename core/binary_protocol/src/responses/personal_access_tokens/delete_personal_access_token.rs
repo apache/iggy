@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DeletePersonalAccessToken` response is empty.
 pub type DeletePersonalAccessTokenResponse = super::EmptyResponse;

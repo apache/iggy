@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `DeleteUser` response is empty.
 pub type DeleteUserResponse = super::EmptyResponse;

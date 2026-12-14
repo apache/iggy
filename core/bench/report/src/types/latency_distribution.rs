@@ -18,37 +18,55 @@
 use crate::utils::round_float;
 use serde::{Deserialize, Serialize};
 
+/// Distribution of the batch latencies of all actors of a group.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LatencyDistribution {
+    /// Histogram bins of equal width in ascending order, from the lowest latency to 1.5 times p99
+    /// or to the highest latency, whichever is lower. The last bin also counts the latencies above
+    /// that range.
     pub bins: Vec<HistogramBin>,
+    /// Log-normal fit of the latencies, drawn over the histogram.
     pub log_normal_params: LogNormalParams,
+    /// Percentiles of the latencies.
     pub percentiles: DistributionPercentiles,
 }
 
+/// One bin of a latency histogram.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistogramBin {
+    /// Lower edge of the bin in ms.
     #[serde(serialize_with = "round_float")]
     pub edge_ms: f64,
+    /// Latencies in the bin divided by all latencies and by the bin width, in 1/ms, the scale of
+    /// the fitted curve. A group whose latencies are all equal has one bin with density 1.
     #[serde(serialize_with = "round_float")]
     pub density: f64,
 }
 
+/// Parameters of a log-normal distribution of latencies in ms.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogNormalParams {
+    /// Mean of the natural log of the latencies.
     #[serde(serialize_with = "round_float")]
     pub mu: f64,
+    /// Standard deviation of the natural log of the latencies.
     #[serde(serialize_with = "round_float")]
     pub sigma: f64,
 }
 
+/// Latency percentiles of a group in ms.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DistributionPercentiles {
+    /// 5th percentile.
     #[serde(serialize_with = "round_float")]
     pub p05_ms: f64,
+    /// 50th percentile.
     #[serde(serialize_with = "round_float")]
     pub p50_ms: f64,
+    /// 95th percentile.
     #[serde(serialize_with = "round_float")]
     pub p95_ms: f64,
+    /// 99th percentile.
     #[serde(serialize_with = "round_float")]
     pub p99_ms: f64,
 }

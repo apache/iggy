@@ -17,7 +17,8 @@
 
 use std::fmt::{Display, Formatter};
 
-#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
+/// Id of a consumer group within its topic, the key of its stored offsets.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Copy, Clone)]
 pub struct ConsumerGroupId(pub usize);
 
 impl Display for ConsumerGroupId {

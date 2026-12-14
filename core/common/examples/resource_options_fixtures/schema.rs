@@ -25,9 +25,10 @@ use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceReque
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::responses::system::OptionDescriptor as WireOptionDescriptor;
+use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{
-    IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, Operation, ProtocolVersion, WireDecode,
-    WireEncode, WireIdentifier, WireName, WireOptions, lookup_command,
+    IGGY_PROTOCOL_VERSION_MIN, Operation, ProtocolVersion, WireDecode, WireEncode, WireIdentifier,
+    WireName, WireOptions, lookup_command,
 };
 use iggy_common::create_stream::CreateStream;
 use iggy_common::create_topic::CreateTopic;
@@ -36,16 +37,16 @@ use iggy_common::resource_options_json::encode_value;
 pub use iggy_common::wire_conversions::describe_options_response;
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{
-    CATALOG, CompressionAlgorithm, DEFAULT_PARTITIONS_COUNT, Durability, HeaderKey, HeaderKind,
-    HeaderValue, Identifier, IggyByteSize, IggyError, IggyExpiry, MaxTopicSize,
-    OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET,
-    OPTION_FLAG_UPDATABLE, OptionAdmissionContext, OptionColumns, OptionDescriptor, OptionInputMap,
-    OptionKey, OptionMutability, OptionOperation, OptionStorage, OptionValue, OptionVisibility,
-    OptionsPatch, OptionsScope, OptionsUpdate, ResourceOptions, STREAM_KEY_LENGTH,
-    ServerKeyContext, StreamCreateOptions, StreamDetails, StreamEncryptionKey,
+    CATALOG, CompressionAlgorithm, DEFAULT_PARTITIONS_COUNT, Durability, GeoTopicDurations,
+    HeaderKey, HeaderKind, HeaderValue, Identifier, IggyByteSize, IggyDuration, IggyError,
+    IggyExpiry, MaxTopicSize, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE,
+    OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionAdmissionContext, OptionColumns,
+    OptionDescriptor, OptionInputMap, OptionKey, OptionMutability, OptionOperation, OptionStorage,
+    OptionValue, OptionVisibility, OptionsPatch, OptionsScope, OptionsUpdate, ResourceOptions,
+    STREAM_KEY_LENGTH, ServerKeyContext, StreamCreateOptions, StreamDetails, StreamEncryptionKey,
     StreamEncryptionSource, StreamKeyOrigin, StreamUpdateOptions, TopicCreateOptions, TopicDetails,
-    TopicUpdateOptions, UserCreateOptions, UserInfoDetails, UserStatus, UserUpdateOptions, WrapSet,
-    admit, critical_keys_marker,
+    TopicReadCache, TopicUpdateOptions, UserCreateOptions, UserInfoDetails, UserStatus,
+    UserUpdateOptions, WrapSet, admit, critical_keys_marker, project_shadow_origin, public_options,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -139,7 +140,7 @@ pub struct ResourceOptionsFixture {
     pub user_responses: Vec<UserResponseVector>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireConstants {
     pub protocol_version: ProtocolVersionValue,
     pub protocol_version_min: ProtocolVersionValue,
@@ -156,7 +157,7 @@ pub struct WireConstants {
     pub never_returned_keys: Vec<OptionKey>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolVersionValue {
     pub packed: u32,
     pub text: String,
@@ -165,20 +166,20 @@ pub struct ProtocolVersionValue {
     pub patch: u32,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandCode {
     pub code: u32,
     pub operation: Option<u8>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationValue {
     pub value: u8,
     pub internal: bool,
     pub request_operation: u8,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRow {
     pub key: OptionKey,
     pub scopes: Vec<OptionsScope>,
@@ -201,7 +202,7 @@ pub struct DescribeOptionsVector {
     pub entries: Vec<DescribedOption>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DescribedOption {
     pub key: String,
     pub kind: HeaderKind,
@@ -218,7 +219,7 @@ pub struct StreamKeyVectors {
     pub invalid_keys: Vec<InvalidKeyVector>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyInput {
     RawHex(String),
@@ -232,20 +233,24 @@ pub struct InvalidKeyVector {
     pub error: ErrorExpectation,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorExpectation {
     pub name: String,
     pub code: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IdentifierInput {
     Numeric(u32),
     Named(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names are the JSON keys of the golden vectors that every SDK reads"
+)]
 pub struct TargetInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<IdentifierInput>,
@@ -256,7 +261,7 @@ pub struct TargetInput {
 }
 
 /// Typed update input: absent fields keep their value, u64 values are decimal strings.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -270,6 +275,38 @@ pub struct PatchInput {
     pub status: Option<UserStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reset: Vec<OptionKey>,
+    #[serde(flatten)]
+    pub geo_durations: GeoDurationsInput,
+    #[serde(flatten)]
+    pub read_cache: ReadCacheInput,
+}
+
+/// The read cache settings of a topic, each a decimal number of bytes and
+/// absent when unset. Zero is a value, never dropped as a default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCacheInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cache_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_ahead: Option<String>,
+}
+
+/// The durations of a geo topic, each a decimal number of microseconds and
+/// absent when unset. Zero is a value, never dropped as a default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoDurationsInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_upload_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_offset_upload_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions_publish_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_grace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions_resume_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_term_rewrite_max_interval: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -330,6 +367,12 @@ pub struct CreateTopicInput {
     pub segment_size: Option<String>,
     pub durability: Durability,
     pub consumer_offset_durability: Durability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_type: Option<String>,
+    #[serde(flatten)]
+    pub geo_durations: GeoDurationsInput,
+    #[serde(flatten)]
+    pub read_cache: ReadCacheInput,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -384,7 +427,7 @@ pub struct HttpUpdateVector {
     pub error: Option<ErrorExpectation>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HttpEvaluation {
     pub update_resource: Option<Vec<u8>>,
     pub outcome: HttpOutcome,
@@ -401,6 +444,9 @@ pub struct StreamKeyState {
     pub kek_config_keys: Vec<String>,
     #[serde(with = "iggy_common::resource_options_json")]
     pub stored_extra: ResourceOptions,
+    /// The origin of a shadow stream, which the server reports read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_origin: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -411,7 +457,7 @@ pub struct StreamResponseVector {
     pub expected: StreamProjection,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamProjection {
     pub id: u32,
     pub created_at: u64,
@@ -424,6 +470,8 @@ pub struct StreamProjection {
     pub encryption_key_source: Option<StreamEncryptionSource>,
     pub encryption_key_fingerprint: Option<String>,
     pub encryption_kek_fingerprints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_origin: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -434,7 +482,7 @@ pub struct TopicResponseVector {
 }
 
 /// A topic read plus the three settings the header no longer carries, resolved from options.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicProjection {
     pub id: u32,
     pub created_at: u64,
@@ -447,6 +495,13 @@ pub struct TopicProjection {
     pub compression_algorithm: String,
     pub message_expiry: String,
     pub max_topic_size: String,
+    /// The durations of a geo topic, as its typed read reports them.
+    #[serde(flatten)]
+    pub geo_durations: GeoDurationsInput,
+    /// The read cache settings the topic sets, as its typed read reports
+    /// them.
+    #[serde(flatten)]
+    pub read_cache: ReadCacheInput,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -456,7 +511,7 @@ pub struct UserResponseVector {
     pub expected: UserProjection,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProjection {
     pub id: u32,
     pub created_at: u64,
@@ -470,7 +525,7 @@ impl WireConstants {
     /// The values the protocol crates define in this build.
     pub fn live() -> Result<Self, IggyError> {
         Ok(Self {
-            protocol_version: ProtocolVersionValue::try_from(IGGY_PROTOCOL_VERSION)?,
+            protocol_version: ProtocolVersionValue::try_from(PLACEMENT_STATUS_PROTOCOL)?,
             protocol_version_min: ProtocolVersionValue::try_from(IGGY_PROTOCOL_VERSION_MIN)?,
             command_codes: COMMANDS
                 .iter()
@@ -585,6 +640,8 @@ impl PatchInput {
                 name: self.name.clone(),
                 message_expiry: decimal(self.message_expiry.as_deref())?.map(IggyExpiry::from),
                 max_topic_size: decimal(self.max_topic_size.as_deref())?.map(MaxTopicSize::from),
+                geo_durations: self.geo_durations.durations()?,
+                read_cache: self.read_cache.read_cache()?,
                 reset,
                 ..TopicUpdateOptions::default()
             }
@@ -674,6 +731,14 @@ impl CreateTopicInput {
             segment_size: decimal(self.segment_size.as_deref())?.map(IggyByteSize::from),
             durability: self.durability,
             consumer_offset_durability: self.consumer_offset_durability,
+            topic_type: self
+                .topic_type
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| IggyError::InvalidFormat)?,
+            geo_durations: self.geo_durations.durations()?,
+            read_cache: self.read_cache.read_cache()?,
             ..TopicCreateOptions::default()
         })
     }
@@ -728,15 +793,24 @@ impl StreamKeyState {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let set = WrapSet::new(envelopes)?;
-        stored.insert(
+        let _: Option<OptionValue> = stored.insert(
             HeaderKey::from(OptionKey::EncryptionKeyWrapped),
             OptionValue::explicit(HeaderValue::try_from(set.as_ref())?),
         );
-        stored.insert(
+        let _: Option<OptionValue> = stored.insert(
             HeaderKey::from(OptionKey::CriticalKeys),
             OptionValue::explicit(critical_keys_marker(&[OptionKey::EncryptionKeyWrapped])?),
         );
         Ok(stored)
+    }
+
+    /// The options a read of the stream returns.
+    pub fn public_options(&self) -> Result<ResourceOptions, IggyError> {
+        let mut public = public_options(OptionsScope::Stream, &self.stored_options()?)?;
+        if let Some(origin) = &self.shadow_origin {
+            project_shadow_origin(&mut public, origin)?;
+        }
+        Ok(public)
     }
 }
 
@@ -775,6 +849,7 @@ impl TryFrom<&OptionDescriptor> for CatalogRow {
         let mutability = match descriptor.mutability {
             OptionMutability::CreateOnly => "create_only",
             OptionMutability::Updatable => "updatable",
+            OptionMutability::EnableOnly => "enable_only",
             OptionMutability::ReadOnly => "read_only",
         };
         let visibility = match descriptor.visibility {
@@ -855,6 +930,7 @@ impl From<&StreamDetails> for StreamProjection {
             encryption_key_source: details.encryption_key_source(),
             encryption_key_fingerprint: details.encryption_key_fingerprint(),
             encryption_kek_fingerprints: details.encryption_kek_fingerprints(),
+            shadow_origin: details.shadow_origin(),
         }
     }
 }
@@ -873,6 +949,62 @@ impl From<&TopicDetails> for TopicProjection {
             compression_algorithm: resolved.compression_algorithm.to_string(),
             message_expiry: u64::from(resolved.message_expiry).to_string(),
             max_topic_size: u64::from(resolved.max_topic_size).to_string(),
+            geo_durations: GeoDurationsInput::from(resolved.geo_durations),
+            read_cache: ReadCacheInput::from(resolved.read_cache),
+        }
+    }
+}
+
+impl GeoDurationsInput {
+    /// The typed durations of the SDK's options.
+    pub fn durations(&self) -> Result<GeoTopicDurations, IggyError> {
+        let duration = |text: &Option<String>| -> Result<Option<IggyDuration>, IggyError> {
+            Ok(decimal(text.as_deref())?.map(IggyDuration::from))
+        };
+        Ok(GeoTopicDurations {
+            fresh_upload_interval: duration(&self.fresh_upload_interval)?,
+            consumer_offset_upload_interval: duration(&self.consumer_offset_upload_interval)?,
+            positions_publish_interval: duration(&self.positions_publish_interval)?,
+            tombstone_grace: duration(&self.tombstone_grace)?,
+            positions_resume_timeout: duration(&self.positions_resume_timeout)?,
+            long_term_rewrite_max_interval: duration(&self.long_term_rewrite_max_interval)?,
+        })
+    }
+}
+
+impl From<GeoTopicDurations> for GeoDurationsInput {
+    fn from(durations: GeoTopicDurations) -> Self {
+        let text = |duration: Option<IggyDuration>| {
+            duration.map(|duration| duration.as_micros().to_string())
+        };
+        Self {
+            fresh_upload_interval: text(durations.fresh_upload_interval),
+            consumer_offset_upload_interval: text(durations.consumer_offset_upload_interval),
+            positions_publish_interval: text(durations.positions_publish_interval),
+            tombstone_grace: text(durations.tombstone_grace),
+            positions_resume_timeout: text(durations.positions_resume_timeout),
+            long_term_rewrite_max_interval: text(durations.long_term_rewrite_max_interval),
+        }
+    }
+}
+
+impl ReadCacheInput {
+    /// The typed read cache settings of the SDK's options.
+    pub fn read_cache(&self) -> Result<TopicReadCache, IggyError> {
+        Ok(TopicReadCache {
+            size: decimal(self.read_cache_size.as_deref())?.map(IggyByteSize::from),
+            read_ahead: decimal(self.read_ahead.as_deref())?.map(IggyByteSize::from),
+        })
+    }
+}
+
+impl From<TopicReadCache> for ReadCacheInput {
+    fn from(read_cache: TopicReadCache) -> Self {
+        let text =
+            |bytes: Option<IggyByteSize>| bytes.map(|bytes| bytes.as_bytes_u64().to_string());
+        Self {
+            read_cache_size: text(read_cache.size),
+            read_ahead: text(read_cache.read_ahead),
         }
     }
 }

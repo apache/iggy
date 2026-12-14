@@ -41,7 +41,7 @@ impl StateMachineLog {
     pub fn insert(&mut self, op: u64, prepare: Frozen<4096>) {
         if let Entry::Vacant(slot) = self.commands.entry(op) {
             self.bytes += memory_bytes(&prepare);
-            slot.insert(prepare);
+            let _: &mut Frozen<4096> = slot.insert(prepare);
         }
     }
 
@@ -90,10 +90,16 @@ impl StateMachineLog {
         self.commands.is_empty()
     }
 
-    #[cfg(test)]
+    /// Memory the held prepares take, their padded allocations included.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Memory the command held at `op` takes, zero when none is held.
+    #[must_use]
+    pub fn bytes_at(&self, op: u64) -> u64 {
+        self.commands.get(&op).map_or(0, memory_bytes)
     }
 
     /// Drop the held commands in `ops`, returning how many went. They stay
@@ -267,7 +273,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::reversed_empty_ranges)]
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "the test passes reversed ranges on purpose: they must select nothing"
+    )]
     fn given_empty_or_reversed_windows_when_selecting_should_select_nothing() {
         let mut log = StateMachineLog::default();
         for op in [1, 5, 9] {

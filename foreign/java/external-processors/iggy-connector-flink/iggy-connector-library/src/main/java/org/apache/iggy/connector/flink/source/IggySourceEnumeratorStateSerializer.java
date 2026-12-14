@@ -26,15 +26,24 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 
 /**
- * Serializer for IggySourceEnumeratorState for checkpointing.
+ * Serializer for {@link IggySourceEnumeratorState}.
+ *
+ * <p>Version 1 kept every discovered split as assigned, so its splits are read as assigned ones. Versions 1 and 2
+ * retired no splits. Each version holds its splits in the version of the split serializer of the same number.
  */
 public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSerializer<IggySourceEnumeratorState> {
 
-    private static final int VERSION = 1;
+    private static final int VERSION_1 = 1;
+    private static final int VERSION_2 = 2;
+    private static final int VERSION_3 = 3;
+    private static final int VERSION_4 = 4;
+    private static final int VERSION_5 = 5;
+    private static final int VERSION = VERSION_5;
 
     private final IggySourceSplitSerializer splitSerializer = new IggySourceSplitSerializer();
 
@@ -45,58 +54,72 @@ public class IggySourceEnumeratorStateSerializer implements SimpleVersionedSeria
 
     @Override
     public byte[] serialize(IggySourceEnumeratorState state) throws IOException {
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                DataOutputStream out = new DataOutputStream(baos)) {
-
-            // Write assigned splits
-            Set<IggySourceSplit> assignedSplits = state.getAssignedSplits();
-            out.writeInt(assignedSplits.size());
-            for (IggySourceSplit split : assignedSplits) {
-                byte[] splitBytes = splitSerializer.serialize(split);
-                out.writeInt(splitBytes.length);
-                out.write(splitBytes);
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(bytes)) {
+            writeSplits(out, state.getPendingSplits());
+            writeSplits(out, state.getAssignedSplits());
+            out.writeInt(state.getRetiredSplitIds().size());
+            for (String splitId : state.getRetiredSplitIds()) {
+                out.writeUTF(splitId);
             }
-
-            // Write discovered partitions
-            Set<Integer> discoveredPartitions = state.getDiscoveredPartitions();
-            out.writeInt(discoveredPartitions.size());
-            for (Integer partitionId : discoveredPartitions) {
-                out.writeInt(partitionId);
-            }
-
             out.flush();
-            return baos.toByteArray();
+            return bytes.toByteArray();
         }
     }
 
     @Override
     public IggySourceEnumeratorState deserialize(int version, byte[] serialized) throws IOException {
-        if (version != VERSION) {
-            throw new IOException("Unsupported version: " + version);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(serialized))) {
+            return switch (version) {
+                case VERSION_1 -> readVersion1(in);
+                case VERSION_2 -> {
+                    List<IggySourceSplit> pending = readSplits(in, IggySourceSplitSerializer.VERSION_2);
+                    List<IggySourceSplit> assigned = readSplits(in, IggySourceSplitSerializer.VERSION_2);
+                    yield new IggySourceEnumeratorState(pending, assigned);
+                }
+                case VERSION_3 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_3);
+                case VERSION_4 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_4);
+                case VERSION_5 -> readWithRetired(in, IggySourceSplitSerializer.VERSION_5);
+                default -> throw new IOException("Unsupported version: " + version);
+            };
         }
+    }
 
-        try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
-                DataInputStream in = new DataInputStream(bais)) {
-
-            // Read assigned splits
-            int splitsCount = in.readInt();
-            Set<IggySourceSplit> assignedSplits = new HashSet<>();
-            for (int i = 0; i < splitsCount; i++) {
-                int splitBytesLength = in.readInt();
-                byte[] splitBytes = new byte[splitBytesLength];
-                in.readFully(splitBytes);
-                IggySourceSplit split = splitSerializer.deserialize(splitSerializer.getVersion(), splitBytes);
-                assignedSplits.add(split);
-            }
-
-            // Read discovered partitions
-            int partitionsCount = in.readInt();
-            Set<Integer> discoveredPartitions = new HashSet<>();
-            for (int i = 0; i < partitionsCount; i++) {
-                discoveredPartitions.add(in.readInt());
-            }
-
-            return new IggySourceEnumeratorState(assignedSplits, discoveredPartitions);
+    private IggySourceEnumeratorState readWithRetired(DataInputStream in, int splitVersion) throws IOException {
+        List<IggySourceSplit> pending = readSplits(in, splitVersion);
+        List<IggySourceSplit> assigned = readSplits(in, splitVersion);
+        int retiredCount = in.readInt();
+        List<String> retired = new ArrayList<>(retiredCount);
+        for (int i = 0; i < retiredCount; i++) {
+            retired.add(in.readUTF());
         }
+        return new IggySourceEnumeratorState(pending, assigned, retired);
+    }
+
+    private IggySourceEnumeratorState readVersion1(DataInputStream in) throws IOException {
+        List<IggySourceSplit> assigned = readSplits(in, IggySourceSplitSerializer.VERSION_1);
+        int partitionsCount = in.readInt();
+        in.skipNBytes((long) partitionsCount * Integer.BYTES);
+        return new IggySourceEnumeratorState(List.of(), assigned);
+    }
+
+    private void writeSplits(DataOutputStream out, Collection<IggySourceSplit> splits) throws IOException {
+        out.writeInt(splits.size());
+        for (IggySourceSplit split : splits) {
+            byte[] encoded = splitSerializer.serialize(split);
+            out.writeInt(encoded.length);
+            out.write(encoded);
+        }
+    }
+
+    private List<IggySourceSplit> readSplits(DataInputStream in, int splitVersion) throws IOException {
+        int count = in.readInt();
+        List<IggySourceSplit> splits = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] encoded = new byte[in.readInt()];
+            in.readFully(encoded);
+            splits.add(splitSerializer.deserialize(splitVersion, encoded));
+        }
+        return splits;
     }
 }

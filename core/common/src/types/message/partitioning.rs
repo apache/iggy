@@ -77,8 +77,9 @@ impl Display for Partitioning {
 
 impl Partitioning {
     /// Partition the messages using round-robin.
-    pub fn balanced() -> Self {
-        Partitioning {
+    #[must_use]
+    pub const fn balanced() -> Self {
+        Self {
             kind: PartitioningKind::Balanced,
             length: 0,
             value: vec![],
@@ -86,8 +87,9 @@ impl Partitioning {
     }
 
     /// Partition the messages using the provided partition ID.
+    #[must_use]
     pub fn partition_id(partition_id: u32) -> Self {
-        Partitioning {
+        Self {
             kind: PartitioningKind::PartitionId,
             length: 4,
             value: partition_id.to_le_bytes().to_vec(),
@@ -95,28 +97,36 @@ impl Partitioning {
     }
 
     /// Partition the messages using the provided messages key.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] for an empty key or one longer than 255 bytes.
     pub fn messages_key(value: &[u8]) -> Result<Self, IggyError> {
-        let length = value.len();
-        if length == 0 || length > 255 {
-            return Err(IggyError::InvalidCommand);
-        }
+        let length = u8::try_from(value.len())
+            .ok()
+            .filter(|length| *length > 0)
+            .ok_or(IggyError::InvalidCommand)?;
 
-        Ok(Partitioning {
+        Ok(Self {
             kind: PartitioningKind::MessagesKey,
-            #[allow(clippy::cast_possible_truncation)]
-            length: length as u8,
+            length,
             value: value.to_vec(),
         })
     }
 
     /// Partition the messages using the provided messages key as str.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] for an empty key or one longer than 255 bytes.
     pub fn messages_key_str(value: &str) -> Result<Self, IggyError> {
         Self::messages_key(value.as_bytes())
     }
 
     /// Partition the messages using the provided messages key as u32.
+    #[must_use]
     pub fn messages_key_u32(value: u32) -> Self {
-        Partitioning {
+        Self {
             kind: PartitioningKind::MessagesKey,
             length: 4,
             value: value.to_le_bytes().to_vec(),
@@ -124,8 +134,9 @@ impl Partitioning {
     }
 
     /// Partition the messages using the provided messages key as u64.
+    #[must_use]
     pub fn messages_key_u64(value: u64) -> Self {
-        Partitioning {
+        Self {
             kind: PartitioningKind::MessagesKey,
             length: 8,
             value: value.to_le_bytes().to_vec(),
@@ -133,8 +144,9 @@ impl Partitioning {
     }
 
     /// Partition the messages using the provided messages key as u128.
+    #[must_use]
     pub fn messages_key_u128(value: u128) -> Self {
-        Partitioning {
+        Self {
             kind: PartitioningKind::MessagesKey,
             length: 16,
             value: value.to_le_bytes().to_vec(),
@@ -142,8 +154,9 @@ impl Partitioning {
     }
 
     /// Create the partitioning from the provided partitioning.
-    pub fn from_partitioning(partitioning: &Partitioning) -> Self {
-        Partitioning {
+    #[must_use]
+    pub fn from_partitioning(partitioning: &Self) -> Self {
+        Self {
             kind: partitioning.kind,
             length: partitioning.length,
             value: partitioning.value.clone(),
@@ -151,6 +164,12 @@ impl Partitioning {
     }
 
     /// Create the partitioning from a raw byte slice.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] when the bytes are shorter than the kind,
+    /// the length and the value, the kind code is unknown, or the length does
+    /// not fit a `Balanced` or `PartitionId` kind.
     pub fn from_raw_bytes(bytes: &[u8]) -> Result<Self, IggyError> {
         let kind = PartitioningKind::from_code(*bytes.first().ok_or(IggyError::InvalidCommand)?)?;
         let length = *bytes.get(1).ok_or(IggyError::InvalidCommand)?;
@@ -166,7 +185,7 @@ impl Partitioning {
             .ok_or(IggyError::InvalidCommand)?
             .to_vec();
 
-        Ok(Partitioning {
+        Ok(Self {
             kind,
             length,
             value,
@@ -175,6 +194,7 @@ impl Partitioning {
 
     /// Maximum size of the Partitioning struct
     #[doc(hidden)]
+    #[must_use]
     pub const fn maximum_byte_size() -> usize {
         2 + 255
     }
@@ -190,7 +210,7 @@ impl Hash for Partitioning {
 
 impl Default for Partitioning {
     fn default() -> Self {
-        Partitioning::balanced()
+        Self::balanced()
     }
 }
 

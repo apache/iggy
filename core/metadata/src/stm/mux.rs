@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Routing of committed prepares to the state machine that owns their
+//! operation.
+
 use crate::stm::snapshot::{FillSnapshot, RestoreSnapshot, RestoreSnapshotInPlace, SnapshotError};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::Either;
@@ -36,8 +39,11 @@ use crate::stm::{State, StateMachine};
 /// `MuxStateMachine<variadic!(Users, Streams)>` ends up
 /// with `Bundle = (Users::Bundle, (Streams::Bundle, ()))`.
 pub trait WithFactory: Sized {
+    /// The factories of the read handles, one per state.
     type Bundle: Clone + Send + Sync;
+    /// The factories of this state machine, for the reader shards.
     fn factory_bundle(&self) -> Self::Bundle;
+    /// A reader-only state machine over the factories of `bundle`.
     fn from_factory_bundle(bundle: Self::Bundle) -> Self;
 }
 
@@ -66,7 +72,8 @@ where
     }
 }
 
-// MuxStateMachine that proxies to an tuple of variadic state machines
+/// Applies each committed prepare to the state machine of a variadic tuple
+/// that owns its operation.
 #[derive(Debug)]
 pub struct MuxStateMachine<T>
 where
@@ -79,11 +86,13 @@ impl<T> MuxStateMachine<T>
 where
     T: StateMachine,
 {
+    /// A mux over the state machines of `inner`.
     #[must_use]
     pub const fn new(inner: T) -> Self {
         Self { inner }
     }
 
+    /// The state machines, in the order of the tuple.
     #[must_use]
     pub const fn inner(&self) -> &T {
         &self.inner
@@ -245,10 +254,16 @@ where
     }
 }
 
-#[allow(unused_imports)]
+#[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    clippy::let_underscore_must_use,
+    reason = "test code reuses names for each step and ignores the outcome of setup steps"
+)]
 mod tests {
     use super::*;
-    use crate::stm::snapshot::{FillSnapshot, MetadataSnapshot, RestoreSnapshot, Snapshotable};
+    use crate::stm::snapshot::{FillSnapshot, MetadataSnapshot, RestoreSnapshot};
     use crate::stm::stream::{Streams, StreamsInner};
     use crate::stm::user::{Users, UsersInner};
 
@@ -350,5 +365,38 @@ mod tests {
         mux.fill_snapshot(&mut verify_snapshot).unwrap();
         assert!(verify_snapshot.users.is_some());
         assert!(verify_snapshot.streams.is_some());
+    }
+
+    #[test]
+    fn given_a_snapshot_missing_a_section_when_restoring_in_place_should_refuse_before_any_state_changes()
+     {
+        let source = MuxStateMachine::<(Users, (Streams, ()))>::default();
+        source.inner().0.ensure_root_user("iggy", "hash");
+        let mut whole = MetadataSnapshot::new(1);
+        source.fill_snapshot(&mut whole).unwrap();
+        let mut without_users = whole.clone();
+        without_users.users = None;
+        let mut without_streams = whole.clone();
+        without_streams.streams = None;
+        let target = MuxStateMachine::<(Users, (Streams, ()))>::default();
+        let users = || target.inner().0.read(|users| users.items.len());
+
+        for (snapshot, section) in [(without_users, "users"), (without_streams, "streams")] {
+            let error = target.check_restorable(&snapshot).expect_err(section);
+            assert!(error.to_string().contains(section), "{error}");
+            let error = target
+                .restore_snapshot_in_place(&snapshot)
+                .expect_err(section);
+            assert!(error.to_string().contains(section), "{error}");
+            assert_eq!(
+                users(),
+                0,
+                "without {section} the users must stay as they were"
+            );
+        }
+
+        target.check_restorable(&whole).unwrap();
+        target.restore_snapshot_in_place(&whole).unwrap();
+        assert_eq!(users(), 1);
     }
 }

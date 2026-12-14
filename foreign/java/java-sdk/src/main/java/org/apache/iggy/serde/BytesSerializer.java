@@ -43,7 +43,12 @@ import org.apache.iggy.system.MetadataChangeGroup;
 import org.apache.iggy.system.MetadataChangeStart;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.MetadataCurrentPageToken;
+import org.apache.iggy.system.NamedPageQuery;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageCursor;
+import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.apache.iggy.topic.TopicUpdate;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
@@ -283,6 +288,23 @@ public final class BytesSerializer {
     }
 
     /**
+     * Encodes a get snapshot request: the compression code, the count of types, then one code per type.
+     *
+     * @throws IggyInvalidArgumentException if the list has more types than its one byte count holds
+     */
+    public static ByteBuf toGetSnapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        var compressionCode = compression.asCode();
+        var validatedTypes = SystemSnapshotType.validatedCopyOf(snapshotTypes);
+        var payload = Unpooled.buffer(2 + validatedTypes.size());
+        payload.writeByte(compressionCode);
+        payload.writeByte(validatedTypes.size());
+        for (var type : validatedTypes) {
+            payload.writeByte(type.asCode());
+        }
+        return payload;
+    }
+
+    /**
      * {@code GetMetadataChanges}: {@code [start:u8][cursor:44][has_since:u8][since:u64]?[has_until:u8][until:u64]?}
      * {@code [limit:u32][groups_count:u8][group:u8]*[token_len:u16][token]}. The cursor is all zero unless the query
      * starts after one, and groups keep the caller's order. Validate the query first.
@@ -309,6 +331,30 @@ public final class BytesSerializer {
         groups.forEach(group -> payload.writeByte(group.asCode()));
         payload.writeShortLE(token.length);
         payload.writeBytes(token);
+        return payload;
+    }
+
+    /**
+     * A list request: the identifiers of its parents, then the page block {@code [order:u8][descending:u8][limit:u32]}
+     * {@code [cursor_len:u8][cursor][name_len:u8][name]}, where a length of 0 means no cursor or no name. A list without
+     * names sends its {@link PageQuery} as a query without a name. Validate the query first.
+     */
+    public static ByteBuf toPageRequest(NamedPageQuery query, Identifier... parents) {
+        PageQuery page = query.page();
+        byte[] cursor = page.cursor().map(PageCursor::toBytes).orElse(new byte[0]);
+        byte[] name =
+                query.name().map(text -> text.getBytes(StandardCharsets.UTF_8)).orElse(new byte[0]);
+        var payload = Unpooled.buffer();
+        for (Identifier parent : parents) {
+            writeAndRelease(payload, toBytes(parent));
+        }
+        payload.writeByte(page.order().asCode());
+        payload.writeBoolean(page.descending());
+        payload.writeIntLE((int) page.limit());
+        payload.writeByte(cursor.length);
+        payload.writeBytes(cursor);
+        payload.writeByte(name.length);
+        payload.writeBytes(name);
         return payload;
     }
 

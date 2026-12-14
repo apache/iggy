@@ -24,7 +24,8 @@ use crate::primitives::options::{
 use crate::responses::streams::StreamResponse;
 use bytes::{BufMut, BytesMut};
 
-/// Topic header within a `GetStream` response.
+/// Topic header on the wire. Used in the `GetStream`, `GetTopic` and
+/// `CreateTopic` responses and in a `GetTopics` page.
 ///
 /// Wire format (33 + `name_len` + options bytes):
 /// ```text
@@ -34,27 +35,35 @@ use bytes::{BufMut, BytesMut};
 /// [derived_options_len:4][derived options TLV]
 /// ```
 ///
-/// `options` are the keys the client pinned at create; `derived_options` are
-/// the defaults the admitting primary resolved. A round-tripping client
-/// re-sends only `options`; the effective configuration is the union.
+/// `options` contains the current explicit values. The effective configuration
+/// also includes defaults and computed values from `derived_options`.
+/// A client that resends the configuration sends only `options`.
 /// Message expiry, compression and the size cap live in those blocks only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopicHeader {
+pub struct TopicResponse {
+    /// Numeric id of the topic within the stream.
     pub id: u32,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Number of partitions of the topic.
     pub partitions_count: u32,
+    /// Size in bytes of the stored messages. A node-local counter, not a consistent read.
     pub size_bytes: u64,
+    /// Number of stored messages. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Topic name.
     pub name: WireName,
+    /// Current explicit topic options.
     pub options: WireOptions,
+    /// Defaults and computed values for this topic.
     pub derived_options: WireOptions,
 }
 
-impl TopicHeader {
+impl TopicResponse {
     pub(crate) const FIXED_SIZE: usize = 4 + 8 + 4 + 8 + 8 + 1; // 33
 }
 
-impl WireEncode for TopicHeader {
+impl WireEncode for TopicResponse {
     fn encoded_size(&self) -> usize {
         Self::FIXED_SIZE
             + self.name.len()
@@ -74,7 +83,7 @@ impl WireEncode for TopicHeader {
     }
 }
 
-impl WireDecode for TopicHeader {
+impl WireDecode for TopicResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let id = read_u32_le(buf, 0)?;
         let created_at = read_u64_le(buf, 4)?;
@@ -108,15 +117,17 @@ impl WireDecode for TopicHeader {
 ///
 /// Wire format:
 /// ```text
-/// [StreamResponse][TopicHeader]*
+/// [StreamResponse][TopicResponse]*
 /// ```
 ///
 /// The number of topics is determined by `stream.topics_count` or by
 /// consuming remaining bytes (topics are packed sequentially).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetStreamResponse {
+    /// The stream. The decoder reads `topics_count` topics after it.
     pub stream: StreamResponse,
-    pub topics: Vec<TopicHeader>,
+    /// Topics of the stream.
+    pub topics: Vec<TopicResponse>,
 }
 
 impl WireEncode for GetStreamResponse {
@@ -140,7 +151,7 @@ impl WireEncode for GetStreamResponse {
 /// Smallest a topic header can encode as: the fixed ids, timestamps, sizes,
 /// counts and name length, plus the shortest name `WireName` accepts (one byte,
 /// since it rejects an empty one) and two empty length-prefixed option blocks.
-const MIN_TOPIC_HEADER_SIZE: usize = TopicHeader::FIXED_SIZE + 1 + 4 + 4;
+const MIN_TOPIC_RESPONSE_SIZE: usize = TopicResponse::FIXED_SIZE + 1 + 4 + 4;
 
 impl WireDecode for GetStreamResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
@@ -150,10 +161,10 @@ impl WireDecode for GetStreamResponse {
         let mut topics = Vec::with_capacity(crate::codec::bounded_capacity(
             stream.topics_count as usize,
             buf.len().saturating_sub(pos),
-            MIN_TOPIC_HEADER_SIZE,
+            MIN_TOPIC_RESPONSE_SIZE,
         ));
         for _ in 0..stream.topics_count {
-            let (topic, consumed) = TopicHeader::decode(&buf[pos..])?;
+            let (topic, consumed) = TopicResponse::decode(&buf[pos..])?;
             pos += consumed;
             topics.push(topic);
         }
@@ -178,8 +189,8 @@ mod tests {
         }
     }
 
-    fn sample_topic(id: u32, name: &str) -> TopicHeader {
-        TopicHeader {
+    fn sample_topic(id: u32, name: &str) -> TopicResponse {
+        TopicResponse {
             id,
             created_at: 1_710_000_000_000,
             partitions_count: 3,
@@ -219,28 +230,28 @@ mod tests {
     }
 
     #[test]
-    fn topic_header_roundtrip() {
+    fn topic_response_roundtrip() {
         let topic = sample_topic(5, "events");
         let bytes = topic.to_bytes();
-        assert_eq!(bytes.len(), TopicHeader::FIXED_SIZE + 6 + 4 + 4);
-        let (decoded, consumed) = TopicHeader::decode(&bytes).unwrap();
+        assert_eq!(bytes.len(), TopicResponse::FIXED_SIZE + 6 + 4 + 4);
+        let (decoded, consumed) = TopicResponse::decode(&bytes).unwrap();
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, topic);
     }
 
     #[test]
-    fn min_topic_header_size_matches_the_shortest_encoding() {
+    fn min_topic_response_size_matches_the_shortest_encoding() {
         let bytes = sample_topic(1, "t").to_bytes();
-        assert_eq!(bytes.len(), MIN_TOPIC_HEADER_SIZE);
+        assert_eq!(bytes.len(), MIN_TOPIC_RESPONSE_SIZE);
     }
 
     #[test]
-    fn topic_header_truncated_returns_error() {
+    fn topic_response_truncated_returns_error() {
         let topic = sample_topic(1, "t");
         let bytes = topic.to_bytes();
         for i in 0..bytes.len() {
             assert!(
-                TopicHeader::decode(&bytes[..i]).is_err(),
+                TopicResponse::decode(&bytes[..i]).is_err(),
                 "expected error for truncation at byte {i}"
             );
         }

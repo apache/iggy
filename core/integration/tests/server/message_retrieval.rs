@@ -26,31 +26,31 @@ use test_case::test_matrix;
 // cells (which made every batch its own segment) collapse onto the 1 MiB floor.
 // The spread that remains still separates "rolls on almost every large batch"
 // from "rolls a handful of times over the whole run".
-fn segment_size_1mib() -> u64 {
+const fn segment_size_1mib() -> u64 {
     1024 * 1024
 }
 
-fn segment_size_2mib() -> u64 {
+const fn segment_size_2mib() -> u64 {
     2 * 1024 * 1024
 }
 
-fn segment_size_10mib() -> u64 {
+const fn segment_size_10mib() -> u64 {
     10 * 1024 * 1024
 }
 
-fn msgs_req_32() -> u32 {
+const fn msgs_req_32() -> u32 {
     32
 }
 
-fn msgs_req_64() -> u32 {
+const fn msgs_req_64() -> u32 {
     64
 }
 
-fn msgs_req_1024() -> u32 {
+const fn msgs_req_1024() -> u32 {
     1024
 }
 
-fn msgs_req_9984() -> u32 {
+const fn msgs_req_9984() -> u32 {
     9984
 }
 

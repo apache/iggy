@@ -21,6 +21,7 @@ package org.apache.iggy.connector.serialization;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.function.Consumer;
 
 /**
  * Framework-agnostic interface for deserializing Iggy messages.
@@ -41,6 +42,23 @@ public interface DeserializationSchema<T> extends Serializable {
      * @throws IOException If deserialization fails
      */
     T deserialize(byte[] data, RecordMetadata metadata) throws IOException;
+
+    /**
+     * Deserializes a message that may hold any number of records, such as a JSON array of rows. The source emits
+     * every record that this passes to {@code out} before it counts the message as read. The default passes the
+     * result of {@link #deserialize(byte[], RecordMetadata)} unless it is null.
+     *
+     * @param data The message data as byte array
+     * @param metadata Metadata about the message (offset, partition, timestamp, etc.)
+     * @param out Receives the deserialized records in order
+     * @throws IOException If deserialization fails
+     */
+    default void deserialize(byte[] data, RecordMetadata metadata, Consumer<T> out) throws IOException {
+        T record = deserialize(data, metadata);
+        if (record != null) {
+            out.accept(record);
+        }
+    }
 
     /**
      * Returns type information about the produced type.

@@ -45,9 +45,13 @@ mod context;
 pub mod disk;
 mod error;
 pub mod ext_auth_server;
+pub mod fake_gcs;
 mod fixture;
+pub mod floci;
+pub mod geo_clusters;
 pub mod handle;
 mod helpers;
+pub mod link_relay;
 pub mod log_capture;
 mod orchestrator;
 mod peer_relay;
@@ -62,11 +66,17 @@ pub use config::{
 
 pub use context::{TestContext, get_test_directory};
 pub use error::TestBinaryError;
+pub use geo_clusters::{
+    Bucket, BucketEvent, BucketMirror, BucketWatch, GeoCluster, GeoClusterPair,
+    GeoClusterPairBuilder, GeoSide, LinkTarget, MirrorCopy, PeerAccess,
+};
 pub use handle::{
     ClientBuilder, ClientHandle, ConnectorsRuntimeHandle, McpClient, McpHandle, ServerHandle,
-    StopOutcome,
+    StopOutcome, common::cargo_bin_path,
 };
+pub use link_relay::LinkRelay;
 pub use orchestrator::{TestHarness, TestHarnessBuilder, TestLogs};
+pub use peer_relay::PeerTraffic;
 pub use port_reserver::SinglePortReserver;
 pub use traits::{IggyServerDependent, Restartable, TestBinary};
 

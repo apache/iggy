@@ -24,6 +24,7 @@ use iggy_common::Identifier;
 use iggy_common::{Consumer, ConsumerKind};
 use tracing::{Level, event};
 
+/// Stores the offset of a consumer in one partition.
 pub struct SetConsumerOffsetCmd {
     consumer: Consumer,
     stream_id: Identifier,
@@ -33,7 +34,11 @@ pub struct SetConsumerOffsetCmd {
 }
 
 impl SetConsumerOffsetCmd {
-    pub fn new(
+    /// Creates the command that stores `offset` for the consumer `consumer_id`
+    /// of `kind`, in partition `partition_id` of topic `topic_id` in stream
+    /// `stream_id`.
+    #[must_use]
+    pub const fn new(
         consumer_id: Identifier,
         stream_id: Identifier,
         topic_id: Identifier,
@@ -53,6 +58,8 @@ impl SetConsumerOffsetCmd {
         }
     }
 
+    /// Names the consumer for messages, for example `consumer with ID: 1`.
+    #[must_use]
     pub fn get_consumer_info(&self) -> String {
         consumer_info(&self.consumer)
     }

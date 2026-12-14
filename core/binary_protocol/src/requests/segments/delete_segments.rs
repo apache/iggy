@@ -26,9 +26,13 @@ use bytes::{BufMut, BytesMut};
 /// `[stream_id:WireIdentifier][topic_id:WireIdentifier][partition_id:u32_le][segments_count:u32_le]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteSegmentsRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partition id within the topic.
     pub partition_id: u32,
+    /// Oldest sealed segments of the partition to delete. The active segment stays.
     pub segments_count: u32,
 }
 

@@ -23,13 +23,18 @@ use iggy_common::delete_personal_access_token::DeletePersonalAccessToken;
 use keyring_core::Entry;
 use tracing::{Level, event};
 
+/// Deletes a personal access token on the server and its copy in the OS
+/// keyring, if one exists.
 pub struct DeletePersonalAccessTokenCmd {
     delete_token: DeletePersonalAccessToken,
     server_address: String,
 }
 
 impl DeletePersonalAccessTokenCmd {
-    pub fn new(name: String, server_address: String) -> Self {
+    /// Creates the command for the token `name`. `server_address` names the
+    /// keyring service `iggy:<server_address>` of the stored copy.
+    #[must_use]
+    pub const fn new(name: String, server_address: String) -> Self {
         Self {
             delete_token: DeletePersonalAccessToken { name },
             server_address,
@@ -44,6 +49,10 @@ impl CliCommand for DeletePersonalAccessTokenCmd {
             "delete personal access tokens with name: {}",
             self.delete_token.name
         )
+    }
+
+    fn deleted_token(&self) -> Option<String> {
+        Some(self.delete_token.name.clone())
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
@@ -63,7 +72,7 @@ impl CliCommand for DeletePersonalAccessTokenCmd {
                 server_address, self.delete_token.name);
         if let Err(e) = entry.delete_credential() {
             event!(target: PRINT_TARGET, Level::DEBUG, "{}", e);
-        };
+        }
 
         event!(target: PRINT_TARGET, Level::INFO,
             "Personal access token with name: {} deleted", self.delete_token.name

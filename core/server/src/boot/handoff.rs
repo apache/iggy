@@ -52,6 +52,8 @@ pub(in crate::boot) enum MetadataHandoff {
         bundle_tx: crossfire::MAsyncTx<crossfire::mpmc::Array<ServerMetadataBundle>>,
         /// Only shard 0 can propose root creation.
         root_credentials: Option<RootCredentials>,
+        /// The voters `--lost-voter` asks the others to retire, a node bitmask.
+        retirement_requests: u32,
     },
     Waiter {
         bundle_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<ServerMetadataBundle>>,

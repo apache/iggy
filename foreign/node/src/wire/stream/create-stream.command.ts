@@ -21,7 +21,7 @@ import { COMMAND_CODE } from '../command.code.js';
 import { responseError } from '../error.utils.js';
 import { HeaderValue } from '../message/header.utils.js';
 import { StreamOptionKey, dedupeOptions, serializeOptions, sortOptions } from '../options.utils.js';
-import { deserializeToStream, type Stream } from './stream.utils.js';
+import { deserializeToStreamDetails, type StreamDetails } from './stream.utils.js';
 import { StreamEncryptionKey, type StreamOptions } from './stream-options.js';
 
 const INVALID_ENCRYPTION_KEY = 70;
@@ -81,7 +81,7 @@ export const CREATE_STREAM = {
   },
 
   deserialize: (r: CommandResponse) => {
-    return deserializeToStream(r.data, 0).data
+    return deserializeToStreamDetails(r.data, 0).data
   }
 };
 
@@ -89,4 +89,4 @@ export const CREATE_STREAM = {
 /**
  * Executable create stream command function.
  */
-export const createStream = wrapCommand<CreateStream, Stream>(CREATE_STREAM);
+export const createStream = wrapCommand<CreateStream, StreamDetails>(CREATE_STREAM);

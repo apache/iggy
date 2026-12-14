@@ -39,6 +39,8 @@ public sealed class VsrOperationTests
     [InlineData(CommandCodes.CREATE_TOPIC_CODE, (byte)VsrOperation.CreateTopic)]
     [InlineData(CommandCodes.DELETE_TOPIC_CODE, (byte)VsrOperation.DeleteTopic)]
     [InlineData(CommandCodes.UPDATE_RESOURCE_CODE, (byte)VsrOperation.UpdateResource)]
+    [InlineData(CommandCodes.RETIRE_GEO_ORIGIN_CODE, (byte)VsrOperation.RetireGeoOrigin)]
+    [InlineData(CommandCodes.MANAGE_CLUSTER_CODE, (byte)VsrOperation.ManageCluster)]
     [InlineData(CommandCodes.CREATE_PARTITIONS_CODE, (byte)VsrOperation.CreatePartitions)]
     [InlineData(CommandCodes.DELETE_PARTITIONS_CODE, (byte)VsrOperation.DeletePartitions)]
     [InlineData(CommandCodes.DELETE_SEGMENTS_CODE, (byte)VsrOperation.DeleteSegments)]
@@ -145,13 +147,26 @@ public sealed class VsrOperationTests
     [InlineData((byte)VsrOperation.JoinConsumerGroup)]
     [InlineData((byte)VsrOperation.LeaveConsumerGroup)]
     [InlineData((byte)VsrOperation.UpdateResource)]
+    [InlineData((byte)VsrOperation.RetireGeoOrigin)]
+    [InlineData((byte)VsrOperation.ManageCluster)]
     [InlineData((byte)VsrOperation.UpdateStreamResolved)]
     [InlineData((byte)VsrOperation.UpdateTopicResolved)]
     [InlineData((byte)VsrOperation.UpdateUserResolved)]
     [InlineData((byte)VsrOperation.RewrapStreamKeys)]
+    [InlineData((byte)VsrOperation.ShadowTopic)]
+    [InlineData((byte)VsrOperation.ManageClusterResolved)]
+    [InlineData((byte)VsrOperation.BindClusterNode)]
     public void IsMetadata_CoversTheWholeControlPlane(byte operation)
     {
         Assert.True(((VsrOperation)operation).IsMetadata());
+    }
+
+    [Fact]
+    public void RequestOperation_MapsTheResolvedClusterChangeToManageCluster()
+    {
+        Assert.Equal(VsrOperation.ManageCluster, VsrOperation.ManageClusterResolved.RequestOperation());
+        Assert.Equal(VsrOperation.BindClusterNode, VsrOperation.BindClusterNode.RequestOperation());
+        Assert.True(VsrOperation.BindClusterNode.IsInternal());
     }
 
     [Theory]

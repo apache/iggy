@@ -16,6 +16,13 @@
 // under the License.
 
 //! `BrokerAdvertise` parsing and metadata reflection.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

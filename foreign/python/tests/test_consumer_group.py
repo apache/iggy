@@ -19,6 +19,8 @@
 # + consumer_group setup once test fixture is in place.
 
 import asyncio
+import contextlib
+import gc
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -30,6 +32,7 @@ from apache_iggy import (
     CommitEvery,
     CommitPolicy,
     Consumer,
+    ConsumerGroupDetails,
     IggyClient,
     IggyError,
     PollingStrategy,
@@ -63,7 +66,14 @@ ONE_MESSAGE = 1
 CANCELLED_ITERATIONS_MESSAGES = 100
 RUN_TIMEOUT_SECONDS = 10
 INVALID_COMMAND = 3
+INVALID_IDENTIFIER = 6
 NO_EVENT_RUN_MESSAGES = 5
+# An empty stream name, and a topic name one byte over the limit.
+INVALID_NAMES = pytest.mark.parametrize(
+    ("stream", "topic"),
+    [("", "events"), ("events", "t" * 256)],
+    ids=["empty stream", "long topic"],
+)
 
 
 async def _message_offset(iterator: AsyncIterator[ReceiveMessage]) -> list[int]:
@@ -96,6 +106,29 @@ async def _create_consumer_group_with_numeric_ids(
     return stream.id, topic.id, group.id
 
 
+async def _create_topic_named_by_digits(
+    iggy_client: IggyClient, unique_name
+) -> tuple[str, str]:
+    """Creates a stream named by the digits of the id of another stream, and in it a
+    topic named by the digits of the id of its first topic. Read as ids, the names
+    select the first topic of the other stream. That topic and the first topic of the
+    stream get the message "By id", and the topic of the names gets "By name". Returns
+    the two names."""
+    other = await iggy_client.create_stream(unique_name())
+    stream = await iggy_client.create_stream(str(other.id))
+    # The other calls read a name of digits as an id, so the setup goes by ids.
+    other_topic = await iggy_client.create_topic(stream=other.id, name=unique_name())
+    first_topic = await iggy_client.create_topic(stream=stream.id, name=unique_name())
+    topic = await iggy_client.create_topic(stream=stream.id, name=str(first_topic.id))
+    for stream_id, topic_id, payload in (
+        (other.id, other_topic.id, "By id"),
+        (stream.id, first_topic.id, "By id"),
+        (stream.id, topic.id, "By name"),
+    ):
+        await iggy_client.send_messages(stream_id, topic_id, 0, [Message(payload)])
+    return stream.name, topic.name
+
+
 class TestCreateConsumerGroup:
     """Test consumer group creation via create_consumer_group."""
 
@@ -103,7 +136,7 @@ class TestCreateConsumerGroup:
     async def test_create_and_get_consumer_group(
         self, iggy_client: IggyClient, unique_name
     ):
-        """Test consumer group creation and retrieval."""
+        """Test consumer group creation returns details and the group is retrievable."""
         stream_name = unique_name()
         topic_name = unique_name()
         group_name = unique_name()
@@ -114,11 +147,17 @@ class TestCreateConsumerGroup:
             name=topic_name,
             options=TopicOptions(partitions_count=2),
         )
-        await iggy_client.create_consumer_group(
+        created = await iggy_client.create_consumer_group(
             stream_name,
             topic_name,
             group_name,
         )
+        assert isinstance(created, ConsumerGroupDetails)
+        assert isinstance(created.id, int)
+        assert created.name == group_name
+        assert created.partitions_count == 2
+        assert created.members_count == 0
+        assert created.members == []
 
         group_by_name = await iggy_client.get_consumer_group(
             stream_name,
@@ -126,6 +165,7 @@ class TestCreateConsumerGroup:
             group_name,
         )
         assert group_by_name is not None
+        assert group_by_name.id == created.id
         assert group_by_name.name == group_name
         assert group_by_name.partitions_count == 2
         assert group_by_name.members_count == 0
@@ -1159,6 +1199,49 @@ class TestConsumerGroup:
         assert received_messages == test_messages
 
     @pytest.mark.asyncio
+    async def test_consume_messages_with_unreferenced_shutdown_event(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test that a run outlives a collection of an event only it references."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        received_messages = []
+        received = asyncio.Event()
+
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        consumer = await iggy_client.consumer_group(
+            consumer_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.Next(),
+            poll_options=POLL_OPTIONS,
+        )
+
+        async def take(message: ReceiveMessage) -> None:
+            received_messages.append(message.payload().decode())
+            received.set()
+
+        run = asyncio.ensure_future(consumer.consume_messages(take, asyncio.Event()))
+        try:
+            await asyncio.sleep(0.5)
+            gc.collect()
+            await iggy_client.send_messages(
+                stream_name, topic_name, partition_id, [Message("after gc")]
+            )
+            await asyncio.wait_for(received.wait(), timeout=5)
+
+            assert not run.done()
+            assert received_messages == ["after gc"]
+        finally:
+            run.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run
+
+    @pytest.mark.asyncio
     async def test_consume_messages_can_read_user_headers(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -1962,6 +2045,68 @@ class TestConsumerGroup:
         assert group.members_count == 1
 
     @pytest.mark.asyncio
+    async def test_consumer_group_accepts_numeric_stream_and_topic_ids(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer built with numeric stream and topic ids reads them."""
+        group_name = unique_name()
+        stream_id, topic_id, _ = await _create_consumer_group_with_numeric_ids(
+            iggy_client, unique_name, group_name
+        )
+
+        consumer = await iggy_client.consumer_group(
+            group_name,
+            stream_id,
+            topic_id,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+            create_consumer_group_if_not_exists=False,
+        )
+        async with consumer:
+            await iggy_client.send_messages(
+                stream_id, topic_id, 0, [Message("By numeric id")]
+            )
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By numeric id"
+
+    @pytest.mark.asyncio
+    async def test_consumer_group_reads_a_stream_and_a_topic_named_by_digits(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer reads the stream and the topic of names of digits."""
+        stream_name, topic_name = await _create_topic_named_by_digits(
+            iggy_client, unique_name
+        )
+
+        consumer = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        async with consumer:
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By name"
+
+    @pytest.mark.asyncio
+    @INVALID_NAMES
+    async def test_consumer_group_refuses_an_invalid_name_as_iggy_error(
+        self, iggy_client: IggyClient, unique_name, stream: str, topic: str
+    ):
+        """Test an invalid stream or topic name raises InvalidIdentifier."""
+        with pytest.raises(IggyError) as refused:
+            await iggy_client.consumer_group(unique_name(), stream, topic)
+
+        assert refused.value.code == INVALID_IDENTIFIER
+
+    @pytest.mark.asyncio
     async def test_consumer_group_can_disable_auto_create_when_group_exists(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2641,6 +2786,73 @@ class TestConsumerGroup:
 
 class TestStandaloneConsumer:
     """Test the consumer of chosen partitions built by IggyClient.consumer()."""
+
+    @pytest.mark.asyncio
+    async def test_standalone_consumer_accepts_numeric_stream_and_topic_ids(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer built with numeric stream and topic ids reads them."""
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        stream = await iggy_client.get_stream(stream_name)
+        assert stream is not None
+        topic = await iggy_client.get_topic(stream.id, topic_name)
+        assert topic is not None
+        await iggy_client.send_messages(
+            stream.id, topic.id, 0, [Message("By numeric id")]
+        )
+
+        consumer = await iggy_client.consumer(
+            unique_name(),
+            stream.id,
+            topic.id,
+            partitions=[0],
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        async with consumer:
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By numeric id"
+
+    @pytest.mark.asyncio
+    async def test_standalone_consumer_reads_a_stream_and_a_topic_named_by_digits(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer reads the stream and the topic of names of digits."""
+        stream_name, topic_name = await _create_topic_named_by_digits(
+            iggy_client, unique_name
+        )
+
+        consumer = await iggy_client.consumer(
+            unique_name(),
+            stream_name,
+            topic_name,
+            partitions=[0],
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        async with consumer:
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By name"
+
+    @pytest.mark.asyncio
+    @INVALID_NAMES
+    async def test_standalone_consumer_refuses_an_invalid_name_as_iggy_error(
+        self, iggy_client: IggyClient, unique_name, stream: str, topic: str
+    ):
+        """Test an invalid stream or topic name raises InvalidIdentifier."""
+        with pytest.raises(IggyError) as refused:
+            await iggy_client.consumer(unique_name(), stream, topic, partitions=[0])
+
+        assert refused.value.code == INVALID_IDENTIFIER
 
     @pytest.mark.asyncio
     async def test_standalone_consumer_reads_its_partitions_and_stores_on_shutdown(

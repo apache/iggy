@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::*;
 use iggy_common::{Credentials, Durability};
@@ -243,13 +244,36 @@ async fn verify_replacement_after_restart(
         .await
         .unwrap();
 
-    // Metadata login can finish before the partition's recovered WAL is applied.
+    // Metadata login can finish before the partition's recovered WAL is applied,
+    // and the partition refuses reads as transient until it proved its storage.
+    let direct = poll_retained(&replacement, &stream, &topic).await;
+    assert_eq!(direct.messages.len(), 1, "retained data must be readable");
+
+    // The original member can hold the partition until its session expires, so the
+    // replacement polls only what its synced assignment holds.
+    await_replacement_group_poll(
+        &replacement,
+        &stream,
+        &topic,
+        &group_id,
+        &consumer,
+        &direct.messages[0].payload,
+    )
+    .await;
+}
+
+/// Polls offset 1 directly until the restarted partition serves it.
+async fn poll_retained(
+    replacement: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> PolledMessages {
     let deadline = tokio::time::Instant::now() + STALE_EVICTION_TIMEOUT;
-    let direct = loop {
-        let direct = replacement
+    loop {
+        match replacement
             .poll_messages(
-                &stream,
-                &topic,
+                stream,
+                topic,
                 0,
                 &Consumer::default(),
                 &PollingStrategy::offset(1),
@@ -259,37 +283,45 @@ async fn verify_replacement_after_restart(
                 },
             )
             .await
-            .unwrap();
-        if !direct.messages.is_empty() {
-            break direct;
+        {
+            Ok(direct) if !direct.messages.is_empty() => break direct,
+            Ok(_) | Err(IggyError::TransientNotAccepted) => {}
+            Err(error) => panic!("polling the retained data failed: {error}"),
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "retained data was not readable within {STALE_EVICTION_TIMEOUT:?}"
         );
         sleep(STALE_EVICTION_RETRY_INTERVAL).await;
-    };
-    assert_eq!(direct.messages.len(), 1, "retained data must be readable");
+    }
+}
 
-    // The original member can hold the partition until its session expires, so the
-    // replacement polls only what its synced assignment holds.
+/// Polls through the group until the replacement reads `expected_payload` as its only member.
+async fn await_replacement_group_poll(
+    replacement: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    group_id: &Identifier,
+    consumer: &Consumer,
+    expected_payload: &Bytes,
+) {
     let mut poller = GroupPoller::new(group_id.clone());
     let deadline = tokio::time::Instant::now() + STALE_EVICTION_TIMEOUT;
     loop {
-        let polled = poller
+        let page = poller
             .poll(
-                &replacement,
-                &stream,
-                &topic,
+                replacement,
+                stream,
+                topic,
                 &PollingStrategy::next(),
                 on_read_options(),
             )
             .await
             .expect("replacement group poll must succeed");
-        if !polled.messages.is_empty() {
-            assert_eq!(polled.messages[0].payload, direct.messages[0].payload);
+        if !page.messages.is_empty() {
+            assert_eq!(page.messages[0].payload, *expected_payload);
             let group = replacement
-                .get_consumer_group(&stream, &topic, &group_id)
+                .get_consumer_group(stream, topic, group_id)
                 .await
                 .unwrap()
                 .unwrap();
@@ -301,12 +333,12 @@ async fn verify_replacement_after_restart(
         }
         if tokio::time::Instant::now() >= deadline {
             let group = replacement
-                .get_consumer_group(&stream, &topic, &group_id)
+                .get_consumer_group(stream, topic, group_id)
                 .await
                 .unwrap()
                 .unwrap();
             let offset = replacement
-                .get_consumer_offset(&consumer, &stream, &topic, Some(0))
+                .get_consumer_offset(consumer, stream, topic, Some(0))
                 .await
                 .unwrap();
             panic!(
@@ -541,7 +573,7 @@ async fn should_handle_stale_client_with_manual_reconnection(
         .await;
 }
 
-/// Tests that IggyConsumer automatically recovers after stale disconnect. On one
+/// Tests that `IggyConsumer` automatically recovers after stale disconnect. On one
 /// node every eviction takes the client's only link down.
 #[iggy_harness(cluster_nodes = [1, 3], server(
     heartbeat.enabled = true,

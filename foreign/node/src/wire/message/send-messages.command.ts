@@ -178,6 +178,10 @@ const resolvePartitioning = async (
   if (!topic.count) {
     for (;;) {
       try {
+        if (client.partitionCount) {
+          topic.count = await client.partitionCount(streamId, topicId, call);
+          break;
+        }
         const response = await client.sendCommand(COMMAND_CODE.GetPartitionRoute,
           serializePartitionRoute(streamId, topicId, 0), call);
         topic.count = deserializePartitionRoute(response.data).partitionsCount;

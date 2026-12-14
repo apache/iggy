@@ -82,7 +82,7 @@ TEST_F(E2E_Stream, CreateStreamWithEmojiName) {
     ASSERT_NO_THROW(client.CreateStream(stream_name));
     TrackStream(stream_name);
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         EXPECT_EQ(stream_details.Name(), stream_name);
         EXPECT_EQ(stream_details.TopicsCount(), 0u);
         EXPECT_EQ(stream_details.Topics().size(), 0u);
@@ -97,7 +97,7 @@ TEST_F(E2E_Stream, UpdateStreamWorksCorrectly) {
     ASSERT_NO_THROW(client.CreateStream(stream_name));
     TrackStream(stream_name);
 
-    iggy::StreamDetails original_stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    iggy::StreamDetails original_stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     const std::uint32_t stream_id               = original_stream_details.Id();
     ForgetTrackedStream(stream_name);
     TrackStream(stream_id);
@@ -105,9 +105,9 @@ TEST_F(E2E_Stream, UpdateStreamWorksCorrectly) {
     ASSERT_NO_THROW(client.UpdateStream(iggy::Identifier::String(stream_name),
                                         iggy::StreamUpdateOptions().SetName(updated_stream_name)));
 
-    ASSERT_THROW(client.GetStream(iggy::Identifier::String(stream_name)), iggy::IggyException);
+    ASSERT_FALSE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
 
-    iggy::StreamDetails updated_stream_details = client.GetStream(iggy::Identifier::Numeric(stream_id));
+    iggy::StreamDetails updated_stream_details = client.GetStream(iggy::Identifier::Numeric(stream_id)).value();
 
     EXPECT_EQ(updated_stream_details.Id(), original_stream_details.Id());
     EXPECT_EQ(updated_stream_details.CreatedAt(), original_stream_details.CreatedAt());
@@ -126,10 +126,10 @@ TEST_F(E2E_Stream, UpdateStreamWithSameNameIsIdempotent) {
     ASSERT_NO_THROW(client.CreateStream(stream_name));
     TrackStream(stream_name);
 
-    auto first_read = client.GetStream(iggy::Identifier::String(stream_name));
+    auto first_read = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_NO_THROW(client.UpdateStream(iggy::Identifier::Numeric(first_read.Id()),
                                         iggy::StreamUpdateOptions().SetName(stream_name)));
-    auto second_read = client.GetStream(iggy::Identifier::Numeric(first_read.Id()));
+    auto second_read = client.GetStream(iggy::Identifier::Numeric(first_read.Id())).value();
 
     EXPECT_EQ(second_read.Id(), first_read.Id());
     EXPECT_EQ(second_read.CreatedAt(), first_read.CreatedAt());
@@ -153,9 +153,9 @@ TEST_F(E2E_Stream, UpdateStreamWithUnsupportedOptionsRejectsAndPreservesName) {
                                      iggy::StreamUpdateOptions(options).SetName(updated_stream_name)),
                  iggy::IggyException);
 
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     EXPECT_EQ(stream.Name(), stream_name);
-    ASSERT_THROW(client.GetStream(iggy::Identifier::String(updated_stream_name)), iggy::IggyException);
+    ASSERT_FALSE(client.GetStream(iggy::Identifier::String(updated_stream_name)).has_value());
 }
 
 TEST_F(E2E_Stream, UpdateStreamBeforeLoginThrows) {
@@ -191,7 +191,7 @@ TEST_F(E2E_Stream, UpdateStreamWithVariousUtf8Characters) {
 
     std::uint32_t stream_id = 0;
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         stream_id                 = stream_details.Id();
     });
     ForgetTrackedStream(stream_name);
@@ -206,7 +206,7 @@ TEST_F(E2E_Stream, UpdateStreamWithVariousUtf8Characters) {
         ASSERT_NO_THROW(client.UpdateStream(iggy::Identifier::Numeric(stream_id),
                                             iggy::StreamUpdateOptions().SetName(updated_stream_name)));
         ASSERT_NO_THROW({
-            const auto stream_details = client.GetStream(iggy::Identifier::Numeric(stream_id));
+            const auto stream_details = client.GetStream(iggy::Identifier::Numeric(stream_id)).value();
             EXPECT_EQ(stream_details.Name(), updated_stream_name);
         });
     }
@@ -268,7 +268,7 @@ TEST_F(E2E_Stream, UpdateStreamOnlyChangesName) {
 
     std::uint32_t stream_id = 0;
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         stream_id                 = stream_details.Id();
     });
     ForgetTrackedStream(stream_name);
@@ -289,14 +289,14 @@ TEST_F(E2E_Stream, UpdateStreamOnlyChangesName) {
     ASSERT_NO_THROW(ffi_client->send_messages(make_numeric_identifier(stream_id), make_numeric_identifier(0),
                                               "partition_id", partition_id_bytes(0), std::move(messages), error_info));
 
-    auto stream_before_update      = client.GetStream(iggy::Identifier::Numeric(stream_id));
+    auto stream_before_update      = client.GetStream(iggy::Identifier::Numeric(stream_id)).value();
     const auto stats_before_update = client.GetStats();
 
     ASSERT_NO_THROW(client.UpdateStream(iggy::Identifier::Numeric(stream_id),
                                         iggy::StreamUpdateOptions().SetName(updated_stream_name)));
 
-    ASSERT_THROW(client.GetStream(iggy::Identifier::String(stream_name)), iggy::IggyException);
-    auto stream_after_update      = client.GetStream(iggy::Identifier::Numeric(stream_id));
+    ASSERT_FALSE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
+    auto stream_after_update      = client.GetStream(iggy::Identifier::Numeric(stream_id)).value();
     const auto stats_after_update = client.GetStats();
 
     EXPECT_EQ(stream_after_update.Id(), stream_before_update.Id());
@@ -337,7 +337,7 @@ TEST_F(E2E_Stream, UpdateStreamValidatesNameBounds) {
 
     std::uint32_t stream_id = 0;
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         stream_id                 = stream_details.Id();
     });
     ForgetTrackedStream(stream_name);
@@ -409,7 +409,7 @@ TEST_F(E2E_Stream, GetStreamByStringIdentifierReturnsStreamDetails) {
     TrackStream(stream_name);
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         EXPECT_EQ(stream_details.Name(), stream_name);
         EXPECT_EQ(stream_details.TopicsCount(), 0u);
         EXPECT_EQ(stream_details.Topics().size(), 0u);
@@ -418,11 +418,11 @@ TEST_F(E2E_Stream, GetStreamByStringIdentifierReturnsStreamDetails) {
     });
 }
 
-TEST_F(E2E_Stream, GetNonExistentStreamDetailsThrows) {
-    RecordProperty("description", "Throws when requesting details for a stream that does not exist.");
+TEST_F(E2E_Stream, GetNonExistentStreamDetailsReturnsNothing) {
+    RecordProperty("description", "Returns no details for a stream that does not exist.");
     const std::string stream_name = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
-    ASSERT_THROW(client.GetStream(iggy::Identifier::String(stream_name)), iggy::IggyException);
+    ASSERT_FALSE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
 }
 
 TEST_F(E2E_Stream, GetStreamDetailsBeforeLoginThrows) {
@@ -438,16 +438,16 @@ TEST_F(E2E_Stream, GetStreamDetailsBeforeLoginThrows) {
     ASSERT_THROW(client.GetStream(iggy::Identifier::String(stream_name)), iggy::IggyException);
 }
 
-TEST_F(E2E_Stream, GetDeletedStreamDetailsThrows) {
-    RecordProperty("description", "Throws when requesting details for a stream after it has been deleted.");
+TEST_F(E2E_Stream, GetDeletedStreamDetailsReturnsNothing) {
+    RecordProperty("description", "Returns no details for a stream after it has been deleted.");
     const std::string stream_name = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
     ASSERT_NO_THROW(client.CreateStream(stream_name));
     TrackStream(stream_name);
-    ASSERT_NO_THROW(client.GetStream(iggy::Identifier::String(stream_name)));
+    ASSERT_TRUE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
     ASSERT_NO_THROW(client.DeleteStream(iggy::Identifier::String(stream_name)));
     ForgetTrackedStream(stream_name);
-    ASSERT_THROW(client.GetStream(iggy::Identifier::String(stream_name)), iggy::IggyException);
+    ASSERT_FALSE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
 }
 
 TEST_F(E2E_Stream, GetStreamsReturnsEmptyAfterCleanup) {
@@ -494,7 +494,7 @@ TEST_F(E2E_Stream, GetStreamsFieldsVerification) {
     iggy::ffi::Client *ffi_client = GetLoggedInClient();
     client.CreateStream(stream_name);
     TrackStream(stream_name);
-    auto stream                  = client.GetStream(iggy::Identifier::String(stream_name));
+    auto stream                  = client.GetStream(iggy::Identifier::String(stream_name)).value();
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
                        iggy::TopicCreateOptions()
@@ -563,7 +563,7 @@ TEST_F(E2E_Stream, GetStreamsConsistentWithGetStream) {
     }
     ASSERT_FALSE(list_name.empty()) << "Stream '" << stream_name << "' not found in get_streams result";
 
-    auto single             = client.GetStream(iggy::Identifier::String(stream_name));
+    auto single             = client.GetStream(iggy::Identifier::String(stream_name)).value();
     const auto &single_name = single.Name();
     auto single_topics      = single.TopicsCount();
 

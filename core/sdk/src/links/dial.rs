@@ -17,9 +17,9 @@
 
 //! Opens a link to one endpoint over the transport of the client.
 
-use super::Link;
 use super::mux::MuxLink;
 use super::quic::QuicLink;
+use super::{Link, tls_crypto_provider};
 use crate::tcp::tcp_tls_verifier::NoServerVerification;
 use iggy_common::{
     IggyError, QuicClientConfig, TcpClientConfig, TransportProtocol, WebSocketClientConfig,
@@ -40,10 +40,10 @@ use tracing::error;
 
 /// A replica that drops the SYN or never finishes a handshake fails its dial
 /// after this long, so it cannot hold up the dials of other replicas.
-pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
-pub(crate) enum Dialer {
+pub enum Dialer {
     Tcp(Arc<TcpClientConfig>),
     /// Every QUIC link of one client shares `endpoint`.
     Quic {
@@ -57,7 +57,7 @@ pub(crate) enum Dialer {
 }
 
 impl Dialer {
-    pub(crate) fn protocol(&self) -> TransportProtocol {
+    pub(crate) const fn protocol(&self) -> TransportProtocol {
         match self {
             Self::Tcp(_) => TransportProtocol::Tcp,
             Self::Quic { .. } => TransportProtocol::Quic,
@@ -85,7 +85,9 @@ impl Dialer {
             .flatten()
             .min()
             .map(|size| size.saturating_sub(iggy_binary_protocol::HEADER_SIZE)),
-            _ => None,
+            Self::Tcp(_) => None,
+            #[cfg(test)]
+            Self::Scripted(_) => None,
         }
     }
 
@@ -187,10 +189,10 @@ async fn dial_quic(
                     .parse::<SocketAddr>()
                     .map_err(|_| IggyError::InvalidClientAddress)?
             };
-            let mut endpoint =
+            let mut quic_endpoint =
                 Endpoint::client(client_address).map_err(|_| IggyError::CannotCreateEndpoint)?;
-            endpoint.set_default_client_config(client_config.clone());
-            Ok::<_, IggyError>(endpoint)
+            quic_endpoint.set_default_client_config(client_config.clone());
+            Ok::<_, IggyError>(quic_endpoint)
         })
         .await?;
     let connecting = quic
@@ -199,7 +201,11 @@ async fn dial_quic(
             error!("Failed to start a QUIC connection to {endpoint}: {error}");
             match error {
                 ConnectError::InvalidServerName(_) => IggyError::InvalidTlsDomain,
-                _ => IggyError::CannotEstablishConnection,
+                ConnectError::EndpointStopping
+                | ConnectError::CidsExhausted
+                | ConnectError::InvalidRemoteAddress(_)
+                | ConnectError::NoDefaultClientConfig
+                | ConnectError::UnsupportedVersion => IggyError::CannotEstablishConnection,
             }
         })?;
     let connection = connecting.await.map_err(|error| {
@@ -208,7 +214,7 @@ async fn dial_quic(
     })?;
     Ok(Link::Quic(QuicLink::new(
         connection,
-        config.response_buffer_size as usize,
+        usize::try_from(config.response_buffer_size).unwrap_or(usize::MAX),
     )))
 }
 
@@ -232,7 +238,7 @@ async fn dial_websocket(config: &WebSocketClientConfig, endpoint: &str) -> Resul
             .strip_prefix('[')
             .and_then(|name| name.strip_suffix(']'))
             .unwrap_or(&domain);
-        ServerName::try_from(server_name).map_err(|error| {
+        let _: ServerName<'_> = ServerName::try_from(server_name).map_err(|error| {
             error!("Failed to create a server name from the domain. {error}");
             IggyError::InvalidTlsDomain
         })?;
@@ -281,9 +287,14 @@ fn tls_client_config(
     validate_certificate: bool,
     ca_file: Option<&str>,
 ) -> Result<rustls::ClientConfig, IggyError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let builder = rustls::ClientConfig::builder_with_provider(tls_crypto_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            error!("Failed to configure TLS protocol versions: {error}");
+            IggyError::InvalidConfiguration
+        })?;
     if !validate_certificate {
-        return Ok(rustls::ClientConfig::builder()
+        return Ok(builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoServerVerification))
             .with_no_client_auth());
@@ -309,9 +320,7 @@ fn tls_client_config(
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 /// The host part of `endpoint`, for the SNI of a TLS handshake.
@@ -326,24 +335,27 @@ fn tls_server_name(endpoint: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+pub mod test_support {
     use super::Link;
     use crate::links::mux::MuxLink;
-    use crate::links::test_support::LOCALHOST;
     use futures::future::BoxFuture;
     use iggy_common::IggyError;
     use std::fmt;
+    use std::net::SocketAddr;
     use tokio::io::DuplexStream;
 
-    type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<DuplexStream, IggyError>> + Send + Sync;
+    /// One end of a dialed connection, and the address that it reached.
+    pub type Accepted = (DuplexStream, SocketAddr);
+
+    type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>> + Send + Sync;
 
     /// Dials in-memory connections. The test serves the other end of each
     /// one, or fails the dial.
-    pub(crate) struct ScriptedDialer(Box<Accept>);
+    pub struct ScriptedDialer(Box<Accept>);
 
     impl ScriptedDialer {
         pub(crate) fn new(
-            accept: impl Fn(&str) -> BoxFuture<'static, Result<DuplexStream, IggyError>>
+            accept: impl Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>>
             + Send
             + Sync
             + 'static,
@@ -352,9 +364,9 @@ pub(crate) mod test_support {
         }
 
         pub(crate) async fn dial(&self, endpoint: &str) -> Result<Link, IggyError> {
-            let stream = (self.0)(endpoint).await?;
+            let (stream, peer) = (self.0)(endpoint).await?;
             let (reader, writer) = tokio::io::split(stream);
-            Ok(Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST)))
+            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
         }
     }
 
@@ -366,13 +378,22 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::links::test_support::{LOCALHOST, SERVER_NAME, quic_server};
+    use crate::websocket::websocket_client::WebSocketClient;
     use iggy_binary_protocol::{HEADER_SIZE, MAX_RECORD_REPLY_SIZE};
     use iggy_common::WebSocketConfig;
     use rustls::RootCertStore;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_async;
 
     const INVALID_TLS_DOMAIN: &str = "invalid server name";
     const INVALID_CA_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/ca.pem");
@@ -390,6 +411,65 @@ mod tests {
                 Some(IggyError::CannotEstablishConnection),
                 "{:?} must allow another endpoint after port zero fails",
                 dialer.protocol()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_websocket_connection_strings_when_dialing_should_apply_certificate_validation() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.into())
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind(LOCALHOST).await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+
+        for (query, use_tls, should_connect) in [
+            ("", false, true),
+            ("?tls=true", true, true),
+            ("?tls=true&tls_validate_certificate=false", true, true),
+            ("?tls=true&tls_validate_certificate=true", true, false),
+        ] {
+            let connection_string = format!("iggy+ws://user:secret@{endpoint}{query}");
+            let connection_string = if use_tls {
+                format!("{connection_string}&tls_domain={SERVER_NAME}")
+            } else {
+                connection_string
+            };
+            let client = WebSocketClient::from_connection_string(&connection_string).unwrap();
+            let dialer = Dialer::WebSocket(Arc::clone(&client.config));
+            let server_handshake = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                if use_tls {
+                    match acceptor.accept(stream).await {
+                        Ok(stream) => accept_async(stream).await.is_ok(),
+                        Err(_) => false,
+                    }
+                } else {
+                    accept_async(stream).await.is_ok()
+                }
+            };
+            let (result, server_connected) = timeout(
+                DIAL_TIMEOUT,
+                Box::pin(async { tokio::join!(dialer.dial(&endpoint), server_handshake) }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(server_connected, should_connect, "{query}");
+            assert_eq!(
+                result.err(),
+                if should_connect {
+                    None
+                } else {
+                    Some(IggyError::CannotEstablishConnection)
+                },
+                "{query}"
             );
         }
     }
@@ -575,3 +655,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tcp_tls_tests;

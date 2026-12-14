@@ -21,7 +21,7 @@
 //! beyond `TcpListener::accept`: every accepted stream is handed
 //! verbatim to the supplied callback, which dups the fd and ships a
 //! `shard::LifecycleFrame::ClientWsConnectionSetup` frame to the
-//! round-robin-selected target shard. The HTTP-Upgrade handshake runs
+//! selected client shard. The HTTP-Upgrade handshake runs
 //! on the owning shard inside
 //! [`crate::ConnectionInstaller::install_client_ws_fd`]; no
 //! subprotocol negotiation is performed at the bus layer.
@@ -59,7 +59,7 @@ use tracing::{debug, error, info};
 /// [`IggyError::IoError`] if listener configuration fails.
 pub fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
     // `SO_REUSEPORT` intentionally not set: only shard 0 binds the WS
-    // listener. The shard-0 coordinator round-robins accepts to owning
+    // listener. The shard-0 coordinator delegates accepts to owning
     // shards via `shard::LifecycleFrame::ClientWsConnectionSetup`.
     bind_nodelay_listener(addr)
 }
@@ -70,7 +70,6 @@ pub fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
 /// Each accepted [`compio::net::TcpStream`] is handed verbatim to
 /// `on_accepted` (no upgrade attempted here). The callback owns the
 /// stream from that point on.
-#[allow(clippy::future_not_send)]
 pub async fn run(listener: TcpListener, token: ShutdownToken, on_accepted: AcceptedWsClientFn) {
     info!(
         "Client listener (WS, pre-upgrade) accepting on {:?}",

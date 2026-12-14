@@ -33,7 +33,7 @@ runs:
       shell: bash
       if: inputs.task == 'lint'
       run: |
-        for dir in foreign/go bdd/go examples/go; do
+        for dir in foreign/go examples/go; do
           if [ -d "$dir" ]; then
             echo "Checking formatting in $dir..."
             if [ -n "$(gofmt -l "$dir")" ]; then
@@ -48,7 +48,7 @@ runs:
       shell: bash
       if: inputs.task == 'test' || inputs.task == 'lint'
       run: |
-        for dir in foreign/go bdd/go examples/go; do
+        for dir in foreign/go examples/go; do
           if [ -f "$dir/go.mod" ]; then
             echo "Checking go mod tidy in $dir..."
             (cd "$dir" && go mod tidy && git diff --exit-code go.mod go.sum)
@@ -87,15 +87,6 @@ runs:
       with:
         version: v2.13.2
         working-directory: foreign/go
-        args: --timeout=5m
-        skip-cache: true
-
-    - name: Lint BDD
-      if: inputs.task == 'lint' && hashFiles('bdd/go/go.mod') != ''
-      uses: golangci/golangci-lint-action@v9
-      with:
-        version: v2.13.2
-        working-directory: bdd/go
         args: --timeout=5m
         skip-cache: true
 
@@ -156,23 +147,21 @@ runs:
         cd foreign/go
         go test -v -race \
           -coverprofile=../../reports/go-coverage-e2e-sdk.out \
-          ./...
+          $(go list ./... | grep -v /tests/tcp_test)
 
-        # Run BDD tests with coverage of foreign/go packages
-        # Only tcp_test suite (ginkgo); godog leader_redirection tests
-        # require a multi-node cluster not available in CI.
-        echo "Running BDD tests..."
-        cd ../../bdd/go
+        # The TCP suite (ginkgo) runs only on this lane, with the coverage of
+        # every foreign/go package.
+        echo "Running the TCP suite..."
         go test -v -race \
           -coverpkg=github.com/apache/iggy/foreign/go/... \
-          -coverprofile=../../reports/go-coverage-e2e-bdd.out \
+          -coverprofile=../../reports/go-coverage-e2e-tcp.out \
           ./tests/tcp_test/...
 
         # Merge e2e coverage profiles
         cd ../..
         head -1 reports/go-coverage-e2e-sdk.out > reports/go-coverage-e2e.out
         tail -n +2 reports/go-coverage-e2e-sdk.out >> reports/go-coverage-e2e.out
-        tail -n +2 reports/go-coverage-e2e-bdd.out >> reports/go-coverage-e2e.out
+        tail -n +2 reports/go-coverage-e2e-tcp.out >> reports/go-coverage-e2e.out
 
     - name: Stop Iggy server (plain)
       if: always() && inputs.task == 'e2e'
@@ -202,7 +191,7 @@ runs:
         IGGY_TCP_ADDRESS: 127.0.0.1:8090
       run: |
         cd foreign/go
-        go test -v -race ./tests/... \
+        go test -v -race $(go list ./tests/... | grep -v /tests/tcp_test) \
           -skip '^TestE2E_(StreamKeyProjection|KeylessStream|StreamRename|TopicReset|UserOptions)$'
 
     - name: Stop Iggy server (shipped default)
@@ -239,7 +228,7 @@ runs:
       run: |
         echo "🔐 Running Go e2e tests over TLS..."
         cd foreign/go
-        go test -v -race ./tests/...
+        go test -v -race $(go list ./tests/... | grep -v /tests/tcp_test)
 
     - name: Stop Iggy server (TLS)
       if: always() && inputs.task == 'e2e'
@@ -294,7 +283,7 @@ runs:
       run: |
         echo "🗳️ Running Go e2e tests against a two-node cluster..."
         cd foreign/go
-        go test -v -race ./tests/...
+        go test -v -race $(go list ./tests/... | grep -v /tests/tcp_test)
 
     - name: Stop Iggy VSR cluster node 1
       if: always() && inputs.task == 'e2e'

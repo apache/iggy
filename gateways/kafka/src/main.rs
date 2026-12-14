@@ -15,7 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `iggy-gateway-kafka` binary. It reads its configuration from the `IGGY_KAFKA_*` environment,
+//! connects to Iggy, and serves Kafka clients until a shutdown signal. With `--check-ready` or
+//! `--check-live` it asks that endpoint of a running gateway instead.
+
 use std::fmt::Display;
+use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,57 +30,97 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use iggy_gateway_kafka::auth::IggyAuthenticator;
-use iggy_gateway_kafka::bridge::{
-    BridgeError, DEFAULT_TOPIC_PARTITIONS, IggyBridge, IggyBridgeConfig, IggyTls,
-    MAX_TOPIC_PARTITIONS,
+use iggy_gateway_kafka::auth::{
+    CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIME, IggyAuthenticator, SaslAuthenticator,
 };
+use iggy_gateway_kafka::bridge::{BridgeError, IggyBridge, IggyBridgeConfig, IggyTls};
 use iggy_gateway_kafka::env::parse_bool;
 use iggy_gateway_kafka::listener::{
-    ListenerConfig, SecurityProtocol, apply_advertised_listeners, check_brokers, parse_brokers,
+    BROKERS_BY_CLIENT_CIDR, ListenerConfig, SecurityProtocol, apply_advertised_listeners,
+    check_brokers, check_brokers_by_client_cidr, parse_brokers, parse_brokers_by_client_cidr,
     parse_listeners,
 };
+use iggy_gateway_kafka::observability::{HealthCheck, HttpEndpoint, Observability, check};
 use iggy_gateway_kafka::protocol::auto_topic_creation::AutoTopicCreationConfig;
 use iggy_gateway_kafka::server::{bind_listeners, init_tracing};
 use iggy_gateway_kafka::tls::{ClientAuth, TlsConfig};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
 
+/// `--check-ready` or `--check-live` asks that path of a running gateway and exits 0 when it
+/// answers 200, for a container health check in an image without an HTTP client.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let Some(arg) = args.next() else {
+        return serve().await;
+    };
+    let health: HealthCheck = arg.parse()?;
+    if let Some(extra) = args.next() {
+        return Err(format!("unexpected argument `{extra}` after {arg}").into());
+    }
+    let addr = load_http_addr()?
+        .ok_or("IGGY_KAFKA_HTTP_ADDR is not set, so the gateway serves no endpoint to ask")?;
+    Ok(check(addr, health).await?)
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Held for the lifetime of main: dropping it stops the non-blocking log writer's worker
     // thread, and any buffered-but-unflushed log lines are lost. Binding to `_` instead of a
     // named variable would drop it immediately.
     let _tracing_guard = init_tracing();
 
     let config = load_config()?;
+    let observability = Arc::new(Observability::new());
+    // Before Iggy is reached, so a probe sees the gateway live, and not ready, while it waits.
+    let http = match load_http_addr()? {
+        Some(addr) => Some(
+            HttpEndpoint::start(addr, Arc::clone(&observability))
+                .await
+                .map_err(|e| format!("failed to bind IGGY_KAFKA_HTTP_ADDR {addr}: {e}"))?,
+        ),
+        None => None,
+    };
     let sasl_enabled = config.sasl_enabled();
+    let credential_cache = load_credential_cache(sasl_enabled, bridge_enabled()?)?;
     let plaintext_sasl = config
         .listeners
         .iter()
         .any(|listener| listener.protocol == SecurityProtocol::SaslPlaintext);
     let give_up = Instant::now() + IGGY_STARTUP_LIMIT;
     let bridge = connect_bridge(sasl_enabled, give_up).await?;
+    log_auto_topic_creation(&config, bridge.as_deref());
     // Loaded before the listeners bind, so no client waits in the backlog behind Iggy.
     let cluster_id = match &bridge {
-        Some(bridge) => Some(
-            retry_until("load the Kafka cluster id", give_up, || {
+        Some(bridge) => {
+            let cluster_id = retry_until("load the Kafka cluster id", give_up, || {
                 bridge.load_cluster_id()
             })
             .await
-            .map_err(|e| e.to_string())?,
-        ),
+            .map_err(|e| e.to_string())?;
+            retry_until("prepare __consumer_offsets", give_up, || {
+                bridge.prepare_consumer_offsets()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Some(cluster_id)
+        }
         None => None,
     };
 
     let listeners = bind_listeners(&config).map_err(|e| e.to_string())?;
-    let mut server = KafkaGateway::new(config).with_bridge(bridge.clone());
+    let credential_checks = config.max_concurrent_authentications;
+    let mut server = KafkaGateway::new(config)
+        .with_bridge(bridge.clone())
+        .with_observability(observability);
     if let Some(cluster_id) = cluster_id {
         server = server.with_cluster_id(cluster_id);
     }
     if sasl_enabled {
         let mut authenticator = IggyAuthenticator::from_env()?;
         if let Some(bridge) = &bridge {
-            authenticator = authenticator.with_nodes(bridge.known_nodes());
+            authenticator = authenticator
+                .with_nodes(bridge.known_nodes())
+                .with_sign_ins(bridge.sign_ins());
         }
         if plaintext_sasl {
             // This is the hop the Kafka client's password actually crosses. The warning is tied
@@ -93,7 +138,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         info!("SASL/PLAIN enabled; credentials verified against {authenticator}");
-        server = server.with_authenticator(Arc::new(authenticator));
+        let mut checker: Arc<dyn SaslAuthenticator> = Arc::new(authenticator);
+        if let (Some(bridge), Some(lifetime)) = (&bridge, credential_cache) {
+            info!(
+                lifetime_secs = lifetime.as_secs(),
+                "a SASL login that succeeded answers its repeats while Iggy's metadata change log \
+                 shows no change of the user"
+            );
+            checker = Arc::new(CachedAuthenticator::new(
+                checker,
+                Arc::clone(bridge.permission_board()),
+                lifetime,
+                credential_checks,
+            ));
+        }
+        server = server.with_authenticator(checker);
     }
 
     let (tx, rx) = broadcast::channel(1);
@@ -106,10 +165,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = if let Some(outcome) = stopped_alone {
         outcome
     } else {
-        let _ = tx.send(());
+        // Fails only once the server dropped its receiver, so it no longer waits for this signal.
+        let _: Option<usize> = tx.send(()).ok();
         server_task.await
     };
     close_bridge(bridge.as_deref()).await;
+    // Last, so an orchestrator reads not ready through the whole drain.
+    if let Some(http) = http {
+        http.stop().await;
+    }
     Ok(outcome??)
 }
 
@@ -195,13 +259,22 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_INSTANCE_ID",
     "IGGY_KAFKA_NODE_ID",
     "IGGY_KAFKA_BROKERS",
+    BROKERS_BY_CLIENT_CIDR,
     "IGGY_KAFKA_COORDINATOR_LOG",
     "IGGY_KAFKA_OFFSETS_RETENTION_MINUTES",
+    "IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS",
     "IGGY_KAFKA_SASL_ENABLED",
     "IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS",
     "IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS",
+    "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
-    "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
+    "IGGY_KAFKA_HTTP_ADDR",
+    "IGGY_KAFKA_MAX_GROUPS",
+    "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+    "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+    "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+    "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+    "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
 ];
 
 /// The variables of the single-listener form, which `IGGY_KAFKA_LISTENERS` replaces as a whole.
@@ -245,17 +318,22 @@ fn reject_unknown_kafka_env_vars() -> Result<(), String> {
     Ok(())
 }
 
-/// Connects the Iggy bridge when `IGGY_KAFKA_BRIDGE_ENABLED` is true, otherwise returns `None`
+/// Connects the Iggy bridge unless `IGGY_KAFKA_BRIDGE_ENABLED` is false, otherwise returns `None`
 /// and every handler keeps answering with its stub.
 ///
-/// Off by default, so wiring one API at a time does not change what an operator sees. A connect
-/// that still fails at `give_up` is fatal: an operator who turned the bridge on must learn it is
-/// unreachable at startup, not from `NOT_LEADER_OR_FOLLOWER` on every produce.
+/// On by default: a gateway in stub mode accepts every Produce and stores nothing, and its clients
+/// retry without end. A connect that still fails at `give_up` is fatal: an operator must learn
+/// that Iggy is unreachable at startup, not from `NOT_LEADER_OR_FOLLOWER` on every produce.
 async fn connect_bridge(
     sasl_enabled: bool,
     give_up: Instant,
 ) -> Result<Option<Arc<IggyBridge>>, String> {
     if !bridge_enabled()? {
+        warn!(
+            "IGGY_KAFKA_BRIDGE_ENABLED is false: the gateway runs in stub mode and stores nothing. \
+             Produce, Fetch and ListOffsets answer the retriable NOT_LEADER_OR_FOLLOWER (6), so \
+             clients retry without end"
+        );
         let set: Vec<&str> = IggyBridgeConfig::KNOWN_ENV_VARS
             .iter()
             .copied()
@@ -271,7 +349,7 @@ async fn connect_bridge(
             .collect();
         if !set.is_empty() {
             warn!(
-                "{} set but IGGY_KAFKA_BRIDGE_ENABLED is not true: the gateway is answering with \
+                "{} set but IGGY_KAFKA_BRIDGE_ENABLED is false: the gateway is answering with \
                  stub responses and reads none of them",
                 set.join(", ")
             );
@@ -279,6 +357,13 @@ async fn connect_bridge(
         return Ok(None);
     }
     let config = IggyBridgeConfig::from_env().map_err(|e| format!("invalid bridge config: {e}"))?;
+    if env_var("IGGY_KAFKA_TOPIC_RETENTION_MS").is_none() {
+        warn!(
+            "IGGY_KAFKA_TOPIC_RETENTION_MS is unset, so each topic that the gateway creates \
+             without retention.ms keeps its records forever. Set Kafka's 7 days, 604800000, or \
+             set -1 to keep them forever without this warning"
+        );
+    }
     if !config.tls.enabled {
         warn!(
             "the bridge's connection to Iggy is unencrypted and carries IGGY_KAFKA_IGGY_PASSWORD \
@@ -294,11 +379,23 @@ async fn connect_bridge(
     Ok(Some(Arc::new(bridge)))
 }
 
-/// `IGGY_KAFKA_BRIDGE_ENABLED`, rejecting anything that is neither `true` nor `false`.
+/// Says that `Metadata` creates missing topics, and with how many partitions. The bridge's topic
+/// defaults hold the count, so this waits for the bridge.
+fn log_auto_topic_creation(config: &GatewayConfig, bridge: Option<&IggyBridge>) {
+    if let Some(bridge) = bridge.filter(|_| config.auto_topic_creation.enabled) {
+        info!(
+            partitions = bridge.topic_defaults().partition_count(),
+            "auto topic creation is on: a Metadata lookup of a missing topic creates it"
+        );
+    }
+}
+
+/// `IGGY_KAFKA_BRIDGE_ENABLED`, `true` when unset, rejecting anything that is neither `true` nor
+/// `false`.
 ///
-/// A typo otherwise reads as "off", which leaves stub responses and nothing in the log.
+/// A typo otherwise reads as one of the two, and the operator learns which only from the log.
 fn bridge_enabled() -> Result<bool, String> {
-    env_var("IGGY_KAFKA_BRIDGE_ENABLED").map_or(Ok(false), |raw| {
+    env_var("IGGY_KAFKA_BRIDGE_ENABLED").map_or(Ok(true), |raw| {
         raw.parse()
             .map_err(|e| format!("invalid IGGY_KAFKA_BRIDGE_ENABLED `{raw}`: {e}"))
     })
@@ -365,6 +462,7 @@ fn load_config() -> Result<GatewayConfig, String> {
             .map_err(|e| format!("invalid IGGY_KAFKA_SHUTDOWN_DRAIN_TIMEOUT_SECS `{raw}`: {e}"))?;
         config.shutdown_drain_timeout = Duration::from_secs(secs);
     }
+    load_limits(&mut config)?;
     load_brokers(&mut config)?;
     // Not `parse_positive`: 0 is the default, and the right value for a single gateway.
     if let Some(raw) = env_var("IGGY_KAFKA_INSTANCE_ID") {
@@ -387,13 +485,15 @@ fn load_config() -> Result<GatewayConfig, String> {
         config.coordination.offsets_retention =
             Some(load_offsets_retention(&raw, config.coordinator_log)?);
     }
-    config.auto_topic_creation = load_auto_topic_creation(bridge_enabled()?)?;
-    if config.auto_topic_creation.enabled {
-        info!(
-            partitions = config.auto_topic_creation.partitions,
-            "auto topic creation is on: a Metadata lookup of a missing topic creates it"
-        );
+    // Not `parse_positive`: 0 is valid, as in Kafka, and completes the first join at once.
+    if let Some(raw) = env_var("IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS") {
+        let millis: u64 = raw.parse().map_err(|e| {
+            format!("invalid IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS `{raw}`: {e}")
+        })?;
+        config.group.initial_rebalance_delay = Duration::from_millis(millis);
     }
+    config.auto_topic_creation = load_auto_topic_creation(bridge_enabled()?)?;
+    reject_unread_topic_partitions(bridge_enabled()?)?;
     reject_unread_iggy_tls(
         config.sasl_enabled(),
         bridge_enabled()?,
@@ -455,8 +555,42 @@ fn load_offsets_retention(raw: &str, log: CoordinatorLog) -> Result<Duration, St
         .ok_or_else(|| format!("IGGY_KAFKA_OFFSETS_RETENTION_MINUTES {minutes} is too large"))
 }
 
-/// This gateway's node id and the list of every gateway, from `IGGY_KAFKA_NODE_ID` and
-/// `IGGY_KAFKA_BROKERS`. The list needs the node id, since it names this gateway too.
+/// The consumer group caps and the topics one admin request can name, from the `IGGY_KAFKA_MAX_*`
+/// variables, in the range that [`GatewayConfig::check_limits`] accepts.
+fn load_limits(config: &mut GatewayConfig) -> Result<(), String> {
+    for (key, cap) in [
+        ("IGGY_KAFKA_MAX_GROUPS", &mut config.group.max_groups),
+        (
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            &mut config.group.max_members_per_group,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+            &mut config.group.max_total_members,
+        ),
+        (
+            "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+            &mut config.group.max_member_blob_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+            &mut config.group.max_group_roster_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+            &mut config.max_topics_per_admin_request,
+        ),
+    ] {
+        if let Some(raw) = env_var(key) {
+            *cap = parse_positive(key, &raw)?;
+        }
+    }
+    config.check_limits().map_err(|error| error.to_string())
+}
+
+/// This gateway's node id, the list of every gateway, and the endpoints named client networks are
+/// told, from `IGGY_KAFKA_NODE_ID`, `IGGY_KAFKA_BROKERS` and `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`.
+/// The list needs the node id, since it names this gateway too.
 fn load_brokers(config: &mut GatewayConfig) -> Result<(), String> {
     let node_id = env_var("IGGY_KAFKA_NODE_ID");
     if let Some(raw) = &node_id {
@@ -464,17 +598,29 @@ fn load_brokers(config: &mut GatewayConfig) -> Result<(), String> {
             .parse()
             .map_err(|e| format!("invalid IGGY_KAFKA_NODE_ID `{raw}`: {e}"))?;
     }
-    let Some(raw) = env_var("IGGY_KAFKA_BROKERS") else {
-        return Ok(());
-    };
-    if node_id.is_none() {
-        return Err(
-            "IGGY_KAFKA_BROKERS lists every gateway, so IGGY_KAFKA_NODE_ID must name this one"
-                .to_string(),
-        );
+    if let Some(raw) = env_var("IGGY_KAFKA_BROKERS") {
+        if node_id.is_none() {
+            return Err(
+                "IGGY_KAFKA_BROKERS lists every gateway, so IGGY_KAFKA_NODE_ID must name this one"
+                    .to_string(),
+            );
+        }
+        config.brokers = parse_brokers(&raw).map_err(|e| e.to_string())?;
+        check_brokers(&config.brokers, &config.listeners, config.node_id)
+            .map_err(|e| e.to_string())?;
     }
-    config.brokers = parse_brokers(&raw).map_err(|e| e.to_string())?;
-    check_brokers(&config.brokers, &config.listeners, config.node_id).map_err(|e| e.to_string())
+    if let Some(raw) = env_var(BROKERS_BY_CLIENT_CIDR) {
+        config.brokers_by_client_cidr =
+            parse_brokers_by_client_cidr(&raw).map_err(|e| e.to_string())?;
+        check_brokers_by_client_cidr(
+            &config.brokers_by_client_cidr,
+            &config.brokers,
+            &config.listeners,
+            config.node_id,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The listeners, from `IGGY_KAFKA_LISTENERS` or from the single-listener variables.
@@ -660,14 +806,49 @@ fn reject_unread_iggy_tls(
         "IGGY_KAFKA_SASL_ENABLED is not true"
     };
     Err(format!(
-        "{} set but {sasl_switch} and IGGY_KAFKA_BRIDGE_ENABLED is not true; only the SASL \
+        "{} set but {sasl_switch} and IGGY_KAFKA_BRIDGE_ENABLED is false; only the SASL \
          credential check and the bridge dial Iggy, so nothing would be encrypted",
         set.join(", ")
     ))
 }
 
+/// `IGGY_KAFKA_HTTP_ADDR`, the address of the endpoint of metrics, readiness and liveness. Unset
+/// means no endpoint. An IP and a port, not a host name: the endpoint binds it.
+fn load_http_addr() -> Result<Option<SocketAddr>, String> {
+    env_var("IGGY_KAFKA_HTTP_ADDR")
+        .map(|raw| {
+            raw.parse().map_err(|e| {
+                format!("invalid IGGY_KAFKA_HTTP_ADDR `{raw}`: {e}; expected an IP and a port")
+            })
+        })
+        .transpose()
+}
+
 fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+/// `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS`: how long a SASL login that succeeded answers its
+/// repeats. `None` turns the cache off: with `0`, or without SASL or the bridge, whose change log
+/// the cache follows. Set while nothing would read it, the variable is refused rather than ignored.
+fn load_credential_cache(
+    sasl_enabled: bool,
+    bridge_enabled: bool,
+) -> Result<Option<Duration>, String> {
+    let Some(raw) = env_var("IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS") else {
+        return Ok((sasl_enabled && bridge_enabled).then_some(DEFAULT_CREDENTIAL_CACHE_LIFETIME));
+    };
+    if !sasl_enabled || !bridge_enabled {
+        return Err(
+            "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS is set but nothing reads it: the credential \
+             cache needs a SASL listener and IGGY_KAFKA_BRIDGE_ENABLED=true"
+                .to_string(),
+        );
+    }
+    let secs: u64 = raw
+        .parse()
+        .map_err(|e| format!("invalid IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS `{raw}`: {e}"))?;
+    Ok((secs > 0).then_some(Duration::from_secs(secs)))
 }
 
 /// Parse a strictly-positive value, rejecting `0` (which for connection caps and timeouts would
@@ -686,48 +867,50 @@ where
     Ok(value)
 }
 
-/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_*`. A partition count with creation off, or creation without a
-/// bridge to create through, is refused rather than silently ignored.
+/// `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`. Creation without a bridge to create through is
+/// refused rather than silently ignored.
 fn load_auto_topic_creation(bridge_enabled: bool) -> Result<AutoTopicCreationConfig, String> {
     let enabled = match env_var("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED") {
         Some(raw) => parse_bool("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", &raw)?,
         None => false,
     };
-    let partitions = env_var("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS");
-    if !enabled {
-        if partitions.is_some() {
-            return Err("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is set but \
-                 IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED is not true"
-                .to_string());
-        }
-        return Ok(AutoTopicCreationConfig::default());
-    }
-    if !bridge_enabled {
+    if enabled && !bridge_enabled {
         return Err(
             "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED needs IGGY_KAFKA_BRIDGE_ENABLED=true"
                 .to_string(),
         );
     }
-    let partitions = match partitions {
-        Some(raw) => {
-            let count: u32 = parse_positive("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", &raw)?;
-            if count > MAX_TOPIC_PARTITIONS {
-                return Err(format!(
-                    "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS {count} exceeds Iggy's per-topic \
-                     maximum {MAX_TOPIC_PARTITIONS}"
-                ));
-            }
-            count
-        }
-        None => DEFAULT_TOPIC_PARTITIONS,
-    };
-    Ok(AutoTopicCreationConfig {
-        enabled,
-        partitions,
-    })
+    Ok(AutoTopicCreationConfig { enabled })
+}
+
+/// `IGGY_KAFKA_TOPIC_PARTITIONS`, Kafka's `num.partitions`, and its former name from when only
+/// auto topic creation read the count. The bridge parses them with its other topic defaults.
+const TOPIC_PARTITIONS_VARS: [&str; 2] = [
+    "IGGY_KAFKA_TOPIC_PARTITIONS",
+    "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
+];
+
+/// Refuses a partition count without a bridge to create topics through, rather than silently
+/// ignoring it.
+fn reject_unread_topic_partitions(bridge_enabled: bool) -> Result<(), String> {
+    if bridge_enabled {
+        return Ok(());
+    }
+    TOPIC_PARTITIONS_VARS
+        .into_iter()
+        .find(|name| env_var(name).is_some())
+        .map_or(Ok(()), |name| {
+            Err(format!("{name} needs IGGY_KAFKA_BRIDGE_ENABLED=true"))
+        })
 }
 
 /// Wait for Ctrl-C (SIGINT) or, on Unix, SIGTERM (`docker stop`).
+#[expect(
+    clippy::expect_used,
+    reason = "the handlers install when the `select!` in `serve` first polls this future, after \
+              the server task started, and that `select!` has no arm that stops the task on an \
+              error"
+)]
 async fn shutdown_signal() {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -737,7 +920,7 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
+        let _: Option<()> = signal::unix::signal(signal::unix::SignalKind::terminate())
             .expect("failed to install SIGTERM handler")
             .recv()
             .await;
@@ -758,11 +941,14 @@ mod tests {
 
     use serial_test::serial;
 
-    use iggy_gateway_kafka::listener::SecurityProtocol;
+    use iggy_gateway_kafka::CoordinatorLog;
+    use iggy_gateway_kafka::auth::DEFAULT_CREDENTIAL_CACHE_LIFETIME;
+    use iggy_gateway_kafka::listener::{SecurityProtocol, parse_brokers_by_client_cidr};
     use iggy_gateway_kafka::tls::ClientAuth;
 
     use super::{
-        KNOWN_KAFKA_ENV_VARS, load_config, parse_positive, reject_unknown_kafka_env_vars,
+        KNOWN_KAFKA_ENV_VARS, TOPIC_PARTITIONS_VARS, bridge_enabled, load_config,
+        load_credential_cache, load_http_addr, parse_positive, reject_unknown_kafka_env_vars,
         reject_unread_iggy_tls,
     };
 
@@ -771,8 +957,15 @@ mod tests {
     ///
     /// # Safety
     /// Only sound under `#[serial]`, see the note on the first test below.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn clear_gateway_env() {
-        for key in KNOWN_KAFKA_ENV_VARS {
+        for key in KNOWN_KAFKA_ENV_VARS.iter().chain(&TOPIC_PARTITIONS_VARS) {
             unsafe {
                 std::env::remove_var(key);
             }
@@ -780,6 +973,13 @@ mod tests {
     }
 
     /// Runs `load_config` with exactly `vars` set, then clears them again.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn load_with(vars: &[(&str, &str)]) -> Result<super::GatewayConfig, String> {
         clear_gateway_env();
         for (key, value) in vars {
@@ -790,6 +990,43 @@ mod tests {
         let loaded = load_config();
         clear_gateway_env();
         loaded
+    }
+
+    /// On by default beside SASL and the bridge, off with `0`, and refused where nothing reads it.
+    #[test]
+    #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
+    fn given_the_credential_cache_variable_should_set_turn_off_or_refuse_the_cache() {
+        clear_gateway_env();
+        let unset = load_credential_cache(true, true);
+        let unset_without_sasl = load_credential_cache(false, true);
+        let unset_without_bridge = load_credential_cache(true, false);
+        let read = |value: &str, sasl: bool, bridge: bool| {
+            unsafe {
+                std::env::set_var("IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS", value);
+            }
+            load_credential_cache(sasl, bridge)
+        };
+        let off = read("0", true, true);
+        let set = read("90", true, true);
+        let without_sasl = read("90", false, true);
+        let without_bridge = read("90", true, false);
+        let invalid = read("soon", true, true);
+        clear_gateway_env();
+
+        assert_eq!(unset, Ok(Some(DEFAULT_CREDENTIAL_CACHE_LIFETIME)));
+        assert_eq!(unset_without_sasl, Ok(None));
+        assert_eq!(unset_without_bridge, Ok(None));
+        assert_eq!(off, Ok(None));
+        assert_eq!(set, Ok(Some(Duration::from_secs(90))));
+        assert!(without_sasl.is_err(), "{without_sasl:?}");
+        assert!(without_bridge.is_err(), "{without_bridge:?}");
+        assert!(invalid.is_err(), "{invalid:?}");
     }
 
     /// Sequential (not two separate `#[test]` fns), and `#[serial]` (unkeyed - this binary's
@@ -810,6 +1047,12 @@ mod tests {
     /// on its own.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys() {
         unsafe {
             std::env::set_var("IGGY_KAFKA_BIN_ADDR", "127.0.0.1:9093"); // typo: missing D
@@ -914,6 +1157,44 @@ mod tests {
         assert!(not_listed.contains("node 4"), "{not_listed}");
     }
 
+    #[test]
+    #[serial]
+    fn given_brokers_by_client_cidr_when_loading_config_should_accept_a_complete_set_and_refuse_a_partial_one()
+     {
+        let brokers = (
+            "IGGY_KAFKA_BROKERS",
+            "0@gw-0.example.com:9092,1@gw-1.example.com:9092",
+        );
+        let complete = load_with(&[
+            ("IGGY_KAFKA_NODE_ID", "1"),
+            brokers,
+            (
+                "IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR",
+                "10.0.0.0/8@0@10.0.1.10:9092,10.0.0.0/8@1@10.0.1.11:9092",
+            ),
+        ])
+        .expect("a complete set must load");
+        let partial = load_with(&[
+            ("IGGY_KAFKA_NODE_ID", "1"),
+            brokers,
+            (
+                "IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR",
+                "10.0.0.0/8@0@10.0.1.10:9092",
+            ),
+        ])
+        .expect_err("a set without node 1 must not load");
+
+        assert_eq!(
+            complete.brokers_by_client_cidr,
+            parse_brokers_by_client_cidr("10.0.0.0/8@0@10.0.1.10:9092,10.0.0.0/8@1@10.0.1.11:9092")
+                .expect("expected endpoints")
+        );
+        assert!(
+            partial.contains("IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR") && partial.contains("node 1"),
+            "{partial}"
+        );
+    }
+
     /// A bad instance id must fail startup loudly. Silently defaulting to 0 would let two
     /// gateways mint colliding producer ids, which Kafka requires to be unique cluster-wide,
     /// and the message has to name the variable and the offending value or an operator cannot
@@ -937,6 +1218,47 @@ mod tests {
         }
     }
 
+    /// A gateway with nothing set talks to Iggy. It shares its groups through the coordinator log
+    /// only when `IGGY_KAFKA_BROKERS` lists the gateways. Stub mode and a gateway without the log
+    /// are asked for.
+    #[test]
+    #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
+    fn given_no_bridge_or_log_vars_when_loading_config_should_bridge_and_log_only_with_brokers() {
+        let alone = load_with(&[]).expect("defaults load");
+        assert_eq!(
+            alone.coordinator_log,
+            CoordinatorLog::Off,
+            "a gateway alone runs without the log"
+        );
+        let listed = load_with(&[
+            ("IGGY_KAFKA_NODE_ID", "1"),
+            ("IGGY_KAFKA_BROKERS", "1@gw-1:9093,2@gw-2:9093"),
+        ])
+        .expect("a listed gateway loads");
+        assert_eq!(listed.coordinator_log, CoordinatorLog::Preferred);
+
+        let stub = load_with(&[("IGGY_KAFKA_BRIDGE_ENABLED", "false")]).expect("stub mode loads");
+        assert_eq!(stub.coordinator_log, CoordinatorLog::Off);
+        let unlogged = load_with(&[("IGGY_KAFKA_COORDINATOR_LOG", "false")]).expect("no log loads");
+        assert_eq!(unlogged.coordinator_log, CoordinatorLog::Off);
+
+        clear_gateway_env();
+        let unset = bridge_enabled();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_BRIDGE_ENABLED", "no");
+        }
+        let garbage = bridge_enabled();
+        clear_gateway_env();
+        assert_eq!(unset, Ok(true), "the bridge is on by default");
+        assert!(garbage.is_err_and(|error| error.contains("IGGY_KAFKA_BRIDGE_ENABLED")));
+    }
+
     #[test]
     #[serial]
     fn given_no_auto_create_vars_when_loading_config_should_leave_auto_creation_off() {
@@ -946,36 +1268,45 @@ mod tests {
 
     #[test]
     #[serial]
-    fn given_auto_creation_with_a_bridge_when_loading_config_should_read_the_partition_count() {
+    fn given_auto_creation_with_a_bridge_when_loading_config_should_turn_it_on() {
         let config = load_with(&[
             ("IGGY_KAFKA_BRIDGE_ENABLED", "true"),
             ("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", "true"),
-            ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "6"),
         ])
         .expect("a valid auto-creation config loads");
         assert!(config.auto_topic_creation.enabled);
-        assert_eq!(config.auto_topic_creation.partitions, 6);
+    }
+
+    /// The bridge parses the count with its other topic defaults. Without a bridge nothing would
+    /// read it, so it is refused, under either name and with auto topic creation off.
+    #[test]
+    #[serial]
+    fn given_topic_partitions_when_loading_config_should_need_the_bridge_under_either_name() {
+        for name in TOPIC_PARTITIONS_VARS {
+            let config = load_with(&[(name, "48")])
+                .unwrap_or_else(|error| panic!("{name} loads with the bridge: {error}"));
+            assert!(!config.auto_topic_creation.enabled, "{name}");
+
+            let error = load_with(&[("IGGY_KAFKA_BRIDGE_ENABLED", "false"), (name, "48")])
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be refused without the bridge"));
+            assert!(
+                error.contains(&format!("{name} needs IGGY_KAFKA_BRIDGE_ENABLED")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
     #[serial]
     fn given_an_invalid_auto_create_setting_when_loading_config_should_refuse_and_name_it() {
-        let cases: [(&[(&str, &str)], &str); 4] = [
-            (
-                &[("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", "true")],
-                "IGGY_KAFKA_BRIDGE_ENABLED",
-            ),
-            (
-                &[("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "3")],
-                "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
-            ),
+        let cases: [(&[(&str, &str)], &str); 2] = [
             (
                 &[
-                    ("IGGY_KAFKA_BRIDGE_ENABLED", "true"),
+                    ("IGGY_KAFKA_BRIDGE_ENABLED", "false"),
                     ("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", "true"),
-                    ("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS", "1001"),
                 ],
-                "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
+                "IGGY_KAFKA_BRIDGE_ENABLED",
             ),
             (
                 &[("IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED", "yes")],
@@ -1017,6 +1348,52 @@ mod tests {
         );
     }
 
+    /// The caps `load_limits` sets, in the order of its variables.
+    fn caps(config: &super::GatewayConfig) -> [usize; 6] {
+        [
+            config.group.max_groups,
+            config.group.max_members_per_group,
+            config.group.max_total_members,
+            config.group.max_member_blob_bytes,
+            config.group.max_group_roster_bytes,
+            config.max_topics_per_admin_request,
+        ]
+    }
+
+    const LIMIT_VARS: [&str; 6] = [
+        "IGGY_KAFKA_MAX_GROUPS",
+        "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+        "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+        "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+        "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+        "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+    ];
+
+    /// The README documents these defaults, so a change to one fails here first.
+    #[test]
+    #[serial]
+    fn given_limit_vars_when_loading_config_should_set_each_cap() {
+        let defaults = load_with(&[]).expect("defaults load");
+        let raised = load_with(&[
+            ("IGGY_KAFKA_MAX_GROUPS", "5000"),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", "2000"),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", "50000"),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", "1048576"),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", "16777216"),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", "4096"),
+        ])
+        .expect("raised caps load");
+
+        assert_eq!(
+            caps(&defaults),
+            [1000, 1000, 10_000, 64 * 1024, 4 * 1024 * 1024, 100]
+        );
+        assert_eq!(
+            caps(&raised),
+            [5000, 2000, 50_000, 1024 * 1024, 16 * 1024 * 1024, 4096]
+        );
+    }
+
     #[test]
     #[serial]
     fn given_an_invalid_offsets_retention_when_loading_config_should_refuse_and_name_it() {
@@ -1045,9 +1422,83 @@ mod tests {
         }
     }
 
+    /// `0` must load: Kafka allows `group.initial.rebalance.delay.ms=0`, and the shared
+    /// `parse_positive` would refuse it.
+    #[test]
+    #[serial]
+    fn given_an_initial_rebalance_delay_when_loading_config_should_accept_zero_and_millis() {
+        let zero = load_with(&[("IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")])
+            .expect("delay 0 must load");
+        let short = load_with(&[("IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "300")])
+            .expect("delay 300 must load");
+        let unset = load_with(&[]).expect("no delay var must load");
+
+        assert_eq!(zero.group.initial_rebalance_delay, Duration::ZERO);
+        assert_eq!(
+            short.group.initial_rebalance_delay,
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            unset.group.initial_rebalance_delay,
+            Duration::from_secs(3),
+            "the default stays Kafka's 3 s"
+        );
+    }
+
+    /// The variable is in milliseconds, so a unit suffix, a fraction or a negative delay must
+    /// fail startup naming the variable and the value, like the other `IGGY_KAFKA_*` variables.
+    #[test]
+    #[serial]
+    fn given_an_invalid_initial_rebalance_delay_when_loading_config_should_refuse_and_name_it() {
+        for raw in ["soon", "3s", "0.5", "-1", ""] {
+            let error = load_with(&[("IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", raw)])
+                .err()
+                .unwrap_or_else(|| panic!("delay `{raw}` must be refused"));
+            assert!(
+                error.contains("IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS"),
+                "`{raw}` rejection must name the variable, got: {error}"
+            );
+            assert!(
+                error.contains(raw),
+                "`{raw}` rejection must quote the offending value, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn given_an_invalid_limit_when_loading_config_should_refuse_and_name_it() {
+        for var in LIMIT_VARS {
+            for raw in ["0", "-1", "64KiB", ""] {
+                let error = load_with(&[(var, raw)])
+                    .err()
+                    .unwrap_or_else(|| panic!("{var}=`{raw}` must be refused"));
+                assert!(error.contains(var), "{var}=`{raw}`: {error}");
+            }
+        }
+
+        // The bounds guard refuses a request with more than 4096 array elements, and the SyncGroup
+        // of a group leader holds one assignment per member.
+        for var in [
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+        ] {
+            let at_bound = load_with(&[(var, "4096")]).expect("the largest cap loads");
+            assert!(caps(&at_bound).contains(&4096), "{var}");
+            let error = load_with(&[(var, "4097")]).expect_err("one more is refused");
+            assert!(error.contains(var) && error.contains("4096"), "{error}");
+        }
+    }
+
     /// `#[serial]` for the same reason as the test above: it mutates process-wide env state.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_iggy_tls_with_nothing_dialing_iggy_should_refuse_to_start() {
         unsafe {
             std::env::set_var("IGGY_KAFKA_IGGY_TLS_ENABLED", "true");
@@ -1287,6 +1738,39 @@ mod tests {
             Some("alice")
         );
         assert!(complete.maps_certificate_identities());
+    }
+
+    /// `#[serial]` and `# Safety` as on
+    /// `reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys` above.
+    #[test]
+    #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
+    fn given_an_http_address_should_parse_it_and_refuse_a_host_name() {
+        clear_gateway_env();
+        let unset = load_http_addr();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_HTTP_ADDR", "0.0.0.0:9096");
+        }
+        let wildcard = load_http_addr();
+        let accepted = load_config().map(|_| ());
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_HTTP_ADDR", "localhost:9096");
+        }
+        let host_name = load_http_addr();
+        clear_gateway_env();
+
+        assert_eq!(unset, Ok(None), "no variable, no endpoint");
+        assert_eq!(wildcard, Ok(Some("0.0.0.0:9096".parse().unwrap())));
+        assert_eq!(accepted, Ok(()), "a known variable");
+        assert!(
+            host_name.unwrap_err().contains("IGGY_KAFKA_HTTP_ADDR"),
+            "the endpoint binds the address, so a host name is refused"
+        );
     }
 
     #[test]

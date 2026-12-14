@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-ARG RUST_VERSION=1.99.1
+ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.23
 
 FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
@@ -100,11 +100,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
     ./scripts/ci/third-party-licenses.sh --generate --manifest core/ai/mcp/Cargo.toml --output /app/LICENSE-binary
 
 #
+# CA bundle. The bundle is plain PEM, so it is built for the build platform:
+# a RUN in the runtime stage would need emulation to cross-build arm64.
+#
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS ca-certificates
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+#
 # Final runtime - Debian trixie Slim
 #
 FROM debian:trixie-slim AS runtime
 WORKDIR /app
 
+COPY --from=ca-certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /app/iggy-mcp /usr/local/bin/iggy-mcp
 COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-mcp/LICENSE-binary
 COPY LICENSE NOTICE /usr/share/doc/iggy-mcp/

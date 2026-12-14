@@ -30,9 +30,13 @@ use bytes::{BufMut, BytesMut};
 /// A length of 0 means the field is absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginUserRequest {
+    /// User name, 1 to 255 bytes.
     pub username: WireName,
+    /// Password, at most 255 bytes.
     pub password: String,
+    /// Client version text, `None` when its length is 0.
     pub version: Option<String>,
+    /// Client context text, `None` when its length is 0.
     pub context: Option<String>,
 }
 
@@ -53,12 +57,18 @@ impl WireEncode for LoginUserRequest {
             u8::try_from(self.password.len()).is_ok(),
             "password exceeds u8 length prefix; callers must validate before encoding"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a password within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(self.password.len() as u8);
         buf.put_slice(self.password.as_bytes());
         match &self.version {
             Some(v) => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a client version is a short version text, far below `u32::MAX` bytes"
+                )]
                 buf.put_u32_le(v.len() as u32);
                 buf.put_slice(v.as_bytes());
             }
@@ -68,7 +78,10 @@ impl WireEncode for LoginUserRequest {
         }
         match &self.context {
             Some(c) => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a client context is a short client description, far below `u32::MAX` bytes"
+                )]
                 buf.put_u32_le(c.len() as u32);
                 buf.put_slice(c.as_bytes());
             }

@@ -15,10 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-/// Writes each name in `names`, sorted and deduplicated, to the provided writer. One
-/// call, one error policy. A closed writer (e.g. `iggy-server --list-config-env-vars | head -1`)
-/// is expected, not a failure: on `BrokenPipe` this stops writing and returns `Ok(())`. Any
-/// other I/O error is real and is propagated so the caller exits non-zero.
+/// Writes each name in `names`, sorted and deduplicated, to the provided
+/// writer.
+///
+/// One call, one error policy. A closed writer (e.g. `iggy-server
+/// --list-config-env-vars | head -1`) is expected, not a failure: on
+/// `BrokenPipe` this stops writing and returns `Ok(())`. Any other I/O error is
+/// real and is propagated so the caller exits non-zero.
+///
+/// # Errors
+/// Returns the error of a failed write, except [`std::io::ErrorKind::BrokenPipe`].
 pub fn print_env_var_names<I, S, W>(names: I, writer: &mut W) -> std::io::Result<()>
 where
     I: IntoIterator<Item = S>,
@@ -41,7 +47,10 @@ where
     Ok(())
 }
 
+/// Env var with the path of the `iggy-mcp` config file.
 pub const MCP_CONFIG_PATH_ENV: &str = "IGGY_MCP_CONFIG_PATH";
+/// Env var with the path of a `.env` file that `iggy-mcp` loads into its
+/// environment at start.
 pub const MCP_ENV_PATH_ENV: &str = "IGGY_MCP_ENV_PATH";
 /// Env vars `iggy-mcp --list-config-env-vars` advertises beyond the derived
 /// `McpServerConfig` templates.
@@ -54,7 +63,10 @@ pub const MCP_RUNTIME_ENV_VARS: &[&str] = &[
 // The connectors runtime in apache/iggy-connectors uses the connector
 // constants below through a git dependency on this crate, so they must stay
 // exported.
+/// Env var with the path of the connectors runtime config file.
 pub const CONNECTORS_CONFIG_PATH_ENV: &str = "IGGY_CONNECTORS_CONFIG_PATH";
+/// Env var with the path of the `.env` file of the connectors runtime, the
+/// counterpart of [`MCP_ENV_PATH_ENV`].
 pub const CONNECTORS_ENV_PATH_ENV: &str = "IGGY_CONNECTORS_ENV_PATH";
 /// Env vars `iggy-connectors --list-config-env-vars` advertises beyond the
 /// derived `ConnectorsRuntimeConfig` templates.

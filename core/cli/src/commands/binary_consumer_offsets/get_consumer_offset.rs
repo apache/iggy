@@ -24,6 +24,7 @@ use iggy_common::Client;
 use iggy_common::{Consumer, ConsumerKind, Identifier};
 use tracing::{Level, event};
 
+/// Prints the stored offset of a consumer in one partition.
 pub struct GetConsumerOffsetCmd {
     consumer: Consumer,
     stream_id: Identifier,
@@ -32,7 +33,10 @@ pub struct GetConsumerOffsetCmd {
 }
 
 impl GetConsumerOffsetCmd {
-    pub fn new(
+    /// Creates the command for the consumer `consumer_id` of `kind`, in
+    /// partition `partition_id` of topic `topic_id` in stream `stream_id`.
+    #[must_use]
+    pub const fn new(
         consumer_id: Identifier,
         stream_id: Identifier,
         topic_id: Identifier,
@@ -50,6 +54,8 @@ impl GetConsumerOffsetCmd {
         }
     }
 
+    /// Names the consumer for messages, for example `consumer with ID: 1`.
+    #[must_use]
     pub fn get_consumer_info(&self) -> String {
         consumer_info(&self.consumer)
     }
@@ -75,33 +81,33 @@ impl CliCommand for GetConsumerOffsetCmd {
             )
         })?;
 
-        if consumer_offset.is_none() {
+        let Some(consumer_offset) = consumer_offset else {
             event!(target: PRINT_TARGET, Level::INFO, "Consumer offset for {} for stream with ID: {} and topic with ID: {} and partition with ID: {} was not found", self.get_consumer_info(), self.stream_id, self.topic_id, self.partition_id);
             return Ok(());
-        }
+        };
 
-        let consumer_offset = consumer_offset.unwrap();
         let mut table = Table::new();
 
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec![
-            "Consumer ID",
-            format!("{}", self.consumer.id).as_str(),
-        ]);
-        table.add_row(vec!["Stream ID", format!("{}", self.stream_id).as_str()]);
-        table.add_row(vec!["Topic ID", format!("{}", self.topic_id).as_str()]);
-        table.add_row(vec![
-            "Partition ID",
-            format!("{}", consumer_offset.partition_id).as_str(),
-        ]);
-        table.add_row(vec![
-            "Current offset",
-            format!("{}", consumer_offset.current_offset).as_str(),
-        ]);
-        table.add_row(vec![
-            "Stored offset",
-            format!("{}", consumer_offset.stored_offset).as_str(),
-        ]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec![
+                "Consumer ID",
+                format!("{}", self.consumer.id).as_str(),
+            ])
+            .add_row(vec!["Stream ID", format!("{}", self.stream_id).as_str()])
+            .add_row(vec!["Topic ID", format!("{}", self.topic_id).as_str()])
+            .add_row(vec![
+                "Partition ID",
+                format!("{}", consumer_offset.partition_id).as_str(),
+            ])
+            .add_row(vec![
+                "Current offset",
+                format!("{}", consumer_offset.current_offset).as_str(),
+            ])
+            .add_row(vec![
+                "Stored offset",
+                format!("{}", consumer_offset.stored_offset).as_str(),
+            ]);
 
         event!(target: PRINT_TARGET, Level::INFO, "{table}");
 

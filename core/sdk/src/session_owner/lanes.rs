@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{Instant, timeout_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum LaneKey {
+pub enum LaneKey {
     Metadata,
     /// The incarnation names one history of the partition for every spelling
     /// of its stream and topic.
@@ -69,6 +69,10 @@ impl LaneKey {
     /// incarnation that its context carries. Reads, Register and Logout take
     /// no mutation lane by code alone. The driver selects the progress lane
     /// for offset operations and polls from their decoded arguments.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "every `Operation` of the protocol that is neither named here nor a partition write is a metadata write"
+    )]
     pub(crate) fn of(code: u32, context: &PartitionContext, partition_id: u32) -> Option<Self> {
         match operation_for_code(code) {
             Operation::NonReplicated | Operation::Register | Operation::Logout => None,
@@ -92,7 +96,9 @@ impl LaneKey {
                 })
                 .and_then(|lane| lane.retained.as_ref())
                 .filter(|retained| retained.changes_progress()),
-            _ => lanes.get(self).and_then(|lane| lane.retained.as_ref()),
+            Self::Metadata | Self::Partition { .. } => {
+                lanes.get(self).and_then(|lane| lane.retained.as_ref())
+            }
         };
         retained.map(RetainedOperation::op)
     }
@@ -110,7 +116,7 @@ pub(super) struct ProvedOutcomes {
 
 impl ProvedOutcomes {
     /// Keeps the outcomes of the last `limit` proved replays.
-    pub(super) fn new(limit: NonZeroUsize) -> Self {
+    pub(super) const fn new(limit: NonZeroUsize) -> Self {
         Self {
             limit,
             outcomes: VecDeque::new(),
@@ -119,7 +125,7 @@ impl ProvedOutcomes {
 
     fn record(&mut self, op: u64, outcome: Result<(), IggyError>) {
         if self.outcomes.len() == self.limit.get() {
-            self.outcomes.pop_front();
+            let _: Option<(u64, Result<(), IggyError>)> = self.outcomes.pop_front();
         }
         self.outcomes.push_back((op, outcome));
     }
@@ -149,7 +155,7 @@ struct FetchBlock {
 /// that the server sends for its cancel proves the outcome. It works before and after the call
 /// drops its ticket.
 #[derive(Debug)]
-pub(crate) struct FetchSettlement {
+pub struct FetchSettlement {
     owner: Arc<SessionOwner>,
     block: Arc<FetchBlock>,
 }
@@ -161,10 +167,10 @@ impl FetchSettlement {
         if self.block.settled.set(uncertain).is_err() {
             return;
         }
-        let uncertain = self.block.settled.get().map_or(&[][..], Vec::as_slice);
+        let settled = self.block.settled.get().map_or(&[][..], Vec::as_slice);
         lanes.retain(|key, lane| {
             if let LaneKey::Progress { partition_id, .. } = key
-                && !uncertain.contains(partition_id)
+                && !settled.contains(partition_id)
                 && lane
                     .fetch_block
                     .as_ref()
@@ -187,7 +193,7 @@ impl Lane {
 
 /// A frozen mutation. Every attempt and every replay sends the same frame.
 #[derive(Debug, Clone)]
-pub(crate) struct RetainedOperation {
+pub struct RetainedOperation {
     pub(crate) code: u32,
     pub(crate) frame: Frame,
     /// The partition of a partition write, `None` for any other request. A
@@ -197,11 +203,11 @@ pub(crate) struct RetainedOperation {
 }
 
 impl RetainedOperation {
-    pub(crate) fn op(&self) -> u64 {
+    pub(crate) const fn op(&self) -> u64 {
         self.frame.header.request
     }
 
-    fn changes_progress(&self) -> bool {
+    const fn changes_progress(&self) -> bool {
         matches!(
             self.code,
             STORE_CONSUMER_OFFSET_CODE | DELETE_CONSUMER_OFFSET_CODE
@@ -215,14 +221,14 @@ impl RetainedOperation {
 /// nonreplayable progress blocks before opening its gates. Other progress polls
 /// retain nothing.
 #[derive(Debug)]
-pub(crate) struct LaneTicket {
+pub struct LaneTicket {
     owner: Arc<SessionOwner>,
     /// `None` for a call that takes no lane.
     key: Option<LaneKey>,
     guard: Option<OwnedMutexGuard<()>>,
     /// The progress gates that the call holds besides its own lane. Offset
     /// mutations keep theirs even if abandoned during their replay.
-    progress: Vec<LaneTicket>,
+    progress: Vec<Self>,
     operation: Option<RetainedOperation>,
     reservation: Option<Arc<Reservation>>,
     fetch_reservation: Option<Arc<Reservation>>,
@@ -302,15 +308,16 @@ impl SessionOwner {
                 incarnation,
                 partition_id,
             };
-            let progress =
-                self.enter_lane(Some(key), deadline)
-                    .await
-                    .map_err(|error| match error {
-                        IggyError::LaneBlocked(op) => {
-                            IggyError::PartitionLaneBlocked(partition_id, op)
-                        }
-                        error => error,
-                    })?;
+            let progress = self
+                .enter_lane(Some(key), deadline)
+                .await
+                .map_err(|error| {
+                    if let IggyError::LaneBlocked(op) = error {
+                        IggyError::PartitionLaneBlocked(partition_id, op)
+                    } else {
+                        error
+                    }
+                })?;
             ticket.progress.push(progress);
         }
         Ok(ticket)
@@ -364,6 +371,14 @@ impl SessionOwner {
     /// Takes the lane of the retained operation `op` for a replay. The lane
     /// keeps `op` retained, so new calls still fail with `LaneBlocked` until
     /// the replay completes it.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lane is found and its ticket counted under one lock"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and each one not named here passes through"
+    )]
     pub(crate) async fn resume(
         self: &Arc<Self>,
         op: u64,
@@ -395,7 +410,7 @@ impl SessionOwner {
                         partition_id,
                     })
                 }
-                _ => None,
+                LaneKey::Metadata | LaneKey::Partition { .. } | LaneKey::Progress { .. } => None,
             };
             lane.tickets += 1;
             (
@@ -441,6 +456,10 @@ impl SessionOwner {
 
     /// Frees the lane of the retained operation `op`. Its outcome stays
     /// unknown.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the operation leaves its lane and the lane leaves the map under one lock"
+    )]
     pub(crate) fn abandon(&self, op: u64) -> Result<(), IggyError> {
         let mut lanes = self.lanes();
         let mut abandoned_fetch = false;
@@ -465,7 +484,7 @@ impl SessionOwner {
             retained.reservation.release_operation();
         }
         if lane.tickets == 0 {
-            lanes.remove(&key);
+            let _: Option<Lane> = lanes.remove(&key);
         }
         Ok(())
     }
@@ -503,7 +522,7 @@ fn fetch_blocked(lanes: &Lanes, key: LaneKey) -> Option<IggyError> {
 }
 
 impl LaneTicket {
-    fn new(owner: Arc<SessionOwner>, key: Option<LaneKey>, resumed: bool) -> Self {
+    const fn new(owner: Arc<SessionOwner>, key: Option<LaneKey>, resumed: bool) -> Self {
         Self {
             owner,
             key,
@@ -632,10 +651,10 @@ impl LaneTicket {
             None => body,
         };
         let frame = Frame { header, body };
-        if let Some(reservation) = &self.fetch_reservation {
+        if let Some(fetch_reservation) = &self.fetch_reservation {
             self.fetch_block = Some(Arc::new(FetchBlock {
                 operation_id: frame.header.request,
-                _reservation: Arc::clone(reservation),
+                _reservation: Arc::clone(fetch_reservation),
                 settled: OnceLock::new(),
             }));
         }
@@ -658,12 +677,12 @@ impl LaneTicket {
         Ok(epoch.fence == self.fence)
     }
 
-    pub(crate) fn fence(&self) -> u64 {
+    pub(crate) const fn fence(&self) -> u64 {
         self.fence
     }
 
     /// The flag that a link sets when the frame leaves the client.
-    pub(crate) fn sent_flag(&mut self) -> &mut bool {
+    pub(crate) const fn sent_flag(&mut self) -> &mut bool {
         &mut self.sent
     }
 
@@ -754,7 +773,7 @@ impl Drop for LaneTicket {
             retained = op.is_some_and(|op| lane.holds(op));
             lane.tickets = lane.tickets.saturating_sub(1);
             if lane.tickets == 0 && lane.retained.is_none() && lane.fetch_block.is_none() {
-                lanes.remove(&key);
+                let _: Option<Lane> = lanes.remove(&key);
             }
         }
         drop(lanes);
@@ -763,11 +782,17 @@ impl Drop for LaneTicket {
         }
         // The gate opens only after the slot holds the retained operation, so
         // the next call in the lane sees it.
-        self.guard.take();
+        drop(self.guard.take());
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::codes::{

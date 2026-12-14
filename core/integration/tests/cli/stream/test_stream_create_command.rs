@@ -17,12 +17,13 @@
 
 use crate::cli::common::{
     CLAP_INDENT, IggyCmdCommand, IggyCmdTest, IggyCmdTestCase, TestHelpCmd, USAGE_PREFIX,
+    printed_id,
 };
 use assert_cmd::assert::Assert;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use iggy::prelude::{Client, StreamEncryptionKey, StreamEncryptionSource};
+use iggy::prelude::{Client, StreamCreateOptions, StreamEncryptionKey, StreamEncryptionSource};
 use iggy_common::ServerKeyContext;
 use integration::harness::{EncryptionConfig, TestServerConfig};
 use predicates::prelude::PredicateBooleanExt;
@@ -30,6 +31,7 @@ use predicates::str::{contains, diff, starts_with};
 use serial_test::parallel;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tempfile::TempDir;
 
 pub(super) const SERVER_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
@@ -38,14 +40,20 @@ const STREAM_KEY_ENV: &str = "IGGY_STREAM_ENCRYPTION_KEY";
 struct TestStreamCreateCmd {
     stream_id: Option<u32>,
     stream_name: String,
+    printed_id: OnceLock<u32>,
 }
 
 impl TestStreamCreateCmd {
-    fn new(stream_id: Option<u32>, name: String) -> Self {
+    const fn new(stream_id: Option<u32>, name: String) -> Self {
         Self {
             stream_id,
             stream_name: name,
+            printed_id: OnceLock::new(),
         }
+    }
+
+    fn neighbor_name(&self) -> String {
+        format!("{}-neighbor", self.stream_name)
     }
 
     fn to_args(&self) -> Vec<String> {
@@ -64,7 +72,13 @@ impl TestStreamCreateCmd {
 
 #[async_trait]
 impl IggyCmdTestCase for TestStreamCreateCmd {
-    async fn prepare_server_state(&mut self, _client: &dyn Client) {}
+    // A stream that already exists takes ID 0, so the new stream gets a nonzero ID.
+    async fn prepare_server_state(&mut self, client: &dyn Client) {
+        client
+            .create_stream(&self.neighbor_name(), &StreamCreateOptions::default())
+            .await
+            .expect("create neighbor stream");
+    }
 
     fn get_command(&self) -> IggyCmdCommand {
         IggyCmdCommand::new()
@@ -75,11 +89,15 @@ impl IggyCmdTestCase for TestStreamCreateCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = "ID auto incremented";
+        let name = &self.stream_name;
+        let id = printed_id(
+            &command_state,
+            &format!("Stream with name: {name} and ID: "),
+        );
+        self.printed_id.set(id).expect("verify_command runs once");
 
         let message = format!(
-            "Executing create stream with name: {} and {}\nStream with name: {} and {} created\n",
-            self.stream_name, stream_id, self.stream_name, stream_id
+            "Executing create stream with name: {name}\nStream with name: {name} and ID: {id} created\n"
         );
 
         command_state.success().stdout(diff(message));
@@ -92,11 +110,16 @@ impl IggyCmdTestCase for TestStreamCreateCmd {
         assert!(stream.is_ok());
         let stream = stream.unwrap().expect("Stream not found");
         assert_eq!(stream.name, self.stream_name);
+        assert_eq!(self.printed_id.get().copied(), Some(stream.id));
 
         let delete = client
             .delete_stream(&self.stream_name.clone().try_into().unwrap())
             .await;
         assert!(delete.is_ok());
+        client
+            .delete_stream(&self.neighbor_name().try_into().unwrap())
+            .await
+            .expect("delete neighbor stream");
     }
 }
 
@@ -134,12 +157,13 @@ impl TestStreamCreateWithKeyCmd {
 
     /// Only the file supplies a key, the environment never does.
     fn expected_key(&self) -> ExpectedKey {
-        match &self.file_key {
-            Some(text) => text
-                .parse()
-                .map_or(ExpectedKey::Refused, ExpectedKey::Stream),
-            None => ExpectedKey::Generated,
-        }
+        self.file_key.as_ref().map_or_else(
+            || ExpectedKey::Generated,
+            |text| {
+                text.parse()
+                    .map_or(ExpectedKey::Refused, ExpectedKey::Stream)
+            },
+        )
     }
 
     fn secrets(&self) -> Vec<String> {
@@ -171,24 +195,31 @@ impl IggyCmdTestCase for TestStreamCreateWithKeyCmd {
 
     fn verify_command(&self, command_state: Assert) {
         let name = &self.stream_name;
-        let created = format!(
-            "Executing create stream with name: {name} and ID auto incremented\n\
-             Stream with name: {name} and ID auto incremented created\n"
-        );
+        let id_prefix = format!("Stream with name: {name} and ID: ");
+        let created = |id| {
+            format!(
+                "Executing create stream with name: {name}\n\
+                 Stream with name: {name} and ID: {id} created\n"
+            )
+        };
         let mut command_state = match self.expected_key() {
             ExpectedKey::Stream(key) => {
                 let kek_fingerprint = ServerKeyContext::from_config(SERVER_KEY, &[], true)
                     .expect("server key")
                     .kek_fingerprint()
                     .expect("KEK fingerprint");
+                let created = created(printed_id(&command_state, &id_prefix));
                 command_state.success().stdout(diff(format!(
                     "{created}Stream encryption key source: stream, fingerprint: {}, KEK fingerprints: {kek_fingerprint}\n",
                     key.fingerprint()
                 )))
             }
-            ExpectedKey::Generated => command_state.success().stdout(starts_with(format!(
-                "{created}Stream encryption key source: server, fingerprint: "
-            ))),
+            ExpectedKey::Generated => {
+                let created = created(printed_id(&command_state, &id_prefix));
+                command_state.success().stdout(starts_with(format!(
+                    "{created}Stream encryption key source: server, fingerprint: "
+                )))
+            }
             ExpectedKey::Refused => command_state.failure().stderr(contains(
                 "Stream encryption key must be standard base64 of exactly 32 bytes",
             )),
@@ -287,18 +318,23 @@ pub async fn should_be_successful() {
     iggy_cmd_test
         .execute_test(TestStreamCreateCmd::new(None, String::from("prod")))
         .await;
+
+    // The legacy -s flag is ignored, so the output shows the ID from the server.
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestStreamCreateCmd::new(Some(7), String::from("legacy")))
+        .await;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "create", "--help"],
-            format!(
-                r#"Create stream with given name
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "create", "--help"],
+        format!(
+            r#"Create stream with given name
 
 The server assigns the stream ID. The legacy --stream-id flag is ignored.
 
@@ -329,21 +365,19 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "create", "-h"],
-            format!(
-                r#"Create stream with given name
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "create", "-h"],
+        format!(
+            r"Create stream with given name
 
 {USAGE_PREFIX} stream create [OPTIONS] <NAME>
 
@@ -354,10 +388,9 @@ Options:
   -s, --stream-id <STREAM_ID>   Legacy stream ID flag (ignored)
       --stream-key-file <PATH>  File holding the stream's own at-rest encryption key
   -h, --help                    Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 pub(super) fn encrypted_server() -> TestServerConfig {

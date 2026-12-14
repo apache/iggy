@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends three messages with `IggyStreamProducer` and the default config. Run
+//! `stream-consumer` to read them.
+
 use iggy::prelude::*;
 use std::str::FromStr;
 
@@ -28,13 +31,13 @@ async fn main() -> Result<(), IggyError> {
     let (client, producer) = IggyStreamProducer::with_client_from_url(IGGY_URL, &config).await?;
 
     println!("Send 3 test messages...");
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hello World")?)
         .await?;
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hola Iggy")?)
         .await?;
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hi Apache")?)
         .await?;
 

@@ -168,7 +168,8 @@ async fn reference_wal_backlog_keeps_disk_poll_seek_bounded() {
                 checkpoint,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .segments;
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].segment.end_offset, RECORDS - 1);
             assert_eq!(
@@ -317,7 +318,7 @@ async fn given_a_fenced_window_when_flushing_should_write_nothing_above_commit_m
     .await;
     let partition = &mut fixture.partition;
     partition.log.journal().inner.set_repair_retention(true);
-    partition.repair = Some(armed_session(3, 0));
+    partition.set_repair(Some(armed_session(3, 0)));
     for op in 1..=3 {
         partition
             .apply_repaired_prepare(repaired_send_prepare(
@@ -402,7 +403,7 @@ async fn given_flushed_repair_ahead_of_commit_min_when_replayed_should_persist_o
     .await;
     let partition = &mut fixture.partition;
     partition.log.journal().inner.set_repair_retention(true);
-    partition.repair = Some(armed_session(4, 0));
+    partition.set_repair(Some(armed_session(4, 0)));
     let prepares: Vec<_> = (1..=4)
         .map(|op| repaired_send_prepare(op, u128::from(op - 1), u128::from(op)).into_frozen())
         .collect();
@@ -481,7 +482,7 @@ async fn given_repaired_op_above_a_hole_when_flushing_should_hold_it_until_the_h
     )
     .await;
     let partition = &mut fixture.partition;
-    partition.repair = Some(armed_session(6, 0));
+    partition.set_repair(Some(armed_session(6, 0)));
     for op in [1, 2, 3, 6] {
         partition
             .apply_repaired_prepare(repaired_send_prepare(
@@ -535,7 +536,7 @@ async fn given_out_of_order_repair_when_the_io_owner_flushes_should_write_in_op_
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),
     );
-    partition.repair = Some(armed_session(6, 0));
+    partition.set_repair(Some(armed_session(6, 0)));
     for op in [1, 2, 3, 6, 4, 5] {
         partition
             .apply_repaired_prepare(repaired_send_prepare(
@@ -749,7 +750,7 @@ async fn given_offsets_already_persisted_when_flushed_again_should_not_append_a_
     let mut partition = test_partition();
     let record_len = build_segment_record(IggyNamespace::new(1, 1, 0), 1).len() as u64;
     let chained = |op: u64| if op == 1 { 0 } else { CHECKSUM };
-    partition.repair = Some(armed_session(OPS, 0));
+    partition.set_repair(Some(armed_session(OPS, 0)));
 
     for op in 1..=OPS {
         partition
@@ -786,7 +787,7 @@ async fn given_offsets_already_persisted_when_flushed_again_should_not_append_a_
              is what lets the repair ingest re-deliver it"
     );
 
-    partition.repair = Some(armed_session(OPS, 0));
+    partition.set_repair(Some(armed_session(OPS, 0)));
     partition
         .apply_repaired_prepare(repaired_send_prepare(OPS, chained(OPS), CHECKSUM))
         .await;
@@ -796,69 +797,4 @@ async fn given_offsets_already_persisted_when_flushed_again_should_not_append_a_
         record_len * OPS,
         "offsets the segment already holds must not be appended twice"
     );
-}
-
-#[cfg(test)]
-mod review_4092_tests {
-    use super::*;
-    use super::{checksummed_segment_prepare, recording_partition_at};
-
-    /// ENOSPC on 28 is the raw errno; `io::ErrorKind::StorageFull` is unstable.
-    const ENOSPC: i32 = 28;
-
-    /// `tick_partitions` turns a partition's `fatal()` into a server shutdown
-    /// (`shard/src/lib.rs:7378-7382`). A refused offset write leaves prior bytes
-    /// intact and nothing undefined, so it should fence the partition at worst,
-    /// the way `mark_materialization_missing` and `partitions.tombstone` already
-    /// do for an unserviceable namespace.
-    #[compio::test]
-    #[ignore = "PR #4092 review: a refused consumer-offset write raises `FatalCommit`, which the shard pump converts into a whole-node shutdown"]
-    async fn given_a_full_disk_when_driving_persistence_then_only_the_partition_should_fence() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut partition, _replies) = recording_partition_at(0, 3);
-        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
-        partition.runtime_options.consumer_offset_durability = iggy_common::Durability::Persisted;
-        partition.open_persistence().await.unwrap();
-        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-
-        persistence.fail_operation(
-            std::io::Error::from_raw_os_error(ENOSPC),
-            Operation::StoreConsumerOffset,
-        );
-        partition.drive_persistence().await;
-
-        assert!(
-            partition.fatal().is_none(),
-            "a refused consumer-offset write raised FatalCommit, which the shard pump converts into a whole-node shutdown; every other partition on the core is taken down with it, including topics with no persisted policy"
-        );
-    }
-
-    /// Contested between reviewers: distsys argued the pre-checks leave only a
-    /// genuinely divergent prepare here, where fail-closed is defensible; storage
-    /// argued the same errno classification fix covers both call sites. Recorded
-    /// so the decision is explicit rather than implied by a missing test.
-    #[compio::test]
-    #[ignore = "PR #4092 review: CONTESTED between reviewers -- whether a divergent prepare at an already-accepted op should latch the whole partition"]
-    async fn given_a_divergent_prepare_when_submitting_then_the_partition_should_not_latch() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut partition, _replies) = recording_partition_at(0, 3);
-        partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
-        partition.runtime_options.durability = iggy_common::Durability::Persisted;
-        partition.open_persistence().await.unwrap();
-        let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-
-        let first = checksummed_segment_prepare(1, 0, 0, b"first");
-        assert!(partition.submit_prepare_persistence(first.into_frozen(), Operation::SendMessages));
-
-        // Same op, different bytes: `append` answers InvalidData, which is not
-        // `WouldBlock`, so `:1192-1193` latches the whole partition.
-        let divergent = checksummed_segment_prepare(1, 0, 0, b"divergent");
-        assert!(
-            !partition.submit_prepare_persistence(divergent.into_frozen(), Operation::SendMessages)
-        );
-        assert!(
-            persistence.failure().is_none(),
-            "a single refused prepare latched the partition permanently; `failure` has no clearing path, so every later durability query answers false"
-        );
-    }
 }

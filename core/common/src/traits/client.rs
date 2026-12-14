@@ -26,9 +26,11 @@ use std::fmt::Debug;
 use std::time::Instant;
 
 /// The client trait which is the main interface to the Iggy server.
+///
 /// It consists of multiple modules, each of which is responsible for a specific set of commands.
 /// Server operations require authentication, except ping and the login flows.
 #[async_trait]
+#[whichever::dispatchable]
 pub trait Client:
     ClusterClient
     + SystemClient

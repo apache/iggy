@@ -36,7 +36,9 @@ pub const CODEC_MAX_VERSION: i16 = 4;
 /// The broker that an `ApiVersions` v5 request names (KIP-1242).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntendedBroker {
+    /// The id of the cluster the client meant to reach.
     pub cluster_id: String,
+    /// The id of the broker the client meant to reach, never `-1`.
     pub node_id: i32,
 }
 
@@ -52,7 +54,7 @@ pub struct IntendedBroker {
 /// `ApiVersionsRequest.isValid` refuses in Kafka 4.4.
 pub fn decode_request(version: i16, body: Bytes) -> Result<Option<IntendedBroker>> {
     if version <= CODEC_MAX_VERSION {
-        decode_guarded::<ApiVersionsRequest>(version, body, validate_api_versions_shape)?;
+        let _: ApiVersionsRequest = decode_guarded(version, body, validate_api_versions_shape)?;
         return Ok(None);
     }
     let request = decode_guarded::<RequestV5>(version, body, validate_api_versions_shape)?;
@@ -102,18 +104,18 @@ fn compact_string<B: ByteBuf>(buf: &mut B) -> anyhow::Result<Option<String>> {
     Ok(Some(String::from_utf8(bytes.to_vec())?))
 }
 
-fn skip_tagged_fields<B: ByteBuf>(buf: &mut B) -> anyhow::Result<()> {
+pub(crate) fn skip_tagged_fields<B: ByteBuf>(buf: &mut B) -> anyhow::Result<()> {
     for _ in 0..unsigned_varint(buf)? {
         let _tag = unsigned_varint(buf)?;
         let size = unsigned_varint(buf)?;
-        buf.try_get_bytes(usize::try_from(size)?)?;
+        let _: Bytes = buf.try_get_bytes(usize::try_from(size)?)?;
     }
     Ok(())
 }
 
 /// The varint reader of `kafka-protocol`: at most 5 bytes, in `u32`. The bounds guard reads a
 /// varint the same way, so its walk and this one stop at the same byte.
-fn unsigned_varint<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
+pub(crate) fn unsigned_varint<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
     let mut value = 0_u32;
     for shift in [0, 7, 14, 21, 28] {
         let byte = buf.try_get_u8()?;

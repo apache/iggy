@@ -52,19 +52,38 @@ use tracing_subscriber::{
 const IGGY_LOG_FILE_PREFIX: &str = "iggy-server.log";
 const ONE_HUNDRED_THOUSAND: u64 = 100_000;
 
+/// Why [`Logging::late_init`] could not switch to the configured outputs.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
+    /// A reload handle of the filter or of a telemetry layer is missing,
+    /// because [`Logging::early_init`] did not run.
     #[error("Logging filter reload failure")]
     FilterReloadFailure,
 
+    /// The reload handle of the stdout layer is missing, because
+    /// [`Logging::early_init`] did not run.
     #[error("Logging stdout reload failure")]
     StdoutReloadFailure,
 
+    /// The logs directory or the rolling file cannot be created, or the
+    /// reload handle of the file layer is missing.
     #[error("Logging file reload failure")]
     FileReloadFailure,
 
+    /// The configured level is not a valid [`LogFilter`].
     #[error("Invalid logging level: {0}")]
     InvalidLevel(#[from] LogFilterError),
+
+    /// An OTLP exporter cannot be built from the telemetry settings, for
+    /// example from an endpoint that is not a valid URL.
+    #[error("Failed to initialize {exporter}: {source}")]
+    TelemetryExporter {
+        /// The exporter that failed: gRPC or HTTP, logger or tracer.
+        exporter: &'static str,
+        /// The error of the exporter builder.
+        #[source]
+        source: opentelemetry_otlp::ExporterBuildError,
+    },
 }
 
 // Writer that does nothing
@@ -82,6 +101,14 @@ impl Write for NullWriter {
 // Wrapper around Arc<Mutex<Vec<String>>> to implement Write
 struct VecStringWriter(Arc<Mutex<Vec<String>>>);
 impl Write for VecStringWriter {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the buffer lock is poisoned only if a logging call panicked while it held it"
+    )]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the push is the last use of the lock, so it is released at once"
+    )]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut lock = self.0.lock().unwrap();
         lock.push(String::from_utf8_lossy(buf).into_owned());
@@ -110,6 +137,12 @@ pub trait EarlyLogDumper {
 }
 
 impl EarlyLogDumper for Logging {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the buffer lock is poisoned only if a logging call panicked while it held \
+                  it, and the non-blocking writer only queues the line for its worker, which \
+                  its guard keeps alive"
+    )]
     fn dump_to_file<W: Write>(&self, writer: &mut W) {
         let early_logs_buffer = self.early_logs_buffer.lock().unwrap();
         for log in early_logs_buffer.iter() {
@@ -117,6 +150,12 @@ impl EarlyLogDumper for Logging {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the buffer lock is poisoned only if a logging call panicked while it held \
+                  it, and a stdout that refuses the early lines at boot fails the boot, as \
+                  `println!` would"
+    )]
     fn dump_to_stdout(&self) {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
@@ -134,6 +173,12 @@ type EnvFilterReloadHandle = Handle<EnvFilter, Registry>;
 // Subscriber type after applying EnvFilter to Registry
 type FilteredRegistry = Layered<reload::Layer<EnvFilter, Registry>, Registry>;
 
+/// The logging of one server process.
+///
+/// [`Self::early_init`] installs the global subscriber with placeholder
+/// layers, which buffer lines until the configuration is read.
+/// [`Self::late_init`] swaps them for the configured outputs. Dropping it
+/// stops the thread that rotates the log files.
 pub struct Logging {
     server_version: &'static str,
 
@@ -155,6 +200,9 @@ pub struct Logging {
 }
 
 impl Logging {
+    /// Logging that has not started yet. `server_version` goes into the
+    /// telemetry resource.
+    #[must_use]
     pub fn new(server_version: &'static str) -> Self {
         Self {
             server_version,
@@ -172,6 +220,14 @@ impl Logging {
         }
     }
 
+    /// Installs the global subscriber, so lines logged before the
+    /// configuration is read are kept in memory. The filter is `RUST_LOG`,
+    /// or `INFO` without it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a global subscriber is already installed, so it must run
+    /// once per process.
     pub fn early_init(&mut self) {
         // Initialize layers with placeholders that will be replaced during late_init.
         // This allows logging to work before config is parsed.
@@ -228,6 +284,33 @@ impl Logging {
             .init();
     }
 
+    /// Switches to the configured outputs: the filter of `config.level`
+    /// unless `RUST_LOG` is set, stdout, the rolling files under
+    /// `base_directory` and the telemetry export. The lines kept since
+    /// [`Self::early_init`] go to stdout and to the file first. It also
+    /// starts the thread that deletes old and excess log files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::InvalidLevel`] for a level that is not a valid
+    /// filter, [`LogError::FileReloadFailure`] if the logs directory or the
+    /// rolling file cannot be created, [`LogError::TelemetryExporter`] if an
+    /// OTLP exporter cannot be built, and a reload failure if
+    /// [`Self::early_init`] did not run.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stdout refuses the buffered lines or if the rotation thread
+    /// cannot start.
+    #[expect(
+        clippy::expect_used,
+        reason = "`early_init` installed the subscriber as the global default for the life \
+                  of the process, so a reload handle always reaches it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the buffer lock is poisoned only if a logging call panicked while it held it"
+    )]
     pub fn late_init(
         &mut self,
         base_directory: String,
@@ -243,9 +326,9 @@ impl Logging {
 
         // Reload EnvFilter with config level if RUST_LOG is not set.
         // Config level supports EnvFilter syntax (e.g., "warn,server=debug,iggy=trace").
-        let log_filter = if std::env::var("RUST_LOG").is_ok() {
+        let log_filter = if let Ok(rust_log) = std::env::var("RUST_LOG") {
             // RUST_LOG takes precedence - don't reload, keep what was set in early_init
-            std::env::var("RUST_LOG").unwrap()
+            rust_log
         } else {
             // Use config level as EnvFilter directive
             let env_filter: EnvFilter = config.level.parse::<LogFilter>()?.into();
@@ -349,8 +432,13 @@ impl Logging {
         Ok(())
     }
 
-    fn init_telemetry(&mut self, telemetry_config: &TelemetrySettings) -> Result<(), LogError> {
-        let service_name = telemetry_config.service_name.to_owned();
+    #[expect(
+        clippy::expect_used,
+        reason = "`early_init` installed the subscriber as the global default for the life \
+                  of the process, so a reload handle always reaches it"
+    )]
+    fn init_telemetry(&self, telemetry_config: &TelemetrySettings) -> Result<(), LogError> {
+        let service_name = telemetry_config.service_name.clone();
         let resource = Resource::builder()
             .with_service_name(service_name.clone())
             .with_attribute(KeyValue::new(
@@ -367,7 +455,10 @@ impl Logging {
                         .with_tonic()
                         .with_endpoint(telemetry_config.logs.endpoint.clone())
                         .build()
-                        .expect("Failed to initialize gRPC logger."),
+                        .map_err(|source| LogError::TelemetryExporter {
+                            exporter: "gRPC logger",
+                            source,
+                        })?,
                 )
                 .build(),
             TelemetryTransport::HTTP => {
@@ -376,7 +467,10 @@ impl Logging {
                     .with_endpoint(telemetry_config.logs.endpoint.clone())
                     .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
                     .build()
-                    .expect("Failed to initialize HTTP logger.");
+                    .map_err(|source| LogError::TelemetryExporter {
+                        exporter: "HTTP logger",
+                        source,
+                    })?;
                 opentelemetry_sdk::logs::SdkLoggerProvider::builder()
                     .with_resource(resource.clone())
                     .with_log_processor(
@@ -392,13 +486,16 @@ impl Logging {
 
         let tracer_provider = match telemetry_config.traces.transport {
             TelemetryTransport::GRPC => opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                .with_resource(resource.clone())
+                .with_resource(resource)
                 .with_batch_exporter(
                     opentelemetry_otlp::SpanExporter::builder()
                         .with_tonic()
                         .with_endpoint(telemetry_config.traces.endpoint.clone())
                         .build()
-                        .expect("Failed to initialize gRPC tracer."),
+                        .map_err(|source| LogError::TelemetryExporter {
+                            exporter: "gRPC tracer",
+                            source,
+                        })?,
                 )
                 .build(),
             TelemetryTransport::HTTP => {
@@ -407,9 +504,12 @@ impl Logging {
                     .with_endpoint(telemetry_config.traces.endpoint.clone())
                     .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
                     .build()
-                    .expect("Failed to initialize HTTP tracer.");
+                    .map_err(|source| LogError::TelemetryExporter {
+                        exporter: "HTTP tracer",
+                        source,
+                    })?;
                 opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                    .with_resource(resource.clone())
+                    .with_resource(resource)
                     .with_span_processor(
                         span_processor_with_async_runtime::BatchSpanProcessor::builder(
                             trace_exporter,
@@ -422,7 +522,7 @@ impl Logging {
         };
 
         let tracer = tracer_provider.tracer(service_name);
-        global::set_tracer_provider(tracer_provider.clone());
+        global::set_tracer_provider(tracer_provider);
         global::set_text_map_propagator(TraceContextPropagator::new());
 
         // Layer constructors may log, so keep them outside the reload lock.
@@ -459,6 +559,10 @@ impl Logging {
         Identity::new().boxed()
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "both casts are of values clamped to at most 100,000"
+    )]
     fn calculate_max_files(
         max_total_size_bytes: IggyByteSize,
         max_file_size_bytes: IggyByteSize,
@@ -487,13 +591,21 @@ impl Logging {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the sender lock is poisoned only if a thread panicked while it held it"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "a process that cannot start one thread at boot cannot run its shards either"
+    )]
     fn install_log_rotation_handler(
         &self,
         config: &LoggingSettings,
         logs_path: Option<&PathBuf>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let logs_path = logs_path?;
-        let path = logs_path.to_path_buf();
+        let path = logs_path.clone();
         let max_total_size = config.max_total_size;
         let max_file_size = config.max_file_size;
         let rotation_check_interval = config.rotation_check_interval;
@@ -501,20 +613,20 @@ impl Logging {
         let should_stop = Arc::clone(&self.rotation_should_stop);
 
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        *self.rotation_stop_sender.lock().unwrap() = Some(tx.clone());
+        *self.rotation_stop_sender.lock().unwrap() = Some(tx);
 
         let handle = std::thread::Builder::new()
             .name("log-rotation".to_string())
             .spawn(move || {
                 Self::run_log_rotation_loop(
-                    path,
+                    &path,
                     retention,
                     max_total_size,
                     max_file_size,
                     rotation_check_interval,
-                    should_stop,
-                    rx,
-                )
+                    &should_stop,
+                    &rx,
+                );
             })
             .expect("Failed to spawn log rotation thread");
 
@@ -522,13 +634,13 @@ impl Logging {
     }
 
     fn run_log_rotation_loop(
-        path: PathBuf,
+        path: &PathBuf,
         retention: IggyDuration,
         max_total_size: IggyByteSize,
         max_file_size: IggyByteSize,
         check_interval: IggyDuration,
-        should_stop: Arc<AtomicBool>,
-        rx: std::sync::mpsc::Receiver<()>,
+        should_stop: &AtomicBool,
+        rx: &std::sync::mpsc::Receiver<()>,
     ) {
         loop {
             if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -537,12 +649,12 @@ impl Logging {
             }
 
             match rx.recv_timeout(check_interval.get_duration()) {
-                Ok(_) => {
+                Ok(()) => {
                     debug!("Log rotation thread received channel stop signal, exiting");
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    Self::cleanup_log_files(&path, retention, max_total_size, max_file_size);
+                    Self::cleanup_log_files(path, retention, max_total_size, max_file_size);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     warn!("Log rotation channel disconnected, exiting thread");
@@ -622,6 +734,11 @@ impl Logging {
         file_entries
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a debug line shows the freed MiB to two decimals, and the size of every \
+                  file below 8 PiB converts exactly"
+    )]
     fn cleanup_log_files(
         logs_path: &PathBuf,
         retention: IggyDuration,
@@ -640,7 +757,9 @@ impl Logging {
         );
 
         let mut removed_files_count = 0;
-        let cutoff = if !retention.is_zero() {
+        let cutoff = if retention.is_zero() {
+            None
+        } else {
             match SystemTime::now().duration_since(UNIX_EPOCH) {
                 // A retention longer than the time since the epoch expires nothing.
                 Ok(now) => now.checked_sub(retention.get_duration()),
@@ -649,8 +768,6 @@ impl Logging {
                     return;
                 }
             }
-        } else {
-            None
         };
 
         let mut expired_file_indices = Vec::new();
@@ -682,7 +799,7 @@ impl Logging {
                     entry_path = entry.0.path()
                 );
                 removed_files_count += 1;
-                file_entries.remove(idx);
+                let _: (fs::DirEntry, SystemTime, Duration, u64) = file_entries.remove(idx);
             } else {
                 warn!(
                     "Failed to remove log file {entry_path:?}",
@@ -733,7 +850,7 @@ impl Logging {
                         *fsize as f64 / 1_048_576.0
                     );
                     removed_files_count += 1;
-                    file_entries.remove(*idx);
+                    let _: (fs::DirEntry, SystemTime, Duration, u64) = file_entries.remove(*idx);
                 } else {
                     warn!(
                         "Failed to remove log file for size control: {:?}",
@@ -755,15 +872,14 @@ impl Drop for Logging {
 
         if let Ok(sender_guard) = self.rotation_stop_sender.lock()
             && let Some(ref sender) = *sender_guard
+            && let Err(e) = sender.send(())
         {
-            let _ = sender.send(()).map_err(|e| {
-                warn!("Failed to send stop signal to log rotation thread: {e}");
-            });
+            warn!("Failed to send stop signal to log rotation thread: {e}");
         }
 
         if let Some(handle) = self.rotation_thread.take() {
             match handle.join() {
-                Ok(_) => debug!("Log rotation thread joined successfully"),
+                Ok(()) => debug!("Log rotation thread joined successfully"),
                 Err(e) => warn!("Failed to join log rotation thread: {e:?}"),
             }
         }
@@ -807,14 +923,14 @@ mod tests {
         );
         assert_eq!(
             Logging::calculate_max_files(IggyByteSize::from(0), IggyByteSize::from(100)),
-            ONE_HUNDRED_THOUSAND as usize // Allow an unlimited number of archived logs
+            usize::try_from(ONE_HUNDRED_THOUSAND).unwrap() // Allow an unlimited number of archived logs
         );
         assert_eq!(
             Logging::calculate_max_files(
                 IggyByteSize::from(ONE_HUNDRED_THOUSAND * 10),
                 IggyByteSize::from(1)
             ),
-            ONE_HUNDRED_THOUSAND as usize // Result should be limited to ONE_HUNDRED_THOUSAND by clamp
+            usize::try_from(ONE_HUNDRED_THOUSAND).unwrap() // Result should be limited to ONE_HUNDRED_THOUSAND by clamp
         );
         assert_eq!(
             Logging::calculate_max_files(IggyByteSize::from(1000), IggyByteSize::from(100)),
@@ -871,7 +987,7 @@ mod tests {
 
     #[test]
     fn given_retention_that_never_expires_when_cleaning_should_keep_old_archives() {
-        const LONGER_THAN_SINCE_EPOCH: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+        const LONGER_THAN_SINCE_EPOCH: Duration = Duration::from_hours(100 * 365 * 24);
         for retention in [Duration::ZERO, LONGER_THAN_SINCE_EPOCH] {
             let logs = TempDir::new().expect("create logs directory");
             let archive = create_log_file(logs.path(), &archive_name(1), 1, 2 * HOUR);
@@ -948,6 +1064,10 @@ mod tests {
 
     // The only test here that calls `early_init`: it installs the process-wide subscriber.
     #[test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the test ends right after the last read of the guard"
+    )]
     fn given_file_output_disabled_when_logging_after_late_init_should_not_buffer_lines() {
         let mut logging = Logging::new("0.0.0-test");
         logging.early_init();

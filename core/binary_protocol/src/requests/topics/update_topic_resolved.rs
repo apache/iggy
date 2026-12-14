@@ -36,10 +36,15 @@ use bytes::BytesMut;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateTopicResolvedRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// New topic name, `None` to keep the current one.
     pub name: Option<WireName>,
+    /// The keys to set, in canonical form. They are stored as options that the client set.
     pub explicit_options: WireOptions,
+    /// The keys to reset, with the defaults that the primary resolved for them.
     pub derived_options: WireOptions,
 }
 
@@ -62,10 +67,10 @@ impl WireEncode for UpdateTopicResolvedRequest {
 impl WireDecode for UpdateTopicResolvedRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let (stream_id, mut position) = WireIdentifier::decode(buf)?;
-        let (topic_id, consumed) = WireIdentifier::decode(&buf[position..])?;
-        position += consumed;
-        let (name, consumed) = decode_optional_name(buf, position)?;
-        position += consumed;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[position..])?;
+        position += topic_id_size;
+        let (name, name_size) = decode_optional_name(buf, position)?;
+        position += name_size;
         let (explicit_options, derived_options) = decode_resolved_blocks(buf, position)?;
         Ok((
             Self {

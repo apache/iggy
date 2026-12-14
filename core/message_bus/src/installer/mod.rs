@@ -226,12 +226,12 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
     }
 
     fn replica_inbound_handshake_done(&self, slot: u64, link: ReplicaLinkId) {
-        self.release_replica_handshake_slot(slot);
+        let _: bool = self.release_replica_handshake_slot(slot);
         self.refresh_replica_bundle(link.replica);
     }
 
     fn replica_outbound_handshake_done(&self, link: ReplicaLinkId) {
-        self.clear_dial_pending(link.replica, link.link);
+        let _: bool = self.clear_dial_pending(link.replica, link.link);
         self.refresh_replica_bundle(link.replica);
     }
 
@@ -328,7 +328,11 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
         IggyMessageBus::client_instance(self, client_id)
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the socket path only enqueues the reply, so it is ready on the first poll; \
+                  the trait is async for buses that wait"
+    )]
     async fn send_to_client_instance(
         &self,
         client_id: u128,
@@ -338,7 +342,6 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
         IggyMessageBus::send_to_client_instance(self, client_id, instance, message)
     }
 
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_waiting(
         &self,
         client_id: u128,

@@ -859,15 +859,93 @@ class TestMessageOperations:
         }
         assert headers.to_scalar_dict() == plain_headers
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "payload",
+        ["", b""],
+    )
+    def test_empty_payload_builds_a_message(self, payload):
+        """Test empty string and bytes payloads build a message."""
+        assert isinstance(Message(payload), Message)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "payload",
         ["", b""],
     )
-    async def test_empty_payload_is_rejected(self, payload):
-        """Test empty string and bytes payloads are rejected."""
-        with pytest.raises(ValueError, match="Invalid message payload length"):
-            Message(payload)
+    async def test_send_and_poll_empty_payload(
+        self, iggy_client: IggyClient, unique_name, payload
+    ):
+        """Test a message with an empty payload and no user headers round-trips."""
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        message_id = 7
+
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        await iggy_client.send_messages(
+            stream=stream_name,
+            topic=topic_name,
+            partitioning=partition_id,
+            messages=[Message(payload, id=message_id)],
+        )
+
+        polled_messages = await iggy_client.poll_messages(
+            stream=stream_name,
+            topic=topic_name,
+            consumer=Consumer.Single(1),
+            partition_id=partition_id,
+            polling_strategy=PollingStrategy.First(),
+            options=PollOptions(count=10, commit=CommitPolicy.OnRead()),
+        )
+
+        assert len(polled_messages.messages) == 1
+        message = polled_messages.messages[0]
+        assert message.id() == message_id
+        assert message.payload() == b""
+        assert message.length() == 0
+        assert message.user_headers() is None
+
+    @pytest.mark.asyncio
+    async def test_send_and_poll_empty_payload_with_user_headers(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a message with an empty payload keeps its user headers."""
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        message_id = 8
+        user_headers = {"event": "tombstone", "key": "customer-42"}
+
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        await iggy_client.send_messages(
+            stream=stream_name,
+            topic=topic_name,
+            partitioning=partition_id,
+            messages=[Message(b"", user_headers=user_headers, id=message_id)],
+        )
+
+        polled_messages = await iggy_client.poll_messages(
+            stream=stream_name,
+            topic=topic_name,
+            consumer=Consumer.Single(1),
+            partition_id=partition_id,
+            polling_strategy=PollingStrategy.First(),
+            options=PollOptions(count=10, commit=CommitPolicy.OnRead()),
+        )
+
+        assert len(polled_messages.messages) == 1
+        message = polled_messages.messages[0]
+        assert message.id() == message_id
+        assert message.payload() == b""
+        assert message.length() == 0
+        headers = message.user_headers()
+        assert headers is not None
+        assert headers.to_scalar_dict() == user_headers
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

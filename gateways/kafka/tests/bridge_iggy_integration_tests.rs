@@ -19,11 +19,22 @@
 //! `KafkaGateway` under test elsewhere in this suite. `#3533` acceptance criteria this file
 //! exercises directly: `ensure_stream_and_topic` idempotent on repeated calls, and the bridge
 //! module invoked from a real (non-unit) test rather than only compiled.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use iggy::prelude::StreamCreateOptions;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iggy::prelude::{
@@ -34,15 +45,15 @@ use secrecy::SecretString;
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use iggy_gateway_kafka::auth::{IggyAuthenticator, SaslAuthenticator};
 use iggy_gateway_kafka::bridge::{
-    BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridge, IggyBridgeConfig,
-    IggyTls, KnownNodes, OffsetCalls, PartitionBatch, ProduceSessionLimits, Producer,
-    TopicCreationOutcome, TopicDefaults, TopicMapping, TopicOverride,
+    BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridge,
+    IggyBridgeConfig, IggyTls, KnownNodes, OffsetCalls, PartitionBatch, ProduceSessionLimits,
+    Producer, Reach, SignIns, TopicCreationOutcome, TopicDefaults, TopicMapping, TopicOverride,
 };
 use iggy_gateway_kafka::protocol::api::ERROR_REQUEST_TIMED_OUT;
 use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
@@ -54,6 +65,33 @@ mod iggy_server;
 
 use certs::TestPki;
 use iggy_server::{PortGuard, TestServer, raw_client};
+
+// Wait for an actual server reply before advancing the client clock. Otherwise
+// a slow socket could time out before the write even reached Iggy.
+async fn with_reply_gate<T>(
+    replies: &watch::Sender<Option<Arc<Notify>>>,
+    hold: bool,
+    request: impl Future<Output = T>,
+) -> T {
+    if !hold {
+        replies.send(None).expect("resume replies");
+        return request.await;
+    }
+
+    let reply_ready = Arc::new(Notify::new());
+    replies
+        .send(Some(Arc::clone(&reply_ready)))
+        .expect("hold replies");
+    tokio::pin!(request);
+    tokio::select! {
+        () = reply_ready.notified() => {}
+        _ = &mut request => panic!("write ended before the relay held a reply"),
+    }
+    tokio::time::pause();
+    let result = request.await;
+    tokio::time::resume();
+    result
+}
 
 #[tokio::test]
 #[serial]
@@ -68,13 +106,13 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
     let mut config = server.test_config();
     let upstream = config.address.clone();
     config.address = listener.local_addr().expect("relay address").to_string();
-    let (replies, allowed) = watch::channel(true);
+    let (replies, gate) = watch::channel(None::<Arc<Notify>>);
     let mut relays = JoinSet::new();
     relays.spawn(async move {
         let mut connections = JoinSet::new();
         while let Ok((inbound, _)) = listener.accept().await {
             let outbound = TcpStream::connect(&upstream).await.expect("upstream");
-            let mut allowed = allowed.clone();
+            let mut gate = gate.clone();
             connections.spawn(async move {
                 let (mut requests, mut replies) = inbound.into_split();
                 let (mut responses, mut writes) = outbound.into_split();
@@ -83,7 +121,13 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                     () = async {
                         let mut buffer = [0; RELAY_BUFFER_SIZE];
                         while let Ok(count) = responses.read(&mut buffer).await {
-                            if count == 0 || allowed.wait_for(|allowed| *allowed).await.is_err() {
+                            if count == 0 {
+                                break;
+                            }
+                            if let Some(held) = gate.borrow().as_ref() {
+                                held.notify_one();
+                            }
+                            if gate.wait_for(Option::is_none).await.is_err() {
                                 break;
                             }
                             if replies.write_all(&buffer[..count]).await.is_err() {
@@ -104,8 +148,7 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
         .expect("seed the topic the second write is refused for");
     // The first topic write commits successfully; the second commits an already-exists rejection.
     for (delayed, next) in [("delayed", "next"), ("rejected", "after_rejection")] {
-        replies.send(false).expect("hold replies");
-        let result = bridge.create_kafka_topic(delayed, 1).await;
+        let result = with_reply_gate(&replies, true, bridge.create_kafka_topic(delayed, 1)).await;
         assert!(matches!(result, Err(BridgeError::Timeout)), "{result:?}");
         assert!(
             raw.get_topic(&stream, &Identifier::named(delayed).expect("topic name"))
@@ -124,17 +167,19 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
             "recovery must wait for proof while replies are withheld"
         );
         if delayed == "delayed" {
+            tokio::time::pause();
             let recovery = bridge
                 .create_kafka_topic("blocked_deadline", 1)
                 .await
                 .unwrap_err();
+            tokio::time::resume();
             assert_eq!(
                 recovery.to_kafka_error_code(),
                 ERROR_REQUEST_TIMED_OUT,
                 "{recovery:?}"
             );
         }
-        replies.send(true).expect("resume replies");
+        replies.send(None).expect("resume replies");
         assert!(matches!(
             bridge
                 .create_kafka_topic(next, 1)
@@ -168,9 +213,10 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                 .produce_turn(Producer::Connection(1), deadline)
                 .await
                 .expect("produce turn");
-            replies.send(!hold).expect("reply gate");
-            bridge
-                .send_records(
+            with_reply_gate(
+                &replies,
+                hold,
+                bridge.send_records(
                     turn,
                     (),
                     &target,
@@ -180,8 +226,9 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
                         messages: vec![IggyMessage::from_str(payload).expect("message")],
                     },
                     deadline,
-                )
-                .await
+                ),
+            )
+            .await
         };
         assert!(
             returned.is_some(),
@@ -200,13 +247,20 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
             result.expect("produce recovers the prior retained send");
         }
     }
+    assert_eq!(
+        bridge.sends_in_doubt(),
+        1,
+        "the held send may have landed although the client got an error"
+    );
     for (offset, hold) in [(0, false), (1, true), (2, false)] {
-        replies.send(!hold).expect("reply gate");
         let calls = OffsetCalls::new(Instant::now() + CALL_DEADLINE);
-        let result = bridge
-            .commit_group_offsets("recovery", &[(&target, 0, offset)], &calls)
-            .await
-            .remove(0);
+        let result = with_reply_gate(
+            &replies,
+            hold,
+            bridge.commit_group_offsets("recovery", &[(&target, 0, offset)], &calls),
+        )
+        .await
+        .remove(0);
         if hold {
             assert!(
                 matches!(
@@ -322,18 +376,17 @@ async fn ensure_stream_and_topic_rejects_a_second_call_with_a_different_partitio
         .expect_err(
             "a different partition count against an existing topic must not silently succeed",
         );
-    match err {
-        BridgeError::PartitionCountMismatch {
-            topic,
-            existing,
-            requested,
-        } => {
-            assert_eq!(topic, "orders", "must report the Kafka-side name");
-            assert_eq!(existing, 3);
-            assert_eq!(requested, 5);
-        }
-        other => panic!("expected PartitionCountMismatch, got {other:?}"),
-    }
+    let BridgeError::PartitionCountMismatch {
+        topic,
+        existing,
+        requested,
+    } = err
+    else {
+        panic!("expected PartitionCountMismatch, got {err:?}");
+    };
+    assert_eq!(topic, "orders", "must report the Kafka-side name");
+    assert_eq!(existing, 3);
+    assert_eq!(requested, 5);
 }
 
 /// Regression test for coverage: every other test uses an empty `TopicMapping` (`HashMap::new()`),
@@ -621,10 +674,12 @@ async fn connect_to_unreachable_iggy_returns_err_not_panic() {
             .expect("valid mapping for this test's fixture data"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     };
 
@@ -650,10 +705,12 @@ async fn connect_to_a_black_hole_address_times_out_instead_of_hanging() {
             .expect("valid mapping for this test's fixture data"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     };
 
@@ -1002,12 +1059,10 @@ async fn ensure_stream_and_topic_rejects_zero_partitions() {
         err.to_kafka_error_code(),
         iggy_gateway_kafka::protocol::api::ERROR_INVALID_PARTITIONS
     );
-    match err {
-        BridgeError::InvalidPartitionCount { kafka_topic } => {
-            assert_eq!(kafka_topic, "orders");
-        }
-        other => panic!("expected InvalidPartitionCount, got {other:?}"),
-    }
+    let BridgeError::InvalidPartitionCount { kafka_topic } = err else {
+        panic!("expected InvalidPartitionCount, got {err:?}");
+    };
+    assert_eq!(kafka_topic, "orders");
 
     // No stream must have been created either - rejected before ensure_stream runs.
     let raw = raw_client(&server).await;
@@ -1194,6 +1249,47 @@ async fn given_a_stopped_configured_node_when_connecting_should_dial_the_next_kn
         .ensure_stream_and_topic("orders", 1)
         .await
         .expect("the bridge serves through that node");
+}
+
+/// The readiness probe dials every known node at once after a failed ping. So when the
+/// configured node stops and another answers, the gateway stays ready: a dial of the stopped node
+/// alone outlasts two checks.
+#[tokio::test]
+#[serial]
+async fn given_the_configured_node_stops_when_another_answers_should_stay_reachable() {
+    let first_dir = tempfile::tempdir().expect("tempdir");
+    let first = TestServer::spawn(first_dir.path()).await;
+    let second_dir = tempfile::tempdir().expect("tempdir");
+    let second = TestServer::spawn(second_dir.path()).await;
+    let config = first.test_config();
+    let nodes = config.nodes.clone();
+    let bridge = IggyBridge::connect(config).await.expect("bridge");
+    // After the connect, which reads the first node's own roster.
+    nodes.learn(&roster_at(&second.test_config().address));
+    let mut reach = bridge.reach();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reach.wait_for(|reach| *reach == Reach::Reachable),
+    )
+    .await
+    .expect("the probe reaches the first node")
+    .expect("the probe runs");
+
+    let _stopped = first.stop();
+
+    let turned_unreachable = tokio::time::timeout(
+        Duration::from_secs(8),
+        reach.wait_for(|reach| matches!(reach, Reach::Unreachable(_))),
+    )
+    .await
+    .is_ok();
+    assert!(
+        !turned_unreachable,
+        "the second node answers: {:?}",
+        *reach.borrow()
+    );
+    assert_eq!(*reach.borrow(), Reach::Reachable);
+    bridge.close().await.ok();
 }
 
 /// A SASL login dials the same known nodes, so it is checked beside a stopped node too.

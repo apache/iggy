@@ -28,9 +28,12 @@
 //! in [`io`].
 
 pub mod auth;
-pub mod bundle;
+pub(crate) mod bundle;
+pub mod directory;
 pub mod handshake;
 pub mod io;
+pub mod join;
+pub mod join_handshake;
 pub mod links;
 pub mod listener;
 pub mod preamble;

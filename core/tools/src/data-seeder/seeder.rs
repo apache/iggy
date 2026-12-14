@@ -23,6 +23,15 @@ const PROD_STREAM_NAME: &str = "prod";
 const TEST_STREAM_NAME: &str = "test";
 const DEV_STREAM_NAME: &str = "dev";
 
+/// Topics of every stream: name and partitions count.
+const TOPICS: [(&str, u32); 5] = [
+    ("orders", 1),
+    ("users", 2),
+    ("notifications", 3),
+    ("payments", 2),
+    ("deliveries", 1),
+];
+
 pub async fn seed(client: &IggyClient) -> Result<(), IggyError> {
     let streams = create_streams(client).await?;
     create_topics(client, &streams).await?;
@@ -53,71 +62,25 @@ async fn create_streams(client: &IggyClient) -> Result<Vec<(String, u32)>, IggyE
 
 async fn create_topics(client: &IggyClient, streams: &[(String, u32)]) -> Result<(), IggyError> {
     for (stream_name, _stream_id) in streams {
-        client
-            .create_topic(
-                &Identifier::named(stream_name).unwrap(),
-                "orders",
-                &TopicCreateOptions {
-                    partitions_count: Some(1),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await?;
-
-        client
-            .create_topic(
-                &Identifier::named(stream_name).unwrap(),
-                "users",
-                &TopicCreateOptions {
-                    partitions_count: Some(2),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await?;
-
-        client
-            .create_topic(
-                &Identifier::named(stream_name).unwrap(),
-                "notifications",
-                &TopicCreateOptions {
-                    partitions_count: Some(3),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await?;
-
-        client
-            .create_topic(
-                &Identifier::named(stream_name).unwrap(),
-                "payments",
-                &TopicCreateOptions {
-                    partitions_count: Some(2),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await?;
-
-        client
-            .create_topic(
-                &Identifier::named(stream_name).unwrap(),
-                "deliveries",
-                &TopicCreateOptions {
-                    partitions_count: Some(1),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await?;
+        let stream_identifier = Identifier::named(stream_name)?;
+        for (topic_name, partitions_count) in TOPICS {
+            let _: TopicDetails = client
+                .create_topic(
+                    &stream_identifier,
+                    topic_name,
+                    &TopicCreateOptions {
+                        partitions_count: Some(partitions_count),
+                        message_expiry: Some(IggyExpiry::NeverExpire),
+                        ..TopicCreateOptions::default()
+                    },
+                )
+                .await?;
+        }
     }
     Ok(())
 }
 
 async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result<(), IggyError> {
-    let mut rng = rand::rng();
     let partitioning = Partitioning::balanced();
 
     let message_batches_range = 100..=1000;
@@ -127,7 +90,7 @@ async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result
     let mut total_batches_sent = 0;
 
     for (stream_idx, (stream_name, stream_id)) in streams.iter().enumerate() {
-        let stream_id_identifier = Identifier::named(stream_name).unwrap();
+        let stream_id_identifier = Identifier::named(stream_name)?;
         let topics = client.get_topics(&stream_id_identifier).await?;
         tracing::info!(
             "Processing stream {} ({}) ({}/{})",
@@ -138,9 +101,9 @@ async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result
         );
 
         for (topic_idx, topic) in topics.iter().enumerate() {
-            let topic_id_identifier = Identifier::named(&topic.name).unwrap();
+            let topic_id_identifier = Identifier::named(&topic.name)?;
 
-            let message_batches = rng.random_range(message_batches_range.clone());
+            let message_batches = rand::random_range(message_batches_range.clone());
             tracing::info!(
                 "Processing topic {} ({}/{}) - {} batches planned",
                 topic.name,
@@ -152,23 +115,22 @@ async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result
             let mut message_id = 1;
 
             for batch_idx in 1..=message_batches {
-                let messages_count = rng.random_range(messages_per_batch_range.clone());
+                let messages_count = rand::random_range(messages_per_batch_range.clone());
                 let mut messages = Vec::with_capacity(messages_count);
 
-                for _ in 1..=messages_count {
+                for include_headers in rand::rng().random_iter::<bool>().take(messages_count) {
                     let payload = format!("{}_data_{}", topic.name, message_id);
-                    let headers = match rng.random_bool(0.5) {
-                        false => None,
-                        true => {
-                            let mut headers = BTreeMap::new();
-                            headers.insert(
+                    let headers = if include_headers {
+                        Some(BTreeMap::from([
+                            (
                                 HeaderKey::try_from("key 1")?,
                                 HeaderValue::try_from("value1")?,
-                            );
-                            headers.insert(HeaderKey::try_from("key-2")?, true.into());
-                            headers.insert(HeaderKey::try_from("key_3")?, 123456u64.into());
-                            Some(headers)
-                        }
+                            ),
+                            (HeaderKey::try_from("key-2")?, true.into()),
+                            (HeaderKey::try_from("key_3")?, 123_456_u64.into()),
+                        ]))
+                    } else {
+                        None
                     };
 
                     let message = if let Some(headers) = headers {
@@ -184,7 +146,7 @@ async fn send_messages(client: &IggyClient, streams: &[(String, u32)]) -> Result
                     message_id += 1;
                 }
 
-                client
+                let _: SendMessagesResponse = client
                     .send_messages(
                         &stream_id_identifier,
                         &topic_id_identifier,

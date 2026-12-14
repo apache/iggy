@@ -22,10 +22,16 @@ namespace Apache.Iggy.Exceptions;
 /// </summary>
 public class ConsumerGroupNotFoundException : Exception
 {
+    /// <summary>The Iggy error code of a missing consumer group, <c>consumer_group_name_not_found</c>.</summary>
+    public const int STATUS_CODE = 5003;
+
     /// <summary>
     ///     Name of the consumer group that was not found
     /// </summary>
     public string ConsumerGroupName { get; }
+
+    /// <summary>The Iggy error code of the error, the code that the other SDKs report for a missing group.</summary>
+    public int StatusCode => STATUS_CODE;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="ConsumerGroupNotFoundException" /> class.

@@ -23,6 +23,11 @@
 //! it, its stale prepare sits below the view's canonical headers, and it must
 //! end up serving the view's entry at that offset, not its own.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use bytes::Bytes;
 use consensus::{PartitionsHandle, Status};
 use futures::FutureExt;
@@ -502,7 +507,8 @@ fn repair_session(
         .partitions()
         .get_by_ns(&namespace)
         .expect("replica hosts the group")
-        .repair
+        .repair()
+        .copied()
 }
 
 pub fn primary_of(sim: &Simulator, replica: u8, namespace: IggyNamespace, view: u32) -> u8 {

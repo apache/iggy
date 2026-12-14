@@ -23,7 +23,8 @@ use crate::prelude::IggyError;
 use async_trait::async_trait;
 use iggy_common::create_stream::CreateStream;
 use iggy_common::{
-    OptionInputMap, Stream, StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions,
+    NamedPageQuery, OptionInputMap, Page, Stream, StreamClient, StreamCreateOptions, StreamDetails,
+    StreamUpdateOptions,
 };
 
 const PATH: &str = "/streams";
@@ -56,6 +57,15 @@ impl StreamClient for HttpClient {
         Ok(streams)
     }
 
+    async fn get_streams_page(&self, query: &NamedPageQuery) -> Result<Page<Stream>, IggyError> {
+        query.validate()?;
+        let response = self.get_with_query(PATH, &query.http_query_pairs()).await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
     async fn create_stream(
         &self,
         name: &str,
@@ -83,16 +93,18 @@ impl StreamClient for HttpClient {
         stream_id: &Identifier,
         options: &StreamUpdateOptions,
     ) -> Result<(), IggyError> {
-        self.put(
-            &get_details_path(&stream_id.as_cow_str()),
-            &options.to_update_body()?,
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &get_details_path(&stream_id.as_cow_str()),
+                &options.to_update_body()?,
+            )
+            .await?;
         Ok(())
     }
 
     async fn delete_stream(&self, stream_id: &Identifier) -> Result<(), IggyError> {
-        self.delete(&get_details_path(&stream_id.as_cow_str()))
+        let _: reqwest::Response = self
+            .delete(&get_details_path(&stream_id.as_cow_str()))
             .await?;
         self.send_contexts.invalidate_topic_discovery();
         Ok(())

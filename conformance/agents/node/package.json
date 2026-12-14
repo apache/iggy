@@ -1,0 +1,20 @@
+{
+  "name": "iggy-conformance-agent-node",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The conformance agent of the Apache Iggy Node.js SDK",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint 'src/**/*.ts'",
+    "start": "node dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "eslint": "10.16.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

@@ -19,7 +19,24 @@
 
 package org.apache.iggy.connector.serialization;
 
+import org.apache.flink.api.common.serialization.SerializerConfigImpl;
+import org.apache.flink.api.java.typeutils.runtime.kryo.KryoSerializer;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderKind;
+import org.apache.iggy.message.HeaderValue;
 import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -33,6 +50,20 @@ class RecordMetadataTest {
         assertThat(metadata.getTopicId()).isEqualTo("topic1");
         assertThat(metadata.getPartitionId()).isEqualTo(5);
         assertThat(metadata.getOffset()).isEqualTo(1000L);
+    }
+
+    @Test
+    void shouldCarryTheOriginOfAShadowTopic() {
+        RecordMetadata shadow = RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-b"));
+        RecordMetadata local = RecordMetadata.of("orders", "payments", 0, 7L);
+
+        assertThat(shadow.getOrigin()).hasValue("dc-b");
+        assertThat(local.getOrigin()).isEmpty();
+        assertThat(RecordMetadata.empty().getOrigin()).isEmpty();
+        assertThat(shadow)
+                .isNotEqualTo(RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-c")));
+        assertThat(shadow).isEqualTo(RecordMetadata.of("__shadow_dc-b_orders", "payments", 0, 7L, Optional.of("dc-b")));
+        assertThat(shadow.toString()).contains("origin='dc-b'");
     }
 
     @Test
@@ -147,5 +178,108 @@ class RecordMetadataTest {
         RecordMetadata empty2 = RecordMetadata.empty();
 
         assertThat(empty1).isSameAs(empty2);
+    }
+
+    @Test
+    void aStringKeyAndANumericKeyWithTheSameBytesAreTwoHeaders() {
+        Map<HeaderKey, HeaderValue> userHeaders = Map.of(
+                HeaderKey.fromString("A"),
+                HeaderValue.fromString("text"),
+                new HeaderKey(HeaderKind.Uint8, new byte[] {65}),
+                HeaderValue.fromUint8((short) 7));
+
+        RecordMetadata metadata =
+                RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.empty(), 1_000L, userHeaders);
+
+        assertThat(metadata.getHeaders()).isEqualTo(userHeaders);
+    }
+
+    @Test
+    void headersSurviveJavaSerialization() throws Exception {
+        RecordMetadata polled = polledWithHeaders();
+
+        RecordMetadata restored = roundTrip(polled);
+
+        assertThat(restored).isEqualTo(polled).hasSameHashCodeAs(polled);
+        assertThat(restored.getHeaders()).isEqualTo(polled.getHeaders());
+    }
+
+    @Test
+    void headersSurviveKryoThatFlinkUsesForAShuffleOrAState() throws Exception {
+        RecordMetadata polled = polledWithHeaders();
+        KryoSerializer<RecordMetadata> serializer =
+                new KryoSerializer<>(RecordMetadata.class, new SerializerConfigImpl());
+        DataOutputSerializer out = new DataOutputSerializer(256);
+
+        serializer.serialize(polled, out);
+        RecordMetadata restored = serializer.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+
+        assertThat(restored.getHeaders()).isEqualTo(polled.getHeaders());
+        assertThat(restored).isEqualTo(polled);
+        assertThat(serializer.copy(polled).getHeaders()).isEqualTo(polled.getHeaders());
+    }
+
+    @Test
+    void metadataWrittenBeforeHeadersExistedReadsAsNoHeaders() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(new org.apache.iggy.connector.serialization.legacy.RecordMetadata(
+                    "orders", "payments", 2, 9L, "dc-b"));
+        }
+
+        RecordMetadata restored;
+        try (ObjectInputStream in = new LegacyClassInputStream(bytes.toByteArray())) {
+            restored = (RecordMetadata) in.readObject();
+        }
+
+        assertThat(restored.getHeaders()).isEmpty();
+        assertThat(restored.getOrigin()).hasValue("dc-b");
+        assertThat(restored.toString()).contains("offset=9");
+        assertThat(restored).isEqualTo(RecordMetadata.of("orders", "payments", 2, 9L, Optional.of("dc-b")));
+        assertThat(restored).hasSameHashCodeAs(RecordMetadata.of("orders", "payments", 2, 9L, Optional.of("dc-b")));
+        assertThat(roundTrip(restored)).isEqualTo(restored);
+    }
+
+    @Test
+    void aPolledMessageWithoutHeadersHasNone() {
+        assertThat(RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.empty(), 1_000L, Map.of())
+                        .getHeaders())
+                .isEmpty();
+        assertThat(RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.empty(), 1_000L, null)
+                        .getHeaders())
+                .isEmpty();
+    }
+
+    private static RecordMetadata polledWithHeaders() {
+        Map<HeaderKey, HeaderValue> userHeaders = new HashMap<>();
+        userHeaders.put(HeaderKey.fromString("trace"), HeaderValue.fromString("t-1"));
+        userHeaders.put(new HeaderKey(HeaderKind.Uint8, new byte[] {65}), HeaderValue.fromInt64(42L));
+        return RecordMetadata.ofPolled("orders", "payments", 0, 7L, Optional.of("dc-b"), 1_000L, userHeaders);
+    }
+
+    private static RecordMetadata roundTrip(RecordMetadata metadata) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(metadata);
+        }
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            return (RecordMetadata) in.readObject();
+        }
+    }
+
+    /** Reads the test's copy of the previous version of the class as the current one, as a restored savepoint does. */
+    private static final class LegacyClassInputStream extends ObjectInputStream {
+
+        private LegacyClassInputStream(byte[] bytes) throws IOException {
+            super(new ByteArrayInputStream(bytes));
+        }
+
+        @Override
+        protected Class<?> resolveClass(ObjectStreamClass desc) throws IOException, ClassNotFoundException {
+            if (desc.getName().equals(org.apache.iggy.connector.serialization.legacy.RecordMetadata.class.getName())) {
+                return RecordMetadata.class;
+            }
+            return super.resolveClass(desc);
+        }
     }
 }

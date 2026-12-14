@@ -16,6 +16,13 @@
 // under the License.
 
 //! Canary so fixture-backed suites cannot go green-but-empty when CI requires fixtures.
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/fixtures.rs"]
 mod fixtures;

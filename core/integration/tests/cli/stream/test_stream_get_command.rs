@@ -35,7 +35,7 @@ struct TestStreamGetCmd {
 }
 
 impl TestStreamGetCmd {
-    fn new(stream_id: u32, name: String, using_identifier: TestStreamId) -> Self {
+    const fn new(stream_id: u32, name: String, using_identifier: TestStreamId) -> Self {
         Self {
             stream_id,
             stream_name: name,
@@ -185,13 +185,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "get", "--help"],
-            format!(
-                r#"Get details of a single stream with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "get", "--help"],
+        format!(
+            r"Get details of a single stream with given ID
 
 Stream ID can be specified as a stream name or ID
 
@@ -199,7 +198,7 @@ Examples:
  iggy stream get 1
  iggy stream get test
 
-{USAGE_PREFIX} stream get <STREAM_ID>
+{USAGE_PREFIX} stream get [OPTIONS] <STREAM_ID>
 
 Arguments:
   <STREAM_ID>
@@ -208,34 +207,40 @@ Arguments:
           Stream ID can be specified as a stream name or ID
 
 Options:
+  -o, --output <OUTPUT>
+          Output format (table or json)
+{CLAP_INDENT}
+          [default: table]
+          [possible values: table, json]
+
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["stream", "get", "-h"],
             format!(
-                r#"Get details of a single stream with given ID
+                r"Get details of a single stream with given ID
 
-{USAGE_PREFIX} stream get <STREAM_ID>
+{USAGE_PREFIX} stream get [OPTIONS] <STREAM_ID>
 
 Arguments:
   <STREAM_ID>  Stream ID to get
 
 Options:
-  -h, --help  Print help (see more with '--help')
-"#,
+  -o, --output <OUTPUT>  Output format (table or json) [default: table] [possible values: table, json]
+  -h, --help             Print help (see more with '--help')
+",
             ),
         ))
-        .await;
+        ;
 }

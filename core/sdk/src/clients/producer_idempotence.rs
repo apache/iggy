@@ -35,12 +35,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Sends of one chunk with the same producer after an unknown outcome,
 /// before the send fails.
-pub(crate) const RESENDS: usize = 3;
+pub const RESENDS: usize = 3;
 
 type PartitionSequences = HashMap<u32, Arc<tokio::sync::Mutex<Sequence>>>;
 
 #[derive(Debug, Default)]
-pub(crate) struct Idempotence {
+pub struct Idempotence {
     /// Set when a newer copy of this producer wrote to a partition.
     fenced: AtomicBool,
     topics: Mutex<HashMap<Identifier, HashMap<Identifier, Arc<TopicProducer>>>>,
@@ -48,7 +48,7 @@ pub(crate) struct Idempotence {
 
 /// The producer of one stream and topic, as the caller spells them.
 #[derive(Debug, Default)]
-pub(crate) struct TopicProducer {
+pub struct TopicProducer {
     identity: Mutex<Identity>,
     sequences: Mutex<PartitionSequences>,
 }
@@ -63,7 +63,7 @@ struct Identity {
 /// The next sequence of one partition, under the producer id and the epoch
 /// that it counts for.
 #[derive(Debug, Default)]
-pub(crate) struct Sequence {
+pub struct Sequence {
     producer_id: u64,
     epoch: u16,
     next: u32,
@@ -115,7 +115,7 @@ impl Idempotence {
     }
 
     /// Records the written chunk of `count` messages that `producer` started.
-    pub(crate) fn advance(sequence: &mut Sequence, producer: BatchProducer, count: u32) {
+    pub(crate) const fn advance(sequence: &mut Sequence, producer: BatchProducer, count: u32) {
         sequence.next = producer.next(count).base_sequence();
     }
 
@@ -173,7 +173,62 @@ impl TopicProducer {
     }
 }
 
+/// A chunk of one partition from its first send until written. Holds the
+/// partition's sequence lock. Dropped unwritten, also by a cancelled send, it
+/// moves the producer to the next epoch before the lock goes: the chunk can
+/// still land, so the next chunk must not reuse its sequence.
+pub struct PendingChunk<'a> {
+    topic_producer: &'a TopicProducer,
+    sequence: tokio::sync::MutexGuard<'a, Sequence>,
+    producer: BatchProducer,
+    written: bool,
+}
+
+impl<'a> PendingChunk<'a> {
+    pub(crate) const fn new(
+        topic_producer: &'a TopicProducer,
+        sequence: tokio::sync::MutexGuard<'a, Sequence>,
+        producer: BatchProducer,
+    ) -> Self {
+        Self {
+            topic_producer,
+            sequence,
+            producer,
+            written: false,
+        }
+    }
+
+    /// The producer section that every send of the chunk carries.
+    pub(crate) const fn producer(&self) -> BatchProducer {
+        self.producer
+    }
+
+    /// Numbers the chunk again for the producer's current id and epoch.
+    pub(crate) fn renumber(&mut self, idempotence: &Idempotence) -> Result<(), IggyError> {
+        self.producer = idempotence.next_producer(self.topic_producer, &mut self.sequence)?;
+        Ok(())
+    }
+
+    /// Records the chunk of `count` messages as written.
+    pub(crate) fn written(mut self, count: u32) {
+        Idempotence::advance(&mut self.sequence, self.producer, count);
+        self.written = true;
+    }
+}
+
+impl Drop for PendingChunk<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            self.topic_producer.next_epoch(self.producer);
+        }
+    }
+}
+
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test code holds guards until its last check"
+)]
 mod tests {
     use super::*;
 

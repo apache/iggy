@@ -85,9 +85,11 @@ pub type HeaderValue = HeaderField<ValueMarker>;
 /// Type alias for a collection of user-defined message headers.
 pub type UserHeaders = BTreeMap<HeaderKey, HeaderValue>;
 
+/// Marks a [`HeaderField`] as a header key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyMarker;
 
+/// Marks a [`HeaderField`] as a header value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ValueMarker;
 
@@ -101,6 +103,8 @@ mod private {
 pub trait HeaderFieldMarker:
     std::fmt::Debug + Clone + Copy + PartialEq + Eq + Hash + private::Sealed
 {
+    /// The error for a field that is not valid: [`IggyError::InvalidHeaderKey`]
+    /// for a key, [`IggyError::InvalidHeaderValue`] for a value.
     fn invalid_error() -> IggyError;
 }
 
@@ -196,7 +200,7 @@ impl<'de, T: HeaderFieldMarker> Deserialize<'de> for HeaderField<T> {
 
 impl<T> HeaderField<T> {
     /// Returns the kind of this header field.
-    pub fn kind(&self) -> HeaderKind {
+    pub const fn kind(&self) -> HeaderKind {
         self.kind
     }
 
@@ -271,55 +275,62 @@ pub enum HeaderKind {
 }
 
 impl HeaderKind {
-    pub fn as_code(&self) -> u8 {
+    /// The wire code of the kind, 1 to 15.
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            HeaderKind::Raw => 1,
-            HeaderKind::String => 2,
-            HeaderKind::Bool => 3,
-            HeaderKind::Int8 => 4,
-            HeaderKind::Int16 => 5,
-            HeaderKind::Int32 => 6,
-            HeaderKind::Int64 => 7,
-            HeaderKind::Int128 => 8,
-            HeaderKind::Uint8 => 9,
-            HeaderKind::Uint16 => 10,
-            HeaderKind::Uint32 => 11,
-            HeaderKind::Uint64 => 12,
-            HeaderKind::Uint128 => 13,
-            HeaderKind::Float32 => 14,
-            HeaderKind::Float64 => 15,
+            Self::Raw => 1,
+            Self::String => 2,
+            Self::Bool => 3,
+            Self::Int8 => 4,
+            Self::Int16 => 5,
+            Self::Int32 => 6,
+            Self::Int64 => 7,
+            Self::Int128 => 8,
+            Self::Uint8 => 9,
+            Self::Uint16 => 10,
+            Self::Uint32 => 11,
+            Self::Uint64 => 12,
+            Self::Uint128 => 13,
+            Self::Float32 => 14,
+            Self::Float64 => 15,
         }
     }
 
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    /// The kind of a wire code.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderKind`] for a code outside 1 to 15.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(HeaderKind::Raw),
-            2 => Ok(HeaderKind::String),
-            3 => Ok(HeaderKind::Bool),
-            4 => Ok(HeaderKind::Int8),
-            5 => Ok(HeaderKind::Int16),
-            6 => Ok(HeaderKind::Int32),
-            7 => Ok(HeaderKind::Int64),
-            8 => Ok(HeaderKind::Int128),
-            9 => Ok(HeaderKind::Uint8),
-            10 => Ok(HeaderKind::Uint16),
-            11 => Ok(HeaderKind::Uint32),
-            12 => Ok(HeaderKind::Uint64),
-            13 => Ok(HeaderKind::Uint128),
-            14 => Ok(HeaderKind::Float32),
-            15 => Ok(HeaderKind::Float64),
+            1 => Ok(Self::Raw),
+            2 => Ok(Self::String),
+            3 => Ok(Self::Bool),
+            4 => Ok(Self::Int8),
+            5 => Ok(Self::Int16),
+            6 => Ok(Self::Int32),
+            7 => Ok(Self::Int64),
+            8 => Ok(Self::Int128),
+            9 => Ok(Self::Uint8),
+            10 => Ok(Self::Uint16),
+            11 => Ok(Self::Uint32),
+            12 => Ok(Self::Uint64),
+            13 => Ok(Self::Uint128),
+            14 => Ok(Self::Float32),
+            15 => Ok(Self::Float64),
             _ => Err(IggyError::InvalidHeaderKind(code)),
         }
     }
 
-    pub(crate) fn expected_size(&self) -> Option<usize> {
+    pub(crate) const fn expected_size(self) -> Option<usize> {
         match self {
-            HeaderKind::Raw | HeaderKind::String => None,
-            HeaderKind::Bool | HeaderKind::Int8 | HeaderKind::Uint8 => Some(1),
-            HeaderKind::Int16 | HeaderKind::Uint16 => Some(2),
-            HeaderKind::Int32 | HeaderKind::Uint32 | HeaderKind::Float32 => Some(4),
-            HeaderKind::Int64 | HeaderKind::Uint64 | HeaderKind::Float64 => Some(8),
-            HeaderKind::Int128 | HeaderKind::Uint128 => Some(16),
+            Self::Raw | Self::String => None,
+            Self::Bool | Self::Int8 | Self::Uint8 => Some(1),
+            Self::Int16 | Self::Uint16 => Some(2),
+            Self::Int32 | Self::Uint32 | Self::Float32 => Some(4),
+            Self::Int64 | Self::Uint64 | Self::Float64 => Some(8),
+            Self::Int128 | Self::Uint128 => Some(16),
         }
     }
 }
@@ -340,21 +351,21 @@ impl FromStr for HeaderKind {
     type Err = IggyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "raw" => Ok(HeaderKind::Raw),
-            "string" => Ok(HeaderKind::String),
-            "bool" => Ok(HeaderKind::Bool),
-            "int8" => Ok(HeaderKind::Int8),
-            "int16" => Ok(HeaderKind::Int16),
-            "int32" => Ok(HeaderKind::Int32),
-            "int64" => Ok(HeaderKind::Int64),
-            "int128" => Ok(HeaderKind::Int128),
-            "uint8" => Ok(HeaderKind::Uint8),
-            "uint16" => Ok(HeaderKind::Uint16),
-            "uint32" => Ok(HeaderKind::Uint32),
-            "uint64" => Ok(HeaderKind::Uint64),
-            "uint128" => Ok(HeaderKind::Uint128),
-            "float32" => Ok(HeaderKind::Float32),
-            "float64" => Ok(HeaderKind::Float64),
+            "raw" => Ok(Self::Raw),
+            "string" => Ok(Self::String),
+            "bool" => Ok(Self::Bool),
+            "int8" => Ok(Self::Int8),
+            "int16" => Ok(Self::Int16),
+            "int32" => Ok(Self::Int32),
+            "int64" => Ok(Self::Int64),
+            "int128" => Ok(Self::Int128),
+            "uint8" => Ok(Self::Uint8),
+            "uint16" => Ok(Self::Uint16),
+            "uint32" => Ok(Self::Uint32),
+            "uint64" => Ok(Self::Uint64),
+            "uint128" => Ok(Self::Uint128),
+            "float32" => Ok(Self::Float32),
+            "float64" => Ok(Self::Float64),
             _ => Err(IggyError::CannotParseHeaderKind(s.to_string())),
         }
     }
@@ -363,21 +374,21 @@ impl FromStr for HeaderKind {
 impl Display for HeaderKind {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match *self {
-            HeaderKind::Raw => write!(f, "raw"),
-            HeaderKind::String => write!(f, "string"),
-            HeaderKind::Bool => write!(f, "bool"),
-            HeaderKind::Int8 => write!(f, "int8"),
-            HeaderKind::Int16 => write!(f, "int16"),
-            HeaderKind::Int32 => write!(f, "int32"),
-            HeaderKind::Int64 => write!(f, "int64"),
-            HeaderKind::Int128 => write!(f, "int128"),
-            HeaderKind::Uint8 => write!(f, "uint8"),
-            HeaderKind::Uint16 => write!(f, "uint16"),
-            HeaderKind::Uint32 => write!(f, "uint32"),
-            HeaderKind::Uint64 => write!(f, "uint64"),
-            HeaderKind::Uint128 => write!(f, "uint128"),
-            HeaderKind::Float32 => write!(f, "float32"),
-            HeaderKind::Float64 => write!(f, "float64"),
+            Self::Raw => write!(f, "raw"),
+            Self::String => write!(f, "string"),
+            Self::Bool => write!(f, "bool"),
+            Self::Int8 => write!(f, "int8"),
+            Self::Int16 => write!(f, "int16"),
+            Self::Int32 => write!(f, "int32"),
+            Self::Int64 => write!(f, "int64"),
+            Self::Int128 => write!(f, "int128"),
+            Self::Uint8 => write!(f, "uint8"),
+            Self::Uint16 => write!(f, "uint16"),
+            Self::Uint32 => write!(f, "uint32"),
+            Self::Uint64 => write!(f, "uint64"),
+            Self::Uint128 => write!(f, "uint128"),
+            Self::Float32 => write!(f, "float32"),
+            Self::Float64 => write!(f, "float64"),
         }
     }
 }
@@ -404,6 +415,11 @@ impl<T: HeaderFieldMarker> FromStr for HeaderField<T> {
 }
 
 impl<T> HeaderField<T> {
+    /// The bytes of a `Raw` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Raw`.
     pub fn as_raw(&self) -> Result<&[u8], IggyError> {
         if self.kind != HeaderKind::Raw {
             return Err(IggyError::InvalidHeaderValue);
@@ -411,6 +427,12 @@ impl<T> HeaderField<T> {
         Ok(&self.value)
     }
 
+    /// The text of a `String` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `String`, and
+    /// [`IggyError::InvalidUtf8`] when the bytes are not UTF-8.
     pub fn as_str(&self) -> Result<&str, IggyError> {
         if self.kind != HeaderKind::String {
             return Err(IggyError::InvalidHeaderValue);
@@ -418,6 +440,12 @@ impl<T> HeaderField<T> {
         std::str::from_utf8(&self.value).map_err(|_| IggyError::InvalidUtf8)
     }
 
+    /// The value of a `Bool` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Bool`, or the
+    /// value is not one byte of 0 or 1.
     pub fn as_bool(&self) -> Result<bool, IggyError> {
         if self.kind != HeaderKind::Bool {
             return Err(IggyError::InvalidHeaderValue);
@@ -434,6 +462,12 @@ impl<T> HeaderField<T> {
         }
     }
 
+    /// The value of a `Int8` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Int8`, or the
+    /// value is not 1 byte.
     pub fn as_int8(&self) -> Result<i8, IggyError> {
         if self.kind != HeaderKind::Int8 {
             return Err(IggyError::InvalidHeaderValue);
@@ -445,6 +479,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Int16` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Int16`, or the
+    /// value is not 2 bytes.
     pub fn as_int16(&self) -> Result<i16, IggyError> {
         if self.kind != HeaderKind::Int16 {
             return Err(IggyError::InvalidHeaderValue);
@@ -456,6 +496,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Int32` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Int32`, or the
+    /// value is not 4 bytes.
     pub fn as_int32(&self) -> Result<i32, IggyError> {
         if self.kind != HeaderKind::Int32 {
             return Err(IggyError::InvalidHeaderValue);
@@ -467,6 +513,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Int64` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Int64`, or the
+    /// value is not 8 bytes.
     pub fn as_int64(&self) -> Result<i64, IggyError> {
         if self.kind != HeaderKind::Int64 {
             return Err(IggyError::InvalidHeaderValue);
@@ -478,6 +530,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Int128` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Int128`, or the
+    /// value is not 16 bytes.
     pub fn as_int128(&self) -> Result<i128, IggyError> {
         if self.kind != HeaderKind::Int128 {
             return Err(IggyError::InvalidHeaderValue);
@@ -489,6 +547,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Uint8` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Uint8`, or the
+    /// value is not 1 byte.
     pub fn as_uint8(&self) -> Result<u8, IggyError> {
         if self.kind != HeaderKind::Uint8 {
             return Err(IggyError::InvalidHeaderValue);
@@ -500,6 +564,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Uint16` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Uint16`, or the
+    /// value is not 2 bytes.
     pub fn as_uint16(&self) -> Result<u16, IggyError> {
         if self.kind != HeaderKind::Uint16 {
             return Err(IggyError::InvalidHeaderValue);
@@ -511,6 +581,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Uint32` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Uint32`, or the
+    /// value is not 4 bytes.
     pub fn as_uint32(&self) -> Result<u32, IggyError> {
         if self.kind != HeaderKind::Uint32 {
             return Err(IggyError::InvalidHeaderValue);
@@ -522,6 +598,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Uint64` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Uint64`, or the
+    /// value is not 8 bytes.
     pub fn as_uint64(&self) -> Result<u64, IggyError> {
         if self.kind != HeaderKind::Uint64 {
             return Err(IggyError::InvalidHeaderValue);
@@ -533,6 +615,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Uint128` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Uint128`, or the
+    /// value is not 16 bytes.
     pub fn as_uint128(&self) -> Result<u128, IggyError> {
         if self.kind != HeaderKind::Uint128 {
             return Err(IggyError::InvalidHeaderValue);
@@ -544,6 +632,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Float32` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Float32`, or the
+    /// value is not 4 bytes.
     pub fn as_float32(&self) -> Result<f32, IggyError> {
         if self.kind != HeaderKind::Float32 {
             return Err(IggyError::InvalidHeaderValue);
@@ -555,6 +649,12 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value of a `Float64` field.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderValue`] when the kind is not `Float64`, or the
+    /// value is not 8 bytes.
     pub fn as_float64(&self) -> Result<f64, IggyError> {
         if self.kind != HeaderKind::Float64 {
             return Err(IggyError::InvalidHeaderValue);
@@ -566,6 +666,10 @@ impl<T> HeaderField<T> {
             .map_err(|_| IggyError::InvalidHeaderValue)
     }
 
+    /// The value as display text. `String` prints its text with invalid UTF-8
+    /// replaced, `Raw` prints the `Debug` form of its bytes, and a number or a
+    /// bool prints its value. A number of the wrong size, or an empty bool,
+    /// prints as a `<malformed ...>` marker.
     pub fn to_string_value(&self) -> String {
         match self.kind {
             HeaderKind::Raw => format!("{:?}", self.value),
@@ -577,78 +681,54 @@ impl<T> HeaderField<T> {
                     format!("{}", self.value[0] != 0)
                 }
             }
-            HeaderKind::Int8 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| i8::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed int8>".to_string()),
-            HeaderKind::Int16 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| i16::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed int16>".to_string()),
-            HeaderKind::Int32 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| i32::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed int32>".to_string()),
-            HeaderKind::Int64 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| i64::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed int64>".to_string()),
-            HeaderKind::Int128 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| i128::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed int128>".to_string()),
-            HeaderKind::Uint8 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| u8::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed uint8>".to_string()),
-            HeaderKind::Uint16 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| u16::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed uint16>".to_string()),
-            HeaderKind::Uint32 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| u32::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed uint32>".to_string()),
-            HeaderKind::Uint64 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| u64::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed uint64>".to_string()),
-            HeaderKind::Uint128 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| u128::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed uint128>".to_string()),
-            HeaderKind::Float32 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| f32::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed float32>".to_string()),
-            HeaderKind::Float64 => self
-                .value
-                .as_ref()
-                .try_into()
-                .map(|b| f64::from_le_bytes(b).to_string())
-                .unwrap_or_else(|_| "<malformed float64>".to_string()),
+            HeaderKind::Int8 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed int8>".to_string(),
+                |b| i8::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Int16 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed int16>".to_string(),
+                |b| i16::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Int32 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed int32>".to_string(),
+                |b| i32::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Int64 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed int64>".to_string(),
+                |b| i64::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Int128 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed int128>".to_string(),
+                |b| i128::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Uint8 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed uint8>".to_string(),
+                |b| u8::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Uint16 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed uint16>".to_string(),
+                |b| u16::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Uint32 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed uint32>".to_string(),
+                |b| u32::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Uint64 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed uint64>".to_string(),
+                |b| u64::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Uint128 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed uint128>".to_string(),
+                |b| u128::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Float32 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed float32>".to_string(),
+                |b| f32::from_le_bytes(b).to_string(),
+            ),
+            HeaderKind::Float64 => self.value.as_ref().try_into().map_or_else(
+                |_| "<malformed float64>".to_string(),
+                |b| f64::from_le_bytes(b).to_string(),
+            ),
         }
     }
 
@@ -1018,34 +1098,37 @@ impl<T> TryFrom<&HeaderField<T>> for f64 {
 impl<T> TryFrom<HeaderField<T>> for String {
     type Error = IggyError;
     fn try_from(field: HeaderField<T>) -> Result<Self, Self::Error> {
-        field.as_str().map(|s| s.to_owned())
+        field.as_str().map(std::borrow::ToOwned::to_owned)
     }
 }
 
 impl<T> TryFrom<&HeaderField<T>> for String {
     type Error = IggyError;
     fn try_from(field: &HeaderField<T>) -> Result<Self, Self::Error> {
-        field.as_str().map(|s| s.to_owned())
+        field.as_str().map(std::borrow::ToOwned::to_owned)
     }
 }
 
 impl<T> TryFrom<HeaderField<T>> for Vec<u8> {
     type Error = IggyError;
     fn try_from(field: HeaderField<T>) -> Result<Self, Self::Error> {
-        field.as_raw().map(|s| s.to_vec())
+        field.as_raw().map(<[u8]>::to_vec)
     }
 }
 
 impl<T> TryFrom<&HeaderField<T>> for Vec<u8> {
     type Error = IggyError;
     fn try_from(field: &HeaderField<T>) -> Result<Self, Self::Error> {
-        field.as_raw().map(|s| s.to_vec())
+        field.as_raw().map(<[u8]>::to_vec)
     }
 }
 
+/// One user header as a key and value pair, the form a header takes in JSON.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct HeaderEntry {
+    /// Key of the header, unique within a message.
     pub key: HeaderKey,
+    /// Typed value of the header.
     pub value: HeaderValue,
 }
 
@@ -1053,7 +1136,7 @@ pub struct HeaderEntry {
 /// caller that needs the refusal as an [`IggyError`] rather than a serde error
 /// can convert it with `HeaderEntry::try_from`.
 #[derive(Deserialize)]
-pub(crate) struct RawHeaderEntry {
+pub struct RawHeaderEntry {
     key: RawHeaderField,
     value: RawHeaderField,
 }
@@ -1069,6 +1152,12 @@ impl TryFrom<RawHeaderEntry> for HeaderEntry {
     }
 }
 
+/// Serializes optional user headers as a list of [`HeaderEntry`], or as none.
+/// It is the `serialize_with` function of a user headers field.
+///
+/// # Errors
+///
+/// The error of `serializer`.
 pub fn serialize_headers<S>(headers: &Option<UserHeaders>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -1090,24 +1179,34 @@ where
     }
 }
 
+/// Deserializes optional user headers from a list of [`HeaderEntry`], or
+/// from none. A later entry replaces an earlier one with the same key. It is
+/// the `deserialize_with` function of a user headers field.
+///
+/// # Errors
+///
+/// The error of `deserializer` for input that is neither null nor a list of
+/// valid entries.
 pub fn deserialize_headers<'de, D>(deserializer: D) -> Result<Option<UserHeaders>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let entries: Option<Vec<HeaderEntry>> = Option::deserialize(deserializer)?;
-    match entries {
-        Some(vec) => {
-            let mut map = UserHeaders::new();
-            for entry in vec {
-                map.insert(entry.key, entry.value);
-            }
-            Ok(Some(map))
+    Ok(entries.map(|entries| {
+        let mut headers = UserHeaders::new();
+        for entry in entries {
+            let _: Option<HeaderValue> = headers.insert(entry.key, entry.value);
         }
-        None => Ok(None),
-    }
+        headers
+    }))
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::wire_conversions::{user_headers_from_wire, user_headers_to_wire};
@@ -1177,7 +1276,7 @@ mod tests {
             IggyError::InvalidHeaderKey.as_code()
         );
 
-        let from_string_res = HeaderKey::try_from(value.clone());
+        let from_string_res = HeaderKey::try_from(value);
         assert!(from_string_res.is_err());
         assert_eq!(
             from_string_res.unwrap_err().as_code(),
@@ -1386,19 +1485,19 @@ mod tests {
 
     #[test]
     fn to_string_value_for_int32_kind() {
-        let header_value: HeaderValue = 123456i32.into();
+        let header_value: HeaderValue = 123_456_i32.into();
         assert_eq!(header_value.to_string_value(), "123456");
     }
 
     #[test]
     fn to_string_value_for_int64_kind() {
-        let header_value: HeaderValue = 123456789i64.into();
+        let header_value: HeaderValue = 123_456_789_i64.into();
         assert_eq!(header_value.to_string_value(), "123456789");
     }
 
     #[test]
     fn to_string_value_for_int128_kind() {
-        let header_value: HeaderValue = 123456789123456789i128.into();
+        let header_value: HeaderValue = 123_456_789_123_456_789_i128.into();
         assert_eq!(header_value.to_string_value(), "123456789123456789");
     }
 
@@ -1416,19 +1515,19 @@ mod tests {
 
     #[test]
     fn to_string_value_for_uint32_kind() {
-        let header_value: HeaderValue = 123456u32.into();
+        let header_value: HeaderValue = 123_456_u32.into();
         assert_eq!(header_value.to_string_value(), "123456");
     }
 
     #[test]
     fn to_string_value_for_uint64_kind() {
-        let header_value: HeaderValue = 123456789u64.into();
+        let header_value: HeaderValue = 123_456_789_u64.into();
         assert_eq!(header_value.to_string_value(), "123456789");
     }
 
     #[test]
     fn to_string_value_for_uint128_kind() {
-        let header_value: HeaderValue = 123456789123456789u128.into();
+        let header_value: HeaderValue = 123_456_789_123_456_789_u128.into();
         assert_eq!(header_value.to_string_value(), "123456789123456789");
     }
 
@@ -1504,10 +1603,10 @@ mod tests {
         let mut bytes = BytesMut::new();
         for (key, value) in &headers {
             bytes.put_u8(key.kind.as_code());
-            bytes.put_u32_le(key.value.len() as u32);
+            bytes.put_u32_le(u32::try_from(key.value.len()).unwrap());
             bytes.put_slice(&key.value);
             bytes.put_u8(value.kind.as_code());
-            bytes.put_u32_le(value.value.len() as u32);
+            bytes.put_u32_le(u32::try_from(value.value.len()).unwrap());
             bytes.put_slice(&value.value);
         }
 
@@ -1613,23 +1712,23 @@ mod tests {
 
     #[test]
     fn header_value_should_convert_to_i32() {
-        let header_value: HeaderValue = 123456i32.into();
+        let header_value: HeaderValue = 123_456_i32.into();
         let extracted: i32 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456);
+        assert_eq!(extracted, 123_456);
     }
 
     #[test]
     fn header_value_should_convert_to_i64() {
-        let header_value: HeaderValue = 123456789i64.into();
+        let header_value: HeaderValue = 123_456_789_i64.into();
         let extracted: i64 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456789);
+        assert_eq!(extracted, 123_456_789);
     }
 
     #[test]
     fn header_value_should_convert_to_i128() {
-        let header_value: HeaderValue = 123456789123456789i128.into();
+        let header_value: HeaderValue = 123_456_789_123_456_789_i128.into();
         let extracted: i128 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456789123456789);
+        assert_eq!(extracted, 123_456_789_123_456_789);
     }
 
     #[test]
@@ -1648,23 +1747,23 @@ mod tests {
 
     #[test]
     fn header_value_should_convert_to_u32() {
-        let header_value: HeaderValue = 123456u32.into();
+        let header_value: HeaderValue = 123_456_u32.into();
         let extracted: u32 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456);
+        assert_eq!(extracted, 123_456);
     }
 
     #[test]
     fn header_value_should_convert_to_u64() {
-        let header_value: HeaderValue = 123456789u64.into();
+        let header_value: HeaderValue = 123_456_789_u64.into();
         let extracted: u64 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456789);
+        assert_eq!(extracted, 123_456_789);
     }
 
     #[test]
     fn header_value_should_convert_to_u128() {
-        let header_value: HeaderValue = 123456789123456789u128.into();
+        let header_value: HeaderValue = 123_456_789_123_456_789_u128.into();
         let extracted: u128 = header_value.try_into().unwrap();
-        assert_eq!(extracted, 123456789123456789);
+        assert_eq!(extracted, 123_456_789_123_456_789);
     }
 
     #[test]
@@ -1704,7 +1803,7 @@ mod tests {
 
     #[test]
     fn header_value_ref_should_convert_to_i32() {
-        let value = 123456i32;
+        let value = 123_456_i32;
         let header_value: HeaderValue = value.into();
         let extracted: i32 = (&header_value).try_into().unwrap();
         assert_eq!(extracted, value);
@@ -1759,7 +1858,7 @@ mod tests {
             value: Bytes::from(vec![1, 2]), // 2 bytes, needs 8
             _marker: PhantomData,
         };
-        let display = format!("{}", field);
+        let display = format!("{field}");
         assert!(display.contains("<malformed float64>"));
     }
 

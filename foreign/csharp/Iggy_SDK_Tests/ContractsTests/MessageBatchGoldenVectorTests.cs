@@ -21,6 +21,7 @@ using Apache.Iggy.Contracts.Tcp;
 using Apache.Iggy.Encryption;
 using Apache.Iggy.Exceptions;
 using Apache.Iggy.Extensions;
+using Apache.Iggy.Headers;
 using Apache.Iggy.Vsr;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Messages;
@@ -113,6 +114,49 @@ public sealed class MessageBatchGoldenVectorTests
         var wireId = BinaryPrimitives.ReadUInt128LittleEndian(buffer.AsSpan(frameStart + 8, 16));
         Assert.Equal(message.Header.Id, wireId);
         Assert.Equal(buffer.Length, written);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateMessage_EmptyPayload_EncodesAFrameWithZeroPayloadLength(bool withUserHeaders)
+    {
+        Dictionary<HeaderKey, HeaderValue>? userHeaders = withUserHeaders
+            ? new Dictionary<HeaderKey, HeaderValue>
+            {
+                [HeaderKey.FromString("kind")] = HeaderValue.FromString("tombstone")
+            }
+            : null;
+        var message = new Message(new UInt128(0, 7), ReadOnlyMemory<byte>.Empty, userHeaders);
+        var headersLength = TcpContracts.HeadersByteLength(userHeaders);
+        var streamId = Identifier.Numeric(1);
+        var topicId = Identifier.Numeric(2);
+        var partitioning = Partitioning.None();
+
+        var buffer = new byte[TcpMessageStreamHelpers.CalculateMessageBytesCount([message], null)
+                              + 2 + streamId.Length + 2 + topicId.Length + 2 + partitioning.Length + 4 + 4];
+        var written = TcpContracts.CreateMessage(buffer, streamId, topicId, partitioning, [message]);
+
+        var metadataLength = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(0, 4));
+        var batchStart = 4 + metadataLength;
+        var frameStart = batchStart + BatchWireFormat.BATCH_HEADER_SIZE;
+        var frameEnd = frameStart + BatchWireFormat.FRAME_HEADER_SIZE + headersLength;
+        Assert.Equal(frameEnd, written);
+        Assert.Equal((ulong)(frameEnd - batchStart),
+            BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(batchStart + 32, 8)));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(batchStart + 48, 4)));
+        Assert.Equal(new UInt128(0, 7), BinaryPrimitives.ReadUInt128LittleEndian(buffer.AsSpan(frameStart + 8, 16)));
+        Assert.Equal(headersLength, BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(frameStart + 32, 4)));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(frameStart + 36, 4)));
+
+        var expectedHeaders = new byte[headersLength];
+        if (userHeaders is not null)
+        {
+            TcpContracts.WriteHeadersTo(expectedHeaders, userHeaders);
+        }
+
+        Assert.Equal(expectedHeaders,
+            buffer.AsSpan(frameStart + BatchWireFormat.FRAME_HEADER_SIZE, headersLength).ToArray());
     }
 
     [Fact]

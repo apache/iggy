@@ -21,26 +21,41 @@ use charming::{
         Axis, DataView, DataZoom, DataZoomType, Feature, Grid, Legend, LegendSelectedMode,
         LegendType, Restore, SaveAsImage, Title, Toolbox, ToolboxDataZoom,
     },
-    datatype::DataPoint,
     element::{
-        AxisLabel, AxisPointer, AxisPointerType, AxisType, Emphasis, ItemStyle, Label,
-        LabelPosition, LineStyle, NameLocation, Orient, SplitLine, Symbol, TextAlign, TextStyle,
-        Tooltip,
+        AxisLabel, AxisPointer, AxisPointerType, AxisType, Emphasis, ItemStyle, LineStyle,
+        NameLocation, Orient, SplitLine, TextAlign, TextStyle, Tooltip, Trigger,
     },
-    series::{Bar, Line, Scatter},
+    series::{Bar, Line},
 };
 
+/// Builder of the report charts on top of a `charming` chart. Each method consumes the builder
+/// and returns it with one more axis or series.
 pub struct IggyChart {
+    /// The chart built so far, for the options that the builder does not cover and for rendering.
     pub inner: Chart,
 }
 
 const AXIS_TEXT_SIZE: u32 = 16;
+const LEGEND_TEXT_SIZE: u32 = 12;
+/// Room for the y axis labels and the y axis name.
+const GRID_LEFT: i32 = 70;
+/// Margins of a card chart in pixels: the legend above the grid, the x axis labels below it.
+const CARD_GRID_TOP: i32 = 40;
+const CARD_GRID_RIGHT: i32 = 24;
+const CARD_GRID_BOTTOM: i32 = 32;
+/// Room under the grid of a zoomable card chart for the x axis labels and the slider below them.
+const ZOOM_CARD_GRID_BOTTOM: i32 = 76;
+const ZOOM_SLIDER_BOTTOM: i32 = 8;
+const TRANSPARENT: &str = "transparent";
 
 impl IggyChart {
     /// Create a new `IggyChart` with default tooltip, legend, grid, and toolbox.
+    #[must_use]
     pub fn new(title: &str, subtext: &str, dark: bool, strip_title_and_subtext: bool) -> Self {
         let chart = Chart::new();
-        let chart = if !strip_title_and_subtext {
+        let chart = if strip_title_and_subtext {
+            chart
+        } else {
             chart.title(
                 Title::new()
                     .text(title)
@@ -51,14 +66,8 @@ impl IggyChart {
                     .left("50%")
                     .top("1%"),
             )
-        } else {
-            chart
         };
-        let grid_top = if !strip_title_and_subtext {
-            "16%"
-        } else {
-            "4%"
-        };
+        let grid_top = if strip_title_and_subtext { "4%" } else { "16%" };
 
         let chart = chart
             .tooltip(Tooltip::new().axis_pointer(AxisPointer::new().type_(AxisPointerType::Cross)))
@@ -69,14 +78,20 @@ impl IggyChart {
                     .top("middle")
                     .orient(Orient::Vertical)
                     .selected_mode(LegendSelectedMode::Multiple)
-                    .text_style(TextStyle::new().font_size(12))
+                    .text_style(TextStyle::new().font_size(LEGEND_TEXT_SIZE))
                     .padding(10)
                     .item_gap(10)
                     .item_width(25)
                     .item_height(14)
                     .type_(LegendType::Scroll),
             )
-            .grid(Grid::new().left(70).right("20%").top(grid_top).bottom("8%"))
+            .grid(
+                Grid::new()
+                    .left(GRID_LEFT)
+                    .right("20%")
+                    .top(grid_top)
+                    .bottom("8%"),
+            )
             .data_zoom(
                 DataZoom::new()
                     .show(true)
@@ -104,7 +119,53 @@ impl IggyChart {
         Self { inner: chart }
     }
 
+    /// A chart for a card on a page: no title, no toolbox and no zoom slider, the legend above the
+    /// grid and margins in pixels, so a short chart keeps its axis labels clear. The card draws the
+    /// background.
+    #[must_use]
+    pub fn card() -> Self {
+        Self::card_with_grid_bottom(CARD_GRID_BOTTOM)
+    }
+
+    /// A card chart with a zoom slider under the x axis, so a reader can narrow a long run down to
+    /// one peak. The slider takes no mouse wheel events, so the page still scrolls over the chart.
+    #[must_use]
+    pub fn zoomable_card() -> Self {
+        let chart = Self::card_with_grid_bottom(ZOOM_CARD_GRID_BOTTOM)
+            .inner
+            .data_zoom(
+                DataZoom::new()
+                    .type_(DataZoomType::Slider)
+                    .bottom(ZOOM_SLIDER_BOTTOM)
+                    .start(0)
+                    .end(100),
+            );
+        Self { inner: chart }
+    }
+
+    fn card_with_grid_bottom(grid_bottom: i32) -> Self {
+        let chart = Chart::new()
+            .background_color(TRANSPARENT)
+            .tooltip(Tooltip::new().trigger(Trigger::Axis))
+            .legend(
+                Legend::new()
+                    .show(true)
+                    .top(0)
+                    .type_(LegendType::Scroll)
+                    .text_style(TextStyle::new().font_size(LEGEND_TEXT_SIZE)),
+            )
+            .grid(
+                Grid::new()
+                    .left(GRID_LEFT)
+                    .right(CARD_GRID_RIGHT)
+                    .top(CARD_GRID_TOP)
+                    .bottom(grid_bottom),
+            );
+        Self { inner: chart }
+    }
+
     /// Configure the X axis (time axis).
+    #[must_use]
     pub fn with_time_x_axis(mut self) -> Self {
         self.inner = self.inner.x_axis(
             Axis::new()
@@ -118,6 +179,7 @@ impl IggyChart {
     }
 
     /// Configure the X axis (category axis).
+    #[must_use]
     pub fn with_category_x_axis(mut self, axis_label: &str, categories: Vec<String>) -> Self {
         self.inner = self.inner.x_axis(
             Axis::new()
@@ -133,24 +195,21 @@ impl IggyChart {
     }
 
     /// Configure a Y axis for e.g. throughput in msg/s or MB/s.
-    pub fn with_y_axis(mut self, axis_label: &str) -> Self {
-        self.inner = self.inner.y_axis(
-            Axis::new()
-                .type_(AxisType::Value)
-                .name(axis_label)
-                .name_location(NameLocation::Middle)
-                .name_rotation(90)
-                .name_text_style(TextStyle::new().font_size(AXIS_TEXT_SIZE))
-                .name_gap(44)
-                .position("left")
-                .axis_label(AxisLabel::new())
-                .split_line(SplitLine::new().show(true)),
-        );
-        self
+    #[must_use]
+    pub fn with_y_axis(self, axis_label: &str) -> Self {
+        self.with_left_y_axis(AxisType::Value, axis_label)
+    }
+
+    /// Configure a logarithmic Y axis, for values that span orders of magnitude, such as a run's
+    /// latency percentiles.
+    #[must_use]
+    pub fn with_log_y_axis(self, axis_label: &str) -> Self {
+        self.with_left_y_axis(AxisType::Log, axis_label)
     }
 
     /// Configure dual Y axes for e.g. throughput in MB/s and msg/s.
-    pub fn with_dual_y_axis(mut self, y1_label: &str, y2_label: &str) -> Self {
+    #[must_use]
+    pub(crate) fn with_dual_y_axis(mut self, y1_label: &str, y2_label: &str) -> Self {
         // Configure left Y axis (MB/s)
         self.inner = self.inner.y_axis(
             Axis::new()
@@ -180,45 +239,12 @@ impl IggyChart {
         self
     }
 
-    pub fn add_series(mut self, name: &str, data: Vec<f64>, symbol: Symbol, color: &str) -> Self {
-        let line = Line::new()
-            .name(name)
-            .data(data)
-            .symbol(symbol)
-            .symbol_size(8.0)
-            .line_style(LineStyle::new().width(3.0))
-            .item_style(ItemStyle::new().color(color));
-
-        self.inner = self.inner.series(line);
-        self
-    }
-
-    pub fn add_dual_series(
-        mut self,
-        name: &str,
-        data: Vec<f64>,
-        symbol: Symbol,
-        color: &str,
-        y_axis_index: usize,
-    ) -> Self {
-        let line = Line::new()
-            .name(name)
-            .data(data)
-            .symbol(symbol)
-            .symbol_size(8.0)
-            .line_style(LineStyle::new().width(3.0))
-            .item_style(ItemStyle::new().color(color))
-            .y_axis_index(y_axis_index as f64);
-
-        self.inner = self.inner.series(line);
-        self
-    }
-
     /// Add a new line series to the chart.
     ///
     /// `name` is displayed in the legend. `points` is a list of `[x, y]` pairs.
     /// Use `color` if you want a custom color (e.g. `#FF0000`), otherwise pass `None`.
     /// `opacity` controls the line opacity (use e.g. 1.0 for solid line, 0.3 for translucent).
+    #[must_use]
     pub fn add_time_series(
         mut self,
         name: &str,
@@ -242,7 +268,14 @@ impl IggyChart {
     }
 
     /// Add a bar series (for histograms).
-    pub fn add_bar_series(mut self, name: &str, data: Vec<f64>, color: &str, opacity: f64) -> Self {
+    #[must_use]
+    pub(crate) fn add_bar_series(
+        mut self,
+        name: &str,
+        data: Vec<f64>,
+        color: &str,
+        opacity: f64,
+    ) -> Self {
         let bar = Bar::new()
             .name(name)
             .data(data)
@@ -255,7 +288,8 @@ impl IggyChart {
     }
 
     /// Add a smooth line series (for PDF curves).
-    pub fn add_smooth_line_series(
+    #[must_use]
+    pub(crate) fn add_smooth_line_series(
         mut self,
         name: &str,
         data: Vec<Vec<f64>>,
@@ -275,33 +309,13 @@ impl IggyChart {
         self
     }
 
-    /// Add a scatter series with labels (for percentile markers).
-    pub fn add_scatter_series(
-        mut self,
-        name: &str,
-        data: Vec<DataPoint>,
-        symbol_size: f64,
-        color: &str,
-    ) -> Self {
-        let scatter = Scatter::new()
-            .name(name)
-            .data(data)
-            .symbol_size(symbol_size)
-            .item_style(ItemStyle::new().color(color))
-            .label(
-                Label::new()
-                    .show(true)
-                    .position(LabelPosition::Top)
-                    .font_size(11)
-                    .formatter("{b}"),
-            );
-
-        self.inner = self.inner.series(scatter);
-        self
-    }
-
     /// Add a new line series to the chart with specified Y axis.
-    /// y_axis_index: 0 for left axis, 1 for right axis
+    /// `y_axis_index`: 0 for left axis, 1 for right axis
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`ECharts` takes the axis index as a number, and a chart has a few y axes, far below 2^53"
+    )]
     pub fn add_dual_time_line_series(
         mut self,
         name: &str,
@@ -324,6 +338,22 @@ impl IggyChart {
         }
 
         self.inner = self.inner.series(line);
+        self
+    }
+
+    fn with_left_y_axis(mut self, axis_type: AxisType, axis_label: &str) -> Self {
+        self.inner = self.inner.y_axis(
+            Axis::new()
+                .type_(axis_type)
+                .name(axis_label)
+                .name_location(NameLocation::Middle)
+                .name_rotation(90)
+                .name_text_style(TextStyle::new().font_size(AXIS_TEXT_SIZE))
+                .name_gap(44)
+                .position("left")
+                .axis_label(AxisLabel::new())
+                .split_line(SplitLine::new().show(true)),
+        );
         self
     }
 }

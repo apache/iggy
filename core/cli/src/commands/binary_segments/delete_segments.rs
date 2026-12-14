@@ -23,12 +23,16 @@ use iggy_common::Identifier;
 use iggy_common::delete_segments::DeleteSegments;
 use tracing::{Level, event};
 
+/// Deletes segments of a partition.
 pub struct DeleteSegmentsCmd {
     delete_segments: DeleteSegments,
 }
 
 impl DeleteSegmentsCmd {
-    pub fn new(
+    /// Creates the command that deletes `segments_count` segments of partition
+    /// `partition_id` in topic `topic_id` of stream `stream_id`.
+    #[must_use]
+    pub const fn new(
         stream_id: Identifier,
         topic_id: Identifier,
         partition_id: u32,
@@ -51,7 +55,7 @@ impl CliCommand for DeleteSegmentsCmd {
         let mut segments = String::from("segment");
         if self.delete_segments.segments_count > 1 {
             segments.push('s');
-        };
+        }
 
         format!(
             "delete {} {segments} for topic with ID: {}, stream with ID: {} and partition with ID: {}",
@@ -66,7 +70,7 @@ impl CliCommand for DeleteSegmentsCmd {
         let mut segments = String::from("segment");
         if self.delete_segments.segments_count > 1 {
             segments.push('s');
-        };
+        }
 
         client
             .delete_segments(

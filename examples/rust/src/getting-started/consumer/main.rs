@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls the messages of `getting-started-producer`: 5 batches of 10 from
+//! stream 0, topic 0 and partition 0. The only flag is
+//! `--tcp-server-address <server-address>`.
+
 use iggy::prelude::*;
 use std::env;
 use std::error::Error;
@@ -34,11 +38,11 @@ const BATCHES_LIMIT: u32 = 5;
 async fn main() -> Result<(), Box<dyn Error>> {
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     let client = IggyClientBuilder::new()
         .with_tcp()
-        .with_server_address(get_tcp_server_addr())
+        .with_server_address(get_tcp_server_addr()?)
         .build()?;
 
     // Or, instead of above lines, you can just use below code, which will create a Iggy
@@ -46,7 +50,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // let client = IggyClient::default();
 
     client.connect().await?;
-    client
+    let _: IdentityInfo = client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
         .await?;
 
@@ -112,24 +116,22 @@ fn handle_message(message: &IggyMessage) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn get_tcp_server_addr() -> String {
+fn get_tcp_server_addr() -> Result<String, Box<dyn Error>> {
     let default_server_addr = "127.0.0.1:8090".to_string();
     let argument_name = env::args().nth(1);
     let tcp_server_addr = env::args().nth(2);
 
-    if argument_name.is_none() && tcp_server_addr.is_none() {
-        default_server_addr
-    } else {
-        let argument_name = argument_name.unwrap();
-        if argument_name != "--tcp-server-address" {
-            panic!(
-                "Invalid argument {}! Usage: {} --tcp-server-address <server-address>",
-                argument_name,
-                env::args().next().unwrap()
-            );
+    match (argument_name, tcp_server_addr) {
+        (None, None) => Ok(default_server_addr),
+        (Some(argument_name), Some(tcp_server_addr)) if argument_name == "--tcp-server-address" => {
+            info!("Using server address: {}", tcp_server_addr);
+            Ok(tcp_server_addr)
         }
-        let tcp_server_addr = tcp_server_addr.unwrap();
-        info!("Using server address: {}", tcp_server_addr);
-        tcp_server_addr
+        (argument_name, _) => Err(format!(
+            "Invalid argument {}! Usage: {} --tcp-server-address <server-address>",
+            argument_name.unwrap_or_default(),
+            env::args().next().unwrap_or_default()
+        )
+        .into()),
     }
 }

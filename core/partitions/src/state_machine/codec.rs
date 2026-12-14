@@ -30,7 +30,9 @@ pub const MACHINE_COMMAND_HEADER_SIZE: usize = 8;
 /// [`Operation::StateMachineCommand`]: iggy_binary_protocol::Operation::StateMachineCommand
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineCommand<'a> {
+    /// The kind, which names the state machine that applies the command.
     pub kind: CommandKind,
+    /// The bytes past the header, which only that machine reads.
     pub payload: &'a [u8],
 }
 
@@ -60,13 +62,14 @@ impl<'a> MachineCommand<'a> {
     ///
     /// # Errors
     /// Returns an error when the body would exceed [`COMMAND_BYTES_MAX`].
+    #[cfg(any(test, feature = "simulator"))]
     pub fn encode(&self) -> Result<Vec<u8>, CommandEncodeError> {
         let mut body = vec![0; self.encoded_len()?];
         self.encode_into(&mut body);
         Ok(body)
     }
 
-    /// The length of [`Self::encode`]'s body.
+    /// The length of the command's prepare body.
     ///
     /// # Errors
     /// Returns an error when the body would exceed [`COMMAND_BYTES_MAX`].
@@ -87,10 +90,20 @@ impl<'a> MachineCommand<'a> {
     }
 }
 
+/// Why a prepare body is not a [`MachineCommand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandDecodeError {
-    Short { length: usize },
-    TooLarge { length: usize },
+    /// The body ends inside the header.
+    Short {
+        /// Length of the body in bytes.
+        length: usize,
+    },
+    /// The body is above [`COMMAND_BYTES_MAX`].
+    TooLarge {
+        /// Length of the body in bytes.
+        length: usize,
+    },
+    /// The padding after the kind is not zero.
     ReservedBytes,
 }
 
@@ -114,9 +127,14 @@ impl fmt::Display for CommandDecodeError {
 
 impl std::error::Error for CommandDecodeError {}
 
+/// Why a [`MachineCommand`] has no prepare body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandEncodeError {
-    TooLarge { length: usize },
+    /// The body would be above [`COMMAND_BYTES_MAX`].
+    TooLarge {
+        /// Length the body would have in bytes.
+        length: usize,
+    },
 }
 
 impl fmt::Display for CommandEncodeError {

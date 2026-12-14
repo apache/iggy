@@ -22,11 +22,22 @@ use terminal_size::{Width, terminal_size};
 /// Terminal width threshold for switching between narrow and wide table layouts
 pub const WIDE_LAYOUT_THRESHOLD: u16 = 140;
 
+/// Width assumed when the output is not a terminal.
+const FALLBACK_TERMINAL_WIDTH: u16 = 80;
+
 /// Returns current terminal width in columns
+#[must_use]
 pub fn get_terminal_width() -> u16 {
-    terminal_size().map(|(Width(w), _)| w).unwrap_or(80)
+    terminal_size().map_or(FALLBACK_TERMINAL_WIDTH, |(Width(w), _)| w)
 }
 
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde `serialize_with` passes the field by reference"
+    )
+)]
 pub(crate) fn round_float<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -34,10 +45,11 @@ where
     serializer.serialize_f64((value * 1000.0).round() / 1000.0)
 }
 
-/// Calculate the minimum value from a TimeSeries
+/// Calculate the minimum value from a `TimeSeries`
 ///
-/// Returns None if the TimeSeries has no points
-pub fn min(series: &TimeSeries) -> Option<f64> {
+/// Returns None if the `TimeSeries` has no points
+#[must_use]
+pub(crate) fn min(series: &TimeSeries) -> Option<f64> {
     series
         .points
         .iter()
@@ -45,10 +57,11 @@ pub fn min(series: &TimeSeries) -> Option<f64> {
         .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
 }
 
-/// Calculate the maximum value from a TimeSeries
+/// Calculate the maximum value from a `TimeSeries`
 ///
-/// Returns None if the TimeSeries has no points
-pub fn max(series: &TimeSeries) -> Option<f64> {
+/// Returns None if the `TimeSeries` has no points
+#[must_use]
+pub(crate) fn max(series: &TimeSeries) -> Option<f64> {
     series
         .points
         .iter()
@@ -60,6 +73,17 @@ pub fn max(series: &TimeSeries) -> Option<f64> {
 ///
 /// Reduces `points` to at most `threshold` points while preserving visual shape
 /// (peaks, valleys, trends). Returns a clone if `points.len() <= threshold`.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "indexes and counts of an in-memory slice are far below 2^53, so `f64` holds them exactly, and a bucket edge is between 0 and `len - 2`"
+)]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "`mul_add` rounds once, so it could pick other points, and without the `fma` target feature it is a slow software call"
+)]
 pub fn lttb_downsample(points: &[TimePoint], threshold: usize) -> Vec<TimePoint> {
     let len = points.len();
     if len <= threshold || threshold < 3 {
@@ -119,6 +143,11 @@ pub fn lttb_downsample(points: &[TimePoint], threshold: usize) -> Vec<TimePoint>
 /// Calculate the population standard deviation of `values`
 ///
 /// Returns None if there are fewer than 2 values
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the length of an in-memory slice is far below 2^53, so `f64` holds it exactly"
+)]
 pub fn std_dev_values(values: &[f64]) -> Option<f64> {
     let count = values.len();
 
@@ -140,10 +169,11 @@ pub fn std_dev_values(values: &[f64]) -> Option<f64> {
     Some(variance.sqrt())
 }
 
-/// Calculate the standard deviation of values from a TimeSeries
+/// Calculate the standard deviation of values from a `TimeSeries`
 ///
-/// Returns None if the TimeSeries has fewer than 2 points
-pub fn std_dev(series: &TimeSeries) -> Option<f64> {
+/// Returns None if the `TimeSeries` has fewer than 2 points
+#[must_use]
+pub(crate) fn std_dev(series: &TimeSeries) -> Option<f64> {
     let values: Vec<f64> = series.points.iter().map(|p| p.value).collect();
     std_dev_values(&values)
 }
@@ -155,8 +185,8 @@ mod tests {
     fn make_points(values: impl IntoIterator<Item = f64>) -> Vec<TimePoint> {
         values
             .into_iter()
-            .enumerate()
-            .map(|(i, v)| TimePoint::new(i as f64, v))
+            .zip(0_u32..)
+            .map(|(v, i)| TimePoint::new(f64::from(i), v))
             .collect()
     }
 
@@ -176,14 +206,14 @@ mod tests {
 
     #[test]
     fn lttb_reduces_count() {
-        let pts = make_points((0..10_000).map(|i| (i as f64).sin()));
+        let pts = make_points((0..10_000).map(|i| f64::from(i).sin()));
         let result = lttb_downsample(&pts, 100);
         assert_eq!(result.len(), 100);
     }
 
     #[test]
     fn lttb_preserves_endpoints() {
-        let pts = make_points((0..1000).map(|i| i as f64 * 0.1));
+        let pts = make_points((0..1000).map(|i| f64::from(i) * 0.1));
         let result = lttb_downsample(&pts, 50);
         assert_eq!(result.first().unwrap().time_s, pts.first().unwrap().time_s);
         assert_eq!(result.last().unwrap().time_s, pts.last().unwrap().time_s);
@@ -195,11 +225,11 @@ mod tests {
         let pts: Vec<TimePoint> = (0..500)
             .map(|i| {
                 let v = if (i / 50) % 2 == 0 {
-                    (i % 50) as f64
+                    f64::from(i % 50)
                 } else {
-                    (50 - i % 50) as f64
+                    f64::from(50 - i % 50)
                 };
-                TimePoint::new(i as f64, v)
+                TimePoint::new(f64::from(i), v)
             })
             .collect();
 
@@ -207,7 +237,7 @@ mod tests {
         let result_values: Vec<f64> = result.iter().map(|p| p.value).collect();
         let max_val = result_values
             .iter()
-            .cloned()
+            .copied()
             .fold(f64::NEG_INFINITY, f64::max);
         // LTTB should retain the peaks (value = 50) in the downsampled output
         assert!(
@@ -218,7 +248,7 @@ mod tests {
 
     #[test]
     fn lttb_edge_cases() {
-        assert!(lttb_downsample(&[], 10).is_empty());
+        assert_eq!(lttb_downsample(&[], 10), Vec::<TimePoint>::new());
         let one = make_points([42.0]);
         assert_eq!(lttb_downsample(&one, 10), one);
         let two = make_points([1.0, 2.0]);

@@ -64,7 +64,7 @@ impl From<RustPartitionContext> for PartitionContext {
 #[pymethods]
 impl PartitionContext {
     #[new]
-    fn new(incarnation: u64, owner_generation: u64, metadata_op: u64) -> Self {
+    const fn new(incarnation: u64, owner_generation: u64, metadata_op: u64) -> Self {
         Self {
             incarnation,
             owner_generation,
@@ -100,13 +100,13 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// The partition the message was read from.
     #[getter]
-    fn partition_id(&self) -> u32 {
+    const fn partition_id(&self) -> u32 {
         self.inner.partition_id()
     }
 
     /// The offset of the message. Committing it marks the message as consumed.
     #[getter]
-    fn offset(&self) -> u64 {
+    const fn offset(&self) -> u64 {
         self.inner.offset()
     }
 
@@ -156,49 +156,49 @@ impl ReceiveMessage {
 
     /// Retrieves the offset of the received message.
     /// The offset represents the position of the message within its topic.
-    pub fn offset(&self) -> u64 {
+    pub const fn offset(&self) -> u64 {
         self.inner.header.offset
     }
 
     /// Retrieves the timestamp of the received message.
     /// The timestamp represents the time of the message within its topic.
-    pub fn timestamp(&self) -> u64 {
+    pub const fn timestamp(&self) -> u64 {
         self.inner.header.timestamp
     }
 
     /// Retrieves the origin timestamp of the received message.
     /// The origin timestamp represents when the message was originally created.
-    pub fn origin_timestamp(&self) -> u64 {
+    pub const fn origin_timestamp(&self) -> u64 {
         self.inner.header.origin_timestamp
     }
 
     /// Retrieves the id of the received message.
     /// The id represents unique identifier of the message within its topic.
-    pub fn id(&self) -> u128 {
+    pub const fn id(&self) -> u128 {
         self.inner.header.id
     }
 
     /// Retrieves the checksum of the received message.
     /// The checksum represents the integrity of the message within its topic.
-    pub fn checksum(&self) -> u64 {
+    pub const fn checksum(&self) -> u64 {
         self.inner.header.checksum
     }
 
     /// Retrieves the length of the received message.
     /// The length represents the length of the payload.
-    pub fn length(&self) -> u32 {
+    pub const fn length(&self) -> u32 {
         self.inner.header.payload_length
     }
 
     /// Retrieves the partition this message belongs to.
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.checkpoint.partition_id()
     }
 
     /// The position after this message, to commit it and every earlier message of its
     /// partition with `PartitionReader.commit()` or `IggyConsumer.commit()`. The reader or
     /// consumer that delivered the message must commit it.
-    pub fn checkpoint(&self) -> Checkpoint {
+    pub const fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             inner: self.checkpoint,
         }
@@ -258,7 +258,7 @@ impl PolledMessages {
 
 /// A batch that becomes a `PolledMessages` where pyo3 hands the result to Python, so the
 /// conversion holds the GIL on no Tokio worker.
-pub(crate) struct PolledBatch(pub(crate) RustPolledMessages);
+pub struct PolledBatch(pub(crate) RustPolledMessages);
 
 impl<'py> IntoPyObject<'py> for PolledBatch {
     type Target = PolledMessages;
@@ -275,13 +275,13 @@ impl<'py> IntoPyObject<'py> for PolledBatch {
 impl PolledMessages {
     /// The partition the batch was read from.
     #[getter]
-    fn partition_id(&self) -> u32 {
+    const fn partition_id(&self) -> u32 {
         self.partition_id
     }
 
     /// The offset of the newest message in the partition when the batch was read.
     #[getter]
-    fn current_offset(&self) -> u64 {
+    const fn current_offset(&self) -> u64 {
         self.current_offset
     }
 
@@ -318,7 +318,7 @@ impl PolledMessages {
     /// refuses it with `InvalidCommand` (3). It keeps the partition history of the batch, so a
     /// read after the partition was deleted and created again, or after its consumer group
     /// owner changed, raises `HistoryUnavailable` (87) instead of reading the new partition.
-    fn continuation(&self) -> PollingStrategy {
+    const fn continuation(&self) -> PollingStrategy {
         PollingStrategy {
             inner: self.continuation,
         }

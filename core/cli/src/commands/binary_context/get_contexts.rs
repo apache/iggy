@@ -24,17 +24,23 @@ use iggy_common::Client;
 
 use super::common::ContextManager;
 
+/// How `iggy context list` prints the contexts.
 pub enum GetContextsOutput {
+    /// A table with a header row.
     Table,
+    /// One context name per line.
     List,
 }
 
+/// Lists the contexts, with a `*` after the name of the active one.
 pub struct GetContextsCmd {
     output: GetContextsOutput,
 }
 
 impl GetContextsCmd {
-    pub fn new(output: GetContextsOutput) -> Self {
+    /// Creates the command that prints in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetContextsOutput) -> Self {
         Self { output }
     }
 
@@ -49,7 +55,7 @@ impl GetContextsCmd {
 
 impl Default for GetContextsCmd {
     fn default() -> Self {
-        GetContextsCmd {
+        Self {
             output: GetContextsOutput::Table,
         }
     }
@@ -81,17 +87,17 @@ impl CliCommand for GetContextsCmd {
         match self.output {
             GetContextsOutput::Table => {
                 let mut table = Table::new();
-                table.set_header(vec!["Name"]);
+                let _: &mut Table = table.set_header(vec!["Name"]);
 
-                contexts_map.iter().for_each(|(name, _)| {
-                    let printed_name = GetContextsCmd::format_name(name, &active_context_key);
-                    table.add_row(vec![printed_name]);
-                });
+                for name in contexts_map.keys() {
+                    let printed_name = Self::format_name(name, &active_context_key);
+                    let _: &mut Table = table.add_row(vec![printed_name]);
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetContextsOutput::List => contexts_map.iter().for_each(|(name, _)| {
-                let printed_name = GetContextsCmd::format_name(name, &active_context_key);
+                let printed_name = Self::format_name(name, &active_context_key);
                 event!(target: PRINT_TARGET, Level::INFO, printed_name);
             }),
         }

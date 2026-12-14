@@ -30,14 +30,20 @@ public interface CommandCode {
     enum System implements CommandCode {
         PING(1),
         GET_STATS(10),
+        GET_SNAPSHOT(11),
         GET_CLUSTER_METADATA(12),
         DESCRIBE_OPTIONS(13),
         BIND_SESSION(15),
         UPDATE_RESOURCE(16),
         GET_METADATA_CHANGES(17),
+        RETIRE_GEO_ORIGIN(18),
+        GET_CLUSTER_IDENTITY(19),
         GET_ME(20),
         GET_CLIENT(21),
-        GET_ALL_CLIENTS(22);
+        GET_ALL_CLIENTS(22),
+        GET_CLUSTER_MEMBERS(700),
+        GET_CLUSTER_OPERATION(701),
+        MANAGE_CLUSTER(702);
 
         private final int value;
 
@@ -101,7 +107,8 @@ public interface CommandCode {
         GET_PARTITION_ROUTE(105),
         POLL_DEFERRED(106),
         CANCEL_DEFERRED_REQUEST(108),
-        FETCH_MESSAGES(109);
+        FETCH_MESSAGES(109),
+        GET_PARTITION_EPOCH_ROUTE(110);
 
         private final int value;
 
@@ -173,7 +180,8 @@ public interface CommandCode {
 
     enum Partition implements CommandCode {
         CREATE(402),
-        DELETE(403);
+        DELETE(403),
+        GET_ALL(404);
 
         private final int value;
 

@@ -53,6 +53,27 @@ public struct ReconnectionOptions: Sendable, Hashable {
     }
 }
 
+/// Limits of the replicated writes that a client holds at once, as
+/// `PendingOperationsConfig` in the Rust SDK: the writes in flight and the
+/// writes with an unknown outcome that the client keeps for a resolution. A
+/// write takes its place before it takes a request id. It waits for room
+/// until its deadline and then fails with
+/// ``IggyErrorCode/transientNotAccepted``. A write whose frame is larger than
+/// ``maxBytes`` fails at once with ``IggyErrorCode/invalidSizeBytes``. An
+/// offset store or delete takes no place, as the client does not keep one.
+public struct PendingOperationsOptions: Sendable, Hashable {
+    /// How many writes the client holds at once. A value below 1 counts as 1.
+    public var maxOperations: Int
+    /// How many bytes their frames take, each a 256-byte header and its body.
+    /// A useful limit fits the largest write. A value below 1 counts as 1.
+    public var maxBytes: Int
+
+    public init(maxOperations: Int = 256, maxBytes: Int = 64 * 1024 * 1024) {
+        self.maxOperations = maxOperations
+        self.maxBytes = maxBytes
+    }
+}
+
 /// Configuration of a TCP client.
 ///
 /// ```swift
@@ -77,8 +98,8 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// Period of the ping the client sends to stay alive; the server evicts
     /// clients that miss too many. Zero turns the heartbeat off.
     public var heartbeatInterval: Duration
-    /// Disables Nagle's algorithm. On by default: the lockstep request model
-    /// stalls a multi-segment frame behind segment coalescing.
+    /// Disables Nagle's algorithm. On by default: a request waits for its
+    /// reply, and segment coalescing would hold back its last segment.
     public var noDelay: Bool
     /// Upper bound on one dial, including the TLS handshake.
     public var connectTimeout: Duration
@@ -86,11 +107,15 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// Far beyond any healthy round trip; it only trips when the server loses
     /// the reply entirely.
     public var requestTimeout: Duration
+    /// Limits of the writes in flight and of the writes with an unknown
+    /// outcome that the client keeps.
+    public var pendingOperations: PendingOperationsOptions
 
     public init(
         address: String = "127.0.0.1:8090", tls: TLSOptions? = nil, autoLogin: Credentials? = nil,
         reconnection: ReconnectionOptions = ReconnectionOptions(), heartbeatInterval: Duration = .seconds(5),
-        noDelay: Bool = true, connectTimeout: Duration = .seconds(30), requestTimeout: Duration = .seconds(30)
+        noDelay: Bool = true, connectTimeout: Duration = .seconds(30), requestTimeout: Duration = .seconds(30),
+        pendingOperations: PendingOperationsOptions = PendingOperationsOptions()
     ) {
         self.address = address
         self.tls = tls
@@ -100,6 +125,7 @@ public struct ClientConfiguration: Sendable, Hashable {
         self.noDelay = noDelay
         self.connectTimeout = connectTimeout
         self.requestTimeout = requestTimeout
+        self.pendingOperations = pendingOperations
     }
 }
 

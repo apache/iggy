@@ -73,8 +73,8 @@ use codegen::generate_tests;
 ///
 /// The test function can request special parameters:
 /// - `client: &IggyClient` - Injected client connected to the test server
-/// - `harness: &TestHarness` - Reference to the test harness (for data_path, etc.)
-/// - `harness: &mut TestHarness` - Mutable reference (for restart_server, etc.)
+/// - `harness: &TestHarness` - Reference to the test harness (for `data_path`, etc.)
+/// - `harness: &mut TestHarness` - Mutable reference (for `restart_server`, etc.)
 ///
 /// Any other parameters are passed through from `#[test_matrix]`.
 #[proc_macro_attribute]

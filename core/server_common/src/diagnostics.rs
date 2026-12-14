@@ -15,10 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Diagnostics for an operator: what a failed `io_uring` setup or a missing
+//! opcode means on this host and how to fix it, and the marker of a partition
+//! that recovery refused to serve.
+
 /// compio's `AsyncifyPool::dispatch` panics with this exact message when a
-/// blocking fallback is required but the pool has zero worker threads. Iggy
-/// shard executors set `thread_pool_limit(0)` in `create_shard_executor`, so
-/// this panic means the kernel lacks an io_uring opcode a shard operation
+/// blocking fallback is required but the pool has zero worker threads.
+///
+/// Iggy shard executors set `thread_pool_limit(0)` in `create_shard_executor`, so
+/// this panic means the kernel lacks an `io_uring` opcode a shard operation
 /// needed and compio could not run it natively. Shard-panic handlers match it
 /// to surface [`print_incomplete_io_uring_ops_info`] instead of the bare
 /// compio text.
@@ -27,6 +32,15 @@
 /// degrades to logging the raw panic, which is still surfaced to the operator.
 pub const ASYNCIFY_POOL_DISABLED_PANIC_MSG: &str =
     "the thread pool is needed but no worker thread is running";
+
+/// Starts the log line of every partition that recovery refused to serve.
+///
+/// The node boots and exits 0 all the same, so this line is the only sign of it:
+/// an operator greps for it to list the partitions a node left dark, and the
+/// storage compatibility test fails a run whose log holds it.
+///
+/// One fixed word, so that no setting or field name can hold it by accident.
+pub const PARTITION_REFUSED_MARKER: &str = "partition_refused";
 
 #[cfg(target_os = "linux")]
 const DISCORD_SUPPORT_URL: &str = "https://discord.gg/apache-iggy";
@@ -44,6 +58,12 @@ const DISCORD_SUPPORT_URL: &str = "https://discord.gg/apache-iggy";
 /// Errors of a kind this module has no diagnosis for pass through
 /// unchanged.
 #[cfg(target_os = "linux")]
+#[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`io::ErrorKind` is a large non-exhaustive std enum, and only three of its \
+              kinds have a diagnosis"
+)]
 pub fn enrich_runtime_create_error(error: std::io::Error) -> std::io::Error {
     static RUNTIME_CREATE_DIAGNOSTIC: std::sync::Once = std::sync::Once::new();
 
@@ -75,12 +95,15 @@ pub fn enrich_runtime_create_error(error: std::io::Error) -> std::io::Error {
     std::io::Error::new(kind, format!("{error}: {hint}"))
 }
 
+/// Off Linux no shard executor runs on `io_uring`, so there is no diagnosis
+/// to add and the error passes through unchanged.
 #[cfg(not(target_os = "linux"))]
-pub fn enrich_runtime_create_error(error: std::io::Error) -> std::io::Error {
+#[must_use]
+pub const fn enrich_runtime_create_error(error: std::io::Error) -> std::io::Error {
     error
 }
 
-/// One-line remediation for an io_uring ring allocation denied by
+/// One-line remediation for an `io_uring` ring allocation denied by
 /// `RLIMIT_MEMLOCK`, with the live limits baked in so a log line is
 /// self-sufficient evidence of the misconfiguration.
 #[cfg(target_os = "linux")]
@@ -115,7 +138,7 @@ fn print_discord_link() {
 /// `u64::MAX` is rendered as `unlimited` (the value getrlimit returns
 /// for an uncapped limit); other values are rendered as raw bytes plus
 /// a coarse MB-or-KB suffix so operators can eyeball whether the limit
-/// is in the ballpark of the 4096-entry io_uring ring footprint.
+/// is in the ballpark of the 4096-entry `io_uring` ring footprint.
 #[cfg(target_os = "linux")]
 fn format_limit(limit: u64) -> String {
     if limit == u64::MAX {
@@ -132,17 +155,14 @@ fn format_limit(limit: u64) -> String {
 }
 
 /// Prints information about locked memory limits when runtime creation fails.
-/// This is typically needed when io_uring cannot allocate memory due to RLIMIT_MEMLOCK.
+/// This is typically needed when `io_uring` cannot allocate memory due to `RLIMIT_MEMLOCK`.
 #[cfg(target_os = "linux")]
-pub fn print_locked_memory_limit_info() {
+fn print_locked_memory_limit_info() {
     use nix::sys::resource::{Resource, getrlimit};
 
-    let (soft, hard) = match getrlimit(Resource::RLIMIT_MEMLOCK) {
-        Ok(limits) => limits,
-        Err(_) => {
-            eprintln!("Failed to retrieve locked memory limits");
-            return;
-        }
+    let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_MEMLOCK) else {
+        eprintln!("Failed to retrieve locked memory limits");
+        return;
     };
 
     eprintln!();
@@ -175,10 +195,10 @@ pub fn print_locked_memory_limit_info() {
     print_discord_link();
 }
 
-/// Prints information about io_uring permission issues in containerized environments.
-/// This occurs when seccomp blocks io_uring syscalls.
+/// Prints information about `io_uring` permission issues in containerized environments.
+/// This occurs when seccomp blocks `io_uring` syscalls.
 #[cfg(target_os = "linux")]
-pub fn print_io_uring_permission_info() {
+fn print_io_uring_permission_info() {
     eprintln!();
     eprintln!("=== io_uring Permission Denied ===");
     eprintln!();
@@ -206,25 +226,25 @@ pub fn print_io_uring_permission_info() {
     print_discord_link();
 }
 
-/// Minimum kernel version for IORING_SETUP_COOP_TASKRUN and IORING_SETUP_TASKRUN_FLAG.
+/// Minimum kernel version for `IORING_SETUP_COOP_TASKRUN` and `IORING_SETUP_TASKRUN_FLAG`.
 #[cfg(target_os = "linux")]
 const MIN_KERNEL_MAJOR: u32 = 5;
 #[cfg(target_os = "linux")]
 const MIN_KERNEL_MINOR: u32 = 19;
 
-/// Minimum kernel version for kernel.io_uring_disabled sysctl.
+/// Minimum kernel version for `kernel.io_uring_disabled` sysctl.
 #[cfg(target_os = "linux")]
 const SYSCTL_IO_URING_DISABLED_KERNEL_MAJOR: u32 = 6;
 #[cfg(target_os = "linux")]
 const SYSCTL_IO_URING_DISABLED_KERNEL_MINOR: u32 = 1;
 
-/// Prints diagnostic information when io_uring setup fails with EINVAL.
+/// Prints diagnostic information when `io_uring` setup fails with EINVAL.
 ///
-/// This typically occurs when the kernel does not support the io_uring flags
-/// required by shard executors (IORING_SETUP_COOP_TASKRUN, IORING_SETUP_TASKRUN_FLAG).
+/// This typically occurs when the kernel does not support the `io_uring` flags
+/// required by shard executors (`IORING_SETUP_COOP_TASKRUN`, `IORING_SETUP_TASKRUN_FLAG`).
 /// The caller is responsible for deduplication (e.g., via `std::sync::Once`).
 #[cfg(target_os = "linux")]
-pub fn print_invalid_io_uring_args_info() {
+fn print_invalid_io_uring_args_info() {
     eprintln!();
     eprintln!("=== io_uring Invalid Argument (EINVAL) ===");
     eprintln!();
@@ -244,10 +264,10 @@ pub fn print_invalid_io_uring_args_info() {
 }
 
 /// Prints diagnostic information when a shard thread panicked because compio
-/// had to run an io_uring operation on its blocking fallback pool, which Iggy
+/// had to run an `io_uring` operation on its blocking fallback pool, which Iggy
 /// disables (`thread_pool_limit(0)`).
 ///
-/// Unlike [`print_invalid_io_uring_args_info`], io_uring setup succeeded here:
+/// Unlike `print_invalid_io_uring_args_info`, `io_uring` setup succeeded here:
 /// the kernel accepted the ring flags and shards started, then at runtime
 /// compio's opcode probe (`IORING_REGISTER_PROBE`) reported an opcode a shard
 /// operation needed as unsupported. The caller is responsible for
@@ -272,10 +292,10 @@ pub fn print_incomplete_io_uring_ops_info() {
     report_io_uring_environment();
 }
 
-/// Probes the io_uring environment (kernel version, WSL2 detection,
-/// `kernel.io_uring_disabled` sysctl, AppArmor confinement), prints the
+/// Probes the `io_uring` environment (kernel version, WSL2 detection,
+/// `kernel.io_uring_disabled` sysctl, `AppArmor` confinement), prints the
 /// findings plus any concrete issues, then prints the shared remediation
-/// steps. Reused by both io_uring diagnostics above.
+/// steps. Reused by both `io_uring` diagnostics above.
 #[cfg(target_os = "linux")]
 fn report_io_uring_environment() {
     use nix::sys::utsname::uname;
@@ -284,13 +304,9 @@ fn report_io_uring_environment() {
     let mut detected_issues: Vec<String> = Vec::new();
 
     // 1. Kernel version check
-    let uname_info = match uname() {
-        Ok(info) => Some(info),
-        Err(_) => {
-            eprintln!("  [!] Could not retrieve kernel information via uname(2).");
-            None
-        }
-    };
+    let uname_info = uname()
+        .inspect_err(|_| eprintln!("  [!] Could not retrieve kernel information via uname(2)."))
+        .ok();
 
     let mut kernel_version: Option<(u32, u32)> = None;
 
@@ -312,8 +328,7 @@ fn report_io_uring_environment() {
         // 2. WSL2 detection
         let release_is_wsl = release.contains("microsoft") || release.contains("Microsoft");
         let proc_version_is_wsl = fs::read_to_string("/proc/version")
-            .map(|v| v.contains("Microsoft") || v.contains("microsoft"))
-            .unwrap_or(false);
+            .is_ok_and(|v| v.contains("Microsoft") || v.contains("microsoft"));
 
         if release_is_wsl || proc_version_is_wsl {
             eprintln!("  Environment: WSL2 (Microsoft kernel fork detected)");
@@ -370,18 +385,23 @@ fn report_io_uring_environment() {
     }
 
     // Print detected issues
+    eprintln!();
     if detected_issues.is_empty() {
-        eprintln!();
         eprintln!("  No specific issue was detected. This kernel's io_uring support may be");
         eprintln!("  incomplete for the setup flags or opcodes Iggy's shard executors require.");
     } else {
-        eprintln!();
         eprintln!("  Detected issues:");
         for (i, issue) in detected_issues.iter().enumerate() {
             eprintln!("    {}. {issue}", i + 1);
         }
     }
 
+    print_io_uring_remediation();
+}
+
+/// The fix steps shared by both `io_uring` diagnostics.
+#[cfg(target_os = "linux")]
+fn print_io_uring_remediation() {
     eprintln!();
     eprintln!("  To resolve this:");
     eprintln!();
@@ -418,15 +438,7 @@ fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub const fn print_locked_memory_limit_info() {}
-
-#[cfg(not(target_os = "linux"))]
-pub const fn print_io_uring_permission_info() {}
-
-#[cfg(not(target_os = "linux"))]
-pub const fn print_invalid_io_uring_args_info() {}
-
+/// Off Linux no shard runs on `io_uring`, so there is nothing to report.
 #[cfg(not(target_os = "linux"))]
 pub const fn print_incomplete_io_uring_ops_info() {}
 

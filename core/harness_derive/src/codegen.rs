@@ -150,7 +150,7 @@ pub fn generate_tests(attrs: &IggyTestAttrs, input: &ItemFn) -> syn::Result<Toke
     let variants = generate_variants(attrs);
 
     if variants.len() == 1 && !has_matrix_params {
-        return generate_single_test(
+        return Ok(generate_single_test(
             fn_name,
             fn_vis,
             fn_body,
@@ -158,16 +158,16 @@ pub fn generate_tests(attrs: &IggyTestAttrs, input: &ItemFn) -> syn::Result<Toke
             &params,
             &variants[0],
             attrs,
-        );
+        ));
     }
 
     if has_matrix_params {
-        return generate_impl_functions_for_test_matrix(
+        return Ok(generate_impl_functions_for_test_matrix(
             fn_name, fn_vis, fn_body, input, &params, &variants, attrs,
-        );
+        ));
     }
 
-    generate_test_module(
+    Ok(generate_test_module(
         fn_name,
         fn_vis,
         fn_body,
@@ -175,7 +175,7 @@ pub fn generate_tests(attrs: &IggyTestAttrs, input: &ItemFn) -> syn::Result<Toke
         &params,
         &variants,
         attrs,
-    )
+    ))
 }
 
 fn generate_single_test(
@@ -186,18 +186,18 @@ fn generate_single_test(
     params: &[DetectedParam],
     variant: &TestVariant,
     attrs: &IggyTestAttrs,
-) -> syn::Result<TokenStream> {
+) -> TokenStream {
     let has_fixtures = needs_fixtures(params);
     let fixture_setup = generate_fixture_setup(params);
     let fixture_envs = generate_fixture_envs_collection(params);
     let fixture_param_bindings = generate_fixture_param_bindings(params);
     let harness_setup = generate_harness_setup(variant, has_fixtures, attrs);
     let fixture_seed = generate_fixture_seed(params);
-    let start_and_seed = generate_start_and_seed(attrs, fixture_seed);
+    let start_and_seed = generate_start_and_seed(attrs, &fixture_seed);
     let harness_param_bindings = generate_harness_param_bindings(params);
     let vsr_cfg = vsr_transport_cfg(variant.transport);
 
-    Ok(quote! {
+    quote! {
         #vsr_cfg
         #(#other_attrs)*
         #[::tokio::test]
@@ -214,7 +214,7 @@ fn generate_single_test(
             #harness_param_bindings
             #fn_body
         }
-    })
+    }
 }
 
 fn generate_test_module(
@@ -225,7 +225,7 @@ fn generate_test_module(
     params: &[DetectedParam],
     variants: &[TestVariant],
     attrs: &IggyTestAttrs,
-) -> syn::Result<TokenStream> {
+) -> TokenStream {
     let has_fixtures = needs_fixtures(params);
     let fixture_setup = generate_fixture_setup(params);
     let fixture_envs = generate_fixture_envs_collection(params);
@@ -238,7 +238,7 @@ fn generate_test_module(
     for variant in variants {
         let test_name = format_ident!("{}", variant.suffix());
         let harness_setup = generate_harness_setup(variant, has_fixtures, attrs);
-        let start_and_seed = generate_start_and_seed(attrs, fixture_seed.clone());
+        let start_and_seed = generate_start_and_seed(attrs, &fixture_seed);
         let vsr_cfg = vsr_transport_cfg(variant.transport);
 
         test_fns.push(quote! {
@@ -261,12 +261,12 @@ fn generate_test_module(
         });
     }
 
-    Ok(quote! {
+    quote! {
         #fn_vis mod #fn_name {
             use super::*;
             #(#test_fns)*
         }
-    })
+    }
 }
 
 fn generate_impl_functions_for_test_matrix(
@@ -277,7 +277,7 @@ fn generate_impl_functions_for_test_matrix(
     params: &[DetectedParam],
     variants: &[TestVariant],
     attrs: &IggyTestAttrs,
-) -> syn::Result<TokenStream> {
+) -> TokenStream {
     let matrix_params_list: Vec<_> = params
         .iter()
         .filter_map(|p| {
@@ -307,14 +307,14 @@ fn generate_impl_functions_for_test_matrix(
     let fixture_param_bindings = generate_fixture_param_bindings(params);
     let fixture_seed = generate_fixture_seed(params);
     let harness_param_bindings = generate_harness_param_bindings(params);
-    let start_and_seed = generate_start_and_seed(attrs, fixture_seed.clone());
+    let start_and_seed = generate_start_and_seed(attrs, &fixture_seed);
 
     if variants.len() == 1 {
         let variant = &variants[0];
         let harness_setup = generate_harness_setup(variant, has_fixtures, attrs);
         let vsr_cfg = vsr_transport_cfg(variant.transport);
 
-        return Ok(quote! {
+        return quote! {
             #vsr_cfg
             #(#other_attrs)*
             #[::tokio::test]
@@ -331,7 +331,7 @@ fn generate_impl_functions_for_test_matrix(
                 #harness_param_bindings
                 #fn_body
             }
-        });
+        };
     }
 
     let mut impl_fns = Vec::new();
@@ -370,13 +370,13 @@ fn generate_impl_functions_for_test_matrix(
         });
     }
 
-    Ok(quote! {
+    quote! {
         #fn_vis mod #fn_name {
             use super::*;
             #(#impl_fns)*
             #(#test_fn_calls)*
         }
-    })
+    }
 }
 
 fn generate_tls_config_token(mode: TlsMode) -> TokenStream {
@@ -416,7 +416,73 @@ fn generate_harness_setup(
         }
     };
 
-    // Build server config with TLS from transport and explicit attrs
+    // If a config_path is specified, inject IGGY_CONFIG_PATH into extra_envs
+    let config_path_setup = attrs.server.config_path.as_ref().map(|config_path| {
+        quote! {
+            __extra_envs.insert("IGGY_CONFIG_PATH".to_string(), #config_path.to_string());
+        }
+    });
+
+    let server_config = generate_server_config(variant, attrs);
+    let client_config = generate_client_config(variant);
+
+    let mcp_builder_call = attrs.server.mcp.as_ref().map(|mcp_attrs| {
+        mcp_attrs.consumer_name.as_ref().map_or_else(
+            || quote!(.default_mcp()),
+            |consumer| {
+                quote!(.mcp(::integration::harness::McpConfig::builder()
+                    .consumer_name(#consumer)
+                    .build()))
+            },
+        )
+    });
+
+    let connectors_runtime_builder_call =
+        attrs.server.connectors_runtime.as_ref().map(|runtime_attrs| {
+            let config_path = &runtime_attrs.config_path;
+            if has_fixtures {
+                quote!(.connectors_runtime(::integration::harness::ConnectorsRuntimeConfig::builder()
+                    .config_path(::std::path::PathBuf::from(#config_path))
+                    .extra_envs(__fixture_envs.clone())
+                    .build()))
+            } else {
+                quote!(.connectors_runtime(::integration::harness::ConnectorsRuntimeConfig::builder()
+                    .config_path(::std::path::PathBuf::from(#config_path))
+                    .build()))
+            }
+        });
+
+    let cluster_builder_call = variant.cluster_nodes.map(|n| quote!(.cluster_nodes(#n)));
+
+    let jwks_builder_call = attrs.jwks_server.as_ref().map(|jwks| {
+        let enabled = jwks.enabled;
+        let store_path_call = jwks.store_path.as_ref().map(|p| quote!(.store_path(#p)));
+        quote! {
+            .jwks(::integration::harness::JwksConfig::builder()
+                .enabled(#enabled)
+                #store_path_call
+                .build())
+        }
+    });
+
+    quote! {
+        #config_resolution
+        #config_path_setup
+        let mut __harness = ::integration::harness::TestHarness::builder()
+            .server(#server_config)
+            .primary_client(#client_config)
+            #mcp_builder_call
+            #connectors_runtime_builder_call
+            #cluster_builder_call
+            #jwks_builder_call
+            .build()
+            .unwrap_or_else(|e| panic!("failed to build test harness: {e}"));
+        let _ = ::integration::__macro_support::TransportProtocol::#transport;
+    }
+}
+
+/// Server config with TLS from the transport and the explicit attributes.
+fn generate_server_config(variant: &TestVariant, attrs: &IggyTestAttrs) -> TokenStream {
     let mut server_builder_calls = Vec::new();
 
     // TLS config: transport takes precedence over explicit server attrs
@@ -443,26 +509,19 @@ fn generate_harness_setup(
         server_builder_calls.push(quote!(.executable_path(#executable_path)));
     }
 
-    // If a config_path is specified, inject IGGY_CONFIG_PATH into extra_envs
-    let config_path_setup = if let Some(ref config_path) = attrs.server.config_path {
-        quote! {
-            __extra_envs.insert("IGGY_CONFIG_PATH".to_string(), #config_path.to_string());
-        }
-    } else {
-        quote!()
-    };
-
-    let server_config = quote! {
+    quote! {
         ::integration::harness::TestServerConfig::builder()
             #(#server_builder_calls)*
             .build()
-    };
+    }
+}
 
-    // Configure primary client with TLS based on transport
+/// Primary client config, with TLS when the transport uses it.
+fn generate_client_config(variant: &TestVariant) -> TokenStream {
     let tls_mode = variant.tls.or(variant.websocket_tls);
     let client_config_method =
         Ident::new(variant.transport.client_config_method(), Span::call_site());
-    let client_config = match tls_mode {
+    match tls_mode {
         Some(TlsMode::Generated) => {
             quote! {
                 ::integration::harness::ClientConfig::#client_config_method()
@@ -478,73 +537,6 @@ fn generate_harness_setup(
         None => {
             quote!(::integration::harness::ClientConfig::#client_config_method())
         }
-    };
-
-    let mcp_builder_call = if let Some(ref mcp_attrs) = attrs.server.mcp {
-        if let Some(ref consumer) = mcp_attrs.consumer_name {
-            quote!(.mcp(::integration::harness::McpConfig::builder()
-                .consumer_name(#consumer)
-                .build()))
-        } else {
-            quote!(.default_mcp())
-        }
-    } else {
-        quote!()
-    };
-
-    let connectors_runtime_builder_call = if let Some(ref runtime_attrs) =
-        attrs.server.connectors_runtime
-    {
-        let config_path = &runtime_attrs.config_path;
-        if has_fixtures {
-            quote!(.connectors_runtime(::integration::harness::ConnectorsRuntimeConfig::builder()
-                .config_path(::std::path::PathBuf::from(#config_path))
-                .extra_envs(__fixture_envs.clone())
-                .build()))
-        } else {
-            quote!(.connectors_runtime(::integration::harness::ConnectorsRuntimeConfig::builder()
-                .config_path(::std::path::PathBuf::from(#config_path))
-                .build()))
-        }
-    } else {
-        quote!()
-    };
-
-    let cluster_builder_call = if let Some(n) = variant.cluster_nodes {
-        quote!(.cluster_nodes(#n))
-    } else {
-        quote!()
-    };
-
-    let jwks_builder_call = if let Some(ref jwks) = attrs.jwks_server {
-        let enabled = jwks.enabled;
-        let store_path_call = match &jwks.store_path {
-            Some(p) => quote!(.store_path(#p)),
-            None => quote!(),
-        };
-        quote! {
-            .jwks(::integration::harness::JwksConfig::builder()
-                .enabled(#enabled)
-                #store_path_call
-                .build())
-        }
-    } else {
-        quote!()
-    };
-
-    quote! {
-        #config_resolution
-        #config_path_setup
-        let mut __harness = ::integration::harness::TestHarness::builder()
-            .server(#server_config)
-            .primary_client(#client_config)
-            #mcp_builder_call
-            #connectors_runtime_builder_call
-            #cluster_builder_call
-            #jwks_builder_call
-            .build()
-            .unwrap_or_else(|e| panic!("failed to build test harness: {e}"));
-        let _ = ::integration::__macro_support::TransportProtocol::#transport;
     }
 }
 
@@ -553,7 +545,7 @@ fn generate_harness_setup(
 /// When a seed function is present, uses `start_with_seed` to run seed
 /// after server but before MCP and connectors runtime (which may depend on seed data).
 /// Fixture seeds are combined with the global seed.
-fn generate_start_and_seed(attrs: &IggyTestAttrs, fixture_seed: TokenStream) -> TokenStream {
+fn generate_start_and_seed(attrs: &IggyTestAttrs, fixture_seed: &TokenStream) -> TokenStream {
     // `manual_start` hands the bring-up to the test body, so there is nothing
     // to emit and no client for a seed to run against.
     if attrs.manual_start {
@@ -654,7 +646,7 @@ fn generate_fixture_envs_collection(params: &[DetectedParam]) -> TokenStream {
     }
 }
 
-/// Generate fixture seed calls (inside start_with_seed closure).
+/// Generate fixture seed calls (inside `start_with_seed` closure).
 ///
 /// Note: Currently disabled to avoid move semantics issues with async closures.
 /// Fixtures that need to seed data should do so in the test body after harness start.
@@ -783,7 +775,7 @@ mod tests {
 
     #[test]
     fn variant_suffix_with_tls() {
-        let v = TestVariant {
+        let self_signed = TestVariant {
             transport: Transport::TcpTlsSelfSigned,
             transport_explicit: true,
             config_values: vec![],
@@ -791,9 +783,9 @@ mod tests {
             websocket_tls: None,
             cluster_nodes: None,
         };
-        assert_eq!(v.suffix(), "tcp_tls_self_signed");
+        assert_eq!(self_signed.suffix(), "tcp_tls_self_signed");
 
-        let v = TestVariant {
+        let generated = TestVariant {
             transport: Transport::TcpTlsGenerated,
             transport_explicit: true,
             config_values: vec![],
@@ -801,7 +793,7 @@ mod tests {
             websocket_tls: None,
             cluster_nodes: None,
         };
-        assert_eq!(v.suffix(), "tcp_tls_generated");
+        assert_eq!(generated.suffix(), "tcp_tls_generated");
     }
 
     #[test]

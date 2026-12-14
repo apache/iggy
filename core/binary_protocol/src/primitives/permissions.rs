@@ -46,45 +46,85 @@ fn read_bool(buf: &[u8], offset: usize) -> Result<bool, WireError> {
 /// Streams and topics are stored as `Vec` sorted by ID for deterministic encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePermissions {
+    /// Grants on the whole server and every stream.
     pub global: WireGlobalPermissions,
+    /// Grants scoped to one stream each, sorted by stream id.
     pub streams: Vec<WireStreamPermissions>,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// Grants on the whole server and every stream. Wire format: one byte per flag in field order,
+/// nonzero for granted.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per permission flag, as the wire carries one byte per flag"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireGlobalPermissions {
+    /// Manage the server: diagnostic snapshot, metadata changes and cluster membership.
     pub manage_servers: bool,
+    /// Read server stats and connected clients.
     pub read_servers: bool,
+    /// Create, update and delete users, change permissions and passwords. Includes `read_users`.
     pub manage_users: bool,
+    /// Get and list users.
     pub read_users: bool,
+    /// Create, update and delete streams. Includes `read_streams` and `manage_topics`.
     pub manage_streams: bool,
+    /// Get streams. Includes `read_topics`.
     pub read_streams: bool,
+    /// Create, update and delete topics. Includes `read_topics` and `send_messages`.
     pub manage_topics: bool,
+    /// Get topics and use consumer groups. Includes `poll_messages`.
     pub read_topics: bool,
+    /// Poll messages from every topic.
     pub poll_messages: bool,
+    /// Send messages to every topic.
     pub send_messages: bool,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// Grants on one stream and its topics. Wire format: `[stream_id:u32]`, one byte per flag in
+/// field order (nonzero for granted), then the topic list.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per permission flag, as the wire carries one byte per flag"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireStreamPermissions {
+    /// Numeric id of the stream.
     pub stream_id: u32,
+    /// Manage this stream. Includes `read_stream`.
     pub manage_stream: bool,
+    /// Read this stream. Includes `read_topics` and `poll_messages` within it.
     pub read_stream: bool,
+    /// Manage every topic of this stream.
     pub manage_topics: bool,
+    /// Read every topic of this stream.
     pub read_topics: bool,
+    /// Poll messages from every topic of this stream.
     pub poll_messages: bool,
+    /// Send messages to every topic of this stream.
     pub send_messages: bool,
+    /// Grants scoped to one topic of this stream each, sorted by topic id.
     pub topics: Vec<WireTopicPermissions>,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// Grants on one topic. Wire format: `[topic_id:u32]`, then one byte per flag in field order,
+/// nonzero for granted.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per permission flag, as the wire carries one byte per flag"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTopicPermissions {
+    /// Numeric id of the topic within its stream.
     pub topic_id: u32,
+    /// Manage this topic. Includes `read_topic`.
     pub manage_topic: bool,
+    /// Read this topic. Includes `poll_messages` on it.
     pub read_topic: bool,
+    /// Poll messages from this topic.
     pub poll_messages: bool,
+    /// Send messages to this topic.
     pub send_messages: bool,
 }
 
@@ -181,8 +221,7 @@ impl WireTopicPermissions {
 }
 
 impl WireStreamPermissions {
-    #[allow(clippy::missing_const_for_fn)]
-    fn encoded_size(&self) -> usize {
+    const fn encoded_size(&self) -> usize {
         // stream_id(4) + 6 bools(6) + has_topics(1) + topics + has_next_stream(1)
         let topics_size: usize = if self.topics.is_empty() {
             0

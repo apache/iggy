@@ -17,6 +17,8 @@
 
 use twox_hash::XxHash3_64;
 
+/// The XXH3 64-bit hash of `data`, used as a checksum.
+#[must_use]
 pub fn calculate_checksum(data: &[u8]) -> u64 {
     XxHash3_64::oneshot(data)
 }

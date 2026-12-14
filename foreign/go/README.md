@@ -92,9 +92,43 @@ if err := cli.UpdateTopic(ctx, streamId, topicId, iggcon.TopicUpdate{
 
 The sample is `Example_resourceOptions` in `client/example_resource_options_test.go`.
 
+A geo topic takes six durations of its own, in microseconds: `FreshUploadInterval`, `ConsumerOffsetUploadInterval`, `PositionsPublishInterval`, `TombstoneGrace`, `PositionsResumeTimeout` and `LongTermRewriteMaxInterval`. Each overrides the server setting of the same name, and nil leaves that setting. Zero is a value and is sent. `TopicUpdate` can set them, but not reset them. A normal topic refuses them.
+
+Any topic takes two byte sizes for its reads from the object store. `ReadCacheSize` is the memory each node keeps for what the topic's reads fetch, divided between its partitions, and zero keeps nothing. `ReadAhead` is the most bytes that readahead fetches in front of a sequential reader, and zero turns readahead off.
+Nil leaves each node's `[tiered_storage]` setting of the same name, and `Topic` reports nil there too. `TopicUpdate` can change them on any topic, geo included, but not reset them. They and the six durations are the only keys an update may change on a geo topic.
+
 A stream encryption key is exactly 32 random bytes. Never derive it from a password: the fingerprint reads would then be an offline guessing oracle. The key travels inside the create request over the client's transport, so use TLS when the network between client and server is not trusted.
 
 The server stores the key wrapped under its own key and never returns it. Reads report only its source and fingerprints. Without a key, a server with encryption enabled generates one for the stream, and a server without it keeps the stream plaintext and refuses a client key.
+
+## List pages
+
+`GetStreams`, `GetTopics`, `GetConsumerGroups` and `GetUsers` return a whole list. Each of them reads the list in pages of at most 1,000 items, so the result is not one consistent read. Every page keeps the sign-in and the deadline that the call started with. An entity that someone creates or deletes during the walk can appear or not appear. If the `Next` of a page is the cursor that its request sent, the call fails with `ierror.ErrInvalidFormat`.
+
+`GetStreamsPage`, `GetTopicsPage`, `GetPartitionsPage`, `GetConsumerGroupsPage` and `GetUsersPage` return one page. To read the next page, send the same query with the `Next` of the page as its `Cursor`. A page can be empty and still have a `Next`.
+
+```go
+func printStreams(ctx context.Context, cli iggcon.Client) error {
+    query := iggcon.NamedPageQuery{PageQuery: iggcon.NewPageQuery()}
+    for {
+        page, err := cli.GetStreamsPage(ctx, query)
+        if err != nil {
+            return err
+        }
+        for _, stream := range page.Items {
+            log.Printf("%d %s", stream.Id, stream.Name)
+        }
+        if page.Next == nil {
+            return nil
+        }
+        query.Cursor = page.Next
+    }
+}
+```
+
+`Order` selects `PageOrderID` or `PageOrderCreated`, and `Descending` reverses it. The page methods of streams, topics, consumer groups and users take a `NamedPageQuery`: a `PageQuery` with a `Name`. `Name` keeps the entries whose name holds the text, case-sensitive. `GetPartitionsPage` takes a `PageQuery`, which has no name.
+
+The client refuses a query that breaks the page rules with `ierror.ErrInvalidCommand`, before it sends anything. Examples are a limit outside 1 to 1000 and a name that is empty or longer than 255 bytes. A cursor prints and parses as the `pg1_` text form that the HTTP API and the CLI use. The client does not read the bytes of a cursor. The server refuses a cursor that it cannot use, also with `ierror.ErrInvalidCommand`.
 
 ## Metadata changes
 
@@ -185,7 +219,7 @@ that operation.
 Each node counts the messages in its stream, topic and system stats. After a
 successful send, a node that is not the partition primary shows the new count
 only after the next prepare or commit broadcast. When no other write follows,
-this delay is at most `cluster.commit_broadcast_interval` (500 ms by default).
+this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
 See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
 
 `SendMessages` returns any placements the server reports. Replicated mutations
@@ -291,20 +325,16 @@ roster discovery failure after Register succeeds, discards its tentative session
 and requires another explicit sign-in. The sign-in does not wait for a pending
 automatic registration, and late completion cannot replace a newer session.
 
-An established session has its own lifetime. Password or PAT changes and PAT
-expiry do not end it. Logout, session lease expiry, or user deactivation end the
-session and prevent its bind proof from restoring it.
+With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 
 Crash durability follows the topic's `durability` policy: `replicated`
 confirms replication, while `persisted` also waits for the required replicas
 to persist the message data. An empty confirmation list is a valid success
 but does not by itself prove that new messages were appended.
 
-In a cluster, sends, polls, and consumer offset operations use the authoritative
-partition route (`GetPartitionRoute`, command 105). Metadata and membership
-operations use the metadata primary. Every replica link binds the same session,
-so partition routing preserves consumer-group membership. Route aliases share
-view and refusal fences; route and topic caches have bounded capacity.
+This SDK uses binary client protocol 0.12.5. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+In a cluster, sends, polls, and consumer offset operations use the authoritative partition route. Metadata and membership operations use the metadata primary. Every replica link binds the same session, so partition routing preserves consumer-group membership. Route aliases share view and refusal fences. Route and topic caches have bounded capacity.
 
 Use SDKs and servers from the same protocol generation and fresh storage for
 this wire-contract cutover. The server refuses the previous storage format;
@@ -371,6 +401,9 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`.
 A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
+The server refuses the join of a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000), also for a group that the caller names.
+The reader reports it as `ierror.ErrConsumerGroupNameNotFound` (5003), as the Rust SDK does, and the error still wraps the refusal of the server.
+If the group disappears later, the join after the lost membership fails the same way, and `Next` returns that error in a `reader.ReadError`.
 A join or a leave with an unknown outcome blocks the metadata writes of the client, also the writes of the application.
 So the reader abandons such a join at once, and `Close` abandons such a leave.
 If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error.
@@ -395,6 +428,8 @@ err = partitionReader.Close(ctx)
 - `ManualCommit`: `Commit` stores the offset of a delivered checkpoint, forward only within a generation. The reader abandons a store with an unknown outcome, and `Commit` returns its error. So a retry of `Commit` can store.
 - `OnReadCommit`: the server stores each read, and the reader reads only for a waiting `Next`. After a read whose reply was lost, the reader abandons it, waits its retry interval, and its next read starts after what the lost read stored. The reader reads those messages again without a store and delivers them first.
   If the partition no longer holds some of them, for example after retention, `Next` returns a `reader.ReadError` in their place. It wraps `errors.FetchProgressUncertain` and names their range in its text and in `Lost`, a `reader.OffsetRange`. A forward jump without such a lost read is a store of the application or of another session, and the reader goes on from there.
+
+  If a partition stops while the reader reads those messages again, `Next` first returns such a `reader.ReadError` for the rest of them. It then returns the batch that the reader read after them, and then the error that stopped the partition. `errors.ErrHistoryUnavailable` for that read stops the partition too, because the read names the history of those messages. The error for a lost range does not stop its partition, so it needs no `Seek`.
 
   The start of `reader.WithStart` applies only to a partition without a stored offset. A partition with one resumes after it. A seek moves the stored offset.
 
@@ -435,6 +470,8 @@ err = partitionReader.Close(ctx)
   `iggcon.DefaultAutoCommit()` stores every 10,000 messages or 5 s after processing.
 
 A `*reader.ReadError` names its partition. `errors.ErrHistoryUnavailable` stops a partition until `Seek` when its position came from an earlier read of a history that is gone. A section that does not decode is read again one message at a time: every good message is delivered, and a message that does not decode stops its partition with `Skip`, the continuation after it.
+
+`errors.ErrTieredReadFailed` stops a partition until `Seek` at the first refusal: the object store refused the read of tiered data for good, so the reader does not send it again.
 
 `errors.ErrConsumerGroupPartitionNotOwned` on a read is no leave,
 because a new session and a move of the partition away and back look the same.
@@ -495,6 +532,14 @@ IGGY_TCP_ADDRESS=127.0.0.1:8090 go test ./tests
 
 Add `IGGY_TCP_TLS_ENABLED=true` to run the TLS cases against a server started
 with `IGGY_TCP_TLS_ENABLED=true` and the certificate pair in `core/certs`.
+
+The TCP suite in `tests/tcp_test` also needs the root credentials. It skips
+when `IGGY_TCP_TLS_ENABLED` is `true`, because its client dials plaintext:
+
+```bash
+IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy \
+  go test ./tests/tcp_test
+```
 
 From the repository root, the integration harness builds a three-node fixture,
 seeds messages, moves metadata leadership independently of the partition

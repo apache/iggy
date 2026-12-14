@@ -139,7 +139,7 @@ pub struct MetadataChangeCursor {
 /// `MetadataChangeStart.Current` with the same groups.
 ///
 /// `str()` gives its `cs1_` text, which `parse` reads back.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen, from_py_object)]
 pub struct MetadataCurrentPageToken {
@@ -260,7 +260,7 @@ pub enum MetadataTokenDeletedReason {
 pub enum MetadataSessionClosedReason {
     Logout,
     Expired,
-    /// The user was deactivated or deleted.
+    /// A user delete, deactivation, password change, or delete of the session's token.
     Revoked,
 }
 
@@ -276,7 +276,7 @@ pub enum MetadataPermissionsUpdatedReason {
 }
 
 /// A stream after a create or update, and a `streams` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataStreamChange {
@@ -296,7 +296,7 @@ pub struct MetadataStreamChange {
 }
 
 /// A removed stream.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataStreamDeleted {
@@ -314,7 +314,7 @@ pub struct MetadataStreamDeleted {
 }
 
 /// A topic after a create or update.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataTopicChange {
@@ -339,7 +339,7 @@ pub struct MetadataTopicChange {
 
 /// A `topics` current state item. Partition counts come as `partitions`
 /// items.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataTopicItem {
@@ -359,7 +359,7 @@ pub struct MetadataTopicItem {
 }
 
 /// A removed topic.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataTopicDeleted {
@@ -381,7 +381,7 @@ pub struct MetadataTopicDeleted {
 }
 
 /// A partition count change.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataPartitionsChanged {
@@ -405,7 +405,7 @@ pub struct MetadataPartitionsChanged {
 }
 
 /// A `partitions` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataPartitionsItem {
@@ -422,7 +422,7 @@ pub struct MetadataPartitionsItem {
 }
 
 /// A created consumer group with the topic's resulting group count.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataConsumerGroupCreated {
@@ -443,7 +443,7 @@ pub struct MetadataConsumerGroupCreated {
 }
 
 /// A removed consumer group with the topic's resulting group count.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataConsumerGroupDeleted {
@@ -467,7 +467,7 @@ pub struct MetadataConsumerGroupDeleted {
 }
 
 /// A `consumer_groups` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataConsumerGroupItem {
@@ -486,7 +486,7 @@ pub struct MetadataConsumerGroupItem {
 }
 
 /// A member that joined a consumer group.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataMemberJoined {
@@ -512,7 +512,7 @@ pub struct MetadataMemberJoined {
 }
 
 /// A member that left a consumer group.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataMemberLeft {
@@ -536,7 +536,7 @@ pub struct MetadataMemberLeft {
 }
 
 /// A completed partition handover.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataPartitionHandedOver {
@@ -558,7 +558,7 @@ pub struct MetadataPartitionHandedOver {
 }
 
 /// A `consumer_group_members` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataMemberItem {
@@ -582,7 +582,7 @@ pub struct MetadataMemberItem {
 }
 
 /// A user after a create or update, and a `users` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataUserChange {
@@ -601,7 +601,7 @@ pub struct MetadataUserChange {
 }
 
 /// A deleted user, or one whose password changed.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataUserIdentity {
@@ -614,7 +614,7 @@ pub struct MetadataUserIdentity {
 }
 
 /// A user's public permission set after a change.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataUserPermissionsUpdated {
@@ -630,7 +630,7 @@ pub struct MetadataUserPermissionsUpdated {
 
 /// A created personal access token, and a `personal_access_tokens` current
 /// state item. Never the token itself.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataTokenChange {
@@ -646,7 +646,7 @@ pub struct MetadataTokenChange {
 }
 
 /// A removed personal access token.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataTokenDeleted {
@@ -660,7 +660,7 @@ pub struct MetadataTokenDeleted {
 }
 
 /// A registered session, and a `sessions` current state item.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataSession {
@@ -676,7 +676,7 @@ pub struct MetadataSession {
 }
 
 /// A closed session.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]
 pub struct MetadataSessionClosed {
@@ -713,14 +713,14 @@ pub struct MetadataUnknownItem {
 #[pymethods]
 impl MetadataChanges {
     #[getter]
-    fn status(&self) -> MetadataChangeStatus {
+    const fn status(&self) -> MetadataChangeStatus {
         self.status
     }
 
     /// `Changes` for `Earliest`, `Latest` and `After`, `Current` for state
     /// pages.
     #[getter]
-    fn phase(&self) -> MetadataChangePhase {
+    const fn phase(&self) -> MetadataChangePhase {
         self.phase
     }
 
@@ -729,7 +729,7 @@ impl MetadataChanges {
     /// follow from.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "MetadataChangeCursor | None"))]
-    fn next(&self) -> Option<MetadataChangeCursor> {
+    const fn next(&self) -> Option<MetadataChangeCursor> {
         self.next
     }
 
@@ -776,14 +776,14 @@ impl MetadataChangeRecord {
     /// The group, `None` for a record this build does not know.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "MetadataChangeGroup | None"))]
-    fn group(&self) -> Option<MetadataChangeGroup> {
+    const fn group(&self) -> Option<MetadataChangeGroup> {
         self.group
     }
 
     /// The kind, `None` for a record this build does not know.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "MetadataChangeKind | None"))]
-    fn kind(&self) -> Option<MetadataChangeKind> {
+    const fn kind(&self) -> Option<MetadataChangeKind> {
         self.kind
     }
 
@@ -813,7 +813,7 @@ impl MetadataCurrentItem {
     /// The group, `None` for an item this build does not know.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "MetadataChangeGroup | None"))]
-    fn group(&self) -> Option<MetadataChangeGroup> {
+    const fn group(&self) -> Option<MetadataChangeGroup> {
         self.group
     }
 
@@ -838,7 +838,7 @@ impl MetadataCurrentItem {
 #[pymethods]
 impl MetadataChangeCursor {
     #[new]
-    fn new(log_id: u128, op: u64, checksum: u128, ordinal: u32) -> Self {
+    const fn new(log_id: u128, op: u64, checksum: u128, ordinal: u32) -> Self {
         Self {
             log_id,
             op,
@@ -850,7 +850,7 @@ impl MetadataChangeCursor {
     /// Reads a cursor from its `mc1_` text.
     ///
     /// Raises:
-    ///     ValueError: If the text is not a canonical cursor.
+    ///     `ValueError`: If the text is not a canonical cursor.
     #[staticmethod]
     fn parse(text: &str) -> PyResult<Self> {
         RustMetadataChangeCursor::from_str(text)
@@ -873,7 +873,7 @@ impl MetadataCurrentPageToken {
     /// Reads a page token from its `cs1_` text.
     ///
     /// Raises:
-    ///     ValueError: If the text is not a canonical page token.
+    ///     `ValueError`: If the text is not a canonical page token.
     #[staticmethod]
     fn parse(text: &str) -> PyResult<Self> {
         RustMetadataCurrentPageToken::from_str(text)
@@ -889,7 +889,7 @@ impl MetadataCurrentPageToken {
 
     /// The highest head any page of the scan reported so far.
     #[getter]
-    fn required_head(&self) -> u64 {
+    const fn required_head(&self) -> u64 {
         self.inner.required_head()
     }
 
@@ -923,6 +923,10 @@ impl MetadataCurrentPageToken {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataChangeGroup {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataChangeGroup::from(*self).into()
     }
@@ -931,6 +935,10 @@ impl MetadataChangeGroup {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataChangeKind {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataChangeKind::from(*self).into()
     }
@@ -939,6 +947,10 @@ impl MetadataChangeKind {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataChangeStatus {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataChangeStatus::from(*self).into()
     }
@@ -947,6 +959,10 @@ impl MetadataChangeStatus {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataChangePhase {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataChangePhase::from(*self).into()
     }
@@ -955,6 +971,10 @@ impl MetadataChangePhase {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataMemberLeftReason {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataMemberLeftReason::from(*self).into()
     }
@@ -963,6 +983,10 @@ impl MetadataMemberLeftReason {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataTokenDeletedReason {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataTokenDeletedReason::from(*self).into()
     }
@@ -971,6 +995,10 @@ impl MetadataTokenDeletedReason {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataSessionClosedReason {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataSessionClosedReason::from(*self).into()
     }
@@ -979,6 +1007,10 @@ impl MetadataSessionClosedReason {
 #[gen_stub_pymethods]
 #[pymethods]
 impl MetadataPermissionsUpdatedReason {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustMetadataPermissionsUpdatedReason::from(*self).into()
     }
@@ -1007,7 +1039,7 @@ impl MetadataStreamChange {
     /// The server could not read the stream's stored options. Keep the
     /// previous values.
     #[getter]
-    fn options_unreadable(&self) -> bool {
+    const fn options_unreadable(&self) -> bool {
         self.options.is_none()
     }
 }
@@ -1033,7 +1065,7 @@ impl MetadataTopicChange {
     /// The server could not read the topic's stored options. Keep the
     /// previous values.
     #[getter]
-    fn options_unreadable(&self) -> bool {
+    const fn options_unreadable(&self) -> bool {
         self.options.is_none()
     }
 }
@@ -1058,7 +1090,7 @@ impl MetadataTopicItem {
 
     /// The server could not read the topic's stored options.
     #[getter]
-    fn options_unreadable(&self) -> bool {
+    const fn options_unreadable(&self) -> bool {
         self.options.is_none()
     }
 }
@@ -1067,7 +1099,7 @@ impl MetadataTopicItem {
 #[pymethods]
 impl MetadataMemberLeft {
     #[getter]
-    fn reason(&self) -> MetadataMemberLeftReason {
+    const fn reason(&self) -> MetadataMemberLeftReason {
         self.reason
     }
 }
@@ -1076,7 +1108,7 @@ impl MetadataMemberLeft {
 #[pymethods]
 impl MetadataUserChange {
     #[getter]
-    fn status(&self) -> UserStatus {
+    const fn status(&self) -> UserStatus {
         self.status
     }
 
@@ -1104,7 +1136,7 @@ impl MetadataUserChange {
 
     /// The server could not read the user's stored options.
     #[getter]
-    fn options_unreadable(&self) -> bool {
+    const fn options_unreadable(&self) -> bool {
         self.options.is_none()
     }
 }
@@ -1121,7 +1153,7 @@ impl MetadataUserPermissionsUpdated {
     }
 
     #[getter]
-    fn reason(&self) -> MetadataPermissionsUpdatedReason {
+    const fn reason(&self) -> MetadataPermissionsUpdatedReason {
         self.reason
     }
 }
@@ -1130,7 +1162,7 @@ impl MetadataUserPermissionsUpdated {
 #[pymethods]
 impl MetadataTokenDeleted {
     #[getter]
-    fn reason(&self) -> MetadataTokenDeletedReason {
+    const fn reason(&self) -> MetadataTokenDeletedReason {
         self.reason
     }
 }
@@ -1139,7 +1171,7 @@ impl MetadataTokenDeleted {
 #[pymethods]
 impl MetadataSessionClosed {
     #[getter]
-    fn reason(&self) -> MetadataSessionClosedReason {
+    const fn reason(&self) -> MetadataSessionClosedReason {
         self.reason
     }
 }
@@ -1361,7 +1393,7 @@ mirror_enum!(
 /// Raises `IggyError` with the `InvalidCommand` code for a query
 /// `MetadataChangesQuery::validate` refuses, or for a time bound the
 /// platform clock cannot hold.
-pub(crate) fn validated_query(
+pub fn validated_query(
     start: &MetadataChangeStart,
     groups: Option<Vec<MetadataChangeGroup>>,
     since: Option<u64>,
@@ -1380,7 +1412,7 @@ pub(crate) fn validated_query(
         until: until.map(timestamp).transpose()?,
         limit: limit.unwrap_or(defaults.limit),
     };
-    query.validate().map_err(to_runtime_error)?;
+    query.validate().map(|_| ()).map_err(to_runtime_error)?;
     Ok(query)
 }
 
@@ -1417,81 +1449,36 @@ fn current_item(
     )
 }
 
-fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>> {
-    match change {
-        RustMetadataChange::StreamCreated(body) | RustMetadataChange::StreamUpdated(body) => {
-            MetadataStreamChange {
-                stream_id: body.stream_id,
-                stream_created_op: body.stream_created_op,
-                created_at: body.created_at,
-                name: body.name,
-                options: readable_options(body.options),
-            }
-            .into_py_any(py)
-        }
-        RustMetadataChange::StreamDeleted(body) => MetadataStreamDeleted {
+impl From<iggy::prelude::MetadataStreamChange> for MetadataStreamChange {
+    fn from(body: iggy::prelude::MetadataStreamChange) -> Self {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             created_at: body.created_at,
             name: body.name,
-            requested_op: body.requested_op,
+            options: readable_options(body.options),
         }
-        .into_py_any(py),
-        RustMetadataChange::TopicCreated(body) | RustMetadataChange::TopicUpdated(body) => {
-            MetadataTopicChange {
-                stream_id: body.stream_id,
-                stream_created_op: body.stream_created_op,
-                topic_id: body.topic_id,
-                topic_created_op: body.topic_created_op,
-                created_at: body.created_at,
-                name: body.name,
-                partitions_count: body.partitions_count,
-                options: readable_options(body.options),
-            }
-            .into_py_any(py)
-        }
-        RustMetadataChange::TopicDeleted(body) => MetadataTopicDeleted {
+    }
+}
+
+impl From<iggy::prelude::MetadataTopicChange> for MetadataTopicChange {
+    fn from(body: iggy::prelude::MetadataTopicChange) -> Self {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
             topic_created_op: body.topic_created_op,
             created_at: body.created_at,
             name: body.name,
-            requested_op: body.requested_op,
-        }
-        .into_py_any(py),
-        RustMetadataChange::PartitionsChanged(body) => MetadataPartitionsChanged {
-            stream_id: body.stream_id,
-            stream_created_op: body.stream_created_op,
-            topic_id: body.topic_id,
-            topic_created_op: body.topic_created_op,
             partitions_count: body.partitions_count,
-            removed_partition_ids: body.removed_partition_ids,
-            requested_op: body.requested_op,
+            options: readable_options(body.options),
         }
-        .into_py_any(py),
-        RustMetadataChange::ConsumerGroupCreated(body) => MetadataConsumerGroupCreated {
-            stream_id: body.stream_id,
-            stream_created_op: body.stream_created_op,
-            topic_id: body.topic_id,
-            topic_created_op: body.topic_created_op,
-            group_id: body.group_id,
-            name: body.name,
-            consumer_groups_count: body.consumer_groups_count,
-        }
-        .into_py_any(py),
-        RustMetadataChange::ConsumerGroupDeleted(body) => MetadataConsumerGroupDeleted {
-            stream_id: body.stream_id,
-            stream_created_op: body.stream_created_op,
-            topic_id: body.topic_id,
-            topic_created_op: body.topic_created_op,
-            group_id: body.group_id,
-            name: body.name,
-            consumer_groups_count: body.consumer_groups_count,
-            requested_op: body.requested_op,
-        }
-        .into_py_any(py),
-        RustMetadataChange::ConsumerGroupMemberJoined(body) => MetadataMemberJoined {
+    }
+}
+
+impl From<iggy::prelude::MetadataMemberJoined> for MetadataMemberJoined {
+    fn from(body: iggy::prelude::MetadataMemberJoined) -> Self {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1502,8 +1489,12 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
             members_count: body.members_count,
             partition_ids: body.partition_ids,
         }
-        .into_py_any(py),
-        RustMetadataChange::ConsumerGroupMemberLeft(body) => MetadataMemberLeft {
+    }
+}
+
+impl From<iggy::prelude::MetadataMemberLeft> for MetadataMemberLeft {
+    fn from(body: iggy::prelude::MetadataMemberLeft) -> Self {
+        Self {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
             topic_id: body.topic_id,
@@ -1514,7 +1505,133 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
             members_count: body.members_count,
             reason: body.reason.into(),
         }
+    }
+}
+
+impl From<iggy::prelude::MetadataConsumerGroupCreated> for MetadataConsumerGroupCreated {
+    fn from(body: iggy::prelude::MetadataConsumerGroupCreated) -> Self {
+        Self {
+            stream_id: body.stream_id,
+            stream_created_op: body.stream_created_op,
+            topic_id: body.topic_id,
+            topic_created_op: body.topic_created_op,
+            group_id: body.group_id,
+            name: body.name,
+            consumer_groups_count: body.consumer_groups_count,
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataConsumerGroupDeleted> for MetadataConsumerGroupDeleted {
+    fn from(body: iggy::prelude::MetadataConsumerGroupDeleted) -> Self {
+        Self {
+            stream_id: body.stream_id,
+            stream_created_op: body.stream_created_op,
+            topic_id: body.topic_id,
+            topic_created_op: body.topic_created_op,
+            group_id: body.group_id,
+            name: body.name,
+            consumer_groups_count: body.consumer_groups_count,
+            requested_op: body.requested_op,
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataUserChange> for MetadataUserChange {
+    fn from(body: iggy::prelude::MetadataUserChange) -> Self {
+        Self {
+            user_id: body.user_id,
+            user_created_at: body.user_created_at,
+            username: body.username,
+            status: body.status.into(),
+            permissions: body.permissions,
+            options: readable_options(body.options),
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataTokenChange> for MetadataTokenChange {
+    fn from(body: iggy::prelude::MetadataTokenChange) -> Self {
+        Self {
+            user_id: body.user_id,
+            user_created_at: body.user_created_at,
+            name: body.name,
+            expiry: body.expiry,
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataSession> for MetadataSession {
+    fn from(body: iggy::prelude::MetadataSession) -> Self {
+        Self {
+            user_id: body.user_id,
+            user_created_at: body.user_created_at,
+            client_id: body.client_id,
+            session: body.session,
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataPartitionsChanged> for MetadataPartitionsChanged {
+    fn from(body: iggy::prelude::MetadataPartitionsChanged) -> Self {
+        Self {
+            stream_id: body.stream_id,
+            stream_created_op: body.stream_created_op,
+            topic_id: body.topic_id,
+            topic_created_op: body.topic_created_op,
+            partitions_count: body.partitions_count,
+            removed_partition_ids: body.removed_partition_ids,
+            requested_op: body.requested_op,
+        }
+    }
+}
+
+impl From<iggy::prelude::MetadataTopicDeleted> for MetadataTopicDeleted {
+    fn from(body: iggy::prelude::MetadataTopicDeleted) -> Self {
+        Self {
+            stream_id: body.stream_id,
+            stream_created_op: body.stream_created_op,
+            topic_id: body.topic_id,
+            topic_created_op: body.topic_created_op,
+            created_at: body.created_at,
+            name: body.name,
+            requested_op: body.requested_op,
+        }
+    }
+}
+
+fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>> {
+    match change {
+        RustMetadataChange::StreamCreated(body) | RustMetadataChange::StreamUpdated(body) => {
+            MetadataStreamChange::from(body).into_py_any(py)
+        }
+        RustMetadataChange::StreamDeleted(body) => MetadataStreamDeleted {
+            stream_id: body.stream_id,
+            stream_created_op: body.stream_created_op,
+            created_at: body.created_at,
+            name: body.name,
+            requested_op: body.requested_op,
+        }
         .into_py_any(py),
+        RustMetadataChange::TopicCreated(body) | RustMetadataChange::TopicUpdated(body) => {
+            MetadataTopicChange::from(body).into_py_any(py)
+        }
+        RustMetadataChange::TopicDeleted(body) => MetadataTopicDeleted::from(body).into_py_any(py),
+        RustMetadataChange::PartitionsChanged(body) => {
+            MetadataPartitionsChanged::from(body).into_py_any(py)
+        }
+        RustMetadataChange::ConsumerGroupCreated(body) => {
+            MetadataConsumerGroupCreated::from(body).into_py_any(py)
+        }
+        RustMetadataChange::ConsumerGroupDeleted(body) => {
+            MetadataConsumerGroupDeleted::from(body).into_py_any(py)
+        }
+        RustMetadataChange::ConsumerGroupMemberJoined(body) => {
+            MetadataMemberJoined::from(body).into_py_any(py)
+        }
+        RustMetadataChange::ConsumerGroupMemberLeft(body) => {
+            MetadataMemberLeft::from(body).into_py_any(py)
+        }
         RustMetadataChange::ConsumerGroupPartitionHandedOver(body) => MetadataPartitionHandedOver {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
@@ -1526,15 +1643,7 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
         }
         .into_py_any(py),
         RustMetadataChange::UserCreated(body) | RustMetadataChange::UserUpdated(body) => {
-            MetadataUserChange {
-                user_id: body.user_id,
-                user_created_at: body.user_created_at,
-                username: body.username,
-                status: body.status.into(),
-                permissions: body.permissions,
-                options: readable_options(body.options),
-            }
-            .into_py_any(py)
+            MetadataUserChange::from(body).into_py_any(py)
         }
         RustMetadataChange::UserDeleted(body) | RustMetadataChange::UserPasswordChanged(body) => {
             MetadataUserIdentity {
@@ -1552,13 +1661,9 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
             reason: body.reason.into(),
         }
         .into_py_any(py),
-        RustMetadataChange::PersonalAccessTokenCreated(body) => MetadataTokenChange {
-            user_id: body.user_id,
-            user_created_at: body.user_created_at,
-            name: body.name,
-            expiry: body.expiry,
+        RustMetadataChange::PersonalAccessTokenCreated(body) => {
+            MetadataTokenChange::from(body).into_py_any(py)
         }
-        .into_py_any(py),
         RustMetadataChange::PersonalAccessTokenDeleted(body) => MetadataTokenDeleted {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
@@ -1566,13 +1671,7 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
             reason: body.reason.into(),
         }
         .into_py_any(py),
-        RustMetadataChange::SessionRegistered(body) => MetadataSession {
-            user_id: body.user_id,
-            user_created_at: body.user_created_at,
-            client_id: body.client_id,
-            session: body.session,
-        }
-        .into_py_any(py),
+        RustMetadataChange::SessionRegistered(body) => MetadataSession::from(body).into_py_any(py),
         RustMetadataChange::SessionClosed(body) => MetadataSessionClosed {
             user_id: body.user_id,
             user_created_at: body.user_created_at,
@@ -1598,14 +1697,7 @@ fn change_body(py: Python<'_>, change: RustMetadataChange) -> PyResult<Py<PyAny>
 
 fn item_body(py: Python<'_>, item: RustMetadataCurrentItem) -> PyResult<Py<PyAny>> {
     match item {
-        RustMetadataCurrentItem::Stream(body) => MetadataStreamChange {
-            stream_id: body.stream_id,
-            stream_created_op: body.stream_created_op,
-            created_at: body.created_at,
-            name: body.name,
-            options: readable_options(body.options),
-        }
-        .into_py_any(py),
+        RustMetadataCurrentItem::Stream(body) => MetadataStreamChange::from(body).into_py_any(py),
         RustMetadataCurrentItem::Topic(body) => MetadataTopicItem {
             stream_id: body.stream_id,
             stream_created_op: body.stream_created_op,
@@ -1644,29 +1736,11 @@ fn item_body(py: Python<'_>, item: RustMetadataCurrentItem) -> PyResult<Py<PyAny
             partition_ids: body.partition_ids,
         }
         .into_py_any(py),
-        RustMetadataCurrentItem::User(body) => MetadataUserChange {
-            user_id: body.user_id,
-            user_created_at: body.user_created_at,
-            username: body.username,
-            status: body.status.into(),
-            permissions: body.permissions,
-            options: readable_options(body.options),
+        RustMetadataCurrentItem::User(body) => MetadataUserChange::from(body).into_py_any(py),
+        RustMetadataCurrentItem::PersonalAccessToken(body) => {
+            MetadataTokenChange::from(body).into_py_any(py)
         }
-        .into_py_any(py),
-        RustMetadataCurrentItem::PersonalAccessToken(body) => MetadataTokenChange {
-            user_id: body.user_id,
-            user_created_at: body.user_created_at,
-            name: body.name,
-            expiry: body.expiry,
-        }
-        .into_py_any(py),
-        RustMetadataCurrentItem::Session(body) => MetadataSession {
-            user_id: body.user_id,
-            user_created_at: body.user_created_at,
-            client_id: body.client_id,
-            session: body.session,
-        }
-        .into_py_any(py),
+        RustMetadataCurrentItem::Session(body) => MetadataSession::from(body).into_py_any(py),
         RustMetadataCurrentItem::Unknown { group, body } => MetadataUnknownItem {
             group: group.into_py_any(py)?,
             body: PyBytes::new(py, &body).into_any().unbind(),
@@ -1698,6 +1772,10 @@ fn options_view<'a>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;
@@ -1812,7 +1890,7 @@ mod tests {
                 attribute::<u32>(&record, "ordinal"),
                 vector["ordinal"]
                     .as_u64()
-                    .map(|value| value as u32)
+                    .map(|value| u32::try_from(value).expect("fixture fits u32"))
                     .expect("ordinal")
             );
             assert_eq!(
@@ -1875,7 +1953,9 @@ mod tests {
                 Some(groups),
                 input["since"].as_u64(),
                 input["until"].as_u64(),
-                input["limit"].as_u64().map(|limit| limit as u32),
+                input["limit"]
+                    .as_u64()
+                    .map(|limit| u32::try_from(limit).expect("fixture fits u32")),
             )
             .expect("query is accepted");
 
@@ -1906,8 +1986,10 @@ mod tests {
                 checksum: 0,
                 timestamp: 0,
                 actor_user_id: None,
-                group: vector["group"].as_u64().expect("group") as u8,
-                kind: vector["kind"].as_u64().expect("kind") as u8,
+                group: u8::try_from(vector["group"].as_u64().expect("group"))
+                    .expect("fixture fits u8"),
+                kind: u8::try_from(vector["kind"].as_u64().expect("kind"))
+                    .expect("fixture fits u8"),
                 body: Bytes::from(decode_hex(&vector["body_hex"])),
             };
             assert!(
@@ -1962,11 +2044,11 @@ mod tests {
         });
     }
 
-    fn page_of<'py>(
-        py: Python<'py>,
+    fn page_of(
+        py: Python<'_>,
         records: Vec<RustMetadataChangeRecord>,
         items: Vec<RustMetadataCurrentItem>,
-    ) -> Bound<'py, PyAny> {
+    ) -> Bound<'_, PyAny> {
         let changes = RustMetadataChanges {
             status: RustMetadataChangeStatus::Ok,
             phase: RustMetadataChangePhase::Changes,
@@ -2037,7 +2119,7 @@ mod tests {
             attribute::<u32>(record, "ordinal"),
             fields["ordinal"]
                 .as_u64()
-                .map(|value| value as u32)
+                .map(|value| u32::try_from(value).expect("fixture fits u32"))
                 .expect("ordinal")
         );
         assert_eq!(
@@ -2053,7 +2135,7 @@ mod tests {
             fields
                 .get("actor_user_id")
                 .and_then(Value::as_u64)
-                .map(|value| value as u32)
+                .map(|value| u32::try_from(value).expect("fixture fits u32"))
         );
         let change = record.getattr("change").expect("change");
         if record.getattr("kind").expect("kind").is_none() {

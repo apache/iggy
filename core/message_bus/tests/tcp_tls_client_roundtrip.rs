@@ -15,6 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! End-to-end over TCP-TLS: `start_on_shard_zero` binds the TCP-TLS client
+//! listener, and a real TLS client round-trips a request through it.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::bounded;

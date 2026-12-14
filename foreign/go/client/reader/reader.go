@@ -28,6 +28,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -69,7 +70,9 @@ type ReadError struct {
 	Skip *iggcon.PollingStrategy
 	// Lost is, for a known lost range, the offsets that a read whose reply was
 	// lost stored and that the reader does not deliver. Err then wraps
-	// errors.FetchProgressUncertain.
+	// errors.FetchProgressUncertain. This report stops nothing and needs no
+	// Seek. A batch that the reader holds after the range follows it, and then,
+	// if the partition stopped, the error that stopped it.
 	Lost *OffsetRange
 }
 
@@ -376,7 +379,9 @@ type PartitionReader struct {
 	closeErr  error
 }
 
-// NewPartitionReader starts a reader. A consumer group reader joins its group first.
+// NewPartitionReader starts a reader. A consumer group reader joins its group
+// first. If the group does not exist, it fails with
+// ierror.ErrConsumerGroupNameNotFound, which wraps the refusal of the server.
 // It abandons a join with an unknown outcome and returns its error, so that the
 // join does not block the metadata writes of the client. If that join landed,
 // the client stays a member of the group until its session ends.
@@ -446,7 +451,7 @@ func NewPartitionReader(
 		r.auto = &auto
 	}
 	if group {
-		if err := client.JoinConsumerGroup(ctx, streamId, topicId, consumer.Id); err != nil {
+		if err := r.join(ctx); err != nil {
 			// No reader remains to resolve a join with an unknown outcome later.
 			r.abandonUncertain(err)
 			stop()
@@ -1727,6 +1732,12 @@ func (r *PartitionReader) refuseLocked(generations map[uint32]uint64, err error)
 		p.retryAt = now.Add(r.config.retryInterval)
 	}
 	r.config.logger.Warn("A read of the reader failed, the reader retries it", "error", err)
+	r.queueReaderErrorLocked(err)
+}
+
+// queueReaderErrorLocked queues err for Next as an error of the whole reader,
+// unless one waits at the end of the queue already.
+func (r *PartitionReader) queueReaderErrorLocked(err error) {
 	if len(r.queue) == 0 || r.queue[len(r.queue)-1].partition != wholeReader {
 		r.queue = append(r.queue, entry{partition: wholeReader, err: &ReadError{Err: err}})
 	}
@@ -1755,7 +1766,10 @@ func (r *PartitionReader) handleRefusalLocked(p *partition, err error, now time.
 	case transient(err):
 		p.retryAt = now.Add(r.config.retryInterval)
 		return
-	case errors.Is(err, ierror.ErrHistoryUnavailable) && !p.fromRead:
+	// The read of a gap names the history of the batch that showed the gap. So
+	// with an open gap the server lost that history, and the same read would be
+	// refused again without end.
+	case errors.Is(err, ierror.ErrHistoryUnavailable) && !p.fromRead && p.gapFrom == nil:
 		r.config.logger.Warn("A partition has a new history, the reader reads it again", "partition", p.id)
 		r.regroup = true
 		p.retryAt = now.Add(r.config.retryInterval)
@@ -1763,7 +1777,13 @@ func (r *PartitionReader) handleRefusalLocked(p *partition, err error, now time.
 	}
 	p.lastingRefusals++
 	if errors.Is(err, ierror.ErrHistoryUnavailable) || errors.Is(err, ierror.ErrInvalidSizeBytes) ||
-		p.lastingRefusals >= lastingRefusalsBeforeStop {
+		errors.Is(err, ierror.ErrTieredReadFailed) || p.lastingRefusals >= lastingRefusalsBeforeStop {
+		if p.gapFrom != nil {
+			// Only a seek resumes the partition, and it drops the gap. So the gap
+			// ends here as at a leave: what was not read again is reported as
+			// lost, and the batch read after it is queued before the refusal.
+			r.acceptGapLocked(p, &iggcon.PolledMessage{}, p.gapEnd)
+		}
 		p.stopped = &ReadError{PartitionID: &p.id, Err: err}
 		r.queue = append(r.queue, entry{partition: int64(p.id), generation: p.generation, err: p.stopped})
 		return
@@ -1930,13 +1950,6 @@ func (r *PartitionReader) currentLocked(queued entry) bool {
 	return r.keepsLocked(uint32(queued.partition), queued.generation)
 }
 
-// keeps reports whether a batch that the generation of its partition read still counts.
-func (r *PartitionReader) keeps(partitionID uint32, generation uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.keepsLocked(partitionID, generation)
-}
-
 func (r *PartitionReader) keepsLocked(partitionID uint32, generation uint64) bool {
 	p := r.partitions[partitionID]
 	return (p != nil && p.generation == generation) ||
@@ -1961,19 +1974,27 @@ func (r *PartitionReader) deliveredLocked(p *partition, batch *iggcon.PolledMess
 	}
 }
 
-// deliverMessage records one message that an IggyConsumer handed over from a
-// batch that generation read. As in next, a batch of an earlier assignment is
-// no close point.
-func (r *PartitionReader) deliverMessage(checkpoint iggcon.Checkpoint, generation uint64) {
+// tryDeliverMessage checks the batch and records delivery under the same lock
+// as assignment changes. A batch kept under OnRead from an earlier assignment
+// is no close point.
+func (r *PartitionReader) tryDeliverMessage(checkpoint iggcon.Checkpoint, generation uint64, endsBatch bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.partitions[checkpoint.PartitionID()]; p != nil && p.generation == generation {
+	partitionID := checkpoint.PartitionID()
+	if !r.keepsLocked(partitionID, generation) {
+		return false
+	}
+	if p := r.partitions[partitionID]; p != nil && p.generation == generation {
 		if p.firstDelivered == nil {
 			offset := checkpoint.Offset()
 			p.firstDelivered = &offset
 		}
 		p.delivered = &checkpoint
+		if r.auto != nil && r.auto.After == iggcon.CommitAfterDelivery {
+			r.countLocked(p, checkpoint, 1, endsBatch)
+		}
 	}
+	return true
 }
 
 // countDelivered counts messages up to a delivered checkpoint, for an IggyConsumer.
@@ -2177,7 +2198,7 @@ func (r *PartitionReader) refreshAssignment() {
 	assignment, err := r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 	lost := err != nil && errors.Is(err, ierror.ErrConsumerGroupMemberNotFound)
 	if lost {
-		if err = r.client.JoinConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id); err == nil {
+		if err = r.join(r.run); err == nil {
 			assignment, err = r.client.SyncConsumerGroup(r.run, r.stream, r.topic, r.consumer.Id)
 		} else {
 			// A join with an unknown outcome blocks the metadata writes of the
@@ -2195,6 +2216,11 @@ func (r *PartitionReader) refreshAssignment() {
 	pause := r.config.retryInterval
 	if err != nil {
 		r.config.logger.Warn("Failed to read the group assignment of a reader, it tries again", "error", err)
+		if errors.Is(err, ierror.ErrConsumerGroupNameNotFound) {
+			// A reader without partitions reads nothing, so no read reports
+			// the missing group, and Next would wait for it forever.
+			r.queueReaderErrorLocked(err)
+		}
 	} else if assignment != nil {
 		if r.joined {
 			// The server can refuse the first read of a new session while it
@@ -2214,6 +2240,47 @@ func (r *PartitionReader) refreshAssignment() {
 	r.broadcastLocked()
 	r.mu.Unlock()
 	r.signal()
+}
+
+// join joins the group. The server refuses the join of a missing group with
+// ierror.ErrConsumerGroupIdNotFound, also for a group that the caller names.
+// The Rust SDK reports a missing group as ierror.ErrConsumerGroupNameNotFound,
+// so the reader does too, and keeps the refusal of the server in the chain. A
+// lookup before the join would cost a round trip at each join, and a group
+// deleted between the two would still end in the refusal.
+func (r *PartitionReader) join(ctx context.Context) error {
+	err := r.client.JoinConsumerGroup(ctx, r.stream, r.topic, r.consumer.Id)
+	if !errors.Is(err, ierror.ErrConsumerGroupIdNotFound) {
+		return err
+	}
+	return &missingGroupError{
+		missing: ierror.ConsumerGroupNameNotFound{Name: identifierText(r.consumer.Id), TopicId: identifierText(r.topic)},
+		refusal: err,
+	}
+}
+
+// missingGroupError is the refused join of a missing group. Its message names
+// the group and the topic of the request and the code of the refusal, because
+// the refusal decodes with zeros for both IDs.
+type missingGroupError struct {
+	missing ierror.ConsumerGroupNameNotFound
+	refusal error
+}
+
+func (e *missingGroupError) Error() string {
+	return fmt.Sprintf("%s The server answered with code %d.", e.missing.Error(), ierror.ConsumerGroupIdNotFoundCode)
+}
+
+func (e *missingGroupError) Unwrap() []error { return []error{e.missing, e.refusal} }
+
+// identifierText is the name of a named identifier, or the decimal value of a
+// numeric one, as the Rust SDK prints an identifier.
+func identifierText(id iggcon.Identifier) string {
+	if name, err := id.String(); err == nil {
+		return name
+	}
+	number, _ := id.Uint32()
+	return strconv.FormatUint(uint64(number), 10)
 }
 
 // loseOwnersLocked follows a lost membership, as after a lost session.

@@ -27,6 +27,7 @@ import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PolledMessages;
@@ -52,6 +53,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A transport whose reads the test answers one by one. It keeps the stored offsets as the server does and records every
@@ -117,6 +120,8 @@ final class FakeTransport implements ReaderTransport {
     final List<String> events = new CopyOnWriteArrayList<>();
     // The context of every store and delete in order.
     final List<PartitionContext> written = new CopyOnWriteArrayList<>();
+    // The directory of a geo consumer over this transport, or null for none.
+    volatile TopicDirectory directory;
     private final boolean group;
     private volatile Function<List<Long>, List<List<Long>>> grouper = partitions -> List.of(partitions);
     // A group write with an unknown outcome blocks the later ones until its abandon, as the metadata lane does.
@@ -166,6 +171,22 @@ final class FakeTransport implements ReaderTransport {
         if (read == null) {
             throw new AssertionError("The reader sent no read");
         }
+        return read;
+    }
+
+    /**
+     * The next read that {@code reader} sends, once the reader can take in its reply and the replies of the reads that
+     * it sent before. The loop task that sends a read gets ready for the reply only after it hands the read to this
+     * fake. An answer before the end of that task reaches the reader after a later call, such as a close or the answer
+     * of a later read. A seek of a partition that the reader does not read runs on the loop after that task and changes
+     * nothing.
+     */
+    Read nextRead(PartitionReader reader) throws InterruptedException {
+        Read read = nextRead();
+        long unread = 999L;
+        assertThatThrownBy(() ->
+                        reader.seek(unread, PollingStrategy.next()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyValidationException.class);
         return read;
     }
 
@@ -314,6 +335,11 @@ final class FakeTransport implements ReaderTransport {
         return lookupReply.thenApply(ignored -> Optional.ofNullable(offsets.get(partition))
                 .map(BigInteger::valueOf)
                 .map(offset -> new ConsumerOffsetInfo(partition, offset, offset)));
+    }
+
+    @Override
+    public Optional<TopicDirectory> directory() {
+        return Optional.ofNullable(directory);
     }
 
     @Override

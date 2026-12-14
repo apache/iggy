@@ -21,7 +21,7 @@
 //!
 //! This module is TCP-only by design, not by omission. Do NOT add WS,
 //! QUIC, or HTTP paths here. The VSR chain-hash safety proof
-//! (`last_prepare_checksum` in `core/consensus/src/plane_helpers.rs`),
+//! (`last_prepare_checksum` in `core/consensus/src/impls/state.rs`),
 //! the fd-delegation path (`F_DUPFD_CLOEXEC` dups the raw TCP fd before
 //! any protocol state exists), and the single-digit RTT assumptions
 //! used by the view-change timer all rest on a FIFO byte stream between
@@ -38,6 +38,8 @@
 //! handshake (see [`crate::replica::handshake`]) and installs the
 //! connection locally, so no TLS or handshake state ever crosses shards.
 //!
+//! A join preamble opens a join link, which shard 0 serves in the same task.
+//!
 //! Admission control also lives in the callback: it acquires a slot
 //! from the shard-0-global in-flight handshake cap
 //! (`IggyMessageBus::try_acquire_replica_handshake_slot`) before the
@@ -53,10 +55,11 @@
 
 use crate::accept::pause_after_accept_error;
 use crate::lifecycle::ShutdownToken;
+use crate::replica::join_handshake::serve_join_link;
 use crate::socket_opts::bind_reusable_tcp_listener;
 use crate::{
-    AcceptedReplicaFn, GenericHeader, IggyMessageBus, MAX_INFLIGHT_REPLICA_HANDSHAKES, Message,
-    ReplicaLinkId,
+    AcceptedReplicaFn, GenericHeader, IggyMessageBus, InboundPlacement,
+    MAX_INFLIGHT_REPLICA_HANDSHAKES, Message, ReplicaLinkId,
 };
 use compio::net::{TcpListener, TcpStream};
 use futures::FutureExt;
@@ -71,14 +74,13 @@ use tracing::{debug, error, info, warn};
 /// Preserved for callers (tests, simulator-facing glue) that want to install
 /// a connection locally without going through the coordinator. The shard-0
 /// production path uses [`AcceptedReplicaFn`] instead.
-pub type MessageHandler = Rc<dyn Fn(u8, Message<GenericHeader>)>;
+pub type MessageHandler = Rc<dyn Fn(ReplicaLinkId, Message<GenericHeader>)>;
 
 /// Bind the replica listener and return the bound address.
 ///
 /// # Errors
 ///
 /// Returns [`IggyError::CannotBindToSocket`] if the bind fails.
-#[allow(clippy::future_not_send)]
 pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
     let listener = bind_reusable_tcp_listener(addr)
         .map_err(|_| IggyError::CannotBindToSocket(addr.to_string()))?;
@@ -100,6 +102,7 @@ pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyErr
 /// never outlasts its slot. From there the slot belongs to `delegate`: the
 /// owner shard's handshake ack releases it, and a failed delegation must
 /// release it at once. A full cap or a refused preamble closes the socket.
+/// A join link never reaches `delegate`, shard 0 serves it under the same deadline.
 pub fn admit_inbound(
     bus: &Rc<IggyMessageBus>,
     stream: TcpStream,
@@ -117,9 +120,15 @@ pub fn admit_inbound(
     let handle = compio::runtime::spawn(async move {
         let mut stream = stream;
         match task_bus.place_replica_inbound(&mut stream, deadline).await {
-            Ok((link, owner)) => delegate(stream, link, owner, slot, deadline),
+            Ok(InboundPlacement::Link { link, owner }) => {
+                delegate(stream, link, owner, slot, deadline);
+            }
+            Ok(InboundPlacement::Join) => {
+                serve_join_link(&task_bus, stream, deadline).await;
+                let _: bool = task_bus.release_replica_handshake_slot(slot);
+            }
             Err(error) => {
-                task_bus.release_replica_handshake_slot(slot);
+                let _: bool = task_bus.release_replica_handshake_slot(slot);
                 warn!(
                     peer = ?stream.peer_addr().ok(),
                     "refusing inbound replica connection: {error}"
@@ -141,7 +150,6 @@ pub fn admit_inbound(
 /// pause of [`pause_after_accept_error`]. Neither waits on what a peer
 /// sends, so a hostile or slow peer cannot stall admission of subsequent
 /// peers.
-#[allow(clippy::future_not_send)]
 pub async fn run(listener: TcpListener, token: ShutdownToken, on_accepted: AcceptedReplicaFn) {
     info!(
         "Replica listener accepting on {:?}",

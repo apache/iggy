@@ -15,35 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A cluster whose replica 0 arrives after the others have already elected.
-//!
-//! Nothing in the server's bootstrap waits for peers: `await_bootstrap_complete`
-//! is intra-node (shard 0 waiting on its sibling shards), and each node binds
-//! its listeners as soon as its own shards load. So a slow replica 0 does not
-//! hold the cluster back. Replicas 1 and 2 miss its heartbeats, conclude an
-//! election, and start serving at a view whose primary is not replica 0.
-//!
-//! Every other cluster test starts through `TestHarness::start`, which waits
-//! for all nodes to mesh before the first client op, so none of them can reach
-//! this state. `partition_primary_routing` reaches the same view split by
-//! killing node 0 mid-test; this reaches it the way production does, and the
-//! two entry points exercise different code (a group materialised on a node
-//! that was never in the founding quorum, versus one materialised on a node
-//! that was).
-//!
-//! Two independent things are asserted, because they can fail separately:
-//!
-//! - After replica 0 joins, a new topic is writable through a client connected
-//!   to the metadata leader. Partition placement chooses its primary separately,
-//!   so the client must route the write to the assigned owner.
-//! - The late replica converges. It missed the ops committed before it
-//!   arrived, and the harness's usual all-nodes mesh gate is what normally
-//!   guarantees no node is ever in that position.
-
 use std::str::FromStr;
 use std::time::Duration;
 
 use iggy::prelude::*;
+use integration::harness::TestHarness;
 use integration::harness::disk::{leader_node_index_via, read_metadata_superblock_state};
 use integration::iggy_harness;
 use tokio::time::{Instant, sleep};
@@ -52,16 +28,12 @@ const STREAM_NAME: &str = "staggered-bootstrap-stream";
 const TOPIC_NAME: &str = "staggered-bootstrap-topic";
 const PARTITION_ID: u32 = 0;
 
-/// Long enough for replicas 1 and 2 to miss `cluster.heartbeat_timeout` (5s by
-/// default) and conclude an election without replica 0.
-const ELECTION_SETTLE: Duration = Duration::from_secs(15);
-/// Long enough for the late replica 0 to probe for the live view and rejoin.
-const REJOIN_SETTLE: Duration = Duration::from_secs(10);
 /// Under the SDK's own `RESPONSE_READ_TIMEOUT` (30s), so this fires first and
 /// names the failure rather than being shadowed by it.
 const SEND_BUDGET: Duration = Duration::from_secs(20);
 /// How long the late replica gets to show it has caught up.
 const CONVERGE_BUDGET: Duration = Duration::from_secs(30);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONVERGENCE_POLL: Duration = Duration::from_millis(250);
 
 fn message(payload: &str) -> IggyMessage {
@@ -69,33 +41,28 @@ fn message(payload: &str) -> IggyMessage {
 }
 
 #[iggy_harness(cluster_nodes = 3, manual_start)]
-async fn given_replica_zero_arrives_late_when_producing_to_a_fresh_topic_should_reach_the_advertised_leader(
+async fn given_blank_disks_when_replica_zero_starts_last_should_wait_for_it_then_reach_the_advertised_leader(
     harness: &mut TestHarness,
 ) {
-    // Replicas 1 and 2 only. A successful root login inside `start_nodes` is a
-    // committed Register, so returning at all proves the two of them formed a
-    // quorum with replica 0 still absent.
-    harness
+    let stalled = harness
         .start_nodes(&[1, 2])
         .await
-        .expect("replicas 1 and 2 must form a quorum without replica 0");
-    sleep(ELECTION_SETTLE).await;
-
-    // Read through node 1: node 0 is not running, so it can answer no login,
-    // and the roster read is auth-gated.
-    //
-    // Unlike the restart-driven twin of this test, this one is an invariant
-    // rather than a precondition: replica 0 has never been started, so no view
-    // it could be elected in exists yet.
-    let leader = leader_node_index_via(harness, 1).await;
-    assert_ne!(
-        leader, 0,
-        "replica 0 was never started, so it cannot be the metadata leader"
+        .expect_err("blank disks need every voter");
+    assert!(
+        stalled
+            .to_string()
+            .contains("Timed out waiting for VSR cluster readiness"),
+        "{stalled}"
     );
-
-    // Replica 0 arrives into a cluster that has already elected past it.
-    harness.start_node(0).expect("start the late replica 0");
-    sleep(REJOIN_SETTLE).await;
+    for node in [1, 2] {
+        assert!(
+            read_metadata_superblock_state(&harness.node(node).data_path())
+                .is_none_or(|state| state.commit_max == 0)
+        );
+    }
+    harness.start_node(0).expect("start the final voter");
+    await_login(harness, 1).await;
+    let leader = leader_node_index_via(harness, 1).await;
 
     let setup = harness
         .root_client_for_node(leader)
@@ -153,9 +120,23 @@ async fn given_replica_zero_arrives_late_when_producing_to_a_fresh_topic_should_
         }
         assert!(
             Instant::now() < deadline,
-            "the late replica 0 never converged within {CONVERGE_BUDGET:?} \
-             (adopted the live view: {adopted_view}, materialized replicated topic: {caught_up}); \
-             the harness's all-nodes mesh gate is what normally keeps a node out of this position"
+            "the final voter did not adopt the view and materialize the partition"
+        );
+        sleep(CONVERGENCE_POLL).await;
+    }
+    harness.kill_node(leader).expect("stop the first primary");
+    await_login(harness, (leader + 1) % harness.cluster_size()).await;
+}
+
+async fn await_login(harness: &TestHarness, node: usize) {
+    let deadline = Instant::now() + CONVERGE_BUDGET;
+    while !matches!(
+        tokio::time::timeout(ATTEMPT_TIMEOUT, harness.root_client_for_node(node)).await,
+        Ok(Ok(_))
+    ) {
+        assert!(
+            Instant::now() < deadline,
+            "node {node} cannot commit a login"
         );
         sleep(CONVERGENCE_POLL).await;
     }

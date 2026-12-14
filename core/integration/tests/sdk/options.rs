@@ -63,7 +63,7 @@ async fn given_manage_users_caller_when_updating_root_should_return_4108_and_kee
             .update_user(&root_id, &patch)
             .await
             .expect_err("manager cannot rename or deactivate root");
-        assert_policy_error(error, IggyError::CannotModifyRootUser);
+        assert_policy_error(error, &IggyError::CannotModifyRootUser);
     }
 
     let unchanged = root
@@ -208,6 +208,102 @@ async fn given_runtime_knobs_when_creating_topic_should_persist_them_per_topic(
         .await
         .unwrap();
     assert_eq!(polled.messages.len(), 1);
+}
+
+/// The harness server has no object store, so it refuses every geo topic. A
+/// setting a geo topic cannot have is refused before the store matters.
+#[iggy_harness(test_client_transport = [Tcp, Http])]
+async fn given_a_topic_type_when_creating_topic_should_refuse_geo_and_report_normal(
+    harness: &TestHarness,
+) {
+    let client = harness.root_client().await.unwrap();
+    client
+        .create_stream("typed-stream", &StreamCreateOptions::default())
+        .await
+        .unwrap();
+    let stream = Identifier::named("typed-stream").unwrap();
+    let typed = |topic_type: Option<TopicType>, geo_mode: Option<GeoMode>| TopicCreateOptions {
+        partitions_count: Some(1),
+        topic_type,
+        geo_mode,
+        ..TopicCreateOptions::default()
+    };
+
+    let refused = [
+        (
+            "geo",
+            typed(Some(TopicType::Geo), None),
+            IggyError::FeatureUnavailable,
+        ),
+        (
+            "geo-tiered",
+            typed(Some(TopicType::Geo), Some(GeoMode::GeoTiered)),
+            IggyError::FeatureUnavailable,
+        ),
+        (
+            "normal-with-mode",
+            typed(None, Some(GeoMode::Geo)),
+            IggyError::InvalidOptionValue(topic_option_keys::GEO_MODE.to_owned()),
+        ),
+        (
+            "geo-tiered-storage",
+            TopicCreateOptions {
+                tiered_storage: Some(true),
+                ..typed(Some(TopicType::Geo), None)
+            },
+            IggyError::InvalidOptionValue(topic_option_keys::TIERED_STORAGE.to_owned()),
+        ),
+        (
+            "geo-mutable",
+            TopicCreateOptions {
+                partition_resize_policy: Some(PartitionResizePolicy::Mutable),
+                ..typed(Some(TopicType::Geo), None)
+            },
+            IggyError::InvalidOptionValue(topic_option_keys::PARTITION_RESIZE_POLICY.to_owned()),
+        ),
+    ];
+    for (name, options, expected) in &refused {
+        let error = client
+            .create_topic(&stream, name, options)
+            .await
+            .expect_err("the server refuses this topic type");
+        assert_policy_error(error, &expected.clone());
+    }
+
+    client
+        .create_topic(&stream, "normal", &typed(None, None))
+        .await
+        .unwrap();
+    let details = client
+        .get_topic(&stream, &Identifier::named("normal").unwrap())
+        .await
+        .unwrap()
+        .expect("topic exists");
+    let topic_type = details
+        .options
+        .get(&HeaderKey::from(OptionKey::TopicType))
+        .expect("topic_type echoes back");
+    assert!(!topic_type.explicit, "admission derived the type");
+    assert_eq!(topic_type.value.as_bytes(), b"normal");
+    assert!(
+        !details
+            .options
+            .contains_key(&HeaderKey::from(OptionKey::GeoMode))
+    );
+    let resolved = details.resolved_options();
+    assert_eq!(resolved.topic_type, TopicType::Normal);
+    assert_eq!(resolved.geo_mode, None);
+
+    for (name, _, _) in &refused {
+        assert!(
+            client
+                .get_topic(&stream, &Identifier::named(name).unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused create leaves no {name} topic"
+        );
+    }
 }
 
 #[iggy_harness]
@@ -708,29 +804,26 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         let topic = Identifier::named(name).unwrap();
 
         let added = client.create_partitions(&stream, &topic, 1).await;
-        if effective == PartitionResizePolicy::Fixed {
-            assert_policy_error(added.unwrap_err(), IggyError::PartitionResizeDisabled);
-        } else {
+        if effective.allows_growth() {
             added.unwrap();
+        } else {
+            assert_policy_error(added.unwrap_err(), &IggyError::PartitionResizeDisabled);
+        }
+        let grown = if effective.allows_growth() { 3 } else { 2 };
+        let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
+        assert_eq!(details.partitions.len(), grown);
+
+        let deleted = client.delete_partitions(&stream, &topic, 1).await;
+        if effective.allows_shrink() {
+            deleted.unwrap();
+        } else {
+            assert_policy_error(deleted.unwrap_err(), &IggyError::PartitionResizeDisabled);
         }
         let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
         assert_eq!(
             details.partitions.len(),
-            if effective == PartitionResizePolicy::Fixed {
-                2
-            } else {
-                3
-            }
+            if effective.allows_shrink() { 2 } else { grown }
         );
-
-        let deleted = client.delete_partitions(&stream, &topic, 1).await;
-        if effective == PartitionResizePolicy::Fixed {
-            assert_policy_error(deleted.unwrap_err(), IggyError::PartitionResizeDisabled);
-        } else {
-            deleted.unwrap();
-        }
-        let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
-        assert_eq!(details.partitions.len(), 2);
 
         let replacement = if effective == PartitionResizePolicy::Fixed {
             "mutable"
@@ -753,7 +846,7 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
             .await;
         assert_policy_error(
             updated.unwrap_err(),
-            IggyError::OptionNotUpdatable(String::new()),
+            &IggyError::OptionNotUpdatable(String::new()),
         );
         let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
         assert_eq!(details.name, name);
@@ -763,9 +856,33 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         );
         client.delete_topic(&stream, &topic).await.unwrap();
     }
+
+    let refused = client
+        .create_topic(
+            &stream,
+            "grow_only",
+            &TopicCreateOptions {
+                partitions_count: Some(2),
+                partition_resize_policy: Some(PartitionResizePolicy::GrowOnly),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .expect_err("only a geo topic can grow without shrinking");
+    assert_policy_error(
+        refused,
+        &IggyError::InvalidOptionValue(topic_option_keys::PARTITION_RESIZE_POLICY.to_owned()),
+    );
+    assert!(
+        client
+            .get_topic(&stream, &Identifier::named("grow_only").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
-fn assert_policy_error(error: IggyError, expected: IggyError) {
+fn assert_policy_error(error: IggyError, expected: &IggyError) {
     if let IggyError::HttpResponseError(status, body) = error {
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST.as_u16());
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -892,9 +1009,23 @@ async fn given_stream_or_user_reset_when_updating_should_reject_without_changes(
             .expect_err("a stream column is not resettable");
         assert_policy_error(
             error,
-            IggyError::OptionNotResettable(OptionKey::Name.to_string()),
+            &IggyError::OptionNotResettable(OptionKey::Name.to_string()),
         );
     }
+    let error = client
+        .update_stream(
+            &stream,
+            &StreamUpdateOptions {
+                reset: BTreeSet::from([OptionKey::EncryptionKey]),
+                ..StreamUpdateOptions::default()
+            },
+        )
+        .await
+        .expect_err("a stream key is create only");
+    assert_policy_error(
+        error,
+        &IggyError::OptionNotUpdatable(OptionKey::EncryptionKey.to_string()),
+    );
     for key in [OptionKey::Username, OptionKey::Status] {
         for patch in [
             UserUpdateOptions {
@@ -910,7 +1041,7 @@ async fn given_stream_or_user_reset_when_updating_should_reject_without_changes(
                 .update_user(&user, &patch)
                 .await
                 .expect_err("a user column is not resettable");
-            assert_policy_error(error, IggyError::OptionNotResettable(key.to_string()));
+            assert_policy_error(error, &IggyError::OptionNotResettable(key.to_string()));
         }
     }
 

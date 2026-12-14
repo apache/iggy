@@ -21,7 +21,11 @@
 //! The containers use the host network, so a client reaches the gateways on the host's loopback.
 //! Only Linux does that. They also run with `--pull never`, so a registry download never eats into
 //! a test's budget: CI pulls the images before the tests start.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -273,6 +277,19 @@ pub struct Finished {
 
 /// Runs `args` in `image` until the client exits, at most `limit`. Blocks the calling thread.
 pub fn run_to_end(image: &str, args: &[String], limit: Duration) -> Finished {
+    run_mounted_to_end(image, args, &[], limit)
+}
+
+/// [`run_to_end`] with each `(host, container)` directory of `mounts` mounted read-only.
+pub fn run_mounted_to_end(
+    image: &str,
+    args: &[String],
+    mounts: &[(&str, &str)],
+    limit: Duration,
+) -> Finished {
+    let volumes = mounts
+        .iter()
+        .flat_map(|(host, container)| ["-v".to_string(), format!("{host}:{container}:ro")]);
     let output = Command::new("timeout")
         .args(["--kill-after=10s", &format!("{}s", limit.as_secs())])
         .args([
@@ -283,8 +300,9 @@ pub fn run_to_end(image: &str, args: &[String], limit: Duration) -> Finished {
             "never",
             "--network",
             "host",
-            image,
         ])
+        .args(volumes)
+        .arg(image)
         .args(args)
         .output()
         .expect("run a client container");

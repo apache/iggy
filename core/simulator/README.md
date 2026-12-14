@@ -124,7 +124,11 @@ oracle::assert_converged(&sim, &mut wl);
 ```
 
 `MemoryPool::init_pool` has to run first with pooling disabled, since `PooledBuffer::from` panics on an uninitialised pool.
-For the dispatch path use `Simulator::with_shards_shell`, where `shell_login` and `seed_stream_topic_partition` replace `register_client_with_primary`. To assert what was injected rather than trusting the probabilities to have fired, pass a caller-owned `FaultInjector` to `run_with_faults`; `replica_crash` and `replica_restart` drive faults directly.
+For the dispatch path use `Simulator::with_shards_shell`, where `shell_login` and `seed_stream_topic_partition` replace `register_client_with_primary`. To assert what was injected rather than trusting the probabilities to have fired, pass a caller-owned `FaultInjector` to `run_with_faults`. `replica_crash` and `replica_restart` drive faults directly.
+
+A restart comes back fenced as a server boot does: the metadata plane of a cluster above one replica and every reopened partition of a group above one member vote untrusted until fresh peers bound their view and a view supplies their log, so a restarted voter of three waits for both of its peers.
+
+A fresh cluster boots unfenced with replica 0 leading view 0, the shape the suite is written against.
 
 ## workload-fuzz
 
@@ -140,10 +144,12 @@ quiesced and converged (leader-relative; entity oracle: held; evictions=0; ops_c
 coverage: replies_seen=51 replies_unknown=0 committed_rejections=0 samples_none=0 resends=0 denials=2 transients=0 evictions=0
 commands delivered: Request=52 Prepare=80 PrepareOk=78 Reply=52 Commit=56 RequestPrepares=3 RepairPrepare=4 RepairDone=3
 commands never delivered: Ping Pong PingClient PongClient StartViewChange DoViewChange StartView Eviction ...
+executor schedule: 0xad2d2e5c10f72b51
 workload-fuzz: OK (seed=1)
 ```
 
 The two banner lines are the run's identity: every network parameter is printed, not the interesting subset, because under `--faults swarm` those values are the run. Coverage prints twice, before the quiesce assert and after the drain, so a failed drain still reports what the run managed to do. The command coverage lines answer "did this path get exercised?" by counting at delivery, so a command listed as delivered was seen on the wire rather than inferred from the source.
+The `executor schedule` line is a rolling hash of every task poll and timer fire, so two runs that print the same line interleaved their tasks the same way.
 
 An invalid network configuration exits 2 before the simulator starts. Every other failure is a panic, and the hook prints `reproduce with --seed N` ahead of it.
 
@@ -156,6 +162,7 @@ An invalid network configuration exits 2 before the simulator starts. Every othe
 | Network overrides | `--packet-loss-prob`, `--replay-prob`, `--one-way-delay-min`, `--one-way-delay-mean`, `--link-capacity`, `--partition-mode`, `--partition-symmetry`, `--partition-prob`, `--unpartition-prob`, `--partition-stability`, `--unpartition-stability`, `--clog-prob`, `--clog-duration-mean` |
 | Checkpointing | `--journal-slots`, `--data-dir`, `--reuse-data-dir` |
 | Quiesce | `--no-quiesce`, `--heal-before-quiesce` |
+| Tick | `--visit-every-partition` |
 | Gates | `--min-commits` (1), `--min-ops-compared` (1), `--min-data-records-compared` (1), `--require-entity-oracle`, `--require-faults` |
 
 `--plane` picks the op mix: `partition` (writes and consumer offsets), `metadata` (replicated metadata mutations), `mixed` (stream creates over a write-heavy base), `uniform` (every action equally likely, the widest per-tick coverage), `consumer` (writes and offset polls as consumers and as the fixture group while clients join and leave it; requires `--shell`).
@@ -175,6 +182,8 @@ It reports `polls_compared`, `messages_compared_at_quiesce`, `messages_unverifia
 `--min-polls-compared` (1) sets the minimum number of served polls compared on arrival.
 
 `--heal-before-quiesce` restarts every crashed replica and stops the network drawing faults before the drain. It is off by default: a drain that fails with a replica still down is how a wedge shows up, and healing first resolves the wedge instead of reporting it.
+
+A shard tick visits only the partitions with due work, and the others sleep until their next timeout. `--visit-every-partition` makes every tick visit all of them. A sleeping partition has nothing to do, so a seed must print the same output with the flag and without it, the `executor schedule` line included. A difference means that a tick skipped a partition with work.
 
 ### Checkpoints
 
@@ -200,7 +209,7 @@ replica 2: live | metadata ... commit=1407..1414 barrier=1359 transferring=false
 
 ## Tests
 
-The suite lives at the end of `src/lib.rs`, with unit tests next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given; older behavioural names remain where there is not. Every test that touches replies initialises `MemoryPool` first, as above.
+The suite lives in `src/tests/`, one file per topic, with the shared fixtures in `src/tests/fixtures.rs`. The other simulation tests sit in `src/*_tests.rs` files beside it, and unit tests sit next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given; older behavioural names remain where there is not. Every test that touches replies initialises `MemoryPool` first, as above.
 
 What the suite pins, by example: `workload_replay_is_deterministic` and `multi_shard_replay_is_deterministic` (the seed contract), `committed_metadata_agrees_across_replicas`, `given_advanced_view_when_metadata_replica_restarts_should_recover_view_from_superblock`, `given_superblock_write_fails_when_primary_crashes_should_withhold_the_new_view_from_peers`, `checkpointing_cluster_serves_a_chunked_state_transfer`, `shell_detects_partition_borrow_held_across_await`.
 
@@ -223,7 +232,8 @@ Constructors: `Simulator::new` (one shard per replica), `with_shards` (metadata 
 
 ```text
 src/
-├── lib.rs              Simulator: cluster construction, step(), crash/restart, partition seeding, tests
+├── lib.rs              Simulator: cluster construction, step(), crash/restart, partition seeding
+├── tests/              the simulation suite, one file per topic; more in the *_tests.rs files
 ├── executor/           DetExecutor (seeded cooperative scheduler) + virtual clock
 ├── packet.rs           PacketSimulator: delay, loss, replay, partitions, clogs, link capacity
 ├── network.rs          Network: passthrough over PacketSimulator, submit/step/heal

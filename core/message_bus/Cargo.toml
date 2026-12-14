@@ -31,6 +31,7 @@ publish = false
 [dependencies]
 ahash = { workspace = true }
 async-channel = { workspace = true }
+aws-lc-rs = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -40,10 +41,12 @@ compio-ws = { workspace = true }
 configs = { workspace = true }
 futures = { workspace = true }
 futures-rustls = { workspace = true }
+getrandom = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 libc = { workspace = true }
-ring = { workspace = true }
+prometheus-client = { workspace = true }
+quinn-proto = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 scopeguard = { workspace = true }
@@ -55,14 +58,8 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-# Sync impls of async traits are deliberate (non-blocking bus, in-memory storage, test doubles).
-unused_async_trait_impl = "allow"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

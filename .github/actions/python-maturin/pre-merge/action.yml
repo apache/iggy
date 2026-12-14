@@ -29,7 +29,7 @@ runs:
     - name: Setup Rust
       uses: ./.github/actions/utils/setup-rust
       with:
-        free-disk-space: ${{ inputs.task != 'test' }}
+        free-disk-space: "false"
 
     - name: Download runtime binaries
       if: inputs.task == 'test'
@@ -45,6 +45,7 @@ runs:
           --target runtime-prebuilt \
           --build-arg PREBUILT_IGGY_SERVER=target/debug/iggy-server \
           --build-arg PREBUILT_IGGY_CLI=target/debug/iggy \
+          --build-arg LICENSE_STAGE=license-skip \
           -t iggy-server:local .
       shell: bash
 
@@ -69,13 +70,13 @@ runs:
         tool: cargo-llvm-cov
 
     - name: Install uv
-      uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
     - name: Cache uv
       uses: actions/cache@v5
       with:
         path: ~/.cache/uv
-        key: uv-${{ runner.os }}-${{ hashFiles('examples/python/uv.lock', 'foreign/python/uv.lock', 'bdd/python/uv.lock') }}
+        key: uv-${{ runner.os }}-${{ hashFiles('examples/python/uv.lock', 'foreign/python/uv.lock') }}
 
     - name: Install dependencies
       shell: bash
@@ -88,12 +89,10 @@ runs:
       run: |
         # Build list of directories to check
         DIR_SDK="${GITHUB_WORKSPACE}/foreign/python"
-        DIR_BDD="${GITHUB_WORKSPACE}/bdd/python"
         DIR_EXAMPLES="${GITHUB_WORKSPACE}/examples/python"
 
         # Collect all Python directories that exist
         DIRS_TO_CHECK="$DIR_SDK"
-        [ -d "$DIR_BDD" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_BDD"
         [ -d "$DIR_EXAMPLES" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_EXAMPLES"
 
         cd foreign/python
@@ -170,10 +169,23 @@ runs:
         # Propagate LLVM_PROFILE_FILE so the test step can write profraw data
         echo "LLVM_PROFILE_FILE=${LLVM_PROFILE_FILE}" >> "$GITHUB_ENV"
 
-        cargo llvm-cov clean --workspace
+        # cargo-llvm-cov adds the coverage flags through a rustc wrapper that
+        # cargo's freshness check does not see, so maturin would reuse the
+        # uninstrumented build of the "Build Python wheel" step. `cargo
+        # llvm-cov clean` cannot remove that build: it passes --target-dir,
+        # which cargo refuses for a directory without CACHEDIR.TAG.
+        cargo clean -p apache-iggy
         echo "Building Python wheel with coverage instrumentation..."
         uv run --no-sync maturin develop
       shell: bash
+
+    # Started last, because the node retries its absent peer for as long as it runs.
+    - name: Start Iggy server (no quorum)
+      if: inputs.task == 'test'
+      id: iggy-no-quorum
+      uses: ./.github/actions/utils/server-start-no-quorum
+      with:
+        name: python
 
     - name: Run Python integration tests
       if: inputs.task == 'test'
@@ -200,6 +212,7 @@ runs:
         IGGY_SERVER_HTTP_PORT="$http_port" \
         IGGY_SERVER_WS_PORT=8092 \
         IGGY_SERVER_DOCKER_IMAGE=iggy-server:local \
+        IGGY_SERVER_NO_QUORUM_ADDRESS="${{ steps.iggy-no-quorum.outputs.tcp_address }}" \
           uv run --no-sync pytest tests/ -v \
             --junitxml=../../reports/python-junit.xml \
             --tb=short \
@@ -215,6 +228,13 @@ runs:
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
+
+    - name: Stop Iggy server (no quorum)
+      if: always() && inputs.task == 'test'
+      uses: ./.github/actions/utils/server-stop
+      with:
+        pid-file: ${{ steps.iggy-no-quorum.outputs.pid_file }}
+        log-file: ${{ steps.iggy-no-quorum.outputs.log_file }}
 
     - name: Start Iggy server (shipped default)
       if: inputs.task == 'test'

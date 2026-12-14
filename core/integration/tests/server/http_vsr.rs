@@ -461,7 +461,7 @@ async fn given_one_session_when_producing_concurrently_should_not_cross_talk(
 
     let produces = (0..CONCURRENT_PRODUCES).map(|i| {
         let http = &http;
-        let partition_id = (i as u32) % CONCURRENT_PARTITIONS;
+        let partition_id = u32::try_from(i).unwrap() % CONCURRENT_PARTITIONS;
         async move {
             let message = text_message(i as u128 + 1, format!("concurrent-{i}"));
             let response = http
@@ -487,7 +487,7 @@ async fn given_one_session_when_producing_concurrently_should_not_cross_talk(
     let mut produced: HashMap<u32, HashSet<String>> = HashMap::new();
     for i in 0..CONCURRENT_PRODUCES {
         produced
-            .entry((i as u32) % CONCURRENT_PARTITIONS)
+            .entry(u32::try_from(i).unwrap() % CONCURRENT_PARTITIONS)
             .or_default()
             .insert(format!("concurrent-{i}"));
     }
@@ -1059,7 +1059,7 @@ async fn given_ack_none_when_denied_before_the_partition_should_answer_the_deny(
 /// inline fence at the mint writes the same block on the first send, so both
 /// routes still commit with the create-time claim deleted;
 /// `given_a_fresh_solo_partition_when_building_should_record_its_first_claim`
-/// in `core/server/src/partition_helpers.rs` reads the durable record and is
+/// in `core/server/src/partition_helpers/tests.rs` reads the durable record and is
 /// the test that fails without it.
 ///
 /// Both partitions are produced to exactly once, so a per-partition regression
@@ -1151,16 +1151,31 @@ async fn given_ungranted_user_when_reading_or_producing_should_be_forbidden(harn
     root.create_user("rbac-nobody", "rbac-nobody-pass").await;
     let nobody = root.login("rbac-nobody", "rbac-nobody-pass").await;
 
-    // A metadata read: 403 for the ungranted user, 200 for root.
+    // A metadata read: 403 for the ungranted user, 200 for root. The stream
+    // list needs no grant and holds only what the caller may read.
     assert_eq!(
-        nobody.get("/streams").await.status(),
+        nobody.get("/streams/rbac-stream").await.status(),
         StatusCode::FORBIDDEN,
         "ungranted read must be 403"
     );
     assert_eq!(
-        root.get("/streams").await.status(),
+        root.get("/streams/rbac-stream").await.status(),
         StatusCode::OK,
         "root read must be 200"
+    );
+    let listed = nobody.get("/streams").await;
+    assert_eq!(
+        listed.status(),
+        StatusCode::OK,
+        "the stream list needs no grant"
+    );
+    assert_eq!(
+        listed
+            .json::<serde_json::Value>()
+            .await
+            .expect("stream list JSON"),
+        serde_json::json!([]),
+        "the ungranted user lists no stream"
     );
 
     // A data-plane produce: 403 for the ungranted user, 201 for root.
@@ -1197,6 +1212,40 @@ async fn given_ungranted_user_when_reading_or_producing_should_be_forbidden(harn
         nobody.get("/cluster/metadata").await.status(),
         StatusCode::OK,
         "cluster metadata is auth-only, never RBAC-gated"
+    );
+}
+
+#[iggy_harness(cluster_nodes = 1, server(
+    http.jwt.encoding_secret = "0123456789abcdef0123456789abcdef",
+    http.jwt.decoding_secret = "0123456789abcdef0123456789abcdef"
+))]
+async fn given_a_persistent_jwt_key_when_restarting_should_accept_tokens_only_from_the_same_history(
+    harness: &mut TestHarness,
+) {
+    let root = HttpClient::login_root(harness).await;
+    root.create_user("reader", "reader-password").await;
+    let reader = root.login("reader", "reader-password").await;
+
+    harness.restart_server().await.unwrap();
+    let restarted = HttpClient::login_root(harness).await;
+    assert_eq!(
+        restarted.refresh(&reader.token).await.status(),
+        StatusCode::OK
+    );
+
+    harness.restart_node_from_clean_slate(0).unwrap();
+    let fresh = HttpClient::login_root(harness).await;
+    assert_eq!(
+        fresh.refresh(&reader.token).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fresh
+            .with_token(reader.token)
+            .delete("/users/logout")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 }
 
@@ -1379,7 +1428,7 @@ async fn given_independent_durability_policies_when_producing_should_attest_mess
                     &topic,
                     PARTITION_ID,
                     0,
-                    queries.len() as u32,
+                    u32::try_from(queries.len()).unwrap(),
                 )
                 .await
                 && polled.messages.len() == queries.len()
@@ -1535,7 +1584,7 @@ async fn given_malformed_update_body_when_putting_should_reject_invalid_command(
             r#"{"message_expiry":"1 day","reset":["message_expiry"]}"#,
             None,
         ),
-        (path, r#"{}"#, None),
+        (path, r"{}", None),
         (
             stream_path,
             r#"{"name":"renamed","options":{}}"#,

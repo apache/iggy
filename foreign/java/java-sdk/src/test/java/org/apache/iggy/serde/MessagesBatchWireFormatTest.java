@@ -220,6 +220,51 @@ class MessagesBatchWireFormatTest {
     }
 
     @Test
+    void shouldEncodeEmptyPayloadWithAndWithoutUserHeaders() {
+        var userHeaders = Map.of(HeaderKey.fromString("tombstone"), HeaderValue.fromBool(true));
+        var bare = BytesSerializer.toMessagesBatch(List.of(Message.of("")));
+        var withHeaders = BytesSerializer.toMessagesBatch(List.of(Message.of("", userHeaders)));
+        try {
+            // Batch header (256) + user headers length (32) and payload length (36) inside the frame.
+            assertThat(bare.getIntLE(256 + 32)).isZero();
+            assertThat(bare.getIntLE(256 + 36)).isZero();
+            assertThat(bare.readableBytes()).isEqualTo(256 + MessageHeader.SIZE);
+            var userHeadersLength = withHeaders.getIntLE(256 + 32);
+            assertThat(userHeadersLength).isPositive();
+            assertThat(withHeaders.getIntLE(256 + 36)).isZero();
+            assertThat(withHeaders.readableBytes()).isEqualTo(256 + MessageHeader.SIZE + userHeadersLength);
+        } finally {
+            bare.release();
+            withHeaders.release();
+        }
+    }
+
+    @Test
+    void shouldDecodeEmptyPayloadWithAndWithoutUserHeadersFromPollBody() {
+        var userHeaders = Map.of(HeaderKey.fromString("tombstone"), HeaderValue.fromBool(true));
+        var batch = BytesSerializer.toMessagesBatch(
+                List.of(message(100, 2000, "", Map.of()), message(200, 2000, "", userHeaders)));
+
+        var polled = BytesDeserializer.readPolledMessages(pollBody(9, 1, 2, batch));
+
+        assertThat(polled.messages()).hasSize(2);
+        var bare = polled.messages().get(0);
+        assertThat(bare.header().id().toBigInteger()).isEqualTo(BigInteger.valueOf(100));
+        assertThat(bare.header().offset()).isEqualTo(BigInteger.ZERO);
+        assertThat(bare.header().payloadLength()).isZero();
+        assertThat(bare.header().userHeadersLength()).isZero();
+        assertThat(bare.payload()).isEmpty();
+        assertThat(bare.userHeaders()).isEmpty();
+        var withHeaders = polled.messages().get(1);
+        assertThat(withHeaders.header().id().toBigInteger()).isEqualTo(BigInteger.valueOf(200));
+        assertThat(withHeaders.header().offset()).isEqualTo(BigInteger.ONE);
+        assertThat(withHeaders.header().payloadLength()).isZero();
+        assertThat(withHeaders.payload()).isEmpty();
+        var tombstone = withHeaders.userHeaders().get(HeaderKey.fromString("tombstone"));
+        assertThat(tombstone.asBool()).isTrue();
+    }
+
+    @Test
     void shouldMintIdsForZeroIdMessages() {
         var batch = BytesSerializer.toMessagesBatch(List.of(Message.of("a"), Message.of("b")));
 

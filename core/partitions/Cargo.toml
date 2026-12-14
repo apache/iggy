@@ -53,18 +53,21 @@ fault-injection = []
 
 [dependencies]
 ahash = { workspace = true }
+blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
 consensus = { workspace = true }
+crc32c = { workspace = true }
 futures = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
+iggy_object_store = { workspace = true }
 journal = { workspace = true }
 message_bus = { workspace = true }
-papaya = { workspace = true }
 server_common = { workspace = true }
 smallvec = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
@@ -74,12 +77,5 @@ nix = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-# Sync impls of async traits are deliberate (non-blocking bus, in-memory storage, test doubles).
-unused_async_trait_impl = "allow"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

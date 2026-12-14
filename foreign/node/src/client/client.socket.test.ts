@@ -28,11 +28,14 @@ import { createServer as createTlsServer } from 'node:tls';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { groupConsumerStream, singleConsumerStream, type ConsumerStreamRequest } from '../stream/consumer-stream.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT } from '../wire/index.js';
+import { GET_CLUSTER_OPERATION } from '../wire/cluster/cluster-scaling.command.js';
+import { GET_CLUSTER_IDENTITY, getClusterIdentity } from '../wire/cluster/get-cluster-identity.command.js';
 import { LEAVE_GROUP } from '../wire/consumer-group/leave-group.command.js';
 import { SYNC_GROUP } from '../wire/consumer-group/sync-group.command.js';
 import { UPDATE_USER } from '../wire/user/update-user.command.js';
 import { UPDATE_TOPIC } from '../wire/topic/update-topic.command.js';
 import { UPDATE_STREAM } from '../wire/stream/update-stream.command.js';
+import { getStreams } from '../wire/stream/get-streams.command.js';
 import { OptionsScope } from '../wire/system/describe-options.command.js';
 import { MetadataChangeStart, getMetadataChanges } from '../wire/system/get-metadata-changes.command.js';
 import { CHANGE_PASSWORD } from '../wire/user/change-password.command.js';
@@ -56,7 +59,7 @@ import { Partitioning } from '../wire/message/partitioning.utils.js';
 import { PollingStrategy, PollingStrategyKind, type PollMessagesResponse } from '../wire/message/poll.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { readWireName } from '../wire/vsr/index.js';
-import { BIND_SECRET_BYTES } from '../wire/vsr/register.js';
+import { BIND_SECRET_BYTES, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, PLACEMENT_STATUS_PROTOCOL, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { ResponseError } from '../wire/error.utils.js';
 import {
   Command,
@@ -71,7 +74,9 @@ import {
 import { Operation, operationForCode } from '../wire/vsr/operation.js';
 import { VsrEvictionError } from '../wire/vsr/reply.js';
 import { IggyConnection, type LinkAttempt } from './client.connection.js';
-import { FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED } from './client.operation.js';
+import {
+  FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+} from './client.operation.js';
 import {
   CommandResponseStream, FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError
@@ -86,6 +91,7 @@ const INVALID_SIZE_BYTES = 80;
 const HISTORY_UNAVAILABLE = 87;
 const LIFECYCLE_BUSY = 88;
 const NOT_PRIMARY = 89;
+const TIERED_READ_FAILED = 96;
 const TRANSIENT_NOT_COMMITTED = 57;
 const TRANSIENT_NOT_ACCEPTED = 58;
 const REQUEST_ALREADY_APPLIED = 59;
@@ -96,6 +102,7 @@ const UNAUTHENTICATED = 40;
 const UNAUTHORIZED = 41;
 const WAIT_LIMIT_MS = 2_000;
 const PARTITION_NOT_FOUND = 3007;
+const SHADOW_STREAM_READ_ONLY = 1021;
 /** How long a test server holds a logout reply while the client goes on. */
 const LOGOUT_DELAY_MS = 50;
 /** The error of a request whose link the server closed. */
@@ -278,6 +285,10 @@ const singleNodeHandler = (port: number): FrameHandler =>
     }
     socket.write(replyFrame(frame, operation));
   };
+
+/** `{ name: "c", geo_origin: "dc", cluster_uid: 0x0102 }`, the Rust layout vector. */
+const identityBody = (): Buffer =>
+  Buffer.concat([Buffer.from('0100000063020000006463010201', 'hex'), Buffer.alloc(14)]);
 
 const vsrConfig = (port: number): ClientConfig => ({
   transport: 'TCP',
@@ -541,6 +552,27 @@ describe('raw commands to a chosen replica', () => {
       assert.deepEqual(response.data, Buffer.from('served'));
       assert.equal(cluster.primary.frames.filter(isStats).length, 2);
       assert.equal(cluster.coordinator.frames.filter(isStats).length, 0);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  it('asks the chosen replica for the cluster identity', async () => {
+    const isIdentity = (frame: Buffer) =>
+      frame[REQUEST_OFFSET.operation] === Operation.NonReplicated &&
+      frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterIdentity;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (!isIdentity(frame))
+        return false;
+      socket.write(replyFrame(frame, Operation.NonReplicated, identityBody()));
+      return true;
+    });
+    try {
+      const response = await cluster.client.sendCommand(GET_CLUSTER_IDENTITY.code, GET_CLUSTER_IDENTITY.serialize(),
+        { replica: 7, deadline: Date.now() + 1_000 });
+      assert.deepEqual(GET_CLUSTER_IDENTITY.deserialize(response), { name: 'c', geoOrigin: 'dc', clusterUid: 0x0102n });
+      assert.equal(cluster.primary.frames.filter(isIdentity).length, 1);
+      assert.equal(cluster.coordinator.frames.filter(isIdentity).length, 0);
     } finally {
       await cluster.close();
     }
@@ -1541,38 +1573,41 @@ describe('VSR client socket', () => {
     }
   });
 
-  it('replays the identical frame on a transient response', async () => {
-    let attempts = 0;
-    const server = await startVsrServer((frame, socket) => {
-      const operation = frame.readUInt8(REQUEST_OFFSET.operation);
-      if (operation !== Operation.NonReplicated ||
-          frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetStats)
-        return singleNodeHandler(server.port)(frame, socket);
-      attempts += 1;
-      socket.write(
-        attempts === 1
-          ? replyFrame(frame, operation, Buffer.alloc(0), 57)
-          : replyFrame(frame, operation, Buffer.from('done'))
-      );
+  for (const code of [COMMAND_CODE.GetStats, COMMAND_CODE.GetUsers, COMMAND_CODE.GetStreams,
+    COMMAND_CODE.GetTopics, COMMAND_CODE.GetPartitions, COMMAND_CODE.GetGroups]) {
+    it(`replays the identical frame of read ${code} on a transient response`, async () => {
+      let attempts = 0;
+      const server = await startVsrServer((frame, socket) => {
+        const operation = frame.readUInt8(REQUEST_OFFSET.operation);
+        if (operation !== Operation.NonReplicated ||
+            frame.readUInt32LE(REQUEST_OFFSET.reserved) !== code)
+          return singleNodeHandler(server.port)(frame, socket);
+        attempts += 1;
+        socket.write(
+          attempts === 1
+            ? replyFrame(frame, operation, Buffer.alloc(0), 57)
+            : replyFrame(frame, operation, Buffer.from('done'))
+        );
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        const response = await client.sendCommand(
+          code,
+          Buffer.from('retry-me')
+        );
+        assert.equal(attempts, 2);
+        assert.deepEqual(response.data, Buffer.from('done'));
+        const sent = server.frames.filter(
+          (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === code
+        );
+        assert.equal(sent.length, 2);
+        assert.deepEqual(sent[0], sent[1]);
+      } finally {
+        client.destroy();
+        await server.close();
+      }
     });
-    const client = new CommandResponseStream(vsrConfig(server.port));
-    try {
-      const response = await client.sendCommand(
-        COMMAND_CODE.GetStats,
-        Buffer.from('retry-me')
-      );
-      assert.equal(attempts, 2);
-      assert.deepEqual(response.data, Buffer.from('done'));
-      const sent = server.frames.filter(
-        (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetStats
-      );
-      assert.equal(sent.length, 2);
-      assert.deepEqual(sent[0], sent[1]);
-    } finally {
-      client.destroy();
-      await server.close();
-    }
-  });
+  }
 
   it('resends a metadata changes read after an uncommitted response', async () => {
     // A behind answer before op 1: status 1, phase 0, no log id, zero ops, no cursor.
@@ -1600,6 +1635,38 @@ describe('VSR client socket', () => {
         (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetMetadataChanges
       );
       assert.equal(sent.length, 2);
+      assert.deepEqual(sent[0], sent[1]);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  it('reads the cluster identity with an empty non-replicated request, resent after an uncommitted response', async () => {
+    let attempts = 0;
+    const server = await startVsrServer((frame, socket) => {
+      const operation = frame.readUInt8(REQUEST_OFFSET.operation);
+      if (operation !== Operation.NonReplicated ||
+          frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterIdentity)
+        return singleNodeHandler(server.port)(frame, socket);
+      attempts += 1;
+      socket.write(
+        attempts === 1
+          ? replyFrame(frame, operation, Buffer.alloc(0), TRANSIENT_NOT_COMMITTED)
+          : replyFrame(frame, operation, identityBody())
+      );
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    try {
+      const identity = await getClusterIdentity(async () => client)();
+      assert.deepEqual(identity, { name: 'c', geoOrigin: 'dc', clusterUid: 0x0102n });
+      assert.equal(attempts, 2);
+      const sent = server.frames.filter(
+        (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterIdentity
+      );
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0].length, HEADER_SIZE);
+      assert.equal(sent[0].readUInt8(REQUEST_OFFSET.operation), Operation.NonReplicated);
       assert.deepEqual(sent[0], sent[1]);
     } finally {
       client.destroy();
@@ -1857,6 +1924,35 @@ describe('VSR client socket', () => {
     } finally {
       client.destroy();
       await server.close();
+    }
+  });
+
+  it('redials the advertised endpoint of the original node after the roster grows', async () => {
+    const original = await startVsrServer((frame, socket) => singleNodeHandler(original.port)(frame, socket));
+    const follower = await startVsrServer((frame, socket) => singleNodeHandler(follower.port)(frame, socket));
+    let clustered = false;
+    const seed = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata) {
+        const nodes = [{ port: original.port, replicaId: 0, role: 0 }];
+        if (clustered) nodes.push({ port: follower.port, replicaId: 1, role: 1 });
+        socket.write(replyFrame(frame, Operation.NonReplicated, metadataBody(nodes)));
+        return;
+      }
+      singleNodeHandler(seed.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(seed.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 3 } });
+    try {
+      await client.authenticate(vsrConfig(seed.port).credentials);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${seed.port}`);
+      clustered = true;
+      await client['refreshRoster'](Date.now() + 2000, new AbortController().signal);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${original.port}`);
+      for (const socket of seed.sockets) socket.destroy();
+      await waitUntil(() => countCommand(original, COMMAND_CODE.BindSession) === 1);
+    } finally {
+      client.destroy();
+      await Promise.all([original.close(), follower.close(), seed.close()]);
     }
   });
 
@@ -2695,6 +2791,26 @@ describe('VSR client socket', () => {
     }
   });
 
+  it('sends a batch once that the server refuses as a write to a shadow stream', async () => {
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame.readUInt8(REQUEST_OFFSET.operation) !== Operation.SendMessages)
+        return false;
+      socket.write(replyFrame(frame, Operation.SendMessages, Buffer.alloc(0), SHADOW_STREAM_READ_ONLY));
+      return true;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await assert.rejects(
+        () => cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend,
+          { deadline: Date.now() + WAIT_LIMIT_MS }),
+        (error: unknown) => error instanceof ResponseError && error.fromServer &&
+          error.commandCode === COMMAND_CODE.SendMessages && error.errorCode === SHADOW_STREAM_READ_ONLY);
+      assert.equal(framesOf(cluster.primary, Operation.SendMessages).length, 1, 'the batch went out again');
+    } finally {
+      await cluster.close();
+    }
+  });
+
   it('keeps a lifecycle restart ahead of later mutations in its lane', async () => {
     let refuse!: () => void;
     let received!: () => void;
@@ -3008,6 +3124,35 @@ describe('VSR client socket', () => {
       await server.close();
     }
   });
+
+  // A refused read returns no messages, so a committing poll stored nothing either.
+  for (const autocommit of [false, true]) {
+    it(`sends a poll once that the server fails with a tiered read failure (autocommit ${autocommit})`, async () => {
+      const server = await startVsrServer((frame, socket) => {
+        const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (code === COMMAND_CODE.GetPartitionRoute) {
+          socket.write(replyFrame(frame, Operation.NonReplicated, routingBody(1n, 1n, 0)));
+          return;
+        }
+        if (code === COMMAND_CODE.PollMessages) {
+          socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), TIERED_READ_FAILED));
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        await assert.rejects(() => client.sendCommand(POLL_MESSAGES.code, groupPollPayload(autocommit)),
+          (error: unknown) => error instanceof ResponseError && error.fromServer &&
+            error.commandCode === COMMAND_CODE.PollMessages && error.errorCode === TIERED_READ_FAILED);
+        assert.equal(countCommand(server, COMMAND_CODE.PollMessages), 1, 'the poll went out again');
+        assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), 1, 'the refusal invalidated the route');
+      } finally {
+        client.destroy();
+        await server.close();
+      }
+    });
+  }
 
   it('rediscovers an evicted route when the partition cache is full', async () => {
     const server = await contextServer({ live: 1n, refuseAll: false, contextStatus: 0 });
@@ -3340,6 +3485,54 @@ describe('native mutation recovery', () => {
       await send;
       assert.equal(framesOf(server, Operation.SendMessages).length, 1);
     } finally { client.destroy(); await server.close(); }
+  });
+
+  /** A node whose stream list has `pages` empty pages. It runs `onPage` before it answers each one. */
+  const startStreamListServer = async (pages: number, onPage = () => {}): Promise<VsrTestServer> => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetStreams) {
+        singleNodeHandler(server.port)(frame, socket);
+        return;
+      }
+      onPage();
+      const page = countCommand(server, COMMAND_CODE.GetStreams);
+      // `[next_len:u8][next][count:u32 = 0]`, with a one-byte next on each page but the last.
+      socket.write(replyFrame(frame, Operation.NonReplicated,
+        page < pages ? Buffer.from([1, page, 0, 0, 0, 0]) : Buffer.alloc(5)));
+    });
+    return server;
+  };
+
+  it('ends a whole list walk with 40 when the caller signs in as another user between its pages', async () => {
+    const server = await startStreamListServer(2);
+    const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
+    try {
+      await client.sendCommand(LOGIN.code, LOGIN.serialize({ username: 'first', password: 'secret' }));
+      const sendCommand = client.sendCommand.bind(client);
+      let pages = 0;
+      client.sendCommand = async (code, payload, options) => {
+        if (code === COMMAND_CODE.GetStreams && ++pages === 2)
+          await sendCommand(LOGIN.code, LOGIN.serialize({ username: 'other', password: 'secret' }));
+        return sendCommand(code, payload, options);
+      };
+      await assert.rejects(getStreams(async () => client)(), (error: unknown) => error instanceof ResponseError &&
+        error.errorCode === UNAUTHENTICATED && error.commandCode === COMMAND_CODE.GetStreams);
+      assert.equal(readWireName(registerCredentialsBody(framesOf(server, Operation.Register).at(-1)!), 0).value, 'other');
+      assert.equal(countCommand(server, COMMAND_CODE.GetStreams), 1);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('ends a whole list walk with 58 at the deadline it started with and sends no later page', async (context) => {
+    // Each page takes 0.6 of the deadline, so the third page would start after it.
+    const server = await startStreamListServer(3, () => context.mock.timers.tick(0.6 * OPERATION_TIMEOUT_MS));
+    const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      await assert.rejects(getStreams(async () => client)(), (error: unknown) => error instanceof ResponseError &&
+        error.errorCode === TRANSIENT_NOT_ACCEPTED && error.commandCode === COMMAND_CODE.GetStreams);
+      assert.equal(countCommand(server, COMMAND_CODE.GetStreams), 2);
+    } finally { context.mock.timers.reset(); client.destroy(); await server.close(); }
   });
 
   it('ends a call that waits for its first sign-in with 58 at its deadline', async () => {
@@ -4613,6 +4806,27 @@ describe('native replica resources and route floors', () => {
       } finally { context.mock.timers.reset(); await cluster.close(); }
     });
   }
+
+  it('refreshes a known slot after a failed dial and follows its replacement', async () => {
+    const retired = await startVsrServer(() => {});
+    const replacement = await startVsrServer((frame, socket) => singleNodeHandler(replacement.port)(frame, socket));
+    await retired.close();
+    const routesAtRefresh: number[] = [];
+    const cluster = await startPollCluster(undefined, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      routesAtRefresh.push(countCommand(cluster.coordinator, COMMAND_CODE.GetPartitionRoute));
+      const port = routesAtRefresh.length <= 2 ? retired.port : replacement.port;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(port, cluster.coordinator.port)));
+      return true;
+    }, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 2 } });
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.equal(routesAtRefresh.length, 3);
+      assert.ok(routesAtRefresh[2] > routesAtRefresh[1]);
+      assert.equal(framesOf(replacement, Operation.SendMessages).length, 1);
+      assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
+    } finally { await cluster.close(); await replacement.close(); }
+  });
 
   it('replaces one replica endpoint, preserves its session, and closes every link on destroy', async () => {
     let endpoint = 0;
@@ -7693,4 +7907,382 @@ describe('deferred requests', () => {
         await cluster.close();
       }
     });
+});
+
+describe('connection info', () => {
+  it('reports the configured endpoint, then the metadata primary that the roster names', async () => {
+    const roster = (frame: Buffer, socket: Socket): boolean => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(follower.port, leader.port)));
+      return true;
+    };
+    const leader = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(leader.port)(frame, socket);
+    });
+    const follower = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(follower.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(follower.port), heartbeatInterval: 0 });
+    try {
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${follower.port}` });
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${leader.port}` });
+    } finally {
+      client.destroy();
+      await Promise.all([leader.close(), follower.close()]);
+    }
+  });
+
+  it('writes an IPv6 host in brackets', () => {
+    const client = new CommandResponseStream({ ...vsrConfig(8090), options: { host: '::1', port: 8090 } });
+    assert.equal(client.connectionInfo().serverAddress, '[::1]:8090');
+    client.destroy();
+  });
+});
+
+describe('disconnect and connect', () => {
+  it('fails a parked committing poll as uncertain, and keeps its partition blocked after a new sign-in', async () => {
+    let polls = 0;
+    const cluster = await startPollCluster((frame) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.PollMessages) return false;
+      polls += 1;
+      // The first poll parks and gets no reply.
+      return polls === 1;
+    });
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      const parked = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      await waitUntil(() => polls === 1);
+      cluster.client.disconnect();
+      let operationId!: bigint;
+      await assert.rejects(parked, (error: unknown) => {
+        assert.ok(error instanceof FetchProgressUncertainError, String(error));
+        operationId = error.operationId!;
+        return true;
+      });
+      assert.equal(cluster.client.isAuthenticated, false);
+
+      await cluster.client.connect();
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload()), (error: unknown) =>
+        error instanceof LaneBlockedError && error.errorCode === PARTITION_LANE_BLOCKED &&
+        error.operationId === operationId);
+      cluster.client.abandonOperation(operationId);
+      await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      assert.equal(polls, 2);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  const isSignedOut = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED;
+
+  for (const automatic of [false, true]) {
+    for (const phase of ['is still queued', 'dials', 'waits for its reply', 'reads its roster'] as const) {
+      it(`ends ${automatic ? 'an automatic' : 'an explicit'} sign-in that ${phase}`, async (context) => {
+        const server = await startVsrServer((frame, socket) => {
+          const first = frame[REQUEST_OFFSET.operation] === Operation.Register && framesOf(server, Operation.Register).length === 1;
+          const firstRoster = frame[REQUEST_OFFSET.operation] === Operation.NonReplicated &&
+            frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata &&
+            countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1;
+          if (phase === 'reads its roster' && firstRoster) return;
+          if (!first || phase !== 'waits for its reply') singleNodeHandler(server.port)(frame, socket);
+        });
+        const client = new CommandResponseStream(vsrConfig(server.port));
+        const dial = context.mock.method(IggyConnection.prototype, 'connect');
+        if (phase === 'dials')
+          dial.mock.mockImplementationOnce((signal: AbortSignal) => new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => { reject(signal.reason); });
+          }));
+        const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        try {
+          const earlier = (automatic ? call() : client.authenticate({ username: 'caller', password: 'secret' }))
+            .catch((error: unknown) => error);
+          if (phase === 'dials') await waitUntil(() => dial.mock.callCount() === 1);
+          if (phase === 'waits for its reply') await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+          if (phase === 'reads its roster') await waitUntil(() => countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1);
+          const dials = dial.mock.callCount();
+
+          client.disconnect();
+
+          const refusal = await earlier;
+          assert.ok(isSignedOut(refusal), String(refusal));
+          assert.equal(dial.mock.callCount(), dials);
+          assert.equal(client.isAuthenticated, false);
+          // A sign-in of the caller that fails leaves nobody to sign in as.
+          if (!automatic) await assert.rejects(call(), isSignedOut);
+          else await call();
+          await client.authenticate({ username: 'caller', password: 'secret' });
+        } finally { client.destroy(); await server.close(); }
+      });
+    }
+  }
+
+  it('signs in on the link that connect dialed', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(dial.mock.callCount(), 1);
+
+      client.disconnect();
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.equal(dial.mock.callCount(), 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('starts no dial for a connect that is already cancelled or past its deadline', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await assert.rejects(client.connect({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+      await assert.rejects(client.connect({ deadline: Date.now() - 1 }), VsrResponseTimeoutError);
+      assert.equal(dial.mock.callCount(), 0);
+      await client.connect();
+      assert.equal(dial.mock.callCount(), 1);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('signs in for a call that starts while an older sign-in still ends', async () => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] !== Operation.Register || framesOf(server, Operation.Register).length > 1)
+        singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+    try {
+      const earlier = call().catch((error: unknown) => error);
+      await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+
+      client.disconnect();
+      const later = call();
+
+      assert.ok(isSignedOut(await earlier));
+      await later;
+      assert.equal(client.isAuthenticated, true);
+      assert.equal(framesOf(server, Operation.Register).length, 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  // As in the Rust SDK: a new session cannot replay the write, so it does not block the lane of that session.
+  it('forgets a write whose outcome is unknown, and frees its lane', async () => {
+    let refused = false;
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.CreateStream) {
+        // 85 leaves the outcome unknown.
+        socket.write(replyFrame(frame, Operation.CreateStream, refused ? metadataResult(0) : Buffer.alloc(0), refused ? 0 : 85));
+        refused = true;
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const create = () => client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0));
+    try {
+      let operationId!: bigint;
+      await assert.rejects(create(), (error: unknown) => {
+        assert.ok(error instanceof OperationUncertainError);
+        operationId = error.operationId!;
+        return true;
+      });
+      await assert.rejects(create(), LaneBlockedError);
+
+      client.disconnect();
+
+      await assert.rejects(client.resolveOperation(operationId), OperationNotRetainedError);
+      await create();
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('signs in again by itself on the next call after a disconnect', async () => {
+    const cluster = await startPollCluster();
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      cluster.client.disconnect();
+      assert.equal(cluster.client.isAuthenticated, false);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(cluster.client.isAuthenticated, true);
+    } finally {
+      await cluster.close();
+    }
+  });
+});
+
+describe('epoch-aware partition routing', () => {
+  for (const [streamId, topicId] of [['stream', 2], [1, 'topic'], [1, 2]] as const) {
+    it(`accepts an older history only after a rename with newer metadata for ${streamId}/${topicId}`, async () => {
+      const numeric = typeof streamId === 'number' && typeof topicId === 'number';
+      const replies = [routingBody(10n, 9n), routingBody(10n, 4n), routingBody(11n, 4n), routingBody(12n, 10n)];
+      const route = (frame: Buffer, socket: Socket) => {
+        if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetPartitionRoute) return false;
+        socket.write(replyFrame(frame, Operation.NonReplicated, replies.shift()!));
+        return true;
+      };
+      const cluster = await startPollCluster(route, route);
+      try {
+        for (let index = 0; index < 2; index++)
+          await cluster.client.partitionCount(streamId, topicId, { deadline: Date.now() + 2_000 });
+        const send = SEND_MESSAGES.serialize({ streamId, topicId, partition: Partitioning.PartitionId(0),
+          messages: [{ payload: 'after rename' }] });
+        await cluster.client.sendCommand(COMMAND_CODE.SendMessages, send);
+        const [sent] = framesOf(cluster.primary, Operation.SendMessages);
+        assert.equal(sent.readBigUInt64LE(REQUEST_OFFSET.partitionIncarnation), numeric ? 10n : 4n);
+        assert.equal(replies.length, numeric ? 0 : 1);
+      } finally { await cluster.close(); }
+    });
+  }
+
+  it('decodes an in-flight status reply with the protocol from before a rebind', async () => {
+    let pending: Buffer | undefined;
+    const server = await startVsrServer((frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (code === COMMAND_CODE.GetClusterOperation) {
+        pending = replyFrame(frame, operation);
+      } else if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, operation, Buffer.alloc(0), 98));
+      } else if (code === COMMAND_CODE.BindSession) {
+        const response = registerReplyBody();
+        response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+        socket.write(replyFrame(frame, operation, response.subarray(4)));
+      } else if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+        assert.ok(pending);
+        socket.write(pending);
+        const route = Buffer.alloc(33);
+        route.writeBigUInt64LE(1n, 0);
+        route.writeBigUInt64LE(1n, 8);
+        route.writeBigUInt64LE(7n, 16);
+        route.writeUInt32LE(4, 28);
+        socket.write(replyFrame(frame, operation, route));
+      } else {
+        singleNodeHandler(server.port)(frame, socket);
+      }
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    try {
+      const options = { deadline: Date.now() + 2_000 };
+      const status = client.sendCommand(GET_CLUSTER_OPERATION.code, GET_CLUSTER_OPERATION.serialize(), options);
+      await waitUntil(() => pending !== undefined);
+      const [reply] = await Promise.all([status, client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, options)]);
+      assert.equal(reply.protocolVersion, IGGY_PROTOCOL_VERSION_MIN);
+      assert.equal(countCommand(server, COMMAND_CODE.GetPartitionEpochRoute), 1);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  for (const [fallback, description] of [
+    [undefined, 'binds before discovery and follows a lower view in a newer epoch'],
+    [IGGY_PROTOCOL_VERSION_MIN, 'falls back to static routes for a legacy replica'],
+    [PLACEMENT_STATUS_PROTOCOL, 'upgrades the fallback bind to the epoch version supported by the replica']
+  ] as const) {
+    it(description, async () => {
+      const binds: number[] = [];
+      let lookups = 0;
+      let sends = 0;
+      const server = await startVsrServer((frame, socket) => {
+        const operation = frame[REQUEST_OFFSET.operation];
+        const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (operation === Operation.Register || code === COMMAND_CODE.BindSession) {
+          const response = registerReplyBody();
+          response.writeUInt32LE(operation === Operation.Register ? IGGY_PROTOCOL_VERSION :
+            fallback ?? IGGY_PROTOCOL_VERSION, 16);
+          if (operation === Operation.Register) {
+            socket.write(replyFrame(frame, operation, response));
+          } else {
+            binds.push(frame.readUInt32LE(HEADER_SIZE));
+            if (fallback && binds.length === 1) socket.write(replyFrame(frame, operation, Buffer.alloc(0), 14003));
+            else socket.write(replyFrame(frame, operation, response.subarray(4)));
+          }
+          return;
+        }
+        if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+          const route = Buffer.alloc(33);
+          const [epoch, view] = [[3, 10], [3, 10], [4, 0]][lookups++];
+          route.writeBigUInt64LE(1n, 0);
+          route.writeBigUInt64LE(BigInt(epoch), 8);
+          route.writeBigUInt64LE(lookups === 2 ? 6n : 7n, 16);
+          route.writeUInt32LE(view, 24);
+          route.writeUInt32LE(4, 28);
+          socket.write(replyFrame(frame, operation, route));
+          return;
+        }
+        if (operation === Operation.SendMessages && !fallback && ++sends === 1) {
+          socket.write(replyFrame(frame, operation, Buffer.alloc(0), NOT_PRIMARY));
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        await client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+        const negotiated = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+        assert.equal(server.frames[0].readUInt32LE(HEADER_SIZE), IGGY_PROTOCOL_VERSION_MIN);
+        assert.equal(server.frames[1].readUInt32LE(REQUEST_OFFSET.reserved), COMMAND_CODE.BindSession);
+        assertSharedBinding(server.frames[0], server.frames[1]);
+        const expected = [negotiated];
+        if (fallback) expected.push(IGGY_PROTOCOL_VERSION_MIN);
+        if (fallback === PLACEMENT_STATUS_PROTOCOL) expected.push(fallback | ROUTES_BY_EPOCH);
+        assert.deepEqual(binds, expected);
+        const legacy = fallback === IGGY_PROTOCOL_VERSION_MIN;
+        assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), legacy ? 1 : 0);
+        assert.equal(lookups, legacy ? 0 : fallback ? 1 : 3);
+        if (!fallback) {
+          const writes = framesOf(server, Operation.SendMessages);
+          assert.equal(writes.length, 2);
+          assert.deepEqual(writes[0], writes[1]);
+        }
+      } finally {
+        client.destroy();
+        await server.close();
+      }
+    });
+  }
+});
+
+describe('moved primary reconfirmation', () => {
+  it('accepts the refused tuple only from the same primary after it catches up', async () => {
+    const lookups: number[] = [];
+    const sends: Buffer[] = [];
+    const handler = (replica: number): FrameOverride => (frame, socket) => {
+      const operation = frame[REQUEST_OFFSET.operation];
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (operation === Operation.Register || code === COMMAND_CODE.BindSession) {
+        const registration = registerReplyBody();
+        registration.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+        socket.write(replyFrame(frame, operation, operation === Operation.Register ? registration : registration.subarray(4)));
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+        lookups.push(replica);
+        const route = Buffer.alloc(33);
+        route.writeBigUInt64LE(1n, 0);
+        route.writeBigUInt64LE(1n, 8);
+        route.writeBigUInt64LE(lookups.length === 1 ? 21n : 24n, 16);
+        route.writeUInt32LE(2, 24);
+        route.writeUInt32LE(4, 28);
+        route.writeUInt8(7, 32);
+        socket.write(replyFrame(frame, operation, route));
+        return true;
+      }
+      if (operation !== Operation.SendMessages) return false;
+      sends.push(frame);
+      socket.write(sends.length === 1 ? replyFrame(frame, operation, Buffer.alloc(0), NOT_PRIMARY) : provedReply(frame));
+      return true;
+    };
+    const cluster = await startPollCluster(handler(7), handler(0));
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.deepEqual(lookups, [0, 7]);
+      assert.equal(sends.length, 2);
+      assert.deepEqual(sends[0], sends[1]);
+      assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
+    } finally { await cluster.close(); }
+  });
 });

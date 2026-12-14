@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -39,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -81,9 +83,24 @@ final class LeaderAwareness {
             ConnectionInfo currentTarget,
             Duration leaderlessWaitBudget,
             Duration leaderlessPollInterval) {
+        return findLeaderElsewhere(
+                fetchMetadata, currentTarget, leaderlessWaitBudget, leaderlessPollInterval, () -> false);
+    }
+
+    static CompletableFuture<LeaderLookup> findLeaderElsewhere(
+            Supplier<CompletableFuture<ClusterMetadata>> fetchMetadata,
+            ConnectionInfo currentTarget,
+            Duration leaderlessWaitBudget,
+            Duration leaderlessPollInterval,
+            BooleanSupplier clustered) {
         long electionDeadlineNanos = System.nanoTime() + leaderlessWaitBudget.toNanos();
         return pollForLeader(
-                fetchMetadata, currentTarget, leaderlessWaitBudget, leaderlessPollInterval, electionDeadlineNanos);
+                fetchMetadata,
+                currentTarget,
+                leaderlessWaitBudget,
+                leaderlessPollInterval,
+                electionDeadlineNanos,
+                clustered);
     }
 
     private static CompletableFuture<LeaderLookup> pollForLeader(
@@ -91,7 +108,8 @@ final class LeaderAwareness {
             ConnectionInfo currentTarget,
             Duration leaderlessWaitBudget,
             Duration leaderlessPollInterval,
-            long electionDeadlineNanos) {
+            long electionDeadlineNanos,
+            BooleanSupplier clustered) {
         CompletableFuture<ClusterMetadata> fetched;
         try {
             fetched = fetchMetadata.get();
@@ -110,7 +128,7 @@ final class LeaderAwareness {
                     List<ConnectionInfo> endpoints;
                     try {
                         endpoints = nodeTargets(metadata);
-                        check = checkLeader(metadata, currentTarget);
+                        check = checkLeader(metadata, currentTarget, clustered.getAsBoolean());
                     } catch (RuntimeException selectionError) {
                         log.warn(
                                 "Failed to select leader from cluster metadata: {}, connection will continue"
@@ -142,7 +160,8 @@ final class LeaderAwareness {
                                                 currentTarget,
                                                 leaderlessWaitBudget,
                                                 leaderlessPollInterval,
-                                                electionDeadlineNanos),
+                                                electionDeadlineNanos,
+                                                clustered),
                                         retryAfterInterval)
                                 .thenCompose(Function.identity());
                     }
@@ -167,6 +186,14 @@ final class LeaderAwareness {
                 .toList();
     }
 
+    static boolean requiresReplicaAddresses(ClusterMetadata metadata, Set<Integer> previous) {
+        var nodes = metadata.nodes();
+        return nodes.size() > 1
+                || (nodes.size() == 1
+                        && !previous.isEmpty()
+                        && !previous.contains(nodes.get(0).replicaId()));
+    }
+
     /**
      * The endpoint to dial for a node of this roster. A single node advertises
      * its own view of its address, such as a bind address or a container name,
@@ -179,6 +206,23 @@ final class LeaderAwareness {
         return metadata.nodes().size() == 1 && configured != null
                 ? configured
                 : new ConnectionInfo(node.ip(), node.endpoints().tcp());
+    }
+
+    /**
+     * The node that {@code connection} reached, as an address. A name with an
+     * address for each node reaches any of them and resolves to every node of
+     * the roster, so {@code dialed} stands in only before a channel connects.
+     */
+    static ConnectionInfo reachedNode(AsyncTcpConnection connection, ConnectionInfo dialed) {
+        return Optional.ofNullable(connection)
+                .flatMap(AsyncTcpConnection::reachedAddress)
+                .filter(address -> address.getAddress() != null)
+                .map(LeaderAwareness::target)
+                .orElse(dialed);
+    }
+
+    private static ConnectionInfo target(InetSocketAddress address) {
+        return new ConnectionInfo(address.getAddress().getHostAddress(), address.getPort());
     }
 
     /**
@@ -216,8 +260,12 @@ final class LeaderAwareness {
      * One leader-check verdict from a cluster-metadata snapshot.
      */
     static LeaderCheck checkLeader(ClusterMetadata metadata, ConnectionInfo currentTarget) {
+        return checkLeader(metadata, currentTarget, false);
+    }
+
+    static LeaderCheck checkLeader(ClusterMetadata metadata, ConnectionInfo currentTarget, boolean clustered) {
         var nodes = metadata.nodes();
-        if (nodes.size() == 1) {
+        if (!clustered && nodes.size() == 1) {
             log.debug(
                     "Single-node cluster detected ({}), no leader redirection needed",
                     nodes.get(0).name());
@@ -259,10 +307,12 @@ final class LeaderAwareness {
 
     /**
      * Whether two targets name the same endpoint. Ports must match; hosts
-     * match when they are textually equal after canonicalization, when both
-     * only reach the local machine, or when they resolve to a common
-     * address. A hostname the resolver does not know compares unequal, which
-     * at worst costs one redirect hop back to the same node.
+     * match when they are textually equal after canonicalization or resolve
+     * to a common address. Two different loopback addresses do not match,
+     * because nodes on one host can share a port on 127.0.0.1, 127.0.0.2 and
+     * ::1. Two different addresses of one node, or a hostname the resolver
+     * does not know, compare unequal, which at worst costs one redirect hop
+     * back to the same node.
      */
     static boolean isSameAddress(ConnectionInfo target1, ConnectionInfo target2) {
         if (isSameSpelling(target1, target2)) {
@@ -305,20 +355,8 @@ final class LeaderAwareness {
             log.debug("Could not compare hosts {} and {} by address: {}", host1, host2, resolutionError.getMessage());
             return false;
         }
-        if (reachesOnlyLocalMachine(addresses1) && reachesOnlyLocalMachine(addresses2)) {
-            return true;
-        }
         List<InetAddress> candidates = Arrays.asList(addresses2);
         return Arrays.stream(addresses1).anyMatch(candidates::contains);
-    }
-
-    /**
-     * Loopback and unspecified addresses all reach the local machine, so
-     * localhost, 127.0.0.1, ::1 and [::] name the same endpoint on a given
-     * port.
-     */
-    private static boolean reachesOnlyLocalMachine(InetAddress[] addresses) {
-        return Arrays.stream(addresses).allMatch(address -> address.isLoopbackAddress() || address.isAnyLocalAddress());
     }
 
     /**

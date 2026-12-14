@@ -138,14 +138,25 @@ needs `manage_users` on the *Kafka client's own* Iggy user. Coherent, but it tur
 surface into one that mutates accounts, and it cannot be verified the way a read can. Left out
 deliberately rather than half-built.
 
-**Enforcement of per-stream grants.** The gateway refuses `DeleteTopics`, `AlterConfigs` and the
-auto topic creation a `Metadata` request asks for unless the principal holds `manage_topics` or
-`manage_streams` in the global projection above. A principal granted `manage_topics` on one stream
+**Enforcement of per-stream grants.** The gateway refuses `CreateTopics`, `DeleteTopics`,
+`CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs` and the auto topic creation a
+`Metadata` request asks for unless the principal holds `manage_topics` or `manage_streams` in
+the global projection above. A principal granted `manage_topics` on one stream
 alone is therefore refused, though Iggy would let it manage topics there. `OffsetCommit` reads
 stream and topic grants too. A refused auto-creation is
 answered `TOPIC_AUTHORIZATION_FAILED` (29), which Kafka clients treat as fatal (see the README's
 [Auto topic creation](../README.md#auto-topic-creation)). A request that passes still runs as the
 bridge's Iggy user, and Iggy decides it against that user's grants.
+
+With `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, `__consumer_offsets` is read like any topic: the
+data plane checks no principal. It shows every client the group, topic, offset and commit
+metadata of every commit made through any gateway, whatever group the client may read. So turn it
+on only where every Kafka client may see the commits of every other group.
+
+`DescribeLogDirs` asks for the `CLUSTER` `DESCRIBE` above, as in Kafka: a principal without
+`read_servers` or `manage_servers` gets no log directories, and `CLUSTER_AUTHORIZATION_FAILED` (31)
+from v3. A connection whose permissions were never read is refused the same way. `ANONYMOUS`, on a
+listener that authenticates no one, is let through, as on a Kafka cluster without an authorizer.
 
 ## One divergence from a real broker
 

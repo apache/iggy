@@ -172,6 +172,10 @@ export const describeResourceOptions = (
         streamId: stream.id, name: 'settings', partitionCount: 1,
         compressionAlgorithm: 2, messageExpiry: 3_600_000_000n, maxTopicSize: 1_073_741_824n
       });
+      const before = await c.topic.get({ streamId: stream.id, topicId: topic.id });
+      assert.ok(before);
+      assert.equal(before.maxTopicSize, 1_073_741_824n);
+      assert.equal(before.options.max_topic_size, 1_073_741_824n);
       assert.ok(await c.topic.update({
         streamId: stream.id, topicId: topic.id,
         messageExpiry: 7_200_000_000n, reset: ['max_topic_size']
@@ -360,7 +364,7 @@ export const describeResourceOptions = (
     const byKey = new Map(specs.map((spec) => [spec.key, spec]));
     assert.deepEqual([...byKey.keys()], [
       'name', 'encryption_key', 'encryption_key_source',
-      'encryption_key_fingerprint', 'encryption_kek_fingerprint'
+      'encryption_key_fingerprint', 'encryption_kek_fingerprint', 'shadow_origin'
     ]);
     assert.equal(byKey.get('name')?.updatable, true);
     assert.equal(byKey.get('name')?.secret, false);
@@ -368,6 +372,7 @@ export const describeResourceOptions = (
     assert.equal(byKey.get('encryption_key')?.secret, true);
     assert.equal(byKey.get('encryption_key')?.critical, true);
     assert.equal(byKey.get('encryption_key_fingerprint')?.readOnly, true);
+    assert.equal(byKey.get('shadow_origin')?.readOnly, true);
   });
 
   it(`${label}::cleanup`, async () => {

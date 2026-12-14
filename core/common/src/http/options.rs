@@ -40,15 +40,19 @@ pub const RESET_FIELD: &str = "reset";
 /// The largest integer a JSON number carries exactly in every client, 2^53 - 1.
 const MAX_EXACT_JSON_INTEGER: u64 = (1 << 53) - 1;
 
-/// One option value in an HTTP body: a JSON boolean, a JSON integer, or a
-/// string in the same form a config file uses (`"7 days"`, `"1 GiB"`). A
-/// 64-bit value above 2^53 travels as a decimal string so JavaScript clients
-/// keep its precision. Text is erased on drop, since it may be the base64
-/// stream key.
+/// One option value in an HTTP body.
+///
+/// It is a JSON boolean, a JSON integer, or a string in the same form a
+/// config file uses (`"7 days"`, `"1 GiB"`). A 64-bit value above 2^53
+/// travels as a decimal string so JavaScript clients keep its precision. Text
+/// is erased on drop, since it may be the base64 stream key.
 #[derive(Clone, PartialEq, Eq)]
 pub enum OptionInputValue {
+    /// A JSON boolean.
     Bool(bool),
+    /// A JSON integer.
     U64(u64),
+    /// A JSON string, erased on drop.
     String(Zeroizing<String>),
 }
 
@@ -57,8 +61,10 @@ pub enum OptionInputValue {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct OptionInputMap(pub BTreeMap<String, OptionInputValue>);
 
-/// An HTTP update body: one flat object of option keys plus an optional
-/// `reset` array. A value sets the key, an absent key or `null` changes
+/// An HTTP update body.
+///
+/// It is one flat object of option keys plus an optional `reset` array. A
+/// value sets the key, an absent key or `null` changes
 /// nothing, a key named in `reset` returns to its default. `null` never resets,
 /// because many JSON serializers write unset optional fields as `null`. A body
 /// that changes nothing, with no keys, only nulls or only zero sentinels such
@@ -66,7 +72,10 @@ pub struct OptionInputMap(pub BTreeMap<String, OptionInputValue>);
 /// transport.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct OptionsUpdate {
+    /// The values to set, by option name. A key with a `null` value is not in
+    /// it.
     pub set: BTreeMap<String, OptionInputValue>,
+    /// The option names to return to their defaults.
     pub reset: BTreeSet<String>,
 }
 
@@ -93,6 +102,7 @@ impl OptionInputMap {
         wire
     }
 
+    /// Whether the body names no option.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -145,7 +155,14 @@ impl TryFrom<&HeaderValue> for OptionInputValue {
             HeaderKind::Raw => Ok(Self::String(Zeroizing::new(
                 STANDARD.encode(value.as_bytes()),
             ))),
-            _ => Ok(Self::String(Zeroizing::new(value.to_string_value()))),
+            HeaderKind::Int8
+            | HeaderKind::Int16
+            | HeaderKind::Int32
+            | HeaderKind::Int64
+            | HeaderKind::Int128
+            | HeaderKind::Uint128
+            | HeaderKind::Float32
+            | HeaderKind::Float64 => Ok(Self::String(Zeroizing::new(value.to_string_value()))),
         }
     }
 }
@@ -284,7 +301,7 @@ impl<'de> Visitor<'de> for UniqueKeysVisitor {
             if values.0.contains_key(&key) {
                 return Err(A::Error::custom(format!("duplicate option key: {key}")));
             }
-            values.0.insert(key, value);
+            let _: Option<OptionInputValue> = values.0.insert(key, value);
         }
         Ok(values)
     }
@@ -314,7 +331,7 @@ impl<'de> Visitor<'de> for OptionsUpdateVisitor {
                 continue;
             }
             if let Some(value) = access.next_value::<Option<OptionInputValue>>()? {
-                update.set.insert(key, value);
+                let _: Option<OptionInputValue> = update.set.insert(key, value);
             }
         }
         Ok(update)
@@ -331,7 +348,7 @@ fn input_options(
             erase_options(options);
             return Err(IggyError::UnsupportedOptionKey(key_preview(key)));
         };
-        options.insert(
+        let _: Option<OptionValue> = options.insert(
             header_key,
             OptionValue::explicit(input_header_value(key, value)),
         );
@@ -377,7 +394,11 @@ fn number_in_kind(kind: Option<HeaderKind>, number: u64) -> Option<HeaderValue> 
         HeaderKind::Int32 => i32::try_from(number).ok().map(HeaderValue::from),
         HeaderKind::Int64 => i64::try_from(number).ok().map(HeaderValue::from),
         HeaderKind::Int128 => Some(HeaderValue::from(i128::from(number))),
-        _ => None,
+        HeaderKind::Raw
+        | HeaderKind::String
+        | HeaderKind::Bool
+        | HeaderKind::Float32
+        | HeaderKind::Float64 => None,
     }
 }
 
@@ -466,7 +487,7 @@ mod tests {
             r#"{"message_expiry":1,"message_expiry":2}"#,
             r#"{"message_expiry":{"nested":1}}"#,
             r#"{"message_expiry":[1]}"#,
-            r#"[1]"#,
+            r"[1]",
             r#""text""#,
             r#"{"message_expiry":-1}"#,
             r#"{"message_expiry":1.5}"#,

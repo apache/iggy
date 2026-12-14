@@ -20,6 +20,7 @@ use crate::actors::consumer::client::interface::{BenchmarkConsumerConfig, Consum
 use crate::actors::{ApiLabel, BatchMetrics, BenchmarkInit};
 use crate::benchmarks::common::create_consumer;
 use crate::utils::ClientFactory;
+use crate::utils::readiness::is_probe;
 use crate::utils::{batch_total_size_bytes, batch_user_size_bytes};
 use iggy::prelude::*;
 use std::sync::Arc;
@@ -59,6 +60,14 @@ impl LowLevelConsumerClient {
 }
 
 impl ConsumerClient for LowLevelConsumerClient {
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client and the consumer before the first poll"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a poll returns at most `messages_per_batch` messages, which is a `u32`"
+    )]
     async fn consume_batch(&mut self) -> Result<Option<BatchMetrics>, IggyError> {
         let before_poll = Instant::now();
         let polled = if let Some(reader) = self.reader.as_mut() {
@@ -89,7 +98,7 @@ impl ConsumerClient for LowLevelConsumerClient {
                 .await
         };
 
-        let polled = match polled {
+        let mut polled = match polled {
             Ok(polled) => polled,
             Err(IggyError::TopicIdNotFound(_, _) | IggyError::TransientNotAccepted) => {
                 return Ok(None);
@@ -98,6 +107,22 @@ impl ConsumerClient for LowLevelConsumerClient {
         };
 
         if polled.messages.is_empty() {
+            return Ok(None);
+        }
+        let probes = polled
+            .messages
+            .iter()
+            .take_while(|message| is_probe(message))
+            .count();
+        if probes > 0 {
+            // Reading again right after the probes keeps every later read
+            // on the boundaries of the producers' batches.
+            polled.messages.truncate(probes);
+            let after_probes = polled.continuation();
+            match self.reader.as_mut() {
+                Some(reader) => reader.seek(polled.partition_id, after_probes).await?,
+                None => self.polling_strategy = after_probes,
+            }
             return Ok(None);
         }
         let messages_count = polled.messages.len() as u64;
@@ -136,13 +161,17 @@ impl ConsumerClient for LowLevelConsumerClient {
 }
 
 impl BenchmarkInit for LowLevelConsumerClient {
+    #[expect(
+        clippy::panic,
+        reason = "the benchmarks build consumers that poll by `Offset` or `Next` only"
+    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let topic_id_str = "topic-1";
 
         let client = self.client_factory.create_authenticated_client().await?;
 
-        let stream_id: Identifier = self.config.stream_id.as_str().try_into().unwrap();
-        let topic_id = topic_id_str.try_into().unwrap();
+        let stream_id: Identifier = self.config.stream_id.as_str().try_into()?;
+        let topic_id = topic_id_str.try_into()?;
 
         let consumer = create_consumer(
             &client,
@@ -151,11 +180,13 @@ impl BenchmarkInit for LowLevelConsumerClient {
             &topic_id,
             self.config.consumer_id,
         )
-        .await;
+        .await?;
         let (polling_strategy, commit) = match self.config.polling_kind {
             PollingKind::Offset => (PollingStrategy::offset(0), CommitPolicy::Manual),
             PollingKind::Next => (PollingStrategy::next(), CommitPolicy::OnRead),
-            _ => panic!("Unsupported polling kind: {:?}", self.config.polling_kind),
+            PollingKind::Timestamp | PollingKind::First | PollingKind::Last => {
+                panic!("Unsupported polling kind: {:?}", self.config.polling_kind)
+            }
         };
         if self.config.consumer_group_id.is_some() {
             // A reader asks for one count, so a range of batch sizes reads up to the largest.
@@ -200,6 +231,7 @@ impl BenchmarkConsumerClient for LowLevelConsumerClient {}
 mod tests {
     use super::{BenchmarkConsumerConfig, ConsumerClient, LowLevelConsumerClient, PARTITION_ID};
     use crate::utils::client_factory::TcpClientFactory;
+    use crate::utils::warmup::BenchmarkWarmup;
     use bench_report::numeric_parameter::BenchmarkNumericParameter;
     use iggy::prelude::{
         ClientWrapper, CommitPolicy, Consumer, Identifier, IggyClient, IggyDuration,
@@ -237,7 +269,7 @@ mod tests {
                     consumer_group_id: None,
                     stream_id: "bench-stream-1".to_owned(),
                     messages_per_batch: BenchmarkNumericParameter::Value(1),
-                    warmup_time: IggyDuration::default(),
+                    warmup: BenchmarkWarmup::start(IggyDuration::default()),
                     polling_kind: polling_strategy.kind,
                     poll_options: PollOptions::default(),
                     origin_timestamp_latency_calculation: false,

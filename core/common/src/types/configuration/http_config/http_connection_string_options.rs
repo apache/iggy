@@ -18,6 +18,8 @@
 use crate::{ConnectionStringOptions, IggyError, NonZeroIggyDuration};
 use std::str::FromStr;
 
+/// The options of an HTTP connection string: `heartbeat_interval` (default
+/// `5s`) and `retries` (default 3).
 #[derive(Debug)]
 pub struct HttpConnectionStringOptions {
     heartbeat_interval: NonZeroIggyDuration,
@@ -33,7 +35,7 @@ impl ConnectionStringOptions for HttpConnectionStringOptions {
         self.heartbeat_interval
     }
 
-    fn parse_options(options: &str) -> Result<HttpConnectionStringOptions, IggyError> {
+    fn parse_options(options: &str) -> Result<Self, IggyError> {
         let options = options.split('&').collect::<Vec<&str>>();
         let mut heartbeat_interval = "5s".to_owned();
         let mut retries = 3;
@@ -61,14 +63,15 @@ impl ConnectionStringOptions for HttpConnectionStringOptions {
         let heartbeat_interval = NonZeroIggyDuration::from_str(heartbeat_interval.as_str())
             .map_err(|_| IggyError::InvalidConnectionString)?;
 
-        let connection_string_options =
-            HttpConnectionStringOptions::new(heartbeat_interval, retries);
+        let connection_string_options = Self::new(heartbeat_interval, retries);
         Ok(connection_string_options)
     }
 }
 
 impl HttpConnectionStringOptions {
-    pub fn new(heartbeat_interval: NonZeroIggyDuration, retries: u32) -> Self {
+    /// Options with the given heartbeat interval and request retries.
+    #[must_use]
+    pub const fn new(heartbeat_interval: NonZeroIggyDuration, retries: u32) -> Self {
         Self {
             heartbeat_interval,
             retries,
@@ -77,6 +80,7 @@ impl HttpConnectionStringOptions {
 }
 
 impl Default for HttpConnectionStringOptions {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
     fn default() -> Self {
         Self {
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),

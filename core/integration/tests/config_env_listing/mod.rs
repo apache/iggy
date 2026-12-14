@@ -16,6 +16,7 @@
 // under the License.
 
 use assert_cmd::Command;
+use integration::harness::cargo_bin_path;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ where
     K: AsRef<std::ffi::OsStr>,
     V: AsRef<std::ffi::OsStr>,
 {
-    let mut cmd = Command::cargo_bin(binary).expect("binary should be built");
+    let mut cmd = Command::new(cargo_bin_path(binary).expect("binary should be built"));
     cmd.current_dir(directory)
         .arg("--list-config-env-vars")
         .envs(env)
@@ -130,6 +131,7 @@ fn config_env_listing_includes_vector_index_templates() {
     let names = list_config_env_vars("iggy-server");
     let names: HashSet<_> = names.iter().map(String::as_str).collect();
 
+    assert!(names.contains("IGGY_CLUSTER_NODES_<N>_HOSTNAME"));
     assert!(
         names
             .iter()
@@ -140,7 +142,7 @@ fn config_env_listing_includes_vector_index_templates() {
 
 #[test]
 fn mcp_rejects_unknown_arguments() {
-    let mut command = Command::cargo_bin("iggy-mcp").expect("binary should be built");
+    let mut command = Command::new(cargo_bin_path("iggy-mcp").expect("binary should be built"));
     let output = command
         .arg("--unknown")
         .timeout(LIST_ENV_VARS_TIMEOUT)

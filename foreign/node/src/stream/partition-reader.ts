@@ -32,6 +32,7 @@ import { syncGroup } from '../wire/consumer-group/sync-group.command.js';
 import {
   decodeFetchSection, fetchMessages, fetchSectionError, type FetchMessagesSection
 } from '../wire/message/fetch-messages.command.js';
+import { FRAME_HEADER_SIZE } from '../wire/message/iggy-header.utils.js';
 import { pollMessages } from '../wire/message/poll-messages.command.js';
 import { PollingStrategy, PollingStrategyKind, type PollMessagesResponse } from '../wire/message/poll.utils.js';
 import { CommitPolicy, pollOptions, wireOptions, type PollOptions } from '../wire/message/poll-options.js';
@@ -50,8 +51,11 @@ const HISTORY_UNAVAILABLE = 87;
 const LIFECYCLE_BUSY = 88;
 const NOT_PRIMARY = 89;
 const DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
+const TIERED_READ_FAILED = 96;
 const PARTITION_NOT_FOUND = 3007;
 const CONSUMER_OFFSET_NOT_FOUND = 3021;
+const CONSUMER_GROUP_ID_NOT_FOUND = 5000;
+const CONSUMER_GROUP_NAME_NOT_FOUND = 5003;
 const CONSUMER_GROUP_MEMBER_NOT_FOUND = 5006;
 const CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
 const FETCH_PROGRESS_UNCERTAIN = 14010;
@@ -100,7 +104,11 @@ export type PartitionReaderRequest = {
   options?: Partial<PollOptions>,
   /**
    * Requested read-ahead bytes, 16 MiB by default, raised to hold at least 32
-   * full batches. With `CommitPolicy.OnRead` the server stores the offset of
+   * full batches. Counts message frame headers, payloads and encoded user
+   * headers, not total retained memory. Payload views retain whole replies,
+   * including the uncounted 256-byte batch header per record. Small records
+   * can therefore retain several times this budget.
+   * With `CommitPolicy.OnRead` the server stores the offset of
    * each read before the application takes its batch. A crash, or a reader
    * that stops without `close()`, loses the batches that the reader held: up
    * to the effective budget, which holds at least 32 batches.
@@ -254,6 +262,21 @@ const errorCode = (error: unknown): number | undefined =>
 const isAbort = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError';
 
 /**
+ * The server refuses the join of a missing group with 5000 (ConsumerGroupIdNotFound), also for a group named by text.
+ * The Rust reader looks the group up before the join and reports 5003 (ConsumerGroupNameNotFound) for a missing one,
+ * so the join reports that code too, with the refusal as its cause. Any other error stays as it is.
+ */
+const joinError = (error: unknown, group: Id): unknown => {
+  if (!(error instanceof ResponseError) || error.errorCode !== CONSUMER_GROUP_ID_NOT_FOUND) return error;
+  const missing = responseError(COMMAND_CODE.JoinGroup, CONSUMER_GROUP_NAME_NOT_FOUND,
+    `consumer group ${group} does not exist`);
+  missing.fromServer = error.fromServer;
+  missing.committed = error.committed;
+  missing.cause = error;
+  return missing;
+};
+
+/**
  * Reads the partitions of a topic in batches, with routing, read ahead and the
  * position of each partition inside. Open one with `client.message.reader`.
  *
@@ -277,9 +300,10 @@ const isAbort = (error: unknown): boolean => error instanceof Error && error.nam
  *   each `mark`, and stores the latest counted position at its interval or
  *   event and in `close()`.
  * - A `ReadError` leaves the reader usable. A history refusal (87) of a
- *   position from an earlier read, an oversized `Last` start (80) and a refusal
- *   other than 5009 that six retries did not change stop their partition until
- *   a `seek`. Each sixth 5009 in a row gives one `ReadError` and stops nothing.
+ *   position from an earlier read, an oversized `Last` start (80), a tiered
+ *   read that the object store refuses for good (96) and a refusal other than
+ *   5009 that six retries did not change stop their partition until a `seek`.
+ *   Each sixth 5009 in a row gives one `ReadError` and stops nothing.
  */
 export class PartitionReader implements AsyncIterable<PolledBatch> {
   private readonly id = ++readers;
@@ -401,7 +425,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * NaN, infinite or negative and a `retryInterval` that is not a finite
    * number above 0. A join with an unknown outcome fails the open, which
    * releases the join in the client, so a later open can join. A join that
-   * landed anyway keeps its member in the group until the session ends.
+   * landed anyway keeps its member in the group until the session ends. A
+   * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
   static async open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
     pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
@@ -429,7 +454,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       } catch (error) {
         // No reader takes this join on, so nobody resolves it later.
         await PartitionReader.abandonUnknown(getClient, error);
-        throw error;
+        throw joinError(error, request.consumer.id);
       }
     }
     const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
@@ -893,6 +918,12 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       state.delivered = { offset: checkpoint.offset, context: checkpoint.context };
   }
 
+  /** @internal Whether a consumer may still hand over the unread messages of a batch. */
+  keepsBatch(batch: PolledBatch): boolean {
+    const generation = batch.checkpoint()?.stamp?.generation;
+    return generation !== undefined && this.keeps(batch.partitionId, generation);
+  }
+
   /**
    * @internal Takes back a batch that `next` returned and nobody read, so a
    * close under `CommitPolicy.OnRead` moves the offset back before it.
@@ -908,9 +939,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     } else {
       state.handed = state.delivered = state.firstHanded = undefined;
     }
-    this.queue.unshift({ partitionId: batch.partitionId, generation, batch, messages: batch.messages.length,
-      bytes: batch.messages.reduce((sum, message) => sum + message.payload.length, 0) });
+    const bytes = this.batchBytes(batch);
+    this.queue.unshift({ partitionId: batch.partitionId, generation, batch, messages: batch.messages.length, bytes });
     this.queuedMessages += batch.messages.length;
+    this.queuedBytes += bytes;
   }
 
   /** @internal Counts messages that a consumer delivered or processed. */
@@ -1674,11 +1706,16 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     this.enqueueBatch(target, polledBatch(polled, target.sent, { reader: this.id, generation: target.generation }));
   }
 
+  private batchBytes(batch: PolledBatch): number {
+    return batch.messages.reduce((sum, message) =>
+      sum + FRAME_HEADER_SIZE + message.payload.length + message.headers.userHeadersLength, 0);
+  }
+
   private enqueueBatch(target: Target, batch: PolledBatch): void {
     this.enqueue({
       partitionId: target.partition, generation: target.generation, batch,
       messages: batch.messages.length,
-      bytes: batch.messages.reduce((sum, message) => sum + message.payload.length, 0)
+      bytes: this.batchBytes(batch)
     });
   }
 
@@ -1711,10 +1748,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   /**
    * A read that did not return its partition. A refusal before the read
-   * retries, and only a lasting or a history refusal stops the partition. A
-   * lasting refusal waits twice as long before each retry. A 5009 is lasting
-   * but never stops: each sixth one in a row reports one error and starts the
-   * count again.
+   * retries, and only a lasting, a history or a tiered read refusal stops
+   * the partition. A lasting refusal waits twice as long before each retry.
+   * A 5009 is lasting but never stops: each sixth one in a row reports one
+   * error and starts the count again.
    */
   private refuse(target: Target, error: unknown): void {
     const code = errorCode(error);
@@ -1762,8 +1799,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       state.retryAt = now + this.retryInterval;
       return;
     }
-    if (code === HISTORY_UNAVAILABLE || code === INVALID_SIZE_BYTES) {
-      report(true, code === HISTORY_UNAVAILABLE);
+    if (code === HISTORY_UNAVAILABLE || code === INVALID_SIZE_BYTES || code === TIERED_READ_FAILED) {
+      report(true, code !== INVALID_SIZE_BYTES);
       return;
     }
     if (code !== undefined && LASTING_REFUSALS.has(code)) {

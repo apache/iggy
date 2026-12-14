@@ -21,7 +21,7 @@
 
 use crate::client_table::{ClientTable, RequestStatus};
 use crate::{Consensus, Pipeline, PipelineEntry, VsrConsensus};
-use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
+use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
 use iggy_binary_protocol::{
     EvictionHeader, EvictionReason, HEADER_SIZE, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN,
     Operation, PrepareHeader, WireDecode,
@@ -172,10 +172,12 @@ where
             );
             PreflightOutcome::Reject(IggyError::InvalidCommand.as_code())
         }
-        RequestStatus::OperationMismatch { request } => {
+        RequestStatus::OperationMismatch {
+            request: mismatched_request,
+        } => {
             tracing::error!(
                 client_id,
-                request,
+                request = mismatched_request,
                 "request_preflight: request id reused for a different operation (client bug)"
             );
             PreflightOutcome::Reject(IggyError::InvalidCommand.as_code())
@@ -186,10 +188,13 @@ where
         // rather than silence that costs the client a read timeout. A run of
         // these means the reply ring is too small for the client's retry
         // latency.
-        RequestStatus::AlreadyApplied { request, watermark } => {
+        RequestStatus::AlreadyApplied {
+            request: applied_request,
+            watermark,
+        } => {
             tracing::warn!(
                 client_id,
-                request,
+                request = applied_request,
                 watermark,
                 "request_preflight: duplicate whose reply aged out of the ring, refusing"
             );
@@ -210,7 +215,6 @@ where
 /// `send_to_client` may not reach the client. The in-process client path
 /// (`submit_request_in_process`) instead carries the outcome back to the home
 /// shard and resends by transport id.
-#[allow(clippy::future_not_send)]
 pub async fn apply_preflight_consensus_plane<B, P>(
     consensus: &VsrConsensus<B, P>,
     outcome: PreflightOutcome,
@@ -223,10 +227,12 @@ where
     match outcome {
         PreflightOutcome::Dispatch => true,
         PreflightOutcome::Replay(reply) => {
-            let _ = consensus
+            // Best effort, see above: a failed send leaves the client to retry.
+            let _: Option<()> = consensus
                 .message_bus()
                 .send_to_client(client_id, reply)
-                .await;
+                .await
+                .ok();
             false
         }
         PreflightOutcome::Evict(reason) => {
@@ -251,7 +257,7 @@ pub fn register_preflight<B, P>(
     user_id: u32,
     verifier_body: &[u8],
     request_checksum: u128,
-    account_is_active: impl FnOnce(u64) -> bool,
+    accepts_credential: impl FnOnce(&CredentialProof) -> bool,
 ) -> PreflightOutcome
 where
     B: MessageBus,
@@ -266,11 +272,16 @@ where
     let Ok(registration) = RegisterRequest::decode_from(verifier_body) else {
         return PreflightOutcome::Reject(IggyError::InvalidCommand.as_code());
     };
-    if !account_is_active(registration.user_created_at) {
+    if !accepts_credential(&registration.credential) {
         return PreflightOutcome::Reject(IggyError::Unauthenticated.as_code());
     }
     let table = client_table.borrow();
-    match table.registered_session(client_id, user_id, registration.bind_verifier) {
+    match table.registered_session(
+        client_id,
+        user_id,
+        registration.bind_verifier,
+        registration.credential.token_id,
+    ) {
         Ok(Some(epoch)) => {
             let header = PrepareHeader {
                 cluster: consensus.cluster(),
@@ -303,12 +314,16 @@ where
 /// `VsrConsensus`, passed down without growing helper signatures.
 #[derive(Debug, Clone, Copy)]
 pub struct EvictionContext {
+    /// Cluster of the evicting replica.
     pub cluster: u128,
+    /// View in which the replica evicts.
     pub view: u32,
+    /// Member index of the evicting replica.
     pub replica: u8,
 }
 
 impl EvictionContext {
+    /// The stamping context of `consensus` now.
     #[must_use]
     pub const fn from_consensus<B, P>(consensus: &VsrConsensus<B, P>) -> Self
     where
@@ -329,7 +344,6 @@ impl EvictionContext {
 /// # Panics
 /// Unreachable: zeroed `HEADER_SIZE` buffer is always a valid `EvictionHeader`.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
 pub fn build_eviction_message(
     ctx: EvictionContext,
     client_id: u128,
@@ -378,6 +392,11 @@ pub fn build_incompatible_protocol_eviction_message(
 
 /// # Panics
 /// Unreachable: zeroed `HEADER_SIZE` buffer is always a valid `EvictionHeader`.
+#[expect(
+    clippy::expect_used,
+    reason = "a fresh message is zeroed and aligned for its header, and all-zero bytes are a \
+              valid `EvictionHeader`"
+)]
 fn build_eviction_from_header(header: EvictionHeader) -> Message<EvictionHeader> {
     let mut msg = Message::<EvictionHeader>::new(HEADER_SIZE);
     let slot = bytemuck::checked::try_from_bytes_mut::<EvictionHeader>(
@@ -464,7 +483,6 @@ where
 
 /// Build + best-effort send `Eviction`. `SendError` dropped: eviction is
 /// terminal one-way; gone connection has nothing to recover.
-#[allow(clippy::future_not_send)]
 pub async fn send_eviction_to_client<B, P>(
     consensus: &VsrConsensus<B, P>,
     client_id: u128,
@@ -475,13 +493,18 @@ pub async fn send_eviction_to_client<B, P>(
 {
     let ctx = EvictionContext::from_consensus(consensus);
     let msg = build_eviction_message(ctx, client_id, reason);
-    let _ = consensus
+    let _: Option<()> = consensus
         .message_bus()
         .send_to_client(client_id, msg.into_generic().into_frozen())
-        .await;
+        .await
+        .ok();
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use iggy_binary_protocol::WireEncode;
     use std::rc::Rc;
@@ -517,7 +540,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the spy records sends in memory and never waits"
+    )]
     impl MessageBus for ClientSpyBus {
         fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -574,7 +600,7 @@ mod tests {
                     client_id,
                     ACTING_USER_ID,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -595,13 +621,13 @@ mod tests {
                     client_id,
                     ACTING_USER_ID,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32],
                     }
                     .to_bytes(),
                     0,
-                    |created_at| {
-                        assert_eq!(created_at, 1);
+                    |credential| {
+                        assert_eq!(*credential, CredentialProof::account(1, 1));
                         false
                     },
                 ),
@@ -987,7 +1013,7 @@ mod tests {
                     client_id,
                     IMPOSTOR,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -1006,7 +1032,7 @@ mod tests {
                     client_id,
                     OWNER,
                     &RegisterRequest {
-                        user_created_at: 1,
+                        credential: CredentialProof::account(1, 1),
                         bind_verifier: [0x5a; 32]
                     }
                     .to_bytes(),
@@ -1083,7 +1109,7 @@ mod tests {
             client_id,
             ACTING_USER_ID,
             &RegisterRequest {
-                user_created_at: 1,
+                credential: CredentialProof::account(1, 1),
                 bind_verifier: [0x5a; 32],
             }
             .to_bytes(),
@@ -1160,7 +1186,7 @@ mod tests {
         consensus.init();
         let client_table = fresh_client_table();
         let body = RegisterRequest {
-            user_created_at: 1,
+            credential: CredentialProof::account(1, 1),
             bind_verifier: [0x5a; 32],
         }
         .to_bytes();
@@ -1201,7 +1227,7 @@ mod tests {
             client_id,
             ACTING_USER_ID,
             &RegisterRequest {
-                user_created_at: 1,
+                credential: CredentialProof::account(1, 1),
                 bind_verifier: [0x5a; 32],
             }
             .to_bytes(),
@@ -1217,10 +1243,134 @@ mod tests {
         assert!(sends.is_empty(), "no reply for New client");
     }
 
+    #[test]
+    fn given_a_login_retry_when_replaying_should_stamp_this_replica_and_echo_the_request() {
+        const VIEW: u32 = 3;
+        const REGISTER_COMMIT: u64 = 17;
+        const REQUEST_CHECKSUM: u128 = 0xABCD;
+        let mut consensus =
+            VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.set_view(VIEW);
+        consensus.init();
+        let client_table = fresh_client_table();
+        let client_id: u128 = 0xBEEF;
+        let registration = synthesize_register_reply(&consensus, client_id, REGISTER_COMMIT);
+        client_table
+            .borrow_mut()
+            .commit_register(client_id, ACTING_USER_ID, [0x5a; 32], registration)
+            .unwrap();
+
+        let PreflightOutcome::Replay(frame) = register_preflight(
+            &consensus,
+            &client_table,
+            client_id,
+            ACTING_USER_ID,
+            &RegisterRequest {
+                credential: CredentialProof::account(1, 1),
+                bind_verifier: [0x5a; 32],
+            }
+            .to_bytes(),
+            REQUEST_CHECKSUM,
+            |_| true,
+        ) else {
+            panic!("a login retry must replay its registration");
+        };
+
+        let header =
+            bytemuck::checked::try_from_bytes::<ReplyHeader>(&frame.as_slice()[..HEADER_SIZE])
+                .expect("valid ReplyHeader");
+        assert_eq!((header.cluster, header.view), (1, VIEW));
+        assert_eq!(header.request_checksum, REQUEST_CHECKSUM);
+        assert_eq!(
+            (header.client, header.commit, header.operation),
+            (client_id, REGISTER_COMMIT, Operation::Register)
+        );
+    }
+
+    #[test]
+    fn given_a_new_client_when_its_register_is_pending_or_the_table_is_full_should_not_dispatch() {
+        const PENDING: u128 = 0xBEEF;
+        const OTHER: u128 = 0xCAFE;
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let body = RegisterRequest {
+            credential: CredentialProof::account(1, 1),
+            bind_verifier: [0x5a; 32],
+        }
+        .to_bytes();
+        let preflight = |table: &RefCell<ClientTable>, client_id| {
+            register_preflight(
+                &consensus,
+                table,
+                client_id,
+                ACTING_USER_ID,
+                &body,
+                0,
+                |_| true,
+            )
+        };
+
+        let full = RefCell::new(ClientTable::new(1));
+        let registration = synthesize_register_reply(&consensus, OTHER, 17);
+        full.borrow_mut()
+            .commit_register(OTHER, ACTING_USER_ID, [0x5a; 32], registration)
+            .unwrap();
+        assert!(matches!(
+            preflight(&full, PENDING),
+            PreflightOutcome::Reject(code) if code == IggyError::TransientNotAccepted.as_code()
+        ));
+
+        let open = fresh_client_table();
+        consensus.with_pipeline_mut(|pipeline| {
+            pipeline.push(PipelineEntry::new(PrepareHeader {
+                command: Command::Prepare,
+                operation: Operation::Register,
+                client: PENDING,
+                op: 1,
+                ..Default::default()
+            }));
+        });
+        assert!(matches!(
+            preflight(&open, PENDING),
+            PreflightOutcome::NotReady
+        ));
+        assert!(matches!(
+            preflight(&open, OTHER),
+            PreflightOutcome::Dispatch
+        ));
+    }
+
+    #[test]
+    fn given_an_unsupported_protocol_when_evicting_should_name_the_accepted_window() {
+        let consensus = VsrConsensus::new(1, 0, 3, 0, ClientSpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        let client_id: u128 = 0xBEEF;
+
+        let message = build_incompatible_protocol_eviction_message(
+            EvictionContext::from_consensus(&consensus),
+            client_id,
+        );
+
+        let header = message.header();
+        assert_eq!(header.command, Command::Eviction);
+        assert_eq!(header.reason, EvictionReason::IncompatibleProtocol);
+        assert_eq!((header.cluster, header.client), (1, client_id));
+        assert_eq!(
+            (
+                header.server_protocol_version,
+                header.server_protocol_version_min
+            ),
+            (IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN)
+        );
+    }
+
     // Fixture: register reply mirroring `commit_register` storage.
     // `register_commit` stamps the reply's op/commit (recency for eviction
     // ordering); the entry's epoch is minted by the table, not read from it.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the size of a reply header fits in a `u32`"
+    )]
     fn synthesize_register_reply<B, P>(
         consensus: &VsrConsensus<B, P>,
         client_id: u128,
@@ -1253,7 +1403,10 @@ mod tests {
     }
 
     // SendMessages reply fixture: advances the cached watermark.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the size of a reply header fits in a `u32`"
+    )]
     fn synthesize_send_messages_reply<B, P>(
         consensus: &VsrConsensus<B, P>,
         client_id: u128,

@@ -194,15 +194,9 @@ enum Batch {
     /// Encodes the body of a send request:
     /// `[metadata_len:u32][stream][topic][partitioning][count:u32][batch]`.
     static func encodeSend(streamID: Identifier, topicID: Identifier, partitioning: Partitioning, messages: [OutgoingMessage]) throws -> [UInt8] {
-        guard !messages.isEmpty else {
-            throw IggyError(.invalidMessagesCount, context: "cannot encode an empty message batch")
-        }
+        let size = try sendSize(streamID: streamID, topicID: topicID, partitioning: partitioning, messages: messages)
         let metadataLength = streamID.encodedSize + topicID.encodedSize + partitioning.encodedSize + 4
-        let blobLength = messages.reduce(0) { $0 + messageHeaderSize + $1.payload.count + ($1.userHeaders?.count ?? 0) }
-        guard headerSize + blobLength <= UInt32.max else {
-            throw IggyError(.tooBigMessagePayload, context: "batch exceeds the frame size limit")
-        }
-        var writer = ByteWriter(capacity: 4 + metadataLength + headerSize + blobLength)
+        var writer = ByteWriter(capacity: size)
         writer.write(UInt32(metadataLength))
         try streamID.encode(into: &writer)
         try topicID.encode(into: &writer)
@@ -217,9 +211,6 @@ enum Batch {
         frameChecksums.reserveCapacity(messages.count * 8)
         for (index, message) in messages.enumerated() {
             let timestampDelta = message.originTimestamp - originTimestamp
-            guard timestampDelta <= maxTimestampDelta else {
-                throw IggyError(.invalidMessageTimestampDelta, context: "delta \(timestampDelta) microseconds exceeds the per-batch limit")
-            }
             let headers = message.userHeaders ?? []
             let frameStart = writer.count
             writer.write(UInt64(0))
@@ -237,11 +228,32 @@ enum Batch {
         }
 
         var header = Header(
-            partitionID: 0, baseOffset: 0, baseTimestamp: 0, originTimestamp: originTimestamp, batchLength: UInt64(headerSize + blobLength), batchChecksum: 0,
-            messageCount: UInt32(messages.count))
+            partitionID: 0, baseOffset: 0, baseTimestamp: 0, originTimestamp: originTimestamp, batchLength: UInt64(writer.count - headerStart),
+            batchChecksum: 0, messageCount: UInt32(messages.count))
         header.batchChecksum = Self.checksum(header: header, frameChecksums: frameChecksums)
         writer.overwrite(at: headerStart, with: header.encode())
         return writer.bytes
+    }
+
+    /// The size of the body of a send request, after the checks of
+    /// ``encodeSend(streamID:topicID:partitioning:messages:)`` that need no
+    /// encoding, so a send is refused or waits before its batch is copied
+    /// and hashed.
+    static func sendSize(streamID: Identifier, topicID: Identifier, partitioning: Partitioning, messages: [OutgoingMessage]) throws -> Int {
+        guard !messages.isEmpty else {
+            throw IggyError(.invalidMessagesCount, context: "cannot encode an empty message batch")
+        }
+        let metadataLength = streamID.encodedSize + topicID.encodedSize + partitioning.encodedSize + 4
+        let blobLength = messages.reduce(0) { $0 + messageHeaderSize + $1.payload.count + ($1.userHeaders?.count ?? 0) }
+        guard headerSize + blobLength <= UInt32.max else {
+            throw IggyError(.tooBigMessagePayload, context: "batch exceeds the frame size limit")
+        }
+        let originTimestamp = messages.lazy.map(\.originTimestamp).min() ?? 0
+        for message in messages where message.originTimestamp - originTimestamp > maxTimestampDelta {
+            throw IggyError(
+                .invalidMessageTimestampDelta, context: "delta \(message.originTimestamp - originTimestamp) microseconds exceeds the per-batch limit")
+        }
+        return 4 + metadataLength + headerSize + blobLength
     }
 
     /// Decodes the batch records of a poll reply body into messages. Layout

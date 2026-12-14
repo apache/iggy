@@ -26,7 +26,7 @@ use crate::{
 /// - `client_address`: Default is "127.0.0.1:0" (binds to any available port).
 /// - `server_address`: Default is "127.0.0.1:8080".
 /// - `server_name`: Default is "localhost".
-/// - `auto_login`: Default is AutoLogin::Disabled.
+/// - `auto_login`: Default is `AutoLogin::Disabled`.
 /// - `reconnection`: Default is enabled unlimited retries and 1 second interval.
 /// - `response_buffer_size`: Default is a reply that holds the largest message, about 64 MB.
 /// - `max_concurrent_bidi_streams`: Default is 10,000 streams.
@@ -44,124 +44,157 @@ pub struct QuicClientConfigBuilder {
 
 impl QuicClientConfigBuilder {
     /// Creates a new builder instance with default configuration values.
+    #[must_use]
     pub fn new() -> Self {
-        QuicClientConfigBuilder::default()
+        Self::default()
     }
 
     /// Sets the client address. Defaults to "127.0.0.1:0".
+    #[must_use]
     pub fn with_client_address(mut self, client_address: String) -> Self {
         self.config.client_address = client_address;
         self
     }
 
     /// Sets the server address. Defaults to "127.0.0.1:8080".
+    #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config.server_address = server_address;
         self
     }
 
     /// Sets client-wide active and retained mutation limits.
-    pub fn with_pending_operations(mut self, pending_operations: PendingOperationsConfig) -> Self {
+    #[must_use]
+    pub const fn with_pending_operations(
+        mut self,
+        pending_operations: PendingOperationsConfig,
+    ) -> Self {
         self.config.pending_operations = pending_operations;
         self
     }
 
     /// Sets the auto sign in during connection.
+    #[must_use]
     pub fn with_auto_sign_in(mut self, auto_sign_in: AutoLogin) -> Self {
         self.config.auto_login = auto_sign_in;
         self
     }
 
     /// Sets the server name. Defaults to "localhost".
+    #[must_use]
     pub fn with_server_name(mut self, server_name: String) -> Self {
         self.config.server_name = server_name;
         self
     }
 
-    pub fn with_enabled_reconnection(mut self) -> Self {
+    /// Turns reconnection on. It is on by default.
+    #[must_use]
+    pub const fn with_enabled_reconnection(mut self) -> Self {
         self.config.reconnection.enabled = true;
         self
     }
 
     /// Sets the number of retries when connecting to the server.
-    pub fn with_reconnection_max_retries(mut self, max_retries: Option<u32>) -> Self {
+    #[must_use]
+    pub const fn with_reconnection_max_retries(mut self, max_retries: Option<u32>) -> Self {
         self.config.reconnection.max_retries = max_retries;
         self
     }
 
     /// Sets the full-jitter exponential backoff base, capped at 10 seconds.
-    pub fn with_reconnection_interval(mut self, interval: NonZeroIggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_reconnection_interval(mut self, interval: NonZeroIggyDuration) -> Self {
         self.config.reconnection.interval = interval;
         self
     }
 
     /// Sets the stable connection duration that resets the retry count and backoff.
-    pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.config.reconnection.reestablish_after = reestablish_after;
         self
     }
 
     /// Sets the response buffer size in bytes. Defaults to 10MB (10,000,000 bytes).
-    pub fn with_response_buffer_size(mut self, response_buffer_size: u64) -> Self {
+    #[must_use]
+    pub const fn with_response_buffer_size(mut self, response_buffer_size: u64) -> Self {
         self.config.response_buffer_size = response_buffer_size;
         self
     }
 
     /// Sets the maximum number of concurrent bidirectional streams. Defaults to 10,000.
-    pub fn with_max_concurrent_bidi_streams(mut self, max_concurrent_bidi_streams: u64) -> Self {
+    #[must_use]
+    pub const fn with_max_concurrent_bidi_streams(
+        mut self,
+        max_concurrent_bidi_streams: u64,
+    ) -> Self {
         self.config.max_concurrent_bidi_streams = max_concurrent_bidi_streams;
         self
     }
 
     /// Sets the datagram send buffer size in bytes. Defaults to 100,000 bytes.
-    pub fn with_datagram_send_buffer_size(mut self, datagram_send_buffer_size: u64) -> Self {
+    #[must_use]
+    pub const fn with_datagram_send_buffer_size(mut self, datagram_send_buffer_size: u64) -> Self {
         self.config.datagram_send_buffer_size = datagram_send_buffer_size;
         self
     }
 
     /// Sets the initial MTU (Maximum Transmission Unit) in bytes. Defaults to 1200 bytes.
-    pub fn with_initial_mtu(mut self, initial_mtu: u16) -> Self {
+    #[must_use]
+    pub const fn with_initial_mtu(mut self, initial_mtu: u16) -> Self {
         self.config.initial_mtu = initial_mtu;
         self
     }
 
     /// Sets the send window size in bytes. Defaults to 100,000 bytes.
-    pub fn with_send_window(mut self, send_window: u64) -> Self {
+    #[must_use]
+    pub const fn with_send_window(mut self, send_window: u64) -> Self {
         self.config.send_window = send_window;
         self
     }
 
     /// Sets the receive window size in bytes. Defaults to 100,000 bytes.
-    pub fn with_receive_window(mut self, receive_window: u64) -> Self {
+    #[must_use]
+    pub const fn with_receive_window(mut self, receive_window: u64) -> Self {
         self.config.receive_window = receive_window;
         self
     }
 
     /// Sets the keep-alive interval in milliseconds. Defaults to 5000ms.
-    pub fn with_keep_alive_interval(mut self, keep_alive_interval: u64) -> Self {
+    #[must_use]
+    pub const fn with_keep_alive_interval(mut self, keep_alive_interval: u64) -> Self {
         self.config.keep_alive_interval = keep_alive_interval;
         self
     }
 
     /// Sets the maximum idle timeout in milliseconds. Defaults to 10,000ms.
-    pub fn with_max_idle_timeout(mut self, max_idle_timeout: u64) -> Self {
+    #[must_use]
+    pub const fn with_max_idle_timeout(mut self, max_idle_timeout: u64) -> Self {
         self.config.max_idle_timeout = max_idle_timeout;
         self
     }
 
     /// Enables or disables certificate validation. Defaults to false (disabled).
-    pub fn with_validate_certificate(mut self, validate_certificate: bool) -> Self {
+    #[must_use]
+    pub const fn with_validate_certificate(mut self, validate_certificate: bool) -> Self {
         self.config.validate_certificate = validate_certificate;
         self
     }
 
     /// Sets the heartbeat interval. Defaults to 5000ms.
-    pub fn with_heartbeat_interval(mut self, interval: NonZeroIggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_heartbeat_interval(mut self, interval: NonZeroIggyDuration) -> Self {
         self.config.heartbeat_interval = interval;
         self
     }
 
-    /// Finalizes the builder and returns the `QuicClientConfig`.
+    /// Finalizes the builder and returns the `QuicClientConfig`, with the
+    /// server address trimmed.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::InvalidIpAddress` when the trimmed server address is not
+    /// `host:port` or `[ipv6]:port` with a valid port.
     pub fn build(mut self) -> Result<QuicClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
         validate_server_address(&self.config.server_address)?;

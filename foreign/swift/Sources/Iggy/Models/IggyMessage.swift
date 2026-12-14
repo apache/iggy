@@ -45,7 +45,7 @@ public struct IggyMessage: Sendable, Hashable {
     public var originTimestamp: IggyTimestamp
     /// Checksum the server verified, zero before the message is sent.
     public var checksum: UInt64
-    /// The payload bytes, never empty.
+    /// The payload bytes. A message that is only a signal has none.
     public var payload: [UInt8]
     /// The user headers exactly as they travel on the wire, when any. This
     /// is what the send path reads; ``userHeaders`` is a view over it.
@@ -63,9 +63,6 @@ public struct IggyMessage: Sendable, Hashable {
 
     /// Creates a message to send.
     public init(payload: [UInt8], id: MessageID = .zero, userHeaders: UserHeaders? = nil) throws {
-        if payload.isEmpty {
-            throw IggyError(.invalidMessagePayloadLength, context: "payload cannot be empty")
-        }
         if payload.count > Self.maxPayloadSize {
             throw IggyError(.tooBigMessagePayload)
         }
@@ -128,8 +125,7 @@ public struct IggyMessage: Sendable, Hashable {
 }
 
 extension IggyMessage: ExpressibleByStringLiteral {
-    /// A string literal must be a non-empty payload within
-    /// ``maxPayloadSize``; the literal form traps otherwise. Use
+    /// A string literal longer than ``maxPayloadSize`` traps. Use
     /// ``init(_:id:userHeaders:)`` to validate a runtime value.
     public init(stringLiteral value: String) {
         do {

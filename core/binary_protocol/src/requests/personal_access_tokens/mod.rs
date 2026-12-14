@@ -15,9 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreatePersonalAccessToken`, code 42.
 pub mod create_personal_access_token;
+/// `DeletePersonalAccessToken`, code 43.
 pub mod delete_personal_access_token;
+/// `GetPersonalAccessTokens`, code 41.
 pub mod get_personal_access_tokens;
+/// `LoginWithPersonalAccessToken`, code 44, the legacy token login.
 pub mod login_with_personal_access_token;
 
 pub use create_personal_access_token::CreatePersonalAccessTokenRequest;

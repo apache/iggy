@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::args::common::parse_micros;
 use clap::{Args, Subcommand, ValueEnum};
 use iggy::prelude::{
     IggyDuration, IggyTimestamp, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart,
@@ -22,7 +23,11 @@ use iggy::prelude::{
 };
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum MetadataAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum MetadataAction {
     /// read the metadata change log
     ///
     /// Prints every answered page as one JSON object per line: the change
@@ -39,7 +44,11 @@ pub(crate) enum MetadataAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct MetadataChangesArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct MetadataChangesArgs {
     /// Where to start reading
     ///
     /// earliest: the oldest operation the log still holds completely,
@@ -84,7 +93,7 @@ pub(crate) struct MetadataChangesArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum MetadataChangesFrom {
+pub enum MetadataChangesFrom {
     Earliest,
     Latest,
     Current,
@@ -106,12 +115,4 @@ impl From<&MetadataChangesArgs> for MetadataChangesQuery {
             limit: args.limit,
         }
     }
-}
-
-fn parse_micros(raw: &str) -> Result<IggyTimestamp, String> {
-    let micros: u64 = raw
-        .parse()
-        .map_err(|error| format!("expected microseconds since the epoch, got {raw}: {error}"))?;
-    IggyTimestamp::checked_from_micros(micros)
-        .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }

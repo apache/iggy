@@ -15,11 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreateTopic`, code 302.
 pub mod create_topic;
+/// `CreateTopicWithAssignments`, operation 64: a `CreateTopic` request with the derived options
+/// and the assignments that the metadata primary chose. No client sends it.
 pub mod create_topic_with_assignments;
+/// `DeleteTopic`, code 303.
 pub mod delete_topic;
+/// `GetTopic`, code 300.
 pub mod get_topic;
+/// `GetTopics`, code 301: one page of the topics of a stream.
 pub mod get_topics;
+/// `UpdateTopicResolved`, operation 73: an `UpdateResource` on a topic after prepare. No client
+/// sends it.
 pub mod update_topic_resolved;
 
 pub use create_topic::CreateTopicRequest;

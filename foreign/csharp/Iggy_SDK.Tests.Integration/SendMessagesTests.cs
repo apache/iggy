@@ -202,6 +202,64 @@ public class SendMessagesTests
         polled.Messages[0].Header.Offset.ShouldBe(confirmation.BaseOffset);
     }
 
+    [Test]
+    [MethodDataSource<IggyServerFixture>(nameof(IggyServerFixture.ProtocolData))]
+    public async Task SendMessages_EmptyPayload_NoHeaders_Should_PollBack_EmptyPayload(Protocol protocol)
+    {
+        var (client, streamName, topicName) = await CreateStreamAndTopic(protocol);
+        var messages = new Message[]
+        {
+            new(Guid.NewGuid(), ReadOnlyMemory<byte>.Empty),
+            new(Guid.NewGuid(), Encoding.UTF8.GetBytes(DummyJson))
+        };
+
+        await client.SendMessagesAsync(Identifier.String(streamName), Identifier.String(topicName),
+            Partitioning.PartitionId(0), messages);
+        var polled = await PollAsync(client, streamName, topicName, 0, PollingStrategy.Offset(0));
+
+        polled.Messages.Count.ShouldBe(2);
+        var empty = polled.Messages[0];
+        empty.Header.Id.ShouldBe(messages[0].Header.Id);
+        empty.Header.PayloadLength.ShouldBe(0);
+        empty.Payload.ShouldBeEmpty();
+        empty.UserHeaders.ShouldBeNull();
+        polled.Messages[1].Header.Id.ShouldBe(messages[1].Header.Id);
+        Encoding.UTF8.GetString(polled.Messages[1].Payload).ShouldBe(DummyJson);
+    }
+
+    [Test]
+    [MethodDataSource<IggyServerFixture>(nameof(IggyServerFixture.ProtocolData))]
+    public async Task SendMessages_EmptyPayload_WithHeaders_Should_PollBack_EmptyPayloadAndHeaders(Protocol protocol)
+    {
+        var (client, streamName, topicName) = await CreateStreamAndTopic(protocol);
+        var messages = new Message[]
+        {
+            new(Guid.NewGuid(), ReadOnlyMemory<byte>.Empty,
+                new Dictionary<HeaderKey, HeaderValue>
+                {
+                    { HeaderKey.FromString("header1"), HeaderValue.FromString("value1") },
+                    { HeaderKey.FromString("header2"), HeaderValue.FromInt32(444) }
+                }),
+            new(Guid.NewGuid(), Encoding.UTF8.GetBytes(DummyJson))
+        };
+
+        await client.SendMessagesAsync(Identifier.String(streamName), Identifier.String(topicName),
+            Partitioning.PartitionId(0), messages);
+        var polled = await PollAsync(client, streamName, topicName, 0, PollingStrategy.Offset(0));
+
+        polled.Messages.Count.ShouldBe(2);
+        var empty = polled.Messages[0];
+        empty.Header.Id.ShouldBe(messages[0].Header.Id);
+        empty.Header.PayloadLength.ShouldBe(0);
+        empty.Payload.ShouldBeEmpty();
+        empty.UserHeaders.ShouldNotBeNull();
+        empty.UserHeaders.Count.ShouldBe(2);
+        empty.UserHeaders[HeaderKey.FromString("header1")].ToString().ShouldBe("value1");
+        empty.UserHeaders[HeaderKey.FromString("header2")].ToInt32().ShouldBe(444);
+        polled.Messages[1].Header.Id.ShouldBe(messages[1].Header.Id);
+        Encoding.UTF8.GetString(polled.Messages[1].Payload).ShouldBe(DummyJson);
+    }
+
     private static Task<SendMessagesResponse> SendBatchAsync(IIggyClient client, string streamName, string topicName,
         Partitioning partitioning, int count)
     {

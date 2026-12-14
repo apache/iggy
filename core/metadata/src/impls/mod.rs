@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The metadata replica: consensus, journal, checkpoints and state transfer.
 pub mod metadata;
 mod placement;
+/// Boot recovery of the metadata replica from its snapshot and journal.
 pub mod recovery;
 
 /// Subdirectory under the data root where metadata state is stored.

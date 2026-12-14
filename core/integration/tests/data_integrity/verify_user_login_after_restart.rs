@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::time::Duration;
+
 use iggy::prelude::*;
-use integration::harness::{USER_PASSWORD, create_user, login_user};
+use integration::harness::{TestHarness, USER_PASSWORD, create_user, login_user};
 use integration::iggy_harness;
+use tokio::time::{sleep, timeout};
 
 #[iggy_harness(test_client_transport = [Tcp, Http, Quic, WebSocket])]
 async fn should_login_non_root_user_after_restart(harness: &mut TestHarness) {
@@ -31,7 +34,8 @@ async fn should_login_non_root_user_after_restart(harness: &mut TestHarness) {
 
     harness.restart_server().await.unwrap();
 
-    let root_client = harness.root_client().await.unwrap();
+    let root_client =
+        login_after_restart(harness, DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD).await;
     let users = root_client.get_users().await.unwrap();
     assert_eq!(users.len(), 2, "Expected root + testuser after restart");
     drop(root_client);
@@ -59,6 +63,21 @@ async fn should_login_after_password_change_and_restart(harness: &mut TestHarnes
 
     harness.restart_server().await.unwrap();
 
+    login_after_restart(harness, "testuser", new_password).await;
+}
+
+async fn login_after_restart(harness: &TestHarness, username: &str, password: &str) -> IggyClient {
     let client = harness.new_client().await.unwrap();
-    client.login_user("testuser", new_password).await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            match client.login_user(username, password).await {
+                Ok(_) => break,
+                Err(IggyError::TransientNotAccepted) => sleep(Duration::from_millis(200)).await,
+                Err(error) => panic!("login failed after restart: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the restarted voter should verify its local credentials");
+    client
 }

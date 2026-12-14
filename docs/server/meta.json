@@ -1,0 +1,22 @@
+{
+  "title": "Server",
+  "pages": [
+    "introduction",
+    "upgrading",
+    "configuration",
+    "topic-options",
+    "stream-options",
+    "storage-engine",
+    "durability",
+    "networking",
+    "security",
+    "external-authentication",
+    "monitoring",
+    "docker",
+    "helm",
+    "testing",
+    "linux-tuning",
+    "cpu-placement",
+    "benchmarking"
+  ]
+}

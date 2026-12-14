@@ -26,6 +26,7 @@ use crate::{
     MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
 };
 
+/// Default byte limit of one poll response: 1 MiB.
 pub const DEFAULT_POLL_MAX_BYTES: u32 = 1024 * 1024;
 pub const DEFAULT_POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(11);
 
@@ -57,6 +58,15 @@ impl Default for DeferredPollOptions {
 }
 
 impl DeferredPollOptions {
+    /// Validates the options for a poll of at most `count` messages.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidMessagesCount`] when `min_count` is 0 or above
+    /// `count`, [`IggyError::InvalidCommand`] when the wait or the timeout is
+    /// out of range or the timeout does not cover the wait,
+    /// [`IggyError::InvalidSizeBytes`] when `max_bytes` is below
+    /// [`crate::MIN_DEFERRED_POLL_MAX_BYTES`].
     pub fn validate(&self, count: u32) -> Result<(), IggyError> {
         if self.min_count == 0 || self.min_count > count {
             return Err(IggyError::InvalidMessagesCount);
@@ -170,7 +180,12 @@ mod tests {
                 .is_ok()
         );
         for invalid in [
-            options(wait, wait + margin - Duration::from_micros(1)),
+            options(
+                wait,
+                (wait + margin)
+                    .checked_sub(Duration::from_micros(1))
+                    .unwrap(),
+            ),
             options(wait, wait),
             options(Duration::ZERO, Duration::from_nanos(999)),
             options(Duration::from_secs(u64::MAX), Duration::from_secs(u64::MAX)),

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { deserializeError } from '../error.utils.js';
+
 export type Client = {
   clientId: number,
   userId: number,
@@ -32,33 +34,39 @@ const transportString = (t: number): string => {
   switch (t.toString()) {
     case '1': return 'tcp';
     case '2': return 'quic';
+    case '4': return 'ws';
     default: return `unknown_transport_${t}`;
     // default: throw new Error(`unknown_transport_${t}`);
   }
 }
 
+// client_id (u32), user_id (u32), transport (u8), address length (u32)
+const CLIENT_HEADER_SIZE = 13;
+const CONSUMER_GROUP_COUNT_SIZE = 4;
+const CLIENT_MIN_SIZE = CLIENT_HEADER_SIZE + CONSUMER_GROUP_COUNT_SIZE;
+
 export const deserializeClient = (r: Buffer, pos = 0): ClientDeserialized => {
-  /**
-   *  0 - 4   u32 - client_id
-   *  4 - 8   u32 - user_id
-   *  8 - 9   u8  - transport
-   *  9 - 13  u32 - address length x
-   * 13 - x   string - address
-   *  x - x+4 u32 - consumerGroupCount
-   */
-  if(r.length < 17)
+  if (r.length === 0)
     throw new Error('Client does not exist');
 
-  const addressLength = r.readUInt32LE(pos + 9);
+  const remaining = r.length - pos;
+  if (remaining < CLIENT_MIN_SIZE)
+    deserializeError('client', pos, r.length, CLIENT_MIN_SIZE);
 
+  const addressLength = r.readUInt32LE(pos + 9);
+  const bytesRead = CLIENT_MIN_SIZE + addressLength;
+  if (remaining < bytesRead)
+    deserializeError('client', pos, r.length, bytesRead, { addressLength });
+
+  const addressEnd = pos + bytesRead - CONSUMER_GROUP_COUNT_SIZE;
   return {
-    bytesRead: 13 + addressLength + 4,
+    bytesRead,
     data: {
       clientId: r.readUInt32LE(pos),
       userId: r.readUInt32LE(pos + 4),
-      transport: transportString(r.readUInt8(pos + 8)), // { 1: tcp, 2: quic }
-      address: r.subarray(pos + 13, pos + 13 + addressLength).toString(),
-      consumerGroupCount: r.readUInt32LE(pos + 13 + addressLength)
+      transport: transportString(r.readUInt8(pos + 8)), // { 1: tcp, 2: quic, 4: ws }
+      address: r.subarray(pos + CLIENT_HEADER_SIZE, addressEnd).toString(),
+      consumerGroupCount: r.readUInt32LE(addressEnd)
     }
   }
 };

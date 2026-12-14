@@ -51,7 +51,7 @@ pub struct WebSocketClientConfig {
 }
 
 /// WebSocket-specific configuration that maps to tungstenite options.
-/// Uses same structure as server-side WebSocketConfig but for client.
+/// Uses same structure as server-side `WebSocketConfig` but for client.
 #[derive(Debug, Clone)]
 pub struct WebSocketConfig {
     /// Read buffer size.
@@ -74,8 +74,9 @@ pub struct WebSocketConfig {
 }
 
 impl Default for WebSocketClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
     fn default() -> Self {
-        WebSocketClientConfig {
+        Self {
             server_address: "127.0.0.1:8092".to_string(),
             auto_login: AutoLogin::Disabled,
             pending_operations: PendingOperationsConfig::default(),
@@ -94,7 +95,7 @@ impl Default for WebSocketConfig {
     fn default() -> Self {
         // Use tungstenite defaults
         let tungstenite_config = TungsteniteConfig::default();
-        WebSocketConfig {
+        Self {
             read_buffer_size: Some(tungstenite_config.read_buffer_size),
             write_buffer_size: Some(tungstenite_config.write_buffer_size),
             max_write_buffer_size: Some(tungstenite_config.max_write_buffer_size),
@@ -110,7 +111,8 @@ impl Default for WebSocketConfig {
 }
 
 impl WebSocketConfig {
-    /// Convert to tungstenite WebSocketConfig so we can use tungstenite defaults
+    /// Convert to tungstenite `WebSocketConfig` so we can use tungstenite defaults
+    #[must_use]
     pub fn to_tungstenite_config(&self) -> TungsteniteConfig {
         let mut config = TungsteniteConfig::default();
 
@@ -166,7 +168,7 @@ impl From<ConnectionString<WebSocketConnectionStringOptions>> for WebSocketClien
             ws_config.accept_unmasked_frames = accept_unmasked;
         }
 
-        WebSocketClientConfig {
+        Self {
             server_address: connection_string.server_address().into(),
             auto_login: connection_string.auto_login().to_owned(),
             pending_operations: connection_string.options().pending_operations(),
@@ -175,7 +177,7 @@ impl From<ConnectionString<WebSocketConnectionStringOptions>> for WebSocketClien
             ws_config,
             tls_enabled: options.tls_enabled(),
             tls_domain: options.tls_domain().into(),
-            tls_ca_file: options.tls_ca_file().map(|s| s.to_string()),
+            tls_ca_file: options.tls_ca_file().map(std::string::ToString::to_string),
             tls_validate_certificate: options.tls_validate_certificate(),
         }
     }

@@ -39,6 +39,15 @@ describe('e2e -> stream', async () => {
   it('e2e -> stream::get', async () => {
     const stream = await c.stream.get({ streamId: name });
     assert.ok(stream);
+    assert.deepEqual(stream.topics, []);
+  });
+
+  it('e2e -> stream::get returns the topics of the stream', async () => {
+    const topic = await c.topic.create({ streamId: name, name: 'e2e-tcp-stream-topic', partitionCount: 2 });
+    const stream = await c.stream.get({ streamId: name });
+    assert.ok(stream);
+    assert.deepEqual(stream.topics.map(({ id, name, partitionsCount }) => ({ id, name, partitionsCount })),
+      [{ id: topic.id, name: 'e2e-tcp-stream-topic', partitionsCount: 2 }]);
   });
 
   it('e2e -> stream::update', async () => {

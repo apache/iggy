@@ -20,7 +20,11 @@
 //!
 //! Callers must also declare the `codec`, `tcp` and `wire` modules at their crate root, as for
 //! `tcp.rs`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -380,8 +384,7 @@ pub async fn try_fetch(addr: SocketAddr, group: &str) -> Option<(i16, i64, Strin
         partition
             .metadata
             .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+            .map_or_default(ToString::to_string),
     ))
 }
 

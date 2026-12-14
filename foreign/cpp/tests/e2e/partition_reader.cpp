@@ -61,7 +61,7 @@ class E2E_PartitionReader : public E2ETestFixture {
         iggy::ffi::Client *client     = GetLoggedInClient();
         const std::string stream_name = GetRandomName();
         client->create_stream(stream_name, {}, error_info);
-        stream_id_ = client->get_stream(make_string_identifier(stream_name)).id;
+        stream_id_ = require_found(client->get_stream(make_string_identifier(stream_name), error_info)).id;
         TrackStream(stream_id_);
         client->create_topic(make_numeric_identifier(stream_id_), GetRandomName(), make_topic_create_options(1),
                              error_info);
@@ -278,7 +278,7 @@ TEST_F(E2E_PartitionReader, ConsumerGroupReaderReadsItsAssignment) {
     reader.Close();
 
     EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 0u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
 TEST_F(E2E_PartitionReader, PendingPollReturnsTheBatchOfAParkedPollWhenAMessageArrives) {
@@ -319,6 +319,55 @@ TEST_F(E2E_PartitionReader, CancelledPollThatCommitsOnReadStoresNoOffset) {
     // Past the max wait, after which an uncancelled poll would have stored its offset.
     std::this_thread::sleep_for(std::chrono::seconds(2));
     EXPECT_THROW((void)client.GetConsumerOffset(consumer, stream, topic, 0), iggy::IggyException);
+}
+
+TEST_F(E2E_PartitionReader, CommittingPollLostByADisconnectBlocksItsPartitionUntilAbandoned) {
+    RecordProperty("description",
+                   "A disconnect while a poll with the on read policy waits fails it with fetch_progress_uncertain "
+                   "(14010). After Connect signs in again, a committing poll of the partition fails with "
+                   "partition_lane_blocked (14009), naming the partition and the operation, until AbandonOperation.");
+    constexpr std::uint32_t fetch_progress_uncertain_code = 14010;
+    constexpr std::uint32_t partition_lane_blocked_code   = 14009;
+    auto client = iggy::IggyBlockingClient::Builder().WithAutoLogin("iggy", "iggy").Build();
+    client.Connect();
+    const auto consumer = iggy::Consumer::Single(iggy::Identifier::Numeric(10));
+    const auto stream   = CreateTopicWithMessages(0);
+    const auto topic    = iggy::Identifier::Numeric(0);
+    const auto on_read  = iggy::PollOptions().SetCount(1).SetCommit(iggy::CommitPolicy::OnRead);
+
+    // A read that waits for nothing routes the partition, so the committing poll leaves at once.
+    (void)client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Offset(0), iggy::PollOptions());
+    auto poll = client.StartPollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(),
+                                         iggy::PollOptions(on_read).SetMaxWait(kReadTimeout));
+    ASSERT_FALSE(poll.Wait(kIdleReadTimeout).has_value()) << "the poll must wait on the server";
+    client.Disconnect();
+
+    std::optional<std::uint64_t> lost;
+    try {
+        (void)poll.Wait(kReadTimeout);
+        FAIL() << "the poll must fail as uncertain";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), fetch_progress_uncertain_code) << error.what();
+        EXPECT_EQ(error.Kind(), "fetch_progress_uncertain");
+        lost = error.OperationId();
+    }
+    ASSERT_TRUE(lost.has_value());
+
+    client.Connect();
+    try {
+        (void)client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(), on_read);
+        FAIL() << "the partition must refuse a committing poll until the abandon";
+    } catch (const iggy::IggyException &error) {
+        EXPECT_EQ(error.Code(), partition_lane_blocked_code) << error.what();
+        EXPECT_EQ(error.Kind(), "partition_lane_blocked");
+        EXPECT_EQ(error.BlockedPartitionId(), 0u);
+        EXPECT_EQ(error.OperationId(), lost);
+    }
+
+    client.AbandonOperation(*lost);
+    SendMessages(1);
+    const auto after = client.PollMessages(consumer, stream, topic, 0, iggy::PollingStrategy::Next(), on_read);
+    EXPECT_EQ(offsets_of(after), (std::vector<std::uint64_t>{0}));
 }
 
 TEST_F(E2E_PartitionReader, StandaloneConsumerHandsOverEveryMessageAndStoresTheLastOneOnClose) {
@@ -364,7 +413,7 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
     const std::string group_name = GetRandomName();
     auto consumer                = client.GroupConsumer(group_name, stream, topic,
                                                         iggy::ConsumerOptions().SetStart(iggy::PollingStrategy::Offset(0)));
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 1u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 1u);
 
     std::optional<iggy::ReceivedMessage> last;
     for (std::uint32_t i = 0; i < kMessagesCount; i++) {
@@ -378,7 +427,37 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
 
     const auto group = iggy::Consumer::Group(iggy::Identifier::String(group_name));
     EXPECT_EQ(client.GetConsumerOffset(group, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 0u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
+}
+
+TEST_F(E2E_PartitionReader, GroupConsumerWithoutGroupCreationJoinsOnlyAGroupThatExists) {
+    RecordProperty("description",
+                   "A group consumer that does not create its group fails with consumer_group_name_not_found (5003) "
+                   "for a missing group and creates none. It joins a group that exists.");
+    auto client                  = GetLoggedInHighLevelClient();
+    const auto stream            = CreateTopicWithMessages(kMessagesCount);
+    const auto topic             = iggy::Identifier::Numeric(0);
+    const std::string group_name = GetRandomName();
+    const auto group             = iggy::Identifier::String(group_name);
+    const auto options = iggy::ConsumerOptions().SetStart(iggy::PollingStrategy::Offset(0)).SetCreateGroup(false);
+
+    try {
+        auto consumer = client.GroupConsumer(group_name, stream, topic, options);
+        consumer.Close();
+        ADD_FAILURE() << "a group consumer without group creation must refuse a missing group";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t consumer_group_name_not_found_code = 5003;
+        EXPECT_EQ(error.Code(), consumer_group_name_not_found_code) << error.what();
+    }
+    EXPECT_FALSE(client.GetConsumerGroup(stream, topic, group).has_value());
+
+    client.CreateConsumerGroup(stream, topic, group_name);
+    auto consumer = client.GroupConsumer(group_name, stream, topic, options);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group).value().MembersCount(), 1u);
+    const auto received = consumer.Next(kReadTimeout);
+    ASSERT_TRUE(received.has_value()) << "the consumer must read the group's assignment";
+    EXPECT_EQ(received->Message().Offset(), 0u);
+    consumer.Close();
 }
 
 TEST_F(E2E_PartitionReader, ConsumerSeeksToAContinuationAndRefusesAnotherPartition) {

@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-
 use super::TimeSeriesProcessor;
 use bench_report::time_series::{TimePoint, TimeSeries};
 use std::collections::VecDeque;
@@ -34,6 +32,10 @@ impl MovingAverageProcessor {
 }
 
 impl TimeSeriesProcessor for MovingAverageProcessor {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the window holds at most `window_size` points, a `u32` from the arguments"
+    )]
     fn process(&self, data: &TimeSeries) -> TimeSeries {
         if data.points.is_empty() {
             warn!("Attempting to process empty series");

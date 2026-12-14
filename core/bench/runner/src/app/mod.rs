@@ -29,8 +29,8 @@ pub struct IggyBenchRunnerApp {
 }
 
 impl IggyBenchRunnerApp {
-    pub fn new(args: IggyBenchRunnerArgs) -> Result<Self> {
-        Ok(Self { args })
+    pub const fn new(args: IggyBenchRunnerArgs) -> Self {
+        Self { args }
     }
 
     pub async fn run(&self) -> Result<()> {

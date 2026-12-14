@@ -19,25 +19,33 @@ use super::{CONSUMER_GROUP_BASE_ID, CONSUMER_GROUP_NAME_PREFIX};
 use crate::utils::ClientFactory;
 use crate::{
     actors::{
-        consumer::typed_benchmark_consumer::TypedBenchmarkConsumer,
-        producer::typed_benchmark_producer::TypedBenchmarkProducer,
-        producing_consumer::typed_benchmark_producing_consumer::TypedBenchmarkProducingConsumer,
+        consumer::typed_benchmark_consumer::{ConsumerParams, TypedBenchmarkConsumer},
+        producer::typed_benchmark_producer::{ProducerParams, TypedBenchmarkProducer},
+        producing_consumer::typed_benchmark_producing_consumer::{
+            ProducingConsumerParams, TypedBenchmarkProducingConsumer,
+        },
     },
     args::common::IggyBenchArgs,
-    utils::finish_condition::{BenchmarkFinishCondition, BenchmarkFinishConditionMode},
+    utils::{
+        finish_condition::{BenchmarkFinishCondition, BenchmarkFinishConditionMode},
+        warmup::BenchmarkWarmup,
+    },
 };
 use bench_report::{benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics};
 use iggy::prelude::*;
 use std::{future::Future, sync::Arc};
 use tracing::{error, info};
 
+/// # Errors
+/// The group name or the consumer id is not a valid identifier, or the server
+/// refuses the join.
 pub async fn create_consumer(
     client: &IggyClient,
     consumer_group_id: Option<&u32>,
     stream_id: &Identifier,
     topic_id: &Identifier,
     consumer_id: u32,
-) -> Consumer {
+) -> Result<Consumer, IggyError> {
     match consumer_group_id {
         Some(consumer_group_id) => {
             info!(
@@ -47,15 +55,18 @@ pub async fn create_consumer(
             // By name: the group was created by name and the server assigns its
             // own numeric id, which need not equal the bench's counter.
             let cg_identifier =
-                Identifier::named(&format!("{CONSUMER_GROUP_NAME_PREFIX}-{consumer_group_id}"))
-                    .unwrap();
+                Identifier::named(&format!("{CONSUMER_GROUP_NAME_PREFIX}-{consumer_group_id}"))?;
             client
                 .join_consumer_group(stream_id, topic_id, &cg_identifier)
                 .await
-                .expect("Failed to join consumer group");
-            Consumer::group(cg_identifier)
+                .inspect_err(|error| {
+                    error!(
+                        "Consumer #{consumer_id} failed to join consumer group #{consumer_group_id}: {error}"
+                    );
+                })?;
+            Ok(Consumer::group(cg_identifier))
         }
-        None => Consumer::new(consumer_id.try_into().unwrap()),
+        None => Ok(Consumer::new(consumer_id.try_into()?)),
     }
 }
 
@@ -70,7 +81,6 @@ pub fn rate_limit_per_actor(total_rate: Option<IggyByteSize>, actors: u32) -> Op
     })
 }
 
-#[allow(clippy::cognitive_complexity)]
 pub async fn init_consumer_groups(
     client_factory: &Arc<dyn ClientFactory>,
     args: &IggyBenchArgs,
@@ -101,12 +111,12 @@ pub async fn init_consumer_groups(
 pub fn build_producer_futures(
     client_factory: &Arc<dyn ClientFactory>,
     args: &IggyBenchArgs,
+    warmup: BenchmarkWarmup,
 ) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send + use<>> {
     let streams = args.streams();
     let partitions = args.number_of_partitions();
     let producers = args.producers();
     let actors = args.producers() + args.consumers();
-    let warmup_time = args.warmup_time();
     let messages_per_batch = args.messages_per_batch();
     let message_size = args.message_size();
     let sampling_time = args.sampling_time();
@@ -115,6 +125,8 @@ pub fn build_producer_futures(
     let pretty = args.pretty;
     let shared_finish_condition =
         BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::Shared);
+    // The total covers the polled bytes too, so the consumers count toward the split even though
+    // they have no limit of their own.
     let rate_limit = rate_limit_per_actor(args.rate_limit(), actors);
     let use_high_level_api = args.high_level_api();
 
@@ -132,22 +144,22 @@ pub fn build_producer_futures(
             let stream_id = format!("bench-stream-{stream_idx}");
 
             async move {
-                let producer = TypedBenchmarkProducer::new(
+                let producer = TypedBenchmarkProducer::new(ProducerParams {
                     use_high_level_api,
                     client_factory,
-                    kind,
+                    benchmark_kind: kind,
                     producer_id,
                     stream_id,
                     partitions,
                     messages_per_batch,
                     message_size,
                     finish_condition,
-                    warmup_time,
+                    warmup,
                     sampling_time,
                     moving_average_window,
-                    rate_limit,
+                    limit_bytes_per_second: rate_limit,
                     pretty,
-                );
+                });
                 producer.run().await
             }
         })
@@ -157,11 +169,11 @@ pub fn build_producer_futures(
 pub fn build_consumer_futures(
     client_factory: &Arc<dyn ClientFactory>,
     args: &IggyBenchArgs,
+    warmup: BenchmarkWarmup,
 ) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send + use<>> {
     let cg_count = args.number_of_consumer_groups();
     let consumers = args.consumers();
     let actors = args.producers() + args.consumers();
-    let warmup_time = args.warmup_time();
     let messages_per_batch = args.messages_per_batch();
     let sampling_time = args.sampling_time();
     let moving_average_window = args.moving_average_window();
@@ -177,27 +189,22 @@ pub fn build_consumer_futures(
         BenchmarkKind::PinnedConsumer | BenchmarkKind::BalancedConsumerGroup => false,
         BenchmarkKind::PinnedProducerAndConsumer
         | BenchmarkKind::BalancedProducerAndConsumerGroup => true,
-        _ => unreachable!(),
+        BenchmarkKind::PinnedProducer
+        | BenchmarkKind::BalancedProducer
+        | BenchmarkKind::EndToEndProducingConsumer
+        | BenchmarkKind::EndToEndProducingConsumerGroup => unreachable!(),
     };
 
     let global_finish_condition =
         BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::Shared);
-    // When measuring true E2E latency, apply read_amplification multiplier to consumer rate
-    // to ensure they can keep up with producers and not inflate latency due to queue buildup
-    let read_amplification = args.read_amplification().unwrap_or(1.0);
-    let rate_limit = rate_limit_per_actor(args.rate_limit(), actors).map(|rl| {
-        if origin_timestamp_latency_calculation {
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_precision_loss
-            )]
-            let amplified = (rl.as_bytes_u64() as f64 * f64::from(read_amplification)) as u64;
-            IggyByteSize::from(amplified)
-        } else {
-            rl
-        }
-    });
+    // A consumer that reports message age polls what its producers send, and a deferred poll
+    // waits at the server for new data. A limit could only hold it back after a stall, and the
+    // backlog would count as latency.
+    let rate_limit = if origin_timestamp_latency_calculation {
+        None
+    } else {
+        rate_limit_per_actor(args.rate_limit(), actors)
+    };
     let use_high_level_api = args.high_level_api();
 
     (1..=consumers)
@@ -223,39 +230,38 @@ pub fn build_consumer_futures(
             };
 
             async move {
-                let consumer = TypedBenchmarkConsumer::new(
+                let consumer = TypedBenchmarkConsumer::new(ConsumerParams {
                     use_high_level_api,
                     client_factory,
-                    kind,
+                    benchmark_kind: kind,
                     consumer_id,
                     consumer_group_id,
                     stream_id,
                     messages_per_batch,
                     finish_condition,
-                    warmup_time,
+                    warmup,
                     sampling_time,
                     moving_average_window,
                     polling_kind,
                     poll_options,
-                    rate_limit,
+                    limit_bytes_per_second: rate_limit,
                     origin_timestamp_latency_calculation,
                     pretty,
-                );
+                });
                 consumer.run().await
             }
         })
         .collect()
 }
 
-#[allow(clippy::needless_pass_by_value)]
 pub fn build_producing_consumers_futures(
-    client_factory: Arc<dyn ClientFactory>,
-    args: Arc<IggyBenchArgs>,
-) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send> {
+    client_factory: &Arc<dyn ClientFactory>,
+    args: &Arc<IggyBenchArgs>,
+    warmup: BenchmarkWarmup,
+) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send + use<>> {
     let producing_consumers = args.producers();
     let streams = args.streams();
     let partitions = args.number_of_partitions();
-    let warmup_time = args.warmup_time();
     let messages_per_batch = args.messages_per_batch();
     let message_size = args.message_size();
     let polling_kind = PollingKind::Offset;
@@ -268,11 +274,11 @@ pub fn build_producing_consumers_futures(
             let stream_id = format!("bench-stream-{stream_idx}");
 
             let send_finish_condition = BenchmarkFinishCondition::new(
-                &args,
+                args,
                 BenchmarkFinishConditionMode::PerProducingConsumer,
             );
             let poll_finish_condition = BenchmarkFinishCondition::new(
-                &args,
+                args,
                 BenchmarkFinishConditionMode::PerProducingConsumer,
             );
             let origin_timestamp_latency_calculation = true;
@@ -284,54 +290,53 @@ pub fn build_producing_consumers_futures(
                     "Executing producing consumer #{}, stream_id={}",
                     actor_id, stream_id
                 );
-                let actor = TypedBenchmarkProducingConsumer::new(
+                let actor = TypedBenchmarkProducingConsumer::new(ProducingConsumerParams {
                     use_high_level_api,
-                    client_factory_clone,
-                    args_clone.kind(),
+                    client_factory: client_factory_clone,
+                    benchmark_kind: args_clone.kind(),
                     actor_id,
-                    None,
+                    consumer_group_id: None,
                     stream_id,
-                    partitions,
+                    partitions_count: partitions,
                     messages_per_batch,
                     message_size,
-                    send_finish_condition.clone(),
-                    poll_finish_condition.clone(),
-                    warmup_time,
-                    args_clone.sampling_time(),
-                    args_clone.moving_average_window(),
-                    rate_limit,
+                    send_finish_condition: send_finish_condition.clone(),
+                    poll_finish_condition: poll_finish_condition.clone(),
+                    warmup,
+                    sampling_time: args_clone.sampling_time(),
+                    moving_average_window: args_clone.moving_average_window(),
+                    limit_bytes_per_second: rate_limit,
                     polling_kind,
-                    args_clone.poll_options(),
+                    poll_options: args_clone.poll_options(),
                     origin_timestamp_latency_calculation,
-                    args_clone.pretty,
-                );
+                    pretty: args_clone.pretty,
+                });
                 actor.run().await
             }
         })
         .collect()
 }
 
-#[allow(clippy::needless_pass_by_value)]
 pub fn build_producing_consumer_groups_futures(
-    client_factory: Arc<dyn ClientFactory>,
-    args: Arc<IggyBenchArgs>,
-) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send> {
+    client_factory: &Arc<dyn ClientFactory>,
+    args: &Arc<IggyBenchArgs>,
+    warmup: BenchmarkWarmup,
+) -> Vec<impl Future<Output = Result<BenchmarkIndividualMetrics, IggyError>> + Send + use<>> {
     let producers = args.producers();
     let consumers = args.consumers();
     let total_actors = producers.max(consumers);
     let partitions = args.number_of_partitions();
     let cg_count = args.number_of_consumer_groups();
-    let warmup_time = args.warmup_time();
     let messages_per_batch = args.messages_per_batch();
     let message_size = args.message_size();
     let start_consumer_group_id = CONSUMER_GROUP_BASE_ID;
     let polling_kind = PollingKind::Next;
     let use_high_level_api = args.high_level_api();
     let shared_send_finish_condition =
-        BenchmarkFinishCondition::new(&args, BenchmarkFinishConditionMode::SharedHalf);
+        BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::SharedHalf);
 
     let shared_poll_finish_condition =
-        BenchmarkFinishCondition::new(&args, BenchmarkFinishConditionMode::SharedHalf);
+        BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::SharedHalf);
 
     (1..=total_actors)
         .map(|actor_id| {
@@ -380,35 +385,32 @@ pub fn build_producing_consumer_groups_futures(
                 info!(
                     "Executing producing consumer #{}{} stream_id={} {}",
                     actor_id,
-                    if should_consume {
-                        format!(" in group={}", consumer_group_id.unwrap())
-                    } else {
-                        String::new()
-                    },
+                    consumer_group_id
+                        .map_or_else(String::new, |group_id| format!(" in group={group_id}")),
                     stream_id,
                     actor_type
                 );
-                let actor = TypedBenchmarkProducingConsumer::new(
+                let actor = TypedBenchmarkProducingConsumer::new(ProducingConsumerParams {
                     use_high_level_api,
-                    client_factory_clone,
-                    args_clone.kind(),
+                    client_factory: client_factory_clone,
+                    benchmark_kind: args_clone.kind(),
                     actor_id,
                     consumer_group_id,
                     stream_id,
-                    partitions,
+                    partitions_count: partitions,
                     messages_per_batch,
                     message_size,
                     send_finish_condition,
                     poll_finish_condition,
-                    warmup_time,
-                    args_clone.sampling_time(),
-                    args_clone.moving_average_window(),
-                    rate_limit,
+                    warmup,
+                    sampling_time: args_clone.sampling_time(),
+                    moving_average_window: args_clone.moving_average_window(),
+                    limit_bytes_per_second: rate_limit,
                     polling_kind,
-                    args_clone.poll_options(),
+                    poll_options: args_clone.poll_options(),
                     origin_timestamp_latency_calculation,
-                    args_clone.pretty,
-                );
+                    pretty: args_clone.pretty,
+                });
 
                 actor.run().await
             }

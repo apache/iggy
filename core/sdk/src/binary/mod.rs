@@ -288,6 +288,12 @@ macro_rules! impl_binary_client {
                 self.driver.session().forget_in_operation();
             }
 
+            fn sdk_version_info(
+                &self,
+            ) -> Result<iggy_binary_protocol::ClientVersionInfo, iggy_common::IggyError> {
+                self.driver.session().sdk_version_info(self.sdk_version())
+            }
+
             fn sdk_version(&self) -> &'static str {
                 crate::SDK_VERSION
             }

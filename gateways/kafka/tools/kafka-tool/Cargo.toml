@@ -35,8 +35,12 @@ bytes = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
 iggy-gateway-kafka = { workspace = true }
+iggy_kafka_wire = { workspace = true }
 indexmap = { workspace = true }
 kafka-protocol = { workspace = true, features = ["client"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

@@ -15,13 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes the resource options golden vectors to
+//! `fixtures/resource_options.json` and to the copy of each SDK. The
+//! `resource_options_fixtures` test fails until it reruns after a change of the
+//! wire format.
+
 #[path = "resource_options_fixtures/schema.rs"]
 mod schema;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use iggy_binary_protocol::requests::system::DescribeOptionsRequest;
-use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicHeader};
+use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
 use iggy_binary_protocol::responses::topics::GetTopicResponse;
 use iggy_binary_protocol::responses::users::{UserDetailsResponse, UserResponse};
@@ -30,18 +35,20 @@ use iggy_common::wire_conversions::{resource_options_from_wire, resource_options
 use iggy_common::{
     CATALOG, Durability, HeaderKey, HeaderValue, OptionColumns, OptionKey, OptionStorage,
     OptionValue, OptionVisibility, OptionsScope, ResourceOptions, StreamDetails,
-    StreamEncryptionKey, StreamEncryptionSource, TopicDetails, UserInfoDetails, UserStatus,
-    descriptors_for, public_options, stream_key_fingerprint,
+    StreamEncryptionKey, StreamEncryptionSource, TopicCreateOptions, TopicDetails, TopicType,
+    UserInfoDetails, UserStatus, derived_defaults, descriptors_for, public_options,
+    stream_key_fingerprint,
 };
 use schema::{
     CANONICAL_PATH, CatalogRow, CreateStreamInput, CreateStreamVector, CreateTopicInput,
     CreateTopicVector, CreateUserInput, CreateUserVector, DescribeOptionsVector, DescribedOption,
-    ErrorExpectation, GENERATOR, HttpUpdateVector, IdentifierInput, InvalidKeyVector, KeyInput,
-    LANGUAGE_COPIES, PatchInput, ResourceOptionsFixture, SCHEMA_VERSION, SCOPES, StreamKeyState,
-    StreamKeyVectors, StreamProjection, StreamResponseVector, TargetInput, TopicProjection,
-    TopicResponseVector, UpdateResourceErrorVector, UpdateResourceVector, UserProjection,
-    UserResponseVector, WireConstants, admit_create, admit_update, contains_bytes,
-    describe_options_response, evaluate_http_update, update_resource_request,
+    ErrorExpectation, GENERATOR, GeoDurationsInput, HttpUpdateVector, IdentifierInput,
+    InvalidKeyVector, KeyInput, LANGUAGE_COPIES, PatchInput, ReadCacheInput,
+    ResourceOptionsFixture, SCHEMA_VERSION, SCOPES, StreamKeyState, StreamKeyVectors,
+    StreamProjection, StreamResponseVector, TargetInput, TopicProjection, TopicResponseVector,
+    UpdateResourceErrorVector, UpdateResourceVector, UserProjection, UserResponseVector,
+    WireConstants, admit_create, admit_update, contains_bytes, describe_options_response,
+    evaluate_http_update, update_resource_request,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -56,6 +63,28 @@ const CREATED_AT_MICROS: u64 = 1_710_000_000_000_000;
 const SEVEN_DAYS_MICROS: &str = "604800000000";
 const ONE_DAY_MICROS: &str = "86400000000";
 const ABOVE_2_POW_53: u64 = (1 << 53) + 1;
+
+/// Every duration of a geo topic. The zero `consumer_offset_upload_interval`
+/// is a value, which an encoder must send rather than drop as a default.
+fn geo_durations() -> GeoDurationsInput {
+    GeoDurationsInput {
+        fresh_upload_interval: Some("50000".to_owned()),
+        consumer_offset_upload_interval: Some("0".to_owned()),
+        positions_publish_interval: Some("2000000".to_owned()),
+        tombstone_grace: Some("3600000000".to_owned()),
+        positions_resume_timeout: Some("30000000".to_owned()),
+        long_term_rewrite_max_interval: Some("20000000".to_owned()),
+    }
+}
+
+/// Both read cache settings of a topic. Zero is a value, the setting turned
+/// off, which an encoder must send rather than drop as a default.
+fn read_cache(size: u64, read_ahead: u64) -> ReadCacheInput {
+    ReadCacheInput {
+        read_cache_size: Some(size.to_string()),
+        read_ahead: Some(read_ahead.to_string()),
+    }
+}
 
 type GeneratorResult<T> = Result<T, Box<dyn Error>>;
 
@@ -219,17 +248,42 @@ fn stream_key_vectors() -> GeneratorResult<StreamKeyVectors> {
     })
 }
 
+/// Name, scope, target and input of one typed update.
+type UpdateCase = (&'static str, OptionsScope, TargetInput, PatchInput);
+
+/// Name, scope, target and JSON body of one HTTP update.
+type HttpUpdateCase = (&'static str, OptionsScope, TargetInput, &'static str);
+
 fn update_resource_vectors() -> GeneratorResult<Vec<UpdateResourceVector>> {
-    let numeric_topic = TargetInput {
-        stream_id: Some(IdentifierInput::Numeric(1)),
-        topic_id: Some(IdentifierInput::Numeric(2)),
-        user_id: None,
-    };
-    let cases = [
+    topic_update_cases()
+        .into_iter()
+        .chain(stream_and_user_update_cases())
+        .map(|(case, scope, target, input)| {
+            let request = update_resource_request(scope, &target, &input)?;
+            admit_update(&request)?;
+            Ok(UpdateResourceVector {
+                case: case.to_owned(),
+                scope,
+                wire_set: resource_options_from_wire(&request.options, true)?,
+                wire_reset: request
+                    .reset
+                    .iter()
+                    .map(|name| name.as_str().to_owned())
+                    .collect(),
+                body_hex: hex::encode(request.to_bytes()),
+                target,
+                input,
+            })
+        })
+        .collect()
+}
+
+fn topic_update_cases() -> [UpdateCase; 7] {
+    [
         (
             "topic_set_expiry_without_name_reset_max_topic_size",
             OptionsScope::Topic,
-            numeric_topic.clone(),
+            numeric_topic_target(),
             PatchInput {
                 message_expiry: Some(SEVEN_DAYS_MICROS.to_owned()),
                 reset: vec![OptionKey::MaxTopicSize],
@@ -267,28 +321,48 @@ fn update_resource_vectors() -> GeneratorResult<Vec<UpdateResourceVector>> {
         (
             "topic_reset_both_defaults",
             OptionsScope::Topic,
-            numeric_topic.clone(),
+            numeric_topic_target(),
             PatchInput {
                 reset: vec![OptionKey::MaxTopicSize, OptionKey::MessageExpiry],
                 ..PatchInput::default()
             },
         ),
         (
+            "topic_set_geo_durations",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                geo_durations: geo_durations(),
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "topic_set_read_cache",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                read_cache: read_cache(0, 1024 * 1024),
+                ..PatchInput::default()
+            },
+        ),
+        (
             "topic_max_topic_size_above_2_pow_53",
             OptionsScope::Topic,
-            numeric_topic,
+            numeric_topic_target(),
             PatchInput {
                 max_topic_size: Some(ABOVE_2_POW_53.to_string()),
                 ..PatchInput::default()
             },
         ),
+    ]
+}
+
+fn stream_and_user_update_cases() -> [UpdateCase; 2] {
+    [
         (
             "stream_rename",
             OptionsScope::Stream,
-            TargetInput {
-                stream_id: Some(IdentifierInput::Numeric(3)),
-                ..TargetInput::default()
-            },
+            numeric_stream_target(),
             PatchInput {
                 name: Some("payments-v2".to_owned()),
                 ..PatchInput::default()
@@ -297,165 +371,42 @@ fn update_resource_vectors() -> GeneratorResult<Vec<UpdateResourceVector>> {
         (
             "user_username_and_status",
             OptionsScope::User,
-            TargetInput {
-                user_id: Some(IdentifierInput::Numeric(5)),
-                ..TargetInput::default()
-            },
+            numeric_user_target(),
             PatchInput {
                 username: Some("alice2".to_owned()),
                 status: Some(UserStatus::Inactive),
                 ..PatchInput::default()
             },
         ),
-    ];
-    cases
-        .into_iter()
-        .map(|(case, scope, target, input)| {
-            let request = update_resource_request(scope, &target, &input)?;
-            admit_update(&request)?;
-            Ok(UpdateResourceVector {
-                case: case.to_owned(),
-                scope,
-                wire_set: resource_options_from_wire(&request.options, true)?,
-                wire_reset: request
-                    .reset
-                    .iter()
-                    .map(|name| name.as_str().to_owned())
-                    .collect(),
-                body_hex: hex::encode(request.to_bytes()),
-                target,
-                input,
-            })
-        })
-        .collect()
+    ]
 }
 
-fn update_resource_error_vectors() -> GeneratorResult<Vec<UpdateResourceErrorVector>> {
-    let numeric_topic = TargetInput {
+const fn numeric_topic_target() -> TargetInput {
+    TargetInput {
         stream_id: Some(IdentifierInput::Numeric(1)),
         topic_id: Some(IdentifierInput::Numeric(2)),
         user_id: None,
-    };
-    let stream = TargetInput {
+    }
+}
+
+fn numeric_stream_target() -> TargetInput {
+    TargetInput {
         stream_id: Some(IdentifierInput::Numeric(3)),
         ..TargetInput::default()
-    };
-    let user = TargetInput {
+    }
+}
+
+fn numeric_user_target() -> TargetInput {
+    TargetInput {
         user_id: Some(IdentifierInput::Numeric(5)),
         ..TargetInput::default()
-    };
-    let cases = [
-        (
-            "topic_empty_update",
-            OptionsScope::Topic,
-            numeric_topic.clone(),
-            PatchInput::default(),
-        ),
-        (
-            "topic_set_and_reset_same_key",
-            OptionsScope::Topic,
-            numeric_topic.clone(),
-            PatchInput {
-                message_expiry: Some(SEVEN_DAYS_MICROS.to_owned()),
-                reset: vec![OptionKey::MessageExpiry],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "topic_reset_create_only_key",
-            OptionsScope::Topic,
-            numeric_topic.clone(),
-            PatchInput {
-                reset: vec![OptionKey::CompressionAlgorithm],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "stream_reset_name",
-            OptionsScope::Stream,
-            stream.clone(),
-            PatchInput {
-                reset: vec![OptionKey::Name],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "user_reset_status",
-            OptionsScope::User,
-            user.clone(),
-            PatchInput {
-                reset: vec![OptionKey::Status],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "stream_reset_read_only_key",
-            OptionsScope::Stream,
-            stream.clone(),
-            PatchInput {
-                reset: vec![OptionKey::EncryptionKeySource],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "user_reset_internal_key",
-            OptionsScope::User,
-            user.clone(),
-            PatchInput {
-                reset: vec![OptionKey::CriticalKeys],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "topic_empty_name",
-            OptionsScope::Topic,
-            numeric_topic.clone(),
-            PatchInput {
-                name: Some(String::new()),
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "topic_empty_name_and_create_only_reset",
-            OptionsScope::Topic,
-            numeric_topic,
-            PatchInput {
-                name: Some(String::new()),
-                reset: vec![OptionKey::SegmentSize],
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "stream_empty_name",
-            OptionsScope::Stream,
-            stream,
-            PatchInput {
-                name: Some(String::new()),
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "user_short_username",
-            OptionsScope::User,
-            user.clone(),
-            PatchInput {
-                username: Some("a".to_owned()),
-                ..PatchInput::default()
-            },
-        ),
-        (
-            "user_short_username_and_status_reset",
-            OptionsScope::User,
-            user,
-            PatchInput {
-                username: Some("a".to_owned()),
-                reset: vec![OptionKey::Status],
-                ..PatchInput::default()
-            },
-        ),
-    ];
-    cases
+    }
+}
+
+fn update_resource_error_vectors() -> GeneratorResult<Vec<UpdateResourceErrorVector>> {
+    refused_patch_cases()
         .into_iter()
+        .chain(refused_name_cases())
         .map(|(case, scope, target, input)| {
             let Err(error) = update_resource_request(scope, &target, &input) else {
                 return Err(format!("invalid update {case} was accepted").into());
@@ -469,6 +420,124 @@ fn update_resource_error_vectors() -> GeneratorResult<Vec<UpdateResourceErrorVec
             })
         })
         .collect()
+}
+
+fn refused_patch_cases() -> [UpdateCase; 7] {
+    [
+        (
+            "topic_empty_update",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput::default(),
+        ),
+        (
+            "topic_set_and_reset_same_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                message_expiry: Some(SEVEN_DAYS_MICROS.to_owned()),
+                reset: vec![OptionKey::MessageExpiry],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "topic_reset_create_only_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                reset: vec![OptionKey::CompressionAlgorithm],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "stream_reset_name",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            PatchInput {
+                reset: vec![OptionKey::Name],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "user_reset_status",
+            OptionsScope::User,
+            numeric_user_target(),
+            PatchInput {
+                reset: vec![OptionKey::Status],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "stream_reset_read_only_key",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            PatchInput {
+                reset: vec![OptionKey::EncryptionKeySource],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "user_reset_internal_key",
+            OptionsScope::User,
+            numeric_user_target(),
+            PatchInput {
+                reset: vec![OptionKey::CriticalKeys],
+                ..PatchInput::default()
+            },
+        ),
+    ]
+}
+
+fn refused_name_cases() -> [UpdateCase; 5] {
+    [
+        (
+            "topic_empty_name",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                name: Some(String::new()),
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "topic_empty_name_and_create_only_reset",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            PatchInput {
+                name: Some(String::new()),
+                reset: vec![OptionKey::SegmentSize],
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "stream_empty_name",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            PatchInput {
+                name: Some(String::new()),
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "user_short_username",
+            OptionsScope::User,
+            numeric_user_target(),
+            PatchInput {
+                username: Some("a".to_owned()),
+                ..PatchInput::default()
+            },
+        ),
+        (
+            "user_short_username_and_status_reset",
+            OptionsScope::User,
+            numeric_user_target(),
+            PatchInput {
+                username: Some("a".to_owned()),
+                reset: vec![OptionKey::Status],
+                ..PatchInput::default()
+            },
+        ),
+    ]
 }
 
 fn create_stream_vectors() -> GeneratorResult<Vec<CreateStreamVector>> {
@@ -521,32 +590,79 @@ fn create_stream_vectors() -> GeneratorResult<Vec<CreateStreamVector>> {
 }
 
 fn create_topic_vectors() -> GeneratorResult<Vec<CreateTopicVector>> {
-    let input = CreateTopicInput {
-        stream_id: IdentifierInput::Numeric(1),
-        name: "events".to_owned(),
-        partitions_count: 3,
-        compression_algorithm: Some("gzip".to_owned()),
-        message_expiry: Some(SEVEN_DAYS_MICROS.to_owned()),
-        max_topic_size: Some(ABOVE_2_POW_53.to_string()),
-        segment_size: Some((128u64 * 1024 * 1024).to_string()),
-        durability: Durability::Persisted,
-        consumer_offset_durability: Durability::Replicated,
-    };
-    let request = input.request()?;
-    let columns = OptionColumns {
-        name: Some(input.name.clone()),
-        ..OptionColumns::default()
-    };
-    Ok(vec![CreateTopicVector {
-        case: "topic_with_options".to_owned(),
-        wire_options: resource_options_from_wire(&request.options, true)?,
-        body_hex: hex::encode(request.to_bytes()),
-        http_body: input.http_body()?,
-        admission_error: admit_create(OptionsScope::Topic, columns, &request.options)
-            .err()
-            .map(|error| ErrorExpectation::from(&error)),
-        input,
-    }])
+    let cases = [
+        (
+            "topic_with_options",
+            CreateTopicInput {
+                stream_id: IdentifierInput::Numeric(1),
+                name: "events".to_owned(),
+                partitions_count: 3,
+                compression_algorithm: Some("gzip".to_owned()),
+                message_expiry: Some(SEVEN_DAYS_MICROS.to_owned()),
+                max_topic_size: Some(ABOVE_2_POW_53.to_string()),
+                segment_size: Some((128u64 * 1024 * 1024).to_string()),
+                durability: Durability::Persisted,
+                consumer_offset_durability: Durability::Replicated,
+                topic_type: None,
+                geo_durations: GeoDurationsInput::default(),
+                read_cache: ReadCacheInput::default(),
+            },
+        ),
+        (
+            "topic_with_read_cache",
+            CreateTopicInput {
+                stream_id: IdentifierInput::Numeric(1),
+                name: "archive".to_owned(),
+                partitions_count: 4,
+                compression_algorithm: None,
+                message_expiry: None,
+                max_topic_size: None,
+                segment_size: None,
+                durability: Durability::Replicated,
+                consumer_offset_durability: Durability::Replicated,
+                topic_type: None,
+                geo_durations: GeoDurationsInput::default(),
+                read_cache: read_cache(16 * 1024 * 1024, 0),
+            },
+        ),
+        (
+            "geo_topic_with_durations",
+            CreateTopicInput {
+                stream_id: IdentifierInput::Numeric(1),
+                name: "orders".to_owned(),
+                partitions_count: 2,
+                compression_algorithm: None,
+                message_expiry: None,
+                max_topic_size: None,
+                segment_size: None,
+                durability: Durability::Replicated,
+                consumer_offset_durability: Durability::Replicated,
+                topic_type: Some(TopicType::Geo.to_string()),
+                geo_durations: geo_durations(),
+                read_cache: ReadCacheInput::default(),
+            },
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(case, input)| {
+            let request = input.request()?;
+            let columns = OptionColumns {
+                name: Some(input.name.clone()),
+                ..OptionColumns::default()
+            };
+            Ok(CreateTopicVector {
+                case: case.to_owned(),
+                wire_options: resource_options_from_wire(&request.options, true)?,
+                body_hex: hex::encode(request.to_bytes()),
+                http_body: input.http_body()?,
+                admission_error: admit_create(OptionsScope::Topic, columns, &request.options)
+                    .err()
+                    .map(|error| ErrorExpectation::from(&error)),
+                input,
+            })
+        })
+        .collect()
 }
 
 fn create_user_vectors() -> GeneratorResult<Vec<CreateUserVector>> {
@@ -574,155 +690,15 @@ fn create_user_vectors() -> GeneratorResult<Vec<CreateUserVector>> {
 }
 
 fn http_update_vectors() -> GeneratorResult<Vec<HttpUpdateVector>> {
-    let topic = TargetInput {
-        stream_id: Some(IdentifierInput::Numeric(1)),
-        topic_id: Some(IdentifierInput::Numeric(2)),
-        user_id: None,
-    };
-    let stream = TargetInput {
-        stream_id: Some(IdentifierInput::Numeric(3)),
-        ..TargetInput::default()
-    };
-    let user = TargetInput {
-        user_id: Some(IdentifierInput::Numeric(5)),
-        ..TargetInput::default()
-    };
-    let cases = [
-        (
-            "topic_flat_keys",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"name":"events-v2","message_expiry":"7 days"}"#,
-        ),
-        (
-            "topic_reset_array",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":604800000000,"reset":["max_topic_size"]}"#,
-        ),
-        (
-            "topic_null_ignored",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"name":null,"max_topic_size":null,"message_expiry":"1 day"}"#,
-        ),
-        (
-            "topic_u64_above_2_pow_53_as_string",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"max_topic_size":"9007199254740993"}"#,
-        ),
-        (
-            "stream_rename",
-            OptionsScope::Stream,
-            &stream,
-            r#"{"name":"payments-v2"}"#,
-        ),
-        (
-            "user_username_and_status",
-            OptionsScope::User,
-            &user,
-            r#"{"username":"alice2","status":"inactive"}"#,
-        ),
-        (
-            "topic_duplicate_key",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":"1 day","message_expiry":"2 days"}"#,
-        ),
-        (
-            "topic_nested_object",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":{"value":"1 day"}}"#,
-        ),
-        (
-            "topic_null_only",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"max_topic_size":null}"#,
-        ),
-        (
-            "topic_zero_sentinel_only",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":0}"#,
-        ),
-        (
-            "topic_reset_names_set_key",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":"1 day","reset":["message_expiry"]}"#,
-        ),
-        (
-            "topic_unknown_key",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"retention":"1 day"}"#,
-        ),
-        (
-            "topic_set_create_only_key",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"compression_algorithm":"gzip"}"#,
-        ),
-        (
-            "topic_reset_create_only_key",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"reset":["compression_algorithm"]}"#,
-        ),
-        (
-            "stream_reset_name",
-            OptionsScope::Stream,
-            &stream,
-            r#"{"reset":["name"]}"#,
-        ),
-        (
-            "topic_name_as_number",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"name":5}"#,
-        ),
-        (
-            "stream_empty_name",
-            OptionsScope::Stream,
-            &stream,
-            r#"{"name":""}"#,
-        ),
-        (
-            "user_status_as_bool",
-            OptionsScope::User,
-            &user,
-            r#"{"status":true}"#,
-        ),
-        (
-            "topic_create_only_key_as_bool",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"segment_size":true}"#,
-        ),
-        (
-            "stream_read_only_key_as_number",
-            OptionsScope::Stream,
-            &stream,
-            r#"{"encryption_key_source":1}"#,
-        ),
-        (
-            "topic_invalid_value",
-            OptionsScope::Topic,
-            &topic,
-            r#"{"message_expiry":"soon"}"#,
-        ),
-    ];
-    cases
+    accepted_http_update_cases()
         .into_iter()
+        .chain(refused_http_update_cases())
         .map(|(case, scope, target, body)| {
-            let evaluation = evaluate_http_update(scope, target, body)?;
+            let evaluation = evaluate_http_update(scope, &target, body)?;
             Ok(HttpUpdateVector {
                 case: case.to_owned(),
                 scope,
-                target: target.clone(),
+                target,
                 body: body.to_owned(),
                 update_resource_hex: evaluation.update_resource.map(hex::encode),
                 outcome: evaluation.outcome,
@@ -730,6 +706,142 @@ fn http_update_vectors() -> GeneratorResult<Vec<HttpUpdateVector>> {
             })
         })
         .collect()
+}
+
+fn accepted_http_update_cases() -> [HttpUpdateCase; 6] {
+    [
+        (
+            "topic_flat_keys",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"name":"events-v2","message_expiry":"7 days"}"#,
+        ),
+        (
+            "topic_reset_array",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":604800000000,"reset":["max_topic_size"]}"#,
+        ),
+        (
+            "topic_null_ignored",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"name":null,"max_topic_size":null,"message_expiry":"1 day"}"#,
+        ),
+        (
+            "topic_u64_above_2_pow_53_as_string",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"max_topic_size":"9007199254740993"}"#,
+        ),
+        (
+            "stream_rename",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            r#"{"name":"payments-v2"}"#,
+        ),
+        (
+            "user_username_and_status",
+            OptionsScope::User,
+            numeric_user_target(),
+            r#"{"username":"alice2","status":"inactive"}"#,
+        ),
+    ]
+}
+
+fn refused_http_update_cases() -> [HttpUpdateCase; 15] {
+    [
+        (
+            "topic_duplicate_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":"1 day","message_expiry":"2 days"}"#,
+        ),
+        (
+            "topic_nested_object",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":{"value":"1 day"}}"#,
+        ),
+        (
+            "topic_null_only",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"max_topic_size":null}"#,
+        ),
+        (
+            "topic_zero_sentinel_only",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":0}"#,
+        ),
+        (
+            "topic_reset_names_set_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":"1 day","reset":["message_expiry"]}"#,
+        ),
+        (
+            "topic_unknown_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"retention":"1 day"}"#,
+        ),
+        (
+            "topic_set_create_only_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"compression_algorithm":"gzip"}"#,
+        ),
+        (
+            "topic_reset_create_only_key",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"reset":["compression_algorithm"]}"#,
+        ),
+        (
+            "stream_reset_name",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            r#"{"reset":["name"]}"#,
+        ),
+        (
+            "topic_name_as_number",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"name":5}"#,
+        ),
+        (
+            "stream_empty_name",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            r#"{"name":""}"#,
+        ),
+        (
+            "user_status_as_bool",
+            OptionsScope::User,
+            numeric_user_target(),
+            r#"{"status":true}"#,
+        ),
+        (
+            "topic_create_only_key_as_bool",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"segment_size":true}"#,
+        ),
+        (
+            "stream_read_only_key_as_number",
+            OptionsScope::Stream,
+            numeric_stream_target(),
+            r#"{"encryption_key_source":1}"#,
+        ),
+        (
+            "topic_invalid_value",
+            OptionsScope::Topic,
+            numeric_topic_target(),
+            r#"{"message_expiry":"soon"}"#,
+        ),
+    ]
 }
 
 fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
@@ -743,6 +855,7 @@ fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
                 data_key: None,
                 kek_config_keys: Vec::new(),
                 stored_extra: ResourceOptions::new(),
+                shadow_origin: None,
             },
         ),
         (
@@ -757,6 +870,7 @@ fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
                     HeaderKey::try_from("future_option")?,
                     OptionValue::explicit(HeaderValue::try_from("enabled")?),
                 )]),
+                shadow_origin: None,
             },
         ),
         (
@@ -773,6 +887,19 @@ fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
                     SECOND_KEK_CONFIG_KEY.to_owned(),
                 ],
                 stored_extra: ResourceOptions::new(),
+                shadow_origin: None,
+            },
+        ),
+        (
+            "stream_shadow_of_a_geo_peer",
+            4,
+            "__shadow_dc-a_orders",
+            StreamKeyState {
+                encryption_key_source: StreamEncryptionSource::None,
+                data_key: None,
+                kek_config_keys: Vec::new(),
+                stored_extra: ResourceOptions::new(),
+                shadow_origin: Some("dc-a".to_owned()),
             },
         ),
     ];
@@ -781,7 +908,7 @@ fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
         .map(|(case, id, name, state)| {
             let stored = state.stored_options()?;
             let (options, derived_options) =
-                resource_options_to_wire_split(&public_options(OptionsScope::Stream, &stored)?)?;
+                resource_options_to_wire_split(&state.public_options()?)?;
             let bytes = GetStreamResponse {
                 stream: StreamResponse {
                     id,
@@ -819,6 +946,69 @@ fn stream_response_vectors() -> GeneratorResult<Vec<StreamResponseVector>> {
 }
 
 fn topic_response_vectors() -> GeneratorResult<Vec<TopicResponseVector>> {
+    Ok(vec![
+        plain_topic_response()?,
+        created_topic_response(
+            "geo_topic_with_durations",
+            5,
+            "orders",
+            &TopicCreateOptions {
+                topic_type: Some(TopicType::Geo),
+                geo_durations: geo_durations().durations()?,
+                ..TopicCreateOptions::default()
+            },
+        )?,
+        created_topic_response(
+            "topic_with_read_cache",
+            6,
+            "archive",
+            &TopicCreateOptions {
+                read_cache: read_cache(0, 2 * 1024 * 1024).read_cache()?,
+                ..TopicCreateOptions::default()
+            },
+        )?,
+    ])
+}
+
+/// The topic that a create with `explicit` makes, read back with the
+/// defaults that admission derives for it.
+fn created_topic_response(
+    case: &str,
+    id: u32,
+    name: &str,
+    explicit: &TopicCreateOptions,
+) -> GeneratorResult<TopicResponseVector> {
+    let explicit = explicit.to_option_map()?;
+    let mut stored = derived_defaults(OptionsScope::Topic, &explicit)?;
+    stored.extend(explicit);
+    let (options, derived_options) =
+        resource_options_to_wire_split(&public_options(OptionsScope::Topic, &stored)?)?;
+    let bytes = GetTopicResponse {
+        topic: TopicResponse {
+            id,
+            created_at: CREATED_AT_MICROS,
+            partitions_count: 0,
+            size_bytes: 0,
+            messages_count: 0,
+            name: WireName::new(name)?,
+            options,
+            derived_options,
+        },
+        partitions: Vec::new(),
+    }
+    .to_bytes();
+    let expected = TopicProjection::from(&TopicDetails::try_from(GetTopicResponse::decode_from(
+        &bytes,
+    )?)?);
+    ensure_no_secrets(case, &bytes, &stored, &expected.options)?;
+    Ok(TopicResponseVector {
+        case: case.to_owned(),
+        response_hex: hex::encode(&bytes),
+        expected,
+    })
+}
+
+fn plain_topic_response() -> GeneratorResult<TopicResponseVector> {
     let mut stored = ResourceOptions::from([
         (
             HeaderKey::from(OptionKey::CompressionAlgorithm),
@@ -833,7 +1023,7 @@ fn topic_response_vectors() -> GeneratorResult<Vec<TopicResponseVector>> {
         .filter(|descriptor| descriptor.storage == OptionStorage::Map)
     {
         if let Some(default) = descriptor.default_value()? {
-            stored
+            let _: &mut OptionValue = stored
                 .entry(HeaderKey::from(descriptor.key))
                 .or_insert_with(|| OptionValue::derived(default));
         }
@@ -841,7 +1031,7 @@ fn topic_response_vectors() -> GeneratorResult<Vec<TopicResponseVector>> {
     let (options, derived_options) =
         resource_options_to_wire_split(&public_options(OptionsScope::Topic, &stored)?)?;
     let bytes = GetTopicResponse {
-        topic: TopicHeader {
+        topic: TopicResponse {
             id: 4,
             created_at: CREATED_AT_MICROS,
             partitions_count: 0,
@@ -863,11 +1053,11 @@ fn topic_response_vectors() -> GeneratorResult<Vec<TopicResponseVector>> {
         &stored,
         &expected.options,
     )?;
-    Ok(vec![TopicResponseVector {
+    Ok(TopicResponseVector {
         case: "topic_explicit_and_derived".to_owned(),
         response_hex: hex::encode(&bytes),
         expected,
-    }])
+    })
 }
 
 fn user_response_vectors() -> GeneratorResult<Vec<UserResponseVector>> {

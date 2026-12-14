@@ -18,10 +18,14 @@
 use crate::Consumer;
 use serde::{Deserialize, Serialize};
 
+/// The HTTP query of a consumer offset read. The path names the stream and
+/// the topic.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GetConsumerOffset {
+    /// The consumer whose offset to read.
     #[serde(flatten)]
     pub consumer: Consumer,
+    /// The partition of the offset, partition 0 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<u32>,
 }

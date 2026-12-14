@@ -43,20 +43,25 @@ impl Hash for PartitioningKind {
 
 impl PartitioningKind {
     /// Get the code of the partitioning kind.
-    pub fn as_code(&self) -> u8 {
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            PartitioningKind::Balanced => 1,
-            PartitioningKind::PartitionId => 2,
-            PartitioningKind::MessagesKey => 3,
+            Self::Balanced => 1,
+            Self::PartitionId => 2,
+            Self::MessagesKey => 3,
         }
     }
 
     /// Get the partitioning kind from the provided code.
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] for a code outside 1 to 3.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(PartitioningKind::Balanced),
-            2 => Ok(PartitioningKind::PartitionId),
-            3 => Ok(PartitioningKind::MessagesKey),
+            1 => Ok(Self::Balanced),
+            2 => Ok(Self::PartitionId),
+            3 => Ok(Self::MessagesKey),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -65,9 +70,9 @@ impl PartitioningKind {
 impl Display for PartitioningKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PartitioningKind::Balanced => write!(f, "balanced"),
-            PartitioningKind::PartitionId => write!(f, "partition_id"),
-            PartitioningKind::MessagesKey => write!(f, "messages_key"),
+            Self::Balanced => write!(f, "balanced"),
+            Self::PartitionId => write!(f, "partition_id"),
+            Self::MessagesKey => write!(f, "messages_key"),
         }
     }
 }

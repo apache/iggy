@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::namespace::PrimaryLookup;
 use crate::reply_frame::current_metadata_commit;
 use crate::shell::{ShellBus, ShellShard};
 use consensus::MetadataHandle;
@@ -33,7 +34,6 @@ use std::time::Duration;
 
 const SEGMENT_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn resolve<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -62,7 +62,11 @@ where
             .and_then(Result::ok)
             .ok_or(IggyError::TransientNotAccepted)?;
     };
-    let nonce = shard.next_forward_nonce(consensus.replica());
+    let nonce = shard.next_forward_nonce(consensus.node_id());
+    #[expect(
+        clippy::expect_used,
+        reason = "`HEADER_SIZE` is the 256 bytes of a consensus header"
+    )]
     let query = SegmentDeleteHeader {
         checksum: 0,
         checksum_body: 0,
@@ -71,8 +75,9 @@ where
         view: consensus.view(),
         release: 0,
         command: Command::SegmentDelete,
-        replica: consensus.replica(),
-        reserved_frame: [0; 66],
+        replica: consensus.node_id(),
+        reserved_frame: [0; 58],
+        configuration_epoch: consensus.configuration_epoch(),
         nonce,
         namespace: namespace.inner(),
         created_revision,
@@ -84,7 +89,7 @@ where
     };
     let result = shard::bus_timeout(&shard.bus, SEGMENT_DELETE_TIMEOUT, async {
         let Some(PartitionReadReply::Primary { primary, .. }) =
-            crate::namespace::partition_primary(shard, namespace).await
+            crate::namespace::partition_primary(shard, namespace, PrimaryLookup::Hold).await
         else {
             return Err(IggyError::TransientNotAccepted);
         };
@@ -114,7 +119,6 @@ where
     result.ok_or(IggyError::TransientNotAccepted)?
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn answer<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     query: SegmentDeleteHeader,
@@ -129,7 +133,7 @@ pub(super) async fn answer<B, MJ, S, SB>(
         return;
     };
     let mut reply = query;
-    reply.replica = consensus.replica();
+    reply.replica = consensus.node_id();
     match shard::bus_timeout(
         &shard.bus,
         SEGMENT_DELETE_TIMEOUT,
@@ -143,13 +147,15 @@ pub(super) async fn answer<B, MJ, S, SB>(
         }
         _ => reply.kind = SegmentDeleteKind::Retry,
     }
-    let _ = shard
+    // The asker stops waiting after `SEGMENT_DELETE_TIMEOUT` and refuses with a
+    // transient error, so a lost answer costs only its retry.
+    let _: Option<()> = shard
         .bus
         .send_to_replica(query.replica, message(reply).into_generic().into_frozen())
-        .await;
+        .await
+        .ok();
 }
 
-#[allow(clippy::future_not_send)]
 async fn resolve_local<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     query: &SegmentDeleteHeader,

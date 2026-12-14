@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import { deserializeError } from '../error.utils.js';
+import { isUtf8 } from 'node:buffer';
+import { DeserializeError, deserializeError } from '../error.utils.js';
 
 import {
   type ClusterNodeRoleKey,
@@ -161,4 +162,79 @@ export const deserializeMetadata = (b: Buffer, pos = 0): ClusterMetadata => {
     name,
     nodes
   }
+};
+
+/**
+ * What tells one cluster apart from every other one, as any of its nodes
+ * reports it. A caller that was given an address checks this answer before it
+ * trusts the cluster behind the address.
+ */
+export type ClusterIdentity = {
+  /** `cluster.name` of the answering node. */
+  name: string,
+  /** `geo.origin` of the answering node, `null` when it sets none. */
+  geoOrigin: string | null,
+  /**
+   * The id of the cluster's metadata change log, a u128 that two clusters with
+   * the same names cannot share. `null` until the first metadata operation of
+   * the cluster committed. `formatClusterUid` gives its text form.
+   */
+  clusterUid: bigint | null,
+};
+
+const CLUSTER_UID_SIZE = 16;
+const U128_MAX = (1n << 128n) - 1n;
+
+/**
+ * The text form of a cluster uid: 32 lowercase hex characters, as the server
+ * prints it and as `GET /cluster/identity` returns it.
+ */
+export const formatClusterUid = (clusterUid: bigint): string => {
+  if (clusterUid < 0n || clusterUid > U128_MAX)
+    throw new RangeError('A cluster uid should be between 0 and 2^128 - 1');
+  return clusterUid.toString(16).padStart(2 * CLUSTER_UID_SIZE, '0');
+};
+
+const readIdentityText = (b: Buffer, pos: number, field: string) => {
+  if (b.length - pos < 4)
+    deserializeError('cluster identity', pos, b.length, 4, { field });
+
+  const length = b.readUInt32LE(pos);
+  if (b.length - pos - 4 < length)
+    deserializeError('cluster identity', pos, b.length, 4 + length, { field, length });
+
+  const bytes = b.subarray(pos + 4, pos + 4 + length);
+  if (!isUtf8(bytes))
+    throw new DeserializeError(`cannot deserialize cluster identity: ${field} is not UTF-8`);
+
+  return { text: bytes.toString(), end: pos + 4 + length };
+};
+
+/**
+ * Layout: `[name_len:u32_le][name][geo_origin_len:u32_le][geo_origin]`
+ * `[has_cluster_uid:u8][cluster_uid:u128_le]`. The uid is on the wire in both
+ * cases, zero when the marker is 0.
+ */
+export const deserializeIdentity = (b: Buffer, pos = 0): ClusterIdentity => {
+  const name = readIdentityText(b, pos, 'name');
+  const geoOrigin = readIdentityText(b, name.end, 'geo_origin');
+  pos = geoOrigin.end;
+
+  if (b.length - pos < 1 + CLUSTER_UID_SIZE)
+    deserializeError(
+      'cluster identity', pos, b.length, 1 + CLUSTER_UID_SIZE, { name: name.text, geoOrigin: geoOrigin.text }
+    );
+
+  const hasClusterUid = b.readUInt8(pos);
+  if (hasClusterUid > 1)
+    throw new DeserializeError(
+      `cannot deserialize cluster identity: has_cluster_uid must be 0 or 1, got ${hasClusterUid}`
+    );
+  const clusterUid = b.readBigUInt64LE(pos + 1) | (b.readBigUInt64LE(pos + 9) << 64n);
+
+  return {
+    name: name.text,
+    geoOrigin: geoOrigin.text === '' ? null : geoOrigin.text,
+    clusterUid: hasClusterUid === 1 ? clusterUid : null
+  };
 };

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! What a poll holds on the shard that owns its partition: the identity of
+//! the message history it reads, and the guards of auto-commit capacity.
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +44,11 @@ impl Default for PollHistoryId {
 }
 
 impl PollHistoryId {
+    #[expect(
+        clippy::expect_used,
+        reason = "the counter gains one per history and never wraps, so a pending read \
+                  cannot match a later history; a u64 does not run out in practice"
+    )]
     fn allocate(counter: &AtomicU64) -> Self {
         // The counter provides uniqueness, not publication of partition state.
         let id = counter
@@ -78,7 +86,7 @@ impl AutoCommitReservationToken {
     /// Reuse the token for concurrent reservations of the same key. Construction
     /// neither checks the configured limit nor occupies capacity.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         kind: ConsumerKind,
         consumer_id: u32,
         reclaim_epoch: Rc<Cell<u64>>,
@@ -110,7 +118,7 @@ impl AutoCommitReservationToken {
 
     /// Count outstanding guards, excluding cached handles to this token.
     #[must_use]
-    pub fn active_count(&self) -> usize {
+    pub const fn active_count(&self) -> usize {
         self.active.get()
     }
 
@@ -122,6 +130,7 @@ impl AutoCommitReservationToken {
 }
 
 /// Guard for provisional capacity while a request waits or enters replication.
+///
 /// Dropping the last guard releases the key's provisional occupancy and enables
 /// reclamation retries. Durable membership and pending prepare reservations
 /// for the same key remain unchanged.
@@ -135,11 +144,13 @@ pub struct AutoCommitReservation {
 }
 
 impl AutoCommitReservation {
+    /// The consumer kind of the key this guard holds.
     #[must_use]
     pub fn kind(&self) -> ConsumerKind {
         self.token.kind
     }
 
+    /// The consumer or consumer group id of the key this guard holds.
     #[must_use]
     pub fn consumer_id(&self) -> u32 {
         self.token.consumer_id
@@ -162,6 +173,10 @@ impl Drop for AutoCommitReservation {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::collections::HashSet;
     use std::panic::catch_unwind;

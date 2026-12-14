@@ -34,6 +34,7 @@ use prometheus_client::metrics::counter::{ConstCounter, Counter};
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::registry::Registry;
 use server_common::{DISK_USAGE, DiskUsage};
+use shard::metrics::{LongTermLag, ShardMetrics};
 use tracing::error;
 
 /// Exports the process-wide clamped-rollup count as a counter series, read at
@@ -77,6 +78,63 @@ impl Collector for StatsRollupUnderflows {
         )?;
         counter.encode(metric_encoder)
     }
+}
+
+/// Exports the node's free-space reserve, read at encode time. Absent when
+/// the reserve is 0. It describes the host's volume, so it lives in the stats
+/// registry next to [`DiskUsageMetrics`].
+#[derive(Debug)]
+struct DataDiskFreeSpace;
+
+impl Collector for DataDiskFreeSpace {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let Some(reserve) = crate::sysinfo_probe::free_space_reserve() else {
+            return Ok(());
+        };
+        encode_free_space(&mut encoder, &reserve)
+    }
+}
+
+fn encode_free_space(
+    encoder: &mut DescriptorEncoder,
+    reserve: &partitions::FreeSpaceReserve,
+) -> Result<(), std::fmt::Error> {
+    // One read, so the gauges agree with each other and with the sample.
+    let free_bytes = reserve.free_bytes();
+    // Before the first sample and while the disk reports no size, the free
+    // bytes are unknown, not `u64::MAX`.
+    if free_bytes != u64::MAX {
+        let gauge = ConstGauge::new(free_bytes);
+        gauge.encode(encoder.encode_descriptor(
+            "data_disk_free_bytes",
+            "estimated free space on the disk of the data directory in bytes: the last sample minus what Iggy wrote since and what it accepted and has not written yet",
+            None,
+            gauge.metric_type(),
+        )?)?;
+    }
+    let gauges = [
+        (
+            "data_disk_free_space_reserve_bytes",
+            "free space the node keeps on the disk of the data directory in bytes",
+            reserve.reserve_bytes(),
+        ),
+        (
+            "data_disk_below_free_space_reserve",
+            "1 while the data disk is below its reserve and the node refuses new messages, else 0",
+            u64::from(free_bytes < reserve.reserve_bytes()),
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let gauge = ConstGauge::new(value);
+        gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+    }
+    let refused = ConstCounter::new(reserve.refused_requests());
+    refused.encode(encoder.encode_descriptor(
+        "messages_refused_for_free_space",
+        "total count of message requests refused while the data disk was below its reserve",
+        None,
+        refused.metric_type(),
+    )?)
 }
 
 /// One topic's usage as the scrape handler sampled it from the streams STM.
@@ -159,6 +217,79 @@ fn encode_topic_gauge(
     Ok(())
 }
 
+/// What one partition has yet to rewrite into long-term segments, as the
+/// scrape handler named it from the streams STM.
+#[derive(Debug)]
+pub(in crate::http) struct LongTermLagSample {
+    pub(in crate::http) stream: Arc<str>,
+    pub(in crate::http) topic: Arc<str>,
+    pub(in crate::http) partition: usize,
+    pub(in crate::http) messages: u64,
+    /// `None` until the partition counted them, so the series is absent
+    /// rather than 0.
+    pub(in crate::http) bytes: Option<u64>,
+}
+
+/// Per-partition `{stream, topic, partition}` series of the partitions that
+/// place their batches and that this node leads, replaced wholesale on every
+/// scrape like [`TopicUsage`].
+#[derive(Debug, Clone, Default)]
+pub(in crate::http) struct LongTermLags {
+    samples: Arc<Mutex<Vec<LongTermLagSample>>>,
+}
+
+impl LongTermLags {
+    pub(in crate::http) fn replace(&self, samples: Vec<LongTermLagSample>) {
+        *self.samples.lock().unwrap_or_else(PoisonError::into_inner) = samples;
+    }
+}
+
+impl Collector for LongTermLags {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let samples = mem::take(&mut *self.samples.lock().unwrap_or_else(PoisonError::into_inner));
+        encode_long_term_lag_gauge(
+            &mut encoder,
+            "topic_partition_long_term_lag_messages",
+            "messages the partition committed that no long-term segment holds yet",
+            &samples,
+            |sample| Some(sample.messages),
+        )?;
+        encode_long_term_lag_gauge(
+            &mut encoder,
+            "topic_partition_long_term_lag_bytes",
+            concat!(
+                "bytes of the messages the partition committed that no long-term segment ",
+                "holds yet, absent until the partition counted them",
+            ),
+            &samples,
+            |sample| sample.bytes,
+        )
+    }
+}
+
+fn encode_long_term_lag_gauge(
+    encoder: &mut DescriptorEncoder,
+    name: &str,
+    help: &str,
+    samples: &[LongTermLagSample],
+    value: impl Fn(&LongTermLagSample) -> Option<u64>,
+) -> Result<(), std::fmt::Error> {
+    let mut metric_encoder = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+    for sample in samples {
+        let Some(value) = value(sample) else {
+            continue;
+        };
+        let partition = sample.partition.to_string();
+        let labels = [
+            ("stream", &*sample.stream),
+            ("topic", &*sample.topic),
+            ("partition", partition.as_str()),
+        ];
+        ConstGauge::new(value).encode(metric_encoder.encode_family(&labels)?)?;
+    }
+    Ok(())
+}
+
 /// Exports the disk usage of the volume holding the data directory, read at
 /// encode time like [`StatsRollupUnderflows`].
 ///
@@ -214,10 +345,11 @@ impl Collector for DiskUsageMetrics {
 /// The legacy server's metric set, registered under the same names and help
 /// texts so existing dashboards and alerts keep working unchanged.
 ///
-/// Unlike the legacy server, the entity gauges are not counted at mutation
-/// sites: the scrape handler (`http::handlers::get_metrics`) samples the live
-/// state on every scrape, so a gauge can never drift from the state it
-/// describes.
+/// The scrape handler (`http::handlers::get_metrics`) sets the entity gauges
+/// on every scrape, from the counts the metadata applies keep and from the
+/// node stats, so they walk no stream. Only the per-topic series walk every
+/// topic, and `[http.metrics] topic_gauges = false` turns them off, together
+/// with the per-partition series of [`LongTermLags`].
 pub(in crate::http) struct HttpMetrics {
     registry: Registry,
     /// The per-topic and disk series. They name every stream and topic and
@@ -233,6 +365,9 @@ pub(in crate::http) struct HttpMetrics {
     pub(in crate::http) users: Gauge,
     pub(in crate::http) clients: Gauge,
     pub(in crate::http) topic_usage: TopicUsage,
+    pub(in crate::http) long_term_lags: LongTermLags,
+    /// Where each shard leaves the lags its tick found.
+    shard_metrics: Vec<ShardMetrics>,
     /// Partition primary lookups on the owning shard for HTTP partition requests.
     pub(in crate::http) partition_primary_probes: Counter,
     /// Attempts to relay an HTTP partition request to another node.
@@ -245,7 +380,7 @@ pub(in crate::http) struct HttpMetrics {
 }
 
 impl HttpMetrics {
-    pub(in crate::http) fn init(shard_metrics_all: &[shard::metrics::ShardMetrics]) -> Self {
+    pub(in crate::http) fn init(shard_metrics_all: &[ShardMetrics]) -> Self {
         let mut registry = Registry::default();
         let http_requests = Counter::default();
         let streams = Gauge::default();
@@ -300,8 +435,11 @@ impl HttpMetrics {
         // process-wide static the scrape reads directly.
         registry.register_collector(Box::new(StatsRollupUnderflows));
         let mut stats_registry = Registry::default();
+        stats_registry.register_collector(Box::new(DataDiskFreeSpace));
         let topic_usage = TopicUsage::default();
         stats_registry.register_collector(Box::new(topic_usage.clone()));
+        let long_term_lags = LongTermLags::default();
+        stats_registry.register_collector(Box::new(long_term_lags.clone()));
         stats_registry.register_collector(Box::new(DiskUsageMetrics(&DISK_USAGE)));
         // Every shard's drop / reconcile / partition counters, one
         // `shard`-labelled sub-registry per shard so series stay per-shard
@@ -328,12 +466,23 @@ impl HttpMetrics {
             users,
             clients,
             topic_usage,
+            long_term_lags,
+            shard_metrics: shard_metrics_all.to_vec(),
             partition_primary_probes,
             partition_relays,
             metadata_floor_reads,
             session_registers,
             last_output_len: AtomicUsize::new(0),
         }
+    }
+
+    /// The lags the shards of this node found at their last ticks.
+    pub(in crate::http) fn shard_long_term_lags(&self) -> Vec<LongTermLag> {
+        let mut lags = Vec::new();
+        for shard_metrics in &self.shard_metrics {
+            lags.extend(shard_metrics.long_term_lags());
+        }
+        lags
     }
 
     /// Handle for the router's request-counting layer. The counter is
@@ -373,7 +522,7 @@ impl HttpMetrics {
 /// # Errors
 ///
 /// Returns [`IggyError::InvalidConfiguration`] when metrics are enabled and
-/// the endpoint does not start with `/`.
+/// the endpoint lacks a leading `/` or conflicts with a public probe.
 pub(in crate::http) fn validated_endpoint(
     config: &HttpMetricsConfig,
 ) -> Result<Option<String>, IggyError> {
@@ -387,6 +536,16 @@ pub(in crate::http) fn validated_endpoint(
         );
         return Err(IggyError::InvalidConfiguration);
     }
+    if matches!(
+        config.endpoint.as_str(),
+        super::PING_PATH | super::READY_PATH
+    ) {
+        error!(
+            endpoint = %config.endpoint,
+            "invalid http.metrics.endpoint: the path is reserved for a health probe"
+        );
+        return Err(IggyError::InvalidConfiguration);
+    }
     Ok(Some(config.endpoint.clone()))
 }
 
@@ -397,12 +556,131 @@ pub(in crate::http) fn gauge_value(count: u64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
+    use partitions::DiskSample;
     use prometheus_client::encoding::text::encode;
     use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Measures a 102 MiB data disk as the sampler does: the sample goes with
+    /// the settled bytes of its re-base.
+    fn observe_disk(reserve: &partitions::FreeSpaceReserve, usage: &DiskUsage, free: u64) {
+        let (sample, settled_bytes) = usage
+            .rebase(|| {
+                let sample = DiskSample {
+                    total: 102 * MIB,
+                    free,
+                };
+                Some((sample, 102 * MIB - free))
+            })
+            .unwrap();
+        reserve.observe(sample, settled_bytes);
+    }
+
+    #[derive(Debug)]
+    struct SampledFreeSpace(Arc<partitions::FreeSpaceReserve>);
+
+    impl Collector for SampledFreeSpace {
+        fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+            encode_free_space(&mut encoder, &self.0)
+        }
+    }
+
+    #[test]
+    fn given_a_short_data_disk_when_scraping_should_export_the_reserve_and_the_refusals() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
+        observe_disk(&reserve, &USAGE, 2 * MIB);
+        // Written since the sample, so the scrape shows it before the next one.
+        drop(USAGE.charge(MIB + 1));
+        assert!(!reserve.admit(0));
+        reserve.count_refusal();
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(SampledFreeSpace(Arc::clone(&reserve))));
+
+        let mut short = String::new();
+        encode(&mut short, &registry).unwrap();
+        observe_disk(&reserve, &USAGE, 4 * MIB);
+        let mut recovered = String::new();
+        encode(&mut recovered, &registry).unwrap();
+
+        for line in [
+            format!("data_disk_free_bytes {}", MIB - 1),
+            format!("data_disk_free_space_reserve_bytes {MIB}"),
+            "data_disk_below_free_space_reserve 1".to_owned(),
+            "messages_refused_for_free_space_total 1".to_owned(),
+        ] {
+            assert!(short.lines().any(|found| found == line), "{line}\n{short}");
+        }
+        for line in [
+            format!("data_disk_free_bytes {}", 4 * MIB),
+            "data_disk_below_free_space_reserve 0".to_owned(),
+            "messages_refused_for_free_space_total 1".to_owned(),
+        ] {
+            assert!(
+                recovered.lines().any(|found| found == line),
+                "{line}\n{recovered}"
+            );
+        }
+    }
+
+    fn scrape(registry: &Registry) -> String {
+        let mut exposition = String::new();
+        encode(&mut exposition, registry).unwrap();
+        exposition
+    }
+
+    /// A remount with size=0 lifts the size of a tmpfs under a running server.
+    #[test]
+    fn given_a_short_data_disk_when_it_loses_its_size_should_drop_only_the_free_bytes() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(SampledFreeSpace(Arc::clone(&reserve))));
+        let unsampled = scrape(&registry);
+        observe_disk(&reserve, &USAGE, MIB - 1);
+        assert!(!reserve.admit(0));
+        reserve.count_refusal();
+        let short = scrape(&registry);
+
+        let (no_size, settled_bytes) = USAGE
+            .rebase(|| Some((DiskSample { total: 0, free: 0 }, 0)))
+            .unwrap();
+        reserve.observe(no_size, settled_bytes);
+        let sizeless = scrape(&registry);
+
+        assert!(reserve.admit(1));
+        assert!(
+            short
+                .lines()
+                .any(|line| line == "data_disk_below_free_space_reserve 1"),
+            "{short}"
+        );
+        for exposition in [&unsampled, &sizeless] {
+            assert!(!exposition.contains("data_disk_free_bytes"), "{exposition}");
+            assert!(
+                exposition
+                    .lines()
+                    .any(|line| line == "data_disk_below_free_space_reserve 0"),
+                "{exposition}"
+            );
+        }
+        for line in [
+            format!("data_disk_free_space_reserve_bytes {MIB}"),
+            "messages_refused_for_free_space_total 1".to_owned(),
+        ] {
+            assert!(
+                sizeless.lines().any(|found| found == line),
+                "{line}\n{sizeless}"
+            );
+        }
+    }
 
     #[test]
     fn shard_metrics_land_in_the_exposition_under_a_shard_label() {
@@ -435,6 +713,7 @@ mod tests {
         HttpMetricsConfig {
             enabled,
             endpoint: endpoint.to_owned(),
+            topic_gauges: true,
         }
     }
 
@@ -651,6 +930,69 @@ mod tests {
         );
     }
 
+    fn lag_sample(partition: usize, messages: u64, bytes: Option<u64>) -> LongTermLagSample {
+        LongTermLagSample {
+            stream: Arc::from("orders"),
+            topic: Arc::from("eu"),
+            partition,
+            messages,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn given_long_term_lag_samples_when_encoding_should_label_each_series_by_its_partition() {
+        let metrics = HttpMetrics::init(&[]);
+        let samples = || vec![lag_sample(0, 7, Some(4096)), lag_sample(3, 0, None)];
+        metrics.long_term_lags.replace(samples());
+        let output = metrics.formatted_output(true);
+        for line in [
+            "# TYPE topic_partition_long_term_lag_messages gauge",
+            "# TYPE topic_partition_long_term_lag_bytes gauge",
+            r#"topic_partition_long_term_lag_messages{stream="orders",topic="eu",partition="0"} 7"#,
+            r#"topic_partition_long_term_lag_messages{stream="orders",topic="eu",partition="3"} 0"#,
+            r#"topic_partition_long_term_lag_bytes{stream="orders",topic="eu",partition="0"} 4096"#,
+        ] {
+            assert!(
+                output.contains(&format!("\n{line}\n")),
+                "expected `{line}` in exposition:\n{output}"
+            );
+        }
+        assert!(
+            !output.contains(r#"lag_bytes{stream="orders",topic="eu",partition="3"}"#),
+            "a backlog that is not counted yet must not export bytes:\n{output}"
+        );
+        assert!(
+            !metrics.formatted_output(true).contains(r#"partition="0""#),
+            "a scrape that was handed no samples exports none"
+        );
+
+        metrics.long_term_lags.replace(samples());
+        assert!(
+            !metrics
+                .formatted_output(false)
+                .contains("topic_partition_long_term_lag"),
+            "the series name streams and topics, as the per-topic ones do"
+        );
+    }
+
+    #[test]
+    fn given_the_lags_of_two_shards_when_gathering_them_should_return_each_once() {
+        let lag = |partition, messages| LongTermLag {
+            namespace: server_common::sharding::IggyNamespace::new(1, 2, partition),
+            messages,
+            bytes: None,
+        };
+        let shards = [ShardMetrics::for_shard(), ShardMetrics::for_shard()];
+        shards[0].set_long_term_lags(vec![lag(0, 5)]);
+        shards[1].set_long_term_lags(vec![lag(1, 9)]);
+        let metrics = HttpMetrics::init(&shards);
+
+        assert_eq!(metrics.shard_long_term_lags(), [lag(0, 5), lag(1, 9)]);
+        shards[1].set_long_term_lags(Vec::new());
+        assert_eq!(metrics.shard_long_term_lags(), [lag(0, 5)]);
+    }
+
     #[test]
     fn given_replaced_snapshot_when_encoding_should_drop_topics_no_longer_present() {
         let metrics = HttpMetrics::init(&[]);
@@ -694,6 +1036,16 @@ mod tests {
             output.contains(r#"topic_messages{stream="a\"b",topic="c\\d\ne"} 20"#),
             "label values must be escaped:\n{output}"
         );
+    }
+
+    #[test]
+    fn validated_endpoint_rejects_probe_paths() {
+        for path in ["/ready", "/ping"] {
+            assert!(matches!(
+                validated_endpoint(&metrics_config(true, path)),
+                Err(IggyError::InvalidConfiguration)
+            ));
+        }
     }
 
     #[test]

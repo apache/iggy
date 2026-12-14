@@ -19,5 +19,6 @@ use crate::IggyByteSize;
 
 /// Trait for types that return their size in bytes.
 pub trait Sizeable {
+    /// The size of the value in bytes.
     fn get_size_bytes(&self) -> IggyByteSize;
 }

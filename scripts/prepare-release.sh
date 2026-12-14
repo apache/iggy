@@ -58,14 +58,13 @@ RELEASE_PATHS=(
   "docker-compose.yml"
   "justfile"
   "rust-toolchain.toml"
-  "bdd"
+  "conformance"
   "core"
   "examples"
   "foreign"
   "gateways"
   "helm"
   "scripts"
-  "web"
 )
 
 # PHP package archives exclude tests, but source releases need them.

@@ -19,7 +19,7 @@ import type { CommandResponse } from '../../client/client.type.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
-import { deserializeConsumerGroup, type ConsumerGroup } from './group.utils.js';
+import { deserializeConsumerGroupDetails, type ConsumerGroupDetails } from './group.utils.js';
 
 /**
  * Parameters for the create consumer group command.
@@ -59,7 +59,7 @@ export const CREATE_GROUP = {
   },
 
   deserialize: (r: CommandResponse) => {
-    return deserializeConsumerGroup(r.data).data;
+    return deserializeConsumerGroupDetails(r.data).data;
   }
 };
 
@@ -67,4 +67,4 @@ export const CREATE_GROUP = {
 /**
  * Executable create consumer group command function.
  */
-export const createGroup = wrapCommand<CreateGroup, ConsumerGroup>(CREATE_GROUP);
+export const createGroup = wrapCommand<CreateGroup, ConsumerGroupDetails>(CREATE_GROUP);

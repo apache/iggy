@@ -22,11 +22,15 @@ use std::ops::Deref;
 pub struct ShardId(u16);
 
 impl ShardId {
-    pub fn new(id: u16) -> Self {
+    /// Wraps the index of a shard thread.
+    #[must_use]
+    pub const fn new(id: u16) -> Self {
         Self(id)
     }
 
-    pub fn id(&self) -> u16 {
+    /// The index of the shard thread.
+    #[must_use]
+    pub const fn id(&self) -> u16 {
         self.0
     }
 }

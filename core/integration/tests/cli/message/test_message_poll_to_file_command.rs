@@ -41,7 +41,10 @@ pub(super) struct TestMessagePollToFileCmd<'a> {
 }
 
 impl<'a> TestMessagePollToFileCmd<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
     pub(super) fn new(
         stream_name: &str,
         topic_name: &str,
@@ -70,9 +73,7 @@ impl<'a> TestMessagePollToFileCmd<'a> {
     fn to_args(&self) -> Vec<String> {
         let mut command = match self.strategy.kind {
             PollingKind::Offset => vec!["--offset".into(), format!("{}", self.strategy.value)],
-            PollingKind::Timestamp => {
-                todo!("Timestamp based message polling is not supported yet")
-            }
+            PollingKind::Timestamp => vec!["--timestamp".into(), self.strategy.value.to_string()],
             PollingKind::First => vec!["--first".into()],
             PollingKind::Next => vec!["--next".into()],
             PollingKind::Last => vec!["--last".into()],
@@ -87,14 +88,14 @@ impl<'a> TestMessagePollToFileCmd<'a> {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -168,21 +169,17 @@ impl IggyCmdTestCase for TestMessagePollToFileCmd<'_> {
             _ => format!("Polled {} messages", self.message_count),
         };
 
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let message_prefix = format!(
-            "Executing poll messages from topic ID: {} and stream with ID: {}\nPolled messages from topic with ID: {} and stream with ID: {} (from partition with ID: 0)\n{polled_status}",
-            topic_id, stream_id, topic_id, stream_id
+            "Executing poll messages from topic ID: {topic_id} and stream with ID: {stream_id}\nPolled messages from topic with ID: {topic_id} and stream with ID: {stream_id} (from partition with ID: 0)\n{polled_status}"
         );
         let message_file = format!("Storing messages to {} binary file", self.output_file);
         let message_count = format!(

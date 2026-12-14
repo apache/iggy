@@ -15,12 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The message bus of one simulated replica.
+//!
+//! [`SimOutbox`] implements `MessageBus` in memory: a send stages an
+//! `Envelope`, and the simulator drains the outboxes into the
+//! [`Network`](crate::network::Network), which delivers each message at a
+//! later step. No message touches a socket.
+
 use crate::deps::SimClock;
 use crate::executor::{PendingSpawns, TimerHandle};
 use clock::Clock;
 #[cfg(test)]
 use futures::channel::oneshot;
-use iggy_binary_protocol::GenericHeader;
+use iggy_binary_protocol::{
+    Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, GenericHeader,
+};
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::ClientConnMeta;
@@ -34,7 +43,8 @@ use server_common::{
     MESSAGE_ALIGN, Message,
     iobuf::{Frozen, Owned},
 };
-use std::cell::RefCell;
+use shard::commit_batch;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
@@ -50,19 +60,70 @@ fn frozen_to_message(frozen: &Frozen<MESSAGE_ALIGN>) -> Message<GenericHeader> {
         .expect("simulator bus must receive a valid generic message")
 }
 
-/// Message envelope for tracking sender/recipient
+/// The frames that go on the simulated wire for `message`. A `Commit` or a
+/// `CommitReply` batch becomes one frame per entry, so the network drops,
+/// delays and reorders each entry alone. Each other frame stays as it is.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only a `Commit` or a `CommitReply` batch splits, and every other of the 37 commands \
+              of `Command` stays one frame"
+)]
+fn split_commit_batch(message: Message<GenericHeader>) -> Vec<Message<GenericHeader>> {
+    let header = *message.header();
+    let parts = match header.command {
+        Command::Commit => message
+            .try_as_typed::<CommitHeader>()
+            .ok()
+            .and_then(|batch| {
+                let entries: Vec<CommitEntry> =
+                    commit_batch::verified_entries(batch, batch.header().checksum_body)?;
+                entries
+                    .iter()
+                    .map(|entry| {
+                        commit_batch::encode_commit_batch(header.cluster, header.replica, &[*entry])
+                            .map(Message::into_generic)
+                    })
+                    .collect()
+            }),
+        Command::CommitReply => {
+            message
+                .try_as_typed::<CommitReplyHeader>()
+                .ok()
+                .and_then(|batch| {
+                    let entries: Vec<CommitReplyEntry> =
+                        commit_batch::verified_entries(batch, batch.header().checksum_body)?;
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            commit_batch::encode_commit_reply_batch(
+                                header.cluster,
+                                header.replica,
+                                &[*entry],
+                            )
+                            .map(Message::into_generic)
+                        })
+                        .collect()
+                })
+        }
+        _ => None,
+    };
+    parts.unwrap_or_else(|| vec![message])
+}
+
+/// Message envelope for tracking the recipient
 #[derive(Debug)]
-pub enum EnvelopePayload {
+pub(crate) enum EnvelopePayload {
     Replica(Message<GenericHeader>),
     Client(Message<GenericHeader>),
 }
 
+/// One message that a replica's outbox staged, with its recipient. Exactly
+/// one of `to_replica` and `to_client` is `Some`.
 #[derive(Debug)]
-pub struct Envelope {
-    pub from_replica: Option<u8>,
-    pub to_replica: Option<u8>,
-    pub to_client: Option<u128>,
-    pub payload: EnvelopePayload,
+pub(crate) struct Envelope {
+    pub(crate) to_replica: Option<u8>,
+    pub(crate) to_client: Option<u128>,
+    pub(crate) payload: EnvelopePayload,
 }
 
 /// Per-replica outbox for staging outbound messages.
@@ -71,7 +132,7 @@ pub struct Envelope {
 /// messages here. The simulator's tick loop drains each replica's outbox and
 /// feeds the messages into the [`Network`](crate::network::Network) for simulated delivery.
 pub struct SimOutbox {
-    /// Replica id that owns this outbox. Populated as `from_replica` on every envelope.
+    /// Replica id that owns this outbox.
     self_id: u8,
     shell: bool,
     /// One installation per connected client, so a reply captured for an
@@ -95,6 +156,11 @@ pub struct SimOutbox {
     /// fires it via `notify_client_connection_lost` to drive the real
     /// session-removal + logout path when it models a client disconnect.
     client_lost_fn: RefCell<Option<ClientConnectionLostFn>>,
+    /// The voters this replica durably retired as lost. The outbox outlives a
+    /// restart, as the file a server keeps them in does.
+    retired_nodes: Cell<u32>,
+    /// Replicas whose process is down, so no link to them is up.
+    down_replicas: Cell<u32>,
     #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -118,7 +184,12 @@ impl std::fmt::Debug for SimOutbox {
 
 impl SimOutbox {
     #[must_use]
-    pub fn new(self_id: u8, timer: TimerHandle, spawns: Rc<PendingSpawns>, shell: bool) -> Self {
+    pub(crate) fn new(
+        self_id: u8,
+        timer: TimerHandle,
+        spawns: Rc<PendingSpawns>,
+        shell: bool,
+    ) -> Self {
         Self {
             self_id,
             shell,
@@ -129,6 +200,8 @@ impl SimOutbox {
             spawns,
             client_metas: RefCell::new(HashMap::new()),
             client_lost_fn: RefCell::new(None),
+            retired_nodes: Cell::new(0),
+            down_replicas: Cell::new(0),
             #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
@@ -142,25 +215,40 @@ impl SimOutbox {
         resume
     }
 
+    /// Persist and publish the voters this replica retired as lost.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired_nodes.set(nodes);
+    }
+
+    /// Mark `replica`'s process down or back up.
+    pub fn set_replica_down(&self, replica: u8, down: bool) {
+        let bit = 1u32 << replica;
+        let replicas = self.down_replicas.get();
+        self.down_replicas.set(if down {
+            replicas | bit
+        } else {
+            replicas & !bit
+        });
+    }
+
     /// Drain all staged messages from this outbox.
-    pub fn drain(&self) -> Vec<Envelope> {
+    pub(crate) fn drain(&self) -> Vec<Envelope> {
         self.pending_messages.borrow_mut().drain(..).collect()
     }
 
+    /// Connect `client` to this replica in process, so `send_to_client` reaches
+    /// it. Returns `false` if `client` is already connected.
     pub fn add_client(&mut self, client: u128) -> bool {
         self.clients.insert_in_process(client).is_some()
     }
 
-    pub fn add_replica(&mut self, replica: u8) -> bool {
+    pub(crate) fn add_replica(&self, replica: u8) -> bool {
         self.replicas.borrow_mut().insert(replica)
     }
 
-    pub fn remove_client(&mut self, client: u128) -> bool {
+    #[cfg(test)]
+    pub(crate) fn remove_client(&self, client: u128) -> bool {
         self.clients.remove(client)
-    }
-
-    pub fn remove_replica(&mut self, replica: u8) -> bool {
-        self.replicas.borrow_mut().remove(&replica)
     }
 
     /// Register a connecting client's metadata so dispatch's `client_meta`
@@ -203,7 +291,11 @@ impl SimOutbox {
 // The bus is single-threaded and `!Send` (it holds the `Rc` spawn queue),
 // so its async methods return `!Send` futures. That is correct for the sim
 // and matches the `SimJournal` I/O impls in `deps.rs`.
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the outbox queues a send in memory, and the network delivers it at a later step, so \
+              the sends need no await outside the test hook of `send_to_replica`"
+)]
 impl MessageBus for SimOutbox {
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -217,7 +309,6 @@ impl MessageBus for SimOutbox {
         }
 
         self.pending_messages.borrow_mut().push_back(Envelope {
-            from_replica: Some(self.self_id),
             to_replica: None,
             to_client: Some(client_id),
             payload: EnvelopePayload::Client(frozen_to_message(&data.into().into_contiguous())),
@@ -239,16 +330,18 @@ impl MessageBus for SimOutbox {
         {
             let wait = self.next_replica_send.borrow_mut().take();
             if let Some(wait) = wait {
-                let _ = wait.await;
+                let _: Result<(), oneshot::Canceled> = wait.await;
             }
         }
 
-        self.pending_messages.borrow_mut().push_back(Envelope {
-            from_replica: Some(self.self_id),
-            to_replica: Some(replica),
-            to_client: None,
-            payload: EnvelopePayload::Replica(frozen_to_message(&data)),
-        });
+        let mut pending = self.pending_messages.borrow_mut();
+        for message in split_commit_batch(frozen_to_message(&data)) {
+            pending.push_back(Envelope {
+                to_replica: Some(replica),
+                to_client: None,
+                payload: EnvelopePayload::Replica(message),
+            });
+        }
 
         Ok(())
     }
@@ -279,6 +372,14 @@ impl MessageBus for SimOutbox {
         u64::try_from(Duration::from_nanos(self.timer.now().as_nanos()).as_micros())
             .unwrap_or(u64::MAX)
     }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.down_replicas.get() & 1u32.checked_shl(u32::from(replica)).unwrap_or(0) == 0
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.retired_nodes.get()
+    }
 }
 
 /// Newtype wrapper for shared [`SimOutbox`] that implements [`MessageBus`]
@@ -292,7 +393,6 @@ impl Deref for SharedSimOutbox {
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl MessageBus for SharedSimOutbox {
     fn track_background(&self, handle: message_bus::JoinHandle<()>) {
         self.0.track_background(handle);
@@ -344,6 +444,14 @@ impl MessageBus for SharedSimOutbox {
 
     fn monotonic_micros(&self) -> u64 {
         self.0.monotonic_micros()
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.0.replica_is_up(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.0.retired_nodes()
     }
 }
 
@@ -440,7 +548,6 @@ impl ConnectionInstaller for SharedSimOutbox {
         self.0.clients.instance(client_id)
     }
 
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance(
         &self,
         client_id: u128,
@@ -486,6 +593,7 @@ mod tests {
         let timeout = Duration::from_secs(1);
         let grant = PreparedPrimaryTransfer {
             created_revision: 1,
+            configuration_epoch: 0,
             expected_view: 0,
             target: 1,
             expires_at: start + timeout,

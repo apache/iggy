@@ -54,6 +54,10 @@ impl LowLevelProducerClient {
 }
 
 impl ProducerClient for LowLevelProducerClient {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`setup` sets the client before the first send, and a batch holds at most `messages_per_batch` messages, which is a `u32`"
+    )]
     async fn produce_batch(
         &mut self,
         batch_generator: &mut BenchmarkBatchGenerator,
@@ -65,7 +69,7 @@ impl ProducerClient for LowLevelProducerClient {
         }
 
         let before_send = Instant::now();
-        client
+        let _: SendMessagesResponse = client
             .send_messages(
                 &self.stream_id,
                 &self.topic_id,
@@ -85,6 +89,10 @@ impl ProducerClient for LowLevelProducerClient {
 }
 
 impl BenchmarkInit for LowLevelProducerClient {
+    #[expect(
+        clippy::panic,
+        reason = "every benchmark kind with producers has at least one partition"
+    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let default_partition_id = 0u32;
         let partitions = self.config.partitions;

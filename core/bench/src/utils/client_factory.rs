@@ -20,16 +20,19 @@ use crate::args::transport::BenchmarkTransportCommand;
 use async_trait::async_trait;
 use iggy::http::http_client::HttpClient;
 use iggy::prelude::{
-    Client, ClientWrapper, HttpClientConfig, IggyClient, IggyError, QuicClientConfig, TcpClient,
-    TcpClientConfig, TransportProtocol, UserClient, WebSocketClientConfig,
+    Client, ClientWrapper, HttpClientConfig, IdentityInfo, IggyClient, IggyError, QuicClientConfig,
+    TcpClient, TcpClientConfig, TransportProtocol, UserClient, WebSocketClientConfig,
 };
 use iggy::quic::quic_client::QuicClient;
 use iggy::websocket::websocket_client::WebSocketClient;
 use std::sync::Arc;
+use tracing::error;
 
 #[async_trait]
 pub trait ClientFactory: Sync + Send {
-    async fn create_client(&self) -> ClientWrapper;
+    /// # Errors
+    /// The transport client cannot be built or cannot connect.
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError>;
     fn transport(&self) -> TransportProtocol;
     fn server_addr(&self) -> String;
     fn username(&self) -> &str;
@@ -41,9 +44,9 @@ pub trait ClientFactory: Sync + Send {
     /// consumer-group assignments. The returned client owns that task, so
     /// dropping it aborts both for the rest of the run.
     async fn create_authenticated_client(&self) -> Result<IggyClient, IggyError> {
-        let client = IggyClient::create(self.create_client().await, None, None);
+        let client = IggyClient::create(self.create_client().await?, None, None);
         client.connect().await?;
-        client.login_user(self.username(), self.password()).await?;
+        let _: IdentityInfo = client.login_user(self.username(), self.password()).await?;
         Ok(client)
     }
 }
@@ -57,13 +60,13 @@ pub struct HttpClientFactory {
 
 #[async_trait]
 impl ClientFactory for HttpClientFactory {
-    async fn create_client(&self) -> ClientWrapper {
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
         let config = HttpClientConfig {
             api_url: format!("http://{}", self.server_addr.clone()),
             ..HttpClientConfig::default()
         };
-        let client = HttpClient::create(Arc::new(config)).unwrap();
-        ClientWrapper::Http(client)
+        let client = HttpClient::create(Arc::new(config))?;
+        Ok(ClientWrapper::Http(client))
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -97,7 +100,7 @@ pub struct TcpClientFactory {
 
 #[async_trait]
 impl ClientFactory for TcpClientFactory {
-    async fn create_client(&self) -> ClientWrapper {
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
         let config = TcpClientConfig {
             server_address: self.server_addr.clone(),
             nodelay: self.nodelay,
@@ -107,27 +110,29 @@ impl ClientFactory for TcpClientFactory {
             tls_validate_certificate: self.tls_validate_certificate,
             ..TcpClientConfig::default()
         };
-        let client = TcpClient::create(Arc::new(config)).unwrap_or_else(|e| {
-            panic!(
+        let client = TcpClient::create(Arc::new(config)).inspect_err(|e| {
+            error!(
                 "Failed to create TcpClient, iggy-server has address {}, error: {:?}",
                 self.server_addr, e
-            )
-        });
-        Client::connect(&client).await.unwrap_or_else(|e| {
-            assert!(
-                !self.tls_enabled,
-                "Failed to connect to iggy-server at {} with TLS enabled, error: {:?}\n\
+            );
+        })?;
+        Client::connect(&client).await.inspect_err(|e| {
+            if self.tls_enabled {
+                error!(
+                    "Failed to connect to iggy-server at {} with TLS enabled, error: {:?}\n\
                     Hint: Make sure the server is started with TLS enabled and self-signed certificate:\n\
                     IGGY_TCP_TLS_ENABLED=true IGGY_TCP_TLS_SELF_SIGNED=true\n
                     or start iggy-bench with relevant tcp tls arguments: --tls --tls-domain <domain> --tls-ca-file <ca_file>\n",
-                self.server_addr, e
-            );
-            panic!(
-                "Failed to connect to iggy-server at {}, error: {:?}",
-                self.server_addr, e
-            )
-        });
-        ClientWrapper::Tcp(client)
+                    self.server_addr, e
+                );
+            } else {
+                error!(
+                    "Failed to connect to iggy-server at {}, error: {:?}",
+                    self.server_addr, e
+                );
+            }
+        })?;
+        Ok(ClientWrapper::Tcp(client))
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -156,15 +161,15 @@ pub struct QuicClientFactory {
 
 #[async_trait]
 impl ClientFactory for QuicClientFactory {
-    async fn create_client(&self) -> ClientWrapper {
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
         let config = QuicClientConfig {
             server_address: self.server_addr.clone(),
             max_idle_timeout: 2_000_000,
             ..QuicClientConfig::default()
         };
-        let client = QuicClient::create(Arc::new(config)).unwrap();
-        Client::connect(&client).await.unwrap();
-        ClientWrapper::Quic(client)
+        let client = QuicClient::create(Arc::new(config))?;
+        Client::connect(&client).await?;
+        Ok(ClientWrapper::Quic(client))
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -193,14 +198,14 @@ pub struct WebSocketClientFactory {
 
 #[async_trait]
 impl ClientFactory for WebSocketClientFactory {
-    async fn create_client(&self) -> ClientWrapper {
+    async fn create_client(&self) -> Result<ClientWrapper, IggyError> {
         let config = WebSocketClientConfig {
             server_address: self.server_addr.clone(),
             ..WebSocketClientConfig::default()
         };
-        let client = WebSocketClient::create(Arc::new(config)).unwrap();
-        Client::connect(&client).await.unwrap();
-        ClientWrapper::WebSocket(client)
+        let client = WebSocketClient::create(Arc::new(config))?;
+        Client::connect(&client).await?;
+        Ok(ClientWrapper::WebSocket(client))
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -235,7 +240,7 @@ pub fn create_client_factory(args: &IggyBenchArgs) -> Arc<dyn ClientFactory> {
             if let BenchmarkTransportCommand::Tcp(tcp_args) = transport_command {
                 Arc::new(TcpClientFactory {
                     server_addr: args.server_address().to_owned(),
-                    nodelay: args.nodelay(),
+                    nodelay: tcp_args.nodelay,
                     tls_enabled: tcp_args.tls,
                     tls_domain: tcp_args.tls_domain.clone(),
                     tls_ca_file: tcp_args.tls_ca_file.clone(),

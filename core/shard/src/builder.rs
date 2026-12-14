@@ -18,7 +18,7 @@
 //! One-stop construction for an [`IggyShard`] plus, on shard 0 only, its
 //! associated [`ShardZeroCoordinator`].
 //!
-//! The coordinator owns shard-0's round-robin state for client
+//! The coordinator uses the shared shard counts for client
 //! placement. Replica links go to the owner shard that the link
 //! placement names. Cluster-wide `replica_id -> owning_shard` routing
 //! flows through the cluster-shared [`message_bus::ReplicaOwnerTable`],
@@ -50,6 +50,7 @@ pub struct BuiltShard<B, MJ, S, M, T, SB = PingPongSuperblock>
 where
     B: MessageBus,
 {
+    /// The shard, wired to its coordinator when it is shard 0.
     pub shard: IggyShard<B, MJ, S, M, T, SB>,
 }
 
@@ -73,6 +74,7 @@ where
     shards_table: T,
     partition_consensus: PartitionConsensusConfig<B>,
     coord_config: CoordinatorConfig,
+    skip_shard_zero_for_partitions: bool,
     metrics: ShardMetrics,
 }
 
@@ -87,7 +89,11 @@ where
 {
     /// Create a builder carrying every input needed by both
     /// [`IggyShard::new`] and (for shard 0) `ShardZeroCoordinator::new`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the `server` boot (`boot/recovery.rs`) calls it with each input of a shard, and a \
+                  params struct would change that caller in another crate"
+    )]
     pub fn new(
         identity: ShardIdentity,
         bus: B,
@@ -101,6 +107,7 @@ where
         shards_table: T,
         partition_consensus: PartitionConsensusConfig<B>,
         coord_config: CoordinatorConfig,
+        skip_shard_zero_for_partitions: bool,
         metrics: ShardMetrics,
     ) -> Self {
         Self {
@@ -117,6 +124,7 @@ where
             shards_table,
             partition_consensus,
             coord_config,
+            skip_shard_zero_for_partitions,
             metrics,
         }
     }
@@ -206,9 +214,9 @@ where
         // On shard 0: build the coordinator BEFORE the shard, so the
         // coordinator can be passed to `IggyShard::new` as a ctor arg.
         let coordinator = if is_shard_zero {
-            let coord_senders: Vec<TaggedSender> = self.senders.clone();
+            let coord_senders: Rc<[TaggedSender]> = Rc::from(self.senders.as_slice());
             Some(Rc::new(ShardZeroCoordinator::new(
-                Rc::new(coord_senders),
+                coord_senders,
                 total_shards,
                 self.coord_config.clone(),
                 self.metrics.clone(),
@@ -232,6 +240,7 @@ where
             self.shards_table,
             self.partition_consensus,
             coordinator,
+            self.skip_shard_zero_for_partitions,
             self.metrics,
         )?;
 

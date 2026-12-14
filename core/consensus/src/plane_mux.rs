@@ -20,29 +20,33 @@ use crate::{
 };
 use iggy_common::variadic;
 
+/// The planes of a shard behind one [`Plane`]: a message goes to the first
+/// plane of the list `T` whose [`PlaneIdentity`] claims it, the last one
+/// otherwise.
 #[derive(Debug)]
 pub struct MuxPlane<T> {
     inner: T,
 }
 
 impl<T> MuxPlane<T> {
+    /// Route over the plane list `inner`, built with `variadic!`.
     #[must_use]
     pub const fn new(inner: T) -> Self {
         Self { inner }
     }
 
+    /// The plane list.
     #[must_use]
     pub const fn inner(&self) -> &T {
         &self.inner
     }
 
+    /// The plane list, to change a plane.
     pub const fn inner_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 }
 
-// Consensus runs on single-threaded compio shards; futures are intentionally !Send.
-#[allow(clippy::future_not_send)]
 impl<C, T> Plane<C> for MuxPlane<T>
 where
     C: Consensus,
@@ -67,8 +71,6 @@ where
     }
 }
 
-// Consensus runs on single-threaded compio shards; futures are intentionally !Send.
-#[allow(clippy::future_not_send)]
 impl<C> Plane<C> for ()
 where
     C: Consensus,
@@ -88,15 +90,23 @@ where
     async fn on_ack(&self, _message: AckMessage<C>) {}
 }
 
+/// A plane list whose first plane is the metadata plane.
 pub trait MetadataHandle {
+    /// Type of the metadata plane.
     type Metadata;
+    /// The metadata plane.
     fn metadata(&self) -> &Self::Metadata;
+    /// The metadata plane, to change it.
     fn metadata_mut(&mut self) -> &mut Self::Metadata;
 }
 
+/// A plane list whose second and last plane is the partitions plane.
 pub trait PartitionsHandle {
+    /// Type of the partitions plane.
     type Partitions;
+    /// The partitions plane.
     fn partitions(&self) -> &Self::Partitions;
+    /// The partitions plane, to change it.
     fn partitions_mut(&mut self) -> &mut Self::Partitions;
 }
 
@@ -140,8 +150,6 @@ impl<T: PartitionsHandle> PartitionsHandle for MuxPlane<T> {
     }
 }
 
-// Consensus runs on single-threaded compio shards; futures are intentionally !Send.
-#[allow(clippy::future_not_send)]
 impl<C, Head, Tail> Plane<C> for variadic!(Head, ...Tail)
 where
     C: Consensus,

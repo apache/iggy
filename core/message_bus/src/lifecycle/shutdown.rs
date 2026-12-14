@@ -79,7 +79,7 @@ impl Shutdown {
     /// a shared reference.
     pub fn trigger(&self) {
         if !self.triggered.replace(true) {
-            self.sender.close();
+            let _: bool = self.sender.close();
         }
     }
 
@@ -102,7 +102,6 @@ impl ShutdownToken {
     /// Safe to poll concurrently from many tasks because `async_channel`
     /// receivers resolve to `Err(Closed)` for every waiter once the sender
     /// side closes.
-    #[allow(clippy::future_not_send)]
     pub async fn wait(&self) {
         // `recv()` on a closed channel returns immediately with an error,
         // so this loop exits in one await as soon as the sender side closes.
@@ -119,7 +118,6 @@ impl ShutdownToken {
     ///     tick().await;
     /// }
     /// ```
-    #[allow(clippy::future_not_send)]
     pub async fn sleep_or_shutdown(&self, duration: Duration) -> bool {
         if self.is_triggered() {
             return false;
@@ -175,7 +173,6 @@ impl FusedShutdown {
     /// Resolves the instant either source fires. Bus signal is preferred
     /// when both are simultaneously ready (matches the installer's
     /// shutdown-precedence convention).
-    #[allow(clippy::future_not_send)]
     pub async fn wait(&self) {
         let bus = self.bus.wait().fuse();
         let conn = self.conn.wait().fuse();

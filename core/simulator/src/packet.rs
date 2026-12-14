@@ -65,16 +65,18 @@ pub const BLOCK_ALL: LinkFilter = EnumSet::empty();
 /// Identifies a process (replica or client) in the simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessId {
+    /// A replica, by replica id.
     Replica(u8),
+    /// A client, by client id.
     Client(u128),
 }
 
 /// A packet in flight through the simulated network.
 #[derive(Debug)]
 pub struct Packet {
-    pub from: ProcessId,
-    pub to: ProcessId,
-    pub message: Message<GenericHeader>,
+    pub(crate) from: ProcessId,
+    pub(crate) to: ProcessId,
+    pub(crate) message: Message<GenericHeader>,
     /// Tick at which this packet becomes deliverable.
     pub ready_at: u64,
     /// Send order. With [`PacketSimulatorOptions::ordered`], each link
@@ -266,7 +268,6 @@ struct Link {
     extra_delay: u64,
 }
 
-#[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
@@ -316,8 +317,11 @@ pub enum PartitionMode {
 /// why the strum derives are here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumCount, EnumIter)]
 pub enum PartitionSymmetry {
+    /// A partition cuts the links between its sides in both directions.
     #[default]
     Symmetric,
+    /// A partition cuts one direction only: the replicas of a side drawn at
+    /// random still reach the other side, but the other side cannot reach them.
     Asymmetric,
 }
 
@@ -366,7 +370,7 @@ pub struct PacketSimulator {
 
 /// One past the highest [`Command`] discriminant, sizing [`COMMAND_LABELS`] and
 /// the delivery counters. Raising it is part of adding a command.
-pub const COMMAND_COUNT_MAX: usize = 37;
+pub const COMMAND_COUNT_MAX: usize = 38;
 
 /// Names for each [`Command`] discriminant, so a coverage report reads as
 /// protocol rather than as integers. Indexed by discriminant; the trailing
@@ -409,6 +413,7 @@ pub const COMMAND_LABELS: [&str; COMMAND_COUNT_MAX] = [
     "SegmentDelete",
     "CommitReply",
     "PrepareProgress",
+    "ActivationReadiness",
 ];
 
 const _: () = {
@@ -427,7 +432,6 @@ impl PacketSimulator {
     /// # Panics
     /// Panics if `node_count` is 0, or if delay/probability parameters are invalid.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn new(options: PacketSimulatorOptions) -> Self {
         let node_count = options.node_count as usize;
         let client_count = options.client_count as usize;
@@ -474,8 +478,8 @@ impl PacketSimulator {
 
         // Pre-register all replicas
         let mut process_indices = HashMap::new();
-        for i in 0..node_count {
-            process_indices.insert(ProcessId::Replica(i as u8), i);
+        for replica in 0..options.node_count {
+            process_indices.insert(ProcessId::Replica(replica), usize::from(replica));
         }
 
         // Create link matrix (NxN)
@@ -600,10 +604,13 @@ impl PacketSimulator {
 
     /// Generate an exponentially distributed random value with the given mean.
     /// Uses inverse CDF: -mean * ln(U) where U ~ Uniform(0,1).
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         clippy::cast_sign_loss,
-        clippy::cast_possible_truncation
+        clippy::cast_possible_truncation,
+        reason = "the draw is a float by nature: a mean above 2^53 ticks rounds to the nearest \
+                  float, -mean * ln(u) for u in (0, 1) is never negative, and `as u64` \
+                  saturates a draw above `u64::MAX`"
     )]
     fn random_exponential(prng: &mut Xoshiro256PlusPlus, mean: u64) -> u64 {
         let u: f64 = prng.random::<f64>();
@@ -957,6 +964,29 @@ impl PacketSimulator {
         self.current_tick
     }
 
+    /// Start the faults of `options` on a network that ran without them: its
+    /// delays, losses, replays, partitions and clogs. The process counts and
+    /// the seed stay, and so does what is in flight.
+    ///
+    /// # Panics
+    /// When the delays of `options` are invalid, as [`Self::new`] says.
+    pub fn set_faults(&mut self, options: &PacketSimulatorOptions) {
+        assert!(
+            options.one_way_delay_min >= 1
+                && options.one_way_delay_mean >= options.one_way_delay_min,
+            "invalid delays: min {} mean {}",
+            options.one_way_delay_min,
+            options.one_way_delay_mean
+        );
+        self.options = PacketSimulatorOptions {
+            node_count: self.options.node_count,
+            client_count: self.options.client_count,
+            seed: self.options.seed,
+            ..options.clone()
+        };
+        self.auto_partition_stability = self.options.unpartition_stability;
+    }
+
     /// End fault injection: heal what is broken and stop drawing new faults.
     ///
     /// A drain cannot prove convergence while the generator that broke connectivity
@@ -1014,7 +1044,11 @@ impl PacketSimulator {
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)]
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the view is a summary of tick, process counts, packets in flight and the auto \
+              partition flag, without the link matrix, the PRNG state and the scratch buffers"
+)]
 impl std::fmt::Debug for PacketSimulator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PacketSimulator")
@@ -1031,7 +1065,7 @@ impl std::fmt::Debug for PacketSimulator {
 mod tests {
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
     fn create_test_message() -> Message<GenericHeader> {
         let size = std::mem::size_of::<GenericHeader>();
         let mut message = Message::<GenericHeader>::new(size);
@@ -1045,7 +1079,7 @@ mod tests {
         message
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
     fn create_test_message_with_command(command: Command) -> Message<GenericHeader> {
         let size = std::mem::size_of::<GenericHeader>();
         let mut buf = vec![0u8; size];

@@ -18,6 +18,8 @@
  */
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -177,8 +179,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerGroupReturnsSameInfoAsCreateConsumerGroup) 
     TrackConsumerGroup(stream_name, topic_name, group_name);
 
     const auto fetched_group =
-        client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                iggy::Identifier::String(group_name));
+        client
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
 
     ASSERT_EQ(fetched_group.Id(), created_group.Id());
     ASSERT_EQ(fetched_group.Name(), created_group.Name());
@@ -390,8 +394,10 @@ TEST_F(E2E_ConsumerGroup, JoinConsumerGroupReflectsInGetConsumerGroup) {
                                              iggy::Identifier::String(group_name)));
 
     const auto fetched_group =
-        client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                iggy::Identifier::String(group_name));
+        client
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
 
     EXPECT_EQ(fetched_group.Id(), created_group.Id());
     EXPECT_EQ(fetched_group.Name(), created_group.Name());
@@ -424,8 +430,10 @@ TEST_F(E2E_ConsumerGroup, JoinConsumerGroupTwiceKeepsSingleMember) {
                                              iggy::Identifier::String(group_name)));
 
     const auto fetched_group =
-        client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                iggy::Identifier::String(group_name));
+        client
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(fetched_group.MembersCount(), 1u);
     ASSERT_EQ(fetched_group.Members().size(), std::size_t{1});
 }
@@ -453,8 +461,10 @@ TEST_F(E2E_ConsumerGroup, JoinConsumerGroupFromTwoClientsIncreasesMembersCount) 
                                              iggy::Identifier::String(group_name)));
 
     const auto fetched_group =
-        first.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                               iggy::Identifier::String(group_name));
+        first
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(fetched_group.MembersCount(), 2u);
     ASSERT_EQ(fetched_group.Members().size(), std::size_t{2});
 }
@@ -478,8 +488,10 @@ TEST_F(E2E_ConsumerGroup, JoinConsumerGroupThenLeaveRestoresMembersCount) {
                                              iggy::Identifier::String(topic_name),
                                              iggy::Identifier::String(group_name)));
     const auto joined_group =
-        client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                iggy::Identifier::String(group_name));
+        client
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(joined_group.MembersCount(), 1u);
     ASSERT_EQ(joined_group.Members().size(), std::size_t{1});
 
@@ -488,8 +500,10 @@ TEST_F(E2E_ConsumerGroup, JoinConsumerGroupThenLeaveRestoresMembersCount) {
                                               iggy::Identifier::String(group_name)));
 
     const auto left_group =
-        client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                iggy::Identifier::String(group_name));
+        client
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(left_group.MembersCount(), 0u);
     EXPECT_TRUE(left_group.Members().empty());
 }
@@ -517,8 +531,10 @@ TEST_F(E2E_ConsumerGroup, LeaveConsumerGroupReducesMembersCount) {
                                              iggy::Identifier::String(group_name)));
 
     const auto joined_group =
-        first.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                               iggy::Identifier::String(group_name));
+        first
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(joined_group.MembersCount(), 2u);
     ASSERT_EQ(joined_group.Members().size(), std::size_t{2});
 
@@ -527,8 +543,10 @@ TEST_F(E2E_ConsumerGroup, LeaveConsumerGroupReducesMembersCount) {
                                               iggy::Identifier::String(group_name)));
 
     const auto left_group =
-        first.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                               iggy::Identifier::String(group_name));
+        first
+            .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                              iggy::Identifier::String(group_name))
+            .value();
     EXPECT_EQ(left_group.MembersCount(), 1u);
     ASSERT_EQ(left_group.Members().size(), std::size_t{1});
 }
@@ -935,8 +953,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerGroupBeforeLoginThrows) {
                  iggy::IggyException);
 }
 
-TEST_F(E2E_ConsumerGroup, GetConsumerGroupOnNonExistentResourcesThrows) {
-    RecordProperty("description", "Rejects get_consumer_group for streams, topics, or groups that do not exist.");
+TEST_F(E2E_ConsumerGroup, GetConsumerGroupOnNonExistentResources) {
+    RecordProperty("description",
+                   "Rejects get_consumer_group for a stream or topic that does not exist, and returns no group "
+                   "for a group that does not exist.");
     const std::string stream_name         = GetRandomName();
     const std::string topic_name          = GetRandomName();
     const std::string created_group_name  = GetRandomName();
@@ -961,9 +981,42 @@ TEST_F(E2E_ConsumerGroup, GetConsumerGroupOnNonExistentResourcesThrows) {
         client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(missing_topic_name),
                                 iggy::Identifier::String(created_group_name)),
         iggy::IggyException);
-    ASSERT_THROW(client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                         iggy::Identifier::String(missing_group_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                                       iggy::Identifier::String(missing_group_name))
+                     .has_value());
+}
+
+TEST_F(E2E_ConsumerGroup, GetConsumerGroupOverHttpReturnsNoGroupForAMissingStreamOrTopic) {
+    RecordProperty("description",
+                   "Returns no group over HTTP, where TCP rejects the call, when the stream or the topic does not "
+                   "exist, by numeric ID and by name.");
+    const std::string stream_name = GetRandomName();
+    const std::string topic_name  = GetRandomName();
+    const std::string group_name  = GetRandomName();
+    const auto stream             = iggy::Identifier::String(stream_name);
+    const auto topic              = iggy::Identifier::String(topic_name);
+    const auto group              = iggy::Identifier::String(group_name);
+    const auto missing_id         = iggy::Identifier::Numeric(std::numeric_limits<std::uint32_t>::max());
+    const auto missing_name       = iggy::Identifier::String(GetRandomName());
+    auto tcp                      = GetLoggedInHighLevelClient();
+    auto http = iggy::IggyBlockingClient::FromConnectionString("iggy+http://iggy:iggy@127.0.0.1:3000");
+    ASSERT_NO_THROW(http.Connect());
+    ASSERT_NO_THROW(http.Login("iggy", "iggy"));
+
+    ASSERT_NO_THROW(tcp.CreateStream(stream_name));
+    TrackStream(stream_name);
+    ASSERT_NO_THROW(tcp.CreateTopic(stream, topic_name, iggy::TopicCreateOptions().SetPartitionsCount(1)));
+    ASSERT_NO_THROW(tcp.CreateConsumerGroup(stream, topic, group_name));
+    TrackConsumerGroup(stream_name, topic_name, group_name);
+
+    ASSERT_TRUE(http.GetConsumerGroup(stream, topic, group).has_value());
+    for (const auto &missing : {missing_id, missing_name}) {
+        EXPECT_FALSE(http.GetConsumerGroup(missing, topic, group).has_value());
+        EXPECT_FALSE(http.GetConsumerGroup(stream, missing, group).has_value());
+        EXPECT_THROW(tcp.GetConsumerGroup(missing, topic, group), iggy::IggyException);
+        EXPECT_THROW(tcp.GetConsumerGroup(stream, missing, group), iggy::IggyException);
+    }
 }
 
 TEST_F(E2E_ConsumerGroup, GetConsumerGroupAfterStreamDeletionThrows) {
@@ -1007,9 +1060,10 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerGroupSucceeds) {
                                                iggy::Identifier::String(group_name)));
     ForgetTrackedConsumerGroup(stream_name, topic_name, group_name);
 
-    ASSERT_THROW(client.GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
-                                         iggy::Identifier::String(group_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
+                                       iggy::Identifier::String(group_name))
+                     .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, DeleteConsumerGroupBeforeLoginThrows) {

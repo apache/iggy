@@ -55,9 +55,7 @@ flag_management:
     - name: rust
       paths:
         - core/
-    - name: rust-bdd
-      paths:
-        - core/
+        - gateways/
     - name: java
       paths:
         - foreign/java/
@@ -89,6 +87,10 @@ component_management:
       name: "Rust Core"
       paths:
         - core/
+    - component_id: kafka_gateway
+      name: "Kafka Gateway"
+      paths:
+        - gateways/kafka/
     - component_id: java
       name: "Java SDK"
       paths:
@@ -130,10 +132,9 @@ ignore:
   - "foreign/java/bench/**"
   - "core/integration/**"
   - "core/tools/**"
+  - "gateways/kafka/tools/**"
   - "core/harness_derive/**"
-  - "bdd/**"
   - "examples/**"
-  - "web/**"
   - "**/tests/**"
   - "**/*Test.java"
   - "**/test/**"

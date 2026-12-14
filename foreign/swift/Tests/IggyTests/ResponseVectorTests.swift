@@ -81,11 +81,13 @@ struct ResponseVectorTests {
         expectSampleTopic(details.topics[0], id: 1, name: "topic-a")
         expectSampleTopic(details.topics[1], id: 2, name: "topic-b")
 
-        let streams = try Responses.streams(body("response.get_streams"))
-        #expect(streams.map(\.id) == [1, 2])
-        #expect(streams.map(\.topicsCount) == [2, 0])
-        #expect(streams.allSatisfy { $0.options == details.options && $0.encryptionKeySource == .stream })
-        #expect(try Responses.streams([]).isEmpty)
+        let streams = try Responses.page(body("response.get_streams"), item: Responses.stream(from:))
+        #expect(streams.items.map(\.id) == [1, 2])
+        #expect(streams.items.map(\.topicsCount) == [2, 0])
+        #expect(streams.items.allSatisfy { $0.options == details.options && $0.encryptionKeySource == .stream })
+        #expect(streams.next == PageCursor.id(2))
+        // Every list reply is a page, so an empty body is malformed.
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.page([], item: Responses.stream(from:)) }
     }
 
     @Test func topics() throws {
@@ -115,9 +117,14 @@ struct ResponseVectorTests {
         #expect(fencedPartitions[2].messagesCount == 8)
         #expect(fencedPartitions[2].members == [2, 0, 1])
 
-        let topics = try Responses.topics(body("response.get_topics"))
-        #expect(topics.map(\.name) == ["events", "logs"])
-        #expect(try Responses.topics(body("response.get_topics.empty")).isEmpty)
+        let topics = try Responses.page(body("response.get_topics"), item: Responses.topic(from:))
+        #expect(topics.items.map(\.name) == ["events", "logs"])
+        #expect(topics.next == PageCursor.created(at: createdAt.microseconds, id: 2))
+        #expect(try Responses.page(body("response.get_topics.empty"), item: Responses.topic(from:)) == Page(items: [], next: nil))
+
+        let partitions = try Responses.page(body("response.get_partitions"), item: Responses.partition(from:))
+        #expect(partitions.items == details.partitions)
+        #expect(partitions.next == PageCursor.id(2))
     }
 
     @Test func partitionNodeLists() throws {
@@ -173,9 +180,10 @@ struct ResponseVectorTests {
         #expect(details.partitionsCount == 6)
         #expect(details.members.map(\.partitions) == [[0, 1, 2], [3, 4, 5]])
 
-        let groups = try Responses.consumerGroups(body("response.get_consumer_groups"))
-        #expect(groups.map(\.name) == ["group-a", "group-b"])
-        #expect(groups.map(\.membersCount) == [2, 0])
+        let groups = try Responses.page(body("response.get_consumer_groups"), item: Responses.consumerGroup(from:))
+        #expect(groups.items.map(\.name) == ["group-a", "group-b"])
+        #expect(groups.items.map(\.membersCount) == [2, 0])
+        #expect(groups.next == nil)
 
         let assignment = try Responses.consumerGroupAssignment(body("response.sync_consumer_group"))
         #expect(assignment == ConsumerGroupAssignment(generation: 7, partitions: [0, 2, 4]))
@@ -260,17 +268,18 @@ struct ResponseVectorTests {
         let plain = try Responses.userDetails(body("response.user_details.no_permissions"))
         #expect(plain.permissions == nil)
 
-        let users = try Responses.users(body("response.get_users"))
-        #expect(users.map(\.username) == ["admin", "alice"])
-        #expect(users.map(\.status) == [.active, .inactive])
-        #expect(users.allSatisfy { $0.options.isEmpty })
+        let users = try Responses.page(body("response.get_users"), item: Responses.user(from:))
+        #expect(users.items.map(\.username) == ["admin", "alice"])
+        #expect(users.items.map(\.status) == [.active, .inactive])
+        #expect(users.items.allSatisfy { $0.options.isEmpty })
+        #expect(users.next == nil)
     }
 
     @Test func loginAndIdentity() throws {
         let login = try Responses.loginRegister(body("response.login_register"))
         #expect(login.userID == 42)
         #expect(login.session == 100)
-        #expect(login.serverProtocolVersion == .current)
+        #expect(login.serverProtocolVersion.packed == golden.protocolVersion)
         #expect(login.serverVersion == "0.11.0")
         #expect(try Responses.identity(body("response.identity")) == IdentityInfo(userID: 42))
     }
@@ -336,6 +345,53 @@ struct ResponseVectorTests {
         #expect(metadata.nodes[1].status == .unreachable)
         #expect(metadata.nodes[1].tcpAddress == "[fd00::2]:8091")
         #expect(metadata.nodes[1].endpoints.quic == 0)
+    }
+
+    @Test func clusterIdentity() throws {
+        let identity = try Responses.clusterIdentity(body("response.cluster_identity"))
+        let uid = ClusterUID(UInt128Value(low: UInt64.max - 2, high: UInt64.max))
+        #expect(identity == ClusterIdentity(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid))
+        // An empty origin and a cleared marker read as nil. The uid bytes
+        // stay on the wire, as zeros.
+        let unset = try Responses.clusterIdentity(body("response.cluster_identity.unset"))
+        #expect(unset == ClusterIdentity(name: "prod-cluster", geoOrigin: nil, clusterUID: nil))
+
+        // `get_cluster_identity.rs` pins these bytes, so every SDK decodes
+        // the same reply.
+        let pinned: [UInt8] = [1, 0, 0, 0, 0x63, 2, 0, 0, 0, 0x64, 0x63, 1, 2, 1] + [UInt8](repeating: 0, count: 14)
+        #expect(pinned.count == 28)
+        let decoded = try Responses.clusterIdentity(pinned[...])
+        #expect(decoded == ClusterIdentity(name: "c", geoOrigin: "dc", clusterUID: ClusterUID(UInt128Value(0x0102))))
+
+        var unknownMarker = pinned
+        unknownMarker[11] = 2
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.clusterIdentity(unknownMarker[...]) }
+        for end in 0..<pinned.count {
+            #expect(throws: IggyError(.invalidCommand), "\(end)") { try Responses.clusterIdentity(pinned[..<end]) }
+        }
+    }
+
+    /// A cluster uid reads and prints as exactly 32 hex characters, lowercase
+    /// when printed, as the Rust crate renders `ClusterUid`.
+    @Test func clusterUIDTextIsThirtyTwoHexCharacters() {
+        let small = ClusterUID(UInt128Value(0x0102))
+        let large = ClusterUID(UInt128Value(low: UInt64.max - 2, high: UInt64.max))
+        #expect(small.description == "00000000000000000000000000000102")
+        #expect(large.description == "fffffffffffffffffffffffffffffffd")
+        #expect(ClusterUID(UInt128Value(low: 0, high: 1)).description == "00000000000000010000000000000000")
+        #expect(ClusterUID(UInt128Value.zero).description == String(repeating: "0", count: 32))
+        for uid in [small, large] {
+            #expect(ClusterUID(uid.description) == uid)
+        }
+        #expect(ClusterUID("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD") == large)
+        let refused = [
+            "", "7", "0000000000000000000000000000010", "000000000000000000000000000001020", "+0000000000000000000000000000102",
+            "-0000000000000000000000000000102", "0x000000000000000000000000000102", "0000000000000000000000000000010g",
+            " 0000000000000000000000000000102",
+        ]
+        for text in refused {
+            #expect(ClusterUID(text) == nil, "\(text)")
+        }
     }
 
     @Test func optionSpecs() throws {

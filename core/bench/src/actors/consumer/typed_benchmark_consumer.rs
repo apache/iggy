@@ -26,7 +26,7 @@ use crate::{
             low_level::LowLevelConsumerClient,
         },
     },
-    utils::finish_condition::BenchmarkFinishCondition,
+    utils::{finish_condition::BenchmarkFinishCondition, warmup::BenchmarkWarmup},
 };
 use bench_report::{
     benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics,
@@ -39,32 +39,53 @@ pub enum TypedBenchmarkConsumer {
     Low(Box<BenchmarkConsumer<LowLevelConsumerClient>>),
 }
 
+/// The arguments of [`TypedBenchmarkConsumer::new`].
+pub struct ConsumerParams {
+    pub use_high_level_api: bool,
+    pub client_factory: Arc<dyn ClientFactory>,
+    pub benchmark_kind: BenchmarkKind,
+    pub consumer_id: u32,
+    pub consumer_group_id: Option<u32>,
+    pub stream_id: String,
+    pub messages_per_batch: BenchmarkNumericParameter,
+    pub finish_condition: Arc<BenchmarkFinishCondition>,
+    pub warmup: BenchmarkWarmup,
+    pub sampling_time: IggyDuration,
+    pub moving_average_window: u32,
+    pub polling_kind: PollingKind,
+    pub poll_options: PollOptions,
+    pub limit_bytes_per_second: Option<IggyByteSize>,
+    pub origin_timestamp_latency_calculation: bool,
+    pub pretty: bool,
+}
+
 impl TypedBenchmarkConsumer {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        use_high_level_api: bool,
-        client_factory: Arc<dyn ClientFactory>,
-        benchmark_kind: BenchmarkKind,
-        consumer_id: u32,
-        consumer_group_id: Option<u32>,
-        stream_id: String,
-        messages_per_batch: BenchmarkNumericParameter,
-        finish_condition: Arc<BenchmarkFinishCondition>,
-        warmup_time: IggyDuration,
-        sampling_time: IggyDuration,
-        moving_average_window: u32,
-        polling_kind: PollingKind,
-        poll_options: PollOptions,
-        limit_bytes_per_second: Option<IggyByteSize>,
-        origin_timestamp_latency_calculation: bool,
-        pretty: bool,
-    ) -> Self {
+    pub fn new(params: ConsumerParams) -> Self {
+        let ConsumerParams {
+            use_high_level_api,
+            client_factory,
+            benchmark_kind,
+            consumer_id,
+            consumer_group_id,
+            stream_id,
+            messages_per_batch,
+            finish_condition,
+            warmup,
+            sampling_time,
+            moving_average_window,
+            polling_kind,
+            poll_options,
+            limit_bytes_per_second,
+            origin_timestamp_latency_calculation,
+            pretty,
+        } = params;
+
         let config = BenchmarkConsumerConfig {
             consumer_id,
             consumer_group_id,
             stream_id,
             messages_per_batch,
-            warmup_time,
+            warmup,
             polling_kind,
             poll_options,
             origin_timestamp_latency_calculation,

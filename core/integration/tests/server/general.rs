@@ -17,8 +17,9 @@
 
 use crate::server::scenarios::{
     authentication_scenario, consumer_timestamp_polling_scenario, delete_stats_rollback_scenario,
-    invalid_consumer_offset_scenario, message_headers_scenario, permissions_scenario,
-    snapshot_scenario, stream_size_validation_scenario, system_scenario, user_scenario,
+    empty_payload_scenario, invalid_consumer_offset_scenario, list_pages_scenario,
+    message_headers_scenario, permissions_scenario, snapshot_scenario,
+    stream_size_validation_scenario, system_scenario, user_scenario,
 };
 use integration::iggy_harness;
 
@@ -59,6 +60,17 @@ async fn user(harness: &TestHarness) {
     user_scenario::run(harness).await;
 }
 
+#[iggy_harness(
+    test_client_transport = [Tcp, Http, Quic, WebSocket],
+    server(
+        quic.max_idle_timeout = "500s",
+        quic.keep_alive_interval = "15s"
+    )
+)]
+async fn list_pages(harness: &TestHarness) {
+    list_pages_scenario::run(harness).await;
+}
+
 // Same HTTP relay requirement as `system`.
 #[iggy_harness(
     test_client_transport = [Tcp, Http, Quic, WebSocket],
@@ -81,6 +93,20 @@ async fn permissions(harness: &TestHarness) {
 )]
 async fn message_headers(harness: &TestHarness) {
     message_headers_scenario::run(harness).await;
+}
+
+// Same HTTP relay requirement as `system`: the restart can move the
+// partition primary off the node the HTTP client calls.
+#[iggy_harness(
+    test_client_transport = [Tcp, Http, Quic, WebSocket],
+    server(
+        config_path = "tests/server/shared_jwt_secrets.toml",
+        quic.max_idle_timeout = "500s",
+        quic.keep_alive_interval = "15s"
+    )
+)]
+async fn empty_payload(harness: &mut TestHarness) {
+    empty_payload_scenario::run(harness).await;
 }
 
 #[iggy_harness(

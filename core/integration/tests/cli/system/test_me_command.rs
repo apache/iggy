@@ -60,9 +60,10 @@ impl IggyCmdTestCase for TestMeCmd {
 
         match &self.scenario {
             Scenario::SuccessWithCredentials => command.with_env_credentials(),
-            Scenario::FailureWithoutCredentials => command.disable_backtrace(),
-            Scenario::FailureDueToSessionTimeout => command.disable_backtrace(),
-            _ => command,
+            Scenario::FailureWithoutCredentials | Scenario::FailureDueToSessionTimeout => {
+                command.disable_backtrace()
+            }
+            Scenario::SuccessWithoutCredentials => command,
         }
     }
 
@@ -71,7 +72,9 @@ impl IggyCmdTestCase for TestMeCmd {
             Scenario::SuccessWithCredentials | Scenario::SuccessWithoutCredentials => {
                 let transport = match self.protocol {
                     TransportProtocol::WebSocket => "WebSocket".to_string(),
-                    _ => self.protocol.as_str().to_uppercase(),
+                    TransportProtocol::Tcp | TransportProtocol::Quic | TransportProtocol::Http => {
+                        self.protocol.as_str().to_uppercase()
+                    }
                 };
                 command_state
                     .success()
@@ -84,10 +87,10 @@ impl IggyCmdTestCase for TestMeCmd {
                     .stderr(diff("Error: Iggy sdk or command error\nCaused by: Iggy command line tool error\nCaused by: Missing iggy server credentials\n"));
             }
             Scenario::FailureDueToSessionTimeout => {
-                // An expired or invalid stored session surfaces as a generic
-                // login-with-token failure.
-                command_state.failure().stderr(diff(
-                    "Error: Iggy sdk or command error\nCaused by: Problem with server login with token\n",
+                // An expired stored session token is refused as an invalid token, so the CLI
+                // drops the stored session and asks for a new login.
+                command_state.failure().stderr(starts_with(
+                    "Error: Iggy sdk or command error\nCaused by: Login session expired for Iggy server: ",
                 ));
             }
         }
@@ -170,13 +173,12 @@ pub async fn should_be_unsuccessful_using_transport_tcp() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["me", "--help"],
-            format!(
-                r#"get current client info
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["me", "--help"],
+        format!(
+            r"get current client info
 
 Command connects to Iggy server and collects client info like client ID, user ID
 client address as seen by the server and protocol type.
@@ -186,29 +188,26 @@ client address as seen by the server and protocol type.
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["me", "-h"],
-            format!(
-                r#"get current client info
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["me", "-h"],
+        format!(
+            r"get current client info
 
 {USAGE_PREFIX} me
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

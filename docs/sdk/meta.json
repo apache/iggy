@@ -1,0 +1,21 @@
+{
+  "title": "SDK",
+  "pages": [
+    "introduction",
+    "connection-strings",
+    "deferred-polling",
+    "idempotent-producers",
+    "metadata-changes",
+    "cluster-membership",
+    "cluster-placement",
+    "rust",
+    "python",
+    "java",
+    "go",
+    "node",
+    "csharp",
+    "cpp",
+    "php",
+    "swift"
+  ]
+}

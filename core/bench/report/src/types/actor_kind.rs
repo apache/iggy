@@ -18,25 +18,19 @@
 use derive_more::derive::Display;
 use serde::{Deserialize, Serialize};
 
+/// The role of one benchmark actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Display)]
 pub enum ActorKind {
+    /// Sends message batches.
     #[display("Producer")]
     #[serde(rename = "producer")]
     Producer,
+    /// Polls message batches.
     #[display("Consumer")]
     #[serde(rename = "consumer")]
     Consumer,
+    /// Sends message batches and polls them back, to measure end-to-end latency.
     #[display("Producing Consumer")]
     #[serde(rename = "producing_consumer")]
     ProducingConsumer,
-}
-
-impl ActorKind {
-    pub fn plural(&self) -> &str {
-        match self {
-            ActorKind::Producer => "Producers",
-            ActorKind::Consumer => "Consumers",
-            ActorKind::ProducingConsumer => "Producing Consumers",
-        }
-    }
 }

@@ -22,12 +22,15 @@ use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// Prints whether a login session token is stored for a server.
 pub struct SessionStatusCmd {
     server_session: ServerSession,
 }
 
 impl SessionStatusCmd {
-    pub fn new(server_address: String) -> Self {
+    /// Creates the command for the server at `server_address`.
+    #[must_use]
+    pub const fn new(server_address: String) -> Self {
         Self {
             server_session: ServerSession::new(server_address),
         }
@@ -53,14 +56,15 @@ impl CliCommand for SessionStatusCmd {
         let server_address = self.server_session.get_server_address();
 
         let mut table = Table::new();
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec!["Server Address", server_address]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec!["Server Address", server_address]);
         let active = if is_active {
             "Yes (token presence only, freshness not verified)"
         } else {
             "No"
         };
-        table.add_row(vec!["Session Active", active]);
+        let _: &mut Table = table.add_row(vec!["Session Active", active]);
 
         event!(target: PRINT_TARGET, Level::INFO, "{table}");
 

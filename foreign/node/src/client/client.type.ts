@@ -45,6 +45,8 @@ export type CommandResponse = {
   length: number,
   /** Response payload data */
   data: Buffer,
+  /** GetClusterOperation decodes the reply using the protocol version of the link that served it. */
+  protocolVersion?: number,
   /** Local recovery metadata for uncertain sections. The wire bytes stay unchanged. */
   fetchProgress?: { operationId: bigint, partitions: ReadonlySet<number> }
 };
@@ -128,12 +130,19 @@ export type RawClient = {
    * client keeps the outcome that it proves.
    */
   abandonOperation?: (operationId: bigint) => void,
+  partitionCount?: (streamId: Id, topicId: Id, options: SendCommandOptions) => Promise<number>,
   /**
    * Groups partitions of a topic by their primary, from the cached routes,
    * so a partition reader can keep one fetch in flight per group.
    */
   readinessGroups?: (streamId: Id, topicId: Id, partitions: number[], options?: SendCommandOptions) =>
     Promise<number[][]>,
+  /** The transport and the address of the node that the client talks to */
+  connectionInfo?: () => ConnectionInfo,
+  /** Dials now, unless the client is signed in */
+  connect?: (options?: SendCommandOptions) => Promise<void>,
+  /** Closes every link and ends the session, and keeps the client */
+  disconnect?: () => void,
   /** Destroys the client connection */
   destroy: () => void,
   /** Tracks one facade operation across multiple command submissions. */
@@ -147,6 +156,17 @@ export type RawClient = {
   /** Returns the underlying readable stream */
   getReadStream: () => Readable
 }
+
+/** The transport and the address of the node that a client talks to. */
+export type ConnectionInfo = {
+  /** `tcp`, also over TLS, as the Rust SDK names the transport */
+  protocol: 'tcp',
+  /**
+   * `host:port` of the metadata primary once the roster of the session names
+   * it, else the configured endpoint
+   */
+  serverAddress: string
+};
 
 /**
  * Function type that provides a RawClient instance.

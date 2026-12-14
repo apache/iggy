@@ -16,11 +16,12 @@
 // under the License.
 
 import type { Id } from '../identifier.utils.js';
-import type { ClientProvider } from '../../client/index.js';
+import type { ClientProvider, CommandResponse } from '../../client/index.js';
+import { wrapCommand } from '../command.utils.js';
 import { createGroup } from './create-group.command.js';
-import { getGroup } from './get-group.command.js';
+import { GET_GROUP, type GetGroup } from './get-group.command.js';
+import { deserializeConsumerGroup, type ConsumerGroup } from './group.utils.js';
 import { joinGroup } from './join-group.command.js';
-
 
 /**
  * Creates a virtual command that ensures a consumer group exists.
@@ -34,8 +35,8 @@ export const ensureConsumerGroup = (c: ClientProvider) =>
     streamId: Id,
     topicId: Id,
     groupName: string
-  ) {
-    const group = await getGroup(c)({ streamId, topicId, groupId: groupName });
+  ): Promise<ConsumerGroup> {
+    const group = await findGroup(c)({ streamId, topicId, groupId: groupName });
     if (!group)
       return await createGroup(c)({ streamId, topicId, name: groupName });
     return group;
@@ -59,3 +60,8 @@ export const ensureConsumerGroupAndJoin = (c: ClientProvider) =>
     return group;
   };
 
+/** Looks a consumer group up for a check that needs only the group, so it decodes no member. */
+const findGroup = wrapCommand<GetGroup, ConsumerGroup | null>({
+  ...GET_GROUP,
+  deserialize: (r: CommandResponse) => r.status === 0 && r.length === 0 ? null : deserializeConsumerGroup(r.data).data
+});

@@ -21,6 +21,7 @@
 
 use arc_swap::ArcSwap;
 use nix::sys::resource::{Resource, getrlimit};
+use partitions::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use server_common::DISK_USAGE;
 use std::io;
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::System as SysinfoSystem;
 use system_stats::{SystemProbe, count_open_files, count_open_files_without_scan};
+use tracing::{error, info, warn};
 
 /// The last completed process-wide sample. CPU deltas cover the sampler interval.
 /// Slow probes leave the previous sample available without delaying shard readers.
@@ -87,6 +89,8 @@ static HOST_IDENTITY: OnceLock<HostIdentity> = OnceLock::new();
 /// bootstrap.
 static STATS_DATA_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+static FREE_SPACE_RESERVE: OnceLock<Arc<FreeSpaceReserve>> = OnceLock::new();
+
 static PUBLISHED_STATS: LazyLock<ArcSwap<SystemStats>> =
     LazyLock::new(|| ArcSwap::from_pointee(SystemStats::default()));
 
@@ -95,13 +99,37 @@ const OPEN_FILES_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Capture the configured data directory before starting the sampler.
 pub fn init_stats_data_path(path: PathBuf) {
-    let _ = STATS_DATA_PATH.set(path);
+    // A later call keeps the path that the first one set.
+    let _: Option<()> = STATS_DATA_PATH.set(path).ok();
 }
 
 /// Start one process-lifetime sampler before any shard threads exist.
 /// Samples refresh every second. The descriptor-scan fallback refreshes every
 /// ten seconds or printer interval.
 /// Sampling time extends these intervals; readers always get the last completed sample.
+/// Call before [`start_system_stats_sampler`], whose first sample decides
+/// whether the node boots short. Transfers share the sample even with a zero reserve.
+pub fn init_free_space_reserve(reserve_bytes: u64) {
+    // A later call keeps the reserve that the first one set.
+    let _: Option<()> = FREE_SPACE_RESERVE
+        .set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)))
+        .ok();
+}
+
+/// The reserve every partition of this node checks, or `None` when the
+/// reserve is 0. While the data disk reports no size, it refuses nothing.
+pub fn free_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
+    FREE_SPACE_RESERVE
+        .get()
+        .filter(|reserve| reserve.reserve_bytes() != 0)
+        .cloned()
+}
+
+#[must_use]
+pub fn transfer_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
+    FREE_SPACE_RESERVE.get().cloned()
+}
+
 pub fn start_system_stats_sampler(sysinfo_print_interval: Duration) -> io::Result<()> {
     let scan_interval = if sysinfo_print_interval.is_zero() {
         OPEN_FILES_SCAN_INTERVAL
@@ -144,10 +172,21 @@ impl SystemStats {
         let disk = STATS_DATA_PATH.get().and_then(|path| {
             DISK_USAGE.rebase(|| {
                 let stats = fs2::statvfs(path).ok()?;
-                let used_bytes = stats.total_space().saturating_sub(stats.free_space());
-                Some((stats, used_bytes))
+                let sample = DiskSample {
+                    total: stats.total_space(),
+                    free: stats.available_space(),
+                };
+                Some((
+                    sample,
+                    stats.total_space().saturating_sub(stats.free_space()),
+                ))
             })
         });
+        // A failed sample keeps the last one: neither refusing messages nor
+        // accepting them again on a disk that could not be measured.
+        if let (Some(reserve), Some((sample, settled_bytes))) = (FREE_SPACE_RESERVE.get(), disk) {
+            observe_free_space(reserve, sample, settled_bytes);
+        }
         Self {
             process_id: probe.process_id,
             cpu_usage: probe.cpu_usage,
@@ -171,9 +210,38 @@ impl SystemStats {
             os_name: host.os_name.clone(),
             os_version: host.os_version.clone(),
             kernel_version: host.kernel_version.clone(),
-            free_disk_space: disk.as_ref().map_or(0, fs2::FsStats::available_space),
-            total_disk_space: disk.as_ref().map_or(0, fs2::FsStats::total_space),
+            free_disk_space: disk.map_or(0, |(sample, _)| sample.free),
+            total_disk_space: disk.map_or(0, |(sample, _)| sample.total),
         }
+    }
+}
+
+fn observe_free_space(reserve: &FreeSpaceReserve, sample: DiskSample, settled_bytes: u64) {
+    let reserve_bytes = reserve.reserve_bytes();
+    let change = reserve.observe(sample, settled_bytes);
+    // A reserve of 0 is installed only to share the sample with transfers.
+    if reserve_bytes == 0 {
+        return;
+    }
+    match change {
+        FreeSpaceChange::FellShort => error!(
+            free_bytes = sample.free,
+            reserve_bytes,
+            "data disk is below its free-space reserve; refusing new messages until space returns"
+        ),
+        FreeSpaceChange::Recovered => info!(
+            free_bytes = sample.free,
+            reserve_bytes, "data disk is back above its free-space reserve; accepting new messages"
+        ),
+        FreeSpaceChange::NoSize => warn!(
+            reserve_bytes,
+            "data disk reports no size, as ramfs does; accepting new messages without the free-space reserve"
+        ),
+        FreeSpaceChange::HasSize => info!(
+            free_bytes = sample.free,
+            reserve_bytes, "data disk reports a size again; the free-space reserve applies"
+        ),
+        FreeSpaceChange::Unchanged => {}
     }
 }
 

@@ -46,6 +46,20 @@ const (
 	heartbeatCadenceSlack  = 3
 )
 
+func TestManagedLinks_KeepAdvertisedAddressAfterShrink(t *testing.T) {
+	client, _ := newPipeClient(t)
+	first := iggcon.ClusterNode{ReplicaID: 0, Role: iggcon.RoleFollower, IP: "127.0.0.1", Endpoints: iggcon.TransportEndpoints{Tcp: 1}}
+	last := iggcon.ClusterNode{ReplicaID: 1, IP: "127.0.0.1", Endpoints: iggcon.TransportEndpoints{Tcp: 2}}
+	require.NoError(t, client.links.install(&iggcon.ClusterMetadata{Nodes: []iggcon.ClusterNode{first, last}}))
+	for range 2 {
+		require.NoError(t, client.links.install(&iggcon.ClusterMetadata{Nodes: []iggcon.ClusterNode{last}}))
+		client.links.mu.Lock()
+		endpoint := client.links.slots[1].endpoint
+		client.links.mu.Unlock()
+		require.Equal(t, "127.0.0.1:2", endpoint)
+	}
+}
+
 func TestManagedLinks_AdoptSingleReplicaBootstrapWithDifferentAddress(t *testing.T) {
 	server := listenVSR(t, nil, func(_, _ int, read request) []byte {
 		switch {
@@ -311,7 +325,7 @@ func TestManagedHeartbeat_CallerExchangesSendNoKeepalive(t *testing.T) {
 	requests := []command.Command{
 		rawRequest{code: command.SendMessagesCode, payload: rawSendPayload(t, stream, topic, iggcon.PartitionId(0))},
 		&command.PollMessages{StreamId: stream, TopicId: topic, Consumer: iggcon.NewSingleConsumer(group.Id), Strategy: iggcon.NextPollingStrategy(), Count: 1},
-		&command.GetStreams{},
+		&command.GetStreams{Query: iggcon.NamedPageQuery{PageQuery: iggcon.NewPageQuery()}},
 	}
 	for _, request := range requests {
 		time.Sleep(2 * managedLinkHeartbeat)

@@ -17,26 +17,24 @@
 
 //! Shard OS threads: thread entry, pin, join, and the shutdown plumbing.
 
-use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
-use crate::boot::shard_main;
-use crate::boot::topology::RosterCells;
+use crate::boot::memory::partition_io_limits;
+use crate::boot::{ShardThread, shard_main};
 use crate::server_error::{ServerError, ShardJoinFailure, ShardJoinFailureKind};
 use crate::shard_allocator::{ShardAllocator, ShardInfo};
+use crate::shell::ServerShard;
 use compio::runtime::ResumeUnwind;
 use configs::server::ServerConfig;
 use configs::sharding::{
     INBOX_CAPACITY_MAX, RECONCILE_PERIODIC_INTERVAL_MAX, SHUTDOWN_DRAIN_TIMEOUT_MAX,
-    SHUTDOWN_JOIN_TIMEOUT_MAX, SHUTDOWN_POLL_INTERVAL_MAX,
+    SHUTDOWN_JOIN_TIMEOUT_MAX, SHUTDOWN_POLL_INTERVAL_MAX, SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX,
 };
-use message_bus::{IggyMessageBus, ReplicaOwnerTable};
-use metadata::AppliedFrontier;
+use message_bus::{DrainOutcome, IggyMessageBus};
 use partitions::FatalCommit;
 use server_common::executor::create_shard_executor;
-use shard::metrics::ShardMetrics;
-use shard::{Receiver as ShardReceiver, Sender, ShardFrame, TaggedSender};
+use shard::Sender;
 use std::backtrace::Backtrace;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{panic, thread};
@@ -54,13 +52,16 @@ pub struct ShardHandles {
     pub(in crate::boot) shard_threads: Vec<(u16, thread::JoinHandle<Result<(), ServerError>>)>,
     pub(in crate::boot) deadline: Arc<ShutdownDeadline>,
     pub(in crate::boot) first_panic: Arc<OnceLock<String>>,
+    pub(in crate::boot) primary_handoff: Arc<PrimaryHandoffGate>,
 }
 
 impl ShardHandles {
-    /// Install a SIGINT/Ctrl-C handler that flips the shutdown flag on
-    /// the first signal. A second signal is logged but otherwise
-    /// ignored so an in-flight WAL fsync or replica drain runs to
-    /// completion.
+    /// Install a SIGINT/Ctrl-C handler that starts the shutdown on the
+    /// first signal: the primary handoff where a shard can run one (see
+    /// `PrimaryHandoffGate`), the shutdown flag otherwise. A second
+    /// signal ends a handoff still in progress. A signal after the flag
+    /// flipped is logged but otherwise ignored so an in-flight WAL fsync
+    /// or replica drain runs to completion.
     ///
     /// # Errors
     ///
@@ -69,12 +70,15 @@ impl ShardHandles {
     /// signal).
     pub fn install_ctrlc_handler(&self) -> Result<(), ctrlc::Error> {
         let flag = Arc::clone(&self.shutdown_flag);
+        let handoff = Arc::clone(&self.primary_handoff);
         ctrlc::set_handler(move || {
-            if flag.swap(true, Ordering::Relaxed) {
-                // Second Ctrl-C: leave the shutdown machinery to drain.
-                // Refusing to abort here keeps the WAL fsync / replica
-                // drain from being interrupted mid-frame.
-                warn!("second Ctrl-C ignored; server is already shutting down");
+            if handoff.request() {
+                info!("Ctrl-C received; handing off partition primaries before shutdown");
+            } else if flag.swap(true, Ordering::Relaxed) {
+                // Leave the shutdown machinery to drain. Refusing to abort
+                // here keeps the WAL fsync / replica drain from being
+                // interrupted mid-frame.
+                warn!("Ctrl-C ignored; server is already shutting down");
             } else {
                 info!("Ctrl-C received; signalling server shutdown");
             }
@@ -94,7 +98,7 @@ impl ShardHandles {
     /// A shard whose thread is still running when the post-shutdown
     /// deadline passes is abandoned (its `JoinHandle` dropped, the OS
     /// thread left to die with the process) and reported as
-    /// [`ShardJoinFailureKind::Wedged`]: a wedged pump or listener must
+    /// `ShardJoinFailureKind::Wedged`: a wedged pump or listener must
     /// not block process exit forever. Shard 0 gets the peer-wait floor
     /// as grace on top, because its `PeerExitWait` is allowed to hold the
     /// metadata writer that long past a spent budget.
@@ -125,9 +129,13 @@ impl ShardHandles {
                 Duration::ZERO
             };
             let waited = self.deadline.budget.saturating_add(grace);
-            let Some(joined) =
-                join_until_shutdown_deadline(handle, &self.shutdown_flag, &self.deadline, grace)
-            else {
+            let Some(joined) = join_until_shutdown_deadline(
+                handle,
+                &self.shutdown_flag,
+                &self.primary_handoff,
+                &self.deadline,
+                grace,
+            ) else {
                 error!(
                     shard_id,
                     ?waited,
@@ -207,9 +215,12 @@ pub(in crate::boot) fn install_panic_hook(shutdown_flag: Arc<AtomicBool>) -> Arc
         let message = panic_payload_to_string(info.payload());
         let backtrace = Backtrace::force_capture();
         error!(thread = thread_name, location = %location, backtrace = %backtrace, "{message}");
-        let _ = recorded.set(format!(
-            "thread '{thread_name}' panicked at {location}: {message}"
-        ));
+        // Only the first panic is kept; the log line above has every one.
+        let _: Option<()> = recorded
+            .set(format!(
+                "thread '{thread_name}' panicked at {location}: {message}"
+            ))
+            .ok();
         shutdown_flag.store(true, Ordering::Relaxed);
         previous_hook(info);
     }));
@@ -232,13 +243,21 @@ const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// keeps running detached; process exit reaps it). `JoinHandle` has no
 /// timed join, so this polls `is_finished` at [`JOIN_POLL_INTERVAL`]; the
 /// closing `join()` on a finished thread returns immediately.
+///
+/// The poll also ends a primary handoff that ran out of time. It does so
+/// here because this thread runs no shard work, so no wedged shard can keep
+/// the shutdown from starting.
 fn join_until_shutdown_deadline(
     handle: thread::JoinHandle<Result<(), ServerError>>,
     shutdown_flag: &AtomicBool,
+    primary_handoff: &PrimaryHandoffGate,
     deadline: &ShutdownDeadline,
     grace: Duration,
 ) -> Option<thread::Result<Result<(), ServerError>>> {
     while !handle.is_finished() {
+        if primary_handoff.timed_out() && !shutdown_flag.swap(true, Ordering::Relaxed) {
+            warn!("primary handoff ran out of time; signalling server shutdown");
+        }
         if shutdown_flag.load(Ordering::Relaxed) && deadline.remaining_with_grace(grace).is_zero() {
             return None;
         }
@@ -281,7 +300,9 @@ pub(in crate::boot) fn join_partial_shard_survivors(
         let mut still_running = Vec::with_capacity(remaining.len());
         for (shard_id, survivor) in remaining {
             if survivor.is_finished() {
-                let _ = survivor.join();
+                // Boot reports the spawn failure. A survivor's own result is
+                // dropped, and the panic hook has already logged its panic.
+                let _: Option<Result<(), ServerError>> = survivor.join().ok();
                 info!(shard_id, "survivor shard thread drained");
             } else {
                 still_running.push((shard_id, survivor));
@@ -329,6 +350,83 @@ impl Drop for ShutdownOnDrop {
     fn drop(&mut self) {
         if self.armed {
             self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A graceful stop that first hands off the partitions this node leads.
+///
+/// The first stop signal asks for the handoff in place of the shutdown.
+/// Each shard then moves its primaries to members that keep up, and counts
+/// itself out. The shutdown flag flips when the last shard is out, on a
+/// second signal, or after `sharding.shutdown_primary_handoff_timeout`.
+///
+/// One flag for all shards, not a stop per shard: a shard sends through
+/// replica links that other shards own, so a bus that shuts down early
+/// cuts the view changes of the shards still handing off.
+pub(in crate::boot) struct PrimaryHandoffGate {
+    timeout: Duration,
+    requested_at: OnceLock<Instant>,
+    /// Shards that can hand off and did not finish.
+    shards: AtomicUsize,
+}
+
+impl PrimaryHandoffGate {
+    pub(in crate::boot) const fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            requested_at: OnceLock::new(),
+            shards: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether a shard of a node with `replica_count` replicas hands off at
+    /// all. A single node has no member to hand a partition to, and a zero
+    /// timeout turns the handoff off.
+    pub(in crate::boot) const fn runs_on(&self, replica_count: u8) -> bool {
+        replica_count > 1 && !self.timeout.is_zero()
+    }
+
+    /// Ask for the handoff. False when no shard can run one, or when it was
+    /// asked for before: the caller starts the shutdown instead.
+    fn request(&self) -> bool {
+        self.shards.load(Ordering::Relaxed) > 0 && self.requested_at.set(Instant::now()).is_ok()
+    }
+
+    fn requested(&self) -> bool {
+        self.requested_at.get().is_some()
+    }
+
+    fn timed_out(&self) -> bool {
+        self.requested_at
+            .get()
+            .is_some_and(|requested_at| requested_at.elapsed() >= self.timeout)
+    }
+}
+
+/// One shard's place in a [`PrimaryHandoffGate`], held by its handoff task.
+/// Counts the shard out on drop, so a task that is cancelled cannot leave
+/// the other shards waiting for it.
+struct HandoffShard {
+    gate: Arc<PrimaryHandoffGate>,
+    shutdown_flag: Arc<AtomicBool>,
+}
+
+impl HandoffShard {
+    fn new(gate: Arc<PrimaryHandoffGate>, shutdown_flag: Arc<AtomicBool>) -> Self {
+        let _: usize = gate.shards.fetch_add(1, Ordering::Relaxed);
+        Self {
+            gate,
+            shutdown_flag,
+        }
+    }
+}
+
+impl Drop for HandoffShard {
+    fn drop(&mut self) {
+        let last = self.gate.shards.fetch_sub(1, Ordering::Relaxed) == 1;
+        if last && self.gate.requested() {
+            self.shutdown_flag.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -555,19 +653,6 @@ pub(in crate::boot) fn resolve_shard_assignments(
     }
 }
 
-pub(in crate::boot) fn partition_io_limits(
-    sharding: &configs::sharding::ShardingConfig,
-) -> Result<shard::PartitionIoLimits, shard::PartitionIoLimitsError> {
-    shard::PartitionIoLimits::new(
-        sharding.partition_io_capacity,
-        sharding
-            .partition_io_bytes_max
-            .map(|bytes| usize::try_from(bytes.as_bytes_u64()))
-            .transpose()
-            .map_err(|_| shard::PartitionIoLimitsError::Overflow)?,
-    )
-}
-
 /// Re-validate the runtime sharding knobs that the per-shard runtime
 /// consumes directly: the two inbox capacities, the three shutdown
 /// durations and their ordering, and the reconcile tick. Mirrors
@@ -580,7 +665,7 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
     sharding: &configs::sharding::ShardingConfig,
 ) -> Result<(), ServerError> {
     let inbox_capacity = sharding.inbox_capacity;
-    partition_io_limits(sharding)?;
+    let _: shard::PartitionIoLimits = partition_io_limits(sharding)?;
     if inbox_capacity == 0 || inbox_capacity > INBOX_CAPACITY_MAX {
         return Err(ServerError::InvalidInboxCapacity {
             value: inbox_capacity,
@@ -623,6 +708,13 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
             drain: drain_timeout,
         });
     }
+    let handoff_timeout = sharding.shutdown_primary_handoff_timeout.get_duration();
+    if handoff_timeout > SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX {
+        return Err(ServerError::InvalidShutdownPrimaryHandoffTimeout {
+            value: handoff_timeout,
+            max: SHUTDOWN_PRIMARY_HANDOFF_TIMEOUT_MAX,
+        });
+    }
     let join_timeout = sharding.shutdown_join_timeout.get_duration();
     if join_timeout > SHUTDOWN_JOIN_TIMEOUT_MAX {
         return Err(ServerError::InvalidShutdownJoinTimeout {
@@ -654,35 +746,21 @@ pub(in crate::boot) fn validate_sharding_runtime_knobs(
 
 /// Per-shard OS thread entry. Pins CPU + memory, builds the compio
 /// runtime, and `block_on`s `shard_main`.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(in crate::boot) fn run_shard_thread(
-    shard_id: u16,
-    total_shards: u16,
-    replica_id: Option<u8>,
-    assignment: ShardInfo,
-    senders: Vec<TaggedSender>,
-    inbox: ShardReceiver<ShardFrame>,
-    reply_inbox: ShardReceiver<ShardFrame>,
+    thread: ShardThread,
+    assignment: &ShardInfo,
     config: Arc<ServerConfig>,
-    shutdown_flag: Arc<AtomicBool>,
-    metadata_handoff: MetadataHandoff,
-    barrier: BootstrapBarrier,
-    owner_table: Arc<ReplicaOwnerTable>,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
-    roster_cells: RosterCells,
-    metadata_applied_frontier: Arc<AppliedFrontier>,
-    shard_metrics_all: Vec<ShardMetrics>,
-    peer_exit: Arc<PeerExitCountdown>,
-    shutdown_deadline: Arc<ShutdownDeadline>,
 ) -> Result<(), ServerError> {
+    let shard_id = thread.shard_id;
     // Armed for the whole thread body: a post-spawn error `?` or a panic
     // unwind here must flip `shutdown_flag` so sibling watchdogs drive
     // their bus shutdown instead of parking forever on `bus.token().wait()`.
-    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&shutdown_flag));
+    let mut shutdown_guard = ShutdownOnDrop::new(Arc::clone(&thread.shutdown_flag));
     // Declared before the runtime so it drops after it: a peer counts
     // itself out only once no task of its runtime can read shard 0's
     // metadata any more.
-    let _peer_exit_guard = (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&peer_exit)));
+    let _peer_exit_guard =
+        (shard_id != 0).then(|| PeerExitGuard::new(Arc::clone(&thread.peer_exit)));
 
     assignment
         .bind_cpu()
@@ -707,26 +785,7 @@ pub(in crate::boot) fn run_shard_thread(
         // I/O in one state machine). Heap-pin it so the top-level
         // `block_on` future stays small; one allocation per startup buys
         // the stack budget back.
-        Box::pin(shard_main(
-            shard_id,
-            total_shards,
-            replica_id,
-            senders,
-            inbox,
-            reply_inbox,
-            &config,
-            shutdown_flag,
-            metadata_handoff,
-            barrier,
-            owner_table,
-            repair_memory,
-            roster_cells,
-            metadata_applied_frontier,
-            shard_metrics_all,
-            peer_exit,
-            shutdown_deadline,
-        ))
-        .await
+        Box::pin(shard_main(thread, &config)).await
     });
 
     if result.is_ok() {
@@ -812,6 +871,37 @@ pub(in crate::boot) async fn await_pump_drain(
     Err(ServerError::ShardPumpDied { shard_id, reason })
 }
 
+/// Spawn the task that runs this shard's part of a primary handoff. It
+/// waits for the request, starts the pass on the shard and holds the shard's
+/// place in `gate` until the pass ended. The pump does the pass itself: only
+/// the pump can hold a partition across its own awaits.
+///
+/// The caller keeps the handle until the shard exits. Dropping it cancels
+/// the task, which counts the shard out.
+pub(in crate::boot) fn spawn_primary_handoff(
+    shard: Rc<ServerShard>,
+    gate: Arc<PrimaryHandoffGate>,
+    shutdown_flag: Arc<AtomicBool>,
+    poll_interval: Duration,
+) -> compio::runtime::JoinHandle<()> {
+    // Counted in before the task first runs, so a signal that arrives now
+    // already waits for this shard.
+    let place = HandoffShard::new(Arc::clone(&gate), Arc::clone(&shutdown_flag));
+    compio::runtime::spawn(async move {
+        let _place = place;
+        while !gate.requested() {
+            if shutdown_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            compio::time::sleep(poll_interval).await;
+        }
+        shard.begin_primary_handoff();
+        while shard.primary_handoff_pending() && !shutdown_flag.load(Ordering::Relaxed) {
+            compio::time::sleep(poll_interval).await;
+        }
+    })
+}
+
 /// Spawn a per-shard polling task that watches the cross-thread shutdown
 /// flag and triggers this shard's bus shutdown on transition. The flag
 /// is the only Send signal we have; the bus' shutdown machinery is
@@ -828,14 +918,13 @@ pub(in crate::boot) async fn await_pump_drain(
 /// (self-deadlock). The await is bounded: once the token fires the loop
 /// stands down within one poll interval, and the shutdown call itself is
 /// capped by `drain_timeout`.
-#[allow(clippy::needless_pass_by_value)]
 pub(in crate::boot) fn spawn_shutdown_watchdog(
-    bus: Rc<IggyMessageBus>,
+    bus: &Rc<IggyMessageBus>,
     shutdown_flag: Arc<AtomicBool>,
     drain_timeout: Duration,
     poll_interval: Duration,
 ) -> compio::runtime::JoinHandle<()> {
-    let bus_for_task = Rc::clone(&bus);
+    let bus_for_task = Rc::clone(bus);
     let bus_token = bus.token();
     compio::runtime::spawn(async move {
         loop {
@@ -849,7 +938,7 @@ pub(in crate::boot) fn spawn_shutdown_watchdog(
             }
             compio::time::sleep(poll_interval).await;
         }
-        let _ = bus_for_task.shutdown(drain_timeout).await;
+        let _: DrainOutcome = bus_for_task.shutdown(drain_timeout).await;
     })
 }
 
@@ -862,6 +951,8 @@ pub(in crate::boot) struct StopSignals {
     pub(in crate::boot) pat_cleaner: Option<Sender<()>>,
     pub(in crate::boot) stream_key_rewrapper: Option<Sender<()>>,
     pub(in crate::boot) segment_cleaner: Option<Sender<()>>,
+    pub(in crate::boot) store_identity: Option<Sender<()>>,
+    pub(in crate::boot) geo_peers: Option<Sender<()>>,
     pub(in crate::boot) sysinfo_printer: Option<Sender<()>>,
     pub(in crate::boot) consumer_group_liveness: Option<Sender<()>>,
 }
@@ -869,20 +960,22 @@ pub(in crate::boot) struct StopSignals {
 impl StopSignals {
     /// Best-effort: a loop that already exited has dropped its receiver.
     pub(in crate::boot) fn fire(&self) {
-        let _ = self.pump.try_send(());
-        let _ = self.reconciler.try_send(());
+        let _: Option<()> = self.pump.try_send(()).ok();
+        let _: Option<()> = self.reconciler.try_send(()).ok();
         for stop in [
             &self.heartbeat,
             &self.pat_cleaner,
             &self.stream_key_rewrapper,
             &self.segment_cleaner,
+            &self.store_identity,
+            &self.geo_peers,
             &self.sysinfo_printer,
             &self.consumer_group_liveness,
         ]
         .into_iter()
         .flatten()
         {
-            let _ = stop.try_send(());
+            let _: Option<()> = stop.try_send(()).ok();
         }
     }
 }
@@ -890,6 +983,8 @@ impl StopSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_common::IggyDuration;
+    use std::str::FromStr;
 
     #[test]
     fn given_invalid_poll_completion_capacity_when_boot_validates_should_report_setting() {
@@ -1005,6 +1100,114 @@ mod tests {
         }
     }
 
+    /// The gate of a node that never hands off.
+    const fn no_handoff() -> PrimaryHandoffGate {
+        PrimaryHandoffGate::new(Duration::ZERO)
+    }
+
+    const HANDOFF_TIMEOUT: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn given_a_zero_handoff_timeout_when_a_cluster_node_boots_should_run_no_handoff() {
+        const CLUSTER_REPLICAS: u8 = 3;
+        for value in ["0 s", "0", "disabled", "none", "unlimited"] {
+            let timeout = IggyDuration::from_str(value)
+                .expect("a valid duration")
+                .get_duration();
+            assert!(
+                !PrimaryHandoffGate::new(timeout).runs_on(CLUSTER_REPLICAS),
+                "{value:?} reads as zero and turns the handoff off"
+            );
+        }
+        assert!(PrimaryHandoffGate::new(HANDOFF_TIMEOUT).runs_on(CLUSTER_REPLICAS));
+        assert!(
+            !PrimaryHandoffGate::new(HANDOFF_TIMEOUT).runs_on(1),
+            "a single node has no member to hand a partition to"
+        );
+    }
+
+    #[test]
+    fn given_no_shard_that_hands_off_when_a_signal_asks_should_start_the_shutdown() {
+        let gate = PrimaryHandoffGate::new(HANDOFF_TIMEOUT);
+
+        assert!(
+            !gate.request(),
+            "a node that stops during boot must not wait for a handoff"
+        );
+        assert!(!gate.requested());
+    }
+
+    #[test]
+    fn given_shards_handing_off_when_the_last_one_ends_should_flip_the_shutdown_flag() {
+        let gate = Arc::new(PrimaryHandoffGate::new(HANDOFF_TIMEOUT));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let first = HandoffShard::new(Arc::clone(&gate), Arc::clone(&shutdown_flag));
+        let second = HandoffShard::new(Arc::clone(&gate), Arc::clone(&shutdown_flag));
+
+        assert!(gate.request(), "the first signal asks for the handoff");
+        assert!(
+            !gate.request(),
+            "a second signal starts the shutdown in place of a second handoff"
+        );
+        drop(first);
+        assert!(
+            !shutdown_flag.load(Ordering::Relaxed),
+            "one bus that shuts down early cuts the view changes of the other shard"
+        );
+        drop(second);
+        assert!(shutdown_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn given_no_handoff_request_when_every_shard_leaves_should_keep_the_shutdown_flag() {
+        let gate = Arc::new(PrimaryHandoffGate::new(HANDOFF_TIMEOUT));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+        drop(HandoffShard::new(
+            Arc::clone(&gate),
+            Arc::clone(&shutdown_flag),
+        ));
+
+        assert!(!shutdown_flag.load(Ordering::Relaxed));
+        assert!(
+            !gate.request(),
+            "no shard is left to hand off, so a signal starts the shutdown"
+        );
+    }
+
+    #[test]
+    fn given_a_handoff_past_its_timeout_when_joining_should_start_the_shutdown() {
+        const SHARD_GIVES_UP_AFTER: Duration = Duration::from_secs(5);
+        let gate = Arc::new(PrimaryHandoffGate::new(Duration::from_millis(50)));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        // Never dropped by a shard: the stand-in for a shard that cannot
+        // finish its handoff.
+        let _wedged = HandoffShard::new(Arc::clone(&gate), Arc::clone(&shutdown_flag));
+        assert!(gate.request());
+        let handle = thread::spawn({
+            let shutdown_flag = Arc::clone(&shutdown_flag);
+            move || -> Result<(), ServerError> {
+                let started = Instant::now();
+                while !shutdown_flag.load(Ordering::Relaxed)
+                    && started.elapsed() < SHARD_GIVES_UP_AFTER
+                {
+                    thread::sleep(JOIN_POLL_INTERVAL);
+                }
+                Ok(())
+            }
+        });
+        let deadline = ShutdownDeadline::new(Duration::from_secs(10), Duration::from_secs(10));
+
+        let joined =
+            join_until_shutdown_deadline(handle, &shutdown_flag, &gate, &deadline, Duration::ZERO);
+
+        assert!(matches!(joined, Some(Ok(Ok(())))));
+        assert!(
+            shutdown_flag.load(Ordering::Relaxed),
+            "the handoff timeout must start the shutdown while a shard still hands off"
+        );
+    }
+
     /// A shard thread that never returns on its own: the stand-in for a
     /// wedged pump that the deadline tests need.
     fn spawn_wedged_shard() -> (thread::JoinHandle<Result<(), ServerError>>, ThreadStopper) {
@@ -1109,8 +1312,14 @@ mod tests {
         // budget before shard 0 can reach its peer wait.
         let (wedged_shard, _stopper) = spawn_wedged_shard();
         assert!(
-            join_until_shutdown_deadline(wedged_shard, &shutdown_flag, &deadline, Duration::ZERO)
-                .is_none(),
+            join_until_shutdown_deadline(
+                wedged_shard,
+                &shutdown_flag,
+                &no_handoff(),
+                &deadline,
+                Duration::ZERO,
+            )
+            .is_none(),
             "the join must spend the budget it armed"
         );
         assert!(deadline.remaining().is_zero(), "the budget must be spent");
@@ -1248,8 +1457,13 @@ mod tests {
             Ok(())
         });
         let deadline = ShutdownDeadline::new(Duration::from_millis(20), Duration::from_millis(20));
-        let joined =
-            join_until_shutdown_deadline(handle, &shutdown_flag, &deadline, Duration::ZERO);
+        let joined = join_until_shutdown_deadline(
+            handle,
+            &shutdown_flag,
+            &no_handoff(),
+            &deadline,
+            Duration::ZERO,
+        );
         assert!(
             matches!(joined, Some(Ok(Ok(())))),
             "a running server must be awaited indefinitely, not abandoned as wedged"
@@ -1278,6 +1492,7 @@ mod tests {
                 Duration::from_millis(500),
             )),
             first_panic,
+            primary_handoff: Arc::new(no_handoff()),
         };
         let error = handles
             .join_all()
@@ -1315,8 +1530,13 @@ mod tests {
         let shutdown_flag = AtomicBool::new(true);
         let (handle, _stopper) = spawn_wedged_shard();
         let deadline = ShutdownDeadline::new(Duration::from_millis(100), Duration::from_millis(50));
-        let joined =
-            join_until_shutdown_deadline(handle, &shutdown_flag, &deadline, Duration::ZERO);
+        let joined = join_until_shutdown_deadline(
+            handle,
+            &shutdown_flag,
+            &no_handoff(),
+            &deadline,
+            Duration::ZERO,
+        );
         assert!(
             joined.is_none(),
             "a shard still running past the post-shutdown budget must be abandoned"

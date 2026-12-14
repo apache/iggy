@@ -198,8 +198,8 @@ public struct ProducerConfiguration: Sendable {
     /// Retries of a request the server refused to admit or that found no
     /// connection, and checks while the client is signed out. Nil or zero
     /// sends once. The Rust producer dropped these retries once its client
-    /// gained operation lanes that resolve an uncertain write; the Swift
-    /// client has no lanes yet, so this producer keeps them.
+    /// gained operation lanes that resolve an uncertain write. This producer
+    /// does not resolve a write yet, so it keeps them.
     public var sendRetries: UInt32?
     /// The first retry is immediate; later ones are at most this far apart.
     /// Nil retries back to back.

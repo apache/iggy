@@ -102,6 +102,7 @@ impl ReaderBuilder {
 
     /// The partitions of a standalone consumer, which requires them. A consumer group reads the
     /// assignment of its member, so `build()` refuses them for a group.
+    #[must_use]
     pub fn partitions(self, partitions: impl IntoIterator<Item = u32>) -> Self {
         Self {
             partitions: Some(partitions.into_iter().collect()),
@@ -114,12 +115,14 @@ impl ReaderBuilder {
     ///
     /// With [`CommitPolicy::OnRead`], the start applies only to a partition without a stored
     /// offset. A partition with one resumes after it, so `First` reads as `Next`.
+    #[must_use]
     pub fn start(self, start: PollingStrategy) -> Self {
         Self { start, ..self }
     }
 
     /// The options of each request and the [`CommitPolicy`] of the reader. Default
     /// `PollOptions::wait(5 s)`, which commits nothing.
+    #[must_use]
     pub fn options(self, options: PollOptions) -> Self {
         Self { options, ..self }
     }
@@ -128,6 +131,7 @@ impl ReaderBuilder {
     /// 16 MiB. The effective budget holds at least 32 full batches of `max_bytes`, 32 MiB with
     /// the default options, so primary groups can wait independently. Larger byte and message
     /// budgets allow more queued batches.
+    #[must_use]
     pub fn prefetch_bytes(self, bytes: u32) -> Self {
         Self {
             prefetch_bytes: bytes,
@@ -138,6 +142,7 @@ impl ReaderBuilder {
     /// The requested message budget for requests in flight and queued batches. Default 16,000.
     /// The effective budget holds at least 32 full batches of `count`, 32,000 messages with the
     /// default options.
+    #[must_use]
     pub fn prefetch_messages(self, messages: u32) -> Self {
         Self {
             prefetch_messages: messages,
@@ -234,28 +239,7 @@ impl ReaderBuilder {
                 return Err(IggyError::FeatureUnavailable);
             }
         };
-        let partitions = match (is_group, self.partitions) {
-            (false, Some(mut partitions)) if !partitions.is_empty() => {
-                partitions.sort_unstable();
-                partitions.dedup();
-                partitions
-            }
-            (true, None) => Vec::new(),
-            (false, partitions) => {
-                error!(
-                    "Reader of consumer: {} has the partitions: {partitions:?}. A standalone consumer needs at least one partition.",
-                    self.consumer
-                );
-                return Err(IggyError::InvalidCommand);
-            }
-            (true, partitions) => {
-                error!(
-                    "Reader of consumer: {} has the partitions: {partitions:?}. A consumer group reads the partitions of its assignment, so it takes none.",
-                    self.consumer
-                );
-                return Err(IggyError::InvalidCommand);
-            }
-        };
+        let partitions = checked_partitions(&self.consumer, is_group, self.partitions)?;
         if let Err(refusal) = self.options.validate() {
             error!(
                 "Reader of consumer: {} has invalid poll options: {:?}: {refusal}.",
@@ -323,6 +307,8 @@ impl ReaderBuilder {
             assignment_state: None,
         };
         let config = Config {
+            #[cfg(feature = "reader-diagnostics")]
+            queue_probe: Arc::default(),
             client: self.client,
             stream,
             topic,
@@ -335,6 +321,34 @@ impl ReaderBuilder {
             retry_interval: self.retry_interval,
         };
         Ok((config, shared))
+    }
+}
+
+/// The sorted partitions of a standalone consumer without duplicates, or none for a group.
+fn checked_partitions(
+    consumer: &Consumer,
+    is_group: bool,
+    partitions: Option<Vec<u32>>,
+) -> Result<Vec<u32>, IggyError> {
+    match (is_group, partitions) {
+        (false, Some(mut partitions)) if !partitions.is_empty() => {
+            partitions.sort_unstable();
+            partitions.dedup();
+            Ok(partitions)
+        }
+        (true, None) => Ok(Vec::new()),
+        (false, partitions) => {
+            error!(
+                "Reader of consumer: {consumer} has the partitions: {partitions:?}. A standalone consumer needs at least one partition."
+            );
+            Err(IggyError::InvalidCommand)
+        }
+        (true, partitions) => {
+            error!(
+                "Reader of consumer: {consumer} has the partitions: {partitions:?}. A consumer group reads the partitions of its assignment, so it takes none."
+            );
+            Err(IggyError::InvalidCommand)
+        }
     }
 }
 

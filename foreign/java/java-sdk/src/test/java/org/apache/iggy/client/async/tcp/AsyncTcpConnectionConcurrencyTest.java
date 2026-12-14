@@ -83,6 +83,19 @@ class AsyncTcpConnectionConcurrencyTest {
     private static final int TRANSIENT_NOT_COMMITTED = 57;
     private static final long OPERATION_ID = 9;
 
+    @Test
+    void shouldFailTheResponseFutureWhenTheDecoderThrowsAnError() {
+        var frame = Unpooled.buffer().writeByte(1);
+        var failure = new OutOfMemoryError("Cannot allocate the response");
+        var result = AsyncTcpConnection.mapResponse(CompletableFuture.completedFuture(frame), response -> {
+            response.release();
+            throw failure;
+        });
+
+        assertThat(result).isCompletedExceptionally();
+        assertThatThrownBy(result::join).hasCause(failure);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void shouldReleaseRetainedFramesOnlyWhenClosingTheirSessionOwner(boolean followsSession) throws Exception {
@@ -688,15 +701,19 @@ class AsyncTcpConnectionConcurrencyTest {
             try {
                 connection.connect().get(5, TimeUnit.SECONDS);
                 // The reply callback holds the event loop, so the close that the discard queues waits behind it,
-                // as it waits behind the reply that ends one sign-in and starts the queued one.
+                // as it waits behind the reply that ends one sign-in and starts the queued one. It goes to the event
+                // loop also when the reply is already in, since this thread would otherwise run it and wait for its
+                // own discard.
                 CompletableFuture<ByteBuf> register = connection
                         .send(PING_CODE, Unpooled.EMPTY_BUFFER)
-                        .thenCompose(pong -> {
-                            pong.release();
-                            replyCallback.complete(null);
-                            discarded.join();
-                            return connection.send(LOGIN_CODE, loginPayload());
-                        });
+                        .thenComposeAsync(
+                                pong -> {
+                                    pong.release();
+                                    replyCallback.complete(null);
+                                    discarded.join();
+                                    return connection.send(LOGIN_CODE, loginPayload());
+                                },
+                                connection.eventLoop());
                 replyCallback.get(5, TimeUnit.SECONDS);
                 connection.discardAuthentication();
                 discarded.complete(null);

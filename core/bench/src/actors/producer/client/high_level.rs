@@ -36,7 +36,6 @@ pub struct HighLevelProducerClient {
     /// `IggyProducer` only borrows the transport, so the owning client has to
     /// outlive it: dropping the client aborts the SDK heartbeat task, and the
     /// producer stops being pinged for the rest of the run.
-    #[allow(dead_code)]
     client: Option<IggyClient>,
     producer: Option<IggyProducer>,
 }
@@ -53,6 +52,14 @@ impl HighLevelProducerClient {
 }
 
 impl ProducerClient for HighLevelProducerClient {
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the producer before the first send"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a batch holds at most `messages_per_batch` messages, which is a `u32`"
+    )]
     async fn produce_batch(
         &mut self,
         batch_generator: &mut BenchmarkBatchGenerator,
@@ -74,7 +81,7 @@ impl ProducerClient for HighLevelProducerClient {
                 .send(batch.messages),
         );
         let before_send = Instant::now();
-        send.await?;
+        let _: SendMessagesResponse = send.await?;
         let latency = before_send.elapsed();
 
         Ok(Some(BatchMetrics {
@@ -87,6 +94,10 @@ impl ProducerClient for HighLevelProducerClient {
 }
 
 impl BenchmarkInit for HighLevelProducerClient {
+    #[expect(
+        clippy::panic,
+        reason = "every benchmark kind with producers has at least one partition"
+    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let topic_id_str = "topic-1";
         let default_partition_id = 0u32;
@@ -101,19 +112,21 @@ impl BenchmarkInit for HighLevelProducerClient {
             _ => Partitioning::balanced(),
         };
 
-        self.producer = Some(
-            client
-                .producer(&stream_id_str, topic_id_str)?
-                .partitioning(partitioning)
-                .create_stream_if_not_exists()
-                .create_topic_if_not_exists(
-                    self.config.partitions,
-                    IggyExpiry::NeverExpire,
-                    MaxTopicSize::ServerDefault,
-                )
-                .build(),
-        );
-        self.producer.as_mut().unwrap().init().await?;
+        self.producer
+            .insert(
+                client
+                    .producer(&stream_id_str, topic_id_str)?
+                    .partitioning(partitioning)
+                    .create_stream_if_not_exists()
+                    .create_topic_if_not_exists(
+                        self.config.partitions,
+                        IggyExpiry::NeverExpire,
+                        MaxTopicSize::ServerDefault,
+                    )
+                    .build(),
+            )
+            .init()
+            .await?;
         self.client = Some(client);
         Ok(())
     }

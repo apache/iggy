@@ -58,7 +58,7 @@ async fn given_legacy_pat_login_code_when_sent_raw_should_evict_malformed_login(
 async fn assert_legacy_login_code_evicted(harness: &TestHarness, code: u32) {
     // NonReplicated leaves session / request unchecked, but the header
     // validator still requires a nonzero client id.
-    let header = non_replicated_header(0xC0FFEE, 0, 0, code);
+    let header = non_replicated_header(0x00C0_FFEE, 0, 0, code);
 
     let mut stream = connect(harness).await;
     write_frame(&mut stream, &header, &[]).await;

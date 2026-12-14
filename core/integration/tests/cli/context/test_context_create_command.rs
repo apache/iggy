@@ -37,7 +37,7 @@ struct TestContextCreateCmd {
 }
 
 impl TestContextCreateCmd {
-    fn new(
+    const fn new(
         test_iggy_context: TestIggyContext,
         new_context_name: String,
         transport: Option<String>,
@@ -142,13 +142,12 @@ pub async fn should_create_minimal_context() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "create", "--help"],
-            format!(
-                r#"Create a new context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "create", "--help"],
+        format!(
+            r#"Create a new context
 
 Creates a new named context in the contexts configuration file.
 After creating a context, use `iggy context use <name>` to activate it.
@@ -196,24 +195,32 @@ Options:
   -n, --token-name <TOKEN_NAME>
 {CLAP_INDENT}Iggy server personal access token name
 
+      --connectors-api-url <CONNECTORS_API_URL>
+{CLAP_INDENT}Connectors runtime HTTP API base URL
+
+      --connectors-api-key <CONNECTORS_API_KEY>
+{CLAP_INDENT}Connectors runtime HTTP API key
+
+      --connectors-tls-ca-file <CONNECTORS_TLS_CA_FILE>
+{CLAP_INDENT}CA certificate file for a connectors runtime that uses TLS
+
   -h, --help
 {CLAP_INDENT}Print help (see a summary with '-h')
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["context", "create", "-h"],
             format!(
-                r#"Create a new context
+                r"Create a new context
 
 {USAGE_PREFIX} context create [OPTIONS] <CONTEXT_NAME>
 
@@ -221,18 +228,21 @@ Arguments:
   <CONTEXT_NAME>  Name of the context to create
 
 Options:
-      --transport <TRANSPORT>                      The transport to use
-      --tcp-server-address <TCP_SERVER_ADDRESS>    The server address for the TCP transport
-      --http-api-url <HTTP_API_URL>                The API URL for the HTTP transport
-      --quic-server-address <QUIC_SERVER_ADDRESS>  The server address for the QUIC transport
-      --tcp-tls-enabled <TCP_TLS_ENABLED>          Flag to enable TLS for the TCP transport [possible values: true, false]
-  -u, --username <USERNAME>                        Iggy server username
-  -p, --password <PASSWORD>                        Iggy server password
-  -t, --token <TOKEN>                              Iggy server personal access token
-  -n, --token-name <TOKEN_NAME>                    Iggy server personal access token name
-  -h, --help                                       Print help (see more with '--help')
-"#,
+      --transport <TRANSPORT>                            The transport to use
+      --tcp-server-address <TCP_SERVER_ADDRESS>          The server address for the TCP transport
+      --http-api-url <HTTP_API_URL>                      The API URL for the HTTP transport
+      --quic-server-address <QUIC_SERVER_ADDRESS>        The server address for the QUIC transport
+      --tcp-tls-enabled <TCP_TLS_ENABLED>                Flag to enable TLS for the TCP transport [possible values: true, false]
+  -u, --username <USERNAME>                              Iggy server username
+  -p, --password <PASSWORD>                              Iggy server password
+  -t, --token <TOKEN>                                    Iggy server personal access token
+  -n, --token-name <TOKEN_NAME>                          Iggy server personal access token name
+      --connectors-api-url <CONNECTORS_API_URL>          Connectors runtime HTTP API base URL
+      --connectors-api-key <CONNECTORS_API_KEY>          Connectors runtime HTTP API key
+      --connectors-tls-ca-file <CONNECTORS_TLS_CA_FILE>  CA certificate file for a connectors runtime that uses TLS
+  -h, --help                                             Print help (see more with '--help')
+",
             ),
         ))
-        .await;
+        ;
 }

@@ -25,8 +25,12 @@ pub mod api;
 pub mod api_versions;
 pub mod bounds_guard;
 pub mod codec;
+pub mod consumer_offsets;
+
 pub mod dedup;
-pub mod error;
+pub mod describe_log_dirs;
+
+mod error;
 pub mod header;
 pub mod records;
 pub mod sasl;

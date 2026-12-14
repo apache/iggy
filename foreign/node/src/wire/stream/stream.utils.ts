@@ -17,6 +17,7 @@
 
 import { toDate } from '../serialize.utils.js';
 import { deserializePrefixedOptions, type ParsedOptions } from '../options.utils.js';
+import { deserializeBaseTopic, type Topic } from '../topic/topic.utils.js';
 import { EncryptionKeySource } from './stream-options.js';
 
 /**
@@ -44,8 +45,22 @@ export type Stream = {
   /** Fingerprint of the stream's data key, `null` for a plaintext stream */
   encryptionKeyFingerprint: string | null,
   /** Fingerprints of the server keys wrapping the data key, empty for a plaintext stream */
-  encryptionKekFingerprints: string[]
+  encryptionKekFingerprints: string[],
+  /**
+   * The geo origin whose topics this shadow stream serves, such as `dc-a`,
+   * `null` for any other stream
+   */
+  shadowOrigin: string | null
 }
+
+/**
+ * A stream with its topics, as the creation and a read of one stream return it.
+ * A topic of it carries no partition details.
+ */
+export type StreamDetails = Stream & {
+  /** The topics of the stream, by id */
+  topics: Topic[]
+};
 
 /**
  * Result of deserializing a stream.
@@ -94,7 +109,31 @@ export const deserializeToStream = (r: Buffer, pos = 0): StreamDeserialized => {
       encryptionKeySource: Object.values<string>(EncryptionKeySource).includes(source ?? '')
         ? source as EncryptionKeySource : null,
       encryptionKeyFingerprint: text('encryption_key_fingerprint'),
-      encryptionKekFingerprints: keks === null ? [] : keks.split(',')
+      encryptionKekFingerprints: keks === null ? [] : keks.split(','),
+      shadowOrigin: text('shadow_origin')
     }
   };
+};
+
+/**
+ * Deserializes a stream and the topics that follow it, up to its topic count.
+ * The count includes every topic of the stream, but the server leaves out a
+ * topic whose stored critical option its build cannot read, so the topics can
+ * also end with the reply.
+ *
+ * @param r - Buffer containing a serialized stream and its topics
+ * @param pos - Starting position in the buffer
+ * @returns Object with bytes read and the stream with its topics
+ */
+export const deserializeToStreamDetails = (r: Buffer, pos = 0): { bytesRead: number, data: StreamDetails } => {
+  const stream = deserializeToStream(r, pos);
+  let bytesRead = stream.bytesRead;
+  const topics: Topic[] = [];
+  while (topics.length < stream.data.topicsCount && pos + bytesRead < r.length) {
+    const topic = deserializeBaseTopic(r, pos + bytesRead);
+    bytesRead += topic.bytesRead;
+    topics.push({ ...topic.data, partitions: [] });
+  }
+  topics.sort((left, right) => left.id - right.id);
+  return { bytesRead, data: { ...stream.data, topics } };
 };

@@ -25,14 +25,23 @@ use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus, is_auto_commit_client};
 use server_common::Message;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
+#[cfg(any(test, feature = "simulator"))]
+use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
-    RegistrationError, StateMachineError, StateMachineSnapshot, StateMachines,
-    state_machine_pipeline_slots,
+    RegistrationError, StateMachineError, StateMachineSnapshot, state_machine_pipeline_slots,
 };
 use crate::IggyPartition;
+use crate::geo_positions::GeoPositions;
+use crate::handover::Handover;
+use crate::long_term::LongTermLog;
+use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
+use crate::release_activation::{
+    RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
+};
+use crate::tiered_floor::TieredFloor;
 use crate::types::FatalCommit;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -59,6 +68,24 @@ where
         self.state_machines.register(machine)
     }
 
+    /// Register every machine this release runs on a partition. Every builder
+    /// calls it right after constructing the partition, so every replica
+    /// registers the same set.
+    ///
+    /// # Errors
+    /// Returns an error when called twice, or after the partition restored or
+    /// applied an op.
+    pub fn register_builtin_state_machines(&mut self) -> Result<(), RegistrationError> {
+        self.register_state_machine(Box::new(TieredFloor::default()))?;
+        self.register_state_machine(Box::new(LongTermLog::default()))?;
+        self.register_state_machine(Box::new(PeerManifests::default()))?;
+        self.register_state_machine(Box::new(GeoPositions::default()))?;
+        self.register_state_machine(Box::new(Handover::default()))?;
+        self.register_state_machine(Box::new(ReleaseActivation::default()))
+    }
+
+    /// Every registered machine, for a check of the registry itself.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn state_machines(&self) -> &StateMachines {
         &self.state_machines
@@ -146,17 +173,34 @@ where
                 "no state machine owns the command kind",
             ));
         }
+        if command.kind == RELEASE_ACTIVATION {
+            if !ReleaseActivationBarrier::from_command(command).is_some_and(|barrier| {
+                barrier.namespace == self.consensus().group()
+                    && barrier.incarnation == self.created_revision()
+                    && barrier.configuration_epoch == self.consensus().configuration_epoch()
+            }) {
+                return Some((
+                    IggyError::InvalidCommand,
+                    "release activation barrier does not match the partition configuration",
+                ));
+            }
+            if !self.release_activation_checkpoint_fits() {
+                return Some((
+                    IggyError::TransientNotAccepted,
+                    "release activation barrier does not fit its checkpoint",
+                ));
+            }
+        }
         if !self.state_machines_current() {
             return Some((
                 IggyError::TransientNotAccepted,
                 "state machines have not applied the view's history",
             ));
         }
-        // A command never waits in the request queue, so the slots it takes
-        // are the ones counted here.
-        if self.local_request_must_queue()
-            || self.uncommitted_commands() >= self.command_pipeline_slots()
-        {
+        // A command waits in the request queue behind the requests admitted
+        // before it, and its promotion does not check the share again, so the
+        // queued commands count toward it.
+        if self.uncommitted_commands() + self.queued_commands() >= self.command_pipeline_slots() {
             return Some((
                 IggyError::TransientNotAccepted,
                 "state-machine commands hold their share of the pipeline",
@@ -178,6 +222,17 @@ where
             .journal()
             .inner
             .commands_in(commit_min.saturating_add(1)..)
+    }
+
+    fn queued_commands(&self) -> usize {
+        self.consensus().with_pipeline(|pipeline| {
+            pipeline
+                .pending_requests()
+                .filter(|request| {
+                    request.message.header().operation == Operation::StateMachineCommand
+                })
+                .count()
+        })
     }
 
     /// Check a replicated command before journaling it. Ownership is not
@@ -219,8 +274,43 @@ where
         else {
             return self.stop_on_command(header, "committed command is malformed");
         };
-        match self.state_machines.apply(header.op, command) {
-            Ok(Applied::Changed) => true,
+        let advance = (command.kind == crate::tiered_floor::ADVANCE_TIERED_FLOOR)
+            .then(|| crate::tiered_floor::AdvanceTieredFloor::try_from(command.payload).ok())
+            .flatten();
+        let long_term_before = self.long_term_progress();
+        let long_term_at_stake = self.long_term_objects_at_stake(command);
+        let long_term_floor = self.long_term_floor();
+        if command.kind == RELEASE_ACTIVATION
+            && header.op > self.state_machines.applied_op()
+            && !self.release_activation_checkpoint_fits()
+        {
+            warn!(
+                namespace_raw = header.group,
+                op = header.op,
+                generation = ReleaseActivationBarrier::from_command(command)
+                    .map(|barrier| barrier.generation),
+                "committed release activation barrier does not fit the partition checkpoint"
+            );
+            self.state_machines.advance_applied(header.op);
+            return true;
+        }
+        match self.state_machines.apply_prepared(header, command) {
+            Ok(Applied::Changed) => {
+                if let Some(advance) = advance {
+                    self.note_tiered_advance(advance);
+                }
+                self.note_long_term_command(long_term_before);
+                self.note_long_term_registration(command.kind);
+                self.queue_dead_long_term_objects(&long_term_at_stake);
+                self.note_long_term_advance(long_term_floor);
+                if command.kind == FOLLOW_PEER_MANIFEST {
+                    self.follow_committed_peer_manifest();
+                }
+                if command.kind == RELEASE_ACTIVATION {
+                    self.request_release_activation_checkpoint();
+                }
+                true
+            }
             Ok(Applied::Refused) => {
                 debug!(
                     namespace_raw = header.group,
@@ -249,8 +339,9 @@ where
         false
     }
 
-    /// Every machine at `op`, which must be the applied frontier. `None` for
-    /// a partition that registers no machine.
+    /// Every machine at `op`, which must be the applied frontier. `None` while
+    /// no machine holds state, so the checkpoint and the transfer stay what a
+    /// partition without machines writes.
     ///
     /// # Errors
     /// Returns an error when the snapshot is past the size every reader
@@ -259,7 +350,7 @@ where
         &self,
         op: u64,
     ) -> Result<Option<StateMachineSnapshot>, StateMachineError> {
-        if self.state_machines.is_empty() {
+        if !self.state_machines.holds_state() {
             return Ok(None);
         }
         self.state_machines.snapshot_at(op).map(Some)
@@ -274,6 +365,11 @@ where
         snapshot: Option<&StateMachineSnapshot>,
         op: u64,
     ) -> Result<(), StateMachineError> {
+        self.validate_release_activation_snapshot(snapshot, op)
+            .map_err(|source| StateMachineError::Restore {
+                id: RELEASE_ACTIVATION_MACHINE,
+                source,
+            })?;
         match snapshot {
             Some(snapshot) if snapshot.op() != op => Err(StateMachineError::SnapshotOp {
                 expected: op,
@@ -291,17 +387,17 @@ where
         snapshot: Option<&StateMachineSnapshot>,
         op: u64,
     ) -> Result<(), StateMachineError> {
+        self.check_machines_snapshot(snapshot, op)?;
+        // The long-term floor and the log under it may both change here.
+        self.long_term_backlog.forget();
         let Some(snapshot) = snapshot else {
             self.state_machines.reset();
             self.state_machines.advance_applied(op);
             return Ok(());
         };
-        if snapshot.op() != op {
-            return Err(StateMachineError::SnapshotOp {
-                expected: op,
-                found: snapshot.op(),
-            });
-        }
-        self.state_machines.restore(snapshot)
+        self.state_machines.restore(snapshot)?;
+        // The restored floor can stand above fresh objects the shard holds.
+        self.note_long_term_floor_to_cache();
+        Ok(())
     }
 }

@@ -41,7 +41,10 @@ pub struct MessageIterator {
 }
 
 impl MessageIterator {
-    pub(crate) fn new(inner: Arc<Mutex<RustIggyConsumer>>, idle_timeout: Option<Duration>) -> Self {
+    pub(crate) const fn new(
+        inner: Arc<Mutex<RustIggyConsumer>>,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             inner,
             idle_timeout,
@@ -84,13 +87,13 @@ impl MessageIterator {
         self.current.clone()
     }
 
-    pub fn key(&self) -> u64 {
+    pub const fn key(&self) -> u64 {
         self.key
     }
 
     // PHP's \Iterator contract fixes this method name, and PhpResult cannot
     // satisfy Iterator::next, so the standard trait is not implementable here.
-    #[allow(clippy::should_implement_trait)]
+
     pub fn next(&mut self) -> PhpResult {
         if self.current.is_some() {
             self.key += 1;
@@ -110,7 +113,7 @@ impl MessageIterator {
         self.next()
     }
 
-    pub fn valid(&self) -> bool {
+    pub const fn valid(&self) -> bool {
         self.current.is_some()
     }
 }

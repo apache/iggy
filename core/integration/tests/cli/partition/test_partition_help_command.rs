@@ -21,13 +21,12 @@ use serial_test::parallel;
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["partition", "help"],
-            format!(
-                r#"partition operations
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["partition", "help"],
+        format!(
+            r"partition operations
 
 {USAGE_PREFIX} partition <COMMAND>
 
@@ -36,12 +35,13 @@ Commands:
           and stream ID based on the given count. [alias: c]
   delete  Delete partitions for the specified topic ID
           and stream ID based on the given count. [alias: d]
+  list    List partitions for the specified topic ID
+          and stream ID. [alias: l]
   help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

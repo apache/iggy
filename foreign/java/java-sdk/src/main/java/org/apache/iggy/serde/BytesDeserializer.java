@@ -22,10 +22,12 @@ package org.apache.iggy.serde;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import org.apache.commons.lang3.ArrayUtils;
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.cluster.ClusterNode;
 import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.cluster.ClusterUid;
 import org.apache.iggy.cluster.TransportEndpoints;
 import org.apache.iggy.consumergroup.ConsumerGroup;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
@@ -61,6 +63,9 @@ import org.apache.iggy.system.MetadataChangeRecord;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataCurrentItem;
 import org.apache.iggy.system.OptionSpec;
+import org.apache.iggy.system.Page;
+import org.apache.iggy.system.PageCursor;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 import org.apache.iggy.topic.Topic;
 import org.apache.iggy.topic.TopicDetails;
@@ -80,6 +85,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -101,6 +107,7 @@ public final class BytesDeserializer {
     // A fetch names at most this many partitions, MAX_PARTITIONS_PER_REQUEST in core/binary_protocol/src/lib.rs.
     private static final int MAX_FETCH_SECTIONS = 1000;
     private static final int MIN_CLUSTER_NODE_BYTES = 19;
+    private static final int CLUSTER_UID_BYTES = 16;
     // A one-character key (length byte plus a byte of name), kind and flags
     // bytes, and empty length-prefixed default and description.
     private static final int MIN_OPTION_SPEC_BYTES = 2 + 1 + 1 + 4 + 4;
@@ -615,16 +622,17 @@ public final class BytesDeserializer {
         if (userId != 0) {
             userIdOptional = Optional.of(userId);
         }
-        var transport = response.readByte();
-        var transportString = "Tcp";
-        if (transport == 2) {
-            transportString = "Quic";
-        }
+        var transport = switch (response.readUnsignedByte()) {
+            case 1 -> "Tcp";
+            case 2 -> "Quic";
+            case 4 -> "WebSocket";
+            default -> "Unknown";
+        };
         var addressLength = response.readUnsignedIntLE();
         var address = response.readCharSequence(toInt(addressLength), StandardCharsets.UTF_8)
                 .toString();
         var consumerGroupsCount = response.readUnsignedIntLE();
-        return new ClientInfo(clientId, userIdOptional, address, transportString, consumerGroupsCount);
+        return new ClientInfo(clientId, userIdOptional, address, transport, consumerGroupsCount);
     }
 
     public static ConsumerGroupInfo readConsumerGroupInfo(ByteBuf response) {
@@ -681,6 +689,29 @@ public final class BytesDeserializer {
         return new ClusterMetadata(name, nodes);
     }
 
+    /**
+     * Reads {@code [name_len:u32][name][geo_origin_len:u32][geo_origin][has_cluster_uid:u8][cluster_uid:u128]},
+     * little-endian. The uid is on the wire in both cases, and zero when the marker is 0.
+     */
+    public static ClusterIdentity readClusterIdentity(ByteBuf response) {
+        var name = readU32PrefixedString(response, "cluster name");
+        var geoOrigin = readU32PrefixedString(response, "cluster geo origin");
+        if (response.readableBytes() < Byte.BYTES + CLUSTER_UID_BYTES) {
+            throw new IggyMalformedResponseException("Cluster identity needs " + (Byte.BYTES + CLUSTER_UID_BYTES)
+                    + " bytes for its cluster uid, got " + response.readableBytes());
+        }
+        short hasClusterUid = response.readUnsignedByte();
+        if (hasClusterUid > 1) {
+            throw new IggyMalformedResponseException("Cluster uid marker must be 0 or 1, got " + hasClusterUid);
+        }
+        var littleEndian = new byte[CLUSTER_UID_BYTES];
+        response.readBytes(littleEndian);
+        ArrayUtils.reverse(littleEndian);
+        Optional<ClusterUid> clusterUid =
+                hasClusterUid == 1 ? Optional.of(new ClusterUid(new BigInteger(1, littleEndian))) : Optional.empty();
+        return new ClusterIdentity(name, Optional.of(geoOrigin), clusterUid);
+    }
+
     public static ClusterNode readClusterNode(ByteBuf response) {
         int replicaId = response.readUnsignedByte();
         var name = readU32PrefixedString(response, "cluster node name");
@@ -722,6 +753,32 @@ public final class BytesDeserializer {
     /** Decodes a current state item body under its group code, all of {@code body} and nothing past it. */
     public static MetadataChangeBody readMetadataItemBody(int group, ByteBuf body) {
         return readMetadataChangesPart(() -> MetadataChangesReader.readItemBody(group, body));
+    }
+
+    /**
+     * Reads the reply of a list command: {@code [next_len:u8][next][count:u32][item]*}. A body short of {@code count}
+     * items, or with bytes after them, is malformed. The next cursor keeps its bytes as they came, because only the
+     * server reads them.
+     */
+    public static <T> Page<T> readPage(ByteBuf response, Function<ByteBuf, T> readItem) {
+        try {
+            byte[] next = new byte[response.readUnsignedByte()];
+            response.readBytes(next);
+            long count = response.readUnsignedIntLE();
+            // A server never sends more than MAX_LIMIT items, so a larger count does not size the allocation.
+            List<T> items = new ArrayList<>((int) Math.min(count, PageQuery.MAX_LIMIT));
+            for (long index = 0; index < count; index++) {
+                items.add(readItem.apply(response));
+            }
+            if (response.isReadable()) {
+                throw new IggyMalformedResponseException(
+                        "Malformed page: " + response.readableBytes() + " bytes after its " + count + " items");
+            }
+            // A cursor has 1 to 255 bytes, so a next of 0 bytes marks the last page.
+            return new Page<>(items, PageCursor.fromBytes(next));
+        } catch (IndexOutOfBoundsException truncated) {
+            throw new IggyMalformedResponseException("Malformed page: it is truncated", truncated);
+        }
     }
 
     public static UserInfoDetails readUserInfoDetails(ByteBuf response) {

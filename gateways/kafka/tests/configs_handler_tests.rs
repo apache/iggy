@@ -16,6 +16,13 @@
 // under the License.
 
 //! `DescribeConfigs`, `AlterConfigs` and `IncrementalAlterConfigs` with the bridge off.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use std::sync::Arc;
 
@@ -39,9 +46,10 @@ use iggy_gateway_kafka::auth::AuthenticatedPrincipal;
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
-    ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION, ERROR_TOPIC_AUTHORIZATION_FAILED, GatewayState,
-    is_supported_version, supported_api_ranges,
+    ERROR_INVALID_REQUEST, ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, GatewayState, is_supported_version, supported_api_ranges,
 };
+use iggy_gateway_kafka::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 use iggy_gateway_kafka::protocol::handlers::{
     alter_configs, describe_configs, incremental_alter_configs,
 };
@@ -143,11 +151,19 @@ async fn incremental_alter(
     principal: Option<&AuthenticatedPrincipal>,
     resources: Vec<IncrementalAlterConfigsResource>,
 ) -> IncrementalAlterConfigsResponse {
+    incremental_alter_on(&state_without_bridge(), principal, resources).await
+}
+
+async fn incremental_alter_on(
+    state: &GatewayState,
+    principal: Option<&AuthenticatedPrincipal>,
+    resources: Vec<IncrementalAlterConfigsResource>,
+) -> IncrementalAlterConfigsResponse {
     let request = IncrementalAlterConfigsRequest::default()
         .with_resources(resources)
         .with_validate_only(false);
     let outcome = incremental_alter_configs::handle(
-        &state_without_bridge(),
+        state,
         principal,
         INCREMENTAL_VERSION,
         encode(&request, INCREMENTAL_VERSION),
@@ -182,16 +198,27 @@ async fn incremental_alter_configs_without_a_bridge_returns_not_controller() {
 #[tokio::test]
 async fn incremental_alter_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
     const OVER_CAP: usize = 101;
-    let resources = (0..OVER_CAP)
+    let resources: Vec<IncrementalAlterConfigsResource> = (0..OVER_CAP)
         .map(|i| incremental_resource(&format!("topic-{i}")))
         .collect();
-    let response = incremental_alter(None, resources).await;
+    let response = incremental_alter(None, resources.clone()).await;
     assert_eq!(response.responses.len(), OVER_CAP);
     assert!(
         response
             .responses
             .iter()
             .all(|r| r.error_code == ERROR_POLICY_VIOLATION)
+    );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
+    let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
+    let admitted = incremental_alter_on(&raised, None, resources).await;
+    assert_eq!(admitted.responses.len(), OVER_CAP);
+    assert!(
+        admitted
+            .responses
+            .iter()
+            .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
     );
 }
 
@@ -208,6 +235,7 @@ async fn incremental_alter_configs_requires_manage_topics_before_the_stub() {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     };
 
     let denied = incremental_alter(
@@ -257,16 +285,16 @@ async fn describe_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
         .with_resources(resources)
         .with_include_synonyms(false)
         .with_include_documentation(false);
-    let outcome = describe_configs::handle(
-        &state_without_bridge(),
-        DESCRIBE_VERSION,
-        encode(&request, DESCRIBE_VERSION),
-    )
-    .await;
-    let response: DescribeConfigsResponse = decode(
-        outcome.expect_response("DescribeConfigs answers"),
-        DESCRIBE_VERSION,
-    );
+    let describe = async |state: &GatewayState| -> DescribeConfigsResponse {
+        let outcome =
+            describe_configs::handle(state, DESCRIBE_VERSION, encode(&request, DESCRIBE_VERSION))
+                .await;
+        decode(
+            outcome.expect_response("DescribeConfigs answers"),
+            DESCRIBE_VERSION,
+        )
+    };
+    let response = describe(&state_without_bridge()).await;
     assert_eq!(response.results.len(), OVER_CAP);
     assert!(
         response
@@ -274,6 +302,64 @@ async fn describe_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
             .iter()
             .all(|result| result.error_code == ERROR_POLICY_VIOLATION)
     );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
+    let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
+    let admitted = describe(&raised).await;
+    assert_eq!(admitted.results.len(), OVER_CAP);
+    assert!(
+        admitted
+            .results
+            .iter()
+            .all(|result| result.error_code == ERROR_NOT_CONTROLLER)
+    );
+}
+
+/// With an 8 KiB frame, the cap message of 100 refusals is more text than the frame holds. The
+/// refusals carry the message while it fits, and the response stays within the frame.
+#[tokio::test]
+async fn describe_configs_over_the_cap_should_fit_a_small_frame() {
+    const TOPICS: usize = 100;
+    const MAX_FRAME_SIZE: usize = 8 * 1024;
+    let resources = (0..TOPICS)
+        .map(|i| {
+            DescribeConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from(format!("t{i:02}")))
+                .with_configuration_keys(None)
+        })
+        .collect();
+    let request = DescribeConfigsRequest::default()
+        .with_resources(resources)
+        .with_include_synonyms(false)
+        .with_include_documentation(false);
+    let state = GatewayState::new(
+        None,
+        MAX_FRAME_SIZE,
+        0,
+        GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
+    )
+    .with_max_topics_per_admin_request(TOPICS - 1);
+    for (version, header) in [(1, 4), (4, 5)] {
+        let outcome = describe_configs::handle(&state, version, encode(&request, version)).await;
+        let body = outcome.expect_response("DescribeConfigs answers");
+        let frame = header + body.len();
+        assert!(frame <= MAX_FRAME_SIZE, "v{version}: {frame} bytes");
+        let response: DescribeConfigsResponse = decode(body, version);
+        assert_eq!(response.results.len(), TOPICS);
+        assert!(
+            response
+                .results
+                .iter()
+                .all(|result| result.error_code == ERROR_POLICY_VIOLATION)
+        );
+        let with_message = response
+            .results
+            .iter()
+            .take_while(|result| result.error_message.is_some())
+            .count();
+        assert!(with_message > 0 && with_message < TOPICS, "v{version}");
+    }
 }
 
 #[tokio::test]
@@ -294,17 +380,16 @@ async fn alter_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
     let request = AlterConfigsRequest::default()
         .with_resources(resources)
         .with_validate_only(false);
-    let outcome = alter_configs::handle(
-        &state_without_bridge(),
-        None,
-        ALTER_VERSION,
-        encode(&request, ALTER_VERSION),
-    )
-    .await;
-    let response: AlterConfigsResponse = decode(
-        outcome.expect_response("AlterConfigs answers"),
-        ALTER_VERSION,
-    );
+    let alter = async |state: &GatewayState| -> AlterConfigsResponse {
+        let outcome =
+            alter_configs::handle(state, None, ALTER_VERSION, encode(&request, ALTER_VERSION))
+                .await;
+        decode(
+            outcome.expect_response("AlterConfigs answers"),
+            ALTER_VERSION,
+        )
+    };
+    let response = alter(&state_without_bridge()).await;
     assert_eq!(response.responses.len(), OVER_CAP);
     assert!(
         response
@@ -312,4 +397,67 @@ async fn alter_configs_over_the_cap_is_rejected_even_with_the_bridge_off() {
             .iter()
             .all(|r| r.error_code == ERROR_POLICY_VIOLATION)
     );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it reach the stub.
+    let raised = state_without_bridge().with_max_topics_per_admin_request(OVER_CAP);
+    let admitted = alter(&raised).await;
+    assert_eq!(admitted.responses.len(), OVER_CAP);
+    assert!(
+        admitted
+            .responses
+            .iter()
+            .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
+    );
+}
+
+/// One request holds at most `MAX_REQUEST_ELEMENTS` array elements, counted before any cap.
+/// `AlterConfigs` counts each resource and each of its configuration entries, so with one entry per
+/// topic it reaches 2048 topics under the largest topic cap. One more topic gets one
+/// `INVALID_REQUEST` (42) for the whole request.
+#[tokio::test]
+async fn alter_configs_with_one_entry_per_topic_reaches_half_the_element_budget() {
+    let request = |topics: usize| {
+        let resources = (0..topics)
+            .map(|i| {
+                AlterConfigsResource::default()
+                    .with_resource_type(2)
+                    .with_resource_name(StrBytes::from(format!("topic-{i}")))
+                    .with_configs(vec![
+                        AlterableConfig::default()
+                            .with_name(StrBytes::from_static_str("retention.ms"))
+                            .with_value(Some(StrBytes::from_static_str("1000"))),
+                    ])
+            })
+            .collect();
+        AlterConfigsRequest::default()
+            .with_resources(resources)
+            .with_validate_only(false)
+    };
+    let state = state_without_bridge().with_max_topics_per_admin_request(MAX_REQUEST_ELEMENTS);
+    let alter = async |topics: usize| -> AlterConfigsResponse {
+        let outcome = alter_configs::handle(
+            &state,
+            None,
+            ALTER_VERSION,
+            encode(&request(topics), ALTER_VERSION),
+        )
+        .await;
+        decode(
+            outcome.expect_response("AlterConfigs answers"),
+            ALTER_VERSION,
+        )
+    };
+
+    let reached = alter(MAX_REQUEST_ELEMENTS / 2).await;
+    assert_eq!(reached.responses.len(), MAX_REQUEST_ELEMENTS / 2);
+    assert!(
+        reached
+            .responses
+            .iter()
+            .all(|r| r.error_code == ERROR_NOT_CONTROLLER)
+    );
+
+    let refused = alter(MAX_REQUEST_ELEMENTS / 2 + 1).await;
+    assert_eq!(refused.responses.len(), 1);
+    assert_eq!(refused.responses[0].error_code, ERROR_INVALID_REQUEST);
 }

@@ -26,7 +26,7 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    HeaderKind, HeaderValue, IggyError, OptionKey, OptionSpec as RustOptionSpec,
+    HeaderField, HeaderKind, IggyError, OptionKey, OptionSpec as RustOptionSpec,
     OptionsScope as RustOptionsScope, ResourceOptions,
 };
 
@@ -35,7 +35,8 @@ use crate::error::to_php_exception;
 /// Stream option keys, as the cases an update's reset list takes.
 ///
 /// No stream option is resettable in this release, so `Client::updateStream()` refuses every
-/// case with the error the server would return.
+/// case with the error the server would return. The source, fingerprint and shadow origin keys
+/// are read-only.
 #[php_enum]
 #[php(name = "Iggy\\StreamOptionKey")]
 #[derive(Clone, Copy)]
@@ -50,6 +51,8 @@ pub enum StreamOptionKey {
     EncryptionKeyFingerprint,
     #[php(value = "encryption_kek_fingerprint")]
     EncryptionKekFingerprint,
+    #[php(value = "shadow_origin")]
+    ShadowOrigin,
 }
 
 impl From<StreamOptionKey> for OptionKey {
@@ -60,6 +63,7 @@ impl From<StreamOptionKey> for OptionKey {
             StreamOptionKey::EncryptionKeySource => Self::EncryptionKeySource,
             StreamOptionKey::EncryptionKeyFingerprint => Self::EncryptionKeyFingerprint,
             StreamOptionKey::EncryptionKekFingerprint => Self::EncryptionKekFingerprint,
+            StreamOptionKey::ShadowOrigin => Self::ShadowOrigin,
         }
     }
 }
@@ -73,6 +77,7 @@ impl StubLiteral for StreamOptionKey {
             Self::EncryptionKeySource => "EncryptionKeySource",
             Self::EncryptionKeyFingerprint => "EncryptionKeyFingerprint",
             Self::EncryptionKekFingerprint => "EncryptionKekFingerprint",
+            Self::ShadowOrigin => "ShadowOrigin",
         };
         format!("\\Iggy\\StreamOptionKey::{case}")
     }
@@ -80,8 +85,10 @@ impl StubLiteral for StreamOptionKey {
 
 /// Topic option keys, as the cases an update's reset list takes.
 ///
-/// Only `MessageExpiry` and `MaxTopicSize` are resettable in this release. The server refuses
-/// every other case with its own category.
+/// Only `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize` are
+/// resettable in this release. The server refuses every other case with its own category. The
+/// durations of a geo topic, from `FreshUploadInterval` on, and the read cache settings,
+/// `ReadCacheSize` and `ReadAhead`, have no default to return to.
 #[php_enum]
 #[php(name = "Iggy\\TopicOptionKey")]
 #[derive(Clone, Copy)]
@@ -110,6 +117,34 @@ pub enum TopicOptionKey {
     PreallocateSegments,
     #[php(value = "replication_factor")]
     ReplicationFactor,
+    #[php(value = "segment_max_age")]
+    SegmentMaxAge,
+    #[php(value = "tiered_storage")]
+    TieredStorage,
+    #[php(value = "local_retention_age")]
+    LocalRetentionAge,
+    #[php(value = "local_retention_size")]
+    LocalRetentionSize,
+    #[php(value = "topic_type")]
+    TopicType,
+    #[php(value = "geo_mode")]
+    GeoMode,
+    #[php(value = "fresh_upload_interval")]
+    FreshUploadInterval,
+    #[php(value = "consumer_offset_upload_interval")]
+    ConsumerOffsetUploadInterval,
+    #[php(value = "positions_publish_interval")]
+    PositionsPublishInterval,
+    #[php(value = "tombstone_grace")]
+    TombstoneGrace,
+    #[php(value = "positions_resume_timeout")]
+    PositionsResumeTimeout,
+    #[php(value = "long_term_rewrite_max_interval")]
+    LongTermRewriteMaxInterval,
+    #[php(value = "read_cache_size")]
+    ReadCacheSize,
+    #[php(value = "read_ahead")]
+    ReadAhead,
 }
 
 impl From<TopicOptionKey> for OptionKey {
@@ -127,6 +162,20 @@ impl From<TopicOptionKey> for OptionKey {
             TopicOptionKey::SizeOfMessagesRequiredToSave => Self::SizeOfMessagesRequiredToSave,
             TopicOptionKey::PreallocateSegments => Self::PreallocateSegments,
             TopicOptionKey::ReplicationFactor => Self::ReplicationFactor,
+            TopicOptionKey::SegmentMaxAge => Self::SegmentMaxAge,
+            TopicOptionKey::TieredStorage => Self::TieredStorage,
+            TopicOptionKey::LocalRetentionAge => Self::LocalRetentionAge,
+            TopicOptionKey::LocalRetentionSize => Self::LocalRetentionSize,
+            TopicOptionKey::TopicType => Self::TopicType,
+            TopicOptionKey::GeoMode => Self::GeoMode,
+            TopicOptionKey::FreshUploadInterval => Self::FreshUploadInterval,
+            TopicOptionKey::ConsumerOffsetUploadInterval => Self::ConsumerOffsetUploadInterval,
+            TopicOptionKey::PositionsPublishInterval => Self::PositionsPublishInterval,
+            TopicOptionKey::TombstoneGrace => Self::TombstoneGrace,
+            TopicOptionKey::PositionsResumeTimeout => Self::PositionsResumeTimeout,
+            TopicOptionKey::LongTermRewriteMaxInterval => Self::LongTermRewriteMaxInterval,
+            TopicOptionKey::ReadCacheSize => Self::ReadCacheSize,
+            TopicOptionKey::ReadAhead => Self::ReadAhead,
         }
     }
 }
@@ -147,6 +196,20 @@ impl StubLiteral for TopicOptionKey {
             Self::SizeOfMessagesRequiredToSave => "SizeOfMessagesRequiredToSave",
             Self::PreallocateSegments => "PreallocateSegments",
             Self::ReplicationFactor => "ReplicationFactor",
+            Self::SegmentMaxAge => "SegmentMaxAge",
+            Self::TieredStorage => "TieredStorage",
+            Self::LocalRetentionAge => "LocalRetentionAge",
+            Self::LocalRetentionSize => "LocalRetentionSize",
+            Self::TopicType => "TopicType",
+            Self::GeoMode => "GeoMode",
+            Self::FreshUploadInterval => "FreshUploadInterval",
+            Self::ConsumerOffsetUploadInterval => "ConsumerOffsetUploadInterval",
+            Self::PositionsPublishInterval => "PositionsPublishInterval",
+            Self::TombstoneGrace => "TombstoneGrace",
+            Self::PositionsResumeTimeout => "PositionsResumeTimeout",
+            Self::LongTermRewriteMaxInterval => "LongTermRewriteMaxInterval",
+            Self::ReadCacheSize => "ReadCacheSize",
+            Self::ReadAhead => "ReadAhead",
         };
         format!("\\Iggy\\TopicOptionKey::{case}")
     }
@@ -203,31 +266,31 @@ impl OptionSpec {
 
     /// An update may set the key.
     #[php(getter)]
-    pub fn updatable(&self) -> bool {
+    pub const fn updatable(&self) -> bool {
         self.inner.updatable
     }
 
     /// An update may reset the key to its default.
     #[php(getter)]
-    pub fn resettable(&self) -> bool {
+    pub const fn resettable(&self) -> bool {
         self.inner.resettable
     }
 
     /// Accepted on create, never returned by a read.
     #[php(getter)]
-    pub fn secret(&self) -> bool {
+    pub const fn secret(&self) -> bool {
         self.inner.secret
     }
 
     /// Computed by the server and returned on reads, never accepted.
     #[php(getter, change_case = "snake_case")]
-    pub fn read_only(&self) -> bool {
+    pub const fn read_only(&self) -> bool {
         self.inner.read_only
     }
 
     /// A node that does not understand the key must not serve the resource.
     #[php(getter)]
-    pub fn critical(&self) -> bool {
+    pub const fn critical(&self) -> bool {
         self.inner.critical
     }
 
@@ -247,7 +310,7 @@ impl OptionSpec {
 ///
 /// A name listed twice, typed or raw, is refused as `InvalidCommand`, as server admission
 /// refuses a repeated reset name.
-pub(crate) fn reset_names<K: Into<OptionKey>>(
+pub fn reset_names<K: Into<OptionKey>>(
     typed: Vec<K>,
     raw: Option<Vec<String>>,
 ) -> PhpResult<(BTreeSet<OptionKey>, BTreeSet<String>)> {
@@ -265,7 +328,7 @@ pub(crate) fn reset_names<K: Into<OptionKey>>(
         if !names.insert(name.clone()) {
             return Err(to_php_exception(IggyError::InvalidCommand));
         }
-        raw_reset.insert(name);
+        let _: bool = raw_reset.insert(name);
     }
     Ok((reset, raw_reset))
 }
@@ -274,10 +337,7 @@ pub(crate) fn reset_names<K: Into<OptionKey>>(
 ///
 /// Integers that do not fit a PHP int, and 128-bit integers, are decimal strings. Raw values
 /// are binary strings.
-pub(crate) fn options_array(
-    options: &ResourceOptions,
-    explicit: bool,
-) -> PhpResult<ZBox<ZendHashTable>> {
+pub fn options_array(options: &ResourceOptions, explicit: bool) -> PhpResult<ZBox<ZendHashTable>> {
     let mut array = ZendHashTable::new();
     for (key, option) in options
         .iter()
@@ -285,13 +345,37 @@ pub(crate) fn options_array(
     {
         let name = key.as_str().map_err(to_php_exception)?;
         array
-            .insert(name, option_scalar(&option.value)?)
+            .insert(name, scalar(&option.value)?)
             .map_err(to_php_exception)?;
     }
     Ok(array)
 }
 
-fn option_scalar(value: &HeaderValue) -> PhpResult<Zval> {
+/// The kind of each option as a PHP array of option name to the text of `OptionSpec::$kind`, which
+/// the scalars of [`options_array`] do not tell.
+pub fn option_kinds(options: &ResourceOptions) -> PhpResult<ZBox<ZendHashTable>> {
+    let mut array = ZendHashTable::new();
+    for (key, option) in options {
+        let name = key.as_str().map_err(to_php_exception)?;
+        array
+            .insert(name, option.value.kind().to_string())
+            .map_err(to_php_exception)?;
+    }
+    Ok(array)
+}
+
+/// An unsigned 64-bit value as an int, or as a decimal string above `PHP_INT_MAX`.
+pub fn unsigned_scalar(number: u64) -> PhpResult<Zval> {
+    i64::try_from(number)
+        .map_or_else(
+            |_| number.to_string().into_zval(false),
+            |number| number.into_zval(false),
+        )
+        .map_err(to_php_exception)
+}
+
+/// An option value, or the key or the value of a user header, as a PHP scalar.
+pub fn scalar<T>(value: &HeaderField<T>) -> PhpResult<Zval> {
     let zval = match value.kind() {
         HeaderKind::Raw => Binary::new(value.as_bytes().to_vec()).into_zval(false),
         HeaderKind::String => value.as_str().map_err(to_php_exception)?.into_zval(false),
@@ -319,11 +403,7 @@ fn option_scalar(value: &HeaderValue) -> PhpResult<Zval> {
             i64::from(value.as_uint32().map_err(to_php_exception)?).into_zval(false)
         }
         HeaderKind::Uint64 => {
-            let number = value.as_uint64().map_err(to_php_exception)?;
-            match i64::try_from(number) {
-                Ok(number) => number.into_zval(false),
-                Err(_) => number.to_string().into_zval(false),
-            }
+            return unsigned_scalar(value.as_uint64().map_err(to_php_exception)?);
         }
         HeaderKind::Uint128 => value
             .as_uint128()

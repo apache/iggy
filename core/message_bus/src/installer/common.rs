@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 /// returns (or is cancelled) the dispatch only gets the remaining time.
 /// Two independent full-timeout awaits would let a stuck loser occupy
 /// up to `2 * timeout` of shutdown wall-clock on its own.
-#[allow(clippy::future_not_send)]
 pub(super) async fn drain_rejected_registration(rejected: RejectedRegistration, timeout: Duration) {
     let RejectedRegistration {
         sender,
@@ -43,12 +42,13 @@ pub(super) async fn drain_rejected_registration(rejected: RejectedRegistration, 
         reader_handle,
         conn_shutdown,
     } = rejected;
-    sender.close();
+    let _: bool = sender.close();
     conn_shutdown.trigger();
     let deadline = Instant::now() + timeout;
-    let _ = compio::time::timeout(timeout, writer_handle).await;
+    // Bounded wait: a task past the deadline is cancelled when its handle drops.
+    let _: Option<_> = compio::time::timeout(timeout, writer_handle).await.ok();
     let remaining = deadline.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
-        let _ = compio::time::timeout(remaining, reader_handle).await;
+        let _: Option<_> = compio::time::timeout(remaining, reader_handle).await.ok();
     }
 }

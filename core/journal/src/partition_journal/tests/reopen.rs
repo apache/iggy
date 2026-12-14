@@ -1,0 +1,653 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+#[compio::test]
+async fn given_buffered_appends_past_the_frontier_when_reopened_should_keep_and_publish_them() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    for buffered in [&second, &third] {
+        journal
+            .append_buffered(buffered.clone().into_frozen())
+            .await
+            .unwrap();
+    }
+    assert!(journal.contains(first.header()));
+    assert!(!journal.contains(second.header()));
+    drop(journal);
+    let (published, _) = JournalState::decode(&published_frontier(directory.path())).unwrap();
+    assert_eq!(published.head, 1);
+    let written = std::fs::read(data_path(directory.path(), 0)).unwrap();
+
+    // Twice: the second open reads what the first one published.
+    for _ in 0..2 {
+        let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(journal.head(), 3);
+        assert!(journal.contains(third.header()));
+        // The open writes the kept records again. A second crash during
+        // that leaves the file intact only if they are the same bytes.
+        assert_eq!(
+            std::fs::read(data_path(directory.path(), 0)).unwrap(),
+            written
+        );
+        let recovered = journal.prepares().await.unwrap();
+        for (recovered, appended) in recovered.iter().zip([&first, &second, &third]) {
+            assert_eq!(recovered.as_slice(), appended.as_slice());
+        }
+        assert_eq!(
+            journal.file.metadata().await.unwrap().len(),
+            journal.size_bytes()
+        );
+        let (published, _) = JournalState::decode(&published_frontier(directory.path())).unwrap();
+        assert_eq!(published.head, 3);
+        assert_eq!(published.certified_log_view, Some(0));
+    }
+}
+
+#[compio::test]
+async fn given_a_damaged_record_in_the_tail_when_reopened_should_keep_what_precedes_it() {
+    for damage in ["zeroed", "shortened"] {
+        let directory = tempdir().unwrap();
+        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap();
+        let first = prepare(1, 0);
+        let second = prepare(2, first.header().checksum);
+        let third = prepare(3, second.header().checksum);
+        let fourth = prepare(4, third.header().checksum);
+        journal.append(first.into_frozen()).await.unwrap();
+        for buffered in [&second, &third, &fourth] {
+            journal
+                .append_buffered(buffered.clone().into_frozen())
+                .await
+                .unwrap();
+        }
+        let damaged = journal.entries[&3];
+        let position = usize::try_from(damaged.position).unwrap();
+        let data = data_path(directory.path(), journal.state.generation);
+        drop(journal);
+        let mut records = std::fs::read(&data).unwrap();
+        match damage {
+            "zeroed" => records[position..position + damaged.length].fill(0),
+            "shortened" => records.truncate(position + PARTITION_WAL_BLOCK_SIZE / 2),
+            _ => unreachable!(),
+        }
+        std::fs::write(&data, &records).unwrap();
+
+        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap_or_else(|error| panic!("{damage}: a cut tail must not refuse: {error}"));
+        assert_eq!(journal.head(), 2, "{damage}");
+        assert!(journal.contains(second.header()), "{damage}");
+        // The intact fourth record follows damage, so nothing vouches for
+        // the chain it extends.
+        assert_eq!(std::fs::metadata(&data).unwrap().len(), damaged.position);
+        journal.append(third.clone().into_frozen()).await.unwrap();
+        drop(journal);
+        let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(journal.head(), 3, "{damage}");
+    }
+}
+
+#[compio::test]
+async fn given_a_zeroed_record_under_the_frontier_when_reopened_should_refuse_it_as_damage() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    let damaged = journal.entries[&2];
+    let position = usize::try_from(damaged.position).unwrap();
+    let data = data_path(directory.path(), journal.state.generation);
+    drop(journal);
+    let mut records = std::fs::read(&data).unwrap();
+    records[position..position + damaged.length].fill(0);
+    std::fs::write(&data, &records).unwrap();
+
+    // Boot fences one partition on this kind and stops the node on a
+    // failed call, so damage must not read as one.
+    let error = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .err()
+        .expect("a published record that is gone must refuse the open");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+}
+
+#[compio::test]
+async fn given_a_tail_record_of_a_later_view_when_reopened_should_stop_before_it_and_stay_certified()
+ {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare_in_view(3, second.header().checksum, 1);
+    let fourth = prepare_in_view(4, third.header().checksum, 1);
+    journal.append(first.into_frozen()).await.unwrap();
+    for buffered in [&second, &third, &fourth] {
+        journal
+            .append_buffered(buffered.clone().into_frozen())
+            .await
+            .unwrap();
+    }
+    assert_eq!(journal.certified_log_view(), None);
+    drop(journal);
+
+    // Keeping the later view would publish the cleared certificate, and
+    // the replica would boot barred from elections.
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 2);
+    assert_eq!(journal.certified_log_view(), Some(0));
+    assert_eq!(
+        journal.file.metadata().await.unwrap().len(),
+        journal.size_bytes()
+    );
+}
+
+#[compio::test]
+async fn given_no_certificate_when_reopened_should_keep_nothing_past_the_frontier() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    journal.truncate_from(2).await.unwrap();
+    journal.append_buffered(second.into_frozen()).await.unwrap();
+    drop(journal);
+
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.certified_log_view(), None);
+    assert_eq!(journal.head(), 1);
+}
+
+#[compio::test]
+async fn a_lost_frontier_slot_recovers_the_acknowledged_tail() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    // Publication alternates two slots of one file in place: no temporary
+    // name is created and renamed per acknowledgment.
+    let path = directory.path().join("frontier");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        FRONTIER_BYTES as u64
+    );
+    assert!(!directory.path().join("frontier.tmp").exists());
+    let newest = usize::try_from(journal.frontier_sequence % FRONTIER_SLOTS as u64).unwrap()
+        * PARTITION_WAL_BLOCK_SIZE;
+    drop(journal);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[newest..newest + PARTITION_WAL_BLOCK_SIZE].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    // The surviving slot names op 1, but op 2 was acknowledged: recovery
+    // walks past the frontier it could read and adopts the verified record.
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 2);
+    assert_eq!(journal.prepares().await.unwrap().len(), 2);
+}
+
+#[compio::test]
+async fn a_lost_frontier_slot_does_not_hide_damaged_acknowledged_records() {
+    for damage in ["zeroed", "shortened"] {
+        let directory = tempdir().unwrap();
+        let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .unwrap();
+        let first = prepare(1, 0);
+        let second = prepare(2, first.header().checksum);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.into_frozen()).await.unwrap();
+        let newest = usize::try_from(frontier_offset(journal.frontier_sequence)).unwrap();
+        let position = usize::try_from(journal.entries[&2].position).unwrap();
+        let data = data_path(directory.path(), journal.state.generation);
+        drop(journal);
+        let frontier = directory.path().join(FRONTIER_FILE_NAME);
+        let mut slots = std::fs::read(&frontier).unwrap();
+        slots[newest..newest + PARTITION_WAL_BLOCK_SIZE].fill(0);
+        std::fs::write(&frontier, &slots).unwrap();
+        let mut records = std::fs::read(&data).unwrap();
+        match damage {
+            "zeroed" => records[position..].fill(0),
+            "shortened" => records.truncate(position + PARTITION_WAL_BLOCK_SIZE / 2),
+            _ => unreachable!(),
+        }
+        std::fs::write(&data, &records).unwrap();
+        assert!(
+            PartitionPrepareJournal::open(directory.path(), 42, 7)
+                .await
+                .is_err(),
+            "{damage}: recovery must refuse uncertain acknowledged history"
+        );
+        assert_eq!(std::fs::read(&data).unwrap(), records);
+        assert_eq!(std::fs::read(&frontier).unwrap(), slots);
+    }
+}
+
+#[compio::test]
+async fn durable_append_covers_buffered_predecessors() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal
+        .append_buffered(first.clone().into_frozen())
+        .await
+        .unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    assert!(journal.contains(first.header()));
+    drop(journal);
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let entries = journal.prepares().await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].as_slice(), second.as_slice());
+}
+
+#[compio::test]
+async fn zeroed_interior_record_is_not_an_unwritten_tail() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    let length = journal.size_bytes();
+    let (result, _) = journal
+        .file
+        .write_all_at(vec![0; PARTITION_WAL_BLOCK_SIZE], 0)
+        .await
+        .into();
+    result.unwrap();
+    journal.file.sync_data().await.unwrap();
+    drop(journal);
+    assert!(
+        PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        File::open(data_path(directory.path(), 0))
+            .await
+            .unwrap()
+            .metadata()
+            .await
+            .unwrap()
+            .len(),
+        length
+    );
+}
+
+#[compio::test]
+async fn truncate_and_checkpoint_preserve_the_recoverable_history() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    for entry in [&first, &second, &third] {
+        journal.append(entry.clone().into_frozen()).await.unwrap();
+    }
+    journal.truncate_from(3).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    drop(journal);
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.head(), 2);
+    assert_eq!(journal.prepares().await.unwrap().len(), 2);
+    journal.append(third.into_frozen()).await.unwrap();
+    assert_eq!(journal.head(), 3);
+    assert!(journal.truncate_from(1).await.is_err());
+}
+
+#[compio::test]
+async fn missing_durable_tail_and_wrong_incarnation_are_rejected() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    journal.append(prepare(1, 0).into_frozen()).await.unwrap();
+    assert!(
+        PartitionPrepareJournal::open(directory.path(), 42, 8)
+            .await
+            .is_err()
+    );
+    journal.file.set_len(0).await.unwrap();
+    journal.file.sync_data().await.unwrap();
+    drop(journal);
+    assert!(
+        PartitionPrepareJournal::open(directory.path(), 42, 7)
+            .await
+            .is_err()
+    );
+}
+
+#[compio::test]
+async fn view_certificate_requires_complete_matching_history() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let checksum = first.header().checksum;
+    assert!(journal.certify_log_view(2, 1, checksum).await.is_err());
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.certify_log_view(2, 1, checksum).await.unwrap();
+    drop(journal);
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.certified_log_view(), Some(2));
+    journal.truncate_from(1).await.unwrap();
+    drop(journal);
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.certified_log_view(), None);
+}
+
+#[compio::test]
+async fn transferred_checkpoint_retains_its_prepare_after_restart() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let checkpoint = prepare(7, 1234);
+    let checksum = checkpoint.header().checksum;
+    let expected = checkpoint.as_slice().to_vec();
+    journal
+        .reset_with_prepare(checkpoint.into_frozen())
+        .await
+        .unwrap();
+    journal.certify_log_view(2, 7, checksum).await.unwrap();
+    drop(journal);
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 7);
+    assert_eq!(journal.certified_log_view(), Some(2));
+    let prepares = journal.take_recovered_prepares();
+    assert_eq!(prepares.len(), 1);
+    assert_eq!(prepares[0].as_slice(), expected);
+    journal
+        .append(prepare(8, checksum).into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn transferred_checkpoint_binds_the_next_accepted_parent() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    journal.reset(7, None).await.unwrap();
+    let next = prepare(8, 1234);
+    journal.append(next.clone().into_frozen()).await.unwrap();
+    drop(journal);
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 7);
+    assert_eq!(journal.head(), 8);
+    assert!(journal.contains(next.header()));
+}
+
+#[compio::test]
+async fn given_a_sparse_wal_when_its_ops_skip_the_other_log_should_recover_and_checkpoint_between_them()
+ {
+    const OTHER_LOG_CHECKSUM: u128 = 0xdead;
+    let directory = tempdir().unwrap();
+    let open = || {
+        PartitionPrepareJournal::open_with_options(
+            directory.path(),
+            42,
+            7,
+            DiskStorage,
+            WalOpenOptions {
+                sparse: true,
+                ..WalOpenOptions::default()
+            },
+        )
+    };
+    let first = prepare(1, 0);
+    // Ops 2 and 3 sit in the partition's other log.
+    let fourth = prepare(4, OTHER_LOG_CHECKSUM);
+    let mut journal = open().await.unwrap();
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    journal.append(fourth.clone().into_frozen()).await.unwrap();
+    assert_eq!(journal.first_op_above(1), Some(4));
+    journal
+        .certify_log_view(1, 3, OTHER_LOG_CHECKSUM)
+        .await
+        .unwrap();
+    drop(journal);
+
+    let mut journal = open().await.unwrap();
+    let recovered: Vec<u64> = journal
+        .take_recovered_prepares()
+        .iter()
+        .map(|prepare| prepare.header().op)
+        .collect();
+    assert_eq!(recovered, vec![1, 4]);
+    assert_eq!(journal.certified_log_view(), Some(1));
+    journal.checkpoint_at(3, OTHER_LOG_CHECKSUM).await.unwrap();
+    assert_eq!(journal.checkpoint_op(), 3);
+    assert_eq!(journal.head(), 4);
+    assert!(journal.checkpoint_at(4, OTHER_LOG_CHECKSUM).await.is_err());
+    drop(journal);
+
+    let mut journal = open().await.unwrap();
+    assert_eq!(journal.checkpoint_op(), 3);
+    assert_eq!(journal.checkpoint_checksum(), Some(OTHER_LOG_CHECKSUM));
+    let recovered: Vec<u64> = journal
+        .take_recovered_prepares()
+        .iter()
+        .map(|prepare| prepare.header().op)
+        .collect();
+    assert_eq!(recovered, vec![4]);
+}
+
+/// A checkpoint takes its ops out of the reload, and the record that the
+/// rewrite keeps at the checkpoint op does not count. A sparse log whose
+/// checkpoint op sits in the other log keeps nothing at it.
+#[compio::test]
+async fn given_checkpoints_when_measuring_the_reload_should_count_only_the_ops_above_them() {
+    const OTHER_LOG_CHECKSUM: u128 = 0xdead;
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    let record = |message: &Message<PrepareHeader>| {
+        record_length(message.header().size as usize).unwrap() as u64
+    };
+    for message in [&first, &second, &third] {
+        journal.append(message.clone().into_frozen()).await.unwrap();
+    }
+    assert_eq!(journal.reload_bytes(), journal.retained_bytes());
+
+    journal.checkpoint(2).await.unwrap();
+    assert_eq!(
+        (journal.retained_bytes(), journal.reload_bytes()),
+        (record(&second) + record(&third), record(&third))
+    );
+    journal.checkpoint(3).await.unwrap();
+    assert_eq!(
+        (journal.retained_bytes(), journal.reload_bytes()),
+        (record(&third), 0)
+    );
+
+    let sparse_directory = tempdir().unwrap();
+    let mut sparse = PartitionPrepareJournal::open_with_options(
+        sparse_directory.path(),
+        42,
+        7,
+        DiskStorage,
+        WalOpenOptions {
+            sparse: true,
+            ..WalOpenOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let fourth = prepare(4, OTHER_LOG_CHECKSUM);
+    sparse.append(first.clone().into_frozen()).await.unwrap();
+    sparse.append(fourth.clone().into_frozen()).await.unwrap();
+    sparse
+        .certify_log_view(1, 3, OTHER_LOG_CHECKSUM)
+        .await
+        .unwrap();
+    sparse.checkpoint_at(3, OTHER_LOG_CHECKSUM).await.unwrap();
+    assert_eq!(
+        (sparse.retained_bytes(), sparse.reload_bytes()),
+        (record(&fourth), record(&fourth))
+    );
+}
+
+#[compio::test]
+async fn given_a_certified_wal_when_discarding_an_unacknowledged_tail_should_keep_the_certificate()
+{
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    journal.append(second.into_frozen()).await.unwrap();
+    journal
+        .certify_log_view(3, 2, journal.entries[&2].checksum)
+        .await
+        .unwrap();
+
+    journal.discard_unacknowledged_tail(2).await.unwrap();
+    assert_eq!(journal.head(), 1);
+    assert_eq!(journal.certified_log_view(), Some(3));
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 1);
+    assert_eq!(journal.certified_log_view(), Some(3));
+    journal.truncate_from(1).await.unwrap();
+    assert_eq!(journal.certified_log_view(), None);
+}
+
+/// A WAL created mid-view publishes its first frontier at that view, so a
+/// crash right after it is created leaves no lower certificate behind.
+#[compio::test]
+async fn given_a_new_log_view_when_creating_a_wal_should_publish_it_and_keep_an_existing_one() {
+    let directory = tempdir().unwrap();
+    let options = WalOpenOptions {
+        sparse: true,
+        new_log_view: 5,
+        ..WalOpenOptions::default()
+    };
+    let journal =
+        PartitionPrepareJournal::open_with_options(directory.path(), 42, 7, DiskStorage, options)
+            .await
+            .unwrap();
+    assert_eq!(journal.certified_log_view(), Some(5));
+    drop(journal);
+    let reopened = PartitionPrepareJournal::open_with_options(
+        directory.path(),
+        42,
+        7,
+        DiskStorage,
+        WalOpenOptions {
+            new_log_view: 9,
+            ..options
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.certified_log_view(), Some(5));
+}
+
+#[compio::test]
+async fn given_a_contiguous_wal_when_an_op_skips_ahead_should_refuse_it() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    assert!(
+        journal
+            .append(prepare(3, first.header().checksum).into_frozen())
+            .await
+            .is_err()
+    );
+    assert!(journal.checkpoint_at(2, 0).await.is_err());
+    journal.allow_gaps();
+    journal
+        .append(prepare(3, 0xbeef).into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 3);
+}
+
+fn prepare_in_view(op: u64, parent: u128, view: u32) -> Message<PrepareHeader> {
+    let mut bytes = Owned::copy_from_slice(prepare(op, parent).as_slice());
+    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
+    );
+    header.view = view;
+    header.checksum = header.identity_checksum();
+    Message::try_from(bytes).unwrap()
+}

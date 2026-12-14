@@ -21,7 +21,6 @@ use crate::harness::context::TestContext;
 use crate::harness::error::TestBinaryError;
 use crate::harness::port_reserver::SinglePortReserver;
 use crate::harness::traits::{IggyServerDependent, TestBinary};
-use assert_cmd::prelude::CommandCargoExt;
 use rmcp::{
     RoleClient, ServiceExt,
     model::{ClientCapabilities, ClientConfig, Implementation, InitializeRequestParams},
@@ -40,8 +39,12 @@ use tokio::time::sleep;
 const TEST_VERBOSITY_ENV_VAR: &str = "IGGY_TEST_VERBOSE";
 const MCP_HEALTH_CHECK_RETRIES: u32 = common::DEFAULT_HEALTH_CHECK_RETRIES * 3;
 
+/// An MCP client session over streamable HTTP, from
+/// [`McpHandle::create_client`].
 pub type McpClient = RunningService<RoleClient, InitializeRequestParams>;
 
+/// An `iggy-mcp` process that serves MCP over HTTP for one iggy-server. Drop
+/// stops it and frees its port.
 pub struct McpHandle {
     server_id: u32,
     config: McpConfig,
@@ -66,10 +69,15 @@ impl std::fmt::Debug for McpHandle {
 }
 
 impl McpHandle {
-    pub fn http_address(&self) -> SocketAddr {
+    /// The address of the HTTP listener, reserved at construction.
+    #[must_use]
+    pub const fn http_address(&self) -> SocketAddr {
         self.server_address
     }
 
+    /// The URL of the MCP endpoint: [`Self::http_address`] and
+    /// [`McpConfig::http_path`].
+    #[must_use]
     pub fn mcp_url(&self) -> String {
         format!(
             "http://{}:{}{}",
@@ -79,6 +87,11 @@ impl McpHandle {
         )
     }
 
+    /// Opens an MCP session to [`Self::mcp_url`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::ClientCreation`] when the MCP handshake fails.
     pub async fn create_client(&self) -> Result<McpClient, TestBinaryError> {
         let mcp_url = self.mcp_url();
         let transport = StreamableHttpClientTransport::from_uri(mcp_url.clone());
@@ -97,6 +110,9 @@ impl McpHandle {
             })
     }
 
+    /// The captured stdout and stderr of the process, or a placeholder for a
+    /// stream that has no readable log file.
+    #[must_use]
     pub fn collect_logs(&self) -> (String, String) {
         common::collect_logs(&self.stdout_path, &self.stderr_path)
     }
@@ -129,6 +145,13 @@ impl McpHandle {
 }
 
 impl McpHandle {
+    /// A handle that is not started, with the id `server_id` in its log file
+    /// names. It reserves a free loopback port for its HTTP listener.
+    ///
+    /// # Panics
+    ///
+    /// When no port can be reserved.
+    #[must_use]
     pub fn with_server_id(config: McpConfig, context: Arc<TestContext>, server_id: u32) -> Self {
         let reserver = SinglePortReserver::new().expect("Failed to reserve port for MCP server");
         let server_address = reserver.address();
@@ -155,17 +178,13 @@ impl TestBinary for McpHandle {
         Self::with_server_id(config, context, 0)
     }
 
-    #[allow(deprecated)]
     fn start(&mut self) -> Result<(), TestBinaryError> {
         self.build_envs();
 
         let mut command = if let Some(ref path) = self.config.executable_path {
             Command::new(path)
         } else {
-            Command::cargo_bin("iggy-mcp").map_err(|e| TestBinaryError::ProcessSpawn {
-                binary: "iggy-mcp".to_string(),
-                source: std::io::Error::other(e.to_string()),
-            })?
+            common::cargo_bin_command("iggy-mcp")?
         };
 
         command.envs(&self.envs);
@@ -223,16 +242,15 @@ impl TestBinary for McpHandle {
         if let Some(pid) = self.pid().filter(|&p| !common::is_process_alive(p)) {
             let (stdout, stderr) = self.collect_logs();
             panic!(
-                "MCP server (pid {}) has crashed\n\n\
-                 === STDOUT ===\n{}\n\n\
-                 === STDERR ===\n{}",
-                pid, stdout, stderr
+                "MCP server (pid {pid}) has crashed\n\n\
+                 === STDOUT ===\n{stdout}\n\n\
+                 === STDERR ===\n{stderr}"
             );
         }
     }
 
     fn pid(&self) -> Option<u32> {
-        self.child_handle.as_ref().map(|c| c.id())
+        self.child_handle.as_ref().map(Child::id)
     }
 }
 
@@ -250,24 +268,20 @@ impl IggyServerDependent for McpHandle {
         let client = reqwest::Client::new();
 
         for retry in 0..MCP_HEALTH_CHECK_RETRIES {
-            match client.get(&http_address).send().await {
-                Ok(_) => {
-                    return Ok(());
-                }
-                Err(_) => {
-                    if retry == MCP_HEALTH_CHECK_RETRIES - 1 {
-                        return Err(TestBinaryError::HealthCheckFailed {
-                            binary: "iggy-mcp".to_string(),
-                            address: http_address,
-                            retries: MCP_HEALTH_CHECK_RETRIES,
-                        });
-                    }
-                    sleep(Duration::from_millis(
-                        common::DEFAULT_HEALTH_CHECK_INTERVAL_MS,
-                    ))
-                    .await;
-                }
+            if client.get(&http_address).send().await.is_ok() {
+                return Ok(());
             }
+            if retry == MCP_HEALTH_CHECK_RETRIES - 1 {
+                return Err(TestBinaryError::HealthCheckFailed {
+                    binary: "iggy-mcp".to_string(),
+                    address: http_address,
+                    retries: MCP_HEALTH_CHECK_RETRIES,
+                });
+            }
+            sleep(Duration::from_millis(
+                common::DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+            ))
+            .await;
         }
 
         unreachable!()

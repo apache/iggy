@@ -63,18 +63,6 @@ impl BenchmarkTransportProps for BenchmarkTransportCommand {
         self.inner().server_address()
     }
 
-    fn validate_certificate(&self) -> bool {
-        self.inner().validate_certificate()
-    }
-
-    fn client_address(&self) -> &str {
-        self.inner().client_address()
-    }
-
-    fn nodelay(&self) -> bool {
-        self.inner().nodelay()
-    }
-
     fn inner(&self) -> &dyn BenchmarkTransportProps {
         match self {
             Self::Http(args) => args,
@@ -107,18 +95,6 @@ impl BenchmarkTransportProps for HttpArgs {
 
     fn server_address(&self) -> &str {
         &self.server_address
-    }
-
-    fn validate_certificate(&self) -> bool {
-        panic!("Cannot validate certificate for HTTP transport!")
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for HTTP transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for HTTP transport is not supported!")
     }
 
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
@@ -166,18 +142,6 @@ impl BenchmarkTransportProps for TcpArgs {
         &self.server_address
     }
 
-    fn validate_certificate(&self) -> bool {
-        self.tls_validate_certificate
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for TCP transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        self.nodelay
-    }
-
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
@@ -215,18 +179,6 @@ impl BenchmarkTransportProps for QuicArgs {
         &self.server_address
     }
 
-    fn validate_certificate(&self) -> bool {
-        self.validate_certificate
-    }
-
-    fn client_address(&self) -> &str {
-        &self.client_address
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for QUIC transport is not supported!")
-    }
-
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
@@ -250,18 +202,6 @@ impl BenchmarkTransportProps for WebSocketArgs {
 
     fn server_address(&self) -> &str {
         &self.server_address
-    }
-
-    fn validate_certificate(&self) -> bool {
-        panic!("Cannot validate certificate for WebSocket transport!")
-    }
-
-    fn client_address(&self) -> &str {
-        panic!("Setting client address for WebSocket transport is not supported!")
-    }
-
-    fn nodelay(&self) -> bool {
-        panic!("Setting nodelay for WebSocket transport is not supported!")
     }
 
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {

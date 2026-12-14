@@ -33,14 +33,14 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::UpdateStreamResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub new_name: String,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) new_name: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::StreamNotFound];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::StreamNotFound];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -62,11 +62,17 @@ pub fn sample(
         Outcome::InvalidOptionValue | Outcome::OptionsBlockTooLarge => {
             unreachable!("the simulator only sends an empty update options block")
         }
+        Outcome::InvalidStreamName => {
+            unreachable!("the simulator names no stream with the shadow prefix")
+        }
+        Outcome::ShadowStreamReadOnly => {
+            unreachable!("the simulator has no geo peers, so it holds no shadow stream")
+        }
     }
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.update_stream(&input.stream, &input.new_name)
 }
 
@@ -80,12 +86,17 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::RenameStream {
             old: input.stream.clone(),
             new: input.new_name.clone(),
         },
-        _ => Effect::None,
+        Outcome::StreamNotFound
+        | Outcome::NameAlreadyExists
+        | Outcome::InvalidStreamName
+        | Outcome::ShadowStreamReadOnly
+        | Outcome::InvalidOptionValue
+        | Outcome::OptionsBlockTooLarge => Effect::None,
     }
 }

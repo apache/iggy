@@ -23,28 +23,28 @@ use serde::{Deserialize, Deserializer, Serializer};
 const HEX_U128_LENGTH: usize = 32;
 
 /// A 128-bit value as 32 lowercase hex characters.
-pub(crate) mod hex_u128 {
+pub mod hex_u128 {
     use super::{Deserialize, Deserializer, Serializer, parse};
 
-    pub(crate) fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&format!("{value:032x}"))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<u128, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
         let text = String::deserialize(deserializer)?;
         parse(&text)
     }
 }
 
 /// An optional 128-bit value as 32 lowercase hex characters or null.
-pub(crate) mod hex_u128_option {
+pub mod hex_u128_option {
     use super::{Deserialize, Deserializer, Serializer, parse};
 
-    // serde's `with` hands the field by reference.
-    #[allow(clippy::ref_option)]
-    pub(crate) fn serialize<S: Serializer>(
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field as `&Option<u128>`"
+    )]
+    pub fn serialize<S: Serializer>(
         value: &Option<u128>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -54,7 +54,7 @@ pub(crate) mod hex_u128_option {
         }
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<u128>, D::Error> {
         Option::<String>::deserialize(deserializer)?

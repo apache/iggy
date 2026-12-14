@@ -25,13 +25,18 @@ use crate::primitives::partition_history::ConsumerGroupOwner;
 /// Server-only partition barrier. Metadata membership alone cannot authorize offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallConsumerGroupOwnerRequest {
+    /// Partition incarnation that the fence applies to.
     pub incarnation: u64,
+    /// Consumer group id from the metadata allocator. Ids are never reused.
     pub group_id: u64,
+    /// The owner to install. Decode refuses a zero `generation`.
     pub owner: ConsumerGroupOwner,
+    /// Metadata op that decided the install. Decode refuses zero.
     pub metadata_op: u64,
 }
 
 impl InstallConsumerGroupOwnerRequest {
+    /// Wire size in bytes: `incarnation` and `group_id`, the 32-byte owner, then `metadata_op`.
     pub const ENCODED_SIZE: usize = 5 * size_of::<u64>() + size_of::<u128>();
 }
 

@@ -20,11 +20,10 @@
 package org.apache.iggy.message;
 
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.builder.EqualsBuilder;
-import org.apache.commons.lang3.builder.HashCodeBuilder;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 public record HeaderKey(HeaderKind kind, byte[] value) {
 
@@ -44,19 +43,15 @@ public record HeaderKey(HeaderKind kind, byte[] value) {
         if (this == o) {
             return true;
         }
-        if (o == null || getClass() != o.getClass()) {
+        if (!(o instanceof HeaderKey other)) {
             return false;
         }
-        HeaderKey headerKey = (HeaderKey) o;
-        return new EqualsBuilder()
-                .append(value, headerKey.value)
-                .append(kind, headerKey.kind)
-                .isEquals();
+        return kind == other.kind && Arrays.equals(value, other.value);
     }
 
     @Override
     public int hashCode() {
-        return new HashCodeBuilder(17, 37).append(kind).append(value).toHashCode();
+        return 31 * kind.hashCode() + Arrays.hashCode(value);
     }
 
     @Override

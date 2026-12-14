@@ -18,6 +18,17 @@
 //! Open several real client connections, call `bus.shutdown(timeout)`, and
 //! verify that all read tasks exit cleanly within the timeout.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{install_clients_locally, loopback};
@@ -43,7 +54,10 @@ async fn drains_all_clients_within_timeout() {
 
     // Open N clients. The streams are kept alive in `clients` so the
     // listener observes 5 live connections; we never read from them.
-    #[allow(clippy::collection_is_never_read)]
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector only keeps the client sockets open"
+    )]
     let mut clients: Vec<TcpStream> = Vec::with_capacity(5);
     for _ in 0..5 {
         let stream = TcpStream::connect(addr).await.unwrap();
@@ -105,7 +119,10 @@ async fn connection_drain_precedes_slow_background() {
     });
     bus.track_background(rogue);
 
-    #[allow(clippy::collection_is_never_read)]
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector only keeps the client sockets open"
+    )]
     let mut clients: Vec<TcpStream> = Vec::with_capacity(2);
     for _ in 0..2 {
         clients.push(TcpStream::connect(addr).await.unwrap());

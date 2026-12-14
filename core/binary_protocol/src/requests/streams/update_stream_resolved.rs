@@ -36,9 +36,13 @@ use bytes::BytesMut;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStreamResolvedRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// New stream name, `None` to keep the current one.
     pub name: Option<WireName>,
+    /// The keys to set, in canonical form. They are stored as options that the client set.
     pub explicit_options: WireOptions,
+    /// The keys to reset, with the defaults that the primary resolved for them.
     pub derived_options: WireOptions,
 }
 

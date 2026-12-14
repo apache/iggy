@@ -19,7 +19,7 @@ import Foundation
 import Iggy
 import Testing
 
-/// The shared metadata changes scenarios of `bdd/scenarios/metadata_changes.feature`.
+/// End-to-end tests of the metadata change log.
 /// Other suites run alongside, so every check names the streams this test
 /// created rather than the whole log. The keyed scenario needs a server
 /// encryption key and lives with the resource options suite below.

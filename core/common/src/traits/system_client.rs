@@ -24,6 +24,7 @@ use async_trait::async_trait;
 
 /// This trait defines the methods to interact with the system module.
 #[async_trait]
+#[whichever::dispatchable]
 pub trait SystemClient {
     /// Get the stats of the system such as PID, memory usage, streams count etc.
     ///
@@ -50,6 +51,7 @@ pub trait SystemClient {
     async fn describe_options(&self, scope: OptionsScope) -> Result<Vec<OptionSpec>, IggyError>;
     /// Ping the server to check if it's alive.
     async fn ping(&self) -> Result<(), IggyError>;
+    /// The interval between the pings that keep the connection alive.
     async fn heartbeat_interval(&self) -> NonZeroIggyDuration;
     /// Re-sync the cached consumer-group assignments from the coordinator.
     ///

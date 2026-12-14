@@ -269,6 +269,65 @@ func receiveInBackground(consumer *IggyConsumer) <-chan receivedOutcome {
 	return received
 }
 
+func TestIggyConsumer_RetainedBatchAfterPartitionRevocation(t *testing.T) {
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+		After: iggcon.CommitAfterDelivery,
+	}
+	for _, policy := range []struct {
+		name   string
+		commit iggcon.CommitPolicy
+	}{
+		{"manual", iggcon.ManualCommit()},
+		{"auto", iggcon.AutoCommitPolicy(auto)},
+		{"on read", iggcon.OnReadCommit()},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			client := newFakeClient()
+			client.assignments <- []uint32{1}
+			consumer, err := NewIggyConsumer(context.Background(), client, identifier(t, 1), identifier(t, 2),
+				iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(withCommit(waitOneSecond, policy.commit)),
+				WithRetryInterval(testRetryInterval))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, consumer.Shutdown(context.Background())) })
+
+			received := receiveInBackground(consumer)
+			client.nextRead(t).answer(section(1, 0, 1))
+			first := <-received
+			require.NoError(t, first.err)
+			require.Equal(t, uint32(1), first.message.PartitionID)
+			require.Equal(t, uint64(0), first.message.Checkpoint.Offset())
+			assign(t, client, consumer.reader, 2)
+
+			if policy.commit.Kind == iggcon.CommitOnRead {
+				second := <-receiveInBackground(consumer)
+				require.NoError(t, second.err)
+				require.Equal(t, uint32(1), second.message.PartitionID)
+				require.Equal(t, uint64(1), second.message.Checkpoint.Offset())
+				return
+			}
+
+			for {
+				read := client.nextRead(t)
+				if read.targets[0].PartitionId == 2 {
+					read.answer(section(2, 0))
+					break
+				}
+				read.answer()
+			}
+			second := <-receiveInBackground(consumer)
+			require.NoError(t, second.err)
+			require.Equal(t, uint32(2), second.message.PartitionID)
+			require.Equal(t, uint64(0), second.message.Checkpoint.Offset())
+			if policy.commit.Kind == iggcon.CommitAuto {
+				require.EventuallyWithT(t, func(collect *assert.CollectT) {
+					assert.Equal(collect, []store{{1, 0}}, client.recordedStores())
+				}, testTimeout, 5*time.Millisecond)
+			}
+		})
+	}
+}
+
 // An IggyConsumer still hands over a batch of an earlier assignment after its
 // partition came back, since the server stored it, but the batch is no close
 // point. Shutdown moves the offset back before the queued batch of the new

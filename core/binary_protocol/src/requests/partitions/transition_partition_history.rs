@@ -25,11 +25,14 @@ use crate::codec::{WireDecode, WireEncode, read_u64_le};
 /// committed, the partition refuses every later request of that incarnation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransitionPartitionHistoryRequest {
+    /// Partition incarnation to fence.
     pub incarnation: u64,
+    /// Metadata op of the deletion. Decode refuses zero.
     pub metadata_op: u64,
 }
 
 impl TransitionPartitionHistoryRequest {
+    /// Wire size in bytes: `incarnation` and `metadata_op`, each a little-endian `u64`.
     pub const ENCODED_SIZE: usize = 2 * size_of::<u64>();
 }
 

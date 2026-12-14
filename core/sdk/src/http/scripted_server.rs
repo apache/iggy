@@ -24,6 +24,7 @@ use crate::prelude::{
     PolledMessages, StreamDetails, TopicDetails,
 };
 use reqwest::Url;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,6 +88,14 @@ impl Reply {
             body: String::new(),
             cut: false,
             stall: false,
+        }
+    }
+
+    /// A body that is not the server's, as a proxy in front of it renders.
+    pub(super) fn text(status: u16, body: &str) -> Self {
+        Self {
+            body: body.to_owned(),
+            ..Self::empty(status)
         }
     }
 
@@ -162,7 +171,7 @@ impl Reply {
             messages_count: 0,
             topics_count: 0,
             topics: Vec::new(),
-            options: Default::default(),
+            options: BTreeMap::default(),
         };
         Self {
             status: Some(200),
@@ -191,6 +200,10 @@ impl ScriptedServer {
         let started = Instant::now();
         let task = tokio::spawn(async move {
             let mut replies = replies.into_iter();
+            #[expect(
+                clippy::collection_is_never_read,
+                reason = "the vector keeps each stalled connection open, so its client waits for a reply that never comes"
+            )]
             let mut stalled = Vec::new();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -259,7 +272,7 @@ impl Drop for ScriptedServer {
 }
 
 /// Topic details whose partitions carry `contexts`, keyed by partition id.
-pub(crate) fn topic_details_json(contexts: &[(u32, PartitionContext)]) -> String {
+pub fn topic_details_json(contexts: &[(u32, PartitionContext)]) -> String {
     let partitions = contexts
         .iter()
         .map(|&(id, context)| Partition {
@@ -282,7 +295,7 @@ pub(crate) fn topic_details_json(contexts: &[(u32, PartitionContext)]) -> String
         messages_count: 0,
         partitions_count: u32::try_from(partitions.len()).unwrap(),
         partitions,
-        options: Default::default(),
+        options: BTreeMap::default(),
     })
     .unwrap()
 }

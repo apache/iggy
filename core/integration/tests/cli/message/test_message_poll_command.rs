@@ -22,10 +22,21 @@ use assert_cmd::assert::Assert;
 use async_trait::async_trait;
 use bytes::Bytes;
 use iggy::prelude::*;
+use integration::harness::cargo_bin_path;
 use predicates::str::{contains, starts_with};
 use serial_test::parallel;
 use std::collections::BTreeMap;
 use std::str::FromStr;
+
+enum PollInput {
+    Offset(u64),
+    First,
+    Next,
+    Last,
+    UnixMicros,
+    Rfc3339,
+    Since(&'static str),
+}
 
 struct TestMessagePollCmd {
     stream_name: String,
@@ -34,16 +45,20 @@ struct TestMessagePollCmd {
     messages: Vec<String>,
     partition_id: u32,
     message_count: usize,
-    strategy: PollingStrategy,
+    strategy: PollInput,
     show_headers: bool,
     headers: (HeaderKey, HeaderValue),
     // These will be populated after creating the resources
     actual_stream_id: Option<u32>,
     actual_topic_id: Option<u32>,
+    cutoff: Option<IggyTimestamp>,
 }
 
 impl TestMessagePollCmd {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
     fn new(
         stream_name: String,
         topic_name: String,
@@ -51,7 +66,7 @@ impl TestMessagePollCmd {
         messages: &[String],
         partition_id: u32,
         message_count: usize,
-        strategy: PollingStrategy,
+        strategy: PollInput,
         show_headers: bool,
         headers: (HeaderKey, HeaderValue),
     ) -> Self {
@@ -69,18 +84,25 @@ impl TestMessagePollCmd {
             headers,
             actual_stream_id: None,
             actual_topic_id: None,
+            cutoff: None,
         }
     }
 
     fn to_args(&self) -> Vec<String> {
-        let mut command = match self.strategy.kind {
-            PollingKind::Offset => vec!["--offset".into(), format!("{}", self.strategy.value)],
-            PollingKind::Timestamp => {
-                todo!("Timestamp based message polling is not supported yet")
-            }
-            PollingKind::First => vec!["--first".into()],
-            PollingKind::Next => vec!["--next".into()],
-            PollingKind::Last => vec!["--last".into()],
+        let mut command = match self.strategy {
+            PollInput::Offset(offset) => vec!["--offset".into(), offset.to_string()],
+            PollInput::UnixMicros => vec![
+                "--timestamp".into(),
+                self.cutoff.unwrap().as_micros().to_string(),
+            ],
+            PollInput::Rfc3339 => vec![
+                "--timestamp".into(),
+                self.cutoff.unwrap().to_rfc3339_string(),
+            ],
+            PollInput::Since(duration) => vec!["--since".into(), duration.into()],
+            PollInput::First => vec!["--first".into()],
+            PollInput::Next => vec!["--next".into()],
+            PollInput::Last => vec!["--last".into()],
         };
 
         command.extend(vec![
@@ -94,14 +116,14 @@ impl TestMessagePollCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -150,15 +172,40 @@ impl IggyCmdTestCase for TestMessagePollCmd {
             })
             .collect::<Vec<_>>();
 
-        let send_status = client
-            .send_messages(
-                &stream.id.try_into().unwrap(),
-                &topic.id.try_into().unwrap(),
-                &Partitioning::partition_id(self.partition_id),
-                &mut messages,
-            )
-            .await;
-        assert!(send_status.is_ok());
+        let stream_id = stream.id.try_into().unwrap();
+        let topic_id = topic.id.try_into().unwrap();
+        let partitioning = Partitioning::partition_id(self.partition_id);
+        let mut batch = messages.as_mut_slice();
+        let use_second_batch_time =
+            matches!(self.strategy, PollInput::UnixMicros | PollInput::Rfc3339);
+        if use_second_batch_time {
+            // Give the first message its own broker timestamp, before the cutoff.
+            let (first, rest) = batch.split_at_mut(1);
+            client
+                .send_messages(&stream_id, &topic_id, &partitioning, first)
+                .await
+                .unwrap();
+            batch = rest;
+        }
+        client
+            .send_messages(&stream_id, &topic_id, &partitioning, batch)
+            .await
+            .unwrap();
+
+        if use_second_batch_time {
+            let at_cutoff = client
+                .poll_messages(
+                    &stream_id,
+                    &topic_id,
+                    self.partition_id,
+                    &Consumer::default(),
+                    &PollingStrategy::offset(1),
+                    PollOptions::default(),
+                )
+                .await
+                .unwrap();
+            self.cutoff = Some(at_cutoff.messages[0].header.timestamp.into());
+        }
     }
 
     fn get_command(&self) -> IggyCmdCommand {
@@ -170,17 +217,14 @@ impl IggyCmdTestCase for TestMessagePollCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let polled_status = match self.message_count {
             1 => "Polled 1 message".into(),
@@ -201,38 +245,37 @@ impl IggyCmdTestCase for TestMessagePollCmd {
                     self.headers.0.to_string_value()
                 )))
                 .stdout(contains(self.headers.1.kind().to_string()))
-                .stdout(contains(self.headers.1.to_string_value()).count(self.message_count))
+                .stdout(contains(self.headers.1.to_string_value()).count(self.message_count));
         }
 
         // Check if messages are printed based on the strategy
-        match self.strategy.kind {
-            PollingKind::Offset => {
+        match self.strategy {
+            PollInput::Offset(offset) => {
                 self.messages
                     .iter()
-                    .skip(self.strategy.value as usize)
+                    .skip(usize::try_from(offset).unwrap())
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            PollingKind::First => {
-                self.messages
-                    .iter()
-                    .take(self.message_count)
-                    .fold(status, |status, message| status.stdout(contains(message)));
-            }
-            PollingKind::Next => {
+            PollInput::First | PollInput::Next | PollInput::Since(_) => {
                 self.messages
                     .iter()
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            PollingKind::Last => {
+            PollInput::Last => {
                 self.messages
                     .iter()
                     .rev()
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            _ => {}
+            PollInput::UnixMicros | PollInput::Rfc3339 => {
+                self.messages[1..]
+                    .iter()
+                    .take(self.message_count)
+                    .fold(status, |status, message| status.stdout(contains(message)));
+            }
         }
     }
 
@@ -275,13 +318,16 @@ pub async fn should_be_successful() {
         HeaderValue::from_str("value1").unwrap(),
     );
 
-    let test_parameters: Vec<(u32, usize, PollingStrategy, bool)> = vec![
-        (0, 1, PollingStrategy::offset(0), true),
-        (1, 5, PollingStrategy::offset(0), true),
-        (2, 3, PollingStrategy::offset(3), true),
-        (3, 5, PollingStrategy::first(), true),
-        (0, 4, PollingStrategy::last(), true),
-        (1, 3, PollingStrategy::next(), false),
+    let test_parameters = [
+        (0, 1, PollInput::Offset(0), true),
+        (1, 5, PollInput::Offset(0), true),
+        (2, 3, PollInput::Offset(3), true),
+        (3, 5, PollInput::First, true),
+        (0, 4, PollInput::Last, true),
+        (1, 3, PollInput::Next, false),
+        (0, 2, PollInput::UnixMicros, false),
+        (0, 2, PollInput::Rfc3339, false),
+        (0, 2, PollInput::Since("1h"), false),
     ];
 
     iggy_cmd_test.setup().await;
@@ -302,16 +348,25 @@ pub async fn should_be_successful() {
     }
 }
 
+#[test]
+fn given_since_without_a_unit_when_polling_should_report_a_clap_error() {
+    assert_cmd::Command::new(cargo_bin_path("iggy").unwrap())
+        .args(["message", "poll", "--since", "3600", "stream", "topic", "0"])
+        .assert()
+        .code(2)
+        .stderr(contains("invalid value '3600' for '--since <DURATION>'"));
+}
+
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "poll", "--help"],
             format!(
-                r#"Poll messages from given topic ID and given stream ID
+                r"Poll messages from given topic ID and given stream ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -321,10 +376,13 @@ Examples:
  iggy message poll --offset 0 stream 2 1
  iggy message poll --offset 0 1 topic 1
  iggy message poll --offset 0 stream topic 1
+ iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
+ iggy message poll --timestamp 1791453600000000 stream topic 1
+ iggy message poll --since 15min stream topic 1
  iggy message poll --consumer-group group --next stream topic
- iggy message poll --consumer-group group --follow stream topic
+ iggy message poll --consumer-group group --next --follow stream topic
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>
@@ -372,6 +430,15 @@ Options:
           Start polling after the last polled message based
           on the stored consumer offset
 
+      --timestamp <TIME>
+          Polling strategy - start at or after the given timestamp
+{CLAP_INDENT}
+          Use an RFC 3339 timestamp, Unix microseconds, or a positive duration such as 15min.
+          Relative durations use the CLI host's clock.
+
+      --since <DURATION>
+          Polling strategy - look back from the CLI host's current time (e.g. 15min)
+
   -c, --consumer <CONSUMER>
           Regular consumer which will poll messages
 {CLAP_INDENT}
@@ -417,24 +484,24 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "poll", "-h"],
             format!(
-                r#"Poll messages from given topic ID and given stream ID
+                r"Poll messages from given topic ID and given stream ID
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>     ID of the stream from which message will be polled
@@ -448,14 +515,16 @@ Options:
   -f, --first                            Polling strategy - start polling from the first message in the partition
   -l, --last                             Polling strategy - start polling from the last message in the partition
   -n, --next                             Polling strategy - start polling from the next message
+      --timestamp <TIME>                 Polling strategy - start at or after the given timestamp
+      --since <DURATION>                 Polling strategy - look back from the CLI host's current time (e.g. 15min)
   -c, --consumer <CONSUMER>              Regular consumer which will poll messages [default: 0]
   -g, --consumer-group <CONSUMER_GROUP>  Name of the consumer group which will poll messages
       --follow                           Keep polling until interrupted with Ctrl-C
   -s, --show-headers                     Include the message headers in the output
       --output-file <OUTPUT_FILE>        Store polled message into file in binary format
   -h, --help                             Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

@@ -31,7 +31,7 @@ struct TestClientListCmd {
 }
 
 impl TestClientListCmd {
-    fn new(output: OutputFormat) -> Self {
+    const fn new(output: OutputFormat) -> Self {
         Self {
             output,
             client_id: None,
@@ -92,13 +92,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["client", "list", "--help"],
-            format!(
-                r#"List all currently connected clients to iggy server
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["client", "list", "--help"],
+        format!(
+            r"List all currently connected clients to iggy server
 
 Clients shall not to be confused with the users
 
@@ -118,30 +117,29 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["client", "list", "-h"],
             format!(
-                r#"List all currently connected clients to iggy server
+                r"List all currently connected clients to iggy server
 
 {USAGE_PREFIX} client list [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  List mode (table or list) [default: table] [possible values: table, list]
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

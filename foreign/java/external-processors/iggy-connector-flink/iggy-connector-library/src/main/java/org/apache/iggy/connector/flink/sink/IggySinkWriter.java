@@ -44,6 +44,10 @@ import java.util.Optional;
 /**
  * Sink writer implementation for writing records to Iggy.
  * Buffers records and flushes them in batches for efficiency.
+ *
+ * <p>A record is serialized when it is written, so a record that cannot be serialized fails that write and never
+ * reaches the buffer that {@link #close()} flushes, and a buffered record does not depend on an object that Flink may
+ * reuse for the next record.
  */
 public class IggySinkWriter<T> implements SinkWriter<T> {
 
@@ -57,7 +61,8 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     private final Duration flushInterval;
     private final PartitioningStrategy partitioningStrategy;
 
-    private final List<T> buffer;
+    private final List<Message> buffer;
+    private Optional<Integer> batchPartitionKey = Optional.empty();
     private long lastFlushTime;
     private long totalWritten;
 
@@ -124,7 +129,11 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     @Override
     public void write(T element, Context context) throws IOException {
         log.debug("IggySinkWriter.write() called - element: {}, buffer size: {}", element, buffer.size());
-        buffer.add(element);
+        byte[] payload = serializer.serialize(element);
+        if (buffer.isEmpty() && partitioningStrategy != PartitioningStrategy.BALANCED) {
+            batchPartitionKey = serializer.extractPartitionKey(element);
+        }
+        buffer.add(createMessage(payload));
 
         // Flush if batch size reached or flush interval exceeded
         if (buffer.size() >= batchSize || shouldFlushByTime()) {
@@ -147,22 +156,14 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
                 topicId);
 
         try {
-            // Serialize all buffered records
-            List<Message> messages = new ArrayList<>(buffer.size());
-            for (T element : buffer) {
-                byte[] payload = serializer.serialize(element);
-                // Use createMessage to avoid String conversion
-                messages.add(createMessage(payload));
-            }
-
             // Determine partitioning
             Partitioning partitioning = determinePartitioning();
 
             StreamId stream = parseStreamId(streamId);
             TopicId topic = parseTopicId(topicId);
 
-            log.debug("IggySinkWriter: Sending {} messages with partitioning={}", messages.size(), partitioning);
-            tcpClient.messages().sendMessages(stream, topic, partitioning, messages);
+            log.debug("IggySinkWriter: Sending {} messages with partitioning={}", buffer.size(), partitioning);
+            tcpClient.messages().sendMessages(stream, topic, partitioning, buffer);
 
             totalWritten += buffer.size();
             log.debug("IggySinkWriter: Successfully sent {} messages. Total written: {}", buffer.size(), totalWritten);
@@ -221,22 +222,14 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
                 return Partitioning.balanced();
             case PARTITION_ID:
                 // Use first element's partition key if available
-                if (!buffer.isEmpty()) {
-                    Optional<Integer> partitionKey = serializer.extractPartitionKey(buffer.get(0));
-                    if (partitionKey.isPresent()) {
-                        return Partitioning.partitionId(partitionKey.get().longValue());
-                    }
-                }
-                return Partitioning.balanced();
+                return batchPartitionKey
+                        .map(partitionKey -> Partitioning.partitionId(partitionKey.longValue()))
+                        .orElseGet(Partitioning::balanced);
             case MESSAGE_KEY:
                 // Use first element's partition key as message key
-                if (!buffer.isEmpty()) {
-                    Optional<Integer> partitionKey = serializer.extractPartitionKey(buffer.get(0));
-                    if (partitionKey.isPresent()) {
-                        return Partitioning.messagesKey(String.valueOf(partitionKey.get()));
-                    }
-                }
-                return Partitioning.balanced();
+                return batchPartitionKey
+                        .map(partitionKey -> Partitioning.messagesKey(String.valueOf(partitionKey)))
+                        .orElseGet(Partitioning::balanced);
             default:
                 return Partitioning.balanced();
         }
@@ -245,7 +238,7 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     /**
      * Parses stream ID from string (supports both numeric and named streams).
      */
-    private StreamId parseStreamId(String streamIdStr) {
+    static StreamId parseStreamId(String streamIdStr) {
         try {
             return StreamId.of(Long.parseLong(streamIdStr));
         } catch (NumberFormatException e) {

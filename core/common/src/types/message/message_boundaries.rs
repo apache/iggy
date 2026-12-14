@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Byte ranges of the messages in a batch buffer, read from the index entries
+/// of the batch.
 #[derive(Clone, Copy)]
 pub struct IggyMessageBoundaries<'a> {
     indexes: &'a [u8],
@@ -24,6 +26,10 @@ pub struct IggyMessageBoundaries<'a> {
 }
 
 impl<'a> IggyMessageBoundaries<'a> {
+    /// Boundaries of `count` messages in a buffer of `messages_len` bytes.
+    /// `base_position` is the position that the index positions count from.
+    /// `None` when `indexes` holds fewer than `count` entries.
+    #[must_use]
     pub fn new(
         indexes: &'a [u8],
         messages_len: usize,
@@ -44,10 +50,15 @@ impl<'a> IggyMessageBoundaries<'a> {
         })
     }
 
-    pub fn count(&self) -> usize {
+    /// Number of messages.
+    #[must_use]
+    pub const fn count(&self) -> usize {
         self.count
     }
 
+    /// Start and end byte of message `index` in the messages buffer. `None`
+    /// when `index` is out of range or its index entries do not fit the buffer.
+    #[must_use]
     pub fn boundaries(&self, index: usize) -> Option<(usize, usize)> {
         if index >= self.count {
             return None;

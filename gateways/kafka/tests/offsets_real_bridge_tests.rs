@@ -19,6 +19,16 @@
 //! with a connected [`GatewayState`]. The offsets live in Iggy as external group offsets, so they
 //! outlive the gateway. Responses are decoded by hand for the reason that
 //! `create_topics_real_bridge_tests.rs` gives.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -128,6 +138,7 @@ fn principal(read_topics: bool) -> AuthenticatedPrincipal {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     }
 }
 

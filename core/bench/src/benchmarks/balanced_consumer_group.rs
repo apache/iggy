@@ -17,6 +17,7 @@
 
 use super::benchmark::Benchmarkable;
 use crate::utils::ClientFactory;
+use crate::utils::warmup::BenchmarkWarmup;
 use crate::{
     args::common::IggyBenchArgs,
     benchmarks::common::{build_consumer_futures, init_consumer_groups},
@@ -25,7 +26,7 @@ use async_trait::async_trait;
 use bench_report::{benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics};
 use iggy::prelude::*;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct BalancedConsumerGroupBenchmark {
@@ -54,9 +55,10 @@ impl Benchmarkable for BalancedConsumerGroupBenchmark {
 
         init_consumer_groups(cf, &args).await?;
 
-        let consumer_futures = build_consumer_futures(cf, &args);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer_futures = build_consumer_futures(cf, &args, warmup);
         for fut in consumer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

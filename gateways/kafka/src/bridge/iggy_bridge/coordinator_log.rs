@@ -34,16 +34,15 @@ use bytes::Bytes;
 use futures::future::join_all;
 use iggy::prelude::{
     Consumer, ConsumerGroupClient, Durability, Identifier, IggyByteSize, IggyClient, IggyDuration,
-    IggyError, IggyExpiry, IggyMessage, MaxTopicSize, MessageClient, Partitioning, PollOptions,
-    PollingStrategy, TopicClient, TopicCreateOptions, TopicDetails,
+    IggyError, IggyExpiry, IggyMessage, MaxTopicSize, MessageClient, PollOptions, PollingStrategy,
+    TopicClient, TopicCreateOptions, TopicDetails,
 };
 use iggy_common::MIN_TOPIC_SEGMENT_SIZE;
-use tokio::time::Instant;
 use tracing::{debug, info};
 
 use super::{
-    IggyBridge, ONE_MESSAGE_MAX_BYTES, REQUEST_TIMEOUT, cluster_id_stream, connect_client,
-    metadata_write_on, resolve_blocker, sign_out_and_shut_down, with_request_timeout,
+    IggyBridge, ONE_MESSAGE_MAX_BYTES, Unsettled, cluster_id_stream, connect_client,
+    metadata_write_on, send_settled, sign_out_and_shut_down, with_request_timeout,
 };
 use crate::bridge::error::BridgeError;
 
@@ -82,20 +81,24 @@ const READ_BYTES: u32 = 64 * 1024 * 1024;
 /// One record as the log returns it.
 #[derive(Debug, Clone)]
 pub struct LoggedRecord {
-    pub offset: u64,
-    pub id: u128,
+    pub(crate) offset: u64,
+    pub(crate) id: u128,
     /// When Iggy stored the record, in microseconds since the Unix epoch.
     pub timestamp: u64,
-    pub payload: Bytes,
+    pub(crate) payload: Bytes,
 }
 
 /// The call to Iggy that failed while preparing the coordinator log, named in
 /// [`BridgeError::CoordinatorLogCall`] with the permission it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinatorLogCall {
+    /// The read of a topic of the coordinator log.
     ReadTopic,
+    /// The create of a topic of the coordinator log.
     CreateTopic,
+    /// The read of the lease group of the coordinator log.
     ReadGroup,
+    /// The create of the lease group of the coordinator log.
     CreateGroup,
 }
 
@@ -128,13 +131,14 @@ impl fmt::Display for CoordinatorLogCall {
     }
 }
 
-/// A topic of the coordinator log, as a gateway creates it.
-struct LogTopic {
-    name: &'static str,
-    partitions: u32,
-    expiry: Duration,
-    durability: Durability,
-    segment_bytes: Option<u64>,
+/// A topic that a gateway keeps for itself in the stream of the cluster id, as it creates it.
+pub(super) struct LogTopic {
+    pub(super) name: &'static str,
+    pub(super) partitions: u32,
+    pub(super) expiry: Duration,
+    pub(super) max_size: MaxTopicSize,
+    pub(super) durability: Durability,
+    pub(super) segment_bytes: Option<u64>,
 }
 
 /// The Iggy calls of the coordinator log, on clients of their own.
@@ -177,7 +181,7 @@ impl IggyBridge {
         let group_id = Identifier::named(COORDINATOR_LEASE_GROUP).map_err(BridgeError::Iggy)?;
 
         let found = self
-            .coordinator_topic(
+            .gateway_topic(
                 &stream_name,
                 &stream_id,
                 &LogTopic {
@@ -186,8 +190,12 @@ impl IggyBridge {
                     expiry: LOG_EXPIRY,
                     // A claim that a crash of a quorum loses would let two gateways own one
                     // partition. So each append waits for stable storage on a quorum.
+                    max_size: MaxTopicSize::Unlimited,
                     durability: Durability::Persisted,
                     segment_bytes: None,
+                },
+                |call, source| {
+                    coordinator_call_failed(call, &stream_name, COORDINATOR_LOG_TOPIC, source)
                 },
             )
             .await?;
@@ -200,18 +208,23 @@ impl IggyBridge {
             )));
         }
         check_log_topic(&stream_name, &found)?;
-        self.coordinator_topic(
-            &stream_name,
-            &stream_id,
-            &LogTopic {
-                name: COORDINATOR_OWNER_TOPIC,
-                partitions: 1,
-                expiry: OWNER_EXPIRY,
-                durability: Durability::Replicated,
-                segment_bytes: Some(OWNER_SEGMENT_BYTES),
-            },
-        )
-        .await?;
+        let _: TopicDetails = self
+            .gateway_topic(
+                &stream_name,
+                &stream_id,
+                &LogTopic {
+                    name: COORDINATOR_OWNER_TOPIC,
+                    partitions: 1,
+                    expiry: OWNER_EXPIRY,
+                    max_size: MaxTopicSize::Unlimited,
+                    durability: Durability::Replicated,
+                    segment_bytes: Some(OWNER_SEGMENT_BYTES),
+                },
+                |call, source| {
+                    coordinator_call_failed(call, &stream_name, COORDINATOR_OWNER_TOPIC, source)
+                },
+            )
+            .await?;
         self.lease_group(&stream_name, &stream_id, &log_topic, &group_id)
             .await?;
 
@@ -247,7 +260,8 @@ impl IggyBridge {
             match connect_client(&self.config).await {
                 Ok(client) => clients.push(client),
                 Err(error) => {
-                    join_all(clients.iter().map(sign_out_and_shut_down)).await;
+                    let _: Vec<Result<(), BridgeError>> =
+                        join_all(clients.iter().map(sign_out_and_shut_down)).await;
                     return Err(error);
                 }
             }
@@ -257,15 +271,16 @@ impl IggyBridge {
 
     /// The topic `topic`, created when the read finds none: Iggy checks the permission to create
     /// before it checks whether the name exists, so a topic an operator created needs no
-    /// `manage_topics`.
-    async fn coordinator_topic(
+    /// `manage_topics`. `failed` gives the error of a call that failed.
+    pub(super) async fn gateway_topic(
         &self,
         stream: &str,
         stream_id: &Identifier,
         topic: &LogTopic,
+        failed: impl Fn(CoordinatorLogCall, BridgeError) -> BridgeError + Sync,
     ) -> Result<TopicDetails, BridgeError> {
         let topic_id = Identifier::named(topic.name).map_err(BridgeError::Iggy)?;
-        let failed = |call, source| coordinator_call_failed(call, stream, topic.name, source);
+        let failed = &failed;
         let read = || async {
             with_request_timeout(self.client.get_topic(stream_id, &topic_id))
                 .await
@@ -277,7 +292,7 @@ impl IggyBridge {
         let options = TopicCreateOptions {
             partitions_count: Some(topic.partitions),
             message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::from(topic.expiry))),
-            max_topic_size: Some(MaxTopicSize::Unlimited),
+            max_topic_size: Some(topic.max_size),
             segment_size: topic.segment_bytes.map(IggyByteSize::from),
             durability: topic.durability,
             ..TopicCreateOptions::default()
@@ -453,6 +468,7 @@ impl CoordinatorLink {
             &self.log_topic,
             partition,
             &mut messages,
+            Unsettled::Fail,
         )
         .await
     }
@@ -520,6 +536,7 @@ impl CoordinatorLink {
             &self.owner_topic,
             0,
             &mut messages,
+            Unsettled::Fail,
         )
         .await
     }
@@ -558,35 +575,6 @@ impl CoordinatorLink {
             debug!(%error, "coordinator lease client did not close cleanly");
         }
     }
-}
-
-/// Sends `messages` to `partition` on `client`. A send of the client that timed out or ended in
-/// doubt keeps its lane, and fails each later send there at once. So that send is settled first:
-/// it lands or proves refused before these messages go, and the log keeps their order.
-async fn send_settled(
-    client: &IggyClient,
-    stream_id: &Identifier,
-    topic_id: &Identifier,
-    partition: u32,
-    messages: &mut [IggyMessage],
-) -> Result<(), BridgeError> {
-    let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();
-    let partitioning = Partitioning::partition_id(partition);
-    with_request_timeout(async {
-        loop {
-            match client
-                .send_messages(stream_id, topic_id, &partitioning, messages)
-                .await
-            {
-                Err(IggyError::LaneBlocked(operation)) => {
-                    resolve_blocker(client, operation, deadline).await?;
-                }
-                sent => return sent,
-            }
-        }
-    })
-    .await
-    .map(drop)
 }
 
 async fn read_topic(

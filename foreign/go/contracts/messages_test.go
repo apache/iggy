@@ -141,6 +141,48 @@ func TestNewIggyMessage_NamesTheInvalidHeaderEntry(t *testing.T) {
 	}
 }
 
+func TestNewIggyMessage_AcceptsAnEmptyPayload(t *testing.T) {
+	header := HeaderEntry{
+		Key:   HeaderKey{Kind: String, Value: []byte("k")},
+		Value: HeaderValue{Kind: String, Value: []byte("v")},
+	}
+	tests := []struct {
+		name        string
+		payload     []byte
+		userHeaders []HeaderEntry
+	}{
+		{"nil payload", nil, nil},
+		{"0-byte payload", []byte{}, nil},
+		{"0-byte payload with a user header", []byte{}, []HeaderEntry{header}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []IggyMessageOpt
+			if tt.userHeaders != nil {
+				opts = append(opts, WithUserHeaders(tt.userHeaders))
+			}
+			message, err := NewIggyMessage(tt.payload, opts...)
+			if err != nil {
+				t.Fatalf("NewIggyMessage refused an empty payload: %v", err)
+			}
+			if len(message.Payload) != 0 {
+				t.Errorf("payload has %d bytes, want 0", len(message.Payload))
+			}
+			if message.Header.PayloadLength != 0 {
+				t.Errorf("header payload length is %d, want 0", message.Header.PayloadLength)
+			}
+			if message.Header.UserHeaderLength != uint32(len(message.UserHeaders)) {
+				t.Errorf("header user header length is %d, want %d",
+					message.Header.UserHeaderLength, len(message.UserHeaders))
+			}
+			decoded, err := DeserializeHeaders(message.UserHeaders)
+			if err != nil || len(decoded) != len(tt.userHeaders) {
+				t.Fatalf("user headers did not round-trip: %v %+v", err, decoded)
+			}
+		})
+	}
+}
+
 func TestNewHeaderKey_RejectsOutOfRangeLengthAsInvalidHeaderKey(t *testing.T) {
 	if _, err := NewHeaderKeyString(""); !errors.Is(err, ierror.ErrInvalidHeaderKey) {
 		t.Errorf("NewHeaderKeyString(\"\"): want %v, got %v", ierror.ErrInvalidHeaderKey, err)

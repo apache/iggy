@@ -15,12 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A queue of items that each become ready at a tick, with a uniformly
+//! random pick among the ready ones. Each link of the packet simulator holds
+//! its packets in one.
+
 use rand::{Rng, RngExt};
 
 /// Trait for items stored in a `ReadyQueue`. Must expose a tick at which
 /// the item becomes ready for delivery.
 /// This trait will be used in the storage simulator in the future.
 pub trait Ready {
+    /// The tick from which the item is ready. The queue orders its heap by it.
     fn ready_at(&self) -> u64;
 }
 
@@ -43,12 +48,12 @@ impl<T: Ready> Default for ReadyQueue<T> {
 
 impl<T: Ready> ReadyQueue<T> {
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { items: Vec::new() }
     }
 
     #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
         }
@@ -125,12 +130,6 @@ impl<T: Ready> ReadyQueue<T> {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.items.len()
-    }
-
-    /// Whether the queue is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     /// Access all items in unspecified order.

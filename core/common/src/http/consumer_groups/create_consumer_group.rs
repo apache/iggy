@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - `stream_id` - unique stream ID (numeric or name).
 /// - `topic_id` - unique topic ID (numeric or name).
 /// - `name` - unique consumer group name, max length is 255 characters.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct CreateConsumerGroup {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]
@@ -40,7 +40,7 @@ pub struct CreateConsumerGroup {
 
 impl Default for CreateConsumerGroup {
     fn default() -> Self {
-        CreateConsumerGroup {
+        Self {
             stream_id: Identifier::default(),
             topic_id: Identifier::default(),
             name: "consumer_group_1".to_string(),

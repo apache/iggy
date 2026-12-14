@@ -41,11 +41,18 @@ pub struct IggyClientBuilder {
 impl IggyClientBuilder {
     /// Creates a new `IggyClientBuilder`.
     /// This is not enough to build the `IggyClient` instance. You need to provide the client configuration or the client implementation for the specific transport.
+    #[must_use]
     pub fn new() -> Self {
-        IggyClientBuilder::default()
+        Self::default()
     }
 
     /// Creates a new `IggyClientBuilder` from the provided connection string.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConnectionString`] for an empty string, another scheme or an unknown
+    /// transport name, else an error of the `from_connection_string` of the transport client
+    /// that the scheme names.
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         let mut builder = Self::new();
 
@@ -76,18 +83,21 @@ impl IggyClientBuilder {
     }
 
     /// Apply the provided client implementation for the specific transport. Setting client clears the client config.
+    #[must_use]
     pub fn with_client(mut self, client: ClientWrapper) -> Self {
         self.client = Some(client);
         self
     }
 
     /// Use the custom partitioner implementation.
+    #[must_use]
     pub fn with_partitioner(mut self, partitioner: Arc<dyn Partitioner>) -> Self {
         self.partitioner = Some(partitioner);
         self
     }
 
     /// Use the custom encryptor implementation.
+    #[must_use]
     pub fn with_encryptor(mut self, encryptor: Arc<EncryptorKind>) -> Self {
         self.encryptor = Some(encryptor);
         self
@@ -137,6 +147,10 @@ impl IggyClientBuilder {
     /// This method returns an error if the client is not provided.
     /// If the client is provided, it creates the `IggyClient` instance with the provided configuration.
     /// To provide the client configuration, use the `with_tcp`, `with_quic` or `with_http` methods.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConfiguration`] when no client was provided.
     pub fn build(self) -> Result<IggyClient, IggyError> {
         let Some(client) = self.client else {
             error!("Client is not provided");
@@ -147,6 +161,8 @@ impl IggyClientBuilder {
     }
 }
 
+/// Configures the TCP client of an [`IggyClientBuilder`]. Get one with
+/// [`IggyClientBuilder::with_tcp`].
 #[derive(Debug, Default)]
 pub struct TcpClientBuilder {
     config: TcpClientConfigBuilder,
@@ -155,24 +171,28 @@ pub struct TcpClientBuilder {
 
 impl TcpClientBuilder {
     /// Sets the server address for the TCP client.
+    #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
         self
     }
 
     /// Sets the shared capacity for active and retained mutation frames.
+    #[must_use]
     pub fn with_pending_operations(mut self, pending_operations: PendingOperationsConfig) -> Self {
         self.config = self.config.with_pending_operations(pending_operations);
         self
     }
 
     /// Sets the auto sign in during connection.
+    #[must_use]
     pub fn with_auto_sign_in(mut self, auto_sign_in: AutoLogin) -> Self {
         self.config = self.config.with_auto_sign_in(auto_sign_in);
         self
     }
 
     /// Sets the number of max retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_max_retries(mut self, reconnection_retries: Option<u32>) -> Self {
         self.config = self
             .config
@@ -181,6 +201,7 @@ impl TcpClientBuilder {
     }
 
     /// Sets the interval between retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_interval(
         mut self,
         reconnection_interval: NonZeroIggyDuration,
@@ -192,30 +213,35 @@ impl TcpClientBuilder {
     }
 
     /// Sets the cooldown before reconnecting after a previously successful connection.
+    #[must_use]
     pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.config = self.config.with_reestablish_after(reestablish_after);
         self
     }
 
     /// Sets whether to use TLS when connecting to the server.
+    #[must_use]
     pub fn with_tls_enabled(mut self, tls_enabled: bool) -> Self {
         self.config = self.config.with_tls_enabled(tls_enabled);
         self
     }
 
     /// Sets the domain to use for TLS when connecting to the server.
+    #[must_use]
     pub fn with_tls_domain(mut self, tls_domain: String) -> Self {
         self.config = self.config.with_tls_domain(tls_domain);
         self
     }
 
     /// Sets the path to the CA file for TLS.
+    #[must_use]
     pub fn with_tls_ca_file(mut self, tls_ca_file: String) -> Self {
         self.config = self.config.with_tls_ca_file(tls_ca_file);
         self
     }
 
     /// Sets whether to validate the TLS certificate.
+    #[must_use]
     pub fn with_tls_validate_certificate(mut self, tls_validate_certificate: bool) -> Self {
         self.config = self
             .config
@@ -224,12 +250,18 @@ impl TcpClientBuilder {
     }
 
     /// Sets the nodelay option for the TCP socket.
+    #[must_use]
     pub fn with_no_delay(mut self) -> Self {
         self.config = self.config.with_no_delay();
         self
     }
 
     /// Builds the parent `IggyClient` with TCP configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidIpAddress`] when the server address is not `host:port` or
+    /// `[ipv6]:port` with a valid port.
     pub fn build(self) -> Result<IggyClient, IggyError> {
         let client = TcpClient::create(Arc::new(self.config.build()?))?;
         let client = self
@@ -240,6 +272,8 @@ impl TcpClientBuilder {
     }
 }
 
+/// Configures the QUIC client of an [`IggyClientBuilder`]. Get one with
+/// [`IggyClientBuilder::with_quic`].
 #[derive(Debug, Default)]
 pub struct QuicClientBuilder {
     config: QuicClientConfigBuilder,
@@ -248,24 +282,28 @@ pub struct QuicClientBuilder {
 
 impl QuicClientBuilder {
     /// Sets the server address for the QUIC client.
+    #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
         self
     }
 
     /// Sets the shared capacity for active and retained mutation frames.
+    #[must_use]
     pub fn with_pending_operations(mut self, pending_operations: PendingOperationsConfig) -> Self {
         self.config = self.config.with_pending_operations(pending_operations);
         self
     }
 
     /// Sets the auto sign in during connection.
+    #[must_use]
     pub fn with_auto_sign_in(mut self, auto_sign_in: AutoLogin) -> Self {
         self.config = self.config.with_auto_sign_in(auto_sign_in);
         self
     }
 
     /// Sets the number of retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_max_retries(mut self, reconnection_retries: Option<u32>) -> Self {
         self.config = self
             .config
@@ -274,6 +312,7 @@ impl QuicClientBuilder {
     }
 
     /// Sets the interval between retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_interval(
         mut self,
         reconnection_interval: NonZeroIggyDuration,
@@ -285,18 +324,25 @@ impl QuicClientBuilder {
     }
 
     /// Sets the cooldown before reconnecting after a previously successful connection.
+    #[must_use]
     pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.config = self.config.with_reestablish_after(reestablish_after);
         self
     }
 
     /// Sets the server name for the QUIC client.
+    #[must_use]
     pub fn with_server_name(mut self, server_name: String) -> Self {
         self.config = self.config.with_server_name(server_name);
         self
     }
 
     /// Builds the parent `IggyClient` with QUIC configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidIpAddress`] when the server address is not `host:port` or
+    /// `[ipv6]:port` with a valid port, else an error of [`QuicClient::create`].
     pub fn build(self) -> Result<IggyClient, IggyError> {
         let client = QuicClient::create(Arc::new(self.config.build()?))?;
         let client = self
@@ -307,6 +353,8 @@ impl QuicClientBuilder {
     }
 }
 
+/// Configures the HTTP client of an [`IggyClientBuilder`]. Get one with
+/// [`IggyClientBuilder::with_http`].
 #[derive(Debug, Default)]
 pub struct HttpClientBuilder {
     config: HttpClientConfigBuilder,
@@ -315,24 +363,32 @@ pub struct HttpClientBuilder {
 
 impl HttpClientBuilder {
     /// Sets the server address for the HTTP client.
+    #[must_use]
     pub fn with_api_url(mut self, api_url: String) -> Self {
         self.config = self.config.with_api_url(api_url);
         self
     }
 
     /// Sets the number of retries for the HTTP client.
+    #[must_use]
     pub fn with_retries(mut self, retries: u32) -> Self {
         self.config = self.config.with_retries(retries);
         self
     }
 
     /// Sets the JWT for A2A (Agent-to-Agent) authentication.
+    #[must_use]
     pub fn with_jwt(mut self, token: String) -> Self {
         self.config = self.config.with_jwt(token);
         self
     }
 
     /// Builds the parent `IggyClient` with HTTP configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotParseUrl`] or [`IggyError::InvalidApiUrl`] when the API URL is not
+    /// `http://host:port` or `https://host:port`.
     pub fn build(self) -> Result<IggyClient, IggyError> {
         let client = HttpClient::create(Arc::new(self.config.build()?))?;
         let client = self
@@ -343,6 +399,8 @@ impl HttpClientBuilder {
     }
 }
 
+/// Configures the WebSocket client of an [`IggyClientBuilder`]. Get one with
+/// [`IggyClientBuilder::with_websocket`].
 pub struct WebSocketClientBuilder {
     config: WebSocketClientConfigBuilder,
     parent_builder: IggyClientBuilder,
@@ -350,24 +408,28 @@ pub struct WebSocketClientBuilder {
 
 impl WebSocketClientBuilder {
     /// Sets the server address for the WebSocket client.
+    #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
         self
     }
 
     /// Sets the shared capacity for active and retained mutation frames.
+    #[must_use]
     pub fn with_pending_operations(mut self, pending_operations: PendingOperationsConfig) -> Self {
         self.config = self.config.with_pending_operations(pending_operations);
         self
     }
 
     /// Sets the auto sign in during connection.
+    #[must_use]
     pub fn with_auto_sign_in(mut self, auto_sign_in: AutoLogin) -> Self {
         self.config = self.config.with_auto_sign_in(auto_sign_in);
         self
     }
 
     /// Sets the number of retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_max_retries(mut self, reconnection_retries: Option<u32>) -> Self {
         self.config = self
             .config
@@ -376,6 +438,7 @@ impl WebSocketClientBuilder {
     }
 
     /// Sets the interval between retries when connecting to the server.
+    #[must_use]
     pub fn with_reconnection_interval(
         mut self,
         reconnection_interval: NonZeroIggyDuration,
@@ -387,30 +450,35 @@ impl WebSocketClientBuilder {
     }
 
     /// Sets the cooldown before reconnecting after a previously successful connection.
+    #[must_use]
     pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.config = self.config.with_reestablish_after(reestablish_after);
         self
     }
 
     /// Sets whether to use TLS when connecting to the server.
+    #[must_use]
     pub fn with_tls_enabled(mut self, tls_enabled: bool) -> Self {
         self.config = self.config.with_tls_enabled(tls_enabled);
         self
     }
 
     /// Sets the domain to use for TLS when connecting to the server.
+    #[must_use]
     pub fn with_tls_domain(mut self, tls_domain: String) -> Self {
         self.config = self.config.with_tls_domain(tls_domain);
         self
     }
 
     /// Sets the path to the CA file for TLS.
+    #[must_use]
     pub fn with_tls_ca_file(mut self, tls_ca_file: String) -> Self {
         self.config = self.config.with_tls_ca_file(tls_ca_file);
         self
     }
 
     /// Sets whether to validate the TLS certificate.
+    #[must_use]
     pub fn with_tls_validate_certificate(mut self, tls_validate_certificate: bool) -> Self {
         self.config = self
             .config
@@ -419,6 +487,11 @@ impl WebSocketClientBuilder {
     }
 
     /// Builds the parent `IggyClient` with WebSocket configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidIpAddress`] when the server address is not `host:port` or
+    /// `[ipv6]:port` with a valid port, else an error of [`WebSocketClient::create`].
     pub fn build(self) -> Result<IggyClient, IggyError> {
         let client = WebSocketClient::create(Arc::new(self.config.build()?))?;
         let client = self

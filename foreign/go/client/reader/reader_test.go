@@ -122,6 +122,8 @@ type fakeClient struct {
 	// caller stops waiting, as the client does.
 	holdsCommits bool
 	leaveErr     error
+	// joinErr is the refusal of each join that the server applies.
+	joinErr error
 	// uncertainJoins and uncertainLeaves are the numbers of the next joins and
 	// leaves that apply and end with an unknown outcome. Such a write blocks the
 	// metadata lane, as the client does, until its resolve or abandon.
@@ -438,7 +440,7 @@ func (f *fakeClient) AbandonOperation(_ context.Context, operationID uint64) err
 func (f *fakeClient) JoinConsumerGroup(context.Context, iggcon.Identifier, iggcon.Identifier, iggcon.Identifier) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	err := f.writeMembershipLocked("join", &f.uncertainJoins, nil)
+	err := f.writeMembershipLocked("join", &f.uncertainJoins, f.joinErr)
 	if err == nil {
 		f.watermark = max(f.watermark, f.installOp)
 	}
@@ -1150,6 +1152,22 @@ func TestPartitionReader_StopsAPartitionWhoseHistoryIsGoneUntilASeek(t *testing.
 	assert.Equal(t, uint64(0), client.nextRead(t).targets[0].Strategy.Value)
 }
 
+func TestPartitionReader_StopsAPartitionAtTheFirstTieredReadFailureUntilASeek(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: ierror.ErrTieredReadFailed})
+
+	_, err := reader.Next(context.Background())
+	var readError *ReadError
+	require.ErrorAs(t, err, &readError)
+	require.ErrorIs(t, err, ierror.ErrTieredReadFailed)
+	assert.Equal(t, uint32(1), *readError.PartitionID)
+	assert.True(t, client.readsNothingFor(300*time.Millisecond), "a refusal that no retry changes is not read again")
+
+	require.NoError(t, reader.Seek(context.Background(), 1, iggcon.FirstPollingStrategy()))
+	assert.Equal(t, uint64(0), client.nextRead(t).targets[0].Strategy.Value)
+}
+
 // A fully zero context names no history, so a partition at a start or a seek
 // with one reads again after a new history, as without a context.
 func TestPartitionReader_ReadsAgainAfterANewHistoryAtAStartOrSeekWithAZeroContext(t *testing.T) {
@@ -1656,6 +1674,36 @@ func TestPartitionReader_SendsAgainAnEmptyReadOfWhatALostReplyStored(t *testing.
 	assert.Equal(t, []uint64{2, 3, 4}, offsets(result.polled))
 }
 
+// A stop during the read again of what a lost reply stored leaves the
+// partition to a seek, which drops the range and the batch read after it, and
+// a seek to Next reads after both. So the stop reports the range as lost and
+// hands over that batch before its own error.
+func TestPartitionReader_ReportsTheLostRangeAndHandsOverTheHeldBatchBeforeAStopUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	polled := nextInBackground(reader)
+	client.nextRead(t).answer(section(1, 0, 1))
+	require.NoError(t, (<-polled).err)
+	polled = nextInBackground(reader)
+	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	client.nextRead(t).answer(section(1, 5, 6))
+	again := client.nextRead(t)
+	require.False(t, again.commit)
+	require.Equal(t, uint64(2), again.targets[0].Strategy.Value)
+
+	again.answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: ierror.ErrTieredReadFailed})
+
+	err := (<-polled).err
+	require.ErrorIs(t, err, ierror.FetchProgressUncertain{})
+	var lost *ReadError
+	require.ErrorAs(t, err, &lost)
+	assert.Equal(t, &OffsetRange{First: 2, Last: 4}, lost.Lost)
+	assert.Equal(t, []uint64{5, 6}, offsets(next(t, reader)))
+	_, err = reader.Next(context.Background())
+	require.ErrorIs(t, err, ierror.ErrTieredReadFailed)
+	assert.True(t, client.readsNothingFor(300*time.Millisecond), "the stopped partition reads nothing until a seek")
+}
+
 // A read again of what a lost reply stored that the server serves from after
 // its start shows that the history no longer holds that start, as after
 // retention. The reader reports that part once, then hands over the messages
@@ -1709,6 +1757,95 @@ func TestPartitionReader_ReportsOnceThePartOfALostRangeThatTheHistoryNoLongerHol
 			assert.True(t, client.nextRead(t).commit, "the reads go on after the range without a second report")
 		})
 	}
+}
+
+// Only a seek resumes a stopped partition, and it drops what the reader holds
+// of the partition. So a refusal that stops the partition during the read
+// again of what a lost reply stored comes last. First the reader reports the
+// part of the range that it did not read again and hands over the batch read
+// after the range. The read again names the history of the batch that showed
+// the range, so one refusal as history unavailable stops the partition.
+func TestPartitionReader_ReportsALostRangeAndHandsOverItsBatchBeforeTheRefusalThatStopsThePartitionUnderOnRead(t *testing.T) {
+	const interval = 10 * time.Millisecond
+	for _, test := range []struct {
+		name string
+		// again holds the offsets that the read again returns before the refusals.
+		again []uint64
+		// refusal answers the read again refusals times in a row, which stops the partition.
+		refusal  error
+		refusals int
+		lost     OffsetRange
+	}{
+		{"whole_range", nil, ierror.ErrUnauthorized, lastingRefusalsBeforeStop, OffsetRange{First: 2, Last: 4}},
+		{"rest_of_the_range", []uint64{2, 3}, ierror.ErrUnauthorized, lastingRefusalsBeforeStop, OffsetRange{First: 4, Last: 4}},
+		{"lost_history", nil, ierror.ErrHistoryUnavailable, 1, OffsetRange{First: 2, Last: 4}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newFakeClient()
+			reader := memberWith(t, client, []uint32{1}, WithPollOptions(withCommit(waitOneSecond, iggcon.OnReadCommit())),
+				WithRetryInterval(interval))
+			polled := nextInBackground(reader)
+			client.nextRead(t).answer(section(1, 0, 1))
+			require.NoError(t, (<-polled).err)
+			polled = nextInBackground(reader)
+			client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+			client.nextRead(t).answer(section(1, 5, 6))
+			if test.again != nil {
+				client.nextRead(t).answer(section(1, test.again...))
+				result := <-polled
+				require.NoError(t, result.err)
+				require.Equal(t, test.again, offsets(result.polled))
+				polled = nextInBackground(reader)
+			}
+			for range test.refusals {
+				refused := client.nextRead(t)
+				require.False(t, refused.commit)
+				require.Equal(t, test.lost.First, refused.targets[0].Strategy.Value)
+				refused.answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: test.refusal})
+			}
+
+			err := (<-polled).err
+			require.ErrorIs(t, err, ierror.FetchProgressUncertain{})
+			var report *ReadError
+			require.ErrorAs(t, err, &report)
+			assert.Equal(t, &test.lost, report.Lost)
+			assert.Equal(t, []uint64{5, 6}, offsets(next(t, reader)), "the batch read after the range comes before the refusal")
+			require.ErrorIs(t, (<-nextInBackground(reader)).err, test.refusal)
+			nextInBackground(reader)
+			assert.True(t, client.readsNothingFor(300*time.Millisecond), "the partition stays stopped")
+			require.NoError(t, reader.Seek(context.Background(), 1, iggcon.NextPollingStrategy()))
+			assert.True(t, client.nextRead(t).commit, "a seek resumes the partition")
+		})
+	}
+}
+
+// A refusal as history unavailable stops a partition whose position came from
+// a read, as after a seek to the continuation of a batch. During the read
+// again of what a lost reply stored, the reader reports the range before that
+// refusal too. The lost read took every message of the partition here, so no
+// batch was read after the range.
+func TestPartitionReader_ReportsALostRangeBeforeTheHistoryRefusalThatStopsThePartitionUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	polled := nextInBackground(reader)
+	client.nextRead(t).answer(section(1, 0, 1))
+	first := <-polled
+	require.NoError(t, first.err)
+	position, _ := first.polled.Continuation()
+	require.NoError(t, reader.Seek(context.Background(), 1, position))
+	polled = nextInBackground(reader)
+	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	client.nextRead(t).answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, CurrentOffset: 4, NextOffset: 5})
+	again := client.nextRead(t)
+	require.False(t, again.commit)
+	again.answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: ierror.ErrHistoryUnavailable})
+
+	err := (<-polled).err
+	require.ErrorIs(t, err, ierror.FetchProgressUncertain{})
+	var report *ReadError
+	require.ErrorAs(t, err, &report)
+	assert.Equal(t, &OffsetRange{First: 2, Last: 4}, report.Lost)
+	require.ErrorIs(t, (<-nextInBackground(reader)).err, ierror.ErrHistoryUnavailable)
 }
 
 // A member refused as not the owner keeps the position of the partition and
@@ -2225,6 +2362,68 @@ func TestPartitionReader_ClosesAMemberThatTheServerNoLongerKnows(t *testing.T) {
 	require.NoError(t, reader.Close(context.Background()))
 
 	assert.Equal(t, []string{"join", "leave"}, client.membership)
+}
+
+// The server refuses the join of a missing group with the error of a missing
+// group id, also for a group that the caller names. The reader reports the
+// error of a missing group name, as the Rust SDK does, and keeps the refusal
+// of the server in the chain. The message names the requested IDs only,
+// because the refusal decodes with zeros for both.
+func TestPartitionReader_ReportsAMissingGroupAsTheRustSDKDoes(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrConsumerGroupIdNotFound
+	group, err := iggcon.NewIdentifier("missing")
+	require.NoError(t, err)
+
+	_, err = NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2), iggcon.NewGroupConsumer(group))
+
+	var reported ierror.IggyError
+	require.ErrorAs(t, err, &reported)
+	assert.Equal(t, ierror.ConsumerGroupNameNotFound{Name: "missing", TopicId: "2"}, reported)
+	assert.ErrorIs(t, err, ierror.ErrConsumerGroupIdNotFound, "the refusal of the server stays in the chain")
+	assert.EqualError(t, err,
+		"consumer group with name: missing for topic with id: 2 was not found. The server answered with code 5000.")
+}
+
+// Any other refusal of the first join ends the build as it is.
+func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrTopicIdNotFound
+
+	_, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)))
+
+	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
+}
+
+// A group that disappears before the first assignment leaves the reader
+// without partitions, so no read reports it. The reader joins again, and Next
+// returns the refused join as an error of the whole reader instead of waiting
+// forever.
+func TestPartitionReader_NextReportsAGroupThatDisappearsBeforeTheFirstAssignment(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond)
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.syncs) > 0
+	}, testTimeout, 5*time.Millisecond, "the first sync reads an assignment without partitions")
+	client.mu.Lock()
+	client.memberMissing = true
+	client.joinErr = ierror.ErrConsumerGroupIdNotFound
+	client.mu.Unlock()
+	// A sync that waits already for the next assignment misses no member.
+	client.assignments <- nil
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	_, err := reader.Next(ctx)
+
+	var readErr *ReadError
+	require.ErrorAs(t, err, &readErr)
+	assert.Nil(t, readErr.PartitionID, "the error is one of the whole reader")
+	assert.ErrorIs(t, err, ierror.ErrConsumerGroupNameNotFound)
+	assert.Empty(t, reader.Partitions())
 }
 
 // A group write with an unknown outcome blocks the metadata writes of the
@@ -3982,6 +4181,7 @@ func TestPartitionReader_MovesTheOffsetBackOverAReadLostAcrossANewSessionUnderTh
 	require.NoError(t, (<-polled).err)
 	nextInBackground(reader)
 	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	require.Eventually(t, func() bool { return len(client.recordedAbandons()) == 1 }, testTimeout, 5*time.Millisecond)
 	losesItsSession(t, client, reader, 1)
 
 	require.NoError(t, reader.Close(context.Background()))
@@ -4077,6 +4277,9 @@ func losesAReadAfterADelivery(t *testing.T) (*fakeClient, *PartitionReader) {
 	require.NoError(t, (<-polled).err)
 	nextInBackground(reader)
 	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	// Close cancels a read in flight, and the fake can then drop a reply that
+	// it did not take yet. The abandon shows that the reader took the lost read.
+	require.Eventually(t, func() bool { return len(client.recordedAbandons()) == 1 }, testTimeout, 5*time.Millisecond)
 	return client, reader
 }
 
@@ -4094,6 +4297,7 @@ func TestPartitionReader_EndsTheRetryOfARewindRefusedAsNotOwnedWhenTheContextOfC
 	next(t, reader)
 	nextInBackground(reader)
 	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	require.Eventually(t, func() bool { return len(client.recordedAbandons()) == 1 }, testTimeout, 5*time.Millisecond)
 	client.mu.Lock()
 	client.owners = map[uint32]uint64{1: returnedOwner, 2: returnedOwner}
 	client.installOp, client.watermark = ownerOp, ownerOp
