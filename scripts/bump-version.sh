@@ -620,8 +620,11 @@ cmd_bump() {
         else
             echo ""
             echo "Next steps:"
-            echo "  cargo generate-lockfile"
-            local git_add="  git add Cargo.lock"
+            local git_add="  git add"
+            if [[ "$component" != sdk-php ]]; then
+                echo "  cargo generate-lockfile"
+                git_add+=" Cargo.lock"
+            fi
             for f in "${unique_files[@]}"; do
                 git_add+=" ${f}"
             done

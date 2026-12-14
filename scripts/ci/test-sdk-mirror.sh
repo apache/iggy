@@ -26,7 +26,8 @@ export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 
 workflow="$PWD/.github/sdk-mirror.yml"
 publish="$PWD/.github/swift-publish.yml"
-yq -er '.jobs.mirror.steps[] | select(.run) | .run' "$workflow" > "$temp/mirror.sh"
+yq -er '.jobs.mirror.steps[] | select(.id == "refs") | .run' "$workflow" > "$temp/refs.sh"
+yq -er '.jobs.mirror.steps[] | select(.name == "Mirror SDK commits and release tags") | .run' "$workflow" > "$temp/mirror.sh"
 yq -er '.jobs.verify.steps[] | select(.name == "Check approved source") | .run' "$publish" > "$temp/verify.sh"
 git init -q -b master "$temp/iggy"
 cd "$temp/iggy"
@@ -41,6 +42,7 @@ sync_sdk() (
     git clone -q "$temp/$sdk.git" "$checkout"
     cd "$checkout"
     git config url."file://$temp/iggy".insteadOf https://github.com/apache/iggy.git
+    RUNNER_TEMP="$checkout" GITHUB_OUTPUT="$temp/$sdk.keys" bash -eo pipefail "$temp/refs.sh"
     bash "$temp/mirror.sh"
 )
 
@@ -50,12 +52,14 @@ for sdk in php swift; do
         cd "$temp/$sdk"
         mkdir -p .github/workflows
         printf 'github:\n  description: "%s SDK mirror"\n' "$sdk" > .asf.yaml
+        git add .asf.yaml
+        git commit -qm "Initial snapshot" -m "Iggy-Commit: $start"
         cp "$workflow" .github/workflows/mirror.yml
         if [[ "$sdk" == swift ]]; then
             cp "$publish" .github/workflows/publish.yml
         fi
         git add .
-        git commit -qm "Initial snapshot" -m "Iggy-Commit: $start"
+        git commit -qm "Install workflows"
         git clone -q --bare . "$temp/$sdk.git"
     )
 done
@@ -92,7 +96,7 @@ for sdk in php swift; do
     sync_sdk "$sdk"
     (
         cd "$temp/$sdk.git"
-        [[ $(git rev-list --count main) == 3 ]]
+        [[ $(git rev-list --count main) == 4 ]]
         [[ $(git log -1 --format='%(trailers:key=Iggy-Commit,valueonly)' main) == "$latest" ]]
         git show main:.asf.yaml | cmp - "$temp/$sdk/.asf.yaml"
         git show main:.github/workflows/mirror.yml | cmp - "$workflow"
@@ -116,6 +120,7 @@ for sdk in php swift; do
     )
     sync_sdk "$sdk"
     git --git-dir="$temp/$sdk.git" show-ref | diff "$temp/$sdk.refs" -
+    [[ $(sort -u "$temp/$sdk.keys" | wc -l) == 2 ]]
 done
 
 git tag -f php-sdk-1.2.3 "$latest"
@@ -124,6 +129,7 @@ if sync_sdk php > "$temp/rejected" 2>&1; then
     exit 1
 fi
 grep -q 'Refusing to move refs/tags/v1.2.3' "$temp/rejected"
+[[ $(sort -u "$temp/php.keys" | wc -l) == 3 ]]
 git --git-dir="$temp/php.git" show-ref | diff "$temp/php.refs" -
 
 echo 'public static let sdkVersion = "1.2.3"' > foreign/swift/Sources/Iggy/Iggy.swift
@@ -131,6 +137,9 @@ git commit -qam 'Prepare the Swift vote'
 stable=$(git rev-parse HEAD)
 git commit -qm 'Approved source archive' --allow-empty
 approved=$(git rev-parse HEAD)
+git tag -a approved -m 'Approved source archive'
+echo 'public static let sdkVersion = "1.02.4-edge.01"' > foreign/swift/Sources/Iggy/Iggy.swift
+git commit -qam 'Malformed Swift version'
 echo 'public static let sdkVersion = "1.2.4-edge.1"' > foreign/swift/Sources/Iggy/Iggy.swift
 git commit -qam 'Next Swift snapshot'
 sync_sdk swift
@@ -141,6 +150,11 @@ main=$(git --git-dir="$swift_git" rev-parse main)
 git clone -q . "$temp/verify"
 (
     cd "$temp/verify"
+    if COMMIT=$(git rev-parse refs/tags/approved) VERSION=1.2.3 bash "$temp/verify.sh" > "$temp/rejected" 2>&1; then
+        echo "Unexpectedly accepted a tag object as the approved commit" >&2
+        exit 1
+    fi
+    grep -q 'Provide a full commit SHA' "$temp/rejected"
     for version in 1.2.3-edge.1 1.2.4; do
         if COMMIT="$swift_source" VERSION="$version" bash "$temp/verify.sh" > "$temp/rejected" 2>&1; then
             echo "Unexpectedly accepted Swift version $version" >&2

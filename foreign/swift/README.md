@@ -23,7 +23,7 @@ A runnable producer and consumer live in [`examples/swift`](https://github.com/a
 conformance corpus that every SDK shares runs against this one through
 [`conformance/agents/swift`](https://github.com/apache/iggy/tree/master/conformance/agents/swift).
 
-Swift supports the consensus wire protocol and checks commitment proof during
+The development branch supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
 outcome in its lane until the caller resolves or abandons it. The metadata writes share
 one lane, and the sends and offset writes of one partition share another. A lane takes
@@ -58,6 +58,10 @@ targets: [
 If you previously depended on `apache/iggy`, change the URL and the package identity
 from `iggy` to `iggy-swift-sdk`, then run `swift package resolve`. Keep `import Iggy`.
 SwiftPM versions are available only in the SDK mirror.
+
+For SDK 0.2.0 and Iggy server 0.10.0, see the
+[Swift installation and usage guide](https://github.com/apache/iggy/blob/master/docs/sdk/swift/intro.mdx).
+The examples below follow the development branch.
 
 For development, replace `exact: "0.2.0"` with `branch: "main"` or pin an
 [edge snapshot](https://github.com/apache/iggy-swift-sdk/tags) such as `exact: "0.2.1-edge.4"`.
@@ -197,6 +201,8 @@ The server stores it wrapped and never returns it: reads report `encryptionKeySo
 
 ### List pages
 
+The paginated API requires a development build. With SDK 0.2.0, use `getStreams()` to read all streams.
+
 `getStreams()`, `getTopics(streamID:)`, `getConsumerGroups(streamID:topicID:)` and `getUsers()` return a whole list. Each of them reads the list in pages of at most 1,000 items, so the result is not one consistent read. An entity that someone creates or deletes during the read can appear or not appear. The read keeps the sign-in it started with, and one request timeout covers every page. If the server answers with the cursor it was sent, the read fails with `invalidCommand`.
 
 `getStreamsPage(_:)`, `getTopicsPage(streamID:query:)`, `getPartitionsPage(streamID:topicID:query:)`, `getConsumerGroupsPage(streamID:topicID:query:)` and `getUsersPage(_:)` return one page. To read the next page, send the same query with the `next` of the page as its `cursor`. A page can be empty and still have a `next`:
@@ -290,7 +296,10 @@ goes again: a read, a ping, or a request that the server never admitted. If the 
 refuses a request as a stale client, the request fails with `staleClient` (30). The
 next call binds the same session again, and signs in only if the server no longer holds it.
 
-If the connection of a sent replicated write drops, or an eviction ends its session, the
+In SDK 0.2.0, a replicated write with an unknown outcome fails with `transientNotCommitted`.
+Check the server state before retrying. This version does not retain the write for replay.
+
+On the development branch, if the connection of a sent replicated write drops, or an eviction ends its session, the
 outcome of the write is unknown. Only a reconnect that binds the same session sends the
 write again. If the outcome is still unknown at the deadline, the write fails with
 `operationUncertain` (14006), whose `operationID` is the request number of its frame. The

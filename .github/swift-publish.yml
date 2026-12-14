@@ -58,7 +58,8 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$COMMIT" origin/master; then
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ $(git cat-file -t "$COMMIT") != commit ]] ||
+             ! git merge-base --is-ancestor "$COMMIT" origin/master; then
             echo "::error::Provide a full commit SHA from apache/iggy master"
             exit 1
           fi

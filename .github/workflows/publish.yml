@@ -513,6 +513,18 @@ jobs:
 
             # Use the same version rules as the SDK matrix.
             SHOULD_TAG=$(scripts/extract-version.sh "$KEY" --should-tag 2>/dev/null || echo "false")
+            if [[ "$KEY" == sdk-php ]]; then
+              if [[ "$SHOULD_TAG" != true ]]; then
+                echo "::error::Only stable PHP versions get release tags. Use dev-main for snapshots."
+                exit 1
+              fi
+              for file in composer.json config.m4 Makefile.frag LICENSE NOTICE; do
+                if [[ ! -s "foreign/php/$file" ]]; then
+                  echo "::error::Missing foreign/php/$file at the release commit"
+                  exit 1
+                fi
+              done
+            fi
             if [ "$SHOULD_TAG" = "false" ]; then
               echo "ℹ️ $NAME: no tag will be created for $VERSION"
               echo "| $NAME | $VERSION | _(none)_ | ℹ️ No tag |" >> "$GITHUB_STEP_SUMMARY"
@@ -624,7 +636,7 @@ jobs:
                 echo "" >> "$GITHUB_STEP_SUMMARY"
                 echo "To recover from a wrong-target tag:" >> "$GITHUB_STEP_SUMMARY"
                 echo "1. Verify the intended release commit." >> "$GITHUB_STEP_SUMMARY"
-                echo "2. Delete the existing tag on origin: \`git push --delete origin <tag>\`" >> "$GITHUB_STEP_SUMMARY"
+                echo "2. For PHP, keep the source tag and release a new version. For other components, delete the incorrect tag with \`git push --delete origin <tag>\`." >> "$GITHUB_STEP_SUMMARY"
                 echo "3. Rerun this workflow." >> "$GITHUB_STEP_SUMMARY"
                 echo "" >> "$GITHUB_STEP_SUMMARY"
                 echo "To republish without touching tags, set \`skip_tag_creation: true\` on the workflow dispatch." >> "$GITHUB_STEP_SUMMARY"
@@ -678,9 +690,8 @@ jobs:
               echo "Failing fast to save 20-40 minutes of wasted publishing work; \`create-git-tag\` would hard-fail at tag push time anyway."
               echo ""
               echo "Recovery (verify the intended release commit first):"
-              echo "1. Delete the wrong tag(s) on origin: \`git push --delete origin <tag>\`"
-              echo "2. Or bump the version(s) and rerun the workflow"
-              echo "3. Or rerun with \`skip_tag_creation: true\` to republish artifacts only"
+              echo "- Bump the version and rerun the workflow. Always preserve PHP tags because the mirror refuses to move a published version."
+              echo "- For other components, you can delete the incorrect tag with \`git push --delete origin <tag>\` or set \`skip_tag_creation: true\` to republish artifacts only."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "❌ Wrong-target tags detected: ${WRONG_TARGET_TAGS[*]}"
             echo "See the Wrong-target tags block in the step summary for recovery steps."
@@ -1217,27 +1228,6 @@ jobs:
         with:
           version: ${{ steps.ver.outputs.version }}
           dry_run: ${{ inputs.dry_run }}
-
-      # ─────────────────────────────────────────
-      # The PHP mirror imports stable tags on its next sync.
-      # ─────────────────────────────────────────
-      - name: Check PHP source tag
-        if: matrix.type == 'php'
-        env:
-          SHOULD_TAG: ${{ steps.ver.outputs.should_tag }}
-          TAG: ${{ steps.ver.outputs.tag }}
-        run: |
-          if [[ "$SHOULD_TAG" != true ]]; then
-            echo "::error::Only stable PHP versions get release tags. Use dev-main for snapshots."
-            exit 1
-          fi
-          for file in composer.json config.m4 Makefile.frag LICENSE NOTICE; do
-            if [[ ! -f "foreign/php/$file" ]]; then
-              echo "::error::Missing foreign/php/$file at the release commit"
-              exit 1
-            fi
-          done
-          echo "The PHP mirror imports $TAG for Packagist on its next sync." >> "$GITHUB_STEP_SUMMARY"
 
       # ─────────────────────────────────────────
       # Wait gates: do not push the git tag until the registry is actually

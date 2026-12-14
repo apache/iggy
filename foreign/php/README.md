@@ -106,33 +106,21 @@ version for a vote. After PMC approval and publication of the signed source rele
 run the Publish workflow on the approved commit with `publish_other=php`.
 Check the dry run first, then set `dry_run=false` and `skip_tag_creation=false`.
 The mirror turns `php-sdk-X.Y.Z` into `vX.Y.Z` at that commit's SDK snapshot.
+Keep published tags in place. Release corrections under a new version.
 Packagist reads versions from Git, so leave `composer.json` without a version field.
 
 ## Run Iggy
 
-Use Iggy 0.9.0. When testing unreleased SDK changes, build the server from the
-same source checkout.
+Build the server from the same `apache/iggy` checkout as the SDK. For a PIE
+installation, check out the `rev` pinned in the mirror's `Cargo.toml` for the
+installed version. Run this command from the root of `apache/iggy`.
 
 ```sh
-docker run --rm --name iggy-php-test \
-  --cap-add=SYS_NICE --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-  -p 8090:8090 \
-  -p 3000:3000 \
-  -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
-  -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
-  -e IGGY_ROOT_USERNAME=iggy -e IGGY_ROOT_PASSWORD=iggy \
-  apache/iggy:0.9.0
+cargo run --bin iggy-server -- --with-default-root-credentials
 ```
 
-You can also run a local server from the root of `apache/iggy`:
-
-```sh
-cargo run --bin iggy-server -- --fresh --with-default-root-credentials
-```
-
-The root variables bootstrap a new data directory; they do not replace stored
-credentials. Environment credentials override `--with-default-root-credentials`.
-Use `--fresh` only with disposable development data: it deletes local replica state.
+The root variables bootstrap a new data directory and leave stored credentials
+unchanged. Environment credentials override `--with-default-root-credentials`.
 
 The tests assume:
 
@@ -286,6 +274,10 @@ $client->deleteUser('billing');
 - Password changes, permission updates and personal access tokens have no typed method.
 
 ## Tests
+
+Run these commands from `foreign/php` in an `apache/iggy` checkout. Docker builds
+the server from `core/server` and PHPUnit reads fixtures from `core/common` and
+`examples/php`.
 
 Run the Dockerized integration suite:
 
