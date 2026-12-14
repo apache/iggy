@@ -213,6 +213,9 @@ fn run_preflight(replica_id: Option<u8>) -> Result<(), Box<ServerError>> {
             source: server_common::diagnostics::enrich_runtime_create_error(error),
         }
     })?;
+    eprintln!(
+        "Storage preflight is read-only. Recovery messages describe what boot would do to these files."
+    );
     let result = runtime.block_on(storage_preflight(replica_id))?;
     println!("{result}");
     Ok(())

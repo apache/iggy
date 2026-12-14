@@ -404,13 +404,18 @@ async fn given_a_wal_tail_relink_when_verifying_segments_should_require_the_same
     let mut file = storage.open(&original, OpenMode::ReadWrite).await.unwrap();
     file.truncate(8).await.unwrap();
     storage.remove_file(&public).await.unwrap();
-    assert!(!storage.preserves_prefix(&public, &original, 8).unwrap());
+    assert!(
+        !storage
+            .preserves_prefix(&public, &original, 8)
+            .await
+            .unwrap()
+    );
     storage.hard_link(&original, &public).await.unwrap();
-    assert!(storage.preserves_prefix(&public, &public, 8).unwrap());
-    assert!(!storage.preserves_prefix(&public, &public, 9).unwrap());
+    assert!(storage.preserves_prefix(&public, &public, 8).await.unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 9).await.unwrap());
     file.write(6, b"AB".to_vec()).await.unwrap();
-    assert!(storage.preserves_prefix(&public, &public, 6).unwrap());
-    assert!(!storage.preserves_prefix(&public, &public, 7).unwrap());
+    assert!(storage.preserves_prefix(&public, &public, 6).await.unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 7).await.unwrap());
 }
 
 #[compio::test]
@@ -426,11 +431,11 @@ async fn given_a_wal_cut_through_a_hard_link_when_republishing_should_check_the_
     file.truncate(8).await.unwrap();
     storage.hard_link(&retained, &staging).await.unwrap();
     storage.rename(&staging, &public).await.unwrap();
-    assert!(storage.preserves_prefix(&public, &public, 8).unwrap());
-    assert!(!storage.preserves_prefix(&public, &public, 9).unwrap());
+    assert!(storage.preserves_prefix(&public, &public, 8).await.unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 9).await.unwrap());
     file.write(6, b"AB".to_vec()).await.unwrap();
-    assert!(storage.preserves_prefix(&public, &public, 6).unwrap());
-    assert!(!storage.preserves_prefix(&public, &public, 7).unwrap());
+    assert!(storage.preserves_prefix(&public, &public, 6).await.unwrap());
+    assert!(!storage.preserves_prefix(&public, &public, 7).await.unwrap());
     let alias = storage.open(&public, OpenMode::Read).await.unwrap();
     assert_eq!(alias.length().await.unwrap(), 8);
     assert_eq!(alias.read(0, 8).await.unwrap(), b"012345AB");
@@ -450,10 +455,16 @@ async fn given_copied_wal_links_when_republishing_should_compare_only_the_served
     let storage = ReadOnlyStorage::new(root.path()).unwrap();
     storage.hard_link(&retained, &staging).await.unwrap();
     storage.rename(&staging, &public).await.unwrap();
-    assert!(storage.preserves_prefix(&public, &public, size).unwrap());
+    assert!(
+        storage
+            .preserves_prefix(&public, &public, size)
+            .await
+            .unwrap()
+    );
     assert!(
         !storage
             .preserves_prefix(&public, &public, size + 1)
+            .await
             .unwrap()
     );
 
@@ -462,9 +473,20 @@ async fn given_copied_wal_links_when_republishing_should_compare_only_the_served
     assert!(
         storage
             .preserves_prefix(&public, &public, size - 1)
+            .await
             .unwrap()
     );
-    assert!(!storage.preserves_prefix(&public, &public, size).unwrap());
+    assert!(
+        !storage
+            .preserves_prefix(&public, &public, size)
+            .await
+            .unwrap()
+    );
     std::fs::write(&public, &data[..128]).unwrap();
-    assert!(!storage.preserves_prefix(&public, &public, size).unwrap());
+    assert!(
+        !storage
+            .preserves_prefix(&public, &public, size)
+            .await
+            .unwrap()
+    );
 }

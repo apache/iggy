@@ -672,7 +672,7 @@ pub enum ClusterOperationBlocker {
     /// Too few members of the named group are available for the step, or
     /// would be once the node stops.
     FailureBudget,
-    /// Another move, or a delete that has not finished, holds the named group.
+    /// A move, create or delete holds the group, or the stop scan still needs to finish or receive a current report.
     GroupBusy,
     /// The metadata voters have not reached the set the operation needs.
     AwaitingMetadataMembership,

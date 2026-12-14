@@ -471,6 +471,15 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// The pending partition history marker could not be read.
+    #[error("cannot read history.pending in {dir}")]
+    PartitionHistoryIo {
+        /// Directory containing the history record.
+        dir: PathBuf,
+        /// The underlying read failure.
+        #[source]
+        source: std::io::Error,
+    },
     /// A partition load could not read or write the record of the revision
     /// that created the partition directory.
     #[error("failed to read or write the created revision of partition directory {dir}: {source}")]
@@ -1176,8 +1185,8 @@ pub(crate) enum RefusalReason {
         "its directory holds deleted incarnation {found}, and incarnation {required} needs its history"
     )]
     DeletedIncarnation { found: u64, required: u64 },
-    #[error("cannot read history.pending")]
-    HistoryRecord(#[source] Box<ServerError>),
+    #[error(transparent)]
+    HistoryRecord(Box<ServerError>),
     #[error("history.pending records that this copy has not established its history")]
     HistoryPending,
     #[error("materialization.missing requires replacement of the local files")]
@@ -1215,7 +1224,7 @@ pub(crate) enum RefusalReason {
         created_view: u32,
     },
     /// The receipt checkpoint the WAL names does not restore.
-    #[error("its receipt checkpoint at op {op} does not restore: {source}")]
+    #[error("its receipt checkpoint at op {op} does not restore")]
     RetryCheckpoint {
         /// The op the checkpoint covers.
         op: u64,

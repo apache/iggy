@@ -146,7 +146,7 @@ Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a s
 
 Starting with server 0.10.1-edge.5 on replica wire revision 17, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
 
-Preflight can only prove the assignments in the local committed metadata. The last prepare can describe a new or moved copy without showing whether the cluster committed the change. Compare the reported unproven operations and possible uninspected namespaces with the inventory taken before the stop. A successful local scan does not establish that every voter can recover.
+Preflight checks the copies assigned by the local committed metadata. It skips learner copies staged by an open move until they join the committed replica set. The last prepare can describe a new or moved copy without showing whether the cluster committed the change. Compare the reported unproven operations and possible uninspected namespaces with the inventory taken before the stop. A successful local scan does not establish that every voter can recover.
 
 `Repairable by boot` lists changes the node can make locally, such as removing a stale offset marker or clamping a consumer offset beyond the recovered end. `Awaiting history` names a copy that needs a peer. Confirm that another copy has trusted history before restarting. If every replica needs a donor, waiting for state transfer cannot recover the partition.
 

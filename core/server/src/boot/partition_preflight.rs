@@ -118,7 +118,7 @@ struct LocatedCopy {
 }
 
 impl LocatedCopy {
-    fn check_verified_logs(&self, segments: &SegmentInspection) -> Result<(), RefusalReason> {
+    async fn check_verified_logs(&self, segments: &SegmentInspection) -> Result<(), RefusalReason> {
         let directory = self.wal_directory.parent().ok_or_else(|| {
             RefusalReason::Layout(io::Error::other("missing partition directory"))
         })?;
@@ -129,6 +129,7 @@ impl LocatedCopy {
             if !self
                 .storage
                 .preserves_prefix(&directory.join(name), verified, *bytes)
+                .await
                 .map_err(RefusalReason::Layout)?
             {
                 return Err(RefusalReason::Layout(io::Error::new(
@@ -265,8 +266,7 @@ impl Preflight<'_> {
             self.topology.replica_count,
         )
         .map_err(|error| RefusalReason::Layout(io::Error::other(error)))?;
-        let replicated =
-            placement.replica_count() > 1 || placement.stages(self.topology.self_replica_id);
+        let replicated = placement.replica_count() > 1;
         let result = self
             .inspect_history(copy, machines, &placement, initialized, replicated)
             .await;
@@ -576,7 +576,7 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::Segments)?;
-        located.check_verified_logs(&segments)?;
+        located.check_verified_logs(&segments).await?;
         let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace)
             .await
             .map_err(RefusalReason::Offsets)?;
@@ -757,7 +757,7 @@ impl fmt::Display for PartitionsReport {
             + self.unmaterialized.len();
         write!(
             f,
-            "Partition copies assigned: {assigned}. Intact: {}.",
+            "Partition copies assigned: {assigned}. Intact: {}.\nLearner copies staged by open moves are outside the committed assignment and were not inspected.",
             self.intact
         )?;
         write!(f, "\nRepairable by boot: {}.", self.repairable.len())?;

@@ -100,7 +100,7 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
 | `unavailable_voter` | A required voter is down or its copy is out of sync. | Check the named node and group, wait for recovery or cancel. |
-| `group_busy` | Another move, a create or a delete holds the group. | Wait, or cancel. |
+| `group_busy` | A move, create or delete holds the group, or the stop scan is incomplete or waiting for a current report. | Leave the node running. Wait for fresh evidence or cancel. |
 | `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
 | `primary_duties` | The node still leads partitions or the metadata group. | Wait, or cancel. |

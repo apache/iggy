@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -183,7 +183,12 @@ impl ReadOnlyStorage {
     ///
     /// # Errors
     /// Returns an error if either path cannot be resolved inside the storage roots.
-    pub fn preserves_prefix(&self, path: &Path, verified: &Path, bytes: u64) -> io::Result<bool> {
+    pub async fn preserves_prefix(
+        &self,
+        path: &Path,
+        verified: &Path,
+        bytes: u64,
+    ) -> io::Result<bool> {
         let key = self.key(path)?;
         let original = self.key(verified)?;
         if bytes == 0 {
@@ -203,30 +208,33 @@ impl ReadOnlyStorage {
             }
             Found::Absent | Found::Directory => return Ok(false),
         };
-        let file = inode.borrow();
-        if file.origin_length < bytes
-            || file
-                .writes
-                .first()
-                .is_some_and(|(offset, _)| *offset < bytes)
-        {
-            return Ok(false);
-        }
-        if file.origin.as_deref() == Some(original.as_path()) {
-            return Ok(true);
-        }
-        self.check_inside(&original)?;
-        let disk = std::fs::metadata(&original)?;
-        if file.disk_identity == Some((disk.dev(), disk.ino())) {
-            return Ok(true);
-        }
-        let Some(origin) = file.origin.as_deref() else {
-            return Ok(false);
+        let origin = {
+            let file = inode.borrow();
+            if file.origin_length < bytes
+                || file
+                    .writes
+                    .first()
+                    .is_some_and(|(offset, _)| *offset < bytes)
+            {
+                return Ok(false);
+            }
+            if file.origin.as_deref() == Some(original.as_path()) {
+                return Ok(true);
+            }
+            self.check_inside(&original)?;
+            let disk = std::fs::metadata(&original)?;
+            if file.disk_identity == Some((disk.dev(), disk.ino())) {
+                return Ok(true);
+            }
+            let Some(origin) = file.origin.as_deref() else {
+                return Ok(false);
+            };
+            origin.to_path_buf()
         };
         // A backup can copy the WAL and public names of one segment into
         // separate files. Recovery republishes the retained name.
-        self.check_inside(origin)?;
-        matching_prefix(origin, &original, bytes)
+        self.check_inside(&origin)?;
+        matching_prefix(&origin, &original, bytes).await
     }
 
     /// Every recorded change that leaves a path other than the disk holds
@@ -816,22 +824,25 @@ impl fmt::Display for PlannedChange {
     }
 }
 
-fn matching_prefix(retained: &Path, verified: &Path, mut bytes: u64) -> io::Result<bool> {
-    let mut retained = std::fs::File::open(retained)?;
-    let mut verified = std::fs::File::open(verified)?;
-    if retained.metadata()?.len() < bytes || verified.metadata()?.len() < bytes {
+async fn matching_prefix(retained: &Path, verified: &Path, bytes: u64) -> io::Result<bool> {
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    eprintln!(
+        "Comparing {bytes} bytes of {} with the retained segment {}",
+        verified.display(),
+        retained.display()
+    );
+    let retained = DiskStorage.open(retained, OpenMode::Read).await?;
+    let verified = DiskStorage.open(verified, OpenMode::Read).await?;
+    if retained.length().await? < bytes || verified.length().await? < bytes {
         return Ok(false);
     }
-    let mut left = vec![0; 64 * 1024];
-    let mut right = vec![0; left.len()];
-    while bytes > 0 {
-        let count = usize::try_from(bytes).unwrap_or(usize::MAX).min(left.len());
-        retained.read_exact(&mut left[..count])?;
-        verified.read_exact(&mut right[..count])?;
-        if left[..count] != right[..count] {
+    let mut offset = 0;
+    while offset < bytes {
+        let count = usize::try_from((bytes - offset).min(WINDOW)).unwrap_or(usize::MAX);
+        if retained.read(offset, count).await? != verified.read(offset, count).await? {
             return Ok(false);
         }
-        bytes -= count as u64;
+        offset += count as u64;
     }
     Ok(true)
 }
