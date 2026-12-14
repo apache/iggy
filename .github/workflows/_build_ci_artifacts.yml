@@ -57,10 +57,7 @@ env:
 jobs:
   build:
     name: build
-    # The test archive records the toolchain and source paths of the build
-    # machine, and the Rust test shards run it on GitHub-hosted runners. Cache
-    # keys include the runner paths, so the cache savers stay hosted too.
-    runs-on: ${{ (inputs.task == 'test-build' || inputs.save-cache || github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
+    runs-on: ubuntu-26.04
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v7.0.1

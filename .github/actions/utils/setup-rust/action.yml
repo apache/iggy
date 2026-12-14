@@ -124,9 +124,12 @@ runs:
 
     # llvm-cov instruments workspace crates, which rust-cache removes before saving.
     # External dependencies can share the cache with check, lint and SDK server builds.
+    # The cache key hashes CARGO_HOME and RUSTUP_HOME, which are per job on a
+    # self-hosted runner, and only hosted jobs save caches, so a restore there
+    # always misses.
     - name: Setup Rust cache
       id: rust-cache
-      if: inputs.read-cache == 'true'
+      if: inputs.read-cache == 'true' && runner.environment == 'github-hosted'
       uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.shared-key }}
@@ -134,7 +137,7 @@ runs:
         save-if: ${{ inputs.save-cache == 'true' }}
 
     - name: Cache status
-      if: inputs.read-cache == 'true'
+      if: inputs.read-cache == 'true' && runner.environment == 'github-hosted'
       run: |
         CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
         if [ "${{ steps.rust-cache.outputs.cache-hit }}" == "true" ]; then

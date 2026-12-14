@@ -80,7 +80,10 @@ runs:
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
+    # Self-hosted runners on one host share ~/.cache/uv, so a save there would
+    # upload every other job's entries.
     - name: Cache uv
+      if: runner.environment == 'github-hosted'
       uses: actions/cache@v5
       with:
         path: ~/.cache/uv
