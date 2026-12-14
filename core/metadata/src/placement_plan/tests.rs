@@ -25,11 +25,12 @@ use crate::stm::cluster::tests::{
 use crate::stm::result::ManageClusterResult;
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::store_duties::StoreClaim;
-use crate::stm::stream::PlacementIndex;
+use crate::stm::stream::{PlacementIndex, TruncatePartitionRequest};
 use consensus::ReplicaSet;
+use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireClusterAction};
-use iggy_common::{ClusterNodeId, IggyError, StorageIncarnation};
+use iggy_common::{ClusterNodeId, IggyError, IggyTimestamp, StorageIncarnation};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -1379,7 +1380,7 @@ fn given_reports_no_whole_pass_of_this_view_checked_when_assessing_a_stop_should
 }
 
 #[test]
-fn given_a_partial_stop_scan_when_reports_change_should_recheck_the_prefix_and_keep_advancing() {
+fn given_a_partial_stop_scan_when_reports_change_and_retention_runs_should_recheck_and_advance() {
     const GROUPS: usize = STOP_GROUPS_PER_READ + 1;
     let mut inner = movable();
     let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
@@ -1405,6 +1406,20 @@ fn given_a_partial_stop_scan_when_reports_change_should_recheck_the_prefix_and_k
         None,
     ));
     assert_eq!(assess(&inner), reading);
+    let truncate = TruncatePartitionRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        partition_id: 0,
+        up_to_offset: 500,
+        expected_history: Some(first.created_revision),
+    };
+    let reply = crate::stm::lifecycle::apply_with_lifecycle_completion(
+        &truncate,
+        &mut inner,
+        IggyTimestamp::now(),
+    );
+    assert_eq!(reply.code, 0);
+    assert_eq!(partition(&inner, 0).deleted_up_to_offset, 500);
     let mut changed = status(&inner, 1, &[0, 1, 2]);
     changed.view += 1;
     inner

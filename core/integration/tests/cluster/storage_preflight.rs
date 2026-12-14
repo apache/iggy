@@ -36,6 +36,7 @@ const STATIC_NODES: [u8; 3] = [0, 1, 2];
 const UNBOUND_DISK: &str = "00000000000000000000000000000000";
 const STREAM_NAME: &str = "preflight-data";
 const TOPIC_NAME: &str = "events";
+const STORED_OFFSET: u64 = 3;
 const BATCHES: u32 = 5;
 const MESSAGES_PER_BATCH: u32 = 10;
 const REFUSED: &str = "partition copies that boot cannot serve as they are";
@@ -199,13 +200,21 @@ async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_distingu
     let client = logged_in(harness, 0).await;
     await_static_disks_bound(&client).await;
     write_partition_data(&client).await;
+    let slot = 1;
+    let data = harness.node(slot).data_path();
+    let deadline = Instant::now() + BUDGET;
+    while disk::read_replicated_consumer_offset(&data) != Some(STORED_OFFSET) {
+        assert!(
+            Instant::now() < deadline,
+            "node {slot} did not persist the consumer offset"
+        );
+        sleep(POLL).await;
+    }
     drop(client);
     harness.stop_all_at_once().await.expect("stop the voters");
 
     let server = cargo_bin_path("iggy-server").expect("server binary");
-    let slot = 1;
     let node = harness.node(slot);
-    let data = node.data_path();
     let data_before = every_file(&data);
     let intact = node
         .storage_preflight(&server, slot, &HashMap::new())
@@ -410,7 +419,7 @@ async fn write_partition_data(client: &TcpClient) {
             &stream,
             &topic,
             Some(0),
-            3,
+            STORED_OFFSET,
         )
         .await
         .expect("store a consumer offset");
