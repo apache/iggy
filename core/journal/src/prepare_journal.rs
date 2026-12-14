@@ -628,19 +628,26 @@ impl PrepareJournal {
     ///
     /// # Errors
     /// Returns an error if the WAL cannot be read or has an invalid or torn entry.
+    #[cfg(test)]
     pub async fn inspect(
         path: &Path,
         snapshot_op: u64,
         slot_count: usize,
     ) -> Result<Vec<PrepareHeader>, JournalError> {
-        let journal = Self::open_read_only(path, snapshot_op, slot_count).await?;
+        let journal = Self::scan(
+            FileStorage::open_read_only(path).await?,
+            snapshot_op,
+            slot_count,
+            TailHandling::Refuse,
+        )
+        .await?;
         Ok(journal.iter_headers_from(0))
     }
 
-    /// Open the stored WAL for reads without repairing it.
+    /// Read the prefix boot would recover, leaving a repairable tail untouched.
     ///
     /// # Errors
-    /// Returns an error if the WAL cannot be read or has an invalid or torn entry.
+    /// Returns an error if the WAL is unreadable or has irreparable corruption.
     pub async fn open_read_only(
         path: &Path,
         snapshot_op: u64,
@@ -653,7 +660,7 @@ impl PrepareJournal {
             )));
         }
         let storage = FileStorage::open_read_only(path).await?;
-        Self::scan(storage, snapshot_op, slot_count, TailHandling::Refuse).await
+        Self::scan(storage, snapshot_op, slot_count, TailHandling::Inspect).await
     }
 
     async fn scan(
@@ -2485,6 +2492,11 @@ mod tests {
                 .contains("A normal boot can repair this tail")
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let inspected = PrepareJournal::open_read_only(&path, 0, 4).await.unwrap();
+        assert_eq!(inspected.last_op(), Some(2));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(inspected);
 
         // The recovery repair path truncates back to the last good entry.
         {

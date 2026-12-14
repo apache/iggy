@@ -532,7 +532,7 @@ fn directory_entries(path: &Path) -> io::Result<Vec<StorageEntry>> {
             if !(kind.is_file() || kind.is_dir()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unexpected storage file type",
+                    format!("unexpected storage file type at {}", entry.path().display()),
                 ));
             }
             Ok(StorageEntry {

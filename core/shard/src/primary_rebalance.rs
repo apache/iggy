@@ -259,11 +259,6 @@ pub struct PrimaryRebalance {
     /// The nodes the directory last narrowed in-sync reports to.
     live_nodes: u32,
     replication_pass: PartitionReplicationPass,
-    /// Every step of the pass in progress had a stale cutoff.
-    pass_expires_reports: bool,
-    /// The last whole pass of this view had a stale cutoff, so every report it
-    /// visited that went past the cutoff reads stale.
-    reports_expired: bool,
     /// When this node started coordinating `view`.
     view_since: Instant,
     next_quorum_scan: Instant,
@@ -763,8 +758,6 @@ impl Default for PrimaryRebalance {
             replication: PartitionReplication::default(),
             live_nodes: u32::MAX,
             replication_pass: PartitionReplicationPass::default(),
-            pass_expires_reports: false,
-            reports_expired: false,
             view_since: Instant::now(),
             next_quorum_scan: Instant::now(),
             stable_since: Instant::now(),
@@ -1294,13 +1287,9 @@ where
             let stale_before = now
                 .checked_sub(report_stale_after(streams.partition_status_count()))
                 .filter(|cutoff| *cutoff >= state.view_since);
-            state.pass_expires_reports =
-                stale_before.is_some() && (!continues || state.pass_expires_reports);
             let PrimaryRebalance {
                 replication,
                 replication_pass,
-                pass_expires_reports,
-                reports_expired,
                 ..
             } = &mut *state;
             if let Some(counts) = streams.partition_replication(
@@ -1311,7 +1300,6 @@ where
                 PARTITION_REPLICATION_CHUNK,
             ) {
                 *replication = counts;
-                *reports_expired = *pass_expires_reports;
             }
         }
     }
@@ -1525,19 +1513,27 @@ where
             .collect()
     }
 
-    /// Whether shard 0 of the metadata primary finished a whole replication
-    /// pass of its current view that marked stale every partition report past
-    /// its cutoff, so a report the directory holds unmarked is current.
+    /// Oldest acceptable report for a maintenance assessment. Evidence must
+    /// come from this metadata view and fall inside the freshness window.
     #[must_use]
-    pub fn partition_reports_current(&self) -> bool {
-        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
-            return false;
-        };
+    pub fn partition_report_cutoff(&self) -> Option<Instant> {
+        let consensus = self.plane.metadata().consensus.as_ref()?;
         let state = self.primary_rebalance.borrow();
-        self.id == 0
+        (self.id == 0
             && state.view == Some(consensus.view())
-            && state.installed_at == consensus.installed_at()
-            && state.reports_expired
+            && state.installed_at == consensus.installed_at())
+        .then(|| {
+            let count = self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .partition_status_count();
+            self.bus
+                .monotonic_now()
+                .checked_sub(report_stale_after(count))
+                .map_or(state.view_since, |cutoff| cutoff.max(state.view_since))
+        })
     }
 
     fn sync_probe_configuration(&self, consensus: &VsrConsensus<B>) {

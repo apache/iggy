@@ -406,7 +406,7 @@ impl GroupPlacement {
         }
     }
 
-    fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
+    pub(crate) fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {
         self.replica_count() == 1
             && !self.stages(node)
             && (!first_initialization
@@ -445,7 +445,7 @@ impl ResolvedGroup {
 /// The committed assignment is the independent source: the record cannot
 /// vouch for its own member order. Returns the configuration this node runs
 /// and the first view it starts from, `None` for the creation view.
-fn validate_recorded_group(
+pub fn validate_recorded_group(
     partition_dir: &str,
     state: Option<&VsrState>,
     namespace: IggyNamespace,

@@ -1105,6 +1105,7 @@ mod tests {
                 metadata_primary: Some(0),
                 revisions: (inner.revision, inner.cluster.revision),
                 reports_current: true,
+                report_cutoff: None,
             };
             let record = inner.cluster.placement(20).expect("the evacuation");
             plan_slice(inner, record, &context, &mut PlacementWalk::default(), 8)
@@ -1191,6 +1192,7 @@ mod tests {
             metadata_primary: Some(0),
             revisions: (leaving.revision, leaving.cluster.revision),
             reports_current: true,
+            report_cutoff: None,
         };
         let record = leaving.cluster.placement(20).unwrap();
         assert!(matches!(

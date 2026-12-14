@@ -138,6 +138,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return;
         };
         let sent_tick = sent[index].1;
+        let mut announcements = self.commit_announcements.borrow_mut();
+        let progress = &mut announcements.replicas[usize::from(entry.replica)];
+        progress.record_service_reply(
+            sent_tick,
+            !entry.acks_fenced() && !entry.storage_recovering() && !entry.leaving(),
+        );
+        drop(announcements);
         let mut evidence = self.quorum_evidence.borrow_mut();
         let member = &mut evidence[usize::from(entry.replica)];
         // A member that acknowledges nothing in this view keeps no write quorum alive.
@@ -153,6 +160,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn reset_quorum_window(&self) {
         self.heartbeats_sent.borrow_mut().clear();
         self.quorum_evidence.borrow_mut().fill(None);
+        for member in &mut self.commit_announcements.borrow_mut().replicas {
+            member.service_reply = None;
+        }
     }
 
     /// Step down when no replication quorum of members that acknowledge in this

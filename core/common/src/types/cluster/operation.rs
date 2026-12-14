@@ -684,7 +684,7 @@ pub enum ClusterOperationBlocker {
     HistoryFull,
     /// The named node still leads partitions or the metadata group.
     PrimaryDuties,
-    /// The named node is unavailable.
+    /// The named voter is unavailable or its partition copy is out of sync.
     UnavailableVoter,
     /// Stopping the node would leave the available members of the named group
     /// in one rack.

@@ -686,25 +686,6 @@ where
         .filter(|header| header.op < proven_below)
         .collect();
     let prefix = replay_prefix(&headers, snapshot_op, solo);
-    let local_head = prefix
-        .headers
-        .last()
-        .map_or(snapshot_op, |header| header.op);
-    if let Some(op) = prefix.chain_break_op.or_else(|| {
-        recovered_state
-            .as_ref()
-            .map(|state| state.commit_max)
-            .filter(|op| *op > local_head)
-    }) {
-        return Err(JournalError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "WAL at {} cannot prove a continuous local history through op {op}",
-                path.display()
-            ),
-        ))
-        .into());
-    }
     let log_id = snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
@@ -724,6 +705,15 @@ where
         &dir,
     )
     .await?;
+    check_replay_prefix(
+        prefix.chain_break_op,
+        headers_to_replay,
+        commit_watermark,
+        snapshot_op,
+        solo,
+        &path,
+        recovered_state.as_ref(),
+    )?;
     let last_journaled_op = headers
         .last()
         .map(|header| header.op)

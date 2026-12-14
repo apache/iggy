@@ -213,12 +213,12 @@ async fn given_a_quiet_acting_primary_when_it_becomes_eligible_should_report_onc
 }
 
 #[compio::test]
-async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_report_each_once() {
+async fn given_an_idle_primary_when_a_peer_never_replied_should_report_only_itself() {
     let (shard, inbox) = owner(1);
     let namespace = insert(&shard, 0, 7, 0);
     publish(&shard);
     let (_, statuses) = receive(&inbox);
-    assert_eq!(statuses[0].in_sync_nodes, 0b111);
+    assert_eq!(statuses[0].in_sync_nodes, 0b001);
 
     // A view change that ends between two checks: replica 0 leads views 0
     // and 3, and the shard keeps what it sent.
@@ -237,7 +237,7 @@ async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_repo
             .iter()
             .map(|status| (status.view, status.in_sync_nodes))
             .collect::<Vec<_>>(),
-        [(3, 0b111)],
+        [(3, 0b001)],
         "the same nodes in sync"
     );
     assert_quiet_until(&shard, &inbox, interval());
@@ -252,16 +252,7 @@ async fn given_an_acting_primary_when_its_view_or_in_sync_nodes_move_should_repo
             .is_err()
     );
     publish(&shard);
-    let (reports, statuses) = receive(&inbox);
-    assert!(reports.is_empty(), "the view did not move");
-    assert_eq!(
-        statuses
-            .iter()
-            .map(|status| (status.view, status.in_sync_nodes))
-            .collect::<Vec<_>>(),
-        [(3, 0b101)],
-        "node 1 left the in-sync nodes"
-    );
+    assert!(inbox.is_empty());
     assert_quiet_until(&shard, &inbox, 3 * interval());
 }
 

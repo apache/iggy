@@ -16,26 +16,20 @@
 // under the License.
 
 use crate::PartitionsConfig;
-use crate::geo_positions::GeoPositions;
-use crate::handover::Handover;
 use crate::install_backup::BACKUP;
-use crate::long_term::LongTermLog;
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
     load_group_offsets_with_storage,
 };
 use crate::offset_storage::EMPTIED_MARKER_FILE;
-use crate::peer_manifests::PeerManifests;
-use crate::release_activation::ReleaseActivation;
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::{SegmentVerifyJob, finding};
+use crate::segment_verify::{Finding, SegmentVerifyJob, finding};
 use crate::segment_verify_job::head_segments;
 use crate::state_machine::{CommandKind, MachineCommand, RegistrationError, StateMachines};
-use crate::tiered_floor::TieredFloor;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
-use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore};
+use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
 use journal::durable_storage::DurableStorage;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -78,12 +72,25 @@ pub struct UnownedCommand {
 
 /// A remote segment whose objects the store does not hold as its chain
 /// record names them, or whose objects the store did not answer for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteMismatch {
-    /// The segment.
-    pub start_offset: u64,
-    /// What the store holds instead, or its error.
-    pub finding: String,
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteMismatch {
+    /// The store answered but its objects differ from the recorded chain.
+    #[error("remote segment {start_offset} differs from its record: {finding}")]
+    Different {
+        /// First offset of the segment.
+        start_offset: u64,
+        /// The mismatching object and attribute.
+        finding: Finding,
+    },
+    /// The store could not answer the inspection.
+    #[error("remote segment {start_offset} could not be verified: {source}")]
+    Unavailable {
+        /// First offset of the segment.
+        start_offset: u64,
+        /// The store error.
+        #[source]
+        source: ObjectStoreError,
+    },
 }
 
 /// Where an interrupted install keeps the copy boot restores.
@@ -98,12 +105,7 @@ pub fn install_backup_path(partition_directory: &Path) -> PathBuf {
 /// Returns an error when two machines claim one kind.
 pub fn builtin_state_machines() -> Result<StateMachines, RegistrationError> {
     let mut machines = StateMachines::default();
-    machines.register(Box::new(TieredFloor::default()))?;
-    machines.register(Box::new(LongTermLog::default()))?;
-    machines.register(Box::new(PeerManifests::default()))?;
-    machines.register(Box::new(GeoPositions::default()))?;
-    machines.register(Box::new(Handover::default()))?;
-    machines.register(Box::new(ReleaseActivation::default()))?;
+    machines.register_builtins()?;
     Ok(machines)
 }
 
@@ -163,17 +165,17 @@ pub async fn verify_remote_segments<S: ObjectStore>(
     };
     let report = head_segments(store, layout, &job).await;
     if let Some(mismatch) = report.answered.iter().find_map(|heads| {
-        finding(heads).map(|found| RemoteMismatch {
+        finding(heads).map(|found| RemoteMismatch::Different {
             start_offset: heads.record.start_offset,
-            finding: format!("{found:?}"),
+            finding: found,
         })
     }) {
         return Err(mismatch);
     }
     if let Some(unanswered) = report.unanswered {
-        return Err(RemoteMismatch {
+        return Err(RemoteMismatch::Unavailable {
             start_offset: unanswered.start_offset,
-            finding: unanswered.error.to_string(),
+            source: unanswered.error,
         });
     }
     Ok(report.answered.len())

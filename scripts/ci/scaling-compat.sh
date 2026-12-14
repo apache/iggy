@@ -291,11 +291,8 @@ chmod +x "$launcher"
 # Every case names both builds, so reordering cases cannot change a pair.
 select_build() {
   local side="$1" build="$2" server config revision
-  if [[ "$build" == candidate || "$build" == candidate-copy ]]; then
+  if [[ "$build" == candidate ]]; then
     server="$candidate_target/iggy-server"
-    if [[ "$build" == candidate-copy ]]; then
-      server="$candidate_target/iggy-server-copy"
-    fi
     config="$repo/core/server/config.toml"
     revision="$candidate_wire"
   else

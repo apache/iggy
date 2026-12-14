@@ -18,7 +18,7 @@
 use crate::shard_allocator::ShardingError;
 use consensus::{ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
-use iggy_common::{ConsumerKind, IggyError};
+use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{PartitionRecoveryError, SegmentInspectionError, StoreViewRequest};
 use server_common::log::LogError;
@@ -98,7 +98,7 @@ pub enum ServerError {
     },
     /// Committed metadata retired the local disk from its replica slot.
     #[error(
-        "local storage preflight at {path} found disk {disk} in replica slot {node}, which metadata operation {operation_id} retired from slot {node}: {reason}"
+        "local storage preflight at {path} found disk {disk} in replica slot {node}, which metadata operation {operation_id} retired from slot {node}: {reason}. Keep this disk offline and admit a new empty disk or follow the lost voter retirement procedure"
     )]
     StoragePreflightDiskRetired {
         /// The local data directory.
@@ -539,10 +539,7 @@ pub enum ServerError {
     },
     /// A partition load found a superblock whose checksum passes and whose
     /// content does not decode.
-    #[error(
-        "partition superblock at {dir} was checksum-clean but did not decode; \
-         tombstoning this partition rather than inferring a stale view"
-    )]
+    #[error("partition superblock at {dir} was checksum-clean but did not decode")]
     PartitionSuperblockUndecodable {
         /// The partition directory.
         dir: PathBuf,
@@ -1162,7 +1159,7 @@ pub(crate) enum RefusalReason {
     #[error("its interrupted install does not roll back: {0}")]
     InstallBackup(io::Error),
     /// The superblock does not verify or names another replica.
-    #[error("{0}")]
+    #[error(transparent)]
     Superblock(Box<ServerError>),
     /// The disk initialized the copy, and its prepare WAL has no frontier.
     #[error("the disk requires history but its prepare WAL has no frontier")]
@@ -1187,12 +1184,12 @@ pub(crate) enum RefusalReason {
         source: io::Error,
     },
     /// A recovered command belongs to no state machine of this release.
-    #[error("op {op} is a state machine command of kind {kind}, which this release does not run")]
+    #[error("op {op} is a state machine command of kind {}, which this release does not run", .kind.map_or_else(||"undecodable".to_owned(),|kind|kind.0.to_string()))]
     UnsupportedCommand {
         /// The op.
         op: u64,
         /// The kind, or `undecodable`.
-        kind: String,
+        kind: Option<partitions::state_machine::CommandKind>,
     },
     /// The segments do not recover or do not verify.
     #[error("{0}")]
@@ -1200,28 +1197,11 @@ pub(crate) enum RefusalReason {
     /// The stored offsets do not load.
     #[error("its stored offsets do not load: {0}")]
     Offsets(IggyError),
-    /// A stored position lies past every offset the copy minted.
-    #[error(
-        "{kind} {id} stored offset {offset}, and the copy minted only offsets below {frontier}"
-    )]
-    PositionPastFrontier {
-        /// A consumer or a consumer group.
-        kind: ConsumerKind,
-        /// The consumer or group.
-        id: u32,
-        /// The stored offset.
-        offset: u64,
-        /// One past the last offset the copy minted.
-        frontier: u64,
-    },
+    #[error("the initialized tiered partition has neither remote.chain nor a local log")]
+    MissingChain,
     /// A remote segment differs from what the filesystem store holds.
-    #[error("its remote segment {start_offset} does not match the filesystem store: {finding}")]
-    RemoteSegment {
-        /// The segment.
-        start_offset: u64,
-        /// What the store holds instead.
-        finding: String,
-    },
+    #[error(transparent)]
+    RemoteSegment(partitions::inspection::RemoteMismatch),
 }
 
 impl fmt::Display for PartitionRefusals {
@@ -1234,11 +1214,17 @@ impl fmt::Display for PartitionRefusals {
         for refusal in &self.0 {
             write!(
                 f,
-                "\n  {} in {}: {}",
+                "\n  {} (namespace {}) in {}: {}",
                 PartitionCopy(refusal.namespace),
+                refusal.namespace.inner(),
                 refusal.path.display(),
                 refusal.reason
             )?;
+            let mut cause = refusal.reason.source();
+            while let Some(error) = cause {
+                write!(f, ": {error}")?;
+                cause = error.source();
+            }
         }
         Ok(())
     }

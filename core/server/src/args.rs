@@ -122,7 +122,7 @@ Example:
     #[arg(
         long,
         conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars"],
-        help = "Check the stopped replica's local metadata and exit without starting the server"
+        help = "Check a stopped replica's metadata, disk binding and partition copies without modifying storage"
     )]
     pub storage_preflight: bool,
 

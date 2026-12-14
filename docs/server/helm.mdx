@@ -279,9 +279,12 @@ Back up all claims and external storage roots at the same cutoff. Save the stopp
 
 Confirm that no writer remains and verify each PVC UID and PV against the inventory. This Bash example uses `jq` to create one temporary Pod per stopped voter. It copies the intended image, environment, Secret references and volume mounts from the StatefulSet, mounts the claim read-only and runs `iggy-server --storage-preflight`. Adjust the namespace, name and ordinals together for your release.
 
+Preflight reads partition data one copy at a time. Estimate the time per Pod from the size of the largest claim divided by its sustained read throughput. Add time for scheduling, image download and remote checks. Set the example's `timeout_seconds` accordingly. The example allows two hours per Pod.
+
 ```bash
 (
   set -euo pipefail
+  timeout_seconds=7200
   for id in 0 1 2; do
     pod="iggy-preflight-$id"
     kubectl -n antithesis get sts iggy -o json |
@@ -296,7 +299,7 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
           del(.startupProbe, .livenessProbe, .readinessProbe) |
           .args = ["--storage-preflight", "--replica-id", $id])' |
       kubectl -n antithesis create -f -
-    deadline=$((SECONDS + 300))
+    deadline=$((SECONDS + timeout_seconds))
     while true; do
       phase=$(kubectl -n antithesis get pod "$pod" --request-timeout=10s -o jsonpath='{.status.phase}')
       [[ $phase == Succeeded || $phase == Failed ]] && break
@@ -316,7 +319,7 @@ Confirm that no writer remains and verify each PVC UID and PV against the invent
 )
 ```
 
-On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings only when the snapshot supplies them. Check identities against the backup inventory and verify external storage separately.
+On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings against the snapshot and the committed metadata WAL. Check identities against the backup inventory and verify external storage separately.
 
 Once every check passes, use the installed chart and run `helm upgrade iggy "$chart" -n antithesis --reuse-values --set server.statefulSet.stopped=false`. [Verify recovery](#verify-recovery) and data before resuming writes.
 

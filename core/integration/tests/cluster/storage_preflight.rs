@@ -21,7 +21,7 @@ use super::metadata_membership::{
 };
 use super::storage_verification_gate::{copy_directory, output_since};
 use iggy::prelude::*;
-use integration::harness::{TestHarness, cargo_bin_path};
+use integration::harness::{TestHarness, cargo_bin_path, disk};
 use integration::iggy_harness;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -40,10 +40,12 @@ const BATCHES: u32 = 5;
 const MESSAGES_PER_BATCH: u32 = 10;
 const REFUSED: &str = "partition copies that boot cannot serve as they are";
 
-/// A damage to one stopped partition copy, and the refusals it may produce.
+/// Damage to one stopped copy and the diagnosis preflight must give.
 type Damage = (&'static str, fn(&Path), &'static [&'static str]);
 
-const DAMAGES: [Damage; 5] = [
+const DAMAGES: [Damage; 7] = [
+    ("install", interrupt_install, &[".install-backup"]),
+    ("missing", remove_copy, &["needs history from a peer"]),
     (
         "message",
         flip_message_byte,
@@ -56,7 +58,7 @@ const DAMAGES: [Damage; 5] = [
     (
         "frontier",
         remove_wal_frontier,
-        &["its prepare WAL has no frontier"],
+        &["needs history from a peer"],
     ),
     (
         "superblock",
@@ -189,7 +191,7 @@ async fn given_a_removed_voter_when_preflighting_its_stopped_disk_should_refuse_
         cluster.auth.shared_secret = "storage-preflight-test-secret-0123456789abcdef"
     )
 )]
-async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_refuse_each_damage_and_change_no_byte(
+async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_distinguish_repairable_damage_and_change_no_byte(
     harness: &mut TestHarness,
 ) {
     let client = logged_in(harness, 0).await;
@@ -209,7 +211,7 @@ async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_refuse_e
     let stdout = String::from_utf8_lossy(&intact.stdout);
     assert!(
         intact.status.success()
-            && stdout.starts_with("Local metadata preflight passed")
+            && stdout.starts_with("Local storage preflight passed")
             && stdout.contains("Partition copies assigned: 1. Intact: 1."),
         "{stdout}{}",
         String::from_utf8_lossy(&intact.stderr)
@@ -217,6 +219,7 @@ async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_refuse_e
     assert_eq!(every_file(&data), data_before);
 
     let mut failures = Vec::new();
+    let mut cases = Vec::new();
     for (label, damage, refusals) in DAMAGES {
         let copy = harness.test_dir().join(format!("damaged-{label}"));
         copy_preserving_links(&data, &copy);
@@ -230,15 +233,100 @@ async fn given_written_partitions_when_a_stopped_copy_is_damaged_should_refuse_e
             )
             .expect("run the preflight");
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        if refused.status.success()
-            || !stderr.contains(REFUSED)
-            || !refusals.iter().any(|refusal| stderr.contains(refusal))
+        let repairable = matches!(
+            label,
+            "message" | "frontier" | "position" | "missing" | "install"
+        );
+        let report = if repairable {
+            String::from_utf8_lossy(&refused.stdout)
+        } else {
+            stderr.clone()
+        };
+        if refused.status.success() != repairable
+            || !report.contains(if repairable {
+                "Rebuildable by boot: 1"
+            } else {
+                REFUSED
+            })
+            || !refusals.iter().any(|refusal| report.contains(refusal))
         {
-            failures.push(format!("{label}: {stderr}"));
+            failures.push(format!("{label}: {report} {stderr}"));
         }
         assert_eq!(every_file(&copy), copy_before, "{label}");
+        cases.push((label, copy));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for (label, copy) in cases {
+        boot_inspected_copy(harness, slot, label, &copy).await;
+    }
+}
+
+async fn boot_inspected_copy(harness: &mut TestHarness, slot: usize, label: &str, copy: &Path) {
+    // Each run starts a complete, independent stopped history. No peer can
+    // repair the next case using bytes written by an earlier run.
+    for node in 0..STATIC_NODES.len() {
+        let path = harness.node(node).data_path();
+        let base = harness.test_dir().join(format!("stopped-{node}"));
+        fs::rename(&path, &base).expect("keep the original disk");
+        if node == slot {
+            fs::rename(copy, &path).expect("install the preflighted disk");
+        } else {
+            copy_preserving_links(&base, &path);
+        }
+    }
+    let earlier = harness.node(slot).stdout_plain();
+    harness
+        .start_nodes(&[0, 1, 2])
+        .await
+        .expect("start the stopped history");
+    let outcome = match label {
+        "message" => "quarantined the refused segment files",
+        "frontier" | "missing" => "partition state transfer installed",
+        "superblock" => "recovery refused this partition",
+        "position" => "recovered offsets ahead of partition data",
+        "link" => "refusing the recovered segment chain",
+        "install" => disk::PARTITION_RECOVERED_MARKER,
+        _ => panic!("missing boot expectation for {label}"),
+    };
+    await_output(harness, slot, &earlier, outcome).await;
+    if label == "install" {
+        assert!(
+            !partition_directory(&harness.node(slot).data_path())
+                .join(".install-backup")
+                .exists()
+        );
+    }
+    harness
+        .stop_all_at_once()
+        .await
+        .expect("stop the booted copies");
+    for node in 0..STATIC_NODES.len() {
+        let path = harness.node(node).data_path();
+        let base = harness.test_dir().join(format!("stopped-{node}"));
+        fs::rename(
+            &path,
+            harness.test_dir().join(format!("booted-{label}-{node}")),
+        )
+        .expect("preserve the boot outcome");
+        fs::rename(base, path).expect("put the original disk back");
+    }
+}
+
+fn remove_copy(partition: &Path) {
+    fs::remove_dir_all(partition).expect("remove the isolated test copy");
+}
+
+fn interrupt_install(partition: &Path) {
+    let backup = partition.join(".install-backup");
+    fs::create_dir(&backup).expect("backup");
+    for entry in fs::read_dir(partition).expect("stopped partition") {
+        let entry = entry.expect("entry");
+        if entry.path() != backup && entry.file_name() != "created.revision" {
+            fs::rename(entry.path(), backup.join(entry.file_name()))
+                .expect("move each installed file to the backup");
+        }
+    }
+    fs::write(partition.join("superblock.a"), [0x5a; 128]).expect("incomplete replacement");
 }
 
 async fn write_partition_data(client: &TcpClient) {
@@ -327,7 +415,9 @@ fn remove_wal_frontier(partition: &Path) {
 
 /// A superblock slot whose bytes fail their checksum.
 fn rot_superblock(partition: &Path) {
-    fs::write(partition.join("superblock.a"), [0x5a; 128]).expect("write a rotten slot");
+    for slot in ["superblock.a", "superblock.b"] {
+        fs::write(partition.join(slot), [0x5a; 128]).expect("write a rotten slot");
+    }
 }
 
 /// A bare offset record, as builds before the checksum wrote it.
@@ -337,7 +427,13 @@ fn store_position_past_the_data(partition: &Path) {
 }
 
 fn link_out_of_the_data(partition: &Path) {
-    std::os::unix::fs::symlink("/etc/hostname", partition.join("escape")).expect("link out");
+    let target = partition
+        .ancestors()
+        .nth(7)
+        .expect("fixture root")
+        .join("link-target");
+    fs::write(&target, b"unrelated").expect("link target");
+    std::os::unix::fs::symlink(target, partition.join("escape")).expect("link out");
 }
 
 fn wal_directory(partition: &Path) -> PathBuf {

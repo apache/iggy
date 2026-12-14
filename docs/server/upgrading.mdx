@@ -64,7 +64,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Server 0.10.1-edge.5 uses revision 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
 
@@ -138,9 +138,23 @@ A pattern that destructures every field of `TopicResolvedOptions` adds `read_cac
 
 Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a subclass can override. `createStream()`, `createTopic()` and `loginUser()` return `Iggy\StreamDetails`, `Iggy\TopicDetails` and `Iggy\IdentityInfo` instead of `void`, and `consumer()` and `consumerGroup()` take `$stream` and `$topic` as `mixed`, an id or a name, instead of `string`. PHP stops with a fatal error when it loads a subclass whose override keeps the old signature. Declare the new return type and return the result of the `parent::` call, and declare `$stream` and `$topic` as `mixed`. The new methods `createUser()`, `getUser()`, `updateUser()`, `deleteUser()`, `logoutUser()`, `getStreams()`, `getTopics()`, `createConsumerGroup()`, `getConsumerGroup()`, `deleteConsumerGroup()`, `getConnectionInfo()` and `getClusterMetadata()` stop a subclass in the same way when it already has a method of that name with another signature.
 
+## Storage preflight
+
+Starting with server 0.10.1-edge.5 on replica wire revision 17, run `iggy-server --storage-preflight --replica-id N` on each stopped replica with its own configuration. Preflight applies the committed metadata WAL after the snapshot in memory, checks the roster and disk binding, and refuses removed voters and disks retired by a placement or released admission. Some of these checks are stricter than startup. Earlier releases perform fewer checks.
+
+The report lists unproven WAL operations, deferred or fenced copies, and copies that boot can repair or rebuild from peers. Inspect a peer before relying on it for history. Boot can clamp or remove a consumer offset beyond the recovered frontier.
+
+A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root may be a link to another volume. Keep partition directories and their contents free of symbolic links.
+
+Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
+
 ## Upgrade from replica wire revision 13 to 14
 
-Stop every replica for a coordinated restart. Revisions 13 and 14 reject each other's replica links. Back up all stopped replica data directories together. For tiered or placed data, also back up the object-store roots at the same recovery point. Retained segments may exist only in the object store. On each stopped replica, run the revision 14 binary with `iggy-server --storage-preflight --replica-id N`, using that replica's configuration and data directory. Preflight reads the metadata checkpoint, referenced segments, WAL and disk identity, reports available bytes, and verifies the filesystem store claim when configured. This build also applies the committed WAL tail in memory before it checks the roster and the disk, refuses a disk that a removal, evacuation, replacement or released admission retired, and reports the applied op and any WAL ops it could not prove committed. It then checks every partition copy that metadata assigns to the replica as boot would load it, without changing a byte: superblock, prepare WAL, linked bodies, receipt checkpoint, every segment batch and message checksum, indexes and stored offsets, and the remote segments of a filesystem store. A refusal names each copy, its directory and the reason, and the command exits non-zero. Resolve every refused copy before the restart. A copy reported as rebuildable lists what boot will change, such as a torn tail it cuts or an unpublished WAL tail it drops. Investigate any unverified external store authority and unverified remote segments separately.
+Check the [storage preflight scope](#storage-preflight) for the target release.
+
+Stop every replica for a coordinated restart. Revisions 13 and 14 reject each other's replica links. Back up all stopped replica data directories together. For tiered or placed data, also back up the object-store roots at the same recovery point. Retained segments may exist only in the object store.
+
+On each stopped replica, run the revision 14 binary with `iggy-server --storage-preflight --replica-id N`, using that replica's configuration and data directory. Preflight reads the metadata checkpoint, referenced segments, WAL and disk identity, reports available bytes, and verifies the filesystem store claim when configured.
 
 Activation requires replica authentication, which is off by default. Before starting revision 14, set `cluster.auth.enabled = true` on every replica and supply the same secret of at least 32 cryptographically random bytes through `IGGY_CLUSTER_AUTH_SHARED_SECRET`. Apply these settings on all replicas during the coordinated restart. See [Cluster Security](/docs/clustering/security).
 
@@ -152,6 +166,8 @@ Rust implementations of `ClusterClient` must implement `activate_release(&self, 
 
 ## Upgrade from replica wire revision 14 to 15
 
+Check the [storage preflight scope](#storage-preflight) for the target release.
+
 Revision 15 adds DNS names to replica endpoints. Revisions 14 and 15 refuse each other's replica links, even in a cluster that uses only literal IPs. Schedule a coordinated restart. Finish membership changes, pause clients and stop all voters and learners. Back up their data directories together, including the join and bootstrap records. Back up any tiered or placed object-store roots at the same recovery point.
 
 Start every replica with the same revision 15 build and its original disk. Check membership and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm upgrade procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-15).
@@ -160,6 +176,8 @@ The new server reads version 1 records. Older servers cannot read version 2 join
 
 ## Upgrade from replica wire revision 15 to 16
 
+Check the [storage preflight scope](#storage-preflight) for the target release.
+
 Revision 16 checks the disk bound at admission when a promoted node releases a source copy at epoch zero. It can replay older release reports. Revision 15 cannot read the new reports, and the two revisions refuse each other's replica links.
 
 Finish membership changes, pause clients and stop all voters and learners together. Back up every data directory and any object-store roots at the same recovery point. Restart every replica with the same revision 16 build and its original disk. Check membership and test reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-16).
@@ -167,6 +185,8 @@ Finish membership changes, pause clients and stop all voters and learners togeth
 To roll back, stop the entire cluster and restore the coordinated backup. This discards writes after the backup.
 
 ## Upgrade from replica wire revision 16 to 17
+
+Check the [storage preflight scope](#storage-preflight) for the target release.
 
 When a client creates a topic, revision 17 records the initial segment count in the replicated request. Shadow adoption and restoration omit the count and keep their previous frame sizes. The storage marker and snapshot formats are unchanged, so revision 16 can open the directory but cannot replay a new `CreateTopic` entry.
 

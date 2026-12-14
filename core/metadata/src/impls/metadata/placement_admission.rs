@@ -375,7 +375,7 @@ where
     pub fn placement_context(
         &self,
         available: u32,
-        reports_current: bool,
+        report_cutoff: Option<std::time::Instant>,
     ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
         let streams = self.mux_stm.streams();
@@ -392,7 +392,8 @@ where
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
                 revisions: (inner.revision, inner.cluster.revision),
-                reports_current,
+                reports_current: report_cutoff.is_some(),
+                report_cutoff,
             })
         })
     }

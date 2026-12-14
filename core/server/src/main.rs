@@ -71,16 +71,7 @@ fn run() -> Result<(), Box<ServerError>> {
         return Ok(());
     }
     if args.storage_preflight {
-        load_environment();
-        let runtime = server_common::create_shard_executor().map_err(|error| {
-            ServerError::ShardRuntimeCreateFailed {
-                shard_id: 0,
-                source: server_common::diagnostics::enrich_runtime_create_error(error),
-            }
-        })?;
-        let result = runtime.block_on(storage_preflight(args.replica_id))?;
-        println!("{result}");
-        return Ok(());
+        return run_preflight(args.replica_id);
     }
     banner::print(server::VERSION);
     // `logging` owns the tracing appender worker guards; it must outlive the
@@ -207,4 +198,22 @@ fn print_config_env_vars() -> std::io::Result<()> {
             .chain(configs::server::server_runtime_env_vars()),
         &mut stdout,
     )
+}
+
+fn run_preflight(replica_id: Option<u8>) -> Result<(), Box<ServerError>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .init();
+    load_environment();
+    let runtime = server_common::create_shard_executor().map_err(|error| {
+        ServerError::ShardRuntimeCreateFailed {
+            shard_id: 0,
+            source: server_common::diagnostics::enrich_runtime_create_error(error),
+        }
+    })?;
+    let result = runtime.block_on(storage_preflight(replica_id))?;
+    println!("{result}");
+    Ok(())
 }

@@ -162,6 +162,15 @@ pub enum Finding {
     Diverged(SegmentObject, Divergence),
 }
 
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(obj) => write!(f, "missing .{} object", obj.extension()),
+            Self::Diverged(obj, why) => write!(f, ".{} object differs: {why}", obj.extension()),
+        }
+    }
+}
+
 impl Finding {
     /// The object the finding is about.
     #[must_use]

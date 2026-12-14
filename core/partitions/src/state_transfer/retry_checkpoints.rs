@@ -133,37 +133,12 @@ where
             .await
             .into();
         result?;
-        let content = split_verified_trailer(&bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receipt checkpoint checksum mismatch",
-            )
-        })?;
-        let mut cursor = LeCursor::new(content);
-        let identity = (|| -> Result<bool, Truncated> {
-            Ok(
-                cursor.take(RETRY_CHECKPOINT_MAGIC.len())? == RETRY_CHECKPOINT_MAGIC
-                    && cursor.u64()? == self.consensus().group()
-                    && cursor.u64()? == self.created_revision()
-                    && cursor.u64()? == through_op,
-            )
-        })()
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "receipt checkpoint identity is truncated",
-            )
-        })?;
-        if !identity {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receipt checkpoint identity mismatch",
-            ));
-        }
-        let wire = ConsumerOffsetsWire::decode(cursor.remaining())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        wire.validate_owners(self.created_revision(), through_op)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let wire = decode_retry_checkpoint(
+            &bytes,
+            self.consensus().group(),
+            self.created_revision(),
+            through_op,
+        )?;
         let table = checked_retry_table(&wire, through_op, self.dedup().capacity())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         self.restore_machines(wire.machines.as_ref(), through_op)
@@ -229,8 +204,42 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
     }
     let length = usize::try_from(length).map_err(|error| invalid(error.to_string()))?;
     let bytes = file.read(0, length).await?;
-    let content = split_verified_trailer(&bytes)
-        .map_err(|_| invalid("receipt checkpoint checksum mismatch".to_owned()))?;
+    let wire = decode_retry_checkpoint(&bytes, group, created_revision, through_op)?;
+    let _table = checked_retry_table(&wire, through_op, wire.dedup_capacity.max(1))
+        .map_err(|error| invalid(error.to_string()))?;
+    crate::release_activation::validate_release_snapshot(
+        wire.machines.as_ref(),
+        through_op,
+        (group, created_revision),
+        [None, None],
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    if let Some(snapshot) = &wire.machines {
+        if snapshot.op() != through_op {
+            return Err(invalid(format!(
+                "receipt checkpoint carries machine state of op {} for op {through_op}",
+                snapshot.op()
+            )));
+        }
+        machines
+            .restore(snapshot)
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    Ok(true)
+}
+
+fn decode_retry_checkpoint(
+    bytes: &[u8],
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+) -> std::io::Result<ConsumerOffsetsWire> {
+    let content = split_verified_trailer(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt checkpoint checksum mismatch",
+        )
+    })?;
     let mut cursor = LeCursor::new(content);
     let identity = (|| -> Result<bool, Truncated> {
         Ok(
@@ -247,26 +256,17 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
         )
     })?;
     if !identity {
-        return Err(invalid("receipt checkpoint identity mismatch".to_owned()));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt checkpoint identity mismatch",
+        ));
     }
     let wire = ConsumerOffsetsWire::decode(cursor.remaining())
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     wire.validate_owners(created_revision, through_op)
-        .map_err(|error| invalid(error.to_string()))?;
-    if let Some(snapshot) = &wire.machines {
-        if snapshot.op() != through_op {
-            return Err(invalid(format!(
-                "receipt checkpoint carries machine state of op {} for op {through_op}",
-                snapshot.op()
-            )));
-        }
-        machines
-            .restore(snapshot)
-            .map_err(|error| invalid(error.to_string()))?;
-    }
-    Ok(true)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok(wire)
 }
-
 pub async fn write_retry_checkpoint(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
     let temporary = path.with_extension(RETRY_CHECKPOINT_TEMP_SUFFIX.trim_start_matches('.'));
     write_staging_file(&temporary, bytes).await?;
@@ -327,4 +327,33 @@ pub async fn reclaim_retry_checkpoint_files(
         }
     }
     DiskStorage.sync_directory(directory).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use journal::read_only_storage::ReadOnlyStorage;
+    #[compio::test]
+    async fn given_a_checkpoint_without_capacity_when_inspected_should_refuse_nonzero_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = ReadOnlyStorage::new(directory.path()).unwrap();
+        let path = directory.path().join(format!(
+            "{RETRY_CHECKPOINT_PREFIX}1{RETRY_CHECKPOINT_SUFFIX}"
+        ));
+        let mut machines = StateMachines::default();
+        for capacity in [0, 1] {
+            let wire = ConsumerOffsetsWire {
+                dedup_capacity: capacity,
+                ..Default::default()
+            };
+            std::fs::write(&path, retry_checkpoint_bytes(2, 3, 1, &wire)).unwrap();
+            let result =
+                inspect_retry_checkpoint(&storage, directory.path(), 2, 3, 1, &mut machines).await;
+            if capacity == 0 {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            } else {
+                assert!(result.unwrap());
+            }
+        }
+    }
 }
