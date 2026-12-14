@@ -19,14 +19,20 @@
 # lint/test/build/conformance/examples jobs only for affected languages.
 # All jobs must pass before merge.
 #
-# Linux x86_64 jobs in every workflow run on the self-hosted runner that ASF
-# Infra manages, because jobs on the shared GitHub-hosted pool of the ASF
-# often wait half an hour for a runner (INFRA-28560). A pull request from a
-# fork keeps the GitHub-hosted label, so code from outside the repository
-# never runs on the shared Infra machine. macOS, Windows and ARM jobs stay on
-# GitHub-hosted runners, and so do the PHP and Swift jobs: the Infra runner
-# has Ubuntu 24.04, which ships neither PHP 8.5 nor the libraries of the Swift
-# toolchain built for Ubuntu 26.04.
+# Some Linux x86_64 jobs run on the self-hosted runner that ASF Infra
+# manages, because jobs on the shared GitHub-hosted pool of the ASF often
+# wait half an hour for a runner (INFRA-28560). A pull request from a fork
+# keeps GitHub-hosted runners, so code from outside the repository never
+# runs on the shared Infra machine.
+#
+# The Infra runner takes only the jobs that passed there: the common
+# checks, change detection, the CI artifact builds, the docs build, and
+# the Rust and SDK tasks listed in _rust.yml and _test.yml. Everything
+# else stays on GitHub-hosted runners. The Infra image has Ubuntu 24.04
+# and no sudo, and it lacks musl-tools and the keyring tools that the
+# Rust test shards and the storage compatibility check install. Its
+# runners also share one host network, so jobs that bind fixed ports
+# (SDK servers, conformance, examples) collide there.
 
 name: Pre-merge
 on:

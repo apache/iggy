@@ -41,11 +41,14 @@ jobs:
     strategy:
       fail-fast: ${{ inputs.fail-fast }}
       matrix: ${{ fromJSON(inputs.matrix) }}
-    # Select runner based on build target
+    # Select runner based on build target. The ASF Infra runner takes only
+    # the tasks proven on it, see pre-merge.yml.
     runs-on: ${{
       matrix.task == 'build-macos' && 'macos-15' ||
-      (matrix.component == 'sdk-php' || matrix.component == 'sdk-swift') && 'ubuntu-26.04' ||
-      (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]'))
+      !(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) &&
+      contains(fromJSON('["sdk-cpp/build", "sdk-cpp/lint", "sdk-csharp/build", "sdk-csharp/e2e-net8.0", "sdk-csharp/e2e-net10.0", "sdk-csharp/lint", "sdk-csharp/test", "sdk-go/build", "sdk-go/lint", "sdk-go/test", "sdk-java/build", "sdk-java/lint", "sdk-node/build", "sdk-node/lint", "sdk-node/test", "sdk-python/lint", "ci-workflows/validate"]'), format('{0}/{1}', matrix.component, matrix.task)) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') ||
+      'ubuntu-26.04'
       }}
     timeout-minutes: 60
     steps:
