@@ -673,7 +673,7 @@ gateway opens one client for each producer session (`IGGY_KAFKA_PRODUCE_SESSIONS
 fetch slot (`IGGY_KAFKA_FETCH_SLOTS`) and a few shared clients. With the defaults and all clients
 open, the pools take about 440 MiB of `/dev/shm`. The kernel counts each pool toward the memory
 limit of the process that owns it. For other chunk sizes and for the free space that a setup
-needs, see the Memory section of [`networking.mdx`](../../docs/server/networking.mdx). At start,
+needs, see [shared memory sizing](../../docs/server/shared-memory-link.mdx#memory). At start,
 the gateway logs the value of `IGGY_KAFKA_IGGY_IPC_ENABLED` that it uses.
 
 Client side, for example with `kcat`:

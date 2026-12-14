@@ -20,8 +20,7 @@
 //! The link serves clients on the same host, under the same OS user, that
 //! link the same iceoryx2 release. A client that cannot use it stays on TCP.
 //!
-//! The section is optional, so a configuration file written before it keeps
-//! loading with the link off.
+//! Files without an `[ipc]` section inherit the enabled default.
 
 use super::COMPONENT;
 use crate::ConfigurationError;
