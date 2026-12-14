@@ -392,11 +392,12 @@ impl MuxLink {
         self.shared.close(&IggyError::Disconnected);
     }
 
-    /// Returns when the link closes, for any reason.
-    pub(crate) async fn closed(&self) {
+    /// The receiver lets a retirement timer wait without keeping the link alive.
+    pub(crate) fn closed(&self) -> impl Future<Output = ()> + use<> {
         let mut closed = self.shared.closed.subscribe();
-        // The sender lives as long as the link, so an error also means that the link closed.
-        let _: Option<watch::Ref<'_, bool>> = closed.wait_for(|closed| *closed).await.ok();
+        async move {
+            let _: Option<watch::Ref<'_, bool>> = closed.wait_for(|closed| *closed).await.ok();
+        }
     }
 
     /// Ends the connection the way its protocol expects: a FIN for TCP, a
@@ -498,11 +499,11 @@ impl MuxShared {
         spanning: &mut Spanning,
         mut message: Bytes,
     ) -> Result<(), IggyError> {
-        message.advance(spanning.skip(message.len()));
-        if !spanning.buffer.is_empty() {
-            spanning.buffer.extend_from_slice(&message);
-            return self.deliver_buffered(spanning);
-        }
+        message.advance(self.consume_prefix(spanning, &message)?);
+        self.deliver_frames(spanning, message)
+    }
+
+    fn deliver_frames(&self, spanning: &mut Spanning, mut message: Bytes) -> Result<(), IggyError> {
         while let Some(&header) = message.first_chunk::<HEADER_SIZE>() {
             let (size, read) = self.frame_size(&header)?;
             if message.len() < size {
@@ -523,28 +524,42 @@ impl MuxShared {
         Ok(())
     }
 
-    /// Cuts every whole frame off the front of the buffer of `spanning` and
-    /// dispatches it. A frame whose request left drops its buffered bytes
-    /// and their allocation.
-    fn deliver_buffered(&self, spanning: &mut Spanning) -> Result<(), IggyError> {
-        while let Some(&header) = spanning.buffer.first_chunk::<HEADER_SIZE>() {
-            let (size, read) = self.frame_size(&header)?;
-            if spanning.buffer.len() < size {
-                if !read {
-                    spanning.skip = size - spanning.buffer.len();
-                    spanning.buffer = BytesMut::new();
-                    return self.dispatch(Reply {
-                        header,
-                        body: Bytes::new(),
-                    });
-                }
-                spanning.buffer.reserve(size - spanning.buffer.len());
-                break;
-            }
-            let body = spanning.buffer.split_to(size).freeze().slice(HEADER_SIZE..);
+    /// Only the unfinished frame goes into the buffer. A small reply in the
+    /// rest of the message must never hold that allocation.
+    fn consume_prefix(&self, spanning: &mut Spanning, bytes: &[u8]) -> Result<usize, IggyError> {
+        if spanning.buffer.is_empty() {
+            return Ok(spanning.skip(bytes.len()));
+        }
+        let prefix = HEADER_SIZE
+            .saturating_sub(spanning.buffer.len())
+            .min(bytes.len());
+        spanning.buffer.extend_from_slice(&bytes[..prefix]);
+        let Some(&header) = spanning.buffer.first_chunk::<HEADER_SIZE>() else {
+            return Ok(prefix);
+        };
+        let (size, read) = self.frame_size(&header)?;
+        let remaining = size - spanning.buffer.len();
+        if !read {
+            spanning.buffer = BytesMut::new();
+            spanning.skip = remaining;
+            self.dispatch(Reply {
+                header,
+                body: Bytes::new(),
+            })?;
+            return Ok(prefix + spanning.skip(bytes.len() - prefix));
+        }
+        let taken = remaining.min(bytes.len() - prefix);
+        spanning.buffer.reserve(remaining);
+        spanning
+            .buffer
+            .extend_from_slice(&bytes[prefix..prefix + taken]);
+        if taken == remaining {
+            let body = std::mem::take(&mut spanning.buffer)
+                .freeze()
+                .slice(HEADER_SIZE..);
             self.dispatch(Reply { header, body })?;
         }
-        Ok(())
+        Ok(prefix + taken)
     }
 
     /// The size of the frame, and whether something reads its body. Nothing
@@ -1615,6 +1630,31 @@ mod tests {
         assert_eq!(next.await.unwrap().unwrap().body[..], 2u64.to_le_bytes());
         assert!(spanning.buffer.is_empty());
         assert_eq!(spanning.skip, 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_cancelled_reply_when_its_last_byte_arrives_should_release_the_allocation() {
+        let (link, _peer) = tcp_link();
+        let late = reply(1, &reply_body(1));
+        let (waiter, _reply) = oneshot::channel();
+        let entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let mut spanning = Spanning::default();
+        let tail = late.len() - 1;
+        link.shared
+            .deliver_message(&mut spanning, Bytes::copy_from_slice(&late[..tail]))
+            .unwrap();
+        let allocation = spanning.buffer.as_ptr();
+        drop(entry);
+        link.shared
+            .deliver_message(&mut spanning, Bytes::copy_from_slice(&late[tail..]))
+            .unwrap();
+
+        assert_eq!(spanning.skip, 0);
+        assert_eq!(spanning.buffer.capacity(), 0);
+        assert_ne!(
+            spanning.buffer.as_ptr(),
+            allocation.wrapping_add(late.len())
+        );
     }
 
     #[tokio::test]

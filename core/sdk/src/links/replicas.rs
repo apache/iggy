@@ -1967,8 +1967,16 @@ impl Table {
 /// Closes the retired `link` after [`RETIRED_LINK_LIFETIME`], if something
 /// still holds it.
 async fn close_when_expired(link: Weak<Link>) {
-    sleep(RETIRED_LINK_LIFETIME).await;
-    if let Some(link) = link.upgrade() {
+    let closed = match link.upgrade().as_deref() {
+        Some(Link::Mux(mux)) => mux.closed().left_future(),
+        Some(Link::Quic(_)) => std::future::pending().right_future(),
+        None => return,
+    };
+    if tokio::time::timeout(RETIRED_LINK_LIFETIME, closed)
+        .await
+        .is_err()
+        && let Some(link) = link.upgrade()
+    {
         link.close();
     }
 }

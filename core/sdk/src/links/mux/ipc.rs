@@ -278,21 +278,12 @@ async fn take_pass(
         credit.notify_one();
         match taken {
             Ok(Taken::Chunk(sample)) => {
-                // A chunk that continues a frame goes once into the buffer,
-                // and takes no borrow slot. A chunk inside a frame that
-                // nothing waits for takes neither.
-                let len = sample.payload().len();
-                let skipped = spanning.skip(len);
-                if skipped == len {
-                    drop(sample);
-                } else if spanning.buffer.is_empty() {
-                    let mut message = borrows.message(sample);
-                    message.advance(skipped);
-                    shared.deliver_message(spanning, message)?;
+                let used = shared.consume_prefix(spanning, sample.payload())?;
+                if used < sample.payload().len() {
+                    let message = borrows.message(sample, used);
+                    shared.deliver_frames(spanning, message)?;
                 } else {
-                    spanning.buffer.extend_from_slice(sample.payload());
                     drop(sample);
-                    shared.deliver_buffered(spanning)?;
                 }
                 // A server that keeps the port filled must not keep the
                 // runtime thread.
@@ -334,17 +325,19 @@ impl Borrows {
 
     /// The payload of `sample` as a message: the sample itself while the
     /// application can hold one more, and a copy otherwise.
-    fn message(&self, sample: ChunkSample<ClientService>) -> Bytes {
+    fn message(&self, sample: ChunkSample<ClientService>, offset: usize) -> Bytes {
         // Only the reader raises the count, so the value it reads is never
         // below the real one.
         if self.out.load(Ordering::Acquire) < self.limit {
             let _: u32 = self.out.fetch_add(1, Ordering::AcqRel);
-            Bytes::from_owner(BorrowedChunk {
+            let mut message = Bytes::from_owner(BorrowedChunk {
                 sample,
                 _slot: BorrowSlot(Arc::clone(&self.out)),
-            })
+            });
+            message.advance(offset);
+            message
         } else {
-            Bytes::copy_from_slice(sample.payload())
+            Bytes::copy_from_slice(&sample.payload()[offset..])
         }
     }
 }
@@ -789,6 +782,33 @@ pub mod tests {
             let (answer, ()) = tokio::join!(exchange(&link, request(1, SESSION)), serve);
 
             assert!(answer.unwrap().body == body, "the client got other bytes");
+        });
+    }
+
+    #[test]
+    fn given_a_chunk_ending_a_large_reply_when_another_follows_should_borrow_only_the_tail() {
+        run(connect, |link, mut server| async move {
+            let body = pattern(LARGE_BODY);
+            let serve = async {
+                server.read_request().await;
+                server.read_request().await;
+                let mut replies = reply(1, &body);
+                replies.extend_from_slice(&reply(2, b"tail"));
+                server.send(&replies).await;
+            };
+            let (large, small, ()) = tokio::join!(
+                exchange(&link, request(1, SESSION)),
+                exchange(&link, request(2, SESSION)),
+                serve
+            );
+            let large = large.unwrap().body;
+            let small = small.unwrap().body;
+            assert_eq!(large, body);
+            assert!(
+                large.is_unique(),
+                "the small reply holds the large allocation"
+            );
+            assert_eq!(small, &b"tail"[..]);
         });
     }
 

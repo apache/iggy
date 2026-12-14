@@ -505,6 +505,26 @@ async fn given_a_held_tcp_link_that_moved_when_the_client_drops_should_end_its_c
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_retired_tcp_link_when_it_closes_should_end_its_timer() {
+    let cluster = FakeCluster::new(2);
+    let (links, tcp) = held_tcp_link_after_the_move(&cluster).await;
+    let timer = links.shared.table().retired.last().unwrap().timer.clone();
+    tcp.close();
+    eventually("a closed link needs no timer", || timer.is_finished()).await;
+    assert!(links.uses_ipc());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_retired_tcp_link_when_its_last_owner_drops_should_end_its_timer() {
+    let cluster = FakeCluster::new(2);
+    let (links, tcp) = held_tcp_link_after_the_move(&cluster).await;
+    let timer = links.shared.table().retired.last().unwrap().timer.clone();
+    drop(tcp);
+    eventually("a dropped link needs no timer", || timer.is_finished()).await;
+    assert!(links.uses_ipc());
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_single_node_roster_when_the_slot_adopts_the_bootstrap_link_should_upgrade_it() {
     let cluster = FakeCluster::new(1);
     let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
