@@ -48,6 +48,10 @@ pub fn iggy_duration_to_py_delta(
 /// those fields as a magic value (disables the keep-alive, or falls back to
 /// quinn's own default), so a non-zero duration below 1ms is rejected with its
 /// own message rather than collapsing into it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the Python timedelta maximum of 999999999 days fits in u64 milliseconds"
+)]
 pub fn py_delta_to_millis(delta: &Py<PyDelta>, parameter: &str) -> PyResult<u64> {
     let duration = py_delta_to_iggy_duration(delta)?.get_duration();
     if !duration.is_zero() && duration.as_millis() == 0 {

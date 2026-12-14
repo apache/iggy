@@ -45,7 +45,7 @@ impl From<RustTopicDetails> for TopicDetails {
 #[php_impl]
 impl TopicDetails {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -57,21 +57,21 @@ impl TopicDetails {
 
     #[php(getter)]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn size_bytes(&self) -> u64 {
+    pub const fn size_bytes(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -410,7 +410,7 @@ impl From<RustPartition> for Partition {
 #[php_impl]
 impl Partition {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -421,22 +421,22 @@ impl Partition {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn segments_count(&self) -> u32 {
+    pub const fn segments_count(&self) -> u32 {
         self.inner.segments_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn current_offset(&self) -> u64 {
+    pub const fn current_offset(&self) -> u64 {
         self.inner.current_offset
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn size_bytes(&self) -> u64 {
+    pub const fn size_bytes(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 

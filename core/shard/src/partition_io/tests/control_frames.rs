@@ -17,8 +17,14 @@
 
 use super::transfer_rearm::one_transfer_slot_owner;
 use super::*;
+use crate::metadata_transfer::StateChunkRequest;
+use crate::prepare_repair::PreparesRequest;
 
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test loops over four commands, so no other variant reaches its matches"
+)]
 async fn given_a_partition_incarnation_when_foreign_view_frames_arrive_should_preserve_consensus() {
     const INCARNATION: u64 = 7;
     const NEXT_COMMIT: u64 = 14;
@@ -174,29 +180,31 @@ async fn given_control_actions_when_sent_should_stamp_the_consensus_incarnation(
         owner
             .send_request_prepares(
                 &consensus,
-                PEER,
-                1,
-                1,
-                1,
-                group,
-                consensus.partition_incarnation(),
-                None,
+                PreparesRequest {
+                    target: PEER,
+                    nonce: 1,
+                    from_op: 1,
+                    to_op: 1,
+                    namespace: group,
+                    partition_incarnation: consensus.partition_incarnation(),
+                    held_below_hole: None,
+                },
             )
             .await;
         owner
-            .send_request_state_chunk(
-                consensus.cluster(),
-                consensus.replica(),
-                consensus.members(),
-                PEER,
-                1,
-                group,
-                consensus.partition_incarnation(),
-                consensus.configuration_epoch(),
-                0,
-                0,
-                1,
-            )
+            .send_request_state_chunk(StateChunkRequest {
+                cluster: consensus.cluster(),
+                self_id: consensus.replica(),
+                members: consensus.members(),
+                target: PEER,
+                nonce: 1,
+                namespace: group,
+                partition_incarnation: consensus.partition_incarnation(),
+                configuration_epoch: consensus.configuration_epoch(),
+                artifact: 0,
+                offset: 0,
+                len: 1,
+            })
             .await;
         assert_eq!(sent.borrow().len(), actions.len() + 3);
         for frame in sent.borrow().iter() {
@@ -1007,6 +1015,10 @@ async fn given_a_parked_transfer_request_when_it_is_re_sent_should_refuse_it_at_
 }
 
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test loops over four commands, so no other variant reaches its matches"
+)]
 async fn given_a_partition_incarnation_when_foreign_repair_or_transfer_requests_arrive_should_not_reply()
  {
     const INCARNATION: u64 = 7;
@@ -1095,6 +1107,10 @@ async fn given_a_partition_incarnation_when_foreign_repair_or_transfer_requests_
 }
 
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test loops over four commands, so no other variant reaches its matches"
+)]
 async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_session() {
     const INCARNATION: u64 = 7;
     const NONCE: u128 = 1;
@@ -1236,6 +1252,10 @@ async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_ses
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a frame of any other command is one that the test did not expect, and fails it"
+)]
 fn control_frame_incarnation(frame: &[u8]) -> u64 {
     let message = Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame)).unwrap();
     let offset = match message.header().command {
@@ -1303,7 +1323,6 @@ fn serve_to_requester(owner: &IoTestShard, bus: &Rc<IggyMessageBus>, namespace: 
 
 /// Commits write `op` of a [`serve_to_requester`] group once
 /// [`TRANSFER_REQUESTER`] acks it.
-#[allow(clippy::future_not_send)]
 async fn commit_acked_write(owner: &IoTestShard, namespace: IggyNamespace, op: u64) {
     let partitions = owner.plane.partitions();
     let request =
@@ -1346,7 +1365,6 @@ async fn commit_acked_write(owner: &IoTestShard, namespace: IggyNamespace, op: u
 /// A shard whose primaries of `namespaces` each hold one committed op in
 /// segment files under `directory`. Its I/O owner pins their transfer
 /// plans, so a transfer request parks until an I/O turn pins its plan.
-#[allow(clippy::future_not_send)]
 async fn serving_shard(
     bus: &Rc<IggyMessageBus>,
     namespaces: &[IggyNamespace],
@@ -1444,7 +1462,6 @@ fn parked_nonce(owner: &IoTestShard, namespace: IggyNamespace) -> Option<u128> {
 /// Runs I/O turns until the transfer plans of `namespaces` are pinned. A
 /// pin waits for one flush, so it gets the [`REPLY_DEADLINE`] that these
 /// tests give one write, also on a loaded host.
-#[allow(clippy::future_not_send)]
 async fn pin_transfer_plans(owner: &IoTestShard, namespaces: &[IggyNamespace]) {
     let pinned = || {
         namespaces.iter().all(|namespace| {

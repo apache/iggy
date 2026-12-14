@@ -101,6 +101,13 @@ pub enum WireClusterAction {
         /// The voter that leads the new configuration.
         primary_node: u8,
     },
+    /// Begin activating a release behavior level.
+    ActivateRelease {
+        /// Currently active behavior level.
+        source_level: u32,
+        /// Behavior level requested for the frozen inventory.
+        target_level: u32,
+    },
 }
 
 /// Admit a node that joins as a nonvoting learner.
@@ -171,6 +178,7 @@ impl WireClusterAction {
             Self::MaintainNode { .. } => WireClusterActionKind::MaintainNode,
             Self::PromoteMetadataVoters(_) => WireClusterActionKind::PromoteMetadataVoters,
             Self::RemoveMetadataVoter { .. } => WireClusterActionKind::RemoveMetadataVoter,
+            Self::ActivateRelease { .. } => WireClusterActionKind::ActivateRelease,
         }
     }
 }
@@ -320,7 +328,8 @@ impl WireEncode for ManageClusterRequest {
         HEAD_SIZE
             + match &self.action {
                 WireClusterAction::AdmitNode(admit) => admit.encoded_size(),
-                WireClusterAction::CancelAdmission { .. } => 8,
+                WireClusterAction::CancelAdmission { .. }
+                | WireClusterAction::ActivateRelease { .. } => 8,
                 WireClusterAction::MovePartition(movement) => movement.encoded_size(),
                 WireClusterAction::EvacuateNode { .. } | WireClusterAction::MaintainNode { .. } => {
                     1
@@ -352,6 +361,13 @@ impl WireEncode for ManageClusterRequest {
             WireClusterAction::RemoveMetadataVoter { node, primary_node } => {
                 buf.put_u8(*node);
                 buf.put_u8(*primary_node);
+            }
+            WireClusterAction::ActivateRelease {
+                source_level,
+                target_level,
+            } => {
+                buf.put_u32_le(*source_level);
+                buf.put_u32_le(*target_level);
             }
         }
     }
@@ -416,6 +432,13 @@ impl WireDecode for ManageClusterRequest {
                     primary_node: check_node_id(read_u8(buf, HEAD_SIZE + 1)?, HEAD_SIZE + 1)?,
                 },
                 2,
+            ),
+            WireClusterActionKind::ActivateRelease => (
+                WireClusterAction::ActivateRelease {
+                    source_level: read_u32_le(buf, HEAD_SIZE)?,
+                    target_level: read_u32_le(buf, HEAD_SIZE + 4)?,
+                },
+                8,
             ),
         };
         let end = HEAD_SIZE + action_size;
@@ -494,7 +517,7 @@ mod tests {
         }
     }
 
-    fn requests() -> [ManageClusterRequest; 9] {
+    fn requests() -> [ManageClusterRequest; 10] {
         [
             admit(),
             ManageClusterRequest {
@@ -509,7 +532,21 @@ mod tests {
             placement(WireClusterAction::RedistributeNodes { nodes: vec![3, 31] }),
             placement(WireClusterAction::ReplaceNode { node: 1, spare: 4 }),
             placement(WireClusterAction::MaintainNode { node: 0 }),
+            placement(WireClusterAction::ActivateRelease {
+                source_level: 1,
+                target_level: 2,
+            }),
         ]
+    }
+
+    #[test]
+    fn given_a_release_activation_when_encoding_should_preserve_the_original_request_and_revision()
+    {
+        let encoded = requests()[9].to_bytes();
+        let mut expected = vec![6];
+        expected.extend_from_slice(&[0; 15]);
+        expected.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0, 18, 1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(&encoded[..], expected);
     }
 
     #[test]

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Release activation state, frozen participants and barrier receipts.
+pub mod activation;
 pub mod authz;
 pub mod cluster;
 pub mod consumer_group;
@@ -32,7 +34,8 @@ pub mod store_duties;
 pub mod stream;
 pub mod user;
 pub mod walk;
-use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::{PrepareHeader, WireEncode};
 use iggy_common::Either;
 use left_right::{Absorb, ReadHandle, ReadHandleFactory, WriteHandle};
 use std::cell::Cell;
@@ -47,6 +50,9 @@ pub use left_right::ReadHandleFactory as LeftRightFactory;
 pub struct ApplyContext {
     /// The op of the committed prepare: its position in the metadata log.
     pub metadata_op: u64,
+    /// Checksum of the committed prepare, used to identify a metadata barrier.
+    #[serde(skip)]
+    pub prepare_checksum: u128,
     /// The client that sent the request, copied from the prepare.
     pub client_id: u128,
     /// The Register commit of the client's session. Zero for a registration
@@ -62,6 +68,7 @@ impl From<&PrepareHeader> for ApplyContext {
     fn from(header: &PrepareHeader) -> Self {
         Self {
             metadata_op: header.op,
+            prepare_checksum: header.checksum,
             client_id: header.client,
             session: header.session,
             request: header.request,
@@ -356,6 +363,20 @@ pub trait StateMachine {
     fn update(&self, input: Self::Input) -> Result<Self::Output, Self::Error>;
 }
 
+/// How many assignments fit after the unassigned body. The member lists
+/// share a single width byte. Even the empty prepare must fit the frame.
+pub(crate) fn partitions_per_prepare(
+    unassigned: &impl WireEncode,
+    members: usize,
+    frame_limit: usize,
+) -> Option<usize> {
+    let remaining =
+        frame_limit.checked_sub(size_of::<PrepareHeader>() + unassigned.encoded_size())?;
+    let width_byte = usize::from(members > 0);
+    let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
+    Some(remaining.saturating_sub(width_byte) / per_partition)
+}
+
 /// Hands out the consensus group ids of new partitions, each above every id
 /// that it saw committed or handed out.
 #[derive(Debug)]
@@ -563,7 +584,7 @@ macro_rules! collect_handlers {
                 /// `RestoreSnapshotInPlace`); absorbed on both left-right
                 /// buffers like any op, which is what makes an in-place
                 /// restore sound under the double-apply contract.
-                RestoreSnapshot([<$state Snapshot>], u64),
+                RestoreSnapshot(Box<[<$state Snapshot>]>, u64),
             }
 
             impl $crate::stm::Command for [<$state Inner>] {
@@ -617,7 +638,7 @@ macro_rules! collect_handlers {
                             },
                         )*)?
                         [<$state Command>]::RestoreSnapshot(snapshot, op) => {
-                            self.restore_in_place(snapshot.clone());
+                            self.restore_in_place(snapshot.as_ref().clone());
                             self.installed_snapshot_op = *op;
                             $crate::stm::result::ApplyReply::default()
                         },

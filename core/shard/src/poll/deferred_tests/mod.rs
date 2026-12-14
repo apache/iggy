@@ -15,7 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
 
 use std::time::Duration;
 
@@ -410,6 +417,11 @@ struct Inbox {
 
 /// Runs the frames of `inbox` as the pump of `shard` does, then its service
 /// loop and its flush.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a readiness test sends only the frames that the named arms take, and any other frame \
+              fails it"
+)]
 async fn pump(shard: &TestShard, inbox: &Inbox) {
     while let Ok(frame) = inbox.replies.try_recv().or_else(|_| inbox.main.try_recv()) {
         let ShardFrame::Lifecycle(frame) = frame else {

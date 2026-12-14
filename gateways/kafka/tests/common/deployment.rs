@@ -24,7 +24,11 @@
 //!
 //! Callers must also declare the `codec`, `gateways`, `iggy_server`, `tcp` and `wire` modules at
 //! their crate root, as for `gateways.rs`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
@@ -448,6 +452,12 @@ impl GatewayProcess {
         }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "`kill` takes no pointer, and `self.child` holds a child only until something \
+                  reaps it: `wait_listening` sets it to `None` when it reaps, and `wait_exit`, \
+                  `kill_gateway` and `Drop` take it before they reap"
+    )]
     fn signal(&self, signal: libc::c_int) {
         let child = self.child.as_ref().expect("a running gateway");
         let pid = libc::pid_t::try_from(child.id()).expect("a pid");

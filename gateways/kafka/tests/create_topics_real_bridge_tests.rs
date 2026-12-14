@@ -27,6 +27,17 @@
 //! ["broker"]`, which gives request `Decodable` and response `Encodable` (what a broker needs)
 //! but not the reverse - the same reason every other wire-level test in this suite hand-builds
 //! request bytes and hand-decodes response bytes via `common/codec.rs`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 
@@ -943,7 +954,8 @@ async fn create_topics_still_creates_unrelated_topics_alongside_a_duplicate() {
 }
 
 /// Regression test: a request naming more than the bridge-backed topic cap must be rejected
-/// wholesale (every entry, `INVALID_REQUEST`, nothing created) rather than partially served.
+/// wholesale (every entry, `POLICY_VIOLATION`, nothing created) rather than partially served.
+/// Raised to the size of the request, the cap lets it through.
 #[tokio::test]
 #[serial]
 async fn create_topics_rejects_more_than_the_topic_cap() {
@@ -960,6 +972,53 @@ async fn create_topics_rejects_more_than_the_topic_cap() {
         // A server-imposed limit, not a malformed request.
         assert_eq!(*error_code, ERROR_POLICY_VIOLATION);
     }
+
+    let raw = raw_client(&server).await;
+    let streams = raw.get_streams().await.expect("get_streams call");
+    assert!(
+        streams.is_empty(),
+        "an over-cap request must create nothing"
+    );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send_all(&raised, &topics, true).await;
+    assert_eq!(results.len(), topics.len());
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_NONE),
+        "{results:?}"
+    );
+}
+
+/// A repeated name counts once toward the topic cap, as in the other admin APIs. With a cap of
+/// one, `orders, orders, payments` names two topics, so every entry gets `POLICY_VIOLATION` and
+/// nothing is created, `payments` included.
+#[tokio::test]
+#[serial]
+async fn create_topics_counts_a_repeated_name_once_toward_the_topic_cap() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(1);
+
+    let topics = [
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("payments", 1),
+    ];
+    let results = send_all(&state, &topics, false).await;
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_POLICY_VIOLATION),
+        "{results:?}"
+    );
 
     let raw = raw_client(&server).await;
     let streams = raw.get_streams().await.expect("get_streams call");

@@ -1649,8 +1649,7 @@ async fn given_a_published_record_that_breaks_the_chain_when_reopening_should_re
     }
 }
 
-/// Without segment references in the frontier, a record that points into
-/// a segment is not one this WAL can have written.
+/// A clear flag rules out segment references only in the published prefix.
 #[compio::test]
 async fn given_a_frontier_without_segment_references_when_reopening_a_referenced_record_should_refuse_it()
  {
@@ -1676,7 +1675,10 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
     let Err(refused) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
         panic!("reopened");
     };
-    assert_eq!(refused.to_string(), "unknown partition WAL record kind");
+    assert_eq!(
+        refused.to_string(),
+        "partition WAL frontier forbids segment references in the published prefix"
+    );
 }
 
 /// A referenced prepare is read back from its segment, so its header
@@ -2670,21 +2672,4 @@ async fn given_a_rewind_across_two_rolls_when_the_replacement_rolls_elsewhere_sh
     for (recovered, replacement) in recovered[1..].iter().zip(&replacements) {
         assert_eq!(recovered.as_slice(), replacement.as_slice());
     }
-}
-
-fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
-    let size = size_of::<PrepareHeader>();
-    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
-        header.command = Command::Prepare;
-        header.operation = Operation::RollSegment;
-        header.group = 42;
-        header.op = op;
-        header.parent = parent;
-        header.client = 0;
-        header.request = op;
-        header.session = 1;
-        header.retry_capacity = 0;
-        header.size = u32::try_from(size).unwrap();
-        header.checksum = header.identity_checksum();
-    })
 }

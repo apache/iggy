@@ -16,10 +16,10 @@
 // under the License.
 
 use crate::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
-    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
-    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterIdentity, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use async_trait::async_trait;
 
@@ -82,9 +82,22 @@ pub trait ClusterClient {
     ) -> Result<ClusterMutation, IggyError>;
     /// Cancel a pending admission and revoke its grant, or stop a placement
     /// operation from starting more moves. Moves already started run to completion.
+    #[expect(
+        deprecated,
+        reason = "forward to existing ClusterClient implementations"
+    )]
+    fn cancel_cluster_operation<'a>(
+        &'a self,
+        cancellation: &'a CancelClusterOperation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ClusterMutation, IggyError>> + Send + 'a>>
+    {
+        self.cancel_cluster_admission(cancellation)
+    }
+    /// Required cancellation method. The default [`Self::cancel_cluster_operation`] delegates here.
+    #[deprecated(note = "use cancel_cluster_operation")]
     async fn cancel_cluster_admission(
         &self,
-        cancellation: &CancelClusterAdmission,
+        cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError>;
     /// Start moving one partition to another ordered set of as many nodes.
     /// The mutation names the primary node of the target. A partition takes
@@ -122,6 +135,11 @@ pub trait ClusterClient {
     async fn promote_metadata_voters(
         &self,
         request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start release activation. Reuse the same request and revision on uncertain retries.
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
     ) -> Result<ClusterMutation, IggyError>;
     /// Take one node out of the voters of the metadata group. The node stays
     /// a member of the cluster.

@@ -17,7 +17,12 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { deserializePartitionRoute, serializePartitionRoute } from './partition-route.js';
+import {
+  compareEpochView,
+  deserializePartitionEpochRoute,
+  deserializePartitionRoute,
+  serializePartitionRoute
+} from './partition-route.js';
 import { DeserializeError } from '../error.utils.js';
 import { serializeIdentifier } from '../identifier.utils.js';
 
@@ -28,15 +33,40 @@ describe('partition route codec', () => {
     assert.deepEqual(deserializePartitionRoute(route), {
       context: { incarnation: 0x0102030405060708n, ownerGeneration: 0n,
         metadataOp: 0x1112131415161718n },
+      configurationEpoch: 0n,
       view: 0x21222324, partitionsCount: 0x31323334, primaryReplica: 7
     });
   });
 
-  for (const length of [0, 24, 26]) {
-    it(`rejects a ${length}-byte route`, () => {
+  it('decodes the 33-byte epoch route with u64 configurationEpoch', () => {
+    const route = Buffer.from(
+      '080706050403020158575655545352511817161514131211242322213433323141', 'hex');
+    assert.deepEqual(deserializePartitionEpochRoute(route), {
+      context: { incarnation: 0x0102030405060708n, ownerGeneration: 0n,
+        metadataOp: 0x1112131415161718n },
+      configurationEpoch: 0x5152535455565758n,
+      view: 0x21222324, partitionsCount: 0x31323334, primaryReplica: 0x41
+    });
+  });
+
+  for (const length of [0, 24, 26, 33]) {
+    it(`rejects a ${length}-byte legacy route`, () => {
       assert.throws(() => deserializePartitionRoute(Buffer.alloc(length)), DeserializeError);
     });
   }
+
+  for (const length of [0, 25, 32, 34]) {
+    it(`rejects a ${length}-byte epoch route`, () => {
+      assert.throws(() => deserializePartitionEpochRoute(Buffer.alloc(length)), DeserializeError);
+    });
+  }
+
+  it('orders (configurationEpoch, view) lexicographically', () => {
+    assert.equal(compareEpochView(1n, 0, 0n, 99), 1);
+    assert.equal(compareEpochView(0n, 99, 1n, 0), -1);
+    assert.equal(compareEpochView(1n, 4, 1n, 3), 1);
+    assert.equal(compareEpochView(1n, 3, 1n, 3), 0);
+  });
 
   it('serializes both identifier forms and the concrete partition', () => {
     assert.deepEqual(serializePartitionRoute('stream', 9, 7), Buffer.concat([

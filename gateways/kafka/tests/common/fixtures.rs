@@ -16,7 +16,11 @@
 // under the License.
 
 //! Fixture loaders - compiled into each integration test binary via `#[path]`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::path::PathBuf;
 

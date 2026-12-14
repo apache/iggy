@@ -75,9 +75,9 @@ use iggy_binary_protocol::{
 };
 use iggy_common::wire_conversions::{describe_options_response, resource_options_to_wire_split};
 use iggy_common::{
-    GeoMode, HeaderValue, IggyError, IggyTimestamp, NamedPageQuery, OptionKey, OptionsScope,
-    PageCursor, PageOrder, PageQuery, Permissions, ResourceOptions, UserStatus,
-    project_shadow_origin, project_shadow_topic, public_options,
+    GeoMode, HeaderValue, IggyError, IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR, NamedPageQuery,
+    OptionKey, OptionsScope, PageCursor, PageOrder, PageQuery, Permissions, ResourceOptions,
+    UserStatus, project_shadow_origin, project_shadow_topic, public_options,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -262,7 +262,11 @@ where
                 // read). Report the connection id with the "no user"
                 // sentinel + TCP default rather than impersonating root
                 // (user id 0 is a real user; server is 0-based).
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                              transport id, so the cast drops the shard tag and the nonce on purpose"
+                )]
                 ClientResponse {
                     client_id: transport_client_id as u32,
                     user_id: u32::MAX,
@@ -298,10 +302,7 @@ where
         )
         .collect::<Vec<_>>();
 
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        client.consumer_groups_count = consumer_groups.len() as u32;
-    }
+    client.consumer_groups_count = u32::try_from(consumer_groups.len()).unwrap_or(u32::MAX);
     ClientDetailsResponse {
         client,
         consumer_groups,
@@ -327,19 +328,20 @@ where
     SB: SuperblockStore + 'static,
 {
     let consumer_groups_count = info.vsr_client_id.map_or(0, |vsr_client_id| {
-        #[allow(clippy::cast_possible_truncation)]
         let count = shard
             .plane
             .metadata()
             .mux_stm
             .streams()
             .consumer_group_memberships(vsr_client_id)
-            .len() as u32;
-        count
+            .len();
+        u32::try_from(count).unwrap_or(u32::MAX)
     });
-    // The transport client id is a u128 `shard | boot nonce | seq`; the wire
-    // `client_id` is the u32 seq tail.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                  transport id, so the cast drops the shard tag and the nonce on purpose"
+    )]
     ClientResponse {
         client_id: info.client_id as u32,
         user_id: info.user_id.unwrap_or(u32::MAX),
@@ -442,8 +444,9 @@ where
             })
         }
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
-            let _ = GetPersonalAccessTokensRequest::decode_from(body)
-                .map_err(|_| IggyError::InvalidCommand)?;
+            let _: GetPersonalAccessTokensRequest =
+                GetPersonalAccessTokensRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
             // Caller-scoped: both transport gates reject unauthenticated
             // callers before this read runs, so a missing id is a gate
             // bug; fail closed rather than serve another scope.
@@ -1031,29 +1034,6 @@ fn topic_response(topic: &StoredEntry<'_>) -> Result<TopicResponse, IggyError> {
     })
 }
 
-/// Segments a committed partition reports before its storage exists.
-/// [`partition_response`] carries the reasoning.
-const MATERIALIZED_SEGMENTS_FLOOR: u32 = 1;
-
-/// Segments one committed partition reports. The single source for every
-/// client-facing segment count, so the `[stats]` total and the per-partition
-/// detail cannot disagree about the same partition.
-fn partition_segments_count(
-    streams: &metadata::stm::stream::StreamsInner,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-) -> u32 {
-    streams
-        .stats_registry
-        .partition_get(stream_id, topic_id, partition_id)
-        .map_or(MATERIALIZED_SEGMENTS_FLOOR, |stats| {
-            stats
-                .segments_count_inconsistent()
-                .max(MATERIALIZED_SEGMENTS_FLOOR)
-        })
-}
-
 fn partition_response(
     streams: &metadata::stm::stream::StreamsInner,
     stream_id: usize,
@@ -1085,13 +1065,15 @@ fn partition_response(
     let stats = streams
         .stats_registry
         .partition_get(stream_id, topic_id, partition.id);
-    let (current_offset, size_bytes, messages_count) = stats.map_or((0, 0, 0), |stats| {
-        (
-            stats.current_offset(),
-            stats.size_bytes_inconsistent(),
-            stats.messages_count_inconsistent(),
-        )
-    });
+    let (segments_count, current_offset, size_bytes, messages_count) =
+        stats.map_or((0, 0, 0, 0), |stats| {
+            (
+                stats.segments_count_inconsistent(),
+                stats.current_offset(),
+                stats.size_bytes_inconsistent(),
+                stats.messages_count_inconsistent(),
+            )
+        });
     let members = partition.replica_set(nodes).nodes().to_vec();
     // The primary's last report, narrowed on the metadata primary to the nodes
     // it hears from. No report yet leaves nobody known in sync.
@@ -1115,7 +1097,7 @@ fn partition_response(
     Ok(PartitionResponse {
         id: usize_to_u32(partition.id)?,
         created_at: partition.created_at.as_micros(),
-        segments_count: partition_segments_count(streams, stream_id, topic_id, partition.id),
+        segments_count: segments_count.max(MATERIALIZED_SEGMENTS_FLOOR),
         current_offset,
         size_bytes,
         messages_count,
@@ -1244,12 +1226,12 @@ fn partitions_page(
 /// Only readable streams count toward the scan budget, including those that miss the name filter.
 fn streams_page(
     streams: &StreamsInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
     permissions: Option<&Permissions>,
     ordered: Option<&GrantsByCreation>,
 ) -> Result<(PageResponse<StreamResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     // A caller that reads no stream gets the last page without a walk it would only skip.
     let Some(permissions) = permissions else {
@@ -1460,10 +1442,10 @@ fn consumer_groups_page(
 /// cannot read them.
 fn users_page(
     users: &UsersInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
 ) -> Result<(PageResponse<UserResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     let limit = query.limit as usize;
     let mut skipped = Vec::new();

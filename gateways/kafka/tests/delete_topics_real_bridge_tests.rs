@@ -25,6 +25,17 @@
 //! `create_topics_real_bridge_tests.rs` hand-builds its own: this crate builds with
 //! `default-features = false, features = ["broker"]`, which gives request `Decodable` and
 //! response `Encodable` but not the reverse.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 
@@ -46,6 +57,7 @@ use iggy_gateway_kafka::protocol::api::{
     ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_AUTHORIZATION_FAILED,
     ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
 };
+use iggy_gateway_kafka::protocol::bounds_guard::MAX_REQUEST_ELEMENTS;
 use iggy_gateway_kafka::protocol::handlers::delete_topics;
 use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
 use iggy_gateway_kafka::tls::{ClientAuth, TlsConfig};
@@ -334,6 +346,58 @@ async fn delete_topics_rejects_more_than_the_topic_cap() {
         topics.len(),
         1,
         "an over-cap request must delete nothing, including topics not named in it"
+    );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through. No
+    // topic it names exists.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send(&raised, &name_refs).await;
+    assert_eq!(results.len(), name_refs.len());
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+        "{results:?}"
+    );
+}
+
+/// One request holds at most `MAX_REQUEST_ELEMENTS` array elements, counted before the gateway
+/// reads it, even under the largest topic cap. The response has no error code outside its
+/// results, so one name more gets an empty result list, and nothing is deleted.
+#[tokio::test]
+#[serial]
+async fn delete_topics_over_the_element_budget_answers_an_empty_result_list() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(MAX_REQUEST_ELEMENTS);
+    let Some(bridge) = &state.bridge else {
+        panic!("bridge must be connected")
+    };
+    bridge
+        .create_kafka_topic("topic-0", 1)
+        .await
+        .expect("create topic-0");
+
+    let names: Vec<String> = (0..=MAX_REQUEST_ELEMENTS)
+        .map(|i| format!("topic-{i}"))
+        .collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let results = send(&state, &name_refs).await;
+    assert!(results.is_empty(), "{results:?}");
+
+    let raw = raw_client(&server).await;
+    let topics = raw
+        .get_topics(&Identifier::named("kafka").expect("valid stream name"))
+        .await
+        .expect("get_topics call");
+    assert_eq!(
+        topics.len(),
+        1,
+        "a request past the element budget deletes nothing"
     );
 }
 

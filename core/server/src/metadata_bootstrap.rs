@@ -26,38 +26,61 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+/// File name of the metadata bootstrap record, in the data directory
+/// (`path` of the server config).
 pub const METADATA_BOOTSTRAP_FILE: &str = "metadata.bootstrap";
 const METADATA_BOOTSTRAP_TEMPORARY_FILE: &str = "metadata.bootstrap.tmp";
 
+/// Why the metadata bootstrap record or the formation record could not be
+/// read or written.
 #[derive(Debug, Error)]
 pub enum MetadataBootstrapFileError {
+    /// The file system refused a read, a write or the publish of the record,
+    /// or the formation record could not be encoded.
     #[error("cannot read or write the metadata bootstrap record at {path}: {source}")]
     Io {
+        /// The record file.
         path: PathBuf,
+        /// The error of the failed operation.
         #[source]
         source: std::io::Error,
     },
+    /// A record is present but does not verify, or belongs to another
+    /// cluster, node or format version. Boot stops and the file stays.
     #[error(
         "the metadata bootstrap record at {path} cannot be used: {reason}. Boot is refused, as this node could vote in a metadata group it left. Restore the file from a backup of this node"
     )]
     Refused {
+        /// The record file.
         path: PathBuf,
+        /// What the check found wrong with the stored bytes.
         reason: MetadataBootstrapError,
     },
+    /// The new record would move the stored one back to an earlier
+    /// operation, phase or directory revision, or names another source,
+    /// target or primary under the same operation id.
     #[error(
         "the metadata bootstrap record at {path} holds operation {stored_operation} in phase {stored_phase}, which a record of operation {operation} in phase {phase} would roll back"
     )]
     Regressed {
+        /// The record file.
         path: PathBuf,
+        /// Operation id of the record on disk.
         stored_operation: u64,
+        /// Phase name of the record on disk.
         stored_phase: &'static str,
+        /// Operation id of the refused record.
         operation: u64,
+        /// Phase name of the refused record.
         phase: &'static str,
     },
 }
 
 const FORMATION: &str = "metadata.formation";
-const FORMATION_VERSION: u16 = 1;
+const IP_FORMATION_VERSION: u16 = 1;
+const FORMATION_VERSION: u16 = 2;
+const FORMATION_CHECKSUM_LEN: usize = size_of::<u64>();
+const MAX_FORMATION_LEN: usize = iggy_binary_protocol::MAX_RECORD_SIZE + FORMATION_CHECKSUM_LEN;
 
 /// The formed roster, in its own types so a later node config change still reads it.
 #[derive(Serialize, Deserialize)]
@@ -77,7 +100,10 @@ struct FormationVersion {
 #[derive(Serialize, Deserialize)]
 struct FormationNode {
     name: String,
-    ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
     advertised_address: Option<String>,
     advertised_addresses: Vec<FormationAddress>,
     replica_id: u8,
@@ -105,6 +131,7 @@ impl From<&ClusterNodeConfig> for FormationNode {
         Self {
             name: node.name.clone(),
             ip: node.ip.clone(),
+            hostname: node.hostname.clone(),
             advertised_address: node.advertised_address.clone(),
             advertised_addresses: node
                 .advertised_addresses
@@ -132,6 +159,7 @@ impl From<FormationNode> for ClusterNodeConfig {
         Self {
             name: node.name,
             ip: node.ip,
+            hostname: node.hostname,
             advertised_address: node.advertised_address,
             advertised_addresses: node
                 .advertised_addresses
@@ -163,7 +191,11 @@ pub(crate) async fn record_formation(
 ) -> Result<(), MetadataBootstrapFileError> {
     let path = directory.join(FORMATION);
     let record = FormationRecord {
-        version: FORMATION_VERSION,
+        version: if nodes.iter().any(|member| member.hostname.is_some()) {
+            FORMATION_VERSION
+        } else {
+            IP_FORMATION_VERSION
+        },
         cluster,
         node,
         disk,
@@ -174,6 +206,15 @@ pub(crate) async fn record_formation(
             path: path.clone(),
             source: error.into(),
         })?;
+    if bytes.len() > iggy_binary_protocol::MAX_RECORD_SIZE {
+        return Err(MetadataBootstrapFileError::Io {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                "cluster formation exceeds the join record limit",
+            ),
+        });
+    }
     bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
     publish_file(directory, FORMATION, "metadata.formation.tmp", bytes)
         .await
@@ -187,16 +228,26 @@ pub(crate) fn formation(
     disk: StorageIncarnation,
 ) -> Result<Vec<ClusterNodeConfig>, MetadataBootstrapFileError> {
     let path = directory.join(FORMATION);
-    let bytes = std::fs::read(&path).map_err(|source| MetadataBootstrapFileError::Io {
+    let io_error = |source| MetadataBootstrapFileError::Io {
         path: path.clone(),
         source,
-    })?;
+    };
     let corrupt = || MetadataBootstrapFileError::Refused {
         path: path.clone(),
         reason: MetadataBootstrapError::Corrupt,
     };
+    let length = std::fs::metadata(&path).map_err(io_error)?.len();
+    if !usize::try_from(length).is_ok_and(|len| len <= MAX_FORMATION_LEN) {
+        return Err(corrupt());
+    }
+    let bytes = std::fs::read(&path).map_err(io_error)?;
     let (body, checksum) = bytes
-        .split_at_checked(bytes.len().checked_sub(8).ok_or_else(corrupt)?)
+        .split_at_checked(
+            bytes
+                .len()
+                .checked_sub(FORMATION_CHECKSUM_LEN)
+                .ok_or_else(corrupt)?,
+        )
         .ok_or_else(corrupt)?;
     if checksum != calculate_checksum(body).to_le_bytes() {
         return Err(corrupt());
@@ -204,14 +255,20 @@ pub(crate) fn formation(
     let version = serde_json::from_slice::<FormationVersion>(body)
         .map_err(|_| corrupt())?
         .version;
-    if version != FORMATION_VERSION {
+    if !matches!(version, IP_FORMATION_VERSION | FORMATION_VERSION) {
         return Err(MetadataBootstrapFileError::Refused {
             path: path.clone(),
             reason: MetadataBootstrapError::UnsupportedVersion { version },
         });
     }
     let record: FormationRecord = serde_json::from_slice(body).map_err(|_| corrupt())?;
-    if (record.cluster, record.node, record.disk) != (cluster, node, disk) || !disk.is_bound() {
+    if (record.cluster, record.node, record.disk) != (cluster, node, disk)
+        || !disk.is_bound()
+        || record.nodes.iter().any(|member| {
+            member.ip.is_some() == member.hostname.is_some()
+                || (version == IP_FORMATION_VERSION && member.hostname.is_some())
+        })
+    {
         return Err(corrupt());
     }
     Ok(record
@@ -330,6 +387,12 @@ const fn phase_rank(phase: BootstrapPhase) -> u8 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use consensus::{BootstrapEndpoint, ConfigurationEpoch, GroupConfiguration, ReplicaSet};
@@ -339,6 +402,29 @@ mod tests {
 
     const CLUSTER: u128 = 0x00C0_FFEE;
     const NODE: u8 = 7;
+
+    #[test]
+    fn given_a_v1_formation_when_reopened_should_retain_the_literal_roster() {
+        let directory = tempdir().unwrap();
+        let mut bytes = br#"{"version":1,"cluster":12648430,"node":7,
+            "disk":"0000000000000000000000000000004d","nodes":[
+            {"name":"n7","ip":"10.0.0.7","advertised_addresses":[],
+             "replica_id":7,"ports":{"tcp_replica":9090}}]}"#
+            .to_vec();
+        bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
+        std::fs::write(directory.path().join(FORMATION), bytes).unwrap();
+        let nodes = formation(
+            directory.path(),
+            CLUSTER,
+            NODE,
+            StorageIncarnation::from(77),
+        )
+        .unwrap();
+        assert_eq!(
+            nodes[0].replica_target().unwrap().to_string(),
+            "10.0.0.7:9090"
+        );
+    }
 
     #[compio::test]
     async fn given_a_formation_record_when_the_disk_changes_or_the_file_tears_should_refuse_it() {
@@ -585,7 +671,9 @@ mod tests {
                 .into_iter()
                 .map(|slot| BootstrapEndpoint {
                     slot,
-                    endpoint: SocketAddr::from(([10, 0, 0, slot], 8090)),
+                    endpoint: SocketAddr::from(([10, 0, 0, slot], 8090))
+                        .try_into()
+                        .unwrap(),
                     storage_incarnation: StorageIncarnation::from(0x10 + u128::from(slot)),
                     certificate: None,
                 })
@@ -634,7 +722,10 @@ mod tests {
                 fields.values_mut().for_each(add_dropped_node_field);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(add_dropped_node_field),
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
     }
 }

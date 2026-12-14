@@ -77,7 +77,8 @@ HTTP is the most accessible protocol but has the highest overhead due to JSON se
 
 The HTTP server also hosts:
 
-- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). The `/ping` API route, CORS preflight responses, and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). CORS preflight responses and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Public health probes** use `GET /ping` for liveness and `GET /ready` for local metadata readiness. The latter returns an empty 200 when the node has verified its storage, settled its metadata view and applied the recovery barrier. It returns an empty 503 during recovery or primary handoff. Neither probe checks quorum or individual partitions.
 - **Embedded Web UI** at `/ui`, which requires `web_ui = true` in `[http]` (**off by default**) on a server built with the `iggy-web` feature (part of the default build) and the Web UI static assets. Build the assets before compiling the server. See [Configuration](/docs/server/configuration).
 
 ## WebSocket

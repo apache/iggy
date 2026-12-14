@@ -84,14 +84,14 @@ const SWEEP_TICKS_MAX: u32 = 8;
 
 /// What the task listing the fresh objects hands back to the pump.
 pub struct FinishedFreshListing {
-    pub sweep: u64,
-    pub outcome: FreshListOutcome,
+    pub(crate) sweep: u64,
+    pub(crate) outcome: FreshListOutcome,
 }
 
 /// The fresh objects the partitions of one shard still need.
 pub struct FreshObjectsReport {
-    pub sweep: u64,
-    pub shard: u16,
+    pub(crate) sweep: u64,
+    pub(crate) shard: u16,
     /// `None` when the shard cannot tell.
     pub in_use: Option<BTreeSet<u128>>,
     /// The long-term floors of its placing partitions.
@@ -102,7 +102,7 @@ pub struct FreshObjectsReport {
 pub struct FinishedFreshDelete {
     /// The objects the delete was for.
     pub objects: Vec<u128>,
-    pub outcome: FreshDeleteOutcome,
+    pub(crate) outcome: FreshDeleteOutcome,
 }
 
 /// A sweep between its listing and the last shard's answer.
@@ -258,9 +258,13 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::SweepFreshObjects {
-            now,
-        }));
+        // A refused frame drops this extra sweep, and the tick still starts
+        // the next one when it is due.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::SweepFreshObjects {
+                now,
+            }))
+            .ok();
     }
 
     /// The pump's tick: start a sweep when one is due. The first sweep is
@@ -337,7 +341,7 @@ where
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;
         };
-        let sweep = sweeps.sweeps.get();
+        let sweep_id = sweeps.sweeps.get();
         let Some(replica) = sweeps.sweep.borrow().as_ref().map(|sweep| sweep.replica) else {
             return;
         };
@@ -361,10 +365,17 @@ where
         self.bus.spawn(async move {
             let outcome = sweeper.list(replica, requests, scope).await;
             running.set(false);
-            let finished = Box::new(FinishedFreshListing { sweep, outcome });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsListed(
-                finished,
-            )));
+            let finished = Box::new(FinishedFreshListing {
+                sweep: sweep_id,
+                outcome,
+            });
+            // A refused frame loses this sweep, which a later start replaces
+            // once it waited `SWEEP_TICKS_MAX` starts.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsListed(
+                    finished,
+                )))
+                .ok();
         });
     }
 
@@ -488,9 +499,13 @@ where
                 in_use,
                 floors,
             });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsReported(
-                report,
-            )));
+            // A refused answer loses the sweep, which a later start replaces
+            // once it waited `SWEEP_TICKS_MAX` starts.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsReported(
+                    report,
+                )))
+                .ok();
         });
     }
 
@@ -528,22 +543,22 @@ where
     pub(crate) fn on_fresh_objects_reported(&self, report: FreshObjectsReport) {
         let sweeps = &self.fresh_sweeps;
         let mut slot = sweeps.sweep.borrow_mut();
-        let Some(sweep) = slot.as_mut().filter(|sweep| sweep.id == report.sweep) else {
+        let Some(waiting) = slot.as_mut().filter(|sweep| sweep.id == report.sweep) else {
             return;
         };
-        let Some(in_use) = report.in_use else {
-            let now = sweep.now;
+        let Some(shard_in_use) = report.in_use else {
+            let now = waiting.now;
             *slot = None;
             drop(slot);
             self.hold_fresh_sweep(report.shard, now);
             return;
         };
-        let Some(answer) = sweep.reports.get_mut(report.shard as usize) else {
+        let Some(answer) = waiting.reports.get_mut(report.shard as usize) else {
             return;
         };
-        *answer = Some(in_use);
-        sweep.floors.extend(report.floors);
-        if sweep.reports.iter().any(Option::is_none) {
+        *answer = Some(shard_in_use);
+        waiting.floors.extend(report.floors);
+        if waiting.reports.iter().any(Option::is_none) {
             return;
         }
         let Some(sweep) = slot.take() else {
@@ -663,9 +678,13 @@ where
                 objects: batch,
                 outcome,
             });
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsDeleted(
-                finished,
-            )));
+            // A refused frame ends the deletes of this sweep: the next sweep
+            // starts by dropping them, and finds the objects again.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::FreshObjectsDeleted(
+                    finished,
+                )))
+                .ok();
         });
     }
 

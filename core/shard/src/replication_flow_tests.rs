@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::partition_placement_tests::{PlacementShard, insert, owner_with_repair_memory};
 

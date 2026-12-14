@@ -171,12 +171,20 @@ runs:
         encryption-enabled: "true"
         encryption-key: "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE="
 
+    - name: Start Iggy server (no quorum)
+      if: inputs.task == 'test'
+      id: iggy-no-quorum
+      uses: ./.github/actions/utils/server-start-no-quorum
+      with:
+        name: php
+
     - name: Run PHP SDK tests
       if: inputs.task == 'test'
       shell: bash
       working-directory: foreign/php
       env:
         IGGY_TCP_ADDRESS: 127.0.0.1:8090
+        IGGY_TCP_ADDRESS_NO_QUORUM: ${{ steps.iggy-no-quorum.outputs.tcp_address }}
         IGGY_ROOT_USERNAME: iggy
         IGGY_ROOT_PASSWORD: iggy
       run: |
@@ -189,6 +197,13 @@ runs:
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
+
+    - name: Stop Iggy server (no quorum)
+      if: always() && inputs.task == 'test'
+      uses: ./.github/actions/utils/server-stop
+      with:
+        pid-file: ${{ steps.iggy-no-quorum.outputs.pid_file }}
+        log-file: ${{ steps.iggy-no-quorum.outputs.log_file }}
 
     # No encryption key, the shipped default, so this lane also covers a server
     # that keeps streams plaintext and refuses client stream keys.

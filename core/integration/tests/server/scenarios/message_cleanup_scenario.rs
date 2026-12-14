@@ -127,8 +127,7 @@ pub async fn run_expiry_after_rotation(client: &IggyClient, data_path: &Path) {
     let initial_count = initial_segments.len();
     assert!(
         initial_count >= 2,
-        "Expected at least 2 segments but got {}",
-        initial_count
+        "Expected at least 2 segments but got {initial_count}"
     );
 
     // Verify we can poll all messages before expiry
@@ -140,7 +139,7 @@ pub async fn run_expiry_after_rotation(client: &IggyClient, data_path: &Path) {
             &Consumer::default(),
             &PollingStrategy::offset(0),
             PollOptions {
-                count: total_messages as u32,
+                count: u32::try_from(total_messages).unwrap(),
                 max_bytes: POLL_REPLY_MAX_BYTES,
                 ..PollOptions::default()
             },
@@ -166,7 +165,7 @@ pub async fn run_expiry_after_rotation(client: &IggyClient, data_path: &Path) {
             &Consumer::default(),
             &PollingStrategy::offset(0),
             PollOptions {
-                count: total_messages as u32,
+                count: u32::try_from(total_messages).unwrap(),
                 max_bytes: POLL_REPLY_MAX_BYTES,
                 ..PollOptions::default()
             },
@@ -251,7 +250,7 @@ pub async fn run_active_segment_protection(client: &IggyClient, data_path: &Path
         .unwrap();
 }
 
-/// Tests size-based retention: oldest segments deleted when topic exceeds max_size.
+/// Tests size-based retention: oldest segments deleted when topic exceeds `max_size`.
 pub async fn run_size_based_retention(client: &IggyClient, data_path: &Path) {
     let stream = client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
@@ -290,7 +289,7 @@ pub async fn run_size_based_retention(client: &IggyClient, data_path: &Path) {
 
     for i in 0..total_messages {
         let message = IggyMessage::builder()
-            .id(i as u128)
+            .id(u128::try_from(i).unwrap())
             .payload(payload.clone())
             .build()
             .unwrap();
@@ -321,7 +320,7 @@ pub async fn run_size_based_retention(client: &IggyClient, data_path: &Path) {
             &Consumer::default(),
             &PollingStrategy::offset(0),
             PollOptions {
-                count: total_messages as u32,
+                count: u32::try_from(total_messages).unwrap(),
                 max_bytes: POLL_REPLY_MAX_BYTES,
                 ..PollOptions::default()
             },
@@ -329,18 +328,14 @@ pub async fn run_size_based_retention(client: &IggyClient, data_path: &Path) {
         .await
         .unwrap();
 
-    let first_offset = polled
-        .messages
-        .first()
-        .map(|m| m.header.offset)
-        .unwrap_or(0);
+    let first_offset = polled.messages.first().map_or(0, |m| m.header.offset);
 
     assert!(
         first_offset > 0,
         "Oldest messages should be deleted, first_offset should be > 0"
     );
     assert!(
-        polled.messages.len() < total_messages as usize,
+        polled.messages.len() < usize::try_from(total_messages).unwrap(),
         "Some messages should be deleted"
     );
     assert!(
@@ -454,7 +449,7 @@ pub async fn run_expiry_with_multiple_partitions(client: &IggyClient, data_path:
                 ..messages_per_partition.min(chunk_start + batch_size))
                 .map(|i| {
                     IggyMessage::builder()
-                        .id(partition_id as u128 * 1000 + i as u128)
+                        .id(u128::from(partition_id) * 1000 + i as u128)
                         .payload(payload.clone())
                         .build()
                         .unwrap()
@@ -489,12 +484,11 @@ pub async fn run_expiry_with_multiple_partitions(client: &IggyClient, data_path:
             if segments.len() >= 2 {
                 break segments.len();
             }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "Partition {partition_id} should have at least 2 segments after {CLEANUP_TIMEOUT:?}, got {}",
-                    segments.len()
-                );
-            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Partition {partition_id} should have at least 2 segments after {CLEANUP_TIMEOUT:?}, got {}",
+                segments.len()
+            );
             tokio::time::sleep(CLEANUP_POLL_INTERVAL).await;
         };
         initial_counts.push(count);
@@ -598,8 +592,7 @@ pub async fn run_fair_size_based_cleanup_multipartition(client: &IggyClient, dat
         let segments = get_segment_paths_for_partition(&partition_path);
         assert!(
             !segments.is_empty(),
-            "Partition {} should have at least 1 segment",
-            partition_id
+            "Partition {partition_id} should have at least 1 segment"
         );
 
         let polled = client
@@ -616,21 +609,15 @@ pub async fn run_fair_size_based_cleanup_multipartition(client: &IggyClient, dat
             )
             .await
             .unwrap();
-        let first_offset = polled
-            .messages
-            .first()
-            .map(|m| m.header.offset)
-            .unwrap_or(0);
+        let first_offset = polled.messages.first().map_or(0, |m| m.header.offset);
 
         // The divisor is what this asserts: ~7 MiB per partition never reaches
         // the 12 MiB topic-wide figure, so a cap enforced without dividing by
         // the partition count would delete nothing here.
         assert!(
             first_offset > 0,
-            "Partition {} should have lost its oldest messages to the per-partition share, \
-             got first_offset {}",
-            partition_id,
-            first_offset
+            "Partition {partition_id} should have lost its oldest messages to the per-partition share, \
+             got first_offset {first_offset}"
         );
     }
 
@@ -649,7 +636,7 @@ pub async fn run_fair_size_based_cleanup_multipartition(client: &IggyClient, dat
 /// 1. Send 100 messages (several 1 MiB segments)
 /// 2. Consumer reads only 50 messages and stores offset 49
 /// 3. Enable expiry and wait for consumed segments to be removed
-/// 4. Verify consumer can still poll Next() and get contiguous offsets
+/// 4. Verify consumer can still poll `Next()` and get contiguous offsets
 ///
 /// Without the consumer barrier, cleanup also removes the unconsumed segments.
 pub async fn run_expiry_respects_consumer_offset(client: &IggyClient, data_path: &Path) {
@@ -687,7 +674,7 @@ pub async fn run_expiry_respects_consumer_offset(client: &IggyClient, data_path:
             ..total_messages.min(chunk_start + batch_size))
             .map(|i| {
                 IggyMessage::builder()
-                    .id(i as u128)
+                    .id(u128::from(i))
                     .payload(payload.clone())
                     .build()
                     .unwrap()
@@ -712,34 +699,7 @@ pub async fn run_expiry_respects_consumer_offset(client: &IggyClient, data_path:
     );
 
     let consumer = Consumer::new(Identifier::numeric(42).unwrap());
-    let mut consumed_offsets = Vec::new();
-    let mut remaining = 50u32;
-    while remaining > 0 {
-        let batch_size = remaining.min(10);
-        let polled = client
-            .poll_messages(
-                &Identifier::named(TEST_STREAM).unwrap(),
-                &Identifier::named(TEST_TOPIC).unwrap(),
-                PARTITION_ID,
-                &consumer,
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: batch_size,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            !polled.messages.is_empty(),
-            "messages must remain available before expiry is enabled"
-        );
-        for msg in &polled.messages {
-            consumed_offsets.push(msg.header.offset);
-        }
-        remaining -= polled.messages.len() as u32;
-    }
+    let consumed_offsets = poll_and_commit(client, TEST_STREAM, TEST_TOPIC, &consumer, 50).await;
     let last_committed = *consumed_offsets.last().unwrap();
     assert_eq!(
         last_committed, 49,
@@ -789,6 +749,45 @@ pub async fn run_expiry_respects_consumer_offset(client: &IggyClient, data_path:
         .unwrap();
 }
 
+/// Polls `count` messages with `consumer`, committing each batch on read. Returns their offsets.
+async fn poll_and_commit(
+    client: &IggyClient,
+    stream: &str,
+    topic: &str,
+    consumer: &Consumer,
+    count: u32,
+) -> Vec<u64> {
+    let mut consumed_offsets = Vec::new();
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch_size = remaining.min(10);
+        let polled = client
+            .poll_messages(
+                &Identifier::named(stream).unwrap(),
+                &Identifier::named(topic).unwrap(),
+                PARTITION_ID,
+                consumer,
+                &PollingStrategy::next(),
+                PollOptions {
+                    count: batch_size,
+                    commit: CommitPolicy::OnRead,
+                    ..PollOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !polled.messages.is_empty(),
+            "messages must remain available before expiry is enabled"
+        );
+        for msg in &polled.messages {
+            consumed_offsets.push(msg.header.offset);
+        }
+        remaining -= u32::try_from(polled.messages.len()).unwrap();
+    }
+    consumed_offsets
+}
+
 async fn expire_messages(client: &IggyClient, stream: &str, topic: &str) {
     // Slow setup must not consume the expiry window before the assertions are ready.
     client
@@ -825,25 +824,24 @@ async fn wait_for_segment_cleanup(partition_path: &str, initial_count: usize) {
 }
 
 fn get_segment_paths_for_partition(partition_path: &str) -> Vec<DirEntry> {
-    read_dir(partition_path)
-        .map(|read_dir| {
-            read_dir
-                .filter_map(|dir_entry| {
-                    dir_entry
-                        .map(|dir_entry| {
-                            match dir_entry
-                                .path()
-                                .extension()
-                                .is_some_and(|ext| ext == LOG_EXTENSION)
-                            {
-                                true => Some(dir_entry),
-                                false => None,
-                            }
-                        })
-                        .ok()
-                        .flatten()
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    read_dir(partition_path).map_or_default(|read_dir| {
+        read_dir
+            .filter_map(|dir_entry| {
+                dir_entry
+                    .map(|dir_entry| {
+                        if dir_entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == LOG_EXTENSION)
+                        {
+                            Some(dir_entry)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+    })
 }

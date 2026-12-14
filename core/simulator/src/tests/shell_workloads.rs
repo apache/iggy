@@ -16,6 +16,18 @@
 // under the License.
 
 use super::*;
+use crate::unservable_op_view_change_tests::set_link_drops;
+use crate::workload::{
+    FaultInjector, Workload,
+    actions::Action,
+    options::{ActionWeights, WorkloadOptions},
+    oracle, run_with_faults,
+};
+use consensus::PIPELINE_PREPARE_QUEUE_MAX;
+use iggy_binary_protocol::{Command, PrepareOkHeader};
+use packet::Packet;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The workload drains and converges when every request goes through the
 /// server's real dispatch handlers rather than the raw `on_message` path.
@@ -150,14 +162,7 @@ fn shell_workload_with_ack_quorum_ratio(ack_quorum_ratio: f32) {
 /// Asserts a transient was seen, so this cannot pass on a path that never produces
 /// one.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn shell_workload_survives_result_framed_transient_rejections() {
-    use crate::workload::{
-        FaultInjector, Workload,
-        actions::Action,
-        options::{ActionWeights, WorkloadOptions},
-        oracle, run_with_faults,
-    };
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -201,7 +206,7 @@ fn shell_workload_survives_result_framed_transient_rejections() {
             iggy_binary_protocol::consensus::result_code(reply.body()),
             Some(iggy_common::IggyError::TransientNotAccepted.as_code()),
         );
-        assert!(workload.on_reply(&reply).is_empty());
+        workload.on_reply(&reply);
         assert_eq!(workload.auditor.stats().transient_rejections, 1);
         assert_eq!(workload.total_in_flight(), 1);
 
@@ -218,6 +223,28 @@ fn shell_workload_survives_result_framed_transient_rejections() {
         assert_eq!(workload.total_in_flight(), 0);
     }
 
+    let (mut sim, mut wl, clients, mut invariants) =
+        run_faulty_shell_workload(replica_count, client_id, seed);
+
+    assert!(
+        oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
+        "{}",
+        oracle::quiesce_failure_report(&sim, &wl),
+    );
+}
+
+/// Runs a uniform shell workload over one partition for 1500 ticks under
+/// network faults, crashes and restarts, then restarts every crashed replica.
+fn run_faulty_shell_workload(
+    replica_count: u8,
+    client_id: u128,
+    seed: u64,
+) -> (
+    Simulator,
+    Workload,
+    [SimClient; 1],
+    crate::workload::invariants::Invariants,
+) {
     let network_opts = packet::PacketSimulatorOptions {
         node_count: replica_count,
         client_count: 1,
@@ -268,12 +295,7 @@ fn shell_workload_survives_result_framed_transient_rejections() {
         &mut invariants,
     );
     restart_crashed_replicas(&mut sim);
-
-    assert!(
-        oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
-        "{}",
-        oracle::quiesce_failure_report(&sim, &wl),
-    );
+    (sim, wl, clients, invariants)
 }
 
 /// A shell client that logged in to a backup follows the metadata leader.
@@ -930,89 +952,30 @@ fn unacked_prepare_commits_after_the_backup_restarts() {
 /// wedges it for want of quorum, `ns_b` still commits, and lifting the block
 /// recovers every `ns_a` operation, replaying its identity if leadership moves.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn per_partition_consensus_independence() {
-    use consensus::PIPELINE_PREPARE_QUEUE_MAX;
-    use iggy_binary_protocol::{Command, PrepareOkHeader};
-    use packet::Packet;
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     const DRAIN_STEPS: usize = 800;
     const RESOLVE_STEPS: usize = 800;
     const RETRY_INTERVAL: usize = 100;
 
-    // The link predicate is a plain fn pointer (no captures), so the
-    // namespace under blockade travels through a static. Owned by
-    // this test alone; other tests never install drop predicates.
-    static BLOCKED_NS: AtomicU64 = AtomicU64::new(0);
-
-    fn drop_blocked_prepare_ok(packet: &Packet) -> bool {
-        if packet.message.header().command != Command::PrepareOk {
-            return false;
-        }
-        let header: &PrepareOkHeader = bytemuck::checked::from_bytes(
-            &packet.message.as_slice()[..std::mem::size_of::<PrepareOkHeader>()],
-        );
-        header.group == BLOCKED_NS.load(Ordering::Relaxed)
-    }
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
-    let network_opts = packet::PacketSimulatorOptions {
-        node_count: replica_count,
-        client_count: u8::try_from(PIPELINE_PREPARE_QUEUE_MAX).unwrap(),
-        seed: 0x5EED_0066,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::new(
-        replica_count as usize,
-        1..=PIPELINE_PREPARE_QUEUE_MAX as u128,
-        network_opts,
-    );
-    let clients = (1..=PIPELINE_PREPARE_QUEUE_MAX as u128)
-        .map(SimClient::new)
-        .collect::<Vec<_>>();
-    let client = &clients[0];
+    let client_count = u8::try_from(PIPELINE_PREPARE_QUEUE_MAX).unwrap();
     let ns_a = IggyNamespace::new(1, 1, 0);
     let ns_b = IggyNamespace::new(1, 1, 1);
-    sim.init_partition(ns_a);
-    sim.init_partition(ns_b);
-    for client in &clients {
-        sim.register_client_with_primary(client);
-    }
+    let (mut sim, clients) = two_partition_cluster(replica_count, client_count, [ns_a, ns_b]);
+    let client = &clients[0];
     BLOCKED_NS.store(ns_a.inner(), Ordering::Relaxed);
 
     // Block every backup's PrepareOk for ns_a toward the primary: the
     // primary's self-ack alone is 1 < quorum 2, so ns_a can prepare
     // and replicate but never commit. Every link, because the primary
     // rebalance may move ns_a's primary off replica 0 during the blockade.
-    let replica_links = || {
-        (0..replica_count).flat_map(move |from| {
-            (0..replica_count)
-                .filter(move |to| *to != from)
-                .map(move |to| (ProcessId::Replica(from), ProcessId::Replica(to)))
-        })
-    };
-    for (from, to) in replica_links() {
-        *sim.network.link_drop_packet_fn(from, to) = Some(drop_blocked_prepare_ok);
-    }
+    set_replica_link_drops(&mut sim, replica_count, Some(drop_blocked_prepare_ok));
 
     // Fill ns_a's pipeline exactly to the cap (one more would be
     // rejected at preflight and generate a reply, muddying the
     // no-replies assertion below).
-    let mut retained = Vec::with_capacity(clients.len());
-    for (sequence, client) in clients.iter().enumerate() {
-        let msg = client.send_messages(ns_a, &[Bytes::from(format!("wedged-{sequence}"))]);
-        retained.push(msg.deep_copy());
-        sim.submit_request(client.client_id(), 0, msg.into_generic());
-    }
+    let retained = submit_wedged_sends(&mut sim, &clients, ns_a);
     for _ in 0..100 {
         assert!(
             sim.step().is_empty(),
@@ -1044,9 +1007,7 @@ fn per_partition_consensus_independence() {
     );
 
     // Lift the blockade: retransmitted acks land and ns_a drains.
-    for (from, to) in replica_links() {
-        *sim.network.link_drop_packet_fn(from, to) = None;
-    }
+    set_replica_link_drops(&mut sim, replica_count, None);
     let mut committed = HashSet::new();
     // Rebalancing can cancel original waiters and discard uncommitted work.
     // Resolve the remaining identities at the current primary without
@@ -1098,6 +1059,86 @@ fn per_partition_consensus_independence() {
         assert_eq!(offsets.commit_offset, PIPELINE_PREPARE_QUEUE_MAX as u64 - 1);
         assert_eq!(offsets.write_offset, offsets.commit_offset);
     }
+}
+
+// The link predicate is a plain fn pointer (no captures), so the
+// namespace under blockade travels through a static. Owned by
+// this test alone; other tests never install drop predicates.
+static BLOCKED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Drops each `PrepareOk` of the group in [`BLOCKED_NS`].
+fn drop_blocked_prepare_ok(packet: &Packet) -> bool {
+    if packet.message.header().command != Command::PrepareOk {
+        return false;
+    }
+    let header: &PrepareOkHeader = bytemuck::checked::from_bytes(
+        &packet.message.as_slice()[..std::mem::size_of::<PrepareOkHeader>()],
+    );
+    header.group == BLOCKED_NS.load(Ordering::Relaxed)
+}
+
+/// A cluster of `replica_count` replicas with one client per pipeline slot,
+/// each registered, and both `namespaces` built.
+fn two_partition_cluster(
+    replica_count: u8,
+    client_count: u8,
+    namespaces: [IggyNamespace; 2],
+) -> (Simulator, Vec<SimClient>) {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let network_opts = packet::PacketSimulatorOptions {
+        node_count: replica_count,
+        client_count,
+        seed: 0x5EED_0066,
+        ..packet::PacketSimulatorOptions::default()
+    };
+    let mut sim = Simulator::new(
+        replica_count as usize,
+        1..=PIPELINE_PREPARE_QUEUE_MAX as u128,
+        network_opts,
+    );
+    let clients = (1..=PIPELINE_PREPARE_QUEUE_MAX as u128)
+        .map(SimClient::new)
+        .collect::<Vec<_>>();
+    for namespace in namespaces {
+        sim.init_partition(namespace);
+    }
+    for client in &clients {
+        sim.register_client_with_primary(client);
+    }
+    (sim, clients)
+}
+
+/// Sets `drops` on the link between every two distinct replicas.
+fn set_replica_link_drops(
+    sim: &mut Simulator,
+    replica_count: u8,
+    drops: Option<fn(&Packet) -> bool>,
+) {
+    for from in 0..replica_count {
+        for to in (0..replica_count).filter(|to| *to != from) {
+            set_link_drops(sim, from, to, drops);
+        }
+    }
+}
+
+/// Submits one send to `namespace` from each client, without stepping.
+/// Copies of the sends, in order.
+fn submit_wedged_sends(
+    sim: &mut Simulator,
+    clients: &[SimClient],
+    namespace: IggyNamespace,
+) -> Vec<Message<RoutedRequestHeader>> {
+    let mut retained = Vec::with_capacity(clients.len());
+    for (sequence, client) in clients.iter().enumerate() {
+        let msg = client.send_messages(namespace, &[Bytes::from(format!("wedged-{sequence}"))]);
+        retained.push(msg.deep_copy());
+        sim.submit_request(client.client_id(), 0, msg.into_generic());
+    }
+    retained
 }
 
 /// `SendMessages` workload at 3 replicas x 4 shards drains, converges

@@ -40,7 +40,6 @@ pub(super) struct TestMessageSendFromFileCmd<'a> {
 }
 
 impl<'a> TestMessageSendFromFileCmd<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         initialize: bool,
         input_file: &str,
@@ -74,14 +73,14 @@ impl<'a> TestMessageSendFromFileCmd<'a> {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -141,7 +140,7 @@ impl IggyCmdTestCase for TestMessageSendFromFileCmd<'_> {
                 })
                 .collect::<Vec<_>>();
 
-            for message in messages.iter() {
+            for message in &messages {
                 let message = IggyMessage::builder()
                     .id(message.header.id)
                     .payload(message.payload.clone())
@@ -168,21 +167,17 @@ impl IggyCmdTestCase for TestMessageSendFromFileCmd<'_> {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let message_prefix = format!(
-            "Executing send messages to topic with ID: {} and stream with ID: {}\n",
-            topic_id, stream_id
+            "Executing send messages to topic with ID: {topic_id} and stream with ID: {stream_id}\n"
         );
         let message_read = format!("Read [0-9]+ bytes from {} file", self.input_file);
         let message_created = format!(
@@ -192,10 +187,8 @@ impl IggyCmdTestCase for TestMessageSendFromFileCmd<'_> {
                 _ => format!("{} messages", self.message_count),
             }
         );
-        let message_sent = format!(
-            "Sent messages to topic with ID: {} and stream with ID: {}\n",
-            topic_id, stream_id
-        );
+        let message_sent =
+            format!("Sent messages to topic with ID: {topic_id} and stream with ID: {stream_id}\n");
 
         command_state
             .success()
@@ -215,7 +208,7 @@ impl IggyCmdTestCase for TestMessageSendFromFileCmd<'_> {
                     &Consumer::new(Identifier::default()),
                     &PollingStrategy::offset(0),
                     PollOptions {
-                        count: self.message_count as u32 * 2,
+                        count: u32::try_from(self.message_count).unwrap() * 2,
                         commit: CommitPolicy::OnRead,
                         ..PollOptions::default()
                     },

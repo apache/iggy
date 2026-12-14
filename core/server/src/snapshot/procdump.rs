@@ -96,7 +96,7 @@ pub(super) fn proc_info() -> Result<String, std::io::Error> {
 fn dump_file(result: &mut String, path: &str) {
     match std::fs::read_to_string(path) {
         Ok(contents) => {
-            let _ = writeln!(result, "=== {path} ===");
+            let _: Option<()> = writeln!(result, "=== {path} ===").ok();
             if path.ends_with("/stat") && path.contains("/task/") {
                 result.push_str(&parse_stat(&contents));
             } else {
@@ -111,25 +111,27 @@ fn dump_file(result: &mut String, path: &str) {
                 && metadata.is_dir()
                 && path.ends_with("/fd")
             {
-                let _ = writeln!(result, "=== {path} (directory) ===");
+                let _: Option<()> = writeln!(result, "=== {path} (directory) ===").ok();
                 if let Ok(mut entries) = std::fs::read_dir(path) {
                     while let Some(Ok(entry)) = entries.next() {
                         let fd_path = entry.path();
                         match std::fs::read_link(&fd_path) {
                             Ok(link) => {
-                                let _ =
-                                    writeln!(result, "{} -> {}", fd_path.display(), link.display());
+                                let _: Option<()> =
+                                    writeln!(result, "{} -> {}", fd_path.display(), link.display())
+                                        .ok();
                             }
                             Err(_) => {
-                                let _ =
-                                    writeln!(result, "{} (unreadable symlink)", fd_path.display());
+                                let _: Option<()> =
+                                    writeln!(result, "{} (unreadable symlink)", fd_path.display())
+                                        .ok();
                             }
                         }
                     }
                 }
                 result.push('\n');
             } else {
-                let _ = writeln!(result, "=== {path} ERROR: {error} ===\n");
+                let _: Option<()> = writeln!(result, "=== {path} ERROR: {error} ===\n").ok();
             }
         }
     }
@@ -152,9 +154,9 @@ fn parse_stat(contents: &str) -> String {
     };
 
     let mut result = String::new();
-    let _ = writeln!(result, "PID: {}", fields[0]);
-    let _ = writeln!(result, "Command: {comm}");
-    let _ = writeln!(
+    let _: Option<()> = writeln!(result, "PID: {}", fields[0]).ok();
+    let _: Option<()> = writeln!(result, "Command: {comm}").ok();
+    let _: Option<()> = writeln!(
         result,
         "State: {} ({})",
         fields[2],
@@ -171,26 +173,27 @@ fn parse_stat(contents: &str) -> String {
             "P" => "Parked",
             _ => "Unknown",
         }
-    );
-    let _ = writeln!(result, "Parent PID: {}", fields[3]);
-    let _ = writeln!(result, "Process Group: {}", fields[4]);
-    let _ = writeln!(result, "Session ID: {}", fields[5]);
-    let _ = writeln!(result, "TTY: {}", fields[6]);
-    let _ = writeln!(result, "Foreground Process Group: {}", fields[7]);
-    let _ = writeln!(result, "Kernel Flags: {}", fields[8]);
-    let _ = writeln!(result, "Minor Faults: {}", fields[9]);
-    let _ = writeln!(result, "Children Minor Faults: {}", fields[10]);
-    let _ = writeln!(result, "Major Faults: {}", fields[11]);
-    let _ = writeln!(result, "Children Major Faults: {}", fields[12]);
-    let _ = writeln!(result, "User Mode Time: {} ticks", fields[13]);
-    let _ = writeln!(result, "System Mode Time: {} ticks", fields[14]);
-    let _ = writeln!(result, "Children User Mode Time: {} ticks", fields[15]);
-    let _ = writeln!(result, "Children System Mode Time: {} ticks", fields[16]);
-    let _ = writeln!(result, "Priority: {}", fields[17]);
-    let _ = writeln!(result, "Nice Value: {}", fields[18]);
-    let _ = writeln!(result, "Number of Threads: {}", fields[19]);
-    let _ = writeln!(result, "Real-time Priority: {}", fields[39]);
-    let _ = writeln!(
+    )
+    .ok();
+    let _: Option<()> = writeln!(result, "Parent PID: {}", fields[3]).ok();
+    let _: Option<()> = writeln!(result, "Process Group: {}", fields[4]).ok();
+    let _: Option<()> = writeln!(result, "Session ID: {}", fields[5]).ok();
+    let _: Option<()> = writeln!(result, "TTY: {}", fields[6]).ok();
+    let _: Option<()> = writeln!(result, "Foreground Process Group: {}", fields[7]).ok();
+    let _: Option<()> = writeln!(result, "Kernel Flags: {}", fields[8]).ok();
+    let _: Option<()> = writeln!(result, "Minor Faults: {}", fields[9]).ok();
+    let _: Option<()> = writeln!(result, "Children Minor Faults: {}", fields[10]).ok();
+    let _: Option<()> = writeln!(result, "Major Faults: {}", fields[11]).ok();
+    let _: Option<()> = writeln!(result, "Children Major Faults: {}", fields[12]).ok();
+    let _: Option<()> = writeln!(result, "User Mode Time: {} ticks", fields[13]).ok();
+    let _: Option<()> = writeln!(result, "System Mode Time: {} ticks", fields[14]).ok();
+    let _: Option<()> = writeln!(result, "Children User Mode Time: {} ticks", fields[15]).ok();
+    let _: Option<()> = writeln!(result, "Children System Mode Time: {} ticks", fields[16]).ok();
+    let _: Option<()> = writeln!(result, "Priority: {}", fields[17]).ok();
+    let _: Option<()> = writeln!(result, "Nice Value: {}", fields[18]).ok();
+    let _: Option<()> = writeln!(result, "Number of Threads: {}", fields[19]).ok();
+    let _: Option<()> = writeln!(result, "Real-time Priority: {}", fields[39]).ok();
+    let _: Option<()> = writeln!(
         result,
         "Policy: {} ({})",
         fields[40],
@@ -203,10 +206,11 @@ fn parse_stat(contents: &str) -> String {
             "6" => "SCHED_DEADLINE",
             _ => "Unknown",
         }
-    );
-    let _ = writeln!(result, "Aggregated Block I/O Delays: {} ticks", fields[41]);
-    let _ = writeln!(result, "Guest Time: {} ticks", fields[42]);
-    let _ = writeln!(result, "Children Guest Time: {} ticks", fields[43]);
+    )
+    .ok();
+    let _: Option<()> = writeln!(result, "Aggregated Block I/O Delays: {} ticks", fields[41]).ok();
+    let _: Option<()> = writeln!(result, "Guest Time: {} ticks", fields[42]).ok();
+    let _: Option<()> = writeln!(result, "Children Guest Time: {} ticks", fields[43]).ok();
 
     result
 }

@@ -77,7 +77,6 @@ impl ManifestPublisher for TimedPublisher {
 /// [`merging_owner`] without a merger, whose manifests go to a
 /// [`TimedPublisher`]. Returns the calls of its store and the key of the
 /// fixture's manifest too.
-#[allow(clippy::future_not_send)]
 async fn timed_manifest_owner(
     directory: &Path,
 ) -> (IoTestShard, Rc<TimedPublisher>, StoreCalls, String) {
@@ -263,7 +262,6 @@ async fn given_long_term_changes_every_few_milliseconds_for_seconds_when_storing
 
 /// [`placing_owner`] with an uploader and a rewrite that never ends, whose
 /// sends wait past a backlog of `limit` bytes.
-#[allow(clippy::future_not_send)]
 async fn backlog_owner(directory: &Path, limit: u64) -> IoTestShard {
     let owner = Box::pin(placing_owner(directory)).await;
     owner.set_fresh_uploader(Some(TestUploader::new()));
@@ -288,7 +286,6 @@ fn delayed_sends(owner: &IoTestShard) -> u64 {
 
 /// Commit a send to [`namespace`], and have a pass count the partition's
 /// backlog, which is then the bytes of that send.
-#[allow(clippy::future_not_send)]
 async fn commit_and_count_a_backlog(owner: &IoTestShard) -> u64 {
     let _first = submit_send(owner, 1, 100);
     until(owner, |owner| committed_sends(owner) == 1).await;
@@ -629,7 +626,6 @@ async fn given_a_topic_with_its_own_rewrite_ceiling_when_a_small_segment_settles
 
 /// The wait of the partition [`namespace`] after its first rewrite stored
 /// a segment of one small send, which lengthens the wait to its ceiling.
-#[allow(clippy::future_not_send)]
 async fn wait_after_a_small_segment(owner: &IoTestShard) -> Option<Duration> {
     let executor = Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new())));
     owner.set_fresh_uploader(Some(Rc::new(ExecutorFreshUploader::new(

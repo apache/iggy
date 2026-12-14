@@ -37,12 +37,7 @@ impl TestContextApplied {
     fn new(set_transport_context: Option<String>, set_transport_arg: Option<String>) -> Self {
         let test_iggy_context = TestIggyContext::new(
             Some(BTreeMap::from([
-                (
-                    "default".to_string(),
-                    ContextConfig {
-                        ..Default::default()
-                    },
-                ),
+                ("default".to_string(), ContextConfig::default()),
                 (
                     "second".to_string(),
                     ContextConfig {
@@ -118,8 +113,9 @@ impl IggyCmdTestCase for TestContextApplied {
             .as_ref()
             .or(self.set_transport_context.as_ref());
 
-        match transport {
-            Some(protocol) => match protocol.as_str() {
+        transport.map_or_else(
+            || panic!("either set_transport_arg or set_transport_context must be set"),
+            |protocol| match protocol.as_str() {
                 "quic" => vec![
                     "--quic-server-address".into(),
                     server.quic_addr().unwrap().to_string(),
@@ -129,8 +125,7 @@ impl IggyCmdTestCase for TestContextApplied {
                     server.raw_tcp_addr().unwrap(),
                 ],
             },
-            None => panic!("either set_transport_arg or set_transport_context must be set"),
-        }
+        )
     }
 }
 

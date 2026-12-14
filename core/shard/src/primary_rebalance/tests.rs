@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
+
 use super::*;
 use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
@@ -79,7 +87,10 @@ struct RecordingBus {
     links_down: Cell<u32>,
 }
 
-#[allow(clippy::future_not_send, clippy::unused_async_trait_impl)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the bus records each frame in memory, so its sends have nothing to await"
+)]
 impl MessageBus for RecordingBus {
     fn monotonic_now(&self) -> Instant {
         self.now.get().unwrap_or_else(Instant::now)
@@ -263,7 +274,6 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
 
 /// Ticks the coordinator at `at` with every peer freshly ready, so only the
 /// pending move can change.
-#[allow(clippy::future_not_send)]
 async fn tick_with_ready_peers(shard: &TestShard, at: Instant) {
     for peer in &mut shard.primary_rebalance.borrow_mut().peers {
         peer.ready_at = Some(at);

@@ -59,6 +59,7 @@ mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
 mod peer_copy;
+pub mod release_activation;
 pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;
@@ -192,7 +193,7 @@ pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
 
-pub use free_space::{FreeSpaceChange, FreeSpaceReserve};
+pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyError;
 pub use iggy_index::IggyIndex;

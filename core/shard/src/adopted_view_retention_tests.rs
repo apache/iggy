@@ -25,8 +25,15 @@
 //! The retained headers must not stand in for a prepare the replica holds:
 //! above its commit point the merge reads a header without a body as a nack.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::{adopted_view_headers, build_dvc_suffix, refresh_metadata_dvc_suffix};
 use crate::test_support::advance_and_tick;
+use compio::runtime::Runtime;
 use consensus::{
     CLIENTS_TABLE_MAX, ClientTable, Consensus, JoinMode, LocalPipeline, PlaneKind, Project,
     Sequencer, StateTransferStage, TimeoutManager, ViewLogProof, ViewRestore, VsrAction,
@@ -47,6 +54,7 @@ use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
+use std::path::Path;
 
 const CLUSTER: u128 = 1;
 const REPLICA_COUNT: u8 = 3;
@@ -61,10 +69,31 @@ const HEAD: u64 = 26;
 const JOURNAL_HEAD: u64 = 23;
 /// What repair brought before the view change.
 const REPAIRED_HEAD: u64 = 25;
+/// The commit point and journal head that the replicas of the stitched view
+/// test share.
+const COMMON: u64 = HEAD - 2;
+/// Committed in `OLD_VIEW` with the ack of replica 2.
+const COMMITTED: u64 = HEAD - 1;
+/// Replica 0 adopted the `StartView` of this view from replica 2.
+const LATER_VIEW: u32 = ADOPTED_VIEW + REPLICA_COUNT as u32;
+
+/// The metadata plane of one replica over a real WAL.
+type Metadata = IggyMetadata<
+    VsrConsensus,
+    PrepareJournal,
+    IggySnapshot,
+    MuxStateMachine<variadic!(Users, Streams)>,
+>;
 
 /// Hash-chained prepare headers for ops `1..=HEAD`, indexed by op, with the
 /// rising timestamps a suffix of more than one entry needs to decode.
 fn history() -> Vec<PrepareHeader> {
+    history_with_watermark(HEAD)
+}
+
+/// [`history`], with the commit of each op above `watermark` held at
+/// `watermark`.
+fn history_with_watermark(watermark: u64) -> Vec<PrepareHeader> {
     let mut headers = vec![PrepareHeader::default()];
     for op in 1..=HEAD {
         let mut header = PrepareHeader {
@@ -74,7 +103,7 @@ fn history() -> Vec<PrepareHeader> {
             operation: Operation::CreateStream,
             size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
             op,
-            commit: op - 1,
+            commit: if op <= watermark { op - 1 } else { watermark },
             timestamp: op,
             parent: headers[usize::try_from(op - 1).unwrap()].checksum,
             view: OLD_VIEW,
@@ -292,7 +321,6 @@ fn given_a_transferring_replica_that_acked_an_op_when_a_view_change_follows_shou
 /// transfer replica 1 installs drops its own copies of 24..=26. Replica 2 is
 /// lost before replica 0 repairs them.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_them() {
     const RESTARTED: u8 = 1;
     /// Leads `NEXT_VIEW`.
@@ -301,31 +329,7 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
     const WATERMARK: u64 = 20;
     /// The commit replica 1 announced, and replica 2's checkpoint.
     const CHECKPOINT: u64 = 23;
-    type Metadata = IggyMetadata<
-        VsrConsensus,
-        PrepareJournal,
-        IggySnapshot,
-        MuxStateMachine<variadic!(Users, Streams)>,
-    >;
-
-    let mut history = vec![PrepareHeader::default()];
-    for op in 1..=HEAD {
-        let mut header = PrepareHeader {
-            command: Command::Prepare,
-            cluster: CLUSTER,
-            group: METADATA_GROUP,
-            operation: Operation::CreateStream,
-            size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
-            op,
-            commit: if op <= WATERMARK { op - 1 } else { WATERMARK },
-            timestamp: op,
-            parent: history[usize::try_from(op - 1).unwrap()].checksum,
-            view: OLD_VIEW,
-            ..PrepareHeader::default()
-        };
-        header.checksum = header.identity_checksum();
-        history.push(header);
-    }
+    let history = history_with_watermark(WATERMARK);
     let lagging_journal = |op: u64| (op <= WATERMARK).then(|| at(&history, op));
     let announced: Vec<PrepareHeader> = (CHECKPOINT..=HEAD)
         .rev()
@@ -348,37 +352,9 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
     let runtime = server_common::executor::create_shard_executor().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let wal_path = directory.path().join("journal.wal");
-    let journal = runtime
-        .block_on(Box::pin(PrepareJournal::open(&wal_path, 0)))
-        .unwrap();
-    let restarted = replica(RESTARTED);
-    restarted.join(JoinMode::ProbeAsBackup {
-        await_state_transfer: true,
-    });
-    restarted.sequencer().set_sequence(HEAD);
-    // Recovery takes the commit point from the WAL's embedded watermark.
-    restarted.restore_commit_state(WATERMARK, WATERMARK);
-    let metadata: Metadata = IggyMetadata::new(
-        Some(restarted),
-        Some(journal),
-        None,
-        None,
-        MuxStateMachine::default(),
-        None,
-    );
+    let metadata = restarted_metadata(&runtime, &wal_path, &history, RESTARTED, WATERMARK);
     let restarted = metadata.consensus.as_ref().unwrap();
     let wal = metadata.journal.as_ref().unwrap().handle();
-    runtime.block_on(Box::pin(async {
-        for op in 1..=HEAD {
-            let header = at(&history, op);
-            wal.append(
-                Message::<PrepareHeader>::new(size_of::<PrepareHeader>())
-                    .transmute_header(|_, slot: &mut PrepareHeader| *slot = header),
-            )
-            .await
-            .unwrap();
-        }
-    }));
 
     let lagging = replica(LAGGING);
     lagging.init();
@@ -398,25 +374,7 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
         StateTransferStage::AwaitingTarget
     );
 
-    let mut checkpoint = MetadataSnapshot::new(CHECKPOINT);
-    MuxStateMachine::<variadic!(Users, Streams)>::default()
-        .fill_snapshot(&mut checkpoint)
-        .unwrap();
-    let table = ClientTable::new(CLIENTS_TABLE_MAX);
-    checkpoint.client_table = Some(table.to_snapshot());
-    let encoded = checkpoint.encode().unwrap();
-    restarted.set_state_transfer_stage(StateTransferStage::Fetching);
-    restarted.set_state_transfer_stage(StateTransferStage::Installing);
-    runtime
-        .block_on(Box::pin(metadata.install_state_transfer(
-            &encoded,
-            Vec::new(),
-            table,
-            CHECKPOINT,
-            CHECKPOINT,
-        )))
-        .unwrap();
-    restarted.set_state_transfer_stage(StateTransferStage::Idle);
+    install_checkpoint(&runtime, &metadata, restarted, CHECKPOINT);
 
     reconcile(restarted, |op| {
         usize::try_from(op)
@@ -469,14 +427,8 @@ fn given_a_transfer_below_acked_ops_when_a_view_change_follows_should_not_nack_t
     }
 }
 
-/// Both survivors retain the same certified view, but the lagging survivor
-/// also carries an uncommitted header adopted from the permanently lost peer.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_two_survivors() {
-    const COMMON: u64 = HEAD - 2;
-    const COMMITTED: u64 = HEAD - 1;
-    const LATER_VIEW: u32 = ADOPTED_VIEW + REPLICA_COUNT as u32;
     for target_view in [
         LATER_VIEW + 1,
         LATER_VIEW + 2,
@@ -500,39 +452,7 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
             let committed = projected_stream(&old_primary, "committed");
             old_primary.pipeline_message(PlaneKind::Metadata, &committed);
             original.push(*committed.header());
-            next_primary.sequencer().set_sequence(COMMITTED);
-            next_primary.set_last_prepare_checksum(committed.header().checksum);
-            next_primary.extend_history_certificate(COMMITTED, committed.header().checksum);
-            for replica in [&old_primary, &next_primary] {
-                assert!(replica.is_normal());
-                assert!(replica.history_certified());
-                assert!(!replica.view_log_unproven());
-                assert!(!replica.is_transferring());
-                assert_eq!(replica.sequencer().current_sequence(), COMMITTED);
-                let ack: Message<PrepareOkHeader> = committed.clone().project(replica);
-                assert!(matches!(
-                    old_primary.handle_prepare_ok(PlaneKind::Metadata, ack.header()),
-                    consensus::PrepareOkOutcome::Accepted { quorum_reached, .. }
-                        if quorum_reached == (replica.replica() == next_primary.replica())
-                ));
-            }
-            old_primary.advance_commit_max(COMMITTED);
-            assert_eq!(
-                old_primary.pop_committed_prepare().unwrap().header.op,
-                COMMITTED
-            );
-            old_primary.advance_commit_min(COMMITTED);
-            next_primary.handle_commit(&iggy_binary_protocol::CommitEntry::new(
-                METADATA_GROUP,
-                0,
-                OLD_VIEW,
-                COMMITTED,
-                0,
-                iggy_binary_protocol::HeartbeatState::Busy,
-                old_primary.replica(),
-                0,
-            ));
-            next_primary.advance_commit_min(COMMITTED);
+            commit_with_next_primary(&old_primary, &next_primary, &committed);
             let replacement = original.clone();
             let abandoned = projected_stream(&old_primary, "abandoned");
             old_primary.pipeline_message(PlaneKind::Metadata, &abandoned);
@@ -557,49 +477,28 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
             let uncommitted = projected_stream(&next_primary, "replacement");
             assert_ne!(abandoned.header().checksum, uncommitted.header().checksum);
 
-            let restore = |record: &consensus::VsrState| {
-                let record = consensus::VsrState::try_from(record.to_bytes().as_slice()).unwrap();
-                let mut recovered = replica(BACKUP);
-                recovered.set_view(record.view);
-                recovered.sequencer().set_sequence(COMMON);
-                recovered.restore_commit_state(COMMON, COMMON);
-                recovered.set_last_prepare_checksum(at(&lagging_journal, COMMON).checksum);
-                let history = consensus::HistoryRecovery::new(Some(&record), false, |op| {
-                    lagging_journal
-                        .get(usize::try_from(op).unwrap())
-                        .map(|header| header.checksum)
-                });
-                recovered.restore_history(
-                    history,
-                    (COMMON, at(&lagging_journal, COMMON).checksum),
-                    Some(&record),
-                );
-                recovered.restore_adopted_view(record.adopted_view.as_ref());
-                recovered.resume_adopted_view();
-                recovered.init_as_backup();
-                recovered.begin_view_probe();
-                recovered
-            };
-
             // A restarted replica whose probes go unanswered enters the next view
             // alone, so a replica that restarts while cut off can reach a view that
             // no quorum voted for, and the merge of its stitched unproven headers
             // must still hold. Replica 0 adopted the `LATER_VIEW` `StartView` of
             // replica 2, which kept the uncommitted replacement above `COMMITTED`,
             // and later restarted in the view before `target_view`.
-            let lagging = restore(&consensus::VsrState {
-                view: target_view - 1,
-                log_view: LATER_VIEW,
-                adopted_view: Some(consensus::AdoptedView {
-                    view: LATER_VIEW,
-                    group: METADATA_GROUP,
-                    partition_incarnation: 0,
-                    op_head: HEAD,
-                    commit_max: COMMITTED,
-                    headers: vec![*uncommitted.header(), *committed.header()],
-                }),
-                ..lagging.vsr_state(COMMON, 0)
-            });
+            let lagging = restore_backup(
+                &consensus::VsrState {
+                    view: target_view - 1,
+                    log_view: LATER_VIEW,
+                    adopted_view: Some(consensus::AdoptedView {
+                        view: LATER_VIEW,
+                        group: METADATA_GROUP,
+                        partition_incarnation: 0,
+                        op_head: HEAD,
+                        commit_max: COMMITTED,
+                        headers: vec![*uncommitted.header(), *committed.header()],
+                    }),
+                    ..lagging.vsr_state(COMMON, 0)
+                },
+                &lagging_journal,
+            );
             assert_eq!(lagging.log_view_claim(), LATER_VIEW);
             assert_eq!(lagging.commit_min(), COMMON);
             assert_eq!(
@@ -608,7 +507,7 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
             );
 
             let lagging = if restart {
-                let recovered = restore(&lagging.vsr_state(COMMON, 0));
+                let recovered = restore_backup(&lagging.vsr_state(COMMON, 0), &lagging_journal);
                 assert_eq!(recovered.adopted_view_head(), Some((LATER_VIEW, HEAD)));
                 assert!(!recovered.history_certified());
                 recovered
@@ -618,37 +517,189 @@ fn given_stitched_unproven_headers_when_their_primary_is_lost_should_elect_with_
 
             // Replica 2 is now permanently lost and replica 1 reconnects. Both
             // survivors retain their own bodies while the adopted identity decides the tail.
-            {
-                let view = target_view;
-                let (candidate, peer, candidate_journal, peer_journal) =
-                    if lagging.primary_index(view) == lagging.replica() {
-                        (&lagging, &old_primary, &lagging_journal, &original)
-                    } else {
-                        (&old_primary, &lagging, &original, &lagging_journal)
-                    };
-                elect_from_handlers(candidate, peer, candidate_journal, peer_journal, view);
-                assert_eq!(lagging.log_view_claim(), LATER_VIEW);
-                assert_eq!(old_primary.log_view_claim(), OLD_VIEW);
-                assert!(
-                    candidate.pending_view_log().is_some(),
-                    "view {view}: two live survivors cannot decide op {HEAD}; the missing third replica's adopted header conflicts with the other survivor's uncommitted header"
-                );
-                let merged = candidate.pending_view_log().unwrap();
-                assert_eq!(merged.op_head, COMMITTED);
-                assert_eq!(merged.headers[0].checksum, committed.header().checksum);
-                if candidate.replica() == old_primary.replica() {
-                    announce_from_handler(candidate, peer, candidate_journal, peer_journal);
-                    assert!(candidate.is_normal());
-                    assert!(candidate.history_certified());
-                    assert_eq!(candidate.log_view_claim(), view);
-                    assert_eq!(candidate.sequencer().current_sequence(), COMMITTED);
-                    assert_eq!(peer.adopted_view_head(), Some((view, COMMITTED)));
-                    let next = projected_stream(candidate, "after-recovery");
-                    assert_eq!(next.header().op, HEAD);
-                    assert_eq!(next.header().parent, committed.header().checksum);
-                }
-            }
+            elect_survivors(
+                &lagging,
+                &old_primary,
+                &lagging_journal,
+                &original,
+                &committed,
+                target_view,
+            );
         }
+    }
+}
+
+/// The metadata plane of replica `id` after a restart that awaits a state
+/// transfer. Its WAL at `wal_path` holds `history` through `HEAD`, and
+/// recovery took the commit point `watermark` from it.
+fn restarted_metadata(
+    runtime: &Runtime,
+    wal_path: &Path,
+    history: &[PrepareHeader],
+    id: u8,
+    watermark: u64,
+) -> Metadata {
+    let journal = runtime
+        .block_on(Box::pin(PrepareJournal::open(wal_path, 0)))
+        .unwrap();
+    let restarted = replica(id);
+    restarted.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: true,
+    });
+    restarted.sequencer().set_sequence(HEAD);
+    // Recovery takes the commit point from the WAL's embedded watermark.
+    restarted.restore_commit_state(watermark, watermark);
+    let metadata: Metadata = IggyMetadata::new(
+        Some(restarted),
+        Some(journal),
+        None,
+        None,
+        MuxStateMachine::default(),
+        None,
+    );
+    let wal = metadata.journal.as_ref().unwrap().handle();
+    runtime.block_on(Box::pin(async {
+        for op in 1..=HEAD {
+            let header = at(history, op);
+            wal.append(
+                Message::<PrepareHeader>::new(size_of::<PrepareHeader>())
+                    .transmute_header(|_, slot: &mut PrepareHeader| *slot = header),
+            )
+            .await
+            .unwrap();
+        }
+    }));
+    metadata
+}
+
+/// Install an empty checkpoint at `op` on `metadata` through a state transfer
+/// of its consensus `restarted`.
+fn install_checkpoint(runtime: &Runtime, metadata: &Metadata, restarted: &VsrConsensus, op: u64) {
+    let mut checkpoint = MetadataSnapshot::new(op);
+    MuxStateMachine::<variadic!(Users, Streams)>::default()
+        .fill_snapshot(&mut checkpoint)
+        .unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    checkpoint.client_table = Some(table.to_snapshot());
+    let encoded = checkpoint.encode().unwrap();
+    restarted.set_state_transfer_stage(StateTransferStage::Fetching);
+    restarted.set_state_transfer_stage(StateTransferStage::Installing);
+    runtime
+        .block_on(Box::pin(metadata.install_state_transfer(
+            &encoded,
+            Vec::new(),
+            table,
+            op,
+            op,
+        )))
+        .unwrap();
+    restarted.set_state_transfer_stage(StateTransferStage::Idle);
+}
+
+/// `old_primary` commits [`COMMITTED`], `committed`, with the ack of
+/// `next_primary`, which holds it at its head, and announces the commit.
+fn commit_with_next_primary(
+    old_primary: &VsrConsensus,
+    next_primary: &VsrConsensus,
+    committed: &Message<PrepareHeader>,
+) {
+    next_primary.sequencer().set_sequence(COMMITTED);
+    next_primary.set_last_prepare_checksum(committed.header().checksum);
+    next_primary.extend_history_certificate(COMMITTED, committed.header().checksum);
+    for replica in [old_primary, next_primary] {
+        assert!(replica.is_normal());
+        assert!(replica.history_certified());
+        assert!(!replica.view_log_unproven());
+        assert!(!replica.is_transferring());
+        assert_eq!(replica.sequencer().current_sequence(), COMMITTED);
+        let ack: Message<PrepareOkHeader> = committed.clone().project(replica);
+        assert!(matches!(
+            old_primary.handle_prepare_ok(PlaneKind::Metadata, ack.header()),
+            consensus::PrepareOkOutcome::Accepted { quorum_reached, .. }
+                if quorum_reached == (replica.replica() == next_primary.replica())
+        ));
+    }
+    old_primary.advance_commit_max(COMMITTED);
+    assert_eq!(
+        old_primary.pop_committed_prepare().unwrap().header.op,
+        COMMITTED
+    );
+    old_primary.advance_commit_min(COMMITTED);
+    next_primary.handle_commit(&iggy_binary_protocol::CommitEntry::new(
+        METADATA_GROUP,
+        0,
+        OLD_VIEW,
+        COMMITTED,
+        0,
+        iggy_binary_protocol::HeartbeatState::Busy,
+        old_primary.replica(),
+        0,
+    ));
+    next_primary.advance_commit_min(COMMITTED);
+}
+
+/// Replica [`BACKUP`] restarted from `record` over `journal`, which holds the
+/// history through [`COMMON`]. It probes for the current view.
+fn restore_backup(record: &consensus::VsrState, journal: &[PrepareHeader]) -> VsrConsensus {
+    let record = consensus::VsrState::try_from(record.to_bytes().as_slice()).unwrap();
+    let mut recovered = replica(BACKUP);
+    recovered.set_view(record.view);
+    recovered.sequencer().set_sequence(COMMON);
+    recovered.restore_commit_state(COMMON, COMMON);
+    recovered.set_last_prepare_checksum(at(journal, COMMON).checksum);
+    let history = consensus::HistoryRecovery::new(Some(&record), false, |op| {
+        journal
+            .get(usize::try_from(op).unwrap())
+            .map(|header| header.checksum)
+    });
+    recovered.restore_history(
+        history,
+        (COMMON, at(journal, COMMON).checksum),
+        Some(&record),
+    );
+    recovered.restore_adopted_view(record.adopted_view.as_ref());
+    recovered.resume_adopted_view();
+    recovered.init_as_backup();
+    recovered.begin_view_probe();
+    recovered
+}
+
+/// `lagging` and `old_primary` elect a primary of `view` without the lost
+/// replica 2, each from its own journal.
+fn elect_survivors(
+    lagging: &VsrConsensus,
+    old_primary: &VsrConsensus,
+    lagging_journal: &[PrepareHeader],
+    original: &[PrepareHeader],
+    committed: &Message<PrepareHeader>,
+    view: u32,
+) {
+    let (candidate, peer, candidate_journal, peer_journal) =
+        if lagging.primary_index(view) == lagging.replica() {
+            (lagging, old_primary, lagging_journal, original)
+        } else {
+            (old_primary, lagging, original, lagging_journal)
+        };
+    elect_from_handlers(candidate, peer, candidate_journal, peer_journal, view);
+    assert_eq!(lagging.log_view_claim(), LATER_VIEW);
+    assert_eq!(old_primary.log_view_claim(), OLD_VIEW);
+    assert!(
+        candidate.pending_view_log().is_some(),
+        "view {view}: two live survivors cannot decide op {HEAD}; the missing third replica's adopted header conflicts with the other survivor's uncommitted header"
+    );
+    let merged = candidate.pending_view_log().unwrap();
+    assert_eq!(merged.op_head, COMMITTED);
+    assert_eq!(merged.headers[0].checksum, committed.header().checksum);
+    if candidate.replica() == old_primary.replica() {
+        announce_from_handler(candidate, peer, candidate_journal, peer_journal);
+        assert!(candidate.is_normal());
+        assert!(candidate.history_certified());
+        assert_eq!(candidate.log_view_claim(), view);
+        assert_eq!(candidate.sequencer().current_sequence(), COMMITTED);
+        assert_eq!(peer.adopted_view_head(), Some((view, COMMITTED)));
+        let next = projected_stream(candidate, "after-recovery");
+        assert_eq!(next.header().op, HEAD);
+        assert_eq!(next.header().parent, committed.header().checksum);
     }
 }
 

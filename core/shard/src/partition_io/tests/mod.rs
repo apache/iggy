@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
+
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
 use std::io;
@@ -203,7 +212,6 @@ impl HeadlessReplica {
     /// Replica `replica` in [`REPAIR_VIEW`] with `held` journaled. With
     /// `persisted`, its partition WAL lives in that directory and its views go
     /// to that superblock store.
-    #[allow(clippy::future_not_send)]
     async fn journaled(
         replica: u8,
         namespace: IggyNamespace,
@@ -292,7 +300,6 @@ impl HeadlessReplica {
 
     /// One tick sweep and one pass of the IO lane, then one tick of wall time
     /// for the WAL and superblock tasks that the lane spawned.
-    #[allow(clippy::future_not_send)]
     async fn step(&self, scratch: &mut Vec<IggyNamespace>) {
         assert!(self.owner.tick_partitions(scratch).await.is_none());
         self.owner.service_partition_io().await;
@@ -601,7 +608,6 @@ fn repairing_replica(
 
 /// Copies of the first `ops` prepares that the primary of [`REPAIR_VIEW`]
 /// journals, one send each, as a peer serves them.
-#[allow(clippy::future_not_send)]
 async fn primary_prepares(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -612,7 +618,6 @@ async fn primary_prepares(
 
 /// [`primary_prepares`] whose one message per send carries `payload_len`
 /// bytes.
-#[allow(clippy::future_not_send)]
 async fn sized_primary_prepares(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -624,7 +629,6 @@ async fn sized_primary_prepares(
 
 /// The primary of [`REPAIR_VIEW`] after it journaled the first `ops` sends
 /// of `payload_len` bytes each, with a copy of each prepare.
-#[allow(clippy::future_not_send)]
 async fn journaling_primary(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -666,7 +670,6 @@ async fn journaling_primary(
 
 /// Run `rounds` stall rounds, one per sweep, and record after each the
 /// peer of the repair session and of the transfer session.
-#[allow(clippy::future_not_send)]
 async fn stall_rounds(
     owner: &IoTestShard,
     namespace: IggyNamespace,
@@ -686,7 +689,6 @@ async fn stall_rounds(
 
 /// Backs the first segment with files, so flushes and transfer plans read
 /// the bytes they name.
-#[allow(clippy::future_not_send)]
 async fn attach_segment_files(
     partition: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
     directory: &Path,
@@ -782,6 +784,10 @@ fn sized_send_request(
         .unwrap()
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only view-control frames are built here, and any other command fails the test"
+)]
 fn view_control_message(
     namespace: IggyNamespace,
     command: Command,
@@ -836,7 +842,6 @@ struct HeldSuperblock {
     held: RefCell<Option<oneshot::Receiver<()>>>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for HeldSuperblock {
     async fn write(&self, _payload: &[u8]) -> io::Result<()> {
         let held = self.held.borrow_mut().take();

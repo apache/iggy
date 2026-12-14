@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use super::{
     Crash, DurableFile, DurableStorage, FaultMode, OpenMode, SimStorage, StorageOperation,
 };

@@ -88,7 +88,9 @@ pub fn retention_ms_of(expiry: IggyExpiry) -> Option<i64> {
 /// Kafka `retention.bytes`: a cap on each partition, or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetentionBytes {
+    /// No cap: Kafka's `-1`.
     Unlimited,
+    /// At most this many bytes in each partition.
     PerPartition(u64),
 }
 
@@ -296,8 +298,8 @@ impl TopicDefaults {
 /// A Kafka `cleanup.policy`: which of its two values the list names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanupPolicy {
-    pub delete: bool,
-    pub compact: bool,
+    pub(crate) delete: bool,
+    pub(crate) compact: bool,
 }
 
 impl Default for CleanupPolicy {
@@ -335,10 +337,15 @@ impl fmt::Display for CleanupPolicy {
 /// replication factor the server default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KafkaTopicSettings {
+    /// `retention.ms`: how long a message stays.
     pub message_expiry: Option<IggyExpiry>,
+    /// `retention.bytes`: the cap of each partition.
     pub retention_bytes: Option<RetentionBytes>,
+    /// `segment.bytes`: the size of one segment, in bytes.
     pub segment_size: Option<u64>,
+    /// `cleanup.policy`. Iggy stores no policy.
     pub cleanup_policy: CleanupPolicy,
+    /// The replication factor the request names.
     pub replication_factor: Option<u32>,
     /// The durability of the messages: `Persisted` when `flush.messages=1` or `flush.ms=0` asks
     /// for a flush of every write.
@@ -393,7 +400,7 @@ impl KafkaTopicSettings {
             RetentionBytes::PerPartition(bytes) if bytes < segment_size => {
                 Some((bytes, segment_size))
             }
-            _ => None,
+            RetentionBytes::Unlimited | RetentionBytes::PerPartition(_) => None,
         }
     }
 }
@@ -401,14 +408,14 @@ impl KafkaTopicSettings {
 /// A topic's Kafka-visible settings, from one Iggy topic read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopicConfigSnapshot {
-    pub partitions_count: u32,
-    pub message_expiry: IggyExpiry,
+    pub(crate) partitions_count: u32,
+    pub(crate) message_expiry: IggyExpiry,
     /// Whether a client sent the expiry, as opposed to Iggy filling in its default.
     pub message_expiry_explicit: bool,
-    pub max_topic_size: MaxTopicSize,
-    pub max_topic_size_explicit: bool,
-    pub segment_size: u64,
-    pub segment_size_explicit: bool,
+    pub(crate) max_topic_size: MaxTopicSize,
+    pub(crate) max_topic_size_explicit: bool,
+    pub(crate) segment_size: u64,
+    pub(crate) segment_size_explicit: bool,
     /// The replication factor Iggy stored, or `None` for a topic created before Iggy stored one.
     pub replication_factor: Option<u32>,
     /// The durability of the messages.
@@ -493,6 +500,7 @@ pub fn replication_factor_of(options: &ResourceOptions) -> Option<u32> {
 /// A change to one stored setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingChange<T> {
+    /// Store this value.
     Set(T),
     /// Back to the Iggy default, which reads as not set.
     Reset,
@@ -501,8 +509,8 @@ pub enum SettingChange<T> {
 /// What one alter writes to an Iggy topic. A `None` field keeps the stored value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TopicConfigUpdate {
-    pub message_expiry: Option<SettingChange<IggyExpiry>>,
-    pub max_topic_size: Option<SettingChange<MaxTopicSize>>,
+    pub(crate) message_expiry: Option<SettingChange<IggyExpiry>>,
+    pub(crate) max_topic_size: Option<SettingChange<MaxTopicSize>>,
     /// The `cleanup.policy` the alter leaves, when it names one. Iggy stores no policy, so the
     /// fields above already hold all it writes. The handler logs it.
     pub cleanup_policy: Option<CleanupPolicy>,
@@ -528,14 +536,14 @@ impl TopicConfigUpdate {
         match self.message_expiry {
             Some(SettingChange::Set(expiry)) => options.message_expiry = Some(expiry),
             Some(SettingChange::Reset) => {
-                options.reset.insert(OptionKey::MessageExpiry);
+                let _: bool = options.reset.insert(OptionKey::MessageExpiry);
             }
             None => {}
         }
         match self.max_topic_size {
             Some(SettingChange::Set(size)) => options.max_topic_size = Some(size),
             Some(SettingChange::Reset) => {
-                options.reset.insert(OptionKey::MaxTopicSize);
+                let _: bool = options.reset.insert(OptionKey::MaxTopicSize);
             }
             None => {}
         }

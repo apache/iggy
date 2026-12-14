@@ -46,11 +46,6 @@
 //! [`IdentityBracket`]. A pass that finds another claim than the one the
 //! node reads commits nothing and asks shard 0 to check the peer at once.
 
-#![allow(
-    clippy::future_not_send,
-    reason = "every peer store runs on the shard that owns it and never crosses threads"
-)]
-
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,23 +84,37 @@ pub enum PeerIdentity {
     Unverified,
     /// The root belongs to `cluster_uid`, which the first claim that a check
     /// accepted names, and the last check that got an answer read it again.
-    Verified { cluster_uid: u128 },
+    Verified {
+        /// The cluster that owns the root.
+        cluster_uid: u128,
+    },
     /// The root is claimed by `found`, which committed metadata does not
     /// expect of the peer: the peer's shadow streams came from `recorded`,
     /// and no recovery record leads from it to `found`. The node reads
     /// nothing from the peer until a check finds a cluster that it expects.
-    Mismatched { recorded: u128, found: u128 },
+    Mismatched {
+        /// A cluster that committed metadata expects of the peer.
+        recorded: u128,
+        /// The cluster that the identity object names.
+        found: u128,
+    },
     /// An earlier check verified `cluster_uid`, but the last check found no
     /// identity object, got a refusal or did not finish proving the claim it
     /// found, or committed metadata no longer expects `cluster_uid`. The node
     /// reads nothing until a check accepts a claim again.
-    Unconfirmed { cluster_uid: u128 },
+    Unconfirmed {
+        /// The cluster that the earlier check verified.
+        cluster_uid: u128,
+    },
     /// A check found a claim other than `cluster_uid`: another cluster's,
     /// this cluster's own, or, as `None`, bytes that no cluster wrote. The
     /// peer counts as another origin, and the node reads nothing from it
     /// until it restarts.
     Changed {
+        /// The cluster that an earlier check verified.
         cluster_uid: u128,
+        /// The cluster that the identity object names, `None` for bytes
+        /// that no cluster wrote.
         found: Option<u128>,
     },
 }
@@ -120,17 +129,33 @@ pub enum PeerRead {
     /// The object names `cluster_uid`, which recovery records prove the
     /// successor of `of`, a cluster that committed metadata expects of the
     /// peer.
-    Successor { of: u128, cluster_uid: u128 },
+    Successor {
+        /// The expected cluster that the recovery records lead from.
+        of: u128,
+        /// The cluster that the identity object names.
+        cluster_uid: u128,
+    },
     /// The object names `found`, which committed metadata does not expect of
     /// the peer, and no recovery record leads to it from `recorded`, one
     /// that it does.
-    Unknown { recorded: u128, found: u128 },
+    Unknown {
+        /// A cluster that committed metadata expects of the peer.
+        recorded: u128,
+        /// The cluster that the identity object names.
+        found: u128,
+    },
     /// The object names `found`, which committed metadata does not expect of
     /// the peer, and the check stopped following the recovery records under
     /// the root before they proved or refuted it: a read of one got no
     /// answer, as `unreachable`, or the check read as many as one check
     /// reads.
-    Unproven { found: u128, unreachable: bool },
+    Unproven {
+        /// The cluster that the identity object names.
+        found: u128,
+        /// A read of a recovery record got no answer. `false` when the
+        /// check stopped at the most records that one check reads.
+        unreachable: bool,
+    },
     /// The object names this cluster, so the peer's root is this cluster's
     /// own.
     OwnCluster(u128),
@@ -151,6 +176,7 @@ pub enum PeerRead {
 /// answered the last check, and whether committed metadata retired it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerStatus {
+    /// What the identity checks of the peer's store found so far.
     pub identity: PeerIdentity,
     /// The last check got no answer. A verified peer stays verified through
     /// an outage, and the node still reads what the store returns.
@@ -417,12 +443,16 @@ pub async fn read_identity(
 }
 
 impl SharedPeerStatus {
+    /// The status that shard 0 set last.
     #[must_use]
     pub fn get(&self) -> PeerStatus {
         // A status is two plain values that a panic cannot leave half set.
         *self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Replace the status. Shard 0 calls it after each check of the peer,
+    /// and when committed metadata changes the clusters it expects of the
+    /// peer or retires the peer's origin.
     pub fn set(&self, status: PeerStatus) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
@@ -531,7 +561,7 @@ impl<B> PeerStore<B> {
     }
 
     #[must_use]
-    pub fn status(&self) -> PeerStatus {
+    pub(crate) fn status(&self) -> PeerStatus {
         self.status.get()
     }
 
@@ -668,6 +698,7 @@ impl<B> Default for PeerStores<B> {
 }
 
 impl<B> PeerStores<B> {
+    /// The peers of one shard, `peers` in the order of the configuration.
     #[must_use]
     pub const fn new(peers: Vec<PeerStore<B>>) -> Self {
         Self { peers }
@@ -679,15 +710,20 @@ impl<B> PeerStores<B> {
         self.peers.iter().find(|peer| peer.origin == origin)
     }
 
+    /// Every peer, in the order of the configuration.
     pub fn iter(&self) -> impl Iterator<Item = &PeerStore<B>> {
         self.peers.iter()
     }
 
+    /// How many peers the configuration names.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.peers.len()
     }
 
+    /// Whether the configuration names no peer.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.peers.is_empty()
@@ -759,6 +795,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        unused_results,
+        reason = "tests check the resulting state at each step"
+    )]
+
     use std::cell::RefCell;
 
     use futures::FutureExt;

@@ -19,7 +19,8 @@ use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
-    ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US,
+    AdvertisedAddress, ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret,
+    MAX_ADMISSION_TTL_US, ReplicaEndpointError,
 };
 use std::net::IpAddr;
 
@@ -131,6 +132,8 @@ pub enum ClusterAction {
     ///  iggy cluster remove-voter 2 --primary 0
     #[clap(verbatim_doc_comment)]
     RemoveVoter(ClusterRemoveVoterArgs),
+    /// Activate a release behavior level
+    ActivateRelease(ClusterActivateReleaseArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -171,13 +174,24 @@ impl ClusterOperationArgs {
     }
 }
 
+fn admission_host(text: &str) -> Result<String, ReplicaEndpointError> {
+    let host = AdvertisedAddress::replica_host(text)?;
+    // The request fingerprint includes the old CLI's IpAddr spelling, even
+    // for IPv4-mapped IPv6. The server canonicalizes the stored endpoint.
+    Ok(text
+        .parse::<IpAddr>()
+        .map_or_else(|_| host.to_string(), |ip| ip.to_string()))
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
-    /// Replica plane address of the joining node, a literal IP
-    pub(crate) ip: IpAddr,
+    /// Replica plane host of the joining node, a literal IP or DNS name
+    #[clap(value_parser = admission_host)]
+    pub(crate) host: String,
     /// Replica port of the joining node
+    #[clap(value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) replica_port: u16,
     /// TCP client port, 0 when not served
     #[clap(long, default_value_t = 0)]
@@ -303,6 +317,17 @@ pub struct ClusterRemoveVoterArgs {
     pub(crate) request_id: Option<ClusterRequestId>,
 }
 
+/// Arguments for a release activation request.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterActivateReleaseArgs {
+    pub(crate) source_level: u32,
+    pub(crate) target_level: u32,
+    #[clap(long)]
+    pub(crate) expected_revision: u64,
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
 fn node_id(value: &str) -> Result<ClusterNodeId, String> {
     let node = value.parse::<u8>().map_err(|error| error.to_string())?;
     ClusterNodeId::try_from(node).map_err(|_| format!("a node id is below {CLUSTER_NODE_SLOTS}"))
@@ -315,6 +340,8 @@ pub struct ClusterCancelArgs {
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
     pub(crate) request_id: Option<ClusterRequestId>,
+    #[clap(long)]
+    pub(crate) expected_revision: Option<u64>,
 }
 
 #[cfg(test)]
@@ -416,11 +443,32 @@ mod tests {
     }
 
     #[test]
+    fn given_mapped_ipv6_when_retrying_admit_should_keep_the_original_wire_host() {
+        let action = parse(&[
+            "admit",
+            "joiner",
+            "::ffff:a00:9",
+            "8091",
+            "--request-id",
+            REQUEST_ID,
+            "--secret",
+            SECRET,
+            "--expires-at",
+            "1",
+        ])
+        .unwrap();
+        let ClusterAction::Admit(args) = action else {
+            panic!("expected cluster admit");
+        };
+        assert_eq!(args.host, "::ffff:10.0.0.9");
+    }
+
+    #[test]
     fn given_request_id_secret_and_expiry_when_parsing_admit_should_keep_the_retry() {
         let action = parse(&[
             "admit",
             "joiner",
-            "10.0.0.9",
+            "Joiner.Example.org",
             "8091",
             "--request-id",
             REQUEST_ID,
@@ -434,6 +482,7 @@ mod tests {
             panic!("expected cluster admit, got {action:?}");
         };
 
+        assert_eq!(args.host, "joiner.example.org");
         assert_eq!(
             (
                 args.request_id.map(|id| id.to_string()),
@@ -451,7 +500,8 @@ mod tests {
     #[test]
     fn given_invalid_admission_inputs_when_parsing_should_fail_before_login() {
         for args in [
-            vec!["admit", "node", "host", "8091"],
+            vec!["admit", "node", "bad..host", "8091"],
+            vec!["admit", "node", "host", "0"],
             vec!["admit", "node", "127.0.0.1", "8091", "--slot", "32"],
             vec!["operation", "--request-id", "invalid"],
             vec!["cancel", "42", "--request-id", "invalid"],
@@ -566,6 +616,29 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?} must not parse");
         }
+    }
+
+    #[test]
+    fn given_a_release_activation_retry_when_parsing_should_keep_its_request_and_revision() {
+        let action = parse(&[
+            "activate-release",
+            "1",
+            "2",
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "42",
+        ])
+        .expect("activation retry");
+        let ClusterAction::ActivateRelease(args) = action else {
+            panic!("expected release activation, got {action:?}");
+        };
+        assert_eq!(
+            (args.source_level, args.target_level, args.expected_revision),
+            (1, 2, 42)
+        );
+        assert_eq!(args.request_id.expect("request ID").to_string(), REQUEST_ID);
+        assert!(parse(&["activate-release", "1", "2", "--request-id", REQUEST_ID]).is_err());
     }
 
     fn parse(arguments: &[&str]) -> Result<ClusterAction, clap::Error> {

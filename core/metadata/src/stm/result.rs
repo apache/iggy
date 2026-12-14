@@ -400,10 +400,14 @@ result_enum!(ManageClusterResult {
     NodeHoldsCopies = 15045,
     StoreClaimHeld = 15051,
     StoreObjectsHeld = 15052,
+    ActivationLevelMismatch = 15054,
+    ActivationCancellationClosed = 15055,
+    StoreAuthorityUnknown = 15056,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
     Unauthorized = 41,
+    ActivationActive = 15002,
     OperationNotFound = 15003,
     AdmissionRefused = 15007,
 });
@@ -429,6 +433,7 @@ const UNAUTHORIZED_CODE: u32 = 41;
 const LIFECYCLE_BUSY_CODE: u32 = 88;
 /// `IggyError::InvalidCommand`, committed by the lifecycle apply paths.
 const INVALID_COMMAND_CODE: u32 = 3;
+const CLUSTER_OPERATION_ACTIVE_CODE: u32 = 15002;
 
 /// True if the state machine can commit `code` for this op.
 ///
@@ -452,6 +457,7 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
     // so accept its code globally rather than per-op enum.
     if code == UNAUTHORIZED_CODE
         || (code == LIFECYCLE_BUSY_CODE && lifecycle_gated(operation))
+        || (code == CLUSTER_OPERATION_ACTIVE_CODE && super::activation::freezes_catalog(operation))
         || (code == INVALID_COMMAND_CODE && begins_lifecycle(operation))
     {
         return true;
@@ -810,6 +816,9 @@ mod tests {
             ManageClusterResult::NodeHoldsCopies,
             ManageClusterResult::StoreClaimHeld,
             ManageClusterResult::StoreObjectsHeld,
+            ManageClusterResult::ActivationLevelMismatch,
+            ManageClusterResult::ActivationCancellationClosed,
+            ManageClusterResult::StoreAuthorityUnknown,
         ]
         .map(u32::from);
         let manage_errors = [
@@ -841,6 +850,9 @@ mod tests {
             IggyError::ClusterNodeHoldsCopies,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
+            IggyError::ClusterActivationLevelMismatch,
+            IggyError::ClusterActivationCancellationClosed,
+            IggyError::ClusterStoreAuthorityUnknown,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
         let bind = [

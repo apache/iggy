@@ -232,6 +232,32 @@ TEST_F(E2E_Client, GetConnectionInfoOverHttpReportsTheApiUrl) {
     EXPECT_EQ(info.ServerAddress(), "http://127.0.0.1:3000/");
 }
 
+TEST_F(E2E_Client, BuilderWithServerAddressAndAutoLoginSignsInAtEveryConnect) {
+    RecordProperty("description",
+                   "A client built with a server address and an automatic login is signed in after Connect, and "
+                   "again after Disconnect and Connect.");
+    constexpr std::uint32_t root_user_id = 0;
+    auto client =
+        iggy::IggyBlockingClient::Builder().WithServerAddress("127.0.0.1:8090").WithAutoLogin("iggy", "iggy").Build();
+
+    ASSERT_NO_THROW(client.Connect());
+    EXPECT_EQ(client.GetMe().UserId(), root_user_id);
+
+    ASSERT_NO_THROW(client.Disconnect());
+    ASSERT_NO_THROW(client.Connect());
+    EXPECT_EQ(client.GetMe().UserId(), root_user_id);
+}
+
+TEST_F(E2E_Client, BuilderDialsTheServerAddressThatItWasGiven) {
+    RecordProperty("description",
+                   "A client built with the address of a port where nothing listens fails to connect, so the builder "
+                   "does not fall back to the default endpoint of the test server.");
+    auto client =
+        iggy::IggyBlockingClient::Builder().WithServerAddress("127.0.0.1:1").WithReconnectionMaxRetries(0).Build();
+
+    EXPECT_THROW(client.Connect(), iggy::IggyException);
+}
+
 TEST_F(E2E_Client, ReadsAfterLogoutReportUnauthenticatedCode) {
     RecordProperty("description", "Reports unauthenticated (40) with its code and kind on reads after logout.");
     auto client = GetLoggedInHighLevelClient();
@@ -3220,10 +3246,17 @@ TEST_F(LowLevelE2E_Client, SendBinaryRequestLoginUserCodeThrows) {
     RecordProperty("description",
                    "Rejects the login-user session-control code client-side before it reaches the server.");
     constexpr std::uint32_t login_user_command_code = 38;
+    constexpr std::uint32_t invalid_command_code    = 3;
     iggy::ffi::Client *client                       = GetLoggedInClient();
 
     rust::Vec<std::uint8_t> empty_payload;
-    ASSERT_THROW(client->send_binary_request(login_user_command_code, empty_payload, error_info), std::exception);
+    try {
+        client->send_binary_request(login_user_command_code, empty_payload, error_info);
+        FAIL() << "The login-user code must be rejected";
+    } catch (const std::exception &error) {
+        EXPECT_NE(std::string(error.what()).find("Invalid command"), std::string::npos);
+    }
+    EXPECT_EQ(error_info.code, invalid_command_code);
 }
 
 TEST_F(LowLevelE2E_Client, SendBinaryRequestUnknownCommandCodeThrows) {
@@ -3292,9 +3325,13 @@ TEST_F(LowLevelE2E_Client, SendBinaryRequestToReplicaReplicatedCommandThrows) {
     iggy::ffi::Client *client                          = GetLoggedInClient();
 
     rust::Vec<std::uint8_t> empty_payload;
-    ASSERT_THROW(client->send_binary_request_to_replica(create_stream_command_code, empty_payload, server_replica_id,
-                                                        error_info),
-                 std::exception);
+    try {
+        client->send_binary_request_to_replica(create_stream_command_code, empty_payload, server_replica_id,
+                                               error_info);
+        FAIL() << "A replicated command sent to a replica must be rejected";
+    } catch (const std::exception &error) {
+        EXPECT_NE(std::string(error.what()).find("Invalid command"), std::string::npos);
+    }
     EXPECT_EQ(error_info.code, invalid_command_code);
 }
 
@@ -3471,4 +3508,52 @@ TEST_F(E2E_Client, CreatePersonalAccessTokenWithBoundedDurationExpirySucceeds) {
 
     std::this_thread::sleep_for(std::chrono::seconds(5));
     // TODO: get personal access token and check it has expired since GetPersonalAccessToken will be added later
+}
+
+TEST_F(E2E_Client, ClusterMutationsWithStaleRevisionsLeaveMembershipUnchanged) {
+    auto client         = GetLoggedInHighLevelClient();
+    const auto before   = client.GetClusterMembersPage();
+    const auto identity = client.GetClusterIdentity();
+    ASSERT_TRUE(identity.cluster_uid);
+    EXPECT_EQ(identity.name, client.GetClusterMetadata().name);
+    ASSERT_FALSE(before.members.items.empty());
+    constexpr auto stale = std::numeric_limits<std::uint64_t>::max();
+    ASSERT_LT(before.revision, stale);
+    constexpr std::uint32_t revision_changed    = 15000;
+    constexpr std::uint32_t operation_not_found = 15003;
+    constexpr std::uint32_t feature_unavailable = 5;
+    const auto requires_cluster =
+        client.GetClusterMetadata().nodes.size() == 1 ? feature_unavailable : revision_changed;
+    const auto refused = [](std::uint32_t code, auto call) {
+        try {
+            call();
+            FAIL() << "The server accepted a stale or unknown operation";
+        } catch (const iggy::IggyException &error) {
+            EXPECT_EQ(error.Code(), code) << error.what();
+        }
+    };
+    const auto id       = iggy::GenerateClusterRequestId;
+    const auto verifier = iggy::DeriveJoinGrantVerifier(before.cluster_id, iggy::GenerateJoinGrantSecret());
+    const iggy::ClusterNodeEndpoint endpoint{"spare", "127.0.0.1", 26002, 0, 0, 0, 26001};
+    refused(operation_not_found, [&] { client.GetClusterOperation(iggy::ClusterOperationSelector::Operation(stale)); });
+    refused(operation_not_found, [&] { client.GetClusterOperation(iggy::ClusterOperationSelector::Request(id())); });
+    refused(requires_cluster,
+            [&] { client.AdmitClusterNode({id(), stale, 31, endpoint, "rack-z", verifier, 1ULL << 63}); });
+    refused(revision_changed, [&] { client.CancelClusterOperation({id(), stale, stale}); });
+    refused(revision_changed, [&] { client.MoveClusterPartition({id(), stale, 3, 4, 5, {31, 1, 2}, 31}); });
+    refused(revision_changed, [&] { client.EvacuateClusterNode({id(), stale, 31}); });
+    refused(revision_changed, [&] { client.RedistributeClusterNodes({id(), stale, {3, 31}}); });
+    refused(revision_changed, [&] { client.ReplaceClusterNode({id(), stale, 1, 31}); });
+    refused(revision_changed, [&] { client.MaintainClusterNode({id(), stale, 31}); });
+    refused(revision_changed, [&] { client.PromoteMetadataVoters({id(), stale, {31, 4}, 31}); });
+    refused(revision_changed, [&] { client.RemoveMetadataVoter({id(), stale, 31, 1}); });
+    refused(requires_cluster, [&] { client.ActivateRelease({id(), stale, 1, 2}); });
+    const auto after = client.GetClusterMembersPage();
+    EXPECT_EQ(before.cluster_id, after.cluster_id);
+    EXPECT_EQ(before.revision, after.revision);
+    EXPECT_EQ(before.active_operation, after.active_operation);
+    ASSERT_EQ(before.members.items.size(), after.members.items.size());
+    for (std::size_t index = 0; index < before.members.items.size(); ++index) {
+        EXPECT_EQ(before.members.items[index].node_id, after.members.items[index].node_id);
+    }
 }

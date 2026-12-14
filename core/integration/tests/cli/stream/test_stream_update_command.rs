@@ -34,7 +34,12 @@ struct TestStreamUpdateCmd {
 }
 
 impl TestStreamUpdateCmd {
-    fn new(stream_id: u32, name: String, new_name: String, using_identifier: TestStreamId) -> Self {
+    const fn new(
+        stream_id: u32,
+        name: String,
+        new_name: String,
+        using_identifier: TestStreamId,
+    ) -> Self {
         Self {
             stream_id,
             stream_name: name,
@@ -133,13 +138,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "update", "--help"],
-            format!(
-                r#"Update stream name or options for given stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "update", "--help"],
+        format!(
+            r#"Update stream name or options for given stream ID
 
 Stream ID can be specified as a stream name or ID
 Only the settings passed change, every other setting keeps its value.
@@ -174,21 +178,19 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "update", "-h"],
-            format!(
-                r#"Update stream name or options for given stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "update", "-h"],
+        format!(
+            r"Update stream name or options for given stream ID
 
 {USAGE_PREFIX} stream update [OPTIONS] <STREAM_ID>
 
@@ -200,8 +202,7 @@ Options:
       --set <KEY=VALUE>  Updatable stream option as key=value, repeatable
   -r, --reset <RESET>    Setting to return to its default, repeatable
   -h, --help             Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

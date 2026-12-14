@@ -19,6 +19,16 @@
 //!
 //! Records go in through the Iggy SDK, mapped by `to_iggy`, and come back as a response that
 //! `kafka_protocol`'s client-side decoder reads, the way a consumer would.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -624,6 +634,93 @@ async fn held_waits(http_address: &str, token: &str) -> Option<u64> {
         .filter(|line| line.starts_with("deferred_poll_pending"))
         .map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
         .sum()
+}
+
+/// A Fetch that a record wait wakes serves the records that the wait read, so the records that end
+/// the wait cost Iggy no poll of the Fetch. The gateway probes each minute, and each round writes
+/// only once the record wait of the round is in flight, so the first read finds no record and only
+/// the record wait ends the wait.
+#[tokio::test]
+#[serial]
+async fn given_a_record_wait_that_native_writes_end_when_fetching_should_serve_its_records_with_no_poll()
+ {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = gateway_on(relay.config(&server), 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    for round in 0..WAKE_ROUNDS {
+        let offset = round * 2;
+        let start = (0, u64::try_from(offset).expect("a round offset"));
+        let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
+        let polls = relay.polls();
+        let (response, ()) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+            tokio::time::timeout(PROMPT, async {
+                while !bridge
+                    .record_waits_in_flight()
+                    .iter()
+                    .any(|wait| wait.contains(&start))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the record wait of this round is in flight");
+            store(&server, 0, &[keyed(b"first"), keyed(b"second")]).await;
+        });
+        assert_eq!(
+            offsets(only(&response)),
+            vec![offset, offset + 1],
+            "round {round}"
+        );
+        assert_eq!(relay.polls(), polls, "round {round} polled Iggy");
+    }
+}
+
+/// A Produce through this gateway to a partition that a record wait covers neither probes nor polls
+/// for the waiting Fetch: the wait reads the records of the write and hands them over. The gateway
+/// probes each minute, and each round writes only once the record wait of the round is in flight.
+#[tokio::test]
+#[serial]
+async fn given_a_write_through_the_gateway_that_a_record_wait_covers_when_fetching_should_neither_probe_nor_poll()
+ {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = gateway_on(relay.config(&server), 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    for offset in 0..WAKE_ROUNDS {
+        let start = (0, u64::try_from(offset).expect("a round offset"));
+        let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
+        let (response, asked) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+            tokio::time::timeout(PROMPT, async {
+                while !bridge
+                    .record_waits_in_flight()
+                    .iter()
+                    .any(|wait| wait.contains(&start))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the record wait of this round is in flight");
+            let asked = (relay.polls(), relay.topic_reads());
+            produce(&state, &[keyed(b"through")]).await;
+            asked
+        });
+        assert_eq!(offsets(only(&response)), vec![offset], "round {offset}");
+        assert_eq!(
+            (relay.polls(), relay.topic_reads()),
+            asked,
+            "round {offset} asked Iggy for the records"
+        );
+    }
 }
 
 /// A short record after large ones: the average size of the probe puts it above `min_bytes`,

@@ -494,7 +494,7 @@ async fn given_deferred_poll_when_messages_arrive_should_fill_count_and_keep_con
         )
         .await
         .unwrap();
-    assert!(empty.messages.is_empty());
+    assert_eq!(empty.messages, [] as [IggyMessage; 0]);
     let immediate = client
         .poll_messages(
             &stream,
@@ -840,12 +840,13 @@ async fn given_group_fetch_when_every_partition_is_idle_should_resolve_next_afte
     let elapsed = started.elapsed();
     assert_eq!(sections.len(), PARTITIONS as usize);
     for (partition, section) in sections.iter().enumerate() {
-        assert_eq!(section.partition_id, partition as u32);
+        assert_eq!(section.partition_id, u32::try_from(partition).unwrap());
         assert_eq!(section.next_offset, 0);
-        assert!(section.decode().unwrap().messages.is_empty());
+        assert_eq!(section.decode().unwrap().messages, [] as [IggyMessage; 0]);
     }
     assert!(
-        elapsed >= MAX_WAIT - EARLY_TOLERANCE && elapsed < MAX_WAIT + LATE_TOLERANCE,
+        elapsed >= MAX_WAIT.checked_sub(EARLY_TOLERANCE).unwrap()
+            && elapsed < MAX_WAIT + LATE_TOLERANCE,
         "an empty fetch returned after {elapsed:?}, expected about {MAX_WAIT:?}"
     );
 }
@@ -1279,7 +1280,7 @@ async fn given_deferred_poll_when_wait_exceeds_heartbeat_window_should_keep_sess
         .await
         .unwrap();
     assert_eq!(result.partition_id, 0);
-    assert!(result.messages.is_empty());
+    assert_eq!(result.messages, [] as [IggyMessage; 0]);
     assert!(started.elapsed() >= Duration::from_secs(9));
     client.ping().await.unwrap();
     assert_eq!(
@@ -1385,11 +1386,13 @@ async fn given_byte_limit_when_batch_is_larger_should_return_prefix_without_skip
         )
         .await
         .unwrap();
-    let max_bytes =
-        (iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE
+    let max_bytes = u32::try_from(
+        iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE
             + iggy_binary_protocol::batch::BATCH_HEADER_SIZE
             + iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE
-            + PAYLOAD.len()) as u32;
+            + PAYLOAD.len(),
+    )
+    .unwrap();
     let options = PollOptions {
         count: 3,
         min_count: 3,
@@ -1776,21 +1779,23 @@ async fn given_seeded_fetches_when_replies_are_lost_or_cancelled_should_preserve
                     .iter()
                     .map(|&partition| {
                         let (offset, context) = positions[partition as usize];
-                        let strategy = match context {
-                            Some(context) => PollingStrategy::continuation(
-                                partition,
-                                PollingKind::Offset,
-                                offset,
-                                context,
-                            ),
-                            None => PollingStrategy::offset(offset),
-                        };
+                        let strategy = context.map_or_else(
+                            || PollingStrategy::offset(offset),
+                            |context| {
+                                PollingStrategy::continuation(
+                                    partition,
+                                    PollingKind::Offset,
+                                    offset,
+                                    context,
+                                )
+                            },
+                        );
                         (partition, strategy)
                     })
                     .collect();
                 let rotation = rng.random_range(0..targets.len());
                 targets.rotate_left(rotation);
-                let count = rng.random_range(1..=MAX_BATCH as u32);
+                let count = rng.random_range(1..=u32::try_from(MAX_BATCH).unwrap());
                 let fetch_options = PollOptions { count, ..options };
                 let mut sections =
                     fetch_sections(&client, &stream, &topic, &targets, &consumer, fetch_options)

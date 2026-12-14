@@ -52,6 +52,11 @@ pub enum ConsumerGroupAction {
     Delete(ConsumerGroupDeleteArgs),
     /// Get details of a single consumer group with given ID for given stream ID and topic ID
     ///
+    /// Shows each partition, its member, current and stored offsets, and lag.
+    /// Lag is the current offset minus the stored offset, with a minimum of zero.
+    /// Without a stored offset (-), lag is the partition's reported message count.
+    /// Partition statistics can be stale.
+    ///
     /// Stream ID can be specified as a stream name or ID
     /// Topic ID can be specified as a topic name or ID
     /// Consumer group ID can be specified as a consumer group name or ID

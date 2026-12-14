@@ -127,10 +127,17 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// `GetConsumerGroups` and `GetUsers`, answers each of them with one page, and
 /// adds `GetPartitions` (404).
 /// Version 0.12.4 adds epoch-aware routes and placement operation status.
+/// Version 0.12.5 adds release activation operation status.
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
+pub const IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL;
+
+/// First client protocol that can represent placement operation status.
+pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
+
+/// First client protocol that can represent release activation status.
+pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
@@ -220,7 +227,35 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// snapshot and a recovery plan embed carries the cluster and the view of
 /// the primary that wrote it after its publication time, which an earlier
 /// build cannot decode.
-pub const REPLICA_WIRE_REVISION: u32 = 13;
+/// Revision 14 adds activation transition kinds 25 through 28, replica command 37 for authenticated readiness, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 26 and activated partitions use checkpoint format 10. Revisions 13 and 14 refuse links in both directions.
+///
+/// Revision 15 adds DNS endpoints to join requests, answers and voter records.
+/// Reconfigured voters also carry released slots. Revision 14 cannot read them.
+/// It rejects DNS hosts when applying an `AdmitNode` prepare or restoring
+/// an admission from a format 26 metadata snapshot.
+/// Applying an admission stores a canonical IP or lowercase hostname in `ip`.
+///
+/// Revision 16 adds transition kind 29 for a source release that checks the bound admission before the static disk at epoch zero. Kind 4 keeps the original disk lookup on replay. The primary excludes conflicting promotions and departures at admission and defers settlement while the leaving node is being promoted.
+///
+/// Revision 17 records the initial segment count in `CreateTopicWithAssignments`
+/// so journal replay reproduces the original reply. Older entries omit the count
+/// and replay with zero. Older builds reject the new section as an empty member list.
+pub const REPLICA_WIRE_REVISION: u32 = 17;
+
+/// The highest mutually supported client version with epoch routing when available.
+#[must_use]
+pub const fn server_protocol(maximum: u32) -> u32 {
+    let version = if maximum < IGGY_PROTOCOL_VERSION {
+        maximum
+    } else {
+        IGGY_PROTOCOL_VERSION
+    };
+    if version < PLACEMENT_STATUS_PROTOCOL {
+        IGGY_PROTOCOL_VERSION_MIN
+    } else {
+        version | ROUTES_BY_EPOCH
+    }
+}
 
 /// Oldest protocol version this build accepts at login.
 ///
@@ -397,7 +432,8 @@ mod tests {
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 2)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 5)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 6)));
     }
 
     #[test]

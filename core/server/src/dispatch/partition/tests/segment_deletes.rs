@@ -392,6 +392,7 @@ fn create_topic_prepare() -> Message<PrepareHeader> {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     )

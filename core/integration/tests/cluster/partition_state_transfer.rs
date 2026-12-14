@@ -44,7 +44,7 @@ use tokio::time::sleep;
 
 const STREAM_NAME: &str = "partition-transfer-stream";
 const TOPIC_NAME: &str = "partition-transfer-topic";
-/// Partition ids are 0-based (CreateTopic assigns them from 0).
+/// Partition ids are 0-based (`CreateTopic` assigns them from 0).
 const PARTITION_ID: u32 = 0;
 /// Enough batches to push the evicted ring (capacity 64) well past the
 /// window a rejoiner could repair from op 1.
@@ -90,7 +90,7 @@ pub(super) const FULLY_SERVED_MARKER: &str = "partition state transfer fully ser
 const ABANDON_MARKER: &str =
     "partition state transfer stalled past its retry budget; abandoning with a backed-off re-arm";
 /// The second route off a dead transfer peer. A replica parked in
-/// `AwaitingTarget` re-arms the moment it adopts a StartView, and with the
+/// `AwaitingTarget` re-arms the moment it adopts a `StartView`, and with the
 /// stock config that beats the stall budget every time: the budget needs six
 /// rounds of `repair_retry_interval` (~6s) while `commit_busy_heartbeat_timeout` elects
 /// the new primary in 5s. Both routes prove the same thing - the replica did
@@ -1246,8 +1246,7 @@ async fn poll_count(client: &IggyClient, count: u32) -> Result<u32, IggyError> {
             },
         )
         .await?;
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(polled.messages.len() as u32)
+    Ok(u32::try_from(polled.messages.len()).expect("polled message count fits in u32"))
 }
 
 /// Polls node `node`'s installed segment files until every payload in

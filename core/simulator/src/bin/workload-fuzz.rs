@@ -55,6 +55,11 @@
 //! failed. Only `101` is a bug. A campaign that cannot tell `3` from `101` reports
 //! its own thin seeds as failures, which is what splitting them apart is for.
 
+#![expect(
+    clippy::expect_used,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use clap::{Parser, ValueEnum};
 use iggy_common::IggyByteSize;
 use server_common::sharding::IggyNamespace;
@@ -97,7 +102,11 @@ fn vacuous(reason: std::fmt::Arguments<'_>) -> ! {
 
 #[derive(Parser)]
 #[command(about = "Deterministic workload fuzzer for the Iggy simulator")]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent `--flag` of the command line, which clap maps one to \
+              one"
+)]
 struct Args {
     /// Omitted draws a random seed (logged for replay).
     #[arg(long)]
@@ -609,7 +618,6 @@ fn exit_on_unusable_configuration(args: &Args, network: &PacketSimulatorOptions)
 /// design, and the individual comments say why each one is not a warning. The
 /// vacuity floors are the exception: they end the run at [`EXIT_VACUOUS`], since a
 /// run that compared nothing has disproved nothing either.
-#[allow(clippy::too_many_lines)]
 fn run_quiesce_phase(
     args: &Args,
     sim: &mut Simulator,
@@ -700,6 +708,42 @@ fn run_quiesce_phase(
         ));
     }
     let live = usize::from(replicas) - sim.crashed.len();
+    require_ops_compared(args, &convergence, live, seed);
+    require_data_records(args, workload, &convergence, live);
+    if sim.is_shell()
+        && workload.options.weights.draws_fixture_groups()
+        && convergence.owners_compared < args.min_owners_compared
+    {
+        vacuous(format_args!(
+            "--min-owners-compared {}: the run joined fixture groups, but the owner oracle \
+             compared only {} settled owner(s) (seed={seed:#x})",
+            args.min_owners_compared, convergence.owners_compared,
+        ));
+    }
+    require_group_lifecycle(workload, invariants, &convergence, lifecycle);
+    if sim.is_shell()
+        && matches!(args.plane, Plane::Lifecycle | Plane::Consumer)
+        && workload.owner_fence_refusals() == 0
+    {
+        vacuous(format_args!(
+            "consumer/lifecycle --shell requires an owner-fence refusal, but observed none \
+             (stale_owner_stores={}, seed={seed:#x})",
+            workload.stale_owner_stores(),
+        ));
+    }
+    // Again after the drain: the drain both answers outstanding requests and
+    // issues its own resends, so the pre-drain numbers are not the final ones.
+    print_coverage(workload);
+}
+
+/// End the run as vacuous when fewer ops than the floors ask for were witnessed by
+/// more than one live replica, in both planes together or in the metadata plane.
+fn require_ops_compared(
+    args: &Args,
+    convergence: &oracle::ConvergenceReport,
+    live: usize,
+    seed: u64,
+) {
     // Either plane satisfies it: a partition-plane run commits almost no metadata,
     // so the metadata count alone called every such run vacuous.
     let compared = convergence.ops_compared + convergence.partition_ops_compared;
@@ -727,31 +771,6 @@ fn run_quiesce_phase(
             convergence.ops_compared,
         ));
     }
-    require_data_records(args, workload, &convergence, live);
-    if sim.is_shell()
-        && workload.options.weights.draws_fixture_groups()
-        && convergence.owners_compared < args.min_owners_compared
-    {
-        vacuous(format_args!(
-            "--min-owners-compared {}: the run joined fixture groups, but the owner oracle \
-             compared only {} settled owner(s) (seed={seed:#x})",
-            args.min_owners_compared, convergence.owners_compared,
-        ));
-    }
-    require_group_lifecycle(workload, invariants, &convergence, lifecycle);
-    if sim.is_shell()
-        && matches!(args.plane, Plane::Lifecycle | Plane::Consumer)
-        && workload.owner_fence_refusals() == 0
-    {
-        vacuous(format_args!(
-            "consumer/lifecycle --shell requires an owner-fence refusal, but observed none \
-             (stale_owner_stores={}, seed={seed:#x})",
-            workload.stale_owner_stores(),
-        ));
-    }
-    // Again after the drain: the drain both answers outstanding requests and
-    // issues its own resends, so the pre-drain numbers are not the final ones.
-    print_coverage(workload);
 }
 
 /// Exit 3 when a run that committed a send, with two replicas live, compared the

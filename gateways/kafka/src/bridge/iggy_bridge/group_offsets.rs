@@ -104,7 +104,7 @@ impl OffsetCalls {
     }
 
     #[must_use]
-    pub const fn deadline(&self) -> Instant {
+    pub(crate) const fn deadline(&self) -> Instant {
         self.deadline
     }
 
@@ -280,7 +280,7 @@ impl IggyBridge {
             .await)
     }
 
-    /// The Iggy groups that hold the offsets of each Kafka group of `groups`, on every Kafka
+    /// The Iggy groups that hold the offsets of each Kafka group of `group_ids`, on every Kafka
     /// topic, and the topics whose groups the bridge user may not list.
     ///
     /// Lists the topics, then the Iggy groups of each topic, on the scan client, so the listing
@@ -292,17 +292,17 @@ impl IggyBridge {
     /// [`BridgeError::Iggy`] when a listing fails.
     pub async fn list_offset_groups(
         &self,
-        groups: &[&str],
+        group_ids: &[&str],
     ) -> Result<OffsetGroupListing, BridgeError> {
         let client = self.scan_client.connected(&self.config).await?;
         let listing = self.kafka_topic_listing_on(&client).await?;
         let mut unlisted = listing.unreadable;
-        let requested: HashSet<&str> = groups.iter().copied().collect();
+        let requested: HashSet<&str> = group_ids.iter().copied().collect();
         let mut found: HashMap<String, Vec<ListedOn>> = HashMap::new();
         let mut kafka_topics = HashMap::new();
         let mut listings = pin!(self.kafka_groups_by_topic(&client, &listing.topics));
-        while let Some((topic, listed)) = listings.next().await {
-            let (target, groups) = match listed {
+        while let Some((topic, topic_listing)) = listings.next().await {
+            let (target, groups) = match topic_listing {
                 Ok(listed) => listed,
                 Err(error) if topic_deleted(&error) => continue,
                 Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
@@ -320,7 +320,8 @@ impl IggyBridge {
                 }
             }
             if self.serves_consumer_offsets() {
-                kafka_topics.insert(target, (topic.kafka_topic.clone(), topic.partitions_count));
+                let _: Option<(String, u32)> = kafka_topics
+                    .insert(target, (topic.kafka_topic.clone(), topic.partitions_count));
             }
         }
         Ok(OffsetGroupListing {
@@ -359,7 +360,7 @@ impl IggyBridge {
         calls: &OffsetCalls,
     ) -> Vec<Result<bool, BridgeError>> {
         let deletions = self.deletions(groups, listing);
-        let deleted = join_all(deletions.iter().map(|deletion| async move {
+        let deletion_results = join_all(deletions.iter().map(|deletion| async move {
             let group = groups[deletion.at];
             let deleted = self
                 .delete_offset_group_on(group, &deletion.topic, deletion.id, calls)
@@ -375,7 +376,7 @@ impl IggyBridge {
         .await;
         let mut results: Vec<Result<bool, BridgeError>> =
             groups.iter().map(|_| Ok(false)).collect();
-        for (deletion, deleted) in deletions.iter().zip(deleted) {
+        for (deletion, deleted) in deletions.iter().zip(deletion_results) {
             let result = &mut results[deletion.at];
             match deleted {
                 Ok(found) => {
@@ -509,7 +510,7 @@ impl IggyBridge {
         let mut groups = BTreeSet::new();
         let mut listings = pin!(self.kafka_groups_by_topic(&client, &topics));
         loop {
-            let (topic, listed) = match timeout_at(deadline, listings.next()).await {
+            let (topic, topic_listing) = match timeout_at(deadline, listings.next()).await {
                 Ok(Some(listing)) => listing,
                 Ok(None) => {
                     return Ok(Scanned {
@@ -529,7 +530,7 @@ impl IggyBridge {
                     });
                 }
             };
-            match listed {
+            match topic_listing {
                 Ok((_, found)) => groups.extend(found.into_iter().map(|listed| listed.group)),
                 Err(error)
                     if topic_deleted(&error)
@@ -654,7 +655,9 @@ impl IggyBridge {
                 if matches!(gone, Ok(true)) {
                     deleted.record(&group);
                 }
-                let _ = answer.send(gone);
+                // The caller stops waiting at the deadline of `calls`, and then no one reads the
+                // answer.
+                let _: Option<()> = answer.send(gone).ok();
             },
         )
         .await
@@ -681,7 +684,9 @@ impl IggyBridge {
                 }
                 _ => None,
             };
-            let _ = answer.send(written);
+            // The caller stops waiting at the deadline of `calls`, and then no one reads the
+            // answer.
+            let _: Option<()> = answer.send(written).ok();
             if let Some(operation) = in_doubt {
                 let proved = replayed(&client, operation).await;
                 debug!(
@@ -725,7 +730,7 @@ impl IggyBridge {
         };
         let (write, kept) = (write(Arc::clone(&client)), calls.kept.clone());
         let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             // `write` and `then` go before `kept`, with what they hold. A deletion that waits for
             // `kept` must find the topics that a commit stored to (`Storing`).
             {
@@ -739,7 +744,7 @@ impl IggyBridge {
                 then(client, written, sender).await;
             }
             drop(kept);
-        });
+        }));
         timeout_at(calls.deadline, receiver)
             .await
             .ok()
@@ -1291,6 +1296,13 @@ async fn create_offset_group(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};

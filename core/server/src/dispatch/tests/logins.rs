@@ -18,7 +18,6 @@
 use super::*;
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_verified_login_when_register_commits_after_user_deletion_should_refuse_id_reuse() {
     const CLIENT: u128 = 10;
     const TRANSPORT: u128 = 20;

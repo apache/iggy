@@ -36,7 +36,6 @@ use std::collections::{BTreeMap, HashMap};
 use server_common::sharding::IggyNamespace;
 
 use crate::workload::effect::{ApplyResult, Effect};
-use crate::workload::ids::IdPermutation;
 
 /// Name of the consumer group a shell run keeps on every fixture topic. Outside
 /// the `wl-` prefix, so the entity oracle leaves it out.
@@ -47,10 +46,10 @@ pub const FIXTURE_GROUP_NAME: &str = "sim-fixture-group";
 pub const FIXTURE_GROUP_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy)]
-pub struct CapturedOwner {
-    pub namespace: IggyNamespace,
-    pub owner: ConsumerGroupOwner,
-    pub context: PartitionContext,
+pub(crate) struct CapturedOwner {
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) owner: ConsumerGroupOwner,
+    pub(crate) context: PartitionContext,
 }
 
 struct ObservedOwner {
@@ -61,8 +60,13 @@ struct ObservedOwner {
 /// The half of a fixture replacement one request performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
+    /// Delete the fixture topic.
     Delete,
-    Create { partitions_count: u32 },
+    /// Create the fixture topic again.
+    Create {
+        /// Partitions of the new topic.
+        partitions_count: u32,
+    },
 }
 
 /// A sampled join of a fixture group.
@@ -84,7 +88,10 @@ pub struct GroupJoin {
 pub enum ToggleFate {
     /// The request reached its goal at metadata op `op`: the topic is gone or
     /// present, the client is a member, or the group exists.
-    Reached { op: u64 },
+    Reached {
+        /// The metadata op that reached the goal.
+        op: u64,
+    },
     /// The request did not take effect.
     Refused,
     /// The request may have taken effect.
@@ -214,13 +221,19 @@ impl FixtureTopic {
             }
             FixtureState::Deleted => Some((FixtureState::Creating { probe: false }, create)),
             FixtureState::CreateUnknown => Some((FixtureState::Creating { probe: true }, create)),
-            _ => None,
+            FixtureState::Live
+            | FixtureState::Deleting { .. }
+            | FixtureState::Creating { .. }
+            | FixtureState::Settling { .. } => None,
         }
     }
 }
 
+/// The workload's prediction of the server's entities: what each applied
+/// commit leaves behind. Sampling draws request inputs from it, and the
+/// oracles compare the server with it.
 pub struct Shadow {
-    pub namespaces_live: IndexSet<IggyNamespace>,
+    pub(crate) namespaces_live: IndexSet<IggyNamespace>,
 
     /// Live streams by name. `CreateStream` inserts; `DeleteStream` removes.
     ///
@@ -234,9 +247,9 @@ pub struct Shadow {
     /// (the server rejects an over-count delete with a committed
     /// `InvalidPartitionsCount`, so the count must be known at sample time).
     pub topic_partitions: HashMap<(String, String), u32>,
-    pub user_names: IndexSet<String>,
-    pub pat_names: IndexSet<String>,
-    pub consumer_group_names: IndexSet<(String, String, String)>,
+    pub(crate) user_names: IndexSet<String>,
+    pub(crate) pat_names: IndexSet<String>,
+    pub(crate) consumer_group_names: IndexSet<(String, String, String)>,
 
     /// Per-user current password. `AddUser` seeds `pw-{user}`,
     /// `PasswordChanged` rotates, `RenameUser` re-keys, `RemoveUser`
@@ -244,12 +257,9 @@ pub struct Shadow {
     /// across rotations.
     pub passwords: HashMap<String, String>,
 
-    pub sends_committed: HashMap<IggyNamespace, u64>,
-    pub consumer_offsets: HashMap<(IggyNamespace, u8, u32), u64>,
+    pub(crate) sends_committed: HashMap<IggyNamespace, u64>,
+    pub(crate) consumer_offsets: HashMap<(IggyNamespace, u8, u32), u64>,
 
-    /// Id permutation for fabricated-id paths (`Outcome::ResourceNotFound`).
-    /// Currently unused.
-    pub id_permutation: IdPermutation,
     next_index: u64,
 
     fixtures: Vec<FixtureTopic>,
@@ -269,7 +279,7 @@ impl Shadow {
     /// # Panics
     /// If a fixture partition id does not fit `u32`.
     #[must_use]
-    pub fn new(namespaces: Vec<IggyNamespace>, id_permutation: IdPermutation) -> Self {
+    pub fn new(namespaces: Vec<IggyNamespace>) -> Self {
         let input_len = namespaces.len();
         let namespaces_live: IndexSet<IggyNamespace> = namespaces.into_iter().collect();
         // IndexSet::collect silently dedups; catch typo'd fixtures.
@@ -315,7 +325,6 @@ impl Shadow {
             passwords: HashMap::new(),
             sends_committed: HashMap::new(),
             consumer_offsets: HashMap::new(),
-            id_permutation,
             next_index: 1,
             fixtures,
             fixture_deletes_open: true,
@@ -462,7 +471,11 @@ impl Shadow {
                 self.namespaces_live.extend(namespaces);
                 self.fixtures[index].replacements.created += 1;
             }
-            _ => {}
+            FixtureState::Deleting { .. }
+            | FixtureState::DeleteUnknown
+            | FixtureState::Deleted
+            | FixtureState::Creating { .. }
+            | FixtureState::CreateUnknown => {}
         }
     }
 
@@ -656,7 +669,7 @@ impl Shadow {
         self.namespaces_live.get_index(i).copied()
     }
 
-    pub fn pick_stream_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
+    pub(crate) fn pick_stream_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
         let n = self.stream_names.len();
         if n == 0 {
             return None;
@@ -665,7 +678,10 @@ impl Shadow {
         self.stream_names.get_index(i).cloned()
     }
 
-    pub fn pick_topic_pair(&self, prng: &mut Xoshiro256PlusPlus) -> Option<(String, String)> {
+    pub(crate) fn pick_topic_pair(
+        &self,
+        prng: &mut Xoshiro256PlusPlus,
+    ) -> Option<(String, String)> {
         let n = self.topic_names.len();
         if n == 0 {
             return None;
@@ -674,7 +690,7 @@ impl Shadow {
         self.topic_names.get_index(i).cloned()
     }
 
-    pub fn pick_user_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
+    pub(crate) fn pick_user_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
         let n = self.user_names.len();
         if n == 0 {
             return None;
@@ -683,7 +699,7 @@ impl Shadow {
         self.user_names.get_index(i).cloned()
     }
 
-    pub fn pick_pat_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
+    pub(crate) fn pick_pat_name(&self, prng: &mut Xoshiro256PlusPlus) -> Option<String> {
         let n = self.pat_names.len();
         if n == 0 {
             return None;
@@ -692,7 +708,7 @@ impl Shadow {
         self.pat_names.get_index(i).cloned()
     }
 
-    pub fn pick_consumer_group_triple(
+    pub(crate) fn pick_consumer_group_triple(
         &self,
         prng: &mut Xoshiro256PlusPlus,
     ) -> Option<(String, String, String)> {
@@ -704,8 +720,7 @@ impl Shadow {
         self.consumer_group_names.get_index(i).cloned()
     }
 
-    /// Fresh monotonically increasing stream name. Uses the raw counter;
-    /// will route through `id_permutation` once `ResourceNotFound` is wired.
+    /// Fresh monotonically increasing stream name. Uses the raw counter.
     pub fn fresh_stream_name(&mut self) -> String {
         self.fresh_name("stream")
     }
@@ -726,8 +741,8 @@ impl Shadow {
         self.fresh_name(prefix)
     }
 
-    /// Apply a predicted effect. Returns [`SimCommand`](crate::workload::effect::SimCommand)s for the driver
-    /// plus an `applied` flag gating `auditor.note_committed`.
+    /// Apply a predicted effect. Returns an `applied` flag gating
+    /// `auditor.note_committed`.
     ///
     /// `applied = false` when a precondition no longer holds (parent
     /// gone, `Rename*` `old` gone). Reachable under multi-client
@@ -740,8 +755,7 @@ impl Shadow {
     /// preserved). The outer rename target does `shift_remove(old)` +
     /// `insert(new)`, moving the entry to the tail; same op sequence
     /// replays to the same tail.
-    pub fn apply(&mut self, e: Effect) -> ApplyResult {
-        let sim_commands = Vec::new();
+    pub(crate) fn apply(&mut self, e: Effect) -> ApplyResult {
         let applied = match e {
             Effect::None => true,
             Effect::AddStream { name } => self.stream_names.insert(name),
@@ -826,10 +840,7 @@ impl Shadow {
                 }
             }
         };
-        ApplyResult {
-            sim_commands,
-            applied,
-        }
+        ApplyResult { applied }
     }
 
     fn remove_stream(&mut self, name: &str) -> bool {
@@ -965,12 +976,13 @@ impl Shadow {
     }
 
     #[must_use]
-    pub fn sends_committed(&self, ns: IggyNamespace) -> u64 {
+    pub(crate) fn sends_committed(&self, ns: IggyNamespace) -> u64 {
         self.sends_committed.get(&ns).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn consumer_offset(
+    pub(crate) fn consumer_offset(
         &self,
         ns: IggyNamespace,
         consumer_kind: u8,

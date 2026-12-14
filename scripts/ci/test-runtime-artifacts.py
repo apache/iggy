@@ -34,6 +34,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
+NO_QUORUM_START = "./.github/actions/utils/server-start-no-quorum"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 SETUP_RUST = "./.github/actions/utils/setup-rust"
 CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
@@ -469,12 +470,42 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
+        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+
+    def test_scaling_compatibility_inputs_select_the_check(self):
+        for path in (
+            "scripts/ci/scaling-compat.sh",
+            "core/integration/tests/server/geo_grow_partitions_fs.rs",
+            "core/integration/tests/server/mod.rs",
+            "core/integration/tests/server/raw_tcp.rs",
+            "core/sdk/src/session_owner.rs",
+            "core/object_store/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                plan = json.loads(self.select([path])["rust_plan"])
+                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")
 
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
+
+    def test_helm_task_count_includes_validation_and_smoke(self):
+        result, _ = self.detect(["helm/charts/iggy/values.yaml"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(", 2 tasks to run", result.stdout)
+
+    def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
+        for extra in ([], ["core/server/src/main.rs"]):
+            with self.subTest(extra=extra):
+                outputs = self.select(["helm/charts/iggy/values.yaml", *extra])
+                self.assertEqual(outputs["runtime"], "true" if extra else "false")
+                (smoke,) = json.loads(outputs["helm_smoke_matrix"])["include"]
+                self.assertEqual(smoke, {"component": "helm", "task": "smoke", "prebuilt": bool(extra)})
+                other = self.tasks(outputs["other_matrix"])
+                self.assertIn(("helm", "validate"), other)
+                self.assertNotIn(("helm", "smoke"), other)
 
     def test_stack_middle_layer_runs_rust_lint_only(self):
         files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
@@ -548,10 +579,15 @@ class RuntimeConsumers(unittest.TestCase):
         self.assertLess(runtime, corpus)
 
     def test_every_server_start_follows_a_runtime_download(self):
+        # server-start-no-quorum starts the binary that its caller downloads.
+        wrapper = Path(NO_QUORUM_START.removeprefix("./"), "action.yml")
         for path, steps in step_lists():
+            if path == wrapper:
+                continue
             uses = [step.get("uses") for step in steps]
-            if SERVER_START in uses:
-                self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path)
+            start = next((index for index, use in enumerate(uses) if use in (SERVER_START, NO_QUORUM_START)), None)
+            if start is not None:
+                self.assertIn(DOWNLOAD_RUNTIME, uses[:start], path)
 
     def test_every_rust_cache_restore_precedes_the_runtime_binaries(self):
         # A partial hit of the Rust cache deletes the files in target/debug,
@@ -938,10 +974,10 @@ else:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
         script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
         cases = [
-            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
-            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
-            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
-            (["rust"], ["rust-bdd"], ["rust"]),
+            (["rust", "node"], [], ["rust", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "node-e2e"]),
+            (["rust"], ["rust"], ["kafka"]),
+            (["rust"], ["node"], ["rust"]),
             (["node", "java"], ["node", "node-e2e", "java"], []),
         ]
         for gates, uploaded, expected in cases:
@@ -991,12 +1027,12 @@ else:
         report = self.root / "codecov.json"
         report.write_text("coverage")
         bundle = self.root / "bundle"
-        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust", "1", "true",
                      f"{report},{self.root / 'missing.lcov'}", env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing.lcov is missing", result.stdout)
         self.assertEqual((bundle / "manifest").read_text(),
-                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+                         f"flag=rust\ntree={self.tree}\nparts=1\ncomplete=false\n")
         self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
 
     def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):

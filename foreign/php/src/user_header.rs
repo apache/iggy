@@ -90,7 +90,7 @@ impl UserHeader {
 
 /// The user headers of a message to send. A key that comes twice is refused, because the message
 /// would keep only one of its values.
-pub(crate) fn header_map(headers: &[&UserHeader]) -> PhpResult<BTreeMap<HeaderKey, HeaderValue>> {
+pub fn header_map(headers: &[&UserHeader]) -> PhpResult<BTreeMap<HeaderKey, HeaderValue>> {
     let mut map = BTreeMap::new();
     for header in headers {
         let replaced = map.insert(header.key.clone(), header.value.clone());
@@ -106,7 +106,7 @@ pub(crate) fn header_map(headers: &[&UserHeader]) -> PhpResult<BTreeMap<HeaderKe
 }
 
 /// The user headers of a message, an empty list when it has none.
-pub(crate) fn user_headers(message: &RustMessage) -> PhpResult<Vec<UserHeader>> {
+pub fn user_headers(message: &RustMessage) -> PhpResult<Vec<UserHeader>> {
     let headers = message.user_headers_map().map_err(to_php_exception)?;
     Ok(headers
         .unwrap_or_default()
@@ -175,7 +175,7 @@ fn encode<T: HeaderFieldMarker>(
     })
 }
 
-fn accepted(kind: HeaderKind) -> &'static str {
+const fn accepted(kind: HeaderKind) -> &'static str {
     match kind {
         HeaderKind::Raw => "a string",
         HeaderKind::String => "a UTF-8 string",
@@ -199,6 +199,10 @@ fn integer<T: TryFrom<i64>>(value: &Zval) -> Option<T> {
     value.long().and_then(|number| T::try_from(number).ok())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "round directly to the precision of the requested wire type"
+)]
 fn float64(value: &Zval) -> Option<f64> {
     value
         .double()
@@ -209,6 +213,11 @@ fn float64(value: &Zval) -> Option<f64> {
 ///
 /// An int converts in one rounding, because a rounding to `f64` first can move it onto the
 /// midpoint of two 32-bit floats and the second rounding then picks the other one.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "round directly to the precision of the requested wire type"
+)]
 fn float32(value: &Zval) -> Option<f32> {
     if let Some(number) = value.long() {
         return Some(number as f32);
@@ -268,6 +277,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "the fixture distinguishes single rounding from double rounding"
+    )]
     fn given_an_int_just_above_a_midpoint_when_building_a_float32_should_round_it_once() {
         // 2^60 + 2^36 + 1 lies just above the midpoint of 2^60 and 2^60 + 2^37. As an f64 it is
         // the midpoint itself, which rounds to the even 2^60.

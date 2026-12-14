@@ -265,10 +265,18 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error if the frontier cannot be read.
     pub async fn has_published_frontier(directory: &Path) -> io::Result<bool> {
+        Ok(Self::published_head(directory).await?.is_some())
+    }
+
+    /// The published WAL head before recovery, or `None` if no frontier verifies.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head(directory: &Path) -> io::Result<Option<u64>> {
         let (frontier, slots) =
             Self::open_frontier(&DiskStorage, &directory.join(FRONTIER_FILE_NAME)).await?;
         let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
-        Ok(state.is_some())
+        Ok(state.map(|state| state.head))
     }
 
     /// The segment tail in whichever slot of `frontier`, the bytes of a
@@ -281,6 +289,17 @@ impl PartitionPrepareJournal {
         state?
             .segment_storage
             .map(|segments| segments.tail.position)
+    }
+
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
     }
 
     /// The data file under `directory` that the same slot names, and the
@@ -775,8 +794,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map_or(self.state.length, |(_, entry)| entry.position);
         self.file.read_ahead(0..kept);
         let dropped_segments = self
-            .written_segment_references(from_op)
-            .map(|(_, reference)| reference.start_offset)
+            .entries
+            .range(from_op..)
+            .filter_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| reference.start_offset)
+                    .or(entry.next_offset)
+            })
             .collect();
         self.rewrite(
             self.state.checkpoint,
@@ -1731,7 +1756,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        if kind != INLINE_RECORD && kind != SEGMENT_RECORD {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -1747,6 +1772,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("partition WAL prepare identity mismatch"));
         }
         let reference = if kind == SEGMENT_RECORD {
+            // The surviving frontier can predate the first reference in the tail.
+            if position < self.state.length && !self.state.segment_references {
+                return Err(invalid(
+                    "partition WAL frontier forbids segment references in the published prefix",
+                ));
+            }
             if frame_length != REFERENCED_PREPARE_BYTES {
                 return Err(invalid("invalid segment reference record size"));
             }

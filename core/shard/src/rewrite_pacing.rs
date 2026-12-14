@@ -148,7 +148,7 @@ pub type RewriteKey = (IggyNamespace, u64);
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct BacklogCount {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the walk.
     pub walk: u64,
     /// The bytes, `None` when the walk could not read the log.
@@ -159,21 +159,23 @@ pub struct BacklogCount {
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct FinishedPlan {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the plan.
     pub id: u64,
-    pub outcome: Result<PlannedSegment, RewriteError>,
+    pub(crate) outcome: Result<PlannedSegment, RewriteError>,
 }
 
 /// What a rewrite pass over a partition ended as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteResult {
-    /// It stored a segment of this many bytes, of the `cap` a segment holds
-    /// at most. `reached_commit` is false for a segment that ended before
-    /// the commit point its rewrite started at.
+    /// It stored a segment.
     Stored {
+        /// The size of the stored segment, in bytes.
         bytes: u64,
+        /// The most bytes a segment holds.
         cap: u64,
+        /// False for a segment that ended before the commit point its
+        /// rewrite started at.
         reached_commit: bool,
     },
     /// Nothing was there to rewrite, or this replica is not the primary.
@@ -530,7 +532,7 @@ impl RewritePacing {
 
     /// Drop `key`: its partition is gone, or the shard cannot rewrite now.
     pub fn forget(&mut self, key: &RewriteKey) {
-        self.partitions.remove(key);
+        let _: Option<Pace> = self.partitions.remove(key);
     }
 
     /// The most messages one partition here committed that no long-term

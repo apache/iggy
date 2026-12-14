@@ -471,7 +471,6 @@ async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit
 
 /// [`placing_owner`] with an uploader and a rewrite that never ends, so a
 /// whole batch its partition commits stays unpublished.
-#[allow(clippy::future_not_send)]
 async fn unpublished_owner(directory: &Path) -> IoTestShard {
     let owner = Box::pin(placing_owner(directory)).await;
     give_publisher(&owner);
@@ -482,7 +481,6 @@ async fn unpublished_owner(directory: &Path) -> IoTestShard {
 
 /// Commit a whole batch to the partition [`namespace`] and have it place
 /// again, so its placed sends wait for that batch to be published.
-#[allow(clippy::future_not_send)]
 async fn place_behind_an_unpublished_whole_batch(owner: &IoTestShard) {
     switch(owner, false);
     until(owner, |owner| takes_whole_sends(owner, namespace())).await;

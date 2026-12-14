@@ -197,11 +197,16 @@ pub enum ManifestError {
 }
 
 impl PartitionManifest {
+    /// Size of the encoded manifest including its checksum.
+    #[must_use]
+    pub const fn encoded_size(&self) -> usize {
+        HEADER_LEN + self.segments.len() * SEGMENT_LEN + CHECKSUM_LEN
+    }
+
     /// The manifest's bytes, in the layout of the module docs.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(HEADER_LEN + self.segments.len() * SEGMENT_LEN + CHECKSUM_LEN);
+        let mut bytes = Vec::with_capacity(self.encoded_size());
         let flags = if self.floor.is_some() { HAS_FLOOR } else { 0 }
             | if self.trim_point.is_some() {
                 HAS_TRIM_POINT

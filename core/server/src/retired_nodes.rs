@@ -25,7 +25,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const RETIRED_NODES_FILE: &str = "retired.nodes";
+const RETIRED_NODES_FILE: &str = "retired.nodes";
 const RETIRED_NODES_TEMPORARY_FILE: &str = "retired.nodes.tmp";
 /// "RTND".
 const MAGIC: u32 = 0x5254_4E44;
@@ -42,21 +42,32 @@ const STATIC_LEN: usize = HEAD_LEN + CHECKSUM_LEN;
 const IDENTITY_LEN: usize = 1 + 16;
 const MAX_IDENTITIES: usize = u8::MAX as usize;
 
+/// Why the voters that this node retired as lost cannot be read, checked or
+/// written.
 #[derive(Debug, Error)]
 pub enum RetiredNodesError {
+    /// The record would list more retired disks than its one-byte count holds.
     #[error("the retired voter record cannot hold more than {MAX_IDENTITIES} disk identities")]
     TooManyIdentities,
+    /// Opening, reading or publishing `retired.nodes` failed.
     #[error("cannot read or write the retired voters at {path}: {source}")]
     Io {
+        /// The `retired.nodes` file.
         path: PathBuf,
+        /// What the operating system reported.
         #[source]
         source: std::io::Error,
     },
+    /// `retired.nodes` has a length out of range, or does not decode or
+    /// verify.
     #[error(
         "the retired voters at {path} do not verify. Boot is refused, as this node could \
          accept a voter whose old disk it retired. Restore the file from a backup of this node"
     )]
-    Corrupt { path: PathBuf },
+    Corrupt {
+        /// The `retired.nodes` file.
+        path: PathBuf,
+    },
 }
 
 /// The voters this node retired as lost.
@@ -66,24 +77,26 @@ pub enum RetiredNodesError {
 /// retired disk refuses its slot only while the cluster still names that disk
 /// there, and no restart lifts it: only another disk taking the slot does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RetiredVoters {
+pub(crate) struct RetiredVoters {
     static_fences: u32,
     disks: Vec<RetiredDisk>,
 }
 
 /// A disk this node retired as lost, at the slot it held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RetiredDisk {
+pub(crate) struct RetiredDisk {
     pub slot: u8,
     pub incarnation: StorageIncarnation,
 }
 
 impl RetiredVoters {
+    #[cfg(test)]
     #[must_use]
     pub const fn static_fences(&self) -> u32 {
         self.static_fences
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn disks(&self) -> &[RetiredDisk] {
         &self.disks
@@ -211,7 +224,7 @@ impl RetiredVoters {
 /// The disk the cluster names at each slot, empty while the static roster
 /// holds the metadata votes: there no disk is bound to a slot.
 #[must_use]
-pub fn disk_occupants(cluster: &ClusterState) -> Vec<(u8, StorageIncarnation)> {
+pub(crate) fn disk_occupants(cluster: &ClusterState) -> Vec<(u8, StorageIncarnation)> {
     let Some(configuration) = cluster.metadata_configuration() else {
         return Vec::new();
     };
@@ -243,7 +256,7 @@ pub fn disk_occupants(cluster: &ClusterState) -> Vec<(u8, StorageIncarnation)> {
 ///
 /// # Errors
 /// A present file that does not verify refuses boot.
-pub async fn load(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
+pub(crate) async fn load(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
     let path = directory.join(RETIRED_NODES_FILE);
     let io_error = |source| RetiredNodesError::Io {
         path: path.clone(),
@@ -275,7 +288,7 @@ pub async fn load(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> 
 ///
 /// # Errors
 /// A present file that does not verify, or an I/O error reading it.
-pub fn load_blocking(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
+pub(crate) fn load_blocking(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
     let path = directory.join(RETIRED_NODES_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => RetiredVoters::decode(&bytes).ok_or(RetiredNodesError::Corrupt { path }),
@@ -289,7 +302,10 @@ pub fn load_blocking(directory: &Path) -> Result<RetiredVoters, RetiredNodesErro
 ///
 /// # Errors
 /// An I/O error while publishing the file. The previous file then stands.
-pub async fn record(directory: &Path, retired: &RetiredVoters) -> Result<(), RetiredNodesError> {
+pub(crate) async fn record(
+    directory: &Path,
+    retired: &RetiredVoters,
+) -> Result<(), RetiredNodesError> {
     publish_file(
         directory,
         RETIRED_NODES_FILE,

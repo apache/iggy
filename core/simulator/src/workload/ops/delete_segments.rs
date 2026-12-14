@@ -36,21 +36,21 @@ use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::Shadow;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub topic: String,
-    pub partition_id: u32,
-    pub segments_count: u32,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) topic: String,
+    pub(crate) partition_id: u32,
+    pub(crate) segments_count: u32,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Success,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Success];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Success];
 
-pub const fn sample(
+pub(crate) const fn sample(
     _shadow: &mut Shadow,
     _outcome: Outcome,
     _prng: &mut Xoshiro256PlusPlus,
@@ -61,7 +61,7 @@ pub const fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.delete_segments(
         &input.stream,
         &input.topic,
@@ -71,12 +71,12 @@ pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequest
 }
 
 #[must_use]
-pub const fn classify_reply(_code: u32) -> Outcome {
+pub(crate) const fn classify_reply(_code: u32) -> Outcome {
     Outcome::Success
 }
 
 #[must_use]
-pub const fn predicted_effect(_input: &Input, outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Success => Effect::None,
     }

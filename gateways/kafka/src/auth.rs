@@ -130,7 +130,8 @@ impl FailedLoginThrottle {
 
     /// Forgets `peer` once it has proven a credential.
     pub fn record_success(&self, peer: IpAddr) {
-        self.peers
+        let _: Option<Strikes> = self
+            .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&throttle_key(peer));
@@ -160,7 +161,7 @@ impl FailedLoginThrottle {
         let delay = THROTTLE_BASE_DELAY
             .saturating_mul(1 << doublings)
             .min(THROTTLE_MAX_DELAY);
-        peers.insert(
+        let _: Option<Strikes> = peers.insert(
             peer,
             Strikes {
                 rejections,
@@ -210,10 +211,12 @@ pub enum AuthError {
 /// permission changed mid-connection is invisible until the client reconnects.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedPrincipal {
+    /// The name the client authenticated as, or [`Self::ANONYMOUS`].
     pub username: String,
     /// The Iggy user, as the change log names it. `None` for `ANONYMOUS`, and when the read of
     /// the user failed.
     pub user: Option<UserKey>,
+    /// The user's global Iggy permissions, projected onto Kafka.
     pub permissions: PrincipalPermissions,
     /// The topics that the principal's stream and topic grants let it read. Each commit checks
     /// them.
@@ -267,6 +270,7 @@ impl AuthenticatedPrincipal {
 /// time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UserKey {
+    /// The id that Iggy gave the user.
     pub user_id: u32,
     /// In microseconds.
     pub created_at: u64,
@@ -355,6 +359,8 @@ impl IggyAuthenticator {
         "IGGY_KAFKA_IGGY_TLS_CA_FILE",
     ];
 
+    /// An authenticator that checks each login at the Iggy server at `address` (`host:port`), over
+    /// plain TCP and with no other node to fall back to.
     #[must_use]
     pub fn new(address: String) -> Self {
         Self {
@@ -386,11 +392,12 @@ impl IggyAuthenticator {
     }
 
     #[must_use]
-    pub fn with_tls(mut self, tls: IggyTls) -> Self {
+    pub(crate) fn with_tls(mut self, tls: IggyTls) -> Self {
         self.tls = tls;
         self
     }
 
+    /// Whether the logins reach Iggy over TLS.
     #[must_use]
     pub const fn is_tls_enabled(&self) -> bool {
         self.tls.enabled
@@ -654,8 +661,9 @@ async fn fetch_permissions(
 /// projected onto Kafka, and the topics that stream and topic grants let it read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grants {
+    /// The global permissions of the user, projected onto Kafka.
     pub permissions: PrincipalPermissions,
-    pub topic_reads: Arc<TopicReads>,
+    pub(crate) topic_reads: Arc<TopicReads>,
 }
 
 impl Grants {
@@ -690,17 +698,17 @@ impl TopicReads {
     #[must_use]
     pub fn of(permissions: &Permissions) -> Self {
         let mut reads = Self::default();
-        for (&stream, granted) in permissions.streams.iter().flatten() {
-            if granted.manage_stream
-                || granted.read_stream
-                || granted.manage_topics
-                || granted.read_topics
+        for (&stream, stream_grant) in permissions.streams.iter().flatten() {
+            if stream_grant.manage_stream
+                || stream_grant.read_stream
+                || stream_grant.manage_topics
+                || stream_grant.read_topics
             {
-                reads.streams.insert(stream);
+                let _: bool = reads.streams.insert(stream);
             }
-            for (&topic, granted) in granted.topics.iter().flatten() {
+            for (&topic, granted) in stream_grant.topics.iter().flatten() {
                 if granted.manage_topic || granted.read_topic {
-                    reads.topics.insert((stream, topic));
+                    let _: bool = reads.topics.insert((stream, topic));
                 }
             }
         }
@@ -752,6 +760,11 @@ pub(crate) const fn principal_permissions(permissions: &Permissions) -> Principa
 /// Everything unrecognised is treated as unavailable rather than rejected. A gateway that reports
 /// an unfamiliar server-side failure as a bad password sends the user to change a password that
 /// was never the problem, and it hides a real outage behind what looks like user error.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and every one that is \
+              not a credential rejection means the check could not run"
+)]
 fn classify(error: &IggyError) -> AuthError {
     match error {
         IggyError::InvalidCredentials
@@ -782,6 +795,13 @@ mod tests {
 
     /// Leaves every variable [`IggyAuthenticator::from_env`] reads unset, so one case's value
     /// cannot decide another's result.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn clear_authenticator_env() {
         for key in IggyAuthenticator::KNOWN_ENV_VARS {
             // SAFETY: every test that calls this is `#[serial]`, which is what makes an env
@@ -980,6 +1000,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_a_mistyped_tls_switch_when_read_should_refuse_to_start() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.
@@ -997,6 +1023,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_tls_material_without_the_switch_when_read_should_refuse_to_start() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.
@@ -1014,6 +1046,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_a_complete_tls_configuration_when_read_should_carry_it_through() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.

@@ -89,6 +89,7 @@ where
             pending_history_transition: Cell::new(None),
             history_transition: None,
             state_machines: StateMachines::default(),
+            expected_release_floor: None,
             segment_chain: None,
             remote_segments: None,
             read_policy: crate::remote_segments::ReadPolicy::default(),

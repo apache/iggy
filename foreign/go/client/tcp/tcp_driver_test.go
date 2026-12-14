@@ -923,6 +923,27 @@ func TestDriverPureReadDeadlineReportsUnknownWithoutRetainingAnOperation(t *test
 	require.Empty(t, client.operations.lanes)
 }
 
+func TestSnapshotDeadlineEndsTheCallWithoutReplay(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, time.Minute} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := newPipeClient(t)
+				server := serve(peer, func(int, request) []byte { return nil })
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+
+				start := time.Now()
+				_, err := client.Snapshot(ctx, iggcon.SnapshotCompressionStored,
+					[]iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeTest})
+
+				require.ErrorIs(t, err, ierror.ErrTransientNotCommitted)
+				require.Equal(t, min(timeout, responseReadTimeout), time.Since(start))
+				require.Equal(t, 1, requestCount(server.recorded(), command.GetSnapshotFileCode))
+			})
+		})
+	}
+}
+
 func TestDriverAfterSilentMetadataReplicaDiscoversThroughAnotherLink(t *testing.T) {
 	const oldAddress = "127.0.0.1:19001"
 	const newAddress = "127.0.0.1:19002"
@@ -934,7 +955,7 @@ func TestDriverAfterSilentMetadataReplicaDiscoversThroughAnotherLink(t *testing.
 	newPeer, connection := net.Pipe()
 	defer func() { _ = newPeer.Close() }()
 	newLink := newTCPLink(connection, newAddress)
-	newLink.markBound(client.sessionFence)
+	newLink.bindProtocol(client.sessionFence, vsr.ProtocolVersionMin)
 	client.links.slots[1] = &replicaSlot{endpoint: newAddress, link: newLink, cancel: func() {}}
 	client.links.rosterOrder = []uint8{0, 1}
 	oldServer := serve(oldPeer, func(_ int, _ request) []byte { return nil })
@@ -1003,7 +1024,7 @@ func TestDetachedLinkPreservesRetainedMutation(t *testing.T) {
 func TestDriverEndsACallWith40WhenItsSessionChangesDuringABind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer := newPipeClient(t)
-		client.links.bootstrap.markBound(0)
+		client.links.bootstrap.bindProtocol(0, vsr.ProtocolVersionMin)
 		var binds atomic.Uint32
 		serve(peer, func(_ int, read request) []byte {
 			if read.code() != uint32(command.BindSessionCode) {

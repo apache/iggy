@@ -325,3 +325,50 @@ async fn given_a_malformed_route_reply_when_looking_up_should_fail_without_a_fra
     assert_eq!(result.unwrap_err(), IggyError::InvalidFormat);
     assert!(f.sends().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_new_primary_not_yet_ready_when_it_confirms_the_same_epoch_should_replay_the_original_send()
+ {
+    let fixture = Fixture::new().await;
+    let target = PartitionEpochRouteResponse {
+        configuration_epoch: 1,
+        metadata_op: 21,
+        ..MOVED
+    };
+    *fixture.cluster.route.lock().unwrap() = Some(target);
+    fixture.cluster.script(
+        &endpoint(target.primary_replica),
+        SEND_MESSAGES_CODE,
+        [Answer::Refuse(IggyError::NotPrimary)],
+    );
+    let confirmed = PartitionEpochRouteResponse {
+        metadata_op: 23,
+        ..target
+    };
+    fixture.cluster.script(
+        &endpoint(target.primary_replica),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [
+            Answer::Refuse(IggyError::TransientNotAccepted),
+            route_body(confirmed),
+        ],
+    );
+    fixture.send_messages().await.unwrap();
+    let sends = fixture.sends();
+    assert_eq!(endpoints(&sends), [endpoint(2), endpoint(2)]);
+    assert_eq!(
+        bytemuck::bytes_of(&sends[0].header),
+        bytemuck::bytes_of(&sends[1].header)
+    );
+    assert_eq!(sends[0].body, sends[1].body);
+    assert_eq!(
+        endpoints(&fixture.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
+        [
+            endpoint(0),
+            endpoint(2),
+            endpoint(0),
+            endpoint(1),
+            endpoint(2)
+        ]
+    );
+}

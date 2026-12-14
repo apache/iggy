@@ -764,13 +764,15 @@ impl PartitionStateMachine for LongTermLog {
     /// registrations as theirs do, and the first and the last offset of
     /// each expired object. A snapshot of the segments alone, without the
     /// counts, is another format, and [`Self::restore`] refuses it.
+    fn snapshot_size(&self) -> usize {
+        3 * SNAPSHOT_COUNT_SIZE
+            + self.segments.len() * SEGMENT_PAYLOAD_SIZE
+            + self.registered.len() * REGISTRATION_PAYLOAD_SIZE
+            + self.expired.len() * EXPIRED_SNAPSHOT_SIZE
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
-        out.reserve(
-            3 * SNAPSHOT_COUNT_SIZE
-                + self.segments.len() * SEGMENT_PAYLOAD_SIZE
-                + self.registered.len() * REGISTRATION_PAYLOAD_SIZE
-                + self.expired.len() * EXPIRED_SNAPSHOT_SIZE,
-        );
+        out.reserve(self.snapshot_size());
         put_count(out, self.segments.len());
         for segment in &self.segments {
             let start = out.len();

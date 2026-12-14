@@ -20,6 +20,17 @@
 //! `create_topics_real_bridge_tests.rs` for why requests/responses are hand-built here rather
 //! than through `kafka_protocol`'s own `Encodable`/`Decodable` (this crate builds
 //! `broker`-feature-only: request `Decodable` and response `Encodable`, not the reverse).
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

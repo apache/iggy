@@ -17,9 +17,9 @@
 
 //! Opens a link to one endpoint over the transport of the client.
 
-use super::Link;
 use super::mux::MuxLink;
 use super::quic::QuicLink;
+use super::{Link, tls_crypto_provider};
 use crate::tcp::tcp_tls_verifier::NoServerVerification;
 use iggy_common::{
     IggyError, QuicClientConfig, TcpClientConfig, TransportProtocol, WebSocketClientConfig,
@@ -287,12 +287,14 @@ fn tls_client_config(
     validate_certificate: bool,
     ca_file: Option<&str>,
 ) -> Result<rustls::ClientConfig, IggyError> {
-    // An error means that a provider is installed already, and that one serves too.
-    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .ok();
+    let builder = rustls::ClientConfig::builder_with_provider(tls_crypto_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            error!("Failed to configure TLS protocol versions: {error}");
+            IggyError::InvalidConfiguration
+        })?;
     if !validate_certificate {
-        return Ok(rustls::ClientConfig::builder()
+        return Ok(builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoServerVerification))
             .with_no_client_auth());
@@ -318,9 +320,7 @@ fn tls_client_config(
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 /// The host part of `endpoint`, for the SNI of a TLS handshake.

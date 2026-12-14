@@ -135,11 +135,12 @@ impl PollCompletionLane {
     /// Admit a poll before it reserves a slot. A poll of local data needs no
     /// permit. A cold one gets `Err` when cold polls already hold their share
     /// of the lane: the caller refuses the poll, which its client retries.
-    pub(crate) fn admit(&self, cold: bool) -> Result<Option<ColdPollPermit>, ColdPollsFull> {
-        if !cold {
+    pub(crate) fn admit(&self, is_cold: bool) -> Result<Option<ColdPollPermit>, ColdPollsFull> {
+        if !is_cold {
             return Ok(None);
         }
-        self.state
+        let _: usize = self
+            .state
             .cold
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cold| {
                 (cold < self.state.cold_capacity).then_some(cold + 1)
@@ -154,7 +155,8 @@ impl PollCompletionLane {
         if self.state.closed.load(Ordering::Relaxed) || self.sender.is_disconnected() {
             return Err(frame_drop_reason::DISCONNECTED);
         }
-        self.state
+        let _: usize = self
+            .state
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                 (reserved < self.state.capacity).then_some(reserved + 1)
@@ -166,7 +168,6 @@ impl PollCompletionLane {
     }
 
     /// Dequeueing frees capacity before owner validation can await replication.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn recv(&self) -> Result<Box<PollCompleted>, RecvError> {
         self.receiver
             .recv()
@@ -229,7 +230,7 @@ impl PollCompletionSender {
             );
             return;
         }
-        let completion = QueuedCompletion {
+        let queued = QueuedCompletion {
             result: Box::new(PollCompleted {
                 namespace: self.namespace,
                 result,
@@ -239,7 +240,7 @@ impl PollCompletionSender {
             }),
             slot: self.slot,
         };
-        if let Err(error) = self.inbox.try_send(completion) {
+        if let Err(error) = self.inbox.try_send(queued) {
             let reason = classify_try_send_err(&error);
             let completion = match error {
                 TrySendError::Full(completion) => {
@@ -279,9 +280,13 @@ pub(super) fn reject(
     reason: &'static str,
 ) {
     metrics.record(frame_drop_variant::PARTITION_POLL_COMPLETION, reason);
-    let _ = reply.try_send(PartitionReadReply::Rejected(
-        IggyError::TransientNotAccepted,
-    ));
+    // The only reply on this channel of one slot: an error means that the
+    // requester stopped waiting.
+    let _: Option<()> = reply
+        .try_send(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted,
+        ))
+        .ok();
 }
 
 fn reject_target(target: &PollTarget, metrics: &FrameDropMetrics, reason: &'static str) {
@@ -350,6 +355,11 @@ impl QueuedCompletion {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;

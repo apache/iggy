@@ -45,13 +45,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-pub use time::{SimInstant, TimerHandle};
+pub use time::TimerHandle;
 
 /// Ready on the second poll; the first re-queues the task behind every other
 /// ready task, exactly like a wake arriving mid-await. Lets a task give the
 /// executor a turn without parking on a timer, which would only wake it at
 /// the next step.
-pub(crate) struct YieldOnce(bool);
+pub struct YieldOnce(bool);
 
 impl Future for YieldOnce {
     type Output = ();
@@ -67,7 +67,7 @@ impl Future for YieldOnce {
     }
 }
 
-pub(crate) const fn yield_once() -> YieldOnce {
+pub const fn yield_once() -> YieldOnce {
     YieldOnce(false)
 }
 
@@ -87,12 +87,21 @@ pub struct TaskId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     /// No task is ready: every live task waits on a wake (channel or timer).
-    Quiescent { polls: u32 },
+    Quiescent {
+        /// Task polls this call made.
+        polls: u32,
+    },
     /// The poll budget ran out with tasks still ready. In the simulator this
     /// is always a bug (livelock); callers should panic with the seed.
-    BudgetExhausted { polls: u32 },
+    BudgetExhausted {
+        /// Task polls this call made, equal to the budget.
+        polls: u32,
+    },
 }
 
+/// The executor that polls every task of a simulation on one thread. It picks
+/// the next ready task with a PRNG seeded from the run seed, so the schedule
+/// replays from the seed and the wake history.
 pub struct DetExecutor {
     /// Task slab; slots are recycled through `free` with bumped generations.
     /// Index-addressed everywhere.
@@ -119,7 +128,7 @@ pub struct DetExecutor {
 
 impl DetExecutor {
     #[must_use]
-    pub fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             tasks: Vec::new(),
             free: Vec::new(),
@@ -275,13 +284,8 @@ impl DetExecutor {
         self.timer.clone()
     }
 
-    /// Current virtual time.
-    #[must_use]
-    pub fn now(&self) -> SimInstant {
-        self.timer.now()
-    }
-
     /// Number of tasks that have been spawned and not yet finished/aborted.
+    #[cfg(test)]
     #[must_use]
     pub const fn live_tasks(&self) -> usize {
         self.live
@@ -484,6 +488,10 @@ fn fnv1a_fold(mut hash: u64, value: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::cell::Cell;

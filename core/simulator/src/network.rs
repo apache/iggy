@@ -140,7 +140,8 @@ impl Network {
         self.simulator.heal();
     }
 
-    pub fn clear_partition(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn clear_partition(&mut self) {
         self.simulator.clear_partition();
     }
 

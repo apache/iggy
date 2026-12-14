@@ -241,23 +241,8 @@ impl Workload {
             dialed: 0,
         };
 
-        // One history producer per partition. Their ids follow the main
-        // topic's producers, so every message id stays unique.
-        let history_producers = config.partitions;
-        let mut producers = Vec::with_capacity((config.producers + history_producers) as usize);
-        for producer in 0..config.producers + history_producers {
-            let producer_context = if producer < config.producers {
-                &context
-            } else {
-                &history
-            };
-            producers.push(tokio::spawn(run_producer(
-                dialer.connect().await,
-                producer,
-                producer_rx.clone(),
-                producer_context.clone(),
-            )));
-        }
+        let producers =
+            Self::spawn_producers(&mut dialer, config, &context, &history, &producer_rx).await;
 
         let mut consumers = Vec::new();
         let group = Reader::new(
@@ -306,25 +291,14 @@ impl Workload {
             )));
             readers.push(reader);
         }
-        let client = dialer.connect().await;
-        let builder = client
-            .consumer(STANDALONE_ICONSUMER_NAME, STREAM_NAME, TOPIC_NAME)
-            .expect("standalone IggyConsumer builder")
-            .partitions([STANDALONE_ICONSUMER_PARTITION]);
-        let reader = Reader::new(
-            format!("consumer {STANDALONE_ICONSUMER_NAME}"),
-            Consumer::new(Identifier::named(STANDALONE_ICONSUMER_NAME).expect("valid name")),
-            Some(STANDALONE_ICONSUMER_PARTITION),
-        );
-        consumers.push(tokio::spawn(run_iggy_consumer(
-            client,
-            start_iggy_consumer(builder).await,
-            reader.name.clone(),
-            Arc::clone(&reader),
-            consumer_rx.clone(),
-            context.clone(),
-        )));
-        readers.push(reader);
+        Self::spawn_standalone_iggy_consumer(
+            &mut dialer,
+            &consumer_rx,
+            &context,
+            &mut consumers,
+            &mut readers,
+        )
+        .await;
 
         let sampler = tokio::spawn(sample_group(
             dialer.connect().await,
@@ -347,6 +321,63 @@ impl Workload {
             config: *config,
             started,
         }
+    }
+
+    /// Starts the producers of the main topic, then one history producer per partition.
+    async fn spawn_producers(
+        dialer: &mut Dialer<'_>,
+        config: &ChaosConfig,
+        context: &TaskContext,
+        history: &TaskContext,
+        producer_rx: &watch::Receiver<ProducerPhase>,
+    ) -> Vec<JoinHandle<ProducerOutcome>> {
+        // One history producer per partition. Their ids follow the main
+        // topic's producers, so every message id stays unique.
+        let history_producers = config.partitions;
+        let mut producers = Vec::with_capacity((config.producers + history_producers) as usize);
+        for producer in 0..config.producers + history_producers {
+            let producer_context = if producer < config.producers {
+                context
+            } else {
+                history
+            };
+            producers.push(tokio::spawn(run_producer(
+                dialer.connect().await,
+                producer,
+                producer_rx.clone(),
+                producer_context.clone(),
+            )));
+        }
+        producers
+    }
+
+    /// Starts the standalone `IggyConsumer` of one partition and its reader.
+    async fn spawn_standalone_iggy_consumer(
+        dialer: &mut Dialer<'_>,
+        consumer_rx: &watch::Receiver<ConsumerPhase>,
+        context: &TaskContext,
+        consumers: &mut Vec<JoinHandle<ConsumerOutcome>>,
+        readers: &mut Vec<Arc<Reader>>,
+    ) {
+        let client = dialer.connect().await;
+        let builder = client
+            .consumer(STANDALONE_ICONSUMER_NAME, STREAM_NAME, TOPIC_NAME)
+            .expect("standalone IggyConsumer builder")
+            .partitions([STANDALONE_ICONSUMER_PARTITION]);
+        let reader = Reader::new(
+            format!("consumer {STANDALONE_ICONSUMER_NAME}"),
+            Consumer::new(Identifier::named(STANDALONE_ICONSUMER_NAME).expect("valid name")),
+            Some(STANDALONE_ICONSUMER_PARTITION),
+        );
+        consumers.push(tokio::spawn(run_iggy_consumer(
+            client,
+            start_iggy_consumer(builder).await,
+            reader.name.clone(),
+            Arc::clone(&reader),
+            consumer_rx.clone(),
+            context.clone(),
+        )));
+        readers.push(reader);
     }
 
     /// Stops the producers, waits until every reader received and committed
@@ -378,12 +409,11 @@ impl Workload {
         let deadline = Instant::now() + RECOVERY_TIMEOUT;
         let mut producer_outcomes = Vec::with_capacity(producers.len());
         for mut handle in producers {
-            let joined = match timeout_at(deadline, &mut handle).await {
-                Ok(joined) => joined,
-                Err(_) => {
-                    producer_phase.send_replace(ProducerPhase::Abandon);
-                    handle.await
-                }
+            let joined = if let Ok(joined) = timeout_at(deadline, &mut handle).await {
+                joined
+            } else {
+                producer_phase.send_replace(ProducerPhase::Abandon);
+                handle.await
             };
             let mut outcome = joined.expect("producer task panicked");
             outcome.sending = chaos_end.saturating_duration_since(outcome.sending_since);
@@ -502,8 +532,7 @@ impl Outcomes {
                 let streak = producer
                     .errors
                     .stuck()
-                    .map(|streak| format!("; {streak}"))
-                    .unwrap_or_default();
+                    .map_or_default(|streak| format!("; {streak}"));
                 violations.push(format!(
                     "producer {} got no ack for batch {} within {RECOVERY_TIMEOUT:?} after the \
                      chaos phase{streak}",
@@ -615,7 +644,7 @@ impl fmt::Display for MessageKey {
 /// id with a random one before it sends.
 impl From<MessageKey> for u128 {
     fn from(key: MessageKey) -> Self {
-        ((u128::from(key.producer) + 1) << 64) | u128::from(key.seq)
+        ((Self::from(key.producer) + 1) << 64) | Self::from(key.seq)
     }
 }
 
@@ -627,7 +656,7 @@ impl TryFrom<u128> for MessageKey {
         Ok(Self {
             producer: u32::try_from(producer).map_err(|_| id)?,
             // The low 64 bits are the sequence number.
-            seq: id as u64,
+            seq: u64::try_from(id).unwrap(),
         })
     }
 }
@@ -659,10 +688,10 @@ impl fmt::Display for Failure {
 pub(super) async fn call<T>(
     request: impl Future<Output = Result<T, IggyError>>,
 ) -> Result<T, Failure> {
-    match timeout(CALL_TIMEOUT, request).await {
-        Ok(result) => result.map_err(Failure::Iggy),
-        Err(_) => Err(Failure::TimedOut),
-    }
+    timeout(CALL_TIMEOUT, request).await.map_or_else(
+        |_| Err(Failure::TimedOut),
+        |result| result.map_err(Failure::Iggy),
+    )
 }
 
 /// Client errors by kind. Failover produces many kinds of errors. The
@@ -684,7 +713,7 @@ struct Streak {
 }
 
 impl ErrorTally {
-    pub(super) fn new(started: Instant) -> Self {
+    pub(super) const fn new(started: Instant) -> Self {
         Self {
             started,
             counts: BTreeMap::new(),
@@ -705,7 +734,7 @@ impl ErrorTally {
             self.forbidden
                 .push(format!("{} {error}", stamp(self.started)));
         }
-        let streak = self.streak.get_or_insert(Streak {
+        let streak = self.streak.get_or_insert_with(|| Streak {
             failures: 0,
             since: Instant::now(),
             last: kind,
@@ -714,7 +743,7 @@ impl ErrorTally {
         streak.last = kind;
     }
 
-    pub(super) fn succeeded(&mut self) {
+    pub(super) const fn succeeded(&mut self) {
         self.streak = None;
     }
 
@@ -743,7 +772,7 @@ impl ErrorTally {
     }
 }
 
-fn is_forbidden(error: &IggyError) -> bool {
+const fn is_forbidden(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::StreamIdNotFound(_)

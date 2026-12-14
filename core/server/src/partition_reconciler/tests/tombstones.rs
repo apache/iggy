@@ -412,7 +412,10 @@ async fn reconcile_lifts_boot_fence_once_namespace_leaves_target() {
             shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
                 shard::MetadataSubmit::CompleteLifecycle { request, .. },
             )) => Some(request),
-            _ => None,
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => None,
         })
         .collect();
     assert_eq!(

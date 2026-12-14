@@ -49,7 +49,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwapOption, Guard};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash};
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
@@ -136,7 +136,7 @@ impl CachedAuthenticator {
         hashes: usize,
     ) -> Self {
         // Here rather than in the first login that fails, which would take one hash longer.
-        LazyLock::force(&DECOY_HASH);
+        let _: &String = LazyLock::force(&DECOY_HASH);
         Self {
             inner,
             board,
@@ -166,7 +166,8 @@ impl CachedAuthenticator {
             return None;
         }
         let user = Arc::new(UserLogins::default());
-        users.by_name.insert(username.to_owned(), Arc::clone(&user));
+        let _: Option<Arc<UserLogins>> =
+            users.by_name.insert(username.to_owned(), Arc::clone(&user));
         drop(users);
         Some(user)
     }
@@ -215,7 +216,8 @@ impl CachedAuthenticator {
             return;
         }
         let password = credentials.password.clone();
-        self.hash_job(move || matches_hash(&password, &DECOY_HASH))
+        let _: Option<bool> = self
+            .hash_job(move || matches_hash(&password, &DECOY_HASH))
             .await;
     }
 
@@ -272,7 +274,7 @@ impl CachedAuthenticator {
         let hashes = Arc::clone(&self.hashes);
         let password = credentials.password.clone();
         let principal = principal.clone();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             // Never closed, so the wait does not fail.
             let Ok(permit) = hashes.acquire_owned().await else {
                 return;
@@ -289,7 +291,7 @@ impl CachedAuthenticator {
                 })));
             }
             drop(turn);
-        });
+        }));
     }
 }
 
@@ -320,7 +322,7 @@ impl UserLogins {
             .as_ref()
             .is_some_and(|login| login.at.elapsed() >= lifetime)
         {
-            self.verified.compare_and_swap(&last, None);
+            let _: Guard<Option<Arc<Verified>>> = self.verified.compare_and_swap(&last, None);
         }
     }
 }
@@ -442,6 +444,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

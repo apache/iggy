@@ -53,17 +53,24 @@ pub use crate::stream_builder::{IggyProducerConfig, IggyStreamProducer};
 pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
+#[expect(deprecated, reason = "retain the original request name in the prelude")]
+pub use iggy_common::CancelClusterAdmission;
+#[doc(hidden)]
+pub use iggy_common::parse_hex_u128;
 pub use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterCommittedRole, ClusterGroupMovePhase,
-    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
-    ClusterMetadataTransition, ClusterMutation, ClusterNodeEndpoint, ClusterNodeId,
-    ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
-    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ActivateRelease, AdmitClusterNode, AdvertisedAddress, AdvertisedAddressError,
+    CancelClusterOperation, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadataTransition, ClusterMutation,
+    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
     ClusterReachability, ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode,
     JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,
     MemberObservation, MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, StorageIncarnation,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ReplicaEndpoint,
+    ReplicaEndpointError, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,

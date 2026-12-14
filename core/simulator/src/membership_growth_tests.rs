@@ -201,7 +201,9 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
     let seeds = (0..sim.initial_voters)
         .map(|slot| BootstrapEndpoint {
             slot,
-            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 9090 + u16::from(slot))),
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 9090 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
             storage_incarnation: disk_incarnation(slot),
             certificate: None,
         })
@@ -241,7 +243,7 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
                 .register_learners(LearnerSet::new(&members, &learners).expect("bound learners"))
                 .expect("install learners");
             driver
-                .advance(&shard, &cluster, async |directory, record| {
+                .advance(&shard, async |directory, record| {
                     let path = directory.join(metadata_bootstrap::METADATA_BOOTSTRAP_FILE);
                     std::fs::write(&path, record.to_bytes())
                         .map_err(|source| MetadataBootstrapFileError::Io { path, source })

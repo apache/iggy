@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Iggy clients of the gateway, and the calls that the Kafka handlers make through them.
+
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -76,8 +78,10 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
-pub(crate) use record_waits::Arrivals;
 use record_waits::RecordWaits;
+#[cfg(test)]
+pub(crate) use record_waits::test_pages;
+pub(crate) use record_waits::{Arrivals, WaitPage, WaitPlace};
 use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
@@ -158,11 +162,11 @@ pub(crate) async fn in_slot<S: Send + 'static, T: Send + 'static>(
     call: impl Future<Output = T> + Send + 'static,
 ) -> Option<(T, S)> {
     let (sender, receiver) = oneshot::channel();
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let done = call.await;
         // The caller may have stopped waiting. The slot then goes back here.
-        let _ = sender.send((done, slot));
-    });
+        let _: Option<()> = sender.send((done, slot)).ok();
+    }));
     timeout_at(deadline, receiver).await.ok()?.ok()
 }
 
@@ -387,7 +391,7 @@ impl IggyBridge {
     /// Shows `shapes` as a read of the change log would.
     #[cfg(test)]
     pub(crate) fn show_topic_shapes(&self, shapes: TopicShapes) {
-        self.topic_shapes.send_replace(Arc::new(shapes));
+        let _: Arc<TopicShapes> = self.topic_shapes.send_replace(Arc::new(shapes));
     }
 
     /// Waits until the change log follower has read Iggy's change log once, or turned out not to
@@ -663,13 +667,18 @@ pub(super) async fn send_settled(
                 .await
             {
                 Err(IggyError::LaneBlocked(operation)) => {
-                    let Err(error) = resolve_blocker(client, operation, deadline).await else {
+                    let Err(unsettled_error) = resolve_blocker(client, operation, deadline).await
+                    else {
                         continue;
                     };
                     if unsettled == Unsettled::Fail {
-                        return Err(error);
+                        return Err(unsettled_error);
                     }
-                    debug!(%error, operation, "abandoning a send that Iggy could not settle");
+                    debug!(
+                        error = %unsettled_error,
+                        operation,
+                        "abandoning a send that Iggy could not settle"
+                    );
                     // A reconnect can have freed the lane already, so the send goes again
                     // either way.
                     if let Err(error) = client.abandon_operation(operation).await {
@@ -810,7 +819,19 @@ const fn out_of_reach(error: &BridgeError) -> bool {
     match error {
         BridgeError::Timeout => true,
         BridgeError::Iggy(error) => is_unreachable(error),
-        _ => false,
+        BridgeError::InvalidConfig(_)
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidKafkaTopicName { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::InternalTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. } => false,
     }
 }
 
@@ -873,13 +894,13 @@ fn default_replication_factor(specs: &[OptionSpec]) -> Option<u32> {
 /// or shuts it down.
 fn refresh_roster_in_background(client: &Arc<IggyClient>, nodes: KnownNodes) {
     let client = Arc::downgrade(client);
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let mut tick = interval(ROSTER_REFRESH);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // The first tick fires at once, and the connect has just read the roster.
-        tick.tick().await;
+        let _: Instant = tick.tick().await;
         loop {
-            tick.tick().await;
+            let _: Instant = tick.tick().await;
             let Some(client) = client.upgrade() else {
                 return;
             };
@@ -891,7 +912,7 @@ fn refresh_roster_in_background(client: &Arc<IggyClient>, nodes: KnownNodes) {
                 }
             }
         }
-    });
+    }));
 }
 
 impl std::fmt::Debug for IggyBridge {

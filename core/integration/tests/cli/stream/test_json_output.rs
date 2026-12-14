@@ -55,7 +55,7 @@ impl JsonOutputTarget for StreamTarget {
             JsonCase::List | JsonCase::Empty => {
                 Some(serde_json::to_value(client.get_streams().await.unwrap()).unwrap())
             }
-            _ => None,
+            JsonCase::Missing | JsonCase::Conflict | JsonCase::Table | JsonCase::TextList => None,
         }
     }
 

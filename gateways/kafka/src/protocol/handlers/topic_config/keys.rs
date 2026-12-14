@@ -458,7 +458,11 @@ impl TopicKey {
                 ConfigValue::Long(level) if !(1..=9).contains(level) && *level != -1 => Err(
                     Refusal::value(shown(), "Value must be between 1 and 9 or equal to -1"),
                 ),
-                _ => Ok(()),
+                ConfigValue::Boolean(_)
+                | ConfigValue::String(_)
+                | ConfigValue::Long(_)
+                | ConfigValue::Double(_)
+                | ConfigValue::List(_) => Ok(()),
             },
             Rule::OneOf(allowed) => match value {
                 ConfigValue::String(text) if !allowed.contains(&text.as_str()) => {
@@ -467,7 +471,11 @@ impl TopicKey {
                         format!("String must be one of: {}", allowed.join(", ")),
                     ))
                 }
-                _ => Ok(()),
+                ConfigValue::Boolean(_)
+                | ConfigValue::String(_)
+                | ConfigValue::Long(_)
+                | ConfigValue::Double(_)
+                | ConfigValue::List(_) => Ok(()),
             },
             Rule::ListOf(allowed) => {
                 let ConfigValue::List(items) = value else {
@@ -541,7 +549,7 @@ fn range(value: &ConfigValue, min: Option<i32>, max: Option<i32>) -> Result<(), 
         ConfigValue::Double(number) => number
             .partial_cmp(&f64::from(bound))
             .unwrap_or(Ordering::Equal),
-        _ => Ordering::Equal,
+        ConfigValue::Boolean(_) | ConfigValue::String(_) | ConfigValue::List(_) => Ordering::Equal,
     };
     if let Some(min) = min
         && compare(min).is_lt()
@@ -1077,6 +1085,10 @@ fn distinct(names: &[StrBytes]) -> impl Iterator<Item = &str> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use iggy::prelude::{Durability, IggyByteSize, IggyExpiry, MaxTopicSize, TopicType};
 

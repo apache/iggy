@@ -52,7 +52,7 @@ Historical startup screenshot from server 0.5.0. See [configuration](/docs/serve
 - Optional metadata support in the form of **message headers**
 - Prometheus metrics and **OpenTelemetry** logs & traces in the [connector runtime](/docs/connectors/observability). Server export has [known limitations](/docs/server/configuration#telemetry).
 - Built-in **[CLI](/docs/cli/start)** to manage the streaming server installable via `cargo install iggy-cli --version 0.15.0 --locked`
-- Built-in **[Web UI](/docs/web_ui/start)** dashboard (Svelte) that can be embedded directly in the server binary or run as a standalone container
+- Built-in **[Web UI](/docs/web_ui/start)** dashboard (Svelte in 0.10.0, Dioxus on master) that can be embedded directly in the server binary or run as a standalone container
 - Built-in **[benchmarking app](/docs/server/benchmarking)** to test the performance, with published results on the [benchmarks dashboard](https://benchmarks.iggy.apache.org)
 - **Single binary deployment** without an external broker or database. Operating-system libraries are still required by dynamically linked builds
 - **Accept-time connection distribution** for plaintext TCP and WebSocket across shards via file descriptor transfer
@@ -81,7 +81,7 @@ Iggy CLI can be installed with `cargo install iggy-cli --version 0.15.0 --locked
 
 ### Web UI
 
-The Web UI provides a comprehensive dashboard for the Iggy server, built with SvelteKit and TypeScript. It can run in two modes:
+The Web UI provides a comprehensive dashboard for the Iggy server, built with SvelteKit and TypeScript in 0.10.0. On master (edge builds), it is a Rust and WebAssembly app built with Dioxus. It can run in two modes:
 
 - **Embedded** - compiled into the server binary (with the `iggy-web` feature and [built static assets](/docs/web_ui/start)), served at the `/ui` endpoint when `http.web_ui = true`
 - **Standalone** - as a separate container via `docker pull apache/iggy-web-ui:0.5.0`
@@ -137,7 +137,7 @@ docker run --cap-add=SYS_NICE --security-opt seccomp=unconfined --ulimit memlock
 
 ### Helm Charts
 
-Helm charts for Kubernetes deployment are available in the [repository](https://github.com/apache/iggy/tree/server-0.10.0/helm/charts/iggy). The chart includes templates for Deployment, Service, ServiceAccount, Ingress, PersistentVolumeClaim, ServiceMonitor (for Prometheus), and root user credentials Secret.
+Use the [Helm charts](/docs/server/helm) to run a standalone server, a cluster or the Kafka gateway on Kubernetes.
 
 ### Versioning
 

@@ -98,7 +98,7 @@ use server_common::Message;
 use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -108,7 +108,6 @@ use tracing::{debug, warn};
 /// Per-user PATs, resolved from this shard's session (like `get_me`) and read
 /// out of the Users STM. Built here rather than in `build_non_replicated_response`
 /// which has no session context.
-#[allow(clippy::future_not_send)]
 async fn handle_get_personal_access_tokens<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -137,7 +136,6 @@ async fn handle_get_personal_access_tokens<B, MJ, S, SB>(
 /// The requesting connection's own identity, sourced from this shard's
 /// `SessionManager` (not `IggyMetadata`), so built here rather than in
 /// `build_non_replicated_response`.
-#[allow(clippy::future_not_send)]
 async fn handle_get_me<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -359,7 +357,6 @@ pub async fn hold_for_frontier(
 ///
 /// The wait ends on the commit that closes the gap, not on a poll: the budget
 /// timer is the only timer armed, so a read that resumes costs one wake.
-#[allow(clippy::future_not_send)]
 pub(super) async fn await_metadata_read_frontier<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     watermark: u64,
@@ -399,7 +396,6 @@ where
 /// state machine, and a park is exactly the case where both moved under it.
 /// The session can also end during the park, so both passes check the
 /// connection's attachment first.
-#[allow(clippy::future_not_send)]
 async fn authorize_and_hold_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     attachment: Option<&SessionAttachment>,
@@ -427,7 +423,6 @@ where
 /// `reply_cap` is the largest reply frame a client accepts, see
 /// [`deny_oversized_reply`]. Outside tests it is
 /// [`MAX_RECORD_REPLY_SIZE`](iggy_binary_protocol::MAX_RECORD_REPLY_SIZE).
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -456,14 +451,12 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    const CODE_RANGE: std::ops::Range<usize> = 0..4;
-    let transport_client_id = origin.id;
     let attachment = attachment.as_ref();
     // A client that reads on a connection bound before its last write saw
     // commit carries that commit in `minimum_metadata_op`, and the connection
     // floor alone would let the read miss it.
     let watermark = watermark.max(request.header().minimum_metadata_op);
-    let code = u32::from_le_bytes(request.header().reserved[CODE_RANGE].try_into().unwrap());
+    let code = u32::from_le_bytes(request.header().reserved);
     if !served_during_storage_recovery(code)
         && !shard.plane.metadata().applied_frontier().storage_verified()
     {
@@ -476,317 +469,59 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         .await;
         return;
     }
+    let read = ClientRead {
+        origin,
+        request: &request,
+        code,
+        user_id,
+    };
     match code {
         CANCEL_DEFERRED_REQUEST_CODE => {}
-        PING_CODE => {
-            // No `record_heartbeat` here: the funnel records one for EVERY
-            // frame before classification, so a ping is already covered.
-            let commit = current_metadata_commit(shard);
-            let reply = build_empty_reply(
-                request.header(),
-                request.header().client,
-                request.header().session,
-                commit,
-            );
-            send_host_frame(
-                shard,
-                origin,
-                reply.into_generic().into_frozen(),
-                FrameChannel::Reply,
-                "ping_reply",
-            )
-            .await;
-        }
-        GET_ME_CODE => {
-            // Self-scoped, so no permissioner rule -- but the consumer-group
-            // list it carries is read off the streams STM, so it is gated like
-            // any other metadata read.
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            handle_get_me(shard, sessions, origin, &request).await;
-        }
+        PING_CODE => answer_ping(shard, origin, &request).await,
+        GET_ME_CODE => serve_get_me(shard, sessions, read, attachment, watermark).await,
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            handle_get_personal_access_tokens(shard, sessions, origin, &request).await;
+            serve_personal_access_tokens(shard, sessions, read, attachment, watermark).await;
         }
-        GET_CLIENTS_CODE => {
-            let authorize = || authorize_uid(shard, user_id, Permissioner::get_clients);
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            // Shared-nothing: each shard knows only its own connections, so
-            // gather across all shards (scatter-gather over the mesh).
-            let infos = shard.list_all_clients().await;
-            if let Err(error) =
-                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            let body = GetClientsResponse {
-                clients: infos
-                    .iter()
-                    .map(|info| connected_client_to_response(shard, info))
-                    .collect(),
-            }
-            .to_bytes();
-            if deny_oversized_reply(shard, &request, origin, code, body.len(), reply_cap).await {
-                return;
-            }
-            send_non_replicated_bytes(
-                shard,
-                &request,
-                origin,
-                body,
-                FrameChannel::Reply,
-                "get_clients",
-            )
-            .await;
-        }
-        GET_CLIENT_CODE => {
-            let authorize = || authorize_uid(shard, user_id, Permissioner::get_client);
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            // No reverse map from the wire u32 id to a u128 transport id /
-            // home shard (the u32 is just the seq tail), so gather all and
-            // filter -- same fan-out as `get_clients`.
-            let target = GetClientRequest::decode_from(request_body(&request))
-                .ok()
-                .map(|req| req.client_id);
-            let infos = shard.list_all_clients().await;
-            if let Err(error) =
-                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let found = target.and_then(|id| infos.iter().find(|info| info.client_id as u32 == id));
-            // The SDK decodes an empty body as `None` (client not found).
-            let bytes = found.map_or_else(Bytes::new, |info| {
-                let consumer_groups = info.vsr_client_id.map_or_else(Vec::new, |vsr_client_id| {
-                    shard
-                        .plane
-                        .metadata()
-                        .mux_stm
-                        .streams()
-                        .consumer_group_memberships(vsr_client_id)
-                        .into_iter()
-                        .map(
-                            |(stream_id, topic_id, group_id)| ConsumerGroupInfoResponse {
-                                stream_id,
-                                topic_id,
-                                group_id,
-                            },
-                        )
-                        .collect()
-                });
-                ClientDetailsResponse {
-                    client: connected_client_to_response(shard, info),
-                    consumer_groups,
-                }
-                .to_bytes()
-            });
-            send_non_replicated_bytes(
-                shard,
-                &request,
-                origin,
-                bytes,
-                FrameChannel::Reply,
-                "get_client",
-            )
-            .await;
-        }
+        GET_CLIENTS_CODE => serve_get_clients(shard, read, attachment, watermark, reply_cap).await,
+        GET_CLIENT_CODE => serve_get_client(shard, read, attachment, watermark).await,
         GET_SNAPSHOT_FILE_CODE => {
             handle_get_snapshot(shard, server_config, origin, &request, user_id, attachment).await;
         }
         GET_METADATA_CHANGES_CODE => {
-            let authorize = || authorize_uid(shard, user_id, Permissioner::get_metadata_changes);
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            // A current state page hops to shard 0, and the session can end
-            // during the hop.
-            let reply = metadata_changes_reply(shard, request_body(&request), user_id)
-                .await
-                .and_then(|bytes| {
-                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-                        .map(|()| bytes)
-                });
-            match reply {
-                Ok(bytes) => {
-                    send_non_replicated_bytes(
-                        shard,
-                        &request,
-                        origin,
-                        bytes,
-                        FrameChannel::Reply,
-                        "metadata_changes",
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                }
-            }
+            serve_metadata_changes(shard, read, attachment, watermark).await;
         }
         BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => {
-            let result = if code == BIND_SESSION_CODE {
-                bind_session(shard, sessions, origin, &request).await
-            } else {
-                partition_route(shard, code, &request, user_id, attachment, watermark).await
-            };
-            match result {
-                Ok(bytes) => {
-                    send_non_replicated_bytes(
-                        shard,
-                        &request,
-                        origin,
-                        bytes,
-                        FrameChannel::Reply,
-                        "partition_context",
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                }
-            }
+            serve_partition_context(shard, sessions, read, attachment, watermark).await;
         }
         POLL_MESSAGES_CODE | POLL_MESSAGES_DEFERRED_CODE | FETCH_MESSAGES_CODE => {
-            let consumer_client = bound
-                .zip(attachment)
-                .map(|((client_id, _), attachment)| (client_id, attachment))
-                .ok_or(IggyError::Unauthenticated);
-            match consumer_client {
-                Ok((consumer_client_id, attachment)) => {
-                    if code != POLL_MESSAGES_CODE {
-                        handle_deferred_request(
-                            shard,
-                            sessions,
-                            origin,
-                            &request,
-                            code,
-                            user_id,
-                            consumer_client_id,
-                            attachment,
-                        )
-                        .await;
-                        return;
-                    }
-                    handle_poll_messages(
-                        shard,
-                        origin,
-                        &request,
-                        user_id,
-                        consumer_client_id,
-                        attachment,
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                }
-            }
+            serve_poll_or_fetch(shard, sessions, read, bound, attachment).await;
         }
         GET_CONSUMER_OFFSET_CODE => {
             handle_get_consumer_offset(shard, origin, &request, user_id, attachment).await;
         }
         SYNC_CONSUMER_GROUP_CODE => {
-            // Self-scoped: serves the caller's own assignment keyed by the
-            // header client id, so it carries no permissioner rule. The
-            // assignment itself is metadata-STM state, hence the gate.
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            handle_sync_consumer_group(shard, origin, &request).await;
+            serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
-            let rule: ClusterReadRule = if code == GET_CLUSTER_MEMBERS_CODE {
-                Permissioner::get_cluster_members
-            } else {
-                Permissioner::get_cluster_operation
-            };
-            let authorize = || authorize_uid(shard, user_id, rule);
-            if let Err(error) =
-                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
-            {
-                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                return;
-            }
-            // The evidence hops to shard 0, and the session can end during the
-            // hop.
-            let roster = sessions.borrow().cluster_roster();
-            let reply = cluster_read_reply(
+            serve_cluster_read(
                 shard,
-                &roster,
-                code,
-                rule,
-                request_body(&request),
-                user_id,
+                sessions,
+                read,
+                attachment,
+                watermark,
                 protocol_version,
+                reply_cap,
             )
-            .await
-            .and_then(|bytes| {
-                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-                    .map(|()| bytes)
-            });
-            match reply {
-                Ok(bytes) => {
-                    if deny_oversized_reply(shard, &request, origin, code, bytes.len(), reply_cap)
-                        .await
-                    {
-                        return;
-                    }
-                    send_non_replicated_bytes(
-                        shard,
-                        &request,
-                        origin,
-                        bytes,
-                        FrameChannel::Reply,
-                        "cluster_read",
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
-                }
-            }
+            .await;
         }
         _ => {
-            let roster = sessions.borrow().cluster_roster();
-            let client_ip = client_address.map(|address| address.ip());
-            if client_ip.is_none() {
-                debug!(
-                    transport_client_id,
-                    code,
-                    "no peer address recorded; advertised-address resolution degrades to the catch-all"
-                );
-            }
-            handle_default_non_replicated(
-                shard, origin, code, &request, user_id, attachment, watermark, &roster, client_ip,
+            serve_default_read(
+                shard,
+                sessions,
+                read,
+                attachment,
+                watermark,
+                client_address,
                 reply_cap,
             )
             .await;
@@ -794,23 +529,545 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     }
 }
 
+/// Answer a ping with an empty reply at the current metadata commit.
+async fn answer_ping<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    request: &Message<RoutedRequestHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // No `record_heartbeat` here: the funnel records one for EVERY
+    // frame before classification, so a ping is already covered.
+    let commit = current_metadata_commit(shard);
+    let reply = build_empty_reply(
+        request.header(),
+        request.header().client,
+        request.header().session,
+        commit,
+    );
+    send_host_frame(
+        shard,
+        origin,
+        reply.into_generic().into_frozen(),
+        FrameChannel::Reply,
+        "ping_reply",
+    )
+    .await;
+}
+
+/// Serve the caller's own user.
+async fn serve_get_me<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        ..
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // Self-scoped, so no permissioner rule -- but the consumer-group
+    // list it carries is read off the streams STM, so it is gated like
+    // any other metadata read.
+    if let Err(error) = authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    handle_get_me(shard, sessions, origin, request).await;
+}
+
+/// Serve the personal access tokens of the caller.
+async fn serve_personal_access_tokens<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        ..
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if let Err(error) = authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    handle_get_personal_access_tokens(shard, sessions, origin, request).await;
+}
+
+/// Serve the clients connected to every shard.
+async fn serve_get_clients<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::get_clients);
+    if let Err(error) =
+        authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    // Shared-nothing: each shard knows only its own connections, so
+    // gather across all shards (scatter-gather over the mesh).
+    let infos = shard.list_all_clients().await;
+    if let Err(error) = authorize_attached(attachment, shard.bus.realtime_micros(), authorize) {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    let body = GetClientsResponse {
+        clients: infos
+            .iter()
+            .map(|info| connected_client_to_response(shard, info))
+            .collect(),
+    }
+    .to_bytes();
+    if deny_oversized_reply(shard, request, origin, code, body.len(), reply_cap).await {
+        return;
+    }
+    send_non_replicated_bytes(
+        shard,
+        request,
+        origin,
+        body,
+        FrameChannel::Reply,
+        "get_clients",
+    )
+    .await;
+}
+
+/// Serve one connected client and its consumer group memberships.
+async fn serve_get_client<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::get_client);
+    if let Err(error) =
+        authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    // No reverse map from the wire u32 id to a u128 transport id /
+    // home shard (the u32 is just the seq tail), so gather all and
+    // filter -- same fan-out as `get_clients`.
+    let target = GetClientRequest::decode_from(request_body(request))
+        .ok()
+        .map(|req| req.client_id);
+    let infos = shard.list_all_clients().await;
+    if let Err(error) = authorize_attached(attachment, shard.bus.realtime_micros(), authorize) {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                  transport id, so the cast drops the shard tag and the nonce on purpose"
+    )]
+    let found = target.and_then(|id| infos.iter().find(|info| info.client_id as u32 == id));
+    // The SDK decodes an empty body as `None` (client not found).
+    let bytes = found.map_or_else(Bytes::new, |info| {
+        let consumer_groups = info.vsr_client_id.map_or_else(Vec::new, |vsr_client_id| {
+            shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .consumer_group_memberships(vsr_client_id)
+                .into_iter()
+                .map(
+                    |(stream_id, topic_id, group_id)| ConsumerGroupInfoResponse {
+                        stream_id,
+                        topic_id,
+                        group_id,
+                    },
+                )
+                .collect()
+        });
+        ClientDetailsResponse {
+            client: connected_client_to_response(shard, info),
+            consumer_groups,
+        }
+        .to_bytes()
+    });
+    send_non_replicated_bytes(
+        shard,
+        request,
+        origin,
+        bytes,
+        FrameChannel::Reply,
+        "get_client",
+    )
+    .await;
+}
+
+/// Serve a page of metadata changes.
+async fn serve_metadata_changes<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_uid(shard, user_id, Permissioner::get_metadata_changes);
+    if let Err(error) =
+        authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    // A current state page hops to shard 0, and the session can end
+    // during the hop.
+    let reply = metadata_changes_reply(shard, request_body(request), user_id)
+        .await
+        .and_then(|bytes| {
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize).map(|()| bytes)
+        });
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "metadata_changes",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Bind a session, or serve a partition route.
+async fn serve_partition_context<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let result = if code == BIND_SESSION_CODE {
+        bind_session(shard, sessions, origin, request).await
+    } else {
+        partition_route(shard, code, request, user_id, attachment, watermark).await
+    };
+    match result {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "partition_context",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Serve a poll, a deferred poll or a fetch of a bound session.
+async fn serve_poll_or_fetch<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    bound: Option<(u128, u64)>,
+    session_attachment: Option<&SessionAttachment>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let consumer_client = bound
+        .zip(session_attachment)
+        .map(|((client_id, _), attachment)| (client_id, attachment))
+        .ok_or(IggyError::Unauthenticated);
+    match consumer_client {
+        Ok((consumer_client_id, attachment)) => {
+            if code != POLL_MESSAGES_CODE {
+                handle_deferred_request(
+                    shard,
+                    sessions,
+                    ClientRead {
+                        origin,
+                        request,
+                        code,
+                        user_id,
+                    },
+                    consumer_client_id,
+                    attachment,
+                )
+                .await;
+                return;
+            }
+            handle_poll_messages(
+                shard,
+                origin,
+                request,
+                user_id,
+                consumer_client_id,
+                attachment,
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Serve the consumer group assignment of the caller.
+async fn serve_sync_consumer_group<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        ..
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // Self-scoped: serves the caller's own assignment keyed by the
+    // header client id, so it carries no permissioner rule. The
+    // assignment itself is metadata-STM state, hence the gate.
+    if let Err(error) = authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    handle_sync_consumer_group(shard, origin, request).await;
+}
+
+/// Serve the cluster members or a cluster operation.
+async fn serve_cluster_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    protocol_version: u32,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let rule: ClusterReadRule = if code == GET_CLUSTER_MEMBERS_CODE {
+        Permissioner::get_cluster_members
+    } else {
+        Permissioner::get_cluster_operation
+    };
+    let authorize = || authorize_uid(shard, user_id, rule);
+    if let Err(error) =
+        authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    // The evidence hops to shard 0, and the session can end during the
+    // hop.
+    let roster = sessions.borrow().cluster_roster();
+    let reply = cluster_read_reply(
+        shard,
+        &roster,
+        code,
+        rule,
+        request_body(request),
+        user_id,
+        protocol_version,
+    )
+    .await
+    .and_then(|bytes| {
+        authorize_attached(attachment, shard.bus.realtime_micros(), authorize).map(|()| bytes)
+    });
+    match reply {
+        Ok(bytes) => {
+            if deny_oversized_reply(shard, request, origin, code, bytes.len(), reply_cap).await {
+                return;
+            }
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "cluster_read",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Serve a read that no other arm names.
+async fn serve_default_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+    client_address: Option<SocketAddr>,
+    reply_cap: usize,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    let roster = sessions.borrow().cluster_roster();
+    let client_ip = client_address.map(|address| address.ip());
+    if client_ip.is_none() {
+        debug!(
+            transport_client_id,
+            code,
+            "no peer address recorded; advertised-address resolution degrades to the catch-all"
+        );
+    }
+    handle_default_non_replicated(
+        shard,
+        ClientRead {
+            origin,
+            request,
+            code,
+            user_id,
+        },
+        attachment,
+        watermark,
+        &roster,
+        client_ip,
+        reply_cap,
+    )
+    .await;
+}
+
 enum DeferredRequest {
     Poll(DeferredPollMessagesRequest),
     Fetch(FetchMessagesRequest),
 }
 
-#[allow(
-    clippy::future_not_send,
-    clippy::too_many_arguments,
-    clippy::too_many_lines
-)]
+/// A non-replicated read of a client: the connection it arrived on, the
+/// request and its command code, and the user it acts as.
+struct ClientRead<'a> {
+    origin: ClientOrigin,
+    request: &'a Message<RoutedRequestHeader>,
+    code: u32,
+    user_id: Option<u32>,
+}
+
 async fn handle_deferred_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
-    origin: ClientOrigin,
-    request: &Message<RoutedRequestHeader>,
-    code: u32,
-    user_id: Option<u32>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
     consumer_client_id: u128,
     attachment: &SessionAttachment,
 ) where
@@ -831,7 +1088,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
         send_non_replicated_deny(shard, request, origin, IggyError::InvalidCommand.as_code()).await;
         return;
     };
-    let (wait_us, timeout_us) = match &mut wire {
+    let (wait_us, wire_timeout_us) = match &mut wire {
         DeferredRequest::Poll(poll) => (&mut poll.wait_us, &mut poll.request_timeout_us),
         DeferredRequest::Fetch(fetch) => (&mut fetch.wait_us, &mut fetch.request_timeout_us),
     };
@@ -842,7 +1099,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
     // A frame that waited in the drain gets only the time its client still waits for it, so a
     // request that its client gave up on stores nothing.
     let Some((remaining_wait_us, remaining_timeout_us)) =
-        remaining_timers(*wait_us, *timeout_us, elapsed_us)
+        remaining_timers(*wait_us, *wire_timeout_us, elapsed_us)
     else {
         send_non_replicated_deny(
             shard,
@@ -854,7 +1111,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
         return;
     };
     *wait_us = remaining_wait_us;
-    *timeout_us = remaining_timeout_us;
+    *wire_timeout_us = remaining_timeout_us;
     let timeout_us = remaining_timeout_us;
     let committing = match &wire {
         DeferredRequest::Poll(poll) => poll.poll.auto_commit,
@@ -915,7 +1172,6 @@ async fn handle_deferred_request<B, MJ, S, SB>(
     .await;
 }
 
-#[allow(clippy::future_not_send)]
 async fn serve_deferred_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -1001,7 +1257,6 @@ const fn remaining_timers(wait_us: u64, timeout_us: u64, elapsed_us: u64) -> Opt
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn bind_session<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -1059,12 +1314,11 @@ where
 /// partition request needs one of them. The applied op is read before any
 /// state, so the state behind the route reflects at least the op it reports:
 /// a route never pairs a new incarnation with an op older than its creation.
-#[allow(clippy::future_not_send)]
 async fn partition_route<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    code: u32,
+    route_code: u32,
     request: &Message<RoutedRequestHeader>,
-    user_id: Option<u32>,
+    acting_user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
 ) -> Result<Bytes, IggyError>
@@ -1082,7 +1336,7 @@ where
             shard,
             &wire.stream_id,
             &wire.topic_id,
-            user_id,
+            acting_user_id,
             |permissioner, user_id, stream_id, topic_id| {
                 permissioner
                     .append_messages(user_id, stream_id, topic_id)
@@ -1091,7 +1345,7 @@ where
         )
         .map_or(Ok(()), |code| Err(IggyError::from_code(code)))
     };
-    authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await?;
+    authorize_and_hold_read(shard, attachment, route_code, watermark, &authorize).await?;
     let metadata_op = shard.plane.metadata().applied_frontier().get();
     let namespace = resolve_partition_namespace(
         shard,
@@ -1106,7 +1360,7 @@ where
         .streams()
         .partition_route(namespace)
         .ok_or(IggyError::TransientNotAccepted)?;
-    if code == GET_PARTITION_ROUTE_CODE && committed.requires_epoch_routes {
+    if route_code == GET_PARTITION_ROUTE_CODE && committed.requires_epoch_routes {
         return Err(IggyError::EpochRoutesRequired);
     }
     let incarnation = committed.incarnation;
@@ -1139,10 +1393,10 @@ where
         .partition_route(namespace)
         .filter(|current| current.incarnation == incarnation)
         .ok_or(IggyError::TransientNotAccepted)?;
-    if code == GET_PARTITION_ROUTE_CODE && current.requires_epoch_routes {
+    if route_code == GET_PARTITION_ROUTE_CODE && current.requires_epoch_routes {
         return Err(IggyError::EpochRoutesRequired);
     }
-    if code == GET_PARTITION_ROUTE_CODE {
+    if route_code == GET_PARTITION_ROUTE_CODE {
         return Ok(PartitionRouteResponse {
             incarnation,
             metadata_op,
@@ -1163,13 +1417,14 @@ where
     .to_bytes())
 }
 
-#[allow(clippy::future_not_send, clippy::too_many_arguments)]
 async fn handle_default_non_replicated<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
-    origin: ClientOrigin,
-    code: u32,
-    request: &Message<RoutedRequestHeader>,
-    user_id: Option<u32>,
+    ClientRead {
+        origin,
+        code,
+        request,
+        user_id,
+    }: ClientRead<'_>,
     attachment: Option<&SessionAttachment>,
     watermark: u64,
     roster: &ClusterRoster,
@@ -1294,7 +1549,6 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
 /// this check. `GetSnapshot` checks a cap of its own, and `GetMetadataChanges`
 /// pages under a budget of its own. HTTP replies do not pass this check,
 /// because HTTP has no such cap.
-#[allow(clippy::future_not_send)]
 async fn deny_oversized_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: &Message<RoutedRequestHeader>,
@@ -1332,7 +1586,6 @@ const fn reply_frame_fits(body_len: usize, cap: usize) -> bool {
 /// since the archive dumps server logs and host diagnostics), then await the
 /// off-thread collection (see `snapshot::collect`), gate again, and reply
 /// with the raw ZIP bytes.
-#[allow(clippy::future_not_send)]
 async fn handle_get_snapshot<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     server_config: &Arc<ServerConfig>,
@@ -1425,7 +1678,6 @@ fn decode_get_snapshot(
 /// assignment + group generation so the client can select partitions locally.
 /// The member is keyed by the connection's bound VSR client id
 /// (`header().client`). An empty body decodes as "no assignment" on the SDK.
-#[allow(clippy::future_not_send)]
 async fn handle_sync_consumer_group<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,

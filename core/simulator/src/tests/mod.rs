@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use super::partition_repair_driver_tests::{cluster, is_commit_for, prepare_for, sharded_cluster};
 use super::*;
 use crate::client::{SIM_ROTATED_WRAP_SET, SIM_STREAM_WRAP_SET, SimClient};
-use crate::workload::apply_sim_commands;
 use crate::workload::state_checker::StateChecker;
 use bytes::Bytes;
 use consensus::{
@@ -293,17 +297,17 @@ fn fenced_bootstrap(seed: u64) -> Simulator {
         seed,
         ..Default::default()
     };
-    Simulator::build_inner(
-        3,
-        1,
-        std::iter::once(1),
-        options,
-        false,
-        None,
-        true,
-        None,
-        true,
-    )
+    Simulator::build_inner(BuildParams {
+        replica_count: 3,
+        shards_per_replica: 1,
+        clients: std::iter::once(1),
+        network_options: options,
+        shell: false,
+        data_dir_root: None,
+        seed_root: true,
+        repair_ring_bytes_max: None,
+        fenced_bootstrap: true,
+    })
 }
 
 /// The live replica that leads the metadata plane in normal operation.
@@ -552,8 +556,7 @@ fn workload_run(seed: u64, shards_per_replica: u16, every_partition: bool) -> (S
         for reply in sim.step() {
             let h = reply.header();
             (h.client, h.request, h.op, h.commit, h.operation as u8).hash(&mut hasher);
-            let cmds = wl.on_reply(&reply);
-            apply_sim_commands(&mut sim, &cmds);
+            wl.on_reply(&reply);
             replies_seen += 1;
             if replies_seen >= 50 {
                 break 'outer;

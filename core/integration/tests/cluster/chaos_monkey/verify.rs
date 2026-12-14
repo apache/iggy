@@ -205,7 +205,7 @@ async fn read_retained(
         report
             .record(
                 "retained_range",
-                json!({
+                &json!({
                     "topic": topic, "partition": partition,
                     "messages_count": entries.len(),
                     "first_offset": entries.first().map(|entry| entry.offset),
@@ -219,7 +219,7 @@ async fn read_retained(
         report
             .record(
                 "check",
-                json!({
+                &json!({
                     "name": "settled_reads",
                     "outcome": "failed",
                     "topic": topic,
@@ -343,25 +343,7 @@ fn check_log(
 
     // A batch lands whole, so every message of a batch has as many copies as
     // the others.
-    let mut partial = Vec::new();
-    for producer in producers {
-        for batch in 0..producer.sent_batches() {
-            let copies: Vec<usize> = batch_keys(producer.producer, batch, config.batch)
-                .map(|key| {
-                    occurrences
-                        .get(&u128::from(key))
-                        .copied()
-                        .unwrap_or_default()
-                })
-                .collect();
-            if copies.iter().min() != copies.iter().max() {
-                partial.push(format!(
-                    "producer {} batch {batch}: copies per message {copies:?}",
-                    producer.producer
-                ));
-            }
-        }
-    }
+    let partial = partial_batches(producers, &occurrences, config.batch);
     report(
         violations,
         &format!("{topic}: batches landed only in part"),
@@ -380,14 +362,65 @@ fn check_log(
         &missing,
     );
 
-    let misplaced: Vec<String> = producers
+    let misplaced: Vec<String> = misplaced_confirmations(log, producers, config.batch);
+    report(
+        violations,
+        &format!("{topic}: acknowledgements point at the wrong offsets"),
+        &misplaced,
+    );
+
+    report_undelivered(topic, producers, readers, violations);
+    let messages: usize = occurrences.values().sum();
+    LogStats {
+        topic,
+        messages,
+        duplicates: messages - occurrences.len(),
+        empty_polls_mid_log: 0,
+    }
+}
+
+/// The batches whose messages landed a different number of times.
+fn partial_batches(
+    producers: &[ProducerOutcome],
+    occurrences: &HashMap<u128, usize>,
+    batch_size: u32,
+) -> Vec<String> {
+    let mut partial = Vec::new();
+    for producer in producers {
+        for batch in 0..producer.sent_batches() {
+            let copies: Vec<usize> = batch_keys(producer.producer, batch, batch_size)
+                .map(|key| {
+                    occurrences
+                        .get(&u128::from(key))
+                        .copied()
+                        .unwrap_or_default()
+                })
+                .collect();
+            if copies.iter().min() != copies.iter().max() {
+                partial.push(format!(
+                    "producer {} batch {batch}: copies per message {copies:?}",
+                    producer.producer
+                ));
+            }
+        }
+    }
+    partial
+}
+
+/// The confirmations whose batch the log holds elsewhere or not at all.
+fn misplaced_confirmations(
+    log: &ObservedLog,
+    producers: &[ProducerOutcome],
+    batch_size: u32,
+) -> Vec<String> {
+    producers
         .iter()
         .flat_map(|producer| {
             producer
                 .confirmations
                 .iter()
                 .filter(|confirmation| {
-                    !confirmation_matches(log, producer.producer, confirmation, config.batch)
+                    !confirmation_matches(log, producer.producer, confirmation, batch_size)
                 })
                 .map(|confirmation| {
                     format!(
@@ -399,13 +432,16 @@ fn check_log(
                     )
                 })
         })
-        .collect();
-    report(
-        violations,
-        &format!("{topic}: acknowledgements point at the wrong offsets"),
-        &misplaced,
-    );
+        .collect()
+}
 
+/// Reports every acknowledged message that a reader of its partition never received.
+fn report_undelivered(
+    topic: &str,
+    producers: &[ProducerOutcome],
+    readers: &[Arc<Reader>],
+    violations: &mut Vec<String>,
+) {
     for reader in readers {
         let received = reader.received.lock().expect("received ids lock");
         let undelivered: Vec<String> = producers
@@ -423,14 +459,6 @@ fn check_log(
             ),
             &undelivered,
         );
-    }
-
-    let messages: usize = occurrences.values().sum();
-    LogStats {
-        topic,
-        messages,
-        duplicates: messages - occurrences.len(),
-        empty_polls_mid_log: 0,
     }
 }
 
@@ -453,7 +481,10 @@ fn check_entry(
         .iter()
         .find(|producer| producer.producer == key.producer)
         .ok_or_else(|| format!("partition {partition}: {key} has no producer"))?;
-    let Some(&attempts) = producer.attempts.get(key.batch(config.batch) as usize) else {
+    let Some(&attempts) = producer
+        .attempts
+        .get(usize::try_from(key.batch(config.batch)).unwrap())
+    else {
         return Err(format!("partition {partition}: {key} was never sent"));
     };
     if partition != producer.partition {
@@ -575,54 +606,31 @@ pub(super) fn check_measure_window(
         .flat_map(|producer| producer.measured_latencies.iter().copied())
         .collect();
     samples.sort_unstable();
-    let percentile = |quantile: f64| -> Option<Duration> {
-        let rank = ((samples.len().checked_sub(1)? as f64) * quantile).round() as usize;
-        samples.get(rank).copied()
-    };
-    let p99 = percentile(0.99);
+    let p99 = percentile(&samples, 0.99);
     let max = samples.last().copied();
     let over_limit = samples
         .iter()
         .filter(|latency| **latency > config.p99_limit)
         .count();
-    let longest_ack_gap = faults.measure_window.map(|(window_start, window_end)| {
-        let mut acks: Vec<Instant> = outcomes
-            .producers
-            .iter()
-            .flat_map(|producer| producer.measured_acks.iter().copied())
-            .filter(|ack| (window_start..=window_end).contains(ack))
-            .collect();
-        acks.sort_unstable();
-        std::iter::once(window_start)
-            .chain(acks)
-            .chain(std::iter::once(window_end))
-            .collect::<Vec<_>>()
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .max()
-            .unwrap_or_default()
-    });
-    // At a low rate the producers' own schedule leaves gaps longer than the
-    // latency limit, so the gap limit allows two batch intervals.
-    let ack_gap_limit = if config.rate > 0 {
-        let batch_interval = Duration::from_secs_f64(
-            f64::from(config.batch) * f64::from(config.producers) / config.rate as f64,
-        );
-        config.p99_limit.max(2 * batch_interval)
-    } else {
-        config.p99_limit
-    };
+    let longest_ack_gap = faults
+        .measure_window
+        .map(|(window_start, window_end)| longest_ack_gap_in(outcomes, window_start, window_end));
+    let ack_gap_limit = ack_gap_limit_for(config);
     let millis = |latency: Duration| latency.as_secs_f64() * 1000.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the batch rate is a report figure, and the cast rounds the count by less than one part in 2^52"
+    )]
     report
         .record(
             "measure",
-            json!({
+            &json!({
                 "window_secs": config.measure.as_secs(),
                 "batches": samples.len(),
                 "batches_per_second": samples.len() as f64 / config.measure.as_secs_f64(),
                 "latency_ms": {
-                    "p50": percentile(0.5).map(millis),
-                    "p90": percentile(0.9).map(millis),
+                    "p50": percentile(&samples, 0.5).map(millis),
+                    "p90": percentile(&samples, 0.9).map(millis),
                     "p99": p99.map(millis),
                     "max": max.map(millis),
                 },
@@ -655,5 +663,54 @@ pub(super) fn check_measure_window(
             millis(gap),
             millis(ack_gap_limit)
         ));
+    }
+}
+
+/// The latency at `quantile` of the sorted `samples`, by nearest rank.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "`quantile` is 0.5, 0.9 or 0.99, so the rank is a whole number from 0 to about the sample count, and `get` checks it against the samples"
+)]
+fn percentile(samples: &[Duration], quantile: f64) -> Option<Duration> {
+    let rank = ((samples.len().checked_sub(1)? as f64) * quantile).round() as usize;
+    samples.get(rank).copied()
+}
+
+/// The longest stretch from `window_start` to `window_end` in which no main
+/// topic producer got an acknowledgement.
+fn longest_ack_gap_in(outcomes: &Outcomes, window_start: Instant, window_end: Instant) -> Duration {
+    let mut acks: Vec<Instant> = outcomes
+        .producers
+        .iter()
+        .flat_map(|producer| producer.measured_acks.iter().copied())
+        .filter(|ack| (window_start..=window_end).contains(ack))
+        .collect();
+    acks.sort_unstable();
+    std::iter::once(window_start)
+        .chain(acks)
+        .chain(std::iter::once(window_end))
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or_default()
+}
+
+/// At a low rate the producers' own schedule leaves gaps longer than the
+/// latency limit, so the gap limit allows two batch intervals.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the batch interval is a pacing estimate, and the cast rounds `rate` by less than one part in 2^52"
+)]
+fn ack_gap_limit_for(config: &ChaosConfig) -> Duration {
+    if config.rate > 0 {
+        let batch_interval = Duration::from_secs_f64(
+            f64::from(config.batch) * f64::from(config.producers) / config.rate as f64,
+        );
+        config.p99_limit.max(2 * batch_interval)
+    } else {
+        config.p99_limit
     }
 }

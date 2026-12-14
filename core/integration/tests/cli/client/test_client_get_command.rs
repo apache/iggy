@@ -27,15 +27,13 @@ struct TestClientGetCmd {
 }
 
 impl TestClientGetCmd {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { client_id: None }
     }
 
     fn get_client_id(&self) -> String {
-        match self.client_id {
-            None => String::from(""),
-            Some(client_id) => format!("{client_id}"),
-        }
+        self.client_id
+            .map_or_else(String::new, |client_id| format!("{client_id}"))
     }
 }
 
@@ -84,13 +82,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["client", "get", "--help"],
-            format!(
-                r#"Get details of a single client with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["client", "get", "--help"],
+        format!(
+            r"Get details of a single client with given ID
 
 Client ID is unique numerical identifier not to be confused with the user.
 
@@ -106,22 +103,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["client", "get", "-h"],
-            format!(
-                r#"Get details of a single client with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["client", "get", "-h"],
+        format!(
+            r"Get details of a single client with given ID
 
 {USAGE_PREFIX} client get <CLIENT_ID>
 
@@ -130,8 +125,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

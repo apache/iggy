@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 use configs::geo::{GeoConfig, GeoPeerConfig};
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use consensus::{MetadataHandle, PartitionsHandle};
-use futures::future::{join_all, select};
+use futures::future::{Either, join_all, select};
 use iggy_object_store::gcs::{GcsAuth, GcsStore};
 use iggy_object_store::s3::{S3Store, SharedCredentials};
 use iggy_object_store::{
@@ -138,8 +138,8 @@ enum StoreAuth {
 /// or an `s3` or `gcs` endpoint that cannot address a bucket.
 pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
     for (_, peer) in config.store_peers() {
-        layout(peer)?;
-        store(peer, Some(&StoreAuth::unset(peer.backend)))?;
+        let _: KeyLayout = layout(peer)?;
+        let _: ReadOnlyStore = store(peer, Some(&StoreAuth::unset(peer.backend)))?;
     }
     Ok(())
 }
@@ -244,7 +244,10 @@ pub fn start(
 pub struct ServedPeer {
     /// The peer's `geo.origin`.
     pub origin: String,
+    /// The keys under the peer's configured prefix, where the shard finds
+    /// the peer's objects.
     pub layout: KeyLayout,
+    /// The peer's store, which refuses every put and delete.
     pub store: ReadOnlyStore,
     /// What the identity checks of the node found of the peer.
     pub status: SharedPeerStatus,
@@ -353,7 +356,7 @@ async fn run<S: ObjectStore>(
             .into_iter()
             .map(|checker| checker.run(&metadata, metrics)),
     );
-    select(pin!(checks), pin!(stop.recv())).await;
+    let _: Either<_, _> = select(pin!(checks), pin!(stop.recv())).await;
 }
 
 /// What committed metadata says of the peers, from one pass over its
@@ -614,7 +617,7 @@ impl<S: ObjectStore> PeerChecker<S> {
     /// Check once, and record what the check found.
     async fn step(&mut self, own_cluster_uid: u128, metrics: &ShardMetrics) {
         let check = self.check(own_cluster_uid).await;
-        let _ = self.record(&check, metrics);
+        let _: Duration = self.record(&check, metrics);
     }
 
     /// One read of the peer's identity object that waits at most the
@@ -631,7 +634,14 @@ impl<S: ObjectStore> PeerChecker<S> {
         );
         match check.read {
             PeerRead::Found(found) => self.judge(found).await,
-            _ => check,
+            PeerRead::Successor { .. }
+            | PeerRead::Unknown { .. }
+            | PeerRead::Unproven { .. }
+            | PeerRead::OwnCluster(_)
+            | PeerRead::Invalid
+            | PeerRead::Missing
+            | PeerRead::Unreachable
+            | PeerRead::Refused => check,
         }
     }
 
@@ -700,7 +710,6 @@ impl<S: ObjectStore> PeerChecker<S> {
         delay
     }
 
-    #[allow(clippy::too_many_lines)]
     fn log(&self, before: PeerStatus, after: PeerStatus, check: &PeerCheck) {
         let origin = self.origin.as_str();
         let root = self.layout.root();
@@ -759,6 +768,18 @@ impl<S: ObjectStore> PeerChecker<S> {
                 cluster_uid = uid(cluster_uid),
                 "the root of the geo peer belongs to this cluster_uid, so this node reads the peer"
             ),
+            (identity, read) => self.log_unread(identity, read, error.as_deref()),
+        }
+    }
+
+    /// The part of [`Self::log`] after its arms for a mismatch, a changed
+    /// identity and a verified peer: what leaves the node reading nothing
+    /// from an unverified or unconfirmed peer, and a debug line for any
+    /// other change.
+    fn log_unread(&self, identity: PeerIdentity, read: PeerRead, error: Option<&str>) {
+        let origin = self.origin.as_str();
+        let root = self.layout.root();
+        match (identity, read) {
             (PeerIdentity::Unconfirmed { cluster_uid }, PeerRead::Missing) => error!(
                 origin,
                 root,
@@ -913,7 +934,7 @@ impl Proof {
                 break None;
             };
             if followed.contains(&at) {
-                chains.pop();
+                let _: Option<(u128, u128)> = chains.pop();
                 continue;
             }
             if reads == RECOVERY_READS_PER_CHECK {
@@ -923,8 +944,8 @@ impl Proof {
             let read = compio::time::timeout(timeout, RecoveryRecord::read(store, layout, at))
                 .await
                 .map_err(|_| no_answer("a read of a recovery record", timeout))??;
-            followed.insert(at);
-            chains.pop();
+            let _: bool = followed.insert(at);
+            let _: Option<(u128, u128)> = chains.pop();
             match read {
                 RecoveryRead::Found(record) if record.successor_cluster_uid == found => {
                     break Some(start);
@@ -1071,6 +1092,14 @@ impl<'a> From<&'a GeoPeerConfig> for S3Location<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
 mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;

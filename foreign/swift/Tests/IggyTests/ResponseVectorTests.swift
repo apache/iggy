@@ -279,7 +279,7 @@ struct ResponseVectorTests {
         let login = try Responses.loginRegister(body("response.login_register"))
         #expect(login.userID == 42)
         #expect(login.session == 100)
-        #expect(login.serverProtocolVersion == .current)
+        #expect(login.serverProtocolVersion.packed == golden.protocolVersion)
         #expect(login.serverVersion == "0.11.0")
         #expect(try Responses.identity(body("response.identity")) == IdentityInfo(userID: 42))
     }

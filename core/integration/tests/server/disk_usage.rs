@@ -49,6 +49,10 @@ const BURST_TOPIC: &str = "burst";
 /// reservations, the batch that crosses each segment end and a reservation
 /// still mostly unwritten are all part of it.
 const SEGMENT_BYTES: u64 = 4 * MIB;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`KIB` is 1024, which fits a 16-bit `usize`"
+)]
 const MESSAGE_BYTES: usize = 64 * KIB as usize;
 const MESSAGES_PER_BATCH: usize = 4;
 
@@ -73,6 +77,10 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(10);
 /// What else moves the volume between a sample and the snapshot after it
 /// (other processes, the server's own log lines), plus block rounding.
 const TOLERANCE: u64 = MIB;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`MIB` is 2^20, which fits a 32-bit `usize`"
+)]
 const FOREIGN_FILE_BYTES: usize = 16 * MIB as usize;
 /// Comfortably more than one sampling interval (1 s).
 const SAMPLE_DEADLINE: Duration = Duration::from_secs(5);
@@ -173,7 +181,7 @@ async fn assert_burst_is_charged_with_preallocation(preallocate: bool) {
         let mut messages: Vec<IggyMessage> = (0..MESSAGES_PER_BATCH)
             .map(|_| {
                 IggyMessage::builder()
-                    .payload(vec![batch as u8; MESSAGE_BYTES].into())
+                    .payload(vec![u8::try_from(batch).unwrap(); MESSAGE_BYTES].into())
                     .build()
                     .expect("build message")
             })

@@ -79,6 +79,9 @@ internal sealed class VsrConnection : IDisposable
     private bool _waitingForActiveDeadlines;
     private Exception? _failure;
 
+    private volatile uint _declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
+    internal uint Protocol { get; set; } = LoginRegister.PROTOCOL_VERSION_MIN;
+
     internal Task Closed => _closed.Task;
     internal bool IsReady => Failure is null && !_closed.Task.IsCompleted;
     internal Exception? Failure => Volatile.Read(ref _failure);
@@ -359,6 +362,11 @@ internal sealed class VsrConnection : IDisposable
                     {
                         using var writeCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                         writeCancellation.CancelAfter(_requestTimeoutMs);
+                        if (request.Code is CommandCodes.LOGIN_REGISTER_CODE or CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE
+                            or CommandCodes.BIND_SESSION_CODE && request.Frame.Length >= VsrHeader.HEADER_SIZE + sizeof(uint))
+                        {
+                            _declaredProtocol = BinaryPrimitives.ReadUInt32LittleEndian(request.Frame.AsSpan(VsrHeader.HEADER_SIZE));
+                        }
                         await _stream.WriteAsync(request.Frame, writeCancellation.Token);
                         await _stream.FlushAsync(writeCancellation.Token);
                     }
@@ -397,7 +405,7 @@ internal sealed class VsrConnection : IDisposable
                 {
                     var eviction = VsrHeader.ReadEviction(header);
                     _logger.LogWarning("Consensus link evicted by the server: {Reason}", eviction.Reason);
-                    var verdict = VsrReplyDecoder.ToException(eviction);
+                    var verdict = VsrReplyDecoder.ToException(eviction, _declaredProtocol);
                     throw new VsrSessionEvictedException(eviction.Reason, verdict);
                 }
                 if (VsrHeader.PeekCommand(header) != Command.Reply)
@@ -457,6 +465,10 @@ internal sealed class VsrConnection : IDisposable
                         {
                             var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
                             response = new SyncConsumerGroupReply(response, () => _observeMetadataCommit?.Invoke(commit));
+                        }
+                        if (request.Code == CommandCodes.GET_CLUSTER_OPERATION_CODE)
+                        {
+                            response = new ClusterOperationReply(response, Protocol);
                         }
                         result = VsrAttempt.Ok(response, committed);
                     }
@@ -594,6 +606,15 @@ internal sealed class VsrConnection : IDisposable
             _onDropped(this);
         }
     }
+}
+
+internal sealed class ClusterOperationReply(IMemoryOwner<byte> reply, uint protocol) : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal uint Protocol => protocol;
+
+    public void Dispose() => reply.Dispose();
 }
 
 /// <summary>A correlated attempt outcome. Committed is independent of a successful weak acknowledgement.</summary>

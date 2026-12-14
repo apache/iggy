@@ -209,7 +209,7 @@ class AsyncIggyTcpClientSendContextCacheTest {
                             OPERATION_NON_REPLICATED,
                             Unpooled.buffer()
                                     .writeLongLE(1)
-                                    .writeLongLE(0)
+                                    .writeLongLE(request.metadataOp())
                                     .writeIntLE(0)
                                     .writeIntLE(lookup == 2 ? 2 : 4)
                                     .writeByte(0));
@@ -265,7 +265,7 @@ class AsyncIggyTcpClientSendContextCacheTest {
                                 OPERATION_NON_REPLICATED,
                                 Unpooled.buffer()
                                         .writeLongLE(1)
-                                        .writeLongLE(0)
+                                        .writeLongLE(request.metadataOp())
                                         .writeIntLE(0)
                                         .writeIntLE(4)
                                         .writeByte(0));

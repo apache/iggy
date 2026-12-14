@@ -66,6 +66,16 @@ class LeaderAwarenessTest {
                 node("follower-node", "iggy-follower", 8092, ClusterNodeRole.Follower, ClusterNodeStatus.Healthy));
     }
 
+    @Test
+    void shouldUseAdvertisedAddressesOnceTheSeedLeaves() {
+        var single = cluster(node("survivor", "iggy-0", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy));
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of())).isFalse();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of(0))).isFalse();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of(1))).isTrue();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(clusterWithLeaderElsewhere(), Set.of()))
+                .isTrue();
+    }
+
     @Nested
     class ReachedNode {
 
@@ -124,6 +134,14 @@ class LeaderAwarenessTest {
 
     @Nested
     class CheckLeader {
+
+        @Test
+        void shouldFollowTheOnlyRemainingLeaderAfterShrink() {
+            var metadata =
+                    cluster(node("survivor", "127.0.0.2", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy));
+            assertThat(LeaderAwareness.checkLeader(metadata, new ConnectionInfo("127.0.0.1", 8090), true))
+                    .isEqualTo(new LeaderCheck.Redirect(new ConnectionInfo("127.0.0.2", 8090)));
+        }
 
         @Test
         void shouldStayForSingleNodeCluster() {

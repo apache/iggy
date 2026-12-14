@@ -36,6 +36,38 @@ __all__ = [
     "Checkpoint",
     "ClientInfo",
     "ClientInfoDetails",
+    "ClusterActivationBlocker",
+    "ClusterActivationBlockerReason",
+    "ClusterActivationStatus",
+    "ClusterCommittedRole",
+    "ClusterGroupActivation",
+    "ClusterGroupMovePhase",
+    "ClusterGroupMovement",
+    "ClusterGroupProgress",
+    "ClusterIdentity",
+    "ClusterMember",
+    "ClusterMemberIntent",
+    "ClusterMembers",
+    "ClusterMetadata",
+    "ClusterMetadataTransition",
+    "ClusterMutation",
+    "ClusterNode",
+    "ClusterNodeEndpoint",
+    "ClusterNodeRole",
+    "ClusterNodeStatus",
+    "ClusterNodeStop",
+    "ClusterObservation",
+    "ClusterObserverRole",
+    "ClusterOperation",
+    "ClusterOperationBlocker",
+    "ClusterOperationChoice",
+    "ClusterOperationKind",
+    "ClusterOperationSelector",
+    "ClusterOperationState",
+    "ClusterPlacementPhase",
+    "ClusterPlacementStatus",
+    "ClusterReachability",
+    "ClusterStoreBlocker",
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
@@ -59,7 +91,10 @@ __all__ = [
     "IggyError",
     "IggyExpiry",
     "IggyProducer",
+    "JoinGrantSecret",
+    "JoinGrantVerifier",
     "MaxTopicSize",
+    "MemberObservation",
     "MetadataChangeCursor",
     "MetadataChangeGroup",
     "MetadataChangeKind",
@@ -105,6 +140,7 @@ __all__ = [
     "PartitionContext",
     "PartitionReader",
     "PartitionResizePolicy",
+    "PartitionStoreBlocker",
     "Partitioning",
     "PartitionsPage",
     "PendingOperationError",
@@ -140,6 +176,7 @@ __all__ = [
     "TopicPermissions",
     "TopicType",
     "TopicsPage",
+    "TransportEndpoints",
     "UserHeaders",
     "UserInfo",
     "UserInfoDetails",
@@ -150,6 +187,7 @@ __all__ = [
     "WebSocketFramingConfig",
     "WebSocketReconnectionConfig",
     "encryption_key_fingerprint",
+    "generate_cluster_request_id",
 ]
 
 @typing.final
@@ -242,7 +280,7 @@ class BackgroundProducerConfig:
     Immutable configuration for a producer that queues sends on background workers.
 
     For detailed background-producer semantics, see
-    https://iggy.apache.org/docs/sdk/rust/high-level-sdk/.
+    <https://iggy.apache.org/docs/sdk/rust/high-level-sdk/>.
     """
     @property
     def num_shards(self) -> builtins.int:
@@ -497,6 +535,1106 @@ class ClientInfoDetails:
         `__eq__`, so `==` between groups from two reads is `False`. Compare
         their ids instead.
         """
+
+@typing.final
+class ClusterActivationBlocker:
+    r"""
+    Participant and group that release activation is waiting on.
+    """
+    @property
+    def reason(self) -> ClusterActivationBlockerReason:
+        r"""
+        Evidence still required from this participant.
+        """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Namespace of the group awaiting evidence.
+        """
+    @property
+    def incarnation(self) -> builtins.int:
+        r"""
+        Incarnation of the group in the frozen inventory.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch captured for the group.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Slot of the participant whose evidence is missing.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound to that participant as 32 lowercase hex characters.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationBlockerReason:
+    r"""
+    Evidence still required from a participant for release activation.
+    """
+
+    Readiness: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not confirmed readiness yet.
+    """
+    DurableCrossing: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not reported a durable barrier crossing yet.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationStatus:
+    r"""
+    Progress and history capacity for a release activation operation.
+    """
+    @property
+    def source_level(self) -> builtins.int:
+        r"""
+        Release level at the start of the operation.
+        """
+    @property
+    def target_level(self) -> builtins.int:
+        r"""
+        Release level the operation will publish.
+        """
+    @property
+    def groups_total(self) -> builtins.int:
+        r"""
+        Total groups in the frozen inventory.
+        """
+    @property
+    def groups_crossed(self) -> builtins.int:
+        r"""
+        Groups where every participant has crossed the barrier.
+        """
+    @property
+    def used_entries(self) -> builtins.int:
+        r"""
+        Activation history entries already occupied.
+        """
+    @property
+    def reserved_entries(self) -> builtins.int:
+        r"""
+        Entries reserved for outstanding activation work.
+        """
+    @property
+    def remaining_entries(self) -> builtins.int:
+        r"""
+        History entries still available.
+        """
+    @property
+    def used_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes occupied by activation history.
+        """
+    @property
+    def reserved_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes reserved for outstanding work.
+        """
+    @property
+    def remaining_bytes(self) -> builtins.int:
+        r"""
+        Available history capacity in bytes.
+        """
+    @property
+    def blocker(self) -> ClusterActivationBlocker | None:
+        r"""
+        Outstanding participant blocker, if any.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterCommittedRole:
+    r"""
+    Committed metadata group membership of a cluster node. `str()` returns `"none"`, `"voter"`, or `"learner"`.
+    """
+
+    None_: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Not a committed member. `str()` returns `"none"`.
+    """
+    Voter: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a voter.
+    """
+    Learner: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupActivation:
+    r"""
+    Durable release activation progress for one frozen partition group.
+    """
+    @property
+    def barrier_op(self) -> builtins.int:
+        r"""
+        Group barrier op, or 0 until a barrier is recorded.
+        """
+    @property
+    def crossed(self) -> builtins.bool:
+        r"""
+        Whether every frozen participant has crossed the barrier.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovePhase:
+    r"""
+    Phase of one group move or metadata voter transition.
+    """
+
+    Planned: typing.ClassVar[ClusterGroupMovePhase]
+    Staging: typing.ClassVar[ClusterGroupMovePhase]
+    CutCommitted: typing.ClassVar[ClusterGroupMovePhase]
+    Confirmed: typing.ClassVar[ClusterGroupMovePhase]
+    Completed: typing.ClassVar[ClusterGroupMovePhase]
+    Abandoned: typing.ClassVar[ClusterGroupMovePhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovement:
+    r"""
+    Move state of one partition group.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Step the move is on.
+        """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Move operation id, or 0 before the move starts.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Target configuration epoch, or 0 before the move starts.
+        """
+    @property
+    def primary_node(self) -> builtins.int | None:
+        r"""
+        Target node slot that leads first, or `None` before the move starts.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def witnesses_needed(self) -> builtins.int:
+        r"""
+        Target witnesses required for the next step.
+        """
+    @property
+    def store_blocker(self) -> ClusterStoreBlocker | None:
+        r"""
+        Store check blocker holding the move back, if any.
+        """
+    @property
+    def target_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target node slots in ascending order.
+        """
+    @property
+    def witnesses_present(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes that acknowledged or were waived.
+        """
+    @property
+    def missing_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes still missing for the next step.
+        """
+    @property
+    def released_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Source-only nodes that released their copy.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupProgress:
+    r"""
+    Progress of one partition group within a `ClusterOperation`.
+    """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Packed stream, topic and partition key of the group.
+        """
+    @property
+    def created_revision(self) -> builtins.int:
+        r"""
+        Metadata creation revision of the partition.
+        """
+    @property
+    def view(self) -> builtins.int:
+        r"""
+        View led by the reporting partition primary.
+        """
+    @property
+    def commit(self) -> builtins.int:
+        r"""
+        Commit op reported by the partition primary.
+        """
+    @property
+    def age(self) -> builtins.int:
+        r"""
+        Report age in microseconds.
+        """
+    @property
+    def stale(self) -> builtins.bool:
+        r"""
+        Whether the report is past the metadata primary's stale cutoff.
+        """
+    @property
+    def movement(self) -> ClusterGroupMovement | None:
+        r"""
+        Group movement state, if any.
+        """
+    @property
+    def activation(self) -> ClusterGroupActivation | None:
+        r"""
+        Release activation barrier progress, if the group is in the activation inventory.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterIdentity:
+    r"""
+    Stable cluster identity returned by `IggyClient.get_cluster_identity`.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Configured `cluster.name` of the answering node.
+        """
+    @property
+    def geo_origin(self) -> builtins.str | None:
+        r"""
+        Configured `geo.origin` of the answering node, or `None` when unset.
+        """
+    @property
+    def cluster_uid(self) -> builtins.str | None:
+        r"""
+        Cluster uid as 32 lowercase hex characters, or `None` before op 1 commits.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMember:
+    r"""
+    One member in a `ClusterMembers` page.
+    """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot in `0..32`.
+        """
+    @property
+    def endpoint(self) -> ClusterNodeEndpoint:
+        r"""
+        Network addresses of the node.
+        """
+    @property
+    def rack(self) -> builtins.str | None:
+        r"""
+        Rack name of the node, or `None`.
+        """
+    @property
+    def intent(self) -> ClusterMemberIntent:
+        r"""
+        Intended metadata group membership.
+        """
+    @property
+    def committed_role(self) -> ClusterCommittedRole:
+        r"""
+        Committed metadata group membership.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Bound disk incarnation as 32 lowercase hex characters (`00...00` when unbound).
+        """
+    @property
+    def observation(self) -> MemberObservation:
+        r"""
+        What the observer saw of this node.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMemberIntent:
+    r"""
+    Intended metadata group membership of a cluster node.
+    """
+
+    Voter: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Voting member of the metadata group.
+    """
+    Learner: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Nonvoting learner of the metadata group.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMembers:
+    r"""
+    One page of cluster members returned by `IggyClient.get_cluster_members_page`.
+    """
+    @property
+    def cluster_id(self) -> builtins.str:
+        r"""
+        Cluster id as 32 lowercase hex characters, used as the domain for join grant verifiers.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision to pass as `expected_revision` in subsequent mutations.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def active_operation(self) -> builtins.int | None:
+        r"""
+        Active cluster operation id, if any.
+        """
+    @property
+    def members(self) -> builtins.list[ClusterMember]:
+        r"""
+        Members on this page, in node id order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadata:
+    r"""
+    Metadata of all nodes in the cluster, as `IggyClient.get_cluster_metadata` returns it.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Name of the cluster.
+        """
+    @property
+    def nodes(self) -> builtins.list[ClusterNode]:
+        r"""
+        Nodes in the cluster with their client transport endpoints.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadataTransition:
+    r"""
+    Progress of a metadata voter transition.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Staging, cut committed, or confirmed phase.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch installed by the transition.
+        """
+    @property
+    def primary_node(self) -> builtins.int:
+        r"""
+        Target voter leading the new configuration first.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def source_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters before the transition, in ascending order.
+        """
+    @property
+    def target_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters after the transition, in ascending order.
+        """
+    @property
+    def staged_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Promoted nodes that stored authorization.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMutation:
+    r"""
+    Result of a committed cluster scaling mutation.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Operation id started or referenced by the mutation.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision after the mutation.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot of the operation.
+        """
+    @property
+    def existing(self) -> builtins.bool:
+        r"""
+        `True` when this was an idempotent retry of an already-applied request.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNode:
+    r"""
+    One node of `ClusterMetadata`: its replica id, client address, endpoints, role and health.
+    """
+    @property
+    def replica_id(self) -> builtins.int:
+        r"""
+        Configured VSR replica id of the node.
+        """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Host that clients connect to.
+        """
+    @property
+    def endpoints(self) -> TransportEndpoints:
+        r"""
+        Client transport ports.
+        """
+    @property
+    def role(self) -> ClusterNodeRole:
+        r"""
+        Leader or follower role.
+        """
+    @property
+    def status(self) -> ClusterNodeStatus:
+        r"""
+        Reported node health.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeEndpoint:
+    r"""
+    Addresses of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name, 1 to 255 bytes.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Replica address as an IP literal or DNS name.
+        """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    @property
+    def replica(self) -> builtins.int:
+        r"""
+        Replica plane port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        name: builtins.str,
+        ip: builtins.str,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+        replica: builtins.int = 0,
+    ) -> ClusterNodeEndpoint: ...
+    def replica_endpoint(self) -> builtins.str | None:
+        r"""
+        Canonical `ip:replica` socket address, or `None` if `ip` is not a literal IP or `replica` is 0.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeRole:
+    r"""
+    Role of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Leader: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Primary leader node.
+    """
+    Follower: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Secondary follower node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeStatus:
+    r"""
+    Health status of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Healthy: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is healthy and responsive.
+    """
+    Starting: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is starting up.
+    """
+    Stopping: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is shutting down.
+    """
+    Unreachable: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is unreachable.
+    """
+    Maintenance: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is in maintenance mode.
+    """
+    Unknown: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node status is unknown.
+    """
+    def __str__(self) -> builtins.str: ...
+
+class ClusterNodeStop:
+    r"""
+    Whether a node may stop: durable `Removed` or live `Assessed`.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Discriminator tag: `"removed"` or `"assessed"`.
+        """
+    @typing.final
+    class Removed(ClusterNodeStop):
+        r"""
+        The node left every group; its disk incarnation is released.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "incarnation",
+            "decided_op",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def incarnation(self) -> builtins.str: ...
+        @property
+        def decided_op(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            incarnation: builtins.str,
+            decided_op: builtins.int,
+        ) -> ClusterNodeStop.Removed: ...
+
+    @typing.final
+    class Assessed(ClusterNodeStop):
+        r"""
+        Live maintenance assessment valid only for the read's observation.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "safe",
+            "primaries",
+            "revision",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def safe(self) -> builtins.bool: ...
+        @property
+        def primaries(self) -> builtins.int: ...
+        @property
+        def revision(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            safe: builtins.bool,
+            primaries: builtins.int,
+            revision: builtins.int,
+        ) -> ClusterNodeStop.Assessed: ...
+
+@typing.final
+class ClusterObservation:
+    r"""
+    Who made the observations of a read, in which view, and when.
+    """
+    @property
+    def observer(self) -> builtins.int:
+        r"""
+        Node slot of the observer.
+        """
+    @property
+    def observer_role(self) -> ClusterObserverRole:
+        r"""
+        Metadata role of the observer.
+        """
+    @property
+    def metadata_view(self) -> builtins.int:
+        r"""
+        Metadata view in which the observations were made.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch of the metadata group known to the observer.
+        """
+    @property
+    def served_at(self) -> builtins.int:
+        r"""
+        Observer wall-clock time in Unix microseconds, for display only.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterObserverRole:
+    r"""
+    Metadata role of the node that produced a cluster observation.
+    """
+
+    Unknown: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The observer reports no metadata role.
+    """
+    Primary: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The metadata primary, the only observer with fresh peer evidence.
+    """
+    Backup: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata backup.
+    """
+    Learner: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperation:
+    r"""
+    One cluster operation with its durable record, observation, and one page of group progress.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Numeric operation id.
+        """
+    @property
+    def request_id(self) -> builtins.str:
+        r"""
+        Request id as 32 lowercase hex characters.
+        """
+    @property
+    def kind(self) -> ClusterOperationKind:
+        r"""
+        Operation kind.
+        """
+    @property
+    def state(self) -> ClusterOperationState:
+        r"""
+        Operation lifecycle state.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Current membership revision.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Primary or subject node slot of the operation.
+        """
+    @property
+    def created_at(self) -> builtins.int:
+        r"""
+        Prepare timestamp of the starting commit in Unix microseconds.
+        """
+    @property
+    def expires_at(self) -> builtins.int:
+        r"""
+        Admission grant expiry in Unix microseconds, or 0 for non-admission operations.
+        """
+    @property
+    def updated_op(self) -> builtins.int:
+        r"""
+        Metadata op of the operation's last change.
+        """
+    @property
+    def bound_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound by the operation as 32 lowercase hex characters (`00...00` until bound).
+        """
+    @property
+    def blocker(self) -> ClusterOperationBlocker:
+        r"""
+        First condition blocking the operation.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def placement(self) -> ClusterPlacementStatus | None:
+        r"""
+        Placement status for evacuation, redistribution, replacement, or maintenance operations.
+        """
+    @property
+    def metadata(self) -> ClusterMetadataTransition | None:
+        r"""
+        Metadata voter transition status for metadata membership operations.
+        """
+    @property
+    def activation(self) -> ClusterActivationStatus | None:
+        r"""
+        Release activation progress for release activation operations.
+        """
+    @property
+    def groups(self) -> builtins.list[ClusterGroupProgress]:
+        r"""
+        One page of partition group progress in ascending namespace order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page of groups, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationBlocker:
+    r"""
+    First condition a cluster operation is waiting on. `str()` returns the `snake_case` wire name.
+    """
+
+    None_: typing.ClassVar[ClusterOperationBlocker]
+    r"""
+    Nothing blocks the operation. `str()` returns `"none"`.
+    """
+    AwaitingJoiner: typing.ClassVar[ClusterOperationBlocker]
+    Expired: typing.ClassVar[ClusterOperationBlocker]
+    NoEligibleDestination: typing.ClassVar[ClusterOperationBlocker]
+    FailureBudget: typing.ClassVar[ClusterOperationBlocker]
+    GroupBusy: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMetadataMembership: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMoves: typing.ClassVar[ClusterOperationBlocker]
+    StorageUnknown: typing.ClassVar[ClusterOperationBlocker]
+    HistoryFull: typing.ClassVar[ClusterOperationBlocker]
+    PrimaryDuties: typing.ClassVar[ClusterOperationBlocker]
+    UnavailableVoter: typing.ClassVar[ClusterOperationBlocker]
+    RackLoss: typing.ClassVar[ClusterOperationBlocker]
+    UniqueRepairSource: typing.ClassVar[ClusterOperationBlocker]
+    StoreDuty: typing.ClassVar[ClusterOperationBlocker]
+    ConfigurationEpochExhausted: typing.ClassVar[ClusterOperationBlocker]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationChoice:
+    r"""
+    Action available to an operator for a blocked placement operation.
+    """
+
+    Cancel: typing.ClassVar[ClusterOperationChoice]
+    Wait: typing.ClassVar[ClusterOperationChoice]
+    AddNode: typing.ClassVar[ClusterOperationChoice]
+    RestoreNode: typing.ClassVar[ClusterOperationChoice]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationKind:
+    r"""
+    What a cluster operation does.
+    """
+
+    Admission: typing.ClassVar[ClusterOperationKind]
+    PartitionMove: typing.ClassVar[ClusterOperationKind]
+    Evacuation: typing.ClassVar[ClusterOperationKind]
+    Redistribution: typing.ClassVar[ClusterOperationKind]
+    Replacement: typing.ClassVar[ClusterOperationKind]
+    Maintenance: typing.ClassVar[ClusterOperationKind]
+    MetadataMembership: typing.ClassVar[ClusterOperationKind]
+    ReleaseActivation: typing.ClassVar[ClusterOperationKind]
+    def __str__(self) -> builtins.str: ...
+
+class ClusterOperationSelector:
+    r"""
+    Selector for `IggyClient.get_cluster_operation`.
+    """
+    @typing.final
+    class Active(ClusterOperationSelector):
+        r"""
+        The currently active operation.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> ClusterOperationSelector.Active: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class Operation(ClusterOperationSelector):
+        r"""
+        The operation with this numeric id.
+        """
+
+        __match_args__ = ("operation_id",)
+        @property
+        def operation_id(self) -> builtins.int: ...
+        def __new__(
+            cls, operation_id: builtins.int
+        ) -> ClusterOperationSelector.Operation: ...
+
+    @typing.final
+    class Request(ClusterOperationSelector):
+        r"""
+        The operation started by this 32-hex-character request id.
+        """
+
+        __match_args__ = ("request_id",)
+        @property
+        def request_id(self) -> builtins.str: ...
+        def __new__(
+            cls, request_id: builtins.str
+        ) -> ClusterOperationSelector.Request: ...
+
+    ...
+
+@typing.final
+class ClusterOperationState:
+    r"""
+    Lifecycle state of a cluster operation.
+    """
+
+    Pending: typing.ClassVar[ClusterOperationState]
+    Bound: typing.ClassVar[ClusterOperationState]
+    Cancelled: typing.ClassVar[ClusterOperationState]
+    Expired: typing.ClassVar[ClusterOperationState]
+    InProgress: typing.ClassVar[ClusterOperationState]
+    Completed: typing.ClassVar[ClusterOperationState]
+    Abandoned: typing.ClassVar[ClusterOperationState]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementPhase:
+    r"""
+    Current step of a placement operation.
+    """
+
+    AwaitingMetadataMembership: typing.ClassVar[ClusterPlacementPhase]
+    Moving: typing.ClassVar[ClusterPlacementPhase]
+    Completed: typing.ClassVar[ClusterPlacementPhase]
+    Cancelled: typing.ClassVar[ClusterPlacementPhase]
+    Maintaining: typing.ClassVar[ClusterPlacementPhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementStatus:
+    r"""
+    Status of an evacuation, redistribution, replacement, or maintenance operation.
+    """
+    @property
+    def phase(self) -> ClusterPlacementPhase:
+        r"""
+        Current placement phase.
+        """
+    @property
+    def operation_revision(self) -> builtins.int:
+        r"""
+        Metadata op of the record's last change.
+        """
+    @property
+    def groups_remaining(self) -> builtins.int:
+        r"""
+        Groups still holding a copy to move.
+        """
+    @property
+    def moves_in_flight(self) -> builtins.int:
+        r"""
+        Moves currently in flight.
+        """
+    @property
+    def moves_started(self) -> builtins.int:
+        r"""
+        Total moves started.
+        """
+    @property
+    def moves_completed(self) -> builtins.int:
+        r"""
+        Started moves that completed.
+        """
+    @property
+    def moves_abandoned(self) -> builtins.int:
+        r"""
+        Started moves abandoned because their partition was deleted.
+        """
+    @property
+    def last_progress_op(self) -> builtins.int:
+        r"""
+        Metadata op of the last progress step.
+        """
+    @property
+    def blocked_group(self) -> builtins.int | None:
+        r"""
+        Namespace of the blocked group, if any.
+        """
+    @property
+    def blocked_node(self) -> builtins.int | None:
+        r"""
+        Node slot named by the blocker, if any.
+        """
+    @property
+    def choices(self) -> builtins.list[ClusterOperationChoice]:
+        r"""
+        Operator choices for the current blocker.
+        """
+    @property
+    def cancellable(self) -> builtins.bool:
+        r"""
+        Whether cancelling still stops unstarted work.
+        """
+    @property
+    def stop(self) -> ClusterNodeStop | None:
+        r"""
+        Stop verdict for the node, if available.
+        """
+    @property
+    def subject_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Node slots acted on, in ascending order.
+        """
+    @property
+    def awaiting_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Metadata voters awaited by the operation.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterReachability:
+    r"""
+    Whether the observer heard from a node in its current metadata view.
+    """
+
+    Unknown: typing.ClassVar[ClusterReachability]
+    r"""
+    No fresh evidence in the observed metadata view.
+    """
+    Reachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Fresh evidence in the observed metadata view.
+    """
+    Unreachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Observer cannot reach the node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterStoreBlocker:
+    r"""
+    Failed partition store check blocking a group move.
+    """
+    @property
+    def node(self) -> builtins.int:
+        r"""
+        Node slot that reported the store blocker.
+        """
+    @property
+    def reason(self) -> PartitionStoreBlocker:
+        r"""
+        Reason the store check failed.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class CommitAfter:
@@ -903,20 +2041,20 @@ class GlobalPermissions:
         `send_messages`.
 
         Args:
-            manage_servers: Allow managing servers; includes `read_servers`.
-            read_servers: Allow reading server info (stats, clients).
-            manage_users: Allow managing users; includes `read_users`.
-            read_users: Allow reading user info.
-            manage_streams: Allow managing all streams; includes `read_streams`
+            `manage_servers`: Allow managing servers; includes `read_servers`.
+            `read_servers`: Allow reading server info (stats, clients).
+            `manage_users`: Allow managing users; includes `read_users`.
+            `read_users`: Allow reading user info.
+            `manage_streams`: Allow managing all streams; includes `read_streams`
                 and `manage_topics`.
-            read_streams: Allow reading all streams; includes `read_topics`.
-            manage_topics: Allow managing all topics; includes `read_topics`
+            `read_streams`: Allow reading all streams; includes `read_topics`.
+            `manage_topics`: Allow managing all topics; includes `read_topics`
                 and `send_messages`.
-            read_topics: Allow reading all topics and managing consumer groups
+            `read_topics`: Allow reading all topics and managing consumer groups
                 (including create and delete); includes `poll_messages`.
-            poll_messages: Allow polling messages from all streams and managing
+            `poll_messages`: Allow polling messages from all streams and managing
                 consumer offsets.
-            send_messages: Allow sending messages to all streams.
+            `send_messages`: Allow sending messages to all streams.
         """
 
 class HeaderKey:
@@ -1305,7 +2443,7 @@ class HttpConfig:
         Constructs an HTTP configuration.
 
         Args:
-            api_url: Base URL of the Iggy HTTP API, as `scheme://host[:port]`
+            `api_url`: Base URL of the Iggy HTTP API, as `scheme://host[:port]`
                 only - no path, query, fragment, or credentials. Defaults to
                 `http://127.0.0.1:3000`.
             retries: Number of retries to perform on transient errors, each one
@@ -1322,17 +2460,17 @@ class HttpConfig:
                 Rejected if empty or whitespace-only: accepting it would make
                 `has_jwt` report `True` while every call still fails
                 `Unauthenticated`.
-            heartbeat_interval: Interval between the client's liveness probes
+            `heartbeat_interval`: Interval between the client's liveness probes
                 (a bare `GET /ping`). Defaults to 5 seconds. Unlike TCP/QUIC,
                 HTTP has no persistent connection or session for this to keep
                 alive; it only proves the server is reachable.
 
         Raises:
-            ValueError: If `api_url` is not a valid URL, if `retries` is outside
+            `ValueError`: If `api_url` is not a valid URL, if `retries` is outside
                 the range of an unsigned 32-bit integer, if `jwt` is empty or
                 whitespace-only, if a duration is negative, or if
                 `heartbeat_interval` is zero.
-            OverflowError: If `retries` does not fit a signed 64-bit integer,
+            `OverflowError`: If `retries` does not fit a signed 64-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -1370,7 +2508,7 @@ class IggyClient:
         | None = None,
     ) -> IggyClient:
         r"""
-        Constructs a new IggyClient from a TCP server address, a `TcpConfig`, a
+        Constructs a new `IggyClient` from a TCP server address, a `TcpConfig`, a
         `QuicConfig`, an `HttpConfig`, or a `WebSocketConfig`. Construction is
         synchronous; async methods return asyncio awaitables backed by the shared
         Tokio runtime.
@@ -1385,14 +2523,14 @@ class IggyClient:
                 exception is a subclass of the other.
 
         Raises:
-            RuntimeError: If the address passed as a string is not a valid
+            `RuntimeError`: If the address passed as a string is not a valid
                 `host:port` pair. QUIC binds its local UDP socket during
                 `connect()`, which reports a port already in use.
         """
     @classmethod
     def from_connection_string(cls, connection_string: builtins.str) -> IggyClient:
         r"""
-        Constructs a new IggyClient from a connection string.
+        Constructs a new `IggyClient` from a connection string.
         Returns an error if the connection string provided is invalid.
         """
     def ping(self) -> collections.abc.Awaitable[None]:
@@ -1419,7 +2557,7 @@ class IggyClient:
             An awaitable that resolves to `Stats`.
 
         Raises:
-            RuntimeError: If the client is not connected, the session is not
+            `RuntimeError`: If the client is not connected, the session is not
                 authenticated, the user lacks the permission, or the request
                 fails.
         """
@@ -1435,7 +2573,7 @@ class IggyClient:
             An awaitable that resolves to `ClientInfoDetails`.
 
         Raises:
-            IggyError: If the client is not connected, the session is not
+            `IggyError`: If the client is not connected, the session is not
                 authenticated, or the request fails. Over HTTP it always
                 raises `Feature is unavailable`, because the HTTP client does
                 not implement it.
@@ -1454,7 +2592,7 @@ class IggyClient:
         does not answer in time, so a connected client can resolve to `None`.
 
         Args:
-            client_id: The id that `get_me` and `get_clients` report as
+            `client_id`: The id that `get_me` and `get_clients` report as
                 `client_id`.
 
         Returns:
@@ -1462,9 +2600,9 @@ class IggyClient:
             no client on that node has the id.
 
         Raises:
-            OverflowError: If `client_id` is outside the unsigned 32-bit range.
+            `OverflowError`: If `client_id` is outside the unsigned 32-bit range.
                 The call raises it before it returns the awaitable.
-            IggyError: If the client is not connected, the session is not
+            `IggyError`: If the client is not connected, the session is not
                 authenticated, or the request fails. A user without the
                 permission gets the unauthorized code.
         """
@@ -1483,7 +2621,7 @@ class IggyClient:
             An awaitable that resolves to `list[ClientInfo]`.
 
         Raises:
-            IggyError: If the client is not connected, the session is not
+            `IggyError`: If the client is not connected, the session is not
                 authenticated, or the request fails. A user without the
                 permission gets the unauthorized code.
         """
@@ -1499,9 +2637,9 @@ class IggyClient:
         global permission.
 
         Args:
-            snapshot_compression: Archive compression method as a
+            `snapshot_compression`: Archive compression method as a
                 `SnapshotCompression` enum.
-            snapshot_types: Data to include in the snapshot as a list of
+            `snapshot_types`: Data to include in the snapshot as a list of
                 `SystemSnapshotType` enums. `SystemSnapshotType.All` cannot be
                 combined with any other snapshot type.
 
@@ -1509,10 +2647,10 @@ class IggyClient:
             An awaitable that resolves to the ZIP archive `bytes`.
 
         Raises:
-            TypeError: If `snapshot_compression` is not a `SnapshotCompression`
+            `TypeError`: If `snapshot_compression` is not a `SnapshotCompression`
                 or `snapshot_types` contains elements other than `SystemSnapshotType`.
-            ValueError: If `snapshot_types` is empty.
-            RuntimeError: If the client is not connected, the session is not
+            `ValueError`: If `snapshot_types` is empty.
+            `RuntimeError`: If the client is not connected, the session is not
                 authenticated, the user lacks the permission, `SystemSnapshotType.All` is
                 combined with another snapshot type, the 30-second binary
                 operation deadline expires, or the request fails.
@@ -1538,8 +2676,375 @@ class IggyClient:
             the retirement.
 
         Raises:
-            IggyError: If the user lacks the permission, the server refuses
+            `IggyError`: If the user lacks the permission, the server refuses
                 the origin, or the request fails.
+        """
+    def get_cluster_metadata(self) -> collections.abc.Awaitable[ClusterMetadata]:
+        r"""
+        Get cluster metadata including node replica ids, endpoints, roles, and statuses.
+
+        Requires authentication.
+
+        Returns:
+            An awaitable that resolves to `ClusterMetadata`.
+
+        Raises:
+            `IggyError`: If the request fails.
+        """
+    def get_cluster_identity(self) -> collections.abc.Awaitable[ClusterIdentity]:
+        r"""
+        Get the stable identity of the cluster: its name, geo origin, and `cluster_uid`.
+
+        Requires authentication, and no special permission.
+
+        Returns:
+            An awaitable that resolves to `ClusterIdentity`.
+
+        Raises:
+            `IggyError`: If the request fails.
+        """
+    def get_cluster_members_page(
+        self,
+        *,
+        order: PageOrder | None = None,
+        descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterMembers]:
+        r"""
+        Read one page of cluster members in node id order with observer evidence.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            order: Order by node ID.
+            descending: Walk in descending node ID order when `True`.
+            limit: Maximum members per page, or `None` for the server default.
+            cursor: The previous page's `next` value, or `None` for the first page.
+
+        Returns:
+            An awaitable that resolves to `ClusterMembers`.
+
+        Raises:
+            `IggyError`: If the query is invalid or the request fails.
+        """
+    def get_cluster_operation(
+        self,
+        selector: ClusterOperationSelector | None = None,
+        operation_id: builtins.int | None = None,
+        request_id: builtins.str | None = None,
+        *,
+        order: PageOrder | None = None,
+        descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterOperation]:
+        r"""
+        Read one cluster operation with one page of its partition group progress.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            `selector` accepts a `ClusterOperationSelector`. Omit it to select by `operation_id` or `request_id`. With no selector or ID, the active operation is returned.
+            `operation_id`: Numeric operation id when selecting by operation.
+            `request_id`: 32-hex-character request id when selecting by request.
+            order: Order by group namespace ID.
+            descending: Must be `False` for group progress.
+            limit: Maximum group progress entries per page, or `None` for the server default.
+            cursor: The previous operation page's `next` value, or `None` for the first page.
+
+        Returns:
+            An awaitable that resolves to `ClusterOperation`.
+
+        Raises:
+            `ValueError`: If the selector arguments or `request_id` are invalid.
+            `IggyError`: If the query is invalid or the request fails.
+        """
+    def admit_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        endpoint: ClusterNodeEndpoint,
+        grant_verifier: JoinGrantVerifier,
+        expires_at: builtins.int,
+        requested_slot: builtins.int | None = None,
+        rack: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            endpoint: Joining node addresses as `ClusterNodeEndpoint`.
+            `grant_verifier`: A `JoinGrantVerifier` derived from `JoinGrantSecret`.
+            `expires_at`: Grant expiry in Unix microseconds, in the future and at most seven days from server time.
+            `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
+            rack: Optional rack label for the node.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `requested_slot` is invalid or `endpoint.replica` is zero.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the admission or the request fails.
+        """
+    def cancel_cluster_operation(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        operation_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Cancel a pending or expired admission, or stop a placement or maintenance operation.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `operation_id`: Numeric id of the operation to cancel.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` is invalid.
+            `IggyError`: If the server refuses the cancellation or the request fails.
+        """
+    def move_cluster_partition(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        stream_id: builtins.int,
+        topic_id: builtins.int,
+        partition_id: builtins.int,
+        target_nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Move one partition's consensus group to an ordered list of target nodes.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `target_nodes` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `stream_id`: Numeric stream id.
+            `topic_id`: Numeric topic id.
+            `partition_id`: Numeric partition id.
+            `target_nodes`: Ordered target node slots in `0..32`.
+            `primary_node`: Target node slot that leads the target configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the move or the request fails.
+        """
+    def evacuate_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Evacuate every partition copy off `node_id` and retire it.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to evacuate.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the evacuation or the request fails.
+        """
+    def redistribute_cluster_nodes(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_ids: typing.Sequence[builtins.int],
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Redistribute partition copies onto the given node slots.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `node_ids` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_ids`: Node slots in `0..32` receiving copies (strictly ascending for server validation).
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the redistribution or the request fails.
+        """
+    def replace_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+        spare_node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Replace `node_id` with an empty admitted spare node `spare_node_id`.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to replace.
+            `spare_node_id`: Empty spare node slot in `0..32`.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the replacement or the request fails.
+        """
+    def maintain_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Open a maintenance window on `node_id` to drain its primary duties.
+
+        Requires root or the global `manage_servers` permission. Cancel the
+        resulting operation to close the maintenance window.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to place into maintenance.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses maintenance or the request fails.
+        """
+    def promote_metadata_voters(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Promote bound learner nodes to voting members of the metadata group.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `nodes` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            nodes: Ordered learner node slots in `0..32` to promote.
+            `primary_node`: Voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the promotion or the request fails.
+        """
+    def remove_metadata_voter(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node: builtins.int,
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Remove one voter from the metadata group while keeping it a cluster member.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            node: Voter node slot in `0..32` to remove.
+            `primary_node`: Remaining voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the removal or the request fails.
+        """
+    def activate_release(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        source_level: builtins.int,
+        target_level: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Start a coordinated release activation from `source_level` to `target_level`.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `source_level`: Expected current release level.
+            `target_level`: Release level to publish once every group crosses its barrier.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` is invalid.
+            `IggyError`: If the server refuses the activation or the request fails.
         """
     def describe_options(
         self, scope: builtins.str
@@ -1559,8 +3064,8 @@ class IggyClient:
             with no keys yet.
 
         Raises:
-            ValueError: If the scope name is not one of the three above.
-            RuntimeError: If the request fails.
+            `ValueError`: If the scope name is not one of the three above.
+            `RuntimeError`: If the request fails.
         """
     def get_metadata_changes(
         self,
@@ -1593,7 +3098,7 @@ class IggyClient:
             An awaitable that resolves to `MetadataChanges`.
 
         Raises:
-            IggyError: With the invalid command code before anything is sent
+            `IggyError`: With the invalid command code before anything is sent
                 when the query is refused, or when the request fails. A user
                 without the permission gets the unauthorized code.
         """
@@ -1608,7 +3113,7 @@ class IggyClient:
             `access_token` is set only on HTTP; binary transports leave it `None`.
 
         Raises:
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def login_with_personal_access_token(
         self, token: builtins.str
@@ -1623,7 +3128,7 @@ class IggyClient:
             An awaitable that resolves to `IdentityInfo`.
 
         Raises:
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def get_personal_access_tokens(
         self,
@@ -1635,7 +3140,7 @@ class IggyClient:
             An awaitable that resolves to `list[PersonalAccessTokenInfo]`.
 
         Raises:
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def delete_personal_access_token(
         self, name: builtins.str
@@ -1653,7 +3158,7 @@ class IggyClient:
             An awaitable that resolves to `None` when the token is deleted.
 
         Raises:
-            RuntimeError: If no token has this name or the request fails.
+            `RuntimeError`: If no token has this name or the request fails.
         """
     def get_user(
         self, user_id: builtins.str | builtins.int
@@ -1662,15 +3167,15 @@ class IggyClient:
         Get the info about a specific user by unique ID or username.
 
         Args:
-            user_id: User identifier as `str | int`.
+            `user_id`: User identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `UserInfoDetails` if the user exists,
             or `None` otherwise.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def get_users(self) -> collections.abc.Awaitable[list[UserInfo]]:
         r"""
@@ -1684,7 +3189,7 @@ class IggyClient:
             An awaitable that resolves to `list[UserInfo]`.
 
         Raises:
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def get_users_page(
         self,
@@ -1705,8 +3210,8 @@ class IggyClient:
             An awaitable that resolves to `UsersPage`.
 
         Raises:
-            OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: As for `get_streams_page`. A user without the permission
+            `OverflowError`: If `limit` is outside the unsigned 32-bit range.
+            `IggyError`: As for `get_streams_page`. A user without the permission
                 to read the users gets the unauthorized code.
         """
     def create_user(
@@ -1731,7 +3236,7 @@ class IggyClient:
             An awaitable that resolves to the created `UserInfoDetails`.
 
         Raises:
-            RuntimeError: If an argument is invalid or the request fails.
+            `RuntimeError`: If an argument is invalid or the request fails.
         """
     def update_user(
         self,
@@ -1750,7 +3255,7 @@ class IggyClient:
         credentials a reconnect replays.
 
         Args:
-            user_id: User identifier as `str | int`.
+            `user_id`: User identifier as `str | int`.
             username: New username as `str | None`; unchanged when `None`.
             status: New status as `UserStatus | None`; unchanged when `None`.
                 Deactivating a user ends its sessions.
@@ -1759,7 +3264,7 @@ class IggyClient:
             options: Additional option keys as `dict[str, str] | None`,
                 forwarded to the server. No other user key exists yet, so a
                 current server rejects every key.
-            raw_reset: Additional reset names as `list[str] | None`, sent
+            `raw_reset`: Additional reset names as `list[str] | None`, sent
                 verbatim so a key newer than this build can be reset. The
                 server decides them.
 
@@ -1767,10 +3272,10 @@ class IggyClient:
             An awaitable that resolves to `None` when the user is updated.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            OptionError: A `RuntimeError` carrying the error `code` and
+            `ValueError`: If a string identifier is invalid.
+            `OptionError`: A `RuntimeError` carrying the error `code` and
                 `kind` when the client or the server refuses an option.
-            RuntimeError: Before anything is sent, if the update changes
+            `RuntimeError`: Before anything is sent, if the update changes
                 nothing, names a key both set and reset, or resets a key that
                 cannot be reset. Otherwise if the request fails.
         """
@@ -1781,14 +3286,14 @@ class IggyClient:
         Delete a user by unique ID or username.
 
         Args:
-            user_id: User identifier as `str | int`.
+            `user_id`: User identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `None` when the user is deleted.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def update_permissions(
         self, user_id: builtins.str | builtins.int, permissions: Permissions | None
@@ -1800,15 +3305,15 @@ class IggyClient:
         ones, and `None` removes them entirely.
 
         Args:
-            user_id: User identifier as `str | int`.
+            `user_id`: User identifier as `str | int`.
             permissions: New permissions as `Permissions | None`.
 
         Returns:
             An awaitable that resolves to `None` when the permissions are updated.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def change_password(
         self,
@@ -1820,16 +3325,16 @@ class IggyClient:
         Change the password of a user by unique ID or username.
 
         Args:
-            user_id: User identifier as `str | int`.
-            current_password: Current password as `str`.
-            new_password: New password as `str`.
+            `user_id`: User identifier as `str | int`.
+            `current_password`: Current password as `str`.
+            `new_password`: New password as `str`.
 
         Returns:
             An awaitable that resolves to `None` when the password is changed.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the current password is wrong or the request fails.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the current password is wrong or the request fails.
         """
     def logout_user(self) -> collections.abc.Awaitable[None]:
         r"""
@@ -1839,11 +3344,11 @@ class IggyClient:
             An awaitable that resolves to `None` when the user is logged out.
 
         Raises:
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def connect(self) -> collections.abc.Awaitable[None]:
         r"""
-        Connects the IggyClient to its service and starts the heartbeat task.
+        Connects the `IggyClient` to its service and starts the heartbeat task.
         Raises `RuntimeError` if the connection fails. Over HTTP there is no
         connection to establish, so only the heartbeat starts and this call
         succeeds even against an unreachable server.
@@ -1861,7 +3366,7 @@ class IggyClient:
         does nothing.
 
         Raises:
-            RuntimeError: If the connection cannot be closed.
+            `RuntimeError`: If the connection cannot be closed.
         """
     def resolve_operation(
         self, operation_id: builtins.int, *, timeout: datetime.timedelta | None = None
@@ -1871,7 +3376,7 @@ class IggyClient:
         A committed rejection raises its original error and frees the lane.
         Uncertainty keeps the operation retained. HTTP does not support this operation.
         A fetch progress block raises code 14010 without replaying. Only explicit
-        abandon_operation releases it, accepting the unknown server outcome.
+        `abandon_operation` releases it, accepting the unknown server outcome.
         `timeout` must be a positive timedelta; omission or None uses 30 seconds.
         """
     def abandon_operation(
@@ -1892,7 +3397,7 @@ class IggyClient:
         sending pings until the client is dropped.
 
         Raises:
-            RuntimeError: If the client cannot be shut down.
+            `RuntimeError`: If the client cannot be shut down.
         """
     def create_stream(
         self, name: builtins.str, options: StreamOptions | None = None
@@ -1912,7 +3417,7 @@ class IggyClient:
             An awaitable that resolves to the created `StreamDetails`.
 
         Raises:
-            RuntimeError: If the stream cannot be created, for example when
+            `RuntimeError`: If the stream cannot be created, for example when
                 `options` carries a key and the server has no encryption key.
         """
     def get_stream(
@@ -1937,7 +3442,7 @@ class IggyClient:
             A list of `Stream` summaries, the streams the user may read.
 
         Raises:
-            RuntimeError: If the client is not authenticated or the request fails.
+            `RuntimeError`: If the client is not authenticated or the request fails.
         """
     def get_streams_page(
         self,
@@ -1967,8 +3472,8 @@ class IggyClient:
             An awaitable that resolves to `StreamsPage`.
 
         Raises:
-            OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: If the request fails. A cursor or a query that breaks
+            `OverflowError`: If `limit` is outside the unsigned 32-bit range.
+            `IggyError`: If the request fails. A cursor or a query that breaks
                 the page rules raises it with the invalid command code before
                 anything is sent. The server refuses a cursor that it cannot
                 use, such as the cursor of another order, with the same code.
@@ -1995,7 +3500,7 @@ class IggyClient:
         changing it.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
             name: New stream name as `str | None`, unique and between 1 and 255
                 UTF-8 bytes, unchanged when `None`.
             reset: Keys to return to their defaults as `list[OptionKey] | None`.
@@ -2003,7 +3508,7 @@ class IggyClient:
             options: Additional option keys as `dict[str, str] | None`, forwarded
                 to the server. Current server versions reject all stream update
                 option keys.
-            raw_reset: Additional reset names as `list[str] | None`, sent
+            `raw_reset`: Additional reset names as `list[str] | None`, sent
                 verbatim so a key newer than this build can be reset. The
                 server decides them.
 
@@ -2011,12 +3516,12 @@ class IggyClient:
             None.
 
         Raises:
-            TypeError: If `stream_id` is not `str` or an integer in
+            `TypeError`: If `stream_id` is not `str` or an integer in
                 `0..=2**32 - 1`, or `name` is not `str`.
-            ValueError: If a string identifier is empty or exceeds 255 UTF-8 bytes.
-            OptionError: A `RuntimeError` carrying the error `code` and
+            `ValueError`: If a string identifier is empty or exceeds 255 UTF-8 bytes.
+            `OptionError`: A `RuntimeError` carrying the error `code` and
                 `kind` when the client or the server refuses an option.
-            RuntimeError: Before anything is sent, if the update changes
+            `RuntimeError`: Before anything is sent, if the update changes
                 nothing, the name does not fit, or a reset key cannot be reset.
                 Otherwise if the client is not authenticated, the user lacks
                 global `manage_streams` or per-stream `manage_stream` permission,
@@ -2037,10 +3542,10 @@ class IggyClient:
             None.
 
         Raises:
-            TypeError: If `stream_id` is not `str` or an integer in
+            `TypeError`: If `stream_id` is not `str` or an integer in
                 `0..=2**32 - 1`.
-            ValueError: If a string identifier is empty or exceeds 255 UTF-8 bytes.
-            RuntimeError: If the client is not authenticated, the user lacks global
+            `ValueError`: If a string identifier is empty or exceeds 255 UTF-8 bytes.
+            `RuntimeError`: If the client is not authenticated, the user lacks global
                 `manage_streams` or per-stream `manage_stream` permission, the
                 stream does not exist, or the request fails.
         """
@@ -2064,7 +3569,7 @@ class IggyClient:
             An awaitable that resolves to the created `TopicDetails`.
 
         Raises:
-            RuntimeError: If an argument is invalid or the request fails.
+            `RuntimeError`: If an argument is invalid or the request fails.
         """
     def get_topic(
         self,
@@ -2092,13 +3597,13 @@ class IggyClient:
         user. `get_topics_page` reads one page.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `list[Topic]`.
 
         Raises:
-            RuntimeError: If the identifier is invalid or the request fails.
+            `RuntimeError`: If the identifier is invalid or the request fails.
         """
     def get_topics_page(
         self,
@@ -2120,15 +3625,15 @@ class IggyClient:
         cursor rules.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `TopicsPage`.
 
         Raises:
-            ValueError: If the identifier is invalid.
-            OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: As for `get_streams_page`. The page holds the topics
+            `ValueError`: If the identifier is invalid.
+            `OverflowError`: If `limit` is outside the unsigned 32-bit range.
+            `IggyError`: As for `get_streams_page`. The page holds the topics
                 the user may read.
         """
     def update_topic(
@@ -2162,13 +3667,13 @@ class IggyClient:
         compression algorithm, have no field here.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
             name: New topic name as `str | None`, unchanged when `None`.
-            message_expiry: Message expiry as `IggyExpiry | None`, unchanged
+            `message_expiry`: Message expiry as `IggyExpiry | None`, unchanged
                 when `None`. `IggyExpiry.ServerDefault()` changes nothing either,
                 reset `OptionKey.MessageExpiry` to return to the default.
-            max_topic_size: Maximum topic size as `MaxTopicSize | None`,
+            `max_topic_size`: Maximum topic size as `MaxTopicSize | None`,
                 unchanged when `None`. `MaxTopicSize.ServerDefault()` changes
                 nothing either, reset `OptionKey.MaxTopicSize` to return to the
                 default.
@@ -2178,23 +3683,23 @@ class IggyClient:
             options: Additional option keys as `dict[str, str] | None`, sent
                 verbatim so an updatable server key can be set from this build.
                 A create-only key is refused by name.
-            raw_reset: Additional reset names as `list[str] | None`, sent
+            `raw_reset`: Additional reset names as `list[str] | None`, sent
                 verbatim so a key newer than this build can be reset. The
                 server decides them.
-            tiered_storage: `True` turns tiered storage on, unchanged when
+            `tiered_storage`: `True` turns tiered storage on, unchanged when
                 `None`. The server refuses `False`, an update never turns it
                 off, and refuses `True` with `FeatureUnavailable` until it
                 tiers topics.
-            local_retention_age: How long a tiered topic keeps an uploaded
+            `local_retention_age`: How long a tiered topic keeps an uploaded
                 segment on local disk as `IggyExpiry | None`, unchanged when
                 `None`. `IggyExpiry.ServerDefault()` changes nothing either,
                 reset `OptionKey.LocalRetentionAge` to return to the default.
-            local_retention_size: Topic-wide cap on the uploaded segments a
+            `local_retention_size`: Topic-wide cap on the uploaded segments a
                 tiered topic keeps on local disk as `MaxTopicSize | None`,
                 unchanged when `None`. `MaxTopicSize.ServerDefault()` changes
                 nothing either, reset `OptionKey.LocalRetentionSize` to return
                 to the default.
-            fresh_upload_interval: A duration of a geo topic as
+            `fresh_upload_interval`: A duration of a geo topic as
                 `datetime.timedelta | None`, unchanged when `None`. This and
                 the five durations below have the meaning and bounds
                 `TopicOptions` gives them, zero is a value, and none of them
@@ -2202,17 +3707,17 @@ class IggyClient:
                 `geo_mode` and the two local retention limits they are the
                 only options an update changes on a geo topic, and the server
                 refuses them on a normal topic.
-            consumer_offset_upload_interval: As `fresh_upload_interval`.
-            positions_publish_interval: As `fresh_upload_interval`.
-            tombstone_grace: As `fresh_upload_interval`.
-            positions_resume_timeout: As `fresh_upload_interval`.
-            long_term_rewrite_max_interval: As `fresh_upload_interval`.
-            read_cache_size: Read cache bytes of the topic as `int | None`,
+            `consumer_offset_upload_interval`: As `fresh_upload_interval`.
+            `positions_publish_interval`: As `fresh_upload_interval`.
+            `tombstone_grace`: As `fresh_upload_interval`.
+            `positions_resume_timeout`: As `fresh_upload_interval`.
+            `long_term_rewrite_max_interval`: As `fresh_upload_interval`.
+            `read_cache_size`: Read cache bytes of the topic as `int | None`,
                 unchanged when `None`. This and `read_ahead` have the meaning
                 and bounds `TopicOptions` gives them, zero is a value, and
                 neither can be reset. An update can change them on any topic.
-            read_ahead: As `read_cache_size`.
-            geo_mode: The mode to switch a geo topic to as `GeoMode | None`,
+            `read_ahead`: As `read_cache_size`.
+            `geo_mode`: The mode to switch a geo topic to as `GeoMode | None`,
                 unchanged when `None`. The server switches only between
                 `GeoMode.Geo` and `GeoMode.GeoTiered`, and the topic stays
                 `Durability.PERSISTED`. It refuses any other change, and a mode
@@ -2223,13 +3728,13 @@ class IggyClient:
             An awaitable that resolves to `None` when the topic is updated.
 
         Raises:
-            ValueError: If `message_expiry`, `max_topic_size`,
+            `ValueError`: If `message_expiry`, `max_topic_size`,
                 `local_retention_age` or `local_retention_size` is out of range,
                 or a duration is negative or longer than `2**64 - 1`
                 microseconds.
-            OptionError: A `RuntimeError` carrying the error `code` and
+            `OptionError`: A `RuntimeError` carrying the error `code` and
                 `kind` when the client or the server refuses an option.
-            RuntimeError: Before anything is sent, if the update changes
+            `RuntimeError`: Before anything is sent, if the update changes
                 nothing, names a key both set and reset, the name does not fit,
                 or a reset key cannot be reset. Otherwise if the request fails.
         """
@@ -2242,14 +3747,14 @@ class IggyClient:
         Delete a topic from a stream.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `None` when the topic is deleted.
 
         Raises:
-            RuntimeError: If an identifier is invalid or the request fails.
+            `RuntimeError`: If an identifier is invalid or the request fails.
         """
     def create_partitions(
         self,
@@ -2264,9 +3769,9 @@ class IggyClient:
         generation and dropping pending revocations.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            partitions_count: Number of partitions to create as `int`, between 1 and
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `partitions_count`: Number of partitions to create as `int`, between 1 and
                 1000 inclusive.
 
         Returns:
@@ -2274,9 +3779,9 @@ class IggyClient:
             storage materialization completes asynchronously.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            OverflowError: If `partitions_count` is outside the unsigned 32-bit range.
-            RuntimeError: If the client is not authenticated, lacks global
+            `ValueError`: If an identifier is invalid.
+            `OverflowError`: If `partitions_count` is outside the unsigned 32-bit range.
+            `RuntimeError`: If the client is not authenticated, lacks global
                 `manage_streams` or `manage_topics`, per-stream `manage_stream` or
                 `manage_topics`, or per-topic `manage_topic` permission, or the
                 request fails.
@@ -2293,9 +3798,9 @@ class IggyClient:
         partitions, advancing their generation and dropping pending revocations.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            partitions_count: Number of partitions to delete as `int` from the end of
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `partitions_count`: Number of partitions to delete as `int` from the end of
                 the topic; must be between 1 and 1000 inclusive and no greater than
                 its current count.
 
@@ -2304,9 +3809,9 @@ class IggyClient:
             teardown completes asynchronously.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            OverflowError: If `partitions_count` is outside the unsigned 32-bit range.
-            RuntimeError: If the client is not authenticated, lacks global
+            `ValueError`: If an identifier is invalid.
+            `OverflowError`: If `partitions_count` is outside the unsigned 32-bit range.
+            `RuntimeError`: If the client is not authenticated, lacks global
                 `manage_streams` or `manage_topics`, per-stream `manage_stream` or
                 `manage_topics`, or per-topic `manage_topic` permission, or the
                 request fails.
@@ -2330,16 +3835,16 @@ class IggyClient:
         order too.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `PartitionsPage`.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: As for `get_streams_page`. A user without the permission
+            `ValueError`: If an identifier is invalid.
+            `OverflowError`: If `limit` is outside the unsigned 32-bit range.
+            `IggyError`: As for `get_streams_page`. A user without the permission
                 to read the topic gets the unauthorized code.
         """
     def delete_segments(
@@ -2358,10 +3863,10 @@ class IggyClient:
         to the requested count, as consumers commit past them.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            partition_id: Partition ID as `int`.
-            segments_count: Maximum number of segments to delete as `int`, starting
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `partition_id`: Partition ID as `int`.
+            `segments_count`: Maximum number of segments to delete as `int`, starting
                 from the oldest; `0` deletes nothing.
 
         Returns:
@@ -2369,11 +3874,11 @@ class IggyClient:
             files are removed asynchronously.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            TypeError: If an integer identifier is outside the unsigned 32-bit range.
-            OverflowError: If `partition_id` or `segments_count` is outside the
+            `ValueError`: If an identifier is invalid.
+            `TypeError`: If an integer identifier is outside the unsigned 32-bit range.
+            `OverflowError`: If `partition_id` or `segments_count` is outside the
                 unsigned 32-bit range.
-            RuntimeError: If the client is not authenticated, lacks global
+            `RuntimeError`: If the client is not authenticated, lacks global
                 `manage_streams` or `manage_topics`, per-stream `manage_stream` or
                 `manage_topics`, or per-topic `manage_topic` permission, the
                 stream, topic, or partition does not exist, or the request fails.
@@ -2388,16 +3893,16 @@ class IggyClient:
         Create a consumer group for a stream and topic.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
             name: Consumer group name as `str`.
 
         Returns:
             An awaitable that resolves to the created `ConsumerGroupDetails`.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If an identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def get_consumer_group(
         self,
@@ -2409,17 +3914,17 @@ class IggyClient:
         Retrieve details for a consumer group from the specified stream and topic.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            group_id: Consumer group identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `group_id`: Consumer group identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `ConsumerGroupDetails` if the consumer group exists,
             or `None` otherwise.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If an identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def get_consumer_groups(
         self,
@@ -2434,15 +3939,15 @@ class IggyClient:
         not appear. `get_consumer_groups_page` reads one page.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `list[ConsumerGroup]`.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If an identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def get_consumer_groups_page(
         self,
@@ -2463,16 +3968,16 @@ class IggyClient:
         the id order too.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `ConsumerGroupsPage`.
 
         Raises:
-            ValueError: If an identifier is invalid.
-            OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: As for `get_streams_page`. A user without the permission
+            `ValueError`: If an identifier is invalid.
+            `OverflowError`: If `limit` is outside the unsigned 32-bit range.
+            `IggyError`: As for `get_streams_page`. A user without the permission
                 to read the topic gets the unauthorized code.
         """
     def delete_consumer_group(
@@ -2485,16 +3990,16 @@ class IggyClient:
         Delete a consumer group for a stream and topic.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            group_id: Consumer group identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `group_id`: Consumer group identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `None` when the consumer group is deleted.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails.
         """
     def join_consumer_group(
         self,
@@ -2509,16 +4014,16 @@ class IggyClient:
         as a group, use `consumer_group()`, which enables auto-join by default.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            group_id: Consumer group identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `group_id`: Consumer group identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `None` when the client joins the consumer group.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails, including `Feature is unavailable` on HTTP transport.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails, including `Feature is unavailable` on HTTP transport.
         """
     def leave_consumer_group(
         self,
@@ -2530,9 +4035,9 @@ class IggyClient:
         Leave a consumer group for a stream and topic.
 
         Args:
-            stream_id: Stream identifier as `str | int`.
-            topic_id: Topic identifier as `str | int`.
-            group_id: Consumer group identifier as `str | int`.
+            `stream_id`: Stream identifier as `str | int`.
+            `topic_id`: Topic identifier as `str | int`.
+            `group_id`: Consumer group identifier as `str | int`.
 
         Returns:
             An awaitable that resolves to `None` when the client leaves the consumer group.
@@ -2543,8 +4048,8 @@ class IggyClient:
             rejoin on their next poll.
 
         Raises:
-            ValueError: If a string identifier is invalid.
-            RuntimeError: If the request fails, including `Feature is unavailable` on HTTP transport.
+            `ValueError`: If a string identifier is invalid.
+            `RuntimeError`: If the request fails, including `Feature is unavailable` on HTTP transport.
         """
     def send_messages(
         self,
@@ -2571,11 +4076,11 @@ class IggyClient:
             when the server reports no offsets.
 
         Raises:
-            ValueError: If a string stream or topic identifier is invalid.
-            TypeError: If `partitioning` or `messages` has an unsupported type.
-            OverflowError: If a numeric stream, topic, or partition ID is outside
+            `ValueError`: If a string stream or topic identifier is invalid.
+            `TypeError`: If `partitioning` or `messages` has an unsupported type.
+            `OverflowError`: If a numeric stream, topic, or partition ID is outside
                 the supported unsigned 32-bit range.
-            RuntimeError: If the request fails.
+            `RuntimeError`: If the request fails.
         """
     def producer(
         self,
@@ -2594,7 +4099,7 @@ class IggyClient:
         Creates and initializes a high-level producer bound to a stream and topic.
 
         This is a Python port of the Rust high-level producer API. For detailed
-        producer semantics, see https://iggy.apache.org/docs/sdk/rust/high-level-sdk/.
+        producer semantics, see <https://iggy.apache.org/docs/sdk/rust/high-level-sdk/>.
         `None` selects direct mode. `BackgroundProducerConfig` starts background
         workers and makes successful sends mean queue acceptance rather than a
         server commit. Replicated topics accept producer writes. Set
@@ -2832,7 +4337,7 @@ class IggyClient:
             An awaitable that resolves to the raw response `bytes`.
 
         Raises:
-            RuntimeError: If the command cannot be sent or the server returns an error.
+            `RuntimeError`: If the command cannot be sent or the server returns an error.
         """
     def send_binary_request_to_replica(
         self, code: builtins.int, payload: builtins.bytes, replica_id: builtins.int
@@ -2842,7 +4347,7 @@ class IggyClient:
         return the raw response bytes.
 
         The replica id is the one cluster metadata names for the node. Every
-        node answers non-replicated commands such as GetStats from its own
+        node answers non-replicated commands such as `GetStats` from its own
         state. Replicated commands, polls, consumer-offset reads and
         session-control codes are rejected client-side, and a replica id that
         cluster metadata does not name fails. HTTP transport does not support
@@ -2851,13 +4356,13 @@ class IggyClient:
         Args:
             code: Command code as `int`.
             payload: Request payload as `bytes`.
-            replica_id: Replica id as `int`, as cluster metadata names it.
+            `replica_id`: Replica id as `int`, as cluster metadata names it.
 
         Returns:
             An awaitable that resolves to the raw response `bytes`.
 
         Raises:
-            RuntimeError: If the command cannot be sent or the replica returns an error.
+            `RuntimeError`: If the command cannot be sent or the replica returns an error.
         """
 
 @typing.final
@@ -3090,7 +4595,7 @@ class IggyProducer:
     Python port of the Rust high-level producer API, bound to one stream and topic.
 
     For detailed producer semantics, see
-    https://iggy.apache.org/docs/sdk/rust/high-level-sdk/.
+    <https://iggy.apache.org/docs/sdk/rust/high-level-sdk/>.
 
     Direct sends complete after the server responds and contain commit confirmations.
     Background sends complete once accepted by a worker and contain no confirmations.
@@ -3141,6 +4646,59 @@ class IggyProducer:
         self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]: ...
 
+@typing.final
+class JoinGrantSecret:
+    r"""
+    Secret minted by an operator for a single node admission.
+
+    The raw secret is redacted in `repr()` and `str()`. Derive the cluster-bound
+    verifier with `verifier(cluster_id)` before sending an admission request.
+    """
+    @classmethod
+    def generate(cls) -> JoinGrantSecret:
+        r"""
+        Generate a fresh 32-byte join grant secret from the system CSPRNG.
+        """
+    @classmethod
+    def from_hex(cls, secret_hex: builtins.str) -> JoinGrantSecret:
+        r"""
+        Parse a join grant secret from exactly 64 hex characters.
+        """
+    @classmethod
+    def from_bytes(cls, secret_bytes: builtins.bytes) -> JoinGrantSecret:
+        r"""
+        Construct a join grant secret from exactly 32 raw bytes.
+        """
+    def verifier(self, cluster_id: builtins.str) -> JoinGrantVerifier:
+        r"""
+        Derive the BLAKE3 verifier bound to `cluster_id`.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the 64-character lowercase hex secret to hand once to the joining node.
+        """
+    def expose_bytes(self) -> builtins.bytes:
+        r"""
+        Return the 32 raw secret bytes to hand once to the joining node.
+        """
+    def __repr__(self) -> builtins.str: ...
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class JoinGrantVerifier:
+    r"""
+    Cluster-bound verifier for a node admission.
+    """
+    @classmethod
+    def from_hex(cls, text: builtins.str) -> JoinGrantVerifier:
+        r"""
+        Restore a verifier from 64 hexadecimal characters.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the verifier as 64 lowercase hexadecimal characters.
+        """
+
 class MaxTopicSize:
     r"""
     The maximum size of a topic.
@@ -3190,6 +4748,29 @@ class MaxTopicSize:
     ...
 
 @typing.final
+class MemberObservation:
+    r"""
+    What the observer saw of one cluster node in the read's metadata view.
+    """
+    @property
+    def reachability(self) -> ClusterReachability:
+        r"""
+        Reachability of the node in the observed metadata view.
+        """
+    @property
+    def ready(self) -> builtins.bool:
+        r"""
+        Whether the node is ready to take partition primaries.
+        """
+    @property
+    def answer_age(self) -> builtins.int | None:
+        r"""
+        Microseconds since the node last answered, or `None` without an answer.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class MetadataChangeCursor:
     r"""
     Position of the last change record a reader consumed or scanned. Send it
@@ -3233,7 +4814,7 @@ class MetadataChangeCursor:
         Reads a cursor from its `mc1_` text.
 
         Raises:
-            ValueError: If the text is not a canonical cursor.
+            `ValueError`: If the text is not a canonical cursor.
         """
     def __str__(self) -> builtins.str: ...
     def __repr__(self) -> builtins.str: ...
@@ -3644,7 +5225,7 @@ class MetadataCurrentPageToken:
         Reads a page token from its `cs1_` text.
 
         Raises:
-            ValueError: If the text is not a canonical page token.
+            `ValueError`: If the text is not a canonical page token.
         """
     def __str__(self) -> builtins.str: ...
     def __repr__(self) -> builtins.str: ...
@@ -4204,7 +5785,7 @@ class MetadataUserPermissionsUpdated:
 @typing.final
 class OptionError(IggyError):
     r"""
-    An option refusal, with the server error code and its snake_case name as `kind`.
+    An option refusal, with the server error code and its `snake_case` name as `kind`.
     """
     @property
     def kind(self) -> builtins.str: ...
@@ -4660,6 +6241,40 @@ class PartitionResizePolicy:
     The partition set is fixed at topic creation.
     """
 
+class PartitionStoreBlocker:
+    r"""
+    Reason a partition store check could not complete.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Wire tag name: `"unverified_root"` or `"unreadable_segment"`.
+        """
+    def __str__(self) -> builtins.str: ...
+    @typing.final
+    class UnverifiedRoot(PartitionStoreBlocker):
+        r"""
+        Node has yet to verify the store root.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> PartitionStoreBlocker.UnverifiedRoot: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class UnreadableSegment(PartitionStoreBlocker):
+        r"""
+        Segment required for the move could not be read.
+        """
+
+        __match_args__ = ("start_offset",)
+        @property
+        def start_offset(self) -> builtins.int: ...
+        def __new__(
+            cls, start_offset: builtins.int
+        ) -> PartitionStoreBlocker.UnreadableSegment: ...
+
 @typing.final
 class Partitioning:
     r"""
@@ -4679,8 +6294,8 @@ class Partitioning:
         that partition when the batch is sent.
 
         Raises:
-            TypeError: If `partition_id` is not an integer.
-            OverflowError: If `partition_id` is outside the supported unsigned
+            `TypeError`: If `partition_id` is not an integer.
+            `OverflowError`: If `partition_id` is outside the supported unsigned
                 32-bit range.
         """
     @staticmethod
@@ -4692,8 +6307,8 @@ class Partitioning:
         key must contain between 1 and 255 bytes.
 
         Raises:
-            ValueError: If the encoded key is empty or exceeds 255 bytes.
-            TypeError: If `key` is not `str` or `bytes`.
+            `ValueError`: If the encoded key is empty or exceeds 255 bytes.
+            `TypeError`: If `key` is not `str` or `bytes`.
         """
 
 @typing.final
@@ -4718,6 +6333,7 @@ class PendingOperationError(IggyError):
     r"""
     An operation with an unknown outcome, or a call that such an operation blocks. `operation_id`
     names the operation for `IggyClient.resolve_operation()` and `IggyClient.abandon_operation()`.
+
     The client retains no operation for kind `not_retained`, and none for a group join that
     `reader()` abandoned.
     """
@@ -4769,7 +6385,7 @@ class Permissions:
         Create permissions from global permissions and optional per-stream permissions.
 
         Args:
-            global_permissions: Global permissions as `GlobalPermissions | None`;
+            `global_permissions`: Global permissions as `GlobalPermissions | None`;
                 defaults to all denied.
             streams: Per-stream permissions keyed by stream ID as
                 `dict[int, StreamPermissions] | None`; an empty dict is
@@ -4842,12 +6458,12 @@ class PollOptions:
 
         Args:
             count: The most messages in one read, over all partitions of a fetch.
-            max_wait: How long the server waits for `min_count` messages, at most 600 seconds.
+            `max_wait`: How long the server waits for `min_count` messages, at most 600 seconds.
                 `None` answers at once. A reader or a consumer with no wait on an idle topic
                 polls in a busy loop.
-            min_count: The messages to wait for, from 1 to `count`, over all partitions of a
+            `min_count`: The messages to wait for, from 1 to `count`, over all partitions of a
                 fetch.
-            max_bytes: The most bytes in one read, over all partitions of a fetch. A message
+            `max_bytes`: The most bytes in one read, over all partitions of a fetch. A message
                 larger than that comes alone.
             commit: When offsets are stored. `None` stores none, as `CommitPolicy.Manual()`.
 
@@ -5045,44 +6661,44 @@ class QuicConfig:
         Constructs a QUIC configuration.
 
         Args:
-            server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
-            client_address: `host:port` to bind the local UDP socket to. Defaults to
+            `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
+            `client_address`: `host:port` to bind the local UDP socket to. Defaults to
                 `127.0.0.1:0`, which binds to any available port. That exact value,
                 passed or defaulted, binds `[::1]:0` instead when `server_address`
                 resolves to IPv6, so the socket in use may not be the address read
                 back here. Any other value binds as given.
-            server_name: Server name used for the QUIC/TLS handshake. Defaults to
+            `server_name`: Server name used for the QUIC/TLS handshake. Defaults to
                 `localhost`.
-            auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-            pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+            `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+            `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
             reconnection: Reconnection policy. Defaults to `QuicReconnectionConfig()`.
-            heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
-            response_buffer_size: Size of the response buffer in bytes. Defaults to one reply
+            `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+            `response_buffer_size`: Size of the response buffer in bytes. Defaults to one reply
                 that holds the largest message, about 64 MB.
-            max_concurrent_bidi_streams: Maximum number of concurrent bidirectional
+            `max_concurrent_bidi_streams`: Maximum number of concurrent bidirectional
                 streams. Defaults to 10,000.
-            datagram_send_buffer_size: Size of the datagram send buffer in bytes.
+            `datagram_send_buffer_size`: Size of the datagram send buffer in bytes.
                 Defaults to 100,000.
-            initial_mtu: Initial MTU in bytes. Defaults to 1200.
-            send_window: Send window size in bytes. Defaults to 100,000.
-            receive_window: Receive window size in bytes. Defaults to 100,000.
-            keep_alive_interval: Interval between QUIC keep-alive pings, or a zero
+            `initial_mtu`: Initial MTU in bytes. Defaults to 1200.
+            `send_window`: Send window size in bytes. Defaults to 100,000.
+            `receive_window`: Receive window size in bytes. Defaults to 100,000.
+            `keep_alive_interval`: Interval between QUIC keep-alive pings, or a zero
                 duration to disable them. Defaults to 5 seconds.
-            max_idle_timeout: How long the connection tolerates silence before it is
+            `max_idle_timeout`: How long the connection tolerates silence before it is
                 considered dead, or a zero duration to use quinn's own default (30
                 seconds) instead, since `configure()` skips the setter entirely when
                 zero. Defaults to 10 seconds.
-            validate_certificate: Whether to validate the server certificate. Defaults
+            `validate_certificate`: Whether to validate the server certificate. Defaults
                 to disabled; only the TCP transport validates by default.
 
         Raises:
-            ValueError: If `server_address` or `client_address` is not a valid
+            `ValueError`: If `server_address` or `client_address` is not a valid
                 `host:port` pair, if a duration is negative, if
                 `heartbeat_interval` is zero, if `keep_alive_interval` or
                 `max_idle_timeout` is not a whole number of milliseconds, if
                 `initial_mtu` is below quinn's minimum of 1200, or if a numeric
                 field is outside the range of its underlying wire type.
-            OverflowError: If a numeric field does not fit a signed 64-bit integer,
+            `OverflowError`: If a numeric field does not fit a signed 64-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -5113,7 +6729,7 @@ class QuicReconnectionConfig:
 
         Args:
             enabled: Whether to reconnect at all. Defaults to enabled.
-            max_retries: Retry passes over known endpoints after the initial
+            `max_retries`: Retry passes over known endpoints after the initial
                 connect pass, or retries per background replica link. `None`
                 means unlimited; `0` permits only the initial attempt. An
                 explicit `connect()` may wait indefinitely with unlimited retries.
@@ -5124,13 +6740,13 @@ class QuicReconnectionConfig:
             interval: Base delay for exponential backoff with full jitter,
                 capped at 10 seconds. Defaults to 1 second. Explicit connect
                 starts immediately; background links wait before their first dial.
-            reestablish_after: Connection lifetime that resets a background
+            `reestablish_after`: Connection lifetime that resets a background
                 link's retry counter after loss. Defaults to 5 seconds.
 
         Raises:
-            ValueError: If a duration is negative, if `max_retries` is outside the
+            `ValueError`: If a duration is negative, if `max_retries` is outside the
                 range of an unsigned 32-bit integer, or if `interval` is zero.
-            OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+            `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -5330,7 +6946,7 @@ class SnapshotCompression:
     """
     Zstd: typing.ClassVar[SnapshotCompression]
     r"""
-    Compress the file using ZStandard.
+    Compress the file using `ZStandard`.
     """
     Xz: typing.ClassVar[SnapshotCompression]
     r"""
@@ -5703,7 +7319,7 @@ class StreamOptions:
         Constructs stream create options.
 
         Args:
-            encryption_key: The stream's own data key: exactly 32 bytes, or
+            `encryption_key`: The stream's own data key: exactly 32 bytes, or
                 their canonical standard padded base64 text. Use 32 random
                 bytes, for example `secrets.token_bytes(32)`. The key travels
                 inside the create request over whatever transport the client
@@ -5716,9 +7332,9 @@ class StreamOptions:
                 wins on collision.
 
         Raises:
-            ValueError: If `encryption_key` is not exactly 32 bytes or their
+            `ValueError`: If `encryption_key` is not exactly 32 bytes or their
                 canonical base64 text. The message never contains the key.
-            TypeError: If `encryption_key` is neither `bytes` nor `str`.
+            `TypeError`: If `encryption_key` is neither `bytes` nor `str`.
         """
     def __repr__(self) -> builtins.str: ...
 
@@ -5788,17 +7404,17 @@ class StreamPermissions:
         `send_messages`.
 
         Args:
-            manage_stream: Allow managing the stream; includes `read_stream`
+            `manage_stream`: Allow managing the stream; includes `read_stream`
                 and `manage_topics`.
-            read_stream: Allow reading the stream; includes `read_topics`.
-            manage_topics: Allow managing the stream topics; includes
+            `read_stream`: Allow reading the stream; includes `read_topics`.
+            `manage_topics`: Allow managing the stream topics; includes
                 `read_topics` and `send_messages`.
-            read_topics: Allow reading the stream topics and managing their
+            `read_topics`: Allow reading the stream topics and managing their
                 consumer groups (including create and delete); includes
                 `poll_messages`.
-            poll_messages: Allow polling messages from the stream and managing
+            `poll_messages`: Allow polling messages from the stream and managing
                 its consumer offsets.
-            send_messages: Allow sending messages to the stream.
+            `send_messages`: Allow sending messages to the stream.
             topics: Per-topic permissions keyed by topic ID as
                 `dict[int, TopicPermissions] | None`; an empty dict is
                 treated as `None`.
@@ -5901,19 +7517,19 @@ class TcpConfig:
         Constructs a TCP configuration.
 
         Args:
-            server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8090`.
-            auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-            pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+            `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8090`.
+            `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+            `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
             reconnection: Reconnection policy. Defaults to `TcpReconnectionConfig()`.
-            heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
-            tls_enabled: Whether to connect over TLS. Defaults to disabled.
-            tls_domain: Domain to validate the certificate against. Empty means it is
+            `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+            `tls_enabled`: Whether to connect over TLS. Defaults to disabled.
+            `tls_domain`: Domain to validate the certificate against. Empty means it is
                 taken from `server_address`.
-            tls_ca_file: Path to the CA file for TLS. Read only when `tls_enabled`
+            `tls_ca_file`: Path to the CA file for TLS. Read only when `tls_enabled`
                 and `tls_validate_certificate` are both on; with either one off it
                 is kept but never consulted, so pairing it with
                 `tls_validate_certificate=False` pins nothing.
-            tls_validate_certificate: Whether to validate the server certificate.
+            `tls_validate_certificate`: Whether to validate the server certificate.
                 Defaults to validating. Disabling this accepts any certificate the
                 server presents, including self-signed and mismatched ones, and
                 takes precedence over `tls_ca_file`; intended for local development
@@ -5922,7 +7538,7 @@ class TcpConfig:
                 leaving it on.
 
         Raises:
-            ValueError: If `server_address` is not a valid `host:port` pair, if a
+            `ValueError`: If `server_address` is not a valid `host:port` pair, if a
                 duration is negative, or if `heartbeat_interval` is zero.
         """
     def __repr__(self) -> builtins.str: ...
@@ -5953,7 +7569,7 @@ class TcpReconnectionConfig:
 
         Args:
             enabled: Whether to reconnect at all. Defaults to enabled.
-            max_retries: Retry passes over known endpoints after the initial
+            `max_retries`: Retry passes over known endpoints after the initial
                 connect pass, or retries per background replica link. `None`
                 means unlimited; `0` permits only the initial attempt. An
                 explicit `connect()` may wait indefinitely with unlimited retries.
@@ -5964,13 +7580,13 @@ class TcpReconnectionConfig:
             interval: Base delay for exponential backoff with full jitter,
                 capped at 10 seconds. Defaults to 1 second. Explicit connect
                 starts immediately; background links wait before their first dial.
-            reestablish_after: Connection lifetime that resets a background
+            `reestablish_after`: Connection lifetime that resets a background
                 link's retry counter after loss. Defaults to 5 seconds.
 
         Raises:
-            ValueError: If a duration is negative, if `max_retries` is outside the
+            `ValueError`: If a duration is negative, if `max_retries` is outside the
                 range of an unsigned 32-bit integer, or if `interval` is zero.
-            OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+            `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -6316,26 +7932,26 @@ class TopicOptions:
         kind `invalid_option_value`.
 
         Args:
-            partitions_count: Number of partitions as `int`, at most 1000.
+            `partitions_count`: Number of partitions as `int`, at most 1000.
                 Defaults to 1.
-            compression_algorithm: Compression algorithm as `str | None`.
-            message_expiry: Message expiry as `IggyExpiry | None`.
+            `compression_algorithm`: Compression algorithm as `str | None`.
+            `message_expiry`: Message expiry as `IggyExpiry | None`.
                 `IggyExpiry.ServerDefault()` is the same as `None`.
-            max_topic_size: Maximum topic size as `MaxTopicSize | None`.
+            `max_topic_size`: Maximum topic size as `MaxTopicSize | None`.
                 `MaxTopicSize.ServerDefault()` is the same as `None`.
-            segment_size: Per-topic segment size in bytes as `int | None`.
+            `segment_size`: Per-topic segment size in bytes as `int | None`.
             durability: Message completion policy, defaulting to replicated.
-            consumer_offset_durability: Independent offset policy, defaulting
+            `consumer_offset_durability`: Independent offset policy, defaulting
                 to replicated.
-            partition_resize_policy: `PartitionResizePolicy.Fixed` makes the
+            `partition_resize_policy`: `PartitionResizePolicy.Fixed` makes the
                 server reject later partition creation and deletion on this
                 topic.
-            messages_required_to_save: Message-count flush threshold as
+            `messages_required_to_save`: Message-count flush threshold as
                 `int | None`.
-            size_of_messages_required_to_save: Byte flush threshold as
+            `size_of_messages_required_to_save`: Byte flush threshold as
                 `int | None`.
-            preallocate_segments: Reserve segment bytes on open as `bool | None`.
-            replication_factor: Nodes that store each partition as
+            `preallocate_segments`: Reserve segment bytes on open as `bool | None`.
+            `replication_factor`: Nodes that store each partition as
                 `int | None`, 1 to 32 and at most the cluster's node count.
                 `None` applies the server's `[cluster] default_replication_factor`,
                 every node unless an operator set a number. A write commits on
@@ -6343,24 +7959,24 @@ class TopicOptions:
                 accepting writes while either node is down. The server rejects
                 an out-of-range value with an `OptionError` of kind
                 `invalid_replication_factor`.
-            segment_max_age: Age past a segment's first batch at which a batch
+            `segment_max_age`: Age past a segment's first batch at which a batch
                 starts the next segment, as `IggyExpiry | None`, at least 10
                 minutes. `IggyExpiry.ServerDefault()` is the same as `None`,
                 which rolls segments by size alone. The server refuses a
                 duration together with `preallocate_segments=True`.
-            tiered_storage: Move sealed segments to the object store as
+            `tiered_storage`: Move sealed segments to the object store as
                 `bool | None`. `None` leaves it off. The server refuses `True`
                 with `FeatureUnavailable` until it tiers topics.
-            local_retention_age: How long a tiered topic keeps an uploaded
+            `local_retention_age`: How long a tiered topic keeps an uploaded
                 segment on local disk as `IggyExpiry | None`, one day when
                 `None`. `IggyExpiry.ServerDefault()` is the same as `None`.
                 The server refuses an age above a finite `message_expiry`.
-            local_retention_size: Topic-wide cap on the uploaded segments a
+            `local_retention_size`: Topic-wide cap on the uploaded segments a
                 tiered topic keeps on local disk as `MaxTopicSize | None`,
                 unlimited when `None`. `MaxTopicSize.ServerDefault()` is the
                 same as `None`. The server refuses a size above a finite
                 `max_topic_size`.
-            topic_type: `TopicType.Geo` also makes the topic's messages
+            `topic_type`: `TopicType.Geo` also makes the topic's messages
                 readable in the other datacenters, through the object store.
                 `None` creates a normal topic. A geo topic needs an object
                 store on every node of the cluster: while one is not ready,
@@ -6368,37 +7984,37 @@ class TopicOptions:
                 A geo topic refuses an encrypted stream, and tiered storage
                 outside `GeoMode.GeoLink`, keeps its name and options, and can
                 add partitions but never delete one.
-            geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
+            `geo_mode`: How a geo topic writes its messages, as `GeoMode | None`.
                 `None` resolves to `GeoMode.Geo` on a geo topic.
                 `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
                 fixes `tiered_storage` to on. Every mode fixes both durability
                 policies to `Durability.PERSISTED`. A topic update switches a
                 geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
                 server refuses any mode on a normal topic.
-            fresh_upload_interval: Longest time a send waits for the upload of
+            `fresh_upload_interval`: Longest time a send waits for the upload of
                 its fresh object to start, at most 10 seconds. One object
                 carries the sends of every partition a shard leads.
-            consumer_offset_upload_interval: Shortest time between two uploads
+            `consumer_offset_upload_interval`: Shortest time between two uploads
                 of the positions that the offsets consumer groups store
                 themselves wait for, at most 1 second. Zero answers such a
                 store at its local commit.
-            positions_publish_interval: How often a node uploads the changed
+            `positions_publish_interval`: How often a node uploads the changed
                 positions of the topic's consumer groups, above zero.
-            tombstone_grace: How long the tombstone and the objects of the
+            `tombstone_grace`: How long the tombstone and the objects of the
                 deleted topic stay in the object store, above zero.
-            positions_resume_timeout: How long, after a node starts, the group
+            `positions_resume_timeout`: How long, after a node starts, the group
                 polls of the topic's partitions wait for the positions of the
                 geo peers. Zero does not wait.
-            long_term_rewrite_max_interval: Longest wait between two long-term
+            `long_term_rewrite_max_interval`: Longest wait between two long-term
                 rewrites of a partition, at least 1 second.
-            read_cache_size: Memory in bytes as `int | None` that each node
+            `read_cache_size`: Memory in bytes as `int | None` that each node
                 keeps for what the topic's reads fetch from the object store,
                 divided between its partitions. A partition's share is a limit
                 within the read cache of its shard, not a reservation. Zero
                 keeps nothing they fetch, otherwise at least 512 KiB. `None`
                 leaves it unset, so each node applies its `[tiered_storage]`
                 setting of the same name. Any topic type takes it.
-            read_ahead: Most bytes as `int | None` that readahead fetches in
+            `read_ahead`: Most bytes as `int | None` that readahead fetches in
                 front of a sequential reader of the topic. Zero turns readahead
                 off, otherwise at least 128 KiB, and at most an eighth of a
                 `read_cache_size` above zero. `None` leaves it unset, so each
@@ -6409,12 +8025,12 @@ class TopicOptions:
                 wins on collision.
 
         Raises:
-            ValueError: If `message_expiry`, `max_topic_size`,
+            `ValueError`: If `message_expiry`, `max_topic_size`,
                 `segment_max_age`, `local_retention_age` or
                 `local_retention_size` is out of range, or a duration is
                 negative or longer than `2**64 - 1` microseconds.
-            RuntimeError: If `compression_algorithm` names no known algorithm.
-            TypeError: If a durability is not a `Durability`.
+            `RuntimeError`: If `compression_algorithm` names no known algorithm.
+            `TypeError`: If a durability is not a `Durability`.
         """
 
 @typing.final
@@ -6464,13 +8080,13 @@ class TopicPermissions:
         `poll_messages`.
 
         Args:
-            manage_topic: Allow managing the topic; includes `read_topic` and
+            `manage_topic`: Allow managing the topic; includes `read_topic` and
                 `send_messages`.
-            read_topic: Allow reading the topic and managing its consumer
+            `read_topic`: Allow reading the topic and managing its consumer
                 groups (including create and delete); includes `poll_messages`.
-            poll_messages: Allow polling messages from the topic and managing
+            `poll_messages`: Allow polling messages from the topic and managing
                 its consumer offsets.
-            send_messages: Allow sending messages to the topic.
+            `send_messages`: Allow sending messages to the topic.
         """
 
 @typing.final
@@ -6505,6 +8121,41 @@ class TopicsPage:
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
         """
+
+@typing.final
+class TransportEndpoints:
+    r"""
+    Client transport ports of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+    ) -> TransportEndpoints: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class UserHeaders(dict):
@@ -6712,28 +8363,28 @@ class WebSocketConfig:
         Constructs a WebSocket configuration.
 
         Args:
-            server_address: `host:port` of the Iggy server. Defaults to `127.0.0.1:8092`.
-            auto_login: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
-            pending_operations: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
+            `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8092`.
+            `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
+            `pending_operations`: Client-wide mutation limits; defaults to 256 operations and 64 MiB.
             reconnection: Reconnection policy. Defaults to `WebSocketReconnectionConfig()`.
-            heartbeat_interval: Interval of heartbeats sent by the client. Defaults to 5 seconds.
+            `heartbeat_interval`: Interval of heartbeats sent by the client. Defaults to 5 seconds.
             framing: Frame- and buffer-level options. Defaults to `WebSocketFramingConfig()`.
-            tls_enabled: Whether to connect over TLS. Defaults to disabled.
-            tls_domain: Domain to validate the certificate against. Defaults to
+            `tls_enabled`: Whether to connect over TLS. Defaults to disabled.
+            `tls_domain`: Domain to validate the certificate against. Defaults to
                 `localhost`. Empty means it is taken from the IP `server_address`
                 resolves to.
-            tls_ca_file: Path to the CA file for TLS. Read only when `tls_enabled`
+            `tls_ca_file`: Path to the CA file for TLS. Read only when `tls_enabled`
                 and `tls_validate_certificate` are both on; with either one off it
                 is kept but never consulted, so pairing it with
                 `tls_validate_certificate=False` pins nothing.
-            tls_validate_certificate: Whether to validate the server certificate.
+            `tls_validate_certificate`: Whether to validate the server certificate.
                 Defaults to `False`; only the TCP transport validates by default.
                 Disabling this accepts any certificate the server presents,
                 including self-signed and mismatched ones, and takes precedence
                 over `tls_ca_file`.
 
         Raises:
-            ValueError: If `server_address` is not a valid `host:port` pair, if a
+            `ValueError`: If `server_address` is not a valid `host:port` pair, if a
                 duration is negative, or if `heartbeat_interval` is zero.
         """
     def __repr__(self) -> builtins.str: ...
@@ -6766,37 +8417,37 @@ class WebSocketFramingConfig:
         write_buffer_size: builtins.int | None = None,
         max_write_buffer_size: builtins.int | None = None,
         max_message_size: builtins.int | None = 64 << 20,
-        max_frame_size: builtins.int | None = 64156564,
+        max_frame_size: builtins.int | None = 64_156_564,
         accept_unmasked_frames: builtins.bool | None = None,
     ) -> WebSocketFramingConfig:
         r"""
         Constructs a WebSocket framing configuration.
 
         Args:
-            read_buffer_size: Read buffer size in bytes. Defaults to 128 KiB.
-            write_buffer_size: Write buffer size in bytes. Defaults to 128 KiB.
-            max_write_buffer_size: Maximum write buffer size in bytes. Defaults to
+            `read_buffer_size`: Read buffer size in bytes. Defaults to 128 KiB.
+            `write_buffer_size`: Write buffer size in bytes. Defaults to 128 KiB.
+            `max_write_buffer_size`: Maximum write buffer size in bytes. Defaults to
                 unbounded, which reads back as the largest value a pointer-sized
                 unsigned integer holds rather than as `None`.
-            max_message_size: Maximum message size in bytes, or an explicit `None`
+            `max_message_size`: Maximum message size in bytes, or an explicit `None`
                 to lift the limit entirely. Omitting the argument is not the same
                 as passing `None`: it keeps the underlying default of 64 MiB.
                 Lifting the limit lets a peer queue an arbitrarily large message
                 in memory, so prefer a finite value.
-            max_frame_size: Maximum frame size in bytes, or an explicit `None` to
+            `max_frame_size`: Maximum frame size in bytes, or an explicit `None` to
                 lift the limit entirely. Omitting the argument keeps the SDK
                 default of 64,156,564 bytes, which holds the largest reply of one
                 record, with the same caveat as `max_message_size`.
-            accept_unmasked_frames: Whether to accept unmasked frames. Defaults to
+            `accept_unmasked_frames`: Whether to accept unmasked frames. Defaults to
                 `False`; clients should typically keep this off for RFC compliance.
 
         Raises:
-            ValueError: If a numeric field is outside the range of a pointer-sized
+            `ValueError`: If a numeric field is outside the range of a pointer-sized
                 unsigned integer, or if `max_write_buffer_size` does not come out
                 greater than `write_buffer_size`. tungstenite enforces the same
                 invariant with an `assert!` at connect time, which would otherwise
                 surface as an unrecoverable Rust panic instead of a `ValueError`.
-            OverflowError: If a numeric field does not fit a signed 128-bit integer,
+            `OverflowError`: If a numeric field does not fit a signed 128-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -6827,7 +8478,7 @@ class WebSocketReconnectionConfig:
 
         Args:
             enabled: Whether to reconnect at all. Defaults to enabled.
-            max_retries: Retry passes over known endpoints after the initial
+            `max_retries`: Retry passes over known endpoints after the initial
                 connect pass, or retries per background replica link. `None`
                 means unlimited; `0` permits only the initial attempt. An
                 explicit `connect()` may wait indefinitely with unlimited retries.
@@ -6838,13 +8489,13 @@ class WebSocketReconnectionConfig:
             interval: Base delay for exponential backoff with full jitter,
                 capped at 10 seconds. Defaults to 1 second. Explicit connect
                 starts immediately; background links wait before their first dial.
-            reestablish_after: Connection lifetime that resets a background
+            `reestablish_after`: Connection lifetime that resets a background
                 link's retry counter after loss. Defaults to 5 seconds.
 
         Raises:
-            ValueError: If a duration is negative, if `max_retries` is outside the
+            `ValueError`: If a duration is negative, if `max_retries` is outside the
                 range of an unsigned 32-bit integer, or if `interval` is zero.
-            OverflowError: If `max_retries` does not fit a signed 64-bit integer,
+            `OverflowError`: If `max_retries` does not fit a signed 64-bit integer,
                 raised by the underlying conversion before this constructor runs.
         """
     def __repr__(self) -> builtins.str: ...
@@ -6861,9 +8512,14 @@ def encryption_key_fingerprint(key: builtins.bytes | builtins.str) -> builtins.s
         key: Exactly 32 bytes, or their canonical standard padded base64 text.
 
     Raises:
-        ValueError: If `key` is not exactly 32 bytes or their canonical base64
+        `ValueError`: If `key` is not exactly 32 bytes or their canonical base64
             text. The message never contains the key.
-        TypeError: If `key` is neither `bytes` nor `str`.
+        `TypeError`: If `key` is neither `bytes` nor `str`.
+    """
+
+def generate_cluster_request_id() -> builtins.str:
+    r"""
+    Generate a fresh nonzero 128-bit cluster request id as 32 lowercase hex characters.
     """
 
 class Durability(str, enum.Enum):  # noqa: UP042

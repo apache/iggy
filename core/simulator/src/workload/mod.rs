@@ -26,9 +26,8 @@
 
 pub mod actions;
 pub mod auditor;
-pub mod change_log_oracle;
-pub mod effect;
-pub mod ids;
+mod change_log_oracle;
+mod effect;
 pub mod invariants;
 pub mod ops;
 pub mod options;
@@ -46,7 +45,7 @@ use crate::workload::ops::{
 use actions::Action;
 use auditor::{OnReply, ServerAuditor};
 use consensus::{MetadataHandle, PartitionsHandle};
-use effect::{Effect, SimCommand};
+use effect::Effect;
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::{
     AckLevel, GenericHeader, KIND_CONSUMER_GROUP, Operation, ReplyHeader, RoutedRequestHeader,
@@ -140,11 +139,18 @@ impl TransientRejection {
     }
 }
 
+/// A seeded generator of client requests and the checker of their replies. It
+/// samples each request from the shadow, records its expectation in the
+/// auditor, and applies each committed reply to the shadow.
 pub struct Workload {
     prng: Xoshiro256PlusPlus,
+    /// The expectation of every outstanding request.
     pub auditor: ServerAuditor,
+    /// The predicted server state that sampling reads and replies update.
     pub shadow: Shadow,
+    /// The knobs this workload runs with.
     pub options: WorkloadOptions,
+    /// The served polls, and the checks that each served message was committed.
     pub readback: PollReadback,
     /// Outstanding requests, keyed as the auditor keys its expectations so the two
     /// are removed together.
@@ -198,10 +204,12 @@ pub struct Workload {
 }
 
 impl Workload {
+    /// A workload over the fixture namespaces of `options`, with its PRNG
+    /// derived from `options.seed`.
     #[must_use]
     pub fn new(options: WorkloadOptions) -> Self {
         let prng = Xoshiro256PlusPlus::seed_from_u64(SimSeeds::derive(options.seed).workload);
-        let shadow = Shadow::new(options.namespaces.clone(), ids::IdPermutation::Identity);
+        let shadow = Shadow::new(options.namespaces.clone());
         // Both halves of the soundness precondition (see the field doc). Coupling
         // to the queue max disarms strict equality if it is raised, rather than
         // letting the assert fire on a legitimately raced outcome (a 2nd in-flight
@@ -550,7 +558,7 @@ impl Workload {
         self.build_request_with(client, |_, input| ops::build_message(client, input))
     }
 
-    pub fn build_request_on(
+    pub(crate) fn build_request_on(
         &mut self,
         client: &SimClient,
         sim: &Simulator,
@@ -642,16 +650,20 @@ impl Workload {
         Some((target, message))
     }
 
+    /// Offset stores sent with a stale owner token that the workload captured.
     #[must_use]
     pub const fn stale_owner_stores(&self) -> u64 {
         self.stale_owner_stores
     }
 
+    /// Stale owner stores that a partition refused with
+    /// `ConsumerGroupPartitionNotOwned`.
     #[must_use]
     pub const fn owner_fence_refusals(&self) -> u64 {
         self.owner_fence_refusals
     }
 
+    /// Group offset stores that the installed owner committed.
     #[must_use]
     pub const fn valid_owner_stores(&self) -> u64 {
         self.valid_owner_stores
@@ -671,13 +683,10 @@ impl Workload {
         }
     }
 
-    /// Validate and apply a reply. Returns [`SimCommand`]s the driver
-    /// must run against the simulator (e.g. `init_partition`); the
-    /// auditor stays transport-agnostic.
+    /// Validate and apply a reply.
     ///
-    /// Returns an empty `Vec` for unknown replies (duplicate or stale
-    /// at-least-once) and for `OnReply::NsMismatch`. See
-    /// [`auditor::ServerAuditor::on_reply`] for the per-variant contract.
+    /// Ignores unknown replies (duplicate or stale at-least-once). See
+    /// `auditor::ServerAuditor::on_reply` for the per-variant contract.
     ///
     /// # Panics
     /// If a metadata reply carries a committed result code outside the op's
@@ -686,24 +695,17 @@ impl Workload {
     /// it was sampled, a first fixture toggle finds its topic already gone or
     /// already there, or a group offset write commits from a client that never
     /// joined the group (all server bugs).
-    #[must_use = "returned SimCommands must be applied; call apply_sim_commands or use Workload::run"]
-    #[allow(clippy::too_many_lines)]
-    pub fn on_reply(&mut self, reply: &Message<ReplyHeader>) -> Vec<SimCommand> {
+    pub fn on_reply(&mut self, reply: &Message<ReplyHeader>) {
         let header = reply.header();
         let key = (header.client, header.request);
         let entry = match self.auditor.on_reply(key, header) {
             OnReply::Match(entry) => entry,
-            OnReply::NsMismatch => {
-                // Entry consumed; release slot, skip effects (misrouted).
-                self.release_outstanding(key);
-                return Vec::new();
-            }
-            OnReply::Unknown => return Vec::new(),
+            OnReply::Unknown => return,
         };
         if let InFlightInput::PollMessages(input) = &entry.input {
             let input = input.clone();
             self.on_poll_reply(key, entry, &input, reply);
-            return Vec::new();
+            return;
         }
         let namespace = IggyNamespace::from_raw(entry.request_namespace);
         if entry.action == Action::StoreStaleOwnerOffset {
@@ -729,68 +731,21 @@ impl Workload {
         // A transient refusal covers one attempt, not every network copy. Keep
         // the original request until its committed reply settles the outcome.
         if header.status != 0 {
-            if TransientRejection::from_code(header.status).is_some() {
-                self.auditor
-                    .note_transient_rejection(entry.action, header.status);
-                self.auditor.record_in_flight(key, entry);
-            } else {
-                // Only a replacement can take a fixture's history, and only one
-                // that had not settled when the request was sampled.
-                let replacements = self.shadow.replacements(namespace);
-                assert!(
-                    header.status != IggyError::HistoryUnavailable.as_code()
-                        || !self.options.namespaces.contains(&namespace)
-                        || replacements.may_replace(entry.replacements),
-                    "{:?} on fixture ns {namespace:?} got HistoryUnavailable \
-                     (replacements at sample {:?}, now {replacements:?}, client={}, \
-                     request={}, seed={:#x})",
-                    entry.action,
-                    entry.replacements,
-                    header.client,
-                    header.request,
-                    self.options.seed,
-                );
-                self.auditor.note_denial(entry.action, header.status);
-                self.finish_fixture_request(header.client, &entry, refusal);
-                self.release_outstanding(key);
-            }
-            return Vec::new();
+            self.on_refused_reply(key, entry, namespace, refusal, header);
+            return;
         }
 
         // Decode the committed result code. Metadata replies carry a
         // result section (see `ApplyReply::to_reply_body`); partition-plane
         // replies do not, hence the `is_metadata` gate.
         let committed_code = if header.operation.is_metadata() {
-            // `size` spans header + body, but `Message::try_from` never gates
-            // `size >= size_of::<ReplyHeader>()`, so a short `size` reaches here.
-            // Assert it (loud server-bug diagnostic) before the slice below
-            // panics with start > end.
-            assert!(
-                header.size as usize >= size_of::<ReplyHeader>(),
-                "metadata op {:?} reply size {} below header size {} (client={}, request={})",
-                entry.action,
-                header.size,
-                size_of::<ReplyHeader>(),
-                header.client,
-                header.request,
-            );
-            let body = &reply.as_slice()[size_of::<ReplyHeader>()..header.size as usize];
-            // A metadata reply always carries a well-formed result section, so
-            // `None` is a truncated/corrupt one: a server bug, not a silent Ok
-            // (the rejection->success flip "classify never guesses" forbids).
-            let Some(code) = result_code(body) else {
-                panic!(
-                    "metadata op {:?} reply has a truncated or corrupt result section \
-                     (client={}, request={})",
-                    entry.action, header.client, header.request,
-                );
-            };
+            let code = Self::metadata_result_code(reply, entry.action);
             // Dispatch also frames transient replies in the result section. They
             // establish no committed outcome for earlier copies of this request.
             if TransientRejection::from_code(code).is_some() {
                 self.auditor.note_transient_rejection(entry.action, code);
                 self.auditor.record_in_flight(key, entry);
-                return Vec::new();
+                return;
             }
 
             if !header.has_committed_result()
@@ -799,7 +754,7 @@ impl Workload {
                 self.auditor.note_denial(entry.action, code);
                 self.finish_fixture_request(header.client, &entry, refusal);
                 self.release_outstanding(key);
-                return Vec::new();
+                return;
             }
 
             // The state machine only commits codes its own result enum declares,
@@ -820,7 +775,7 @@ impl Workload {
                 self.auditor.note_committed_rejection();
                 self.finish_fixture_request(header.client, &entry, ToggleFate::Refused);
                 self.release_outstanding(key);
-                return Vec::new();
+                return;
             }
             code
         } else {
@@ -839,28 +794,7 @@ impl Workload {
         // added or every later name draw is made against a shadow missing one. A
         // FIRST attempt answering the same code is a genuine duplicate, which is why
         // the attempt count is the discriminator.
-        let classified = if attempts > 1
-            && entry.outcome
-                == InFlightOutcome::CreatePersonalAccessToken(
-                    ops::create_personal_access_token::Outcome::Ok,
-                )
-            && classified
-                == InFlightOutcome::CreatePersonalAccessToken(
-                    ops::create_personal_access_token::Outcome::AlreadyExists,
-                ) {
-            // Without the commit proof a client cannot settle its uncertain
-            // create, and its metadata requests stay blocked behind it.
-            assert!(
-                header.has_committed_result(),
-                "a refused PAT replay must prove that the original create committed \
-                 (client={}, request={})",
-                header.client,
-                header.request,
-            );
-            entry.outcome
-        } else {
-            classified
-        };
+        let classified = Self::token_replay_outcome(&entry, attempts, classified, header);
 
         // Equality oracle: the targeted outcome must match what committed. Sound
         // only for a fully serial run (see `strict_outcome_oracle`); with several
@@ -875,6 +809,132 @@ impl Workload {
             );
         }
 
+        self.apply_committed_outcome(key, &entry, namespace, classified, committed_code, header);
+    }
+
+    /// Settle a reply that carries a nonzero status: a transient refusal keeps the
+    /// request in flight, any other refusal finishes it.
+    ///
+    /// # Panics
+    /// If a fixture request is refused with `HistoryUnavailable` when no
+    /// replacement of the fixture was unsettled since it was sampled.
+    fn on_refused_reply(
+        &mut self,
+        key: (u128, u64),
+        entry: InFlight,
+        namespace: IggyNamespace,
+        refusal: ToggleFate,
+        header: &ReplyHeader,
+    ) {
+        if TransientRejection::from_code(header.status).is_some() {
+            self.auditor
+                .note_transient_rejection(entry.action, header.status);
+            self.auditor.record_in_flight(key, entry);
+        } else {
+            // Only a replacement can take a fixture's history, and only one
+            // that had not settled when the request was sampled.
+            let replacements = self.shadow.replacements(namespace);
+            assert!(
+                header.status != IggyError::HistoryUnavailable.as_code()
+                    || !self.options.namespaces.contains(&namespace)
+                    || replacements.may_replace(entry.replacements),
+                "{:?} on fixture ns {namespace:?} got HistoryUnavailable \
+                 (replacements at sample {:?}, now {replacements:?}, client={}, \
+                 request={}, seed={:#x})",
+                entry.action,
+                entry.replacements,
+                header.client,
+                header.request,
+                self.options.seed,
+            );
+            self.auditor.note_denial(entry.action, header.status);
+            self.finish_fixture_request(header.client, &entry, refusal);
+            self.release_outstanding(key);
+        }
+    }
+
+    /// The result code in the result section of a metadata reply.
+    ///
+    /// # Panics
+    /// If the reply size is below the header size, or if the result section is
+    /// truncated or corrupt (server bugs).
+    fn metadata_result_code(reply: &Message<ReplyHeader>, action: Action) -> u32 {
+        let header = reply.header();
+        // `size` spans header + body, but `Message::try_from` never gates
+        // `size >= size_of::<ReplyHeader>()`, so a short `size` reaches here.
+        // Assert it (loud server-bug diagnostic) before the slice below
+        // panics with start > end.
+        assert!(
+            header.size as usize >= size_of::<ReplyHeader>(),
+            "metadata op {:?} reply size {} below header size {} (client={}, request={})",
+            action,
+            header.size,
+            size_of::<ReplyHeader>(),
+            header.client,
+            header.request,
+        );
+        let body = &reply.as_slice()[size_of::<ReplyHeader>()..header.size as usize];
+        // A metadata reply always carries a well-formed result section, so
+        // `None` is a truncated/corrupt one: a server bug, not a silent Ok
+        // (the rejection->success flip "classify never guesses" forbids).
+        let Some(code) = result_code(body) else {
+            panic!(
+                "metadata op {:?} reply has a truncated or corrupt result section \
+                 (client={}, request={})",
+                action, header.client, header.request,
+            );
+        };
+        code
+    }
+
+    /// The outcome that committed for `entry`: `classified`, except for a resent
+    /// `CreatePersonalAccessToken` whose refused replay proves that the original
+    /// create committed.
+    ///
+    /// # Panics
+    /// If such a refused replay carries no proof that the original create
+    /// committed.
+    fn token_replay_outcome(
+        entry: &InFlight,
+        attempts: u32,
+        classified: InFlightOutcome,
+        header: &ReplyHeader,
+    ) -> InFlightOutcome {
+        if attempts > 1
+            && entry.outcome
+                == InFlightOutcome::CreatePersonalAccessToken(
+                    ops::create_personal_access_token::Outcome::Ok,
+                )
+            && classified
+                == InFlightOutcome::CreatePersonalAccessToken(
+                    ops::create_personal_access_token::Outcome::AlreadyExists,
+                )
+        {
+            // Without the commit proof a client cannot settle its uncertain
+            // create, and its metadata requests stay blocked behind it.
+            assert!(
+                header.has_committed_result(),
+                "a refused PAT replay must prove that the original create committed \
+                 (client={}, request={})",
+                header.client,
+                header.request,
+            );
+            entry.outcome
+        } else {
+            classified
+        }
+    }
+
+    /// Drive the shadow off the outcome that committed and finish the request.
+    fn apply_committed_outcome(
+        &mut self,
+        key: (u128, u64),
+        entry: &InFlight,
+        namespace: IggyNamespace,
+        classified: InFlightOutcome,
+        committed_code: u32,
+        header: &ReplyHeader,
+    ) {
         // Effect-follows-actual: drive the shadow off the committed outcome, never
         // the targeted one. Success mutates; a nonzero code is a committed no-op
         // whose `predicted_effect` is `Effect::None`. Keeps the shadow correct
@@ -901,8 +961,8 @@ impl Workload {
         } else {
             ToggleFate::Refused
         };
-        self.finish_fixture_request(header.client, &entry, fate);
-        self.assert_group_writer_joined(&entry, header);
+        self.finish_fixture_request(header.client, entry, fate);
+        self.assert_group_writer_joined(entry, header);
         if committed_code == 0
             && matches!(&entry.input, InFlightInput::StoreConsumerOffset(input)
                 if input.consumer_kind == KIND_CONSUMER_GROUP)
@@ -918,8 +978,6 @@ impl Workload {
         }
 
         self.release_outstanding(key);
-
-        result.sim_commands
     }
 
     /// Move the fixture topic that `entry` toggles, or the fixture group that it
@@ -960,6 +1018,11 @@ impl Workload {
         self.release_outstanding(key);
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two fixture requests move fixture state, and every other of the 27 ops \
+                  of `InFlightInput` finishes nothing here"
+    )]
     fn finish_fixture_request(&mut self, client_id: u128, entry: &InFlight, fate: ToggleFate) {
         match &entry.input {
             InFlightInput::ReplaceFixtureTopic(input) => {
@@ -1004,6 +1067,11 @@ impl Workload {
     /// becomes an owner, and the write binds only an owner of its own client and
     /// session. This is only the membership check; the partition state checker
     /// compares each offset with the preceding owner installation in its log.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only a group offset store or delete has a group writer, and every other of the \
+                  27 ops of `InFlightInput` has none to check"
+    )]
     fn assert_group_writer_joined(&self, entry: &InFlight, header: &ReplyHeader) {
         let (namespace, group_id) = match &entry.input {
             InFlightInput::StoreConsumerOffset(input)
@@ -1562,8 +1630,7 @@ fn step_until(
         }
         workload.tick();
         for reply in sim.step() {
-            let cmds = workload.on_reply(&reply);
-            apply_sim_commands(sim, &cmds);
+            workload.on_reply(&reply);
         }
         invariants.check(sim, workload);
     }
@@ -1705,8 +1772,7 @@ fn drive_tick(
         {
             continue;
         }
-        let cmds = workload.on_reply(&reply);
-        apply_sim_commands(sim, &cmds);
+        workload.on_reply(&reply);
     }
     workload.readback.check_served(sim, workload.options.seed);
     workload.compare_deleted_fixture_logs(sim);
@@ -1734,6 +1800,8 @@ pub struct FaultInjector {
 }
 
 impl FaultInjector {
+    /// An injector for `replica_count` replicas, with its fault PRNG derived
+    /// from `seed`. No replica has crashed yet.
     #[must_use]
     pub fn new(seed: u64, replica_count: u8) -> Self {
         Self {
@@ -1752,11 +1820,13 @@ impl FaultInjector {
         u8::try_from(self.last_transition.len()).unwrap_or(u8::MAX)
     }
 
+    /// Crashes this injector injected so far.
     #[must_use]
     pub const fn crashes(&self) -> u64 {
         self.crashes
     }
 
+    /// Restarts this injector performed so far.
     #[must_use]
     pub const fn restarts(&self) -> u64 {
         self.restarts
@@ -1995,19 +2065,6 @@ pub fn resubmit_due(sim: &mut Simulator, workload: &mut Workload) {
     for (target, message) in workload.due_resends() {
         let client_id = message.header().client;
         sim.submit_request(client_id, target, message.into_generic());
-    }
-}
-
-/// Apply `SimCommand`s returned by [`Workload::on_reply`].
-///
-/// Callers must invoke this (or [`run`]) for every batch of returned
-/// commands; the auditor itself stays transport-agnostic so the workload
-/// can be reused outside the in-process simulator.
-pub fn apply_sim_commands(sim: &mut Simulator, cmds: &[SimCommand]) {
-    for cmd in cmds {
-        match cmd {
-            SimCommand::InitPartition { ns } => sim.init_partition(*ns),
-        }
     }
 }
 

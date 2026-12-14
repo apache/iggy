@@ -18,6 +18,7 @@
 mod link;
 
 use super::*;
+use crate::dispatch::test_support::assert_shadow_topic_at_frame_limit;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_object_store::TopicGeoMode;
@@ -131,7 +132,17 @@ fn apply_plan<'a>(inner: &mut StreamsInner, peers: impl Into<Views<'a>>) {
         ShadowTopicRequest::AddPartitions { create, .. } => {
             create.partitions = assignments(create.request.partitions_count, 200);
         }
-        _ => {}
+        ShadowTopicRequest::CreateStream { .. }
+        | ShadowTopicRequest::RenameStream { .. }
+        | ShadowTopicRequest::RemoveStream { .. }
+        | ShadowTopicRequest::DetachTopic { .. }
+        | ShadowTopicRequest::RemoveTopic { .. }
+        | ShadowTopicRequest::RestoreStream { .. }
+        | ShadowTopicRequest::RestoreTopic { .. }
+        | ShadowTopicRequest::SetReadCache { .. }
+        | ShadowTopicRequest::FollowSuccessor { .. }
+        | ShadowTopicRequest::SetGeoMode { .. }
+        | ShadowTopicRequest::RestorePartitions { .. } => {}
     }
     apply(inner, &proposal);
 }
@@ -221,6 +232,31 @@ fn given_a_live_object_of_a_new_stream_when_planning_should_create_its_shadow_st
             name: WireName::new(SHADOW_NAME).unwrap(),
         })
     );
+}
+
+#[compio::test]
+async fn given_a_one_kib_frame_when_adopting_should_fit_one_partition() {
+    const TOPIC_NAME_LEN: usize = 103;
+    let peers = view([TopicObject {
+        topic_name: "t".repeat(TOPIC_NAME_LEN),
+        ..counted(1)
+    }]);
+    let mut inner = StreamsInner::new();
+    let propose = |inner: &StreamsInner| {
+        plan(
+            inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &Growths::default(),
+        )
+        .proposal
+        .unwrap()
+    };
+    let stream = propose(&inner);
+    apply(&mut inner, &stream);
+    Box::pin(assert_shadow_topic_at_frame_limit(stream, propose(&inner))).await;
 }
 
 #[test]

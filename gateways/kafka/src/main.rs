@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `iggy-gateway-kafka` binary. It reads its configuration from the `IGGY_KAFKA_*` environment,
+//! connects to Iggy, and serves Kafka clients until a shutdown signal. With `--check-ready` or
+//! `--check-live` it asks that endpoint of a running gateway instead.
+
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -161,7 +165,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = if let Some(outcome) = stopped_alone {
         outcome
     } else {
-        let _ = tx.send(());
+        // Fails only once the server dropped its receiver, so it no longer waits for this signal.
+        let _: Option<usize> = tx.send(()).ok();
         server_task.await
     };
     close_bridge(bridge.as_deref()).await;
@@ -264,6 +269,12 @@ const KNOWN_KAFKA_ENV_VARS: &[&str] = &[
     "IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS",
     "IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED",
     "IGGY_KAFKA_HTTP_ADDR",
+    "IGGY_KAFKA_MAX_GROUPS",
+    "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+    "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+    "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+    "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+    "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
 ];
 
 /// The variables of the single-listener form, which `IGGY_KAFKA_LISTENERS` replaces as a whole.
@@ -451,6 +462,7 @@ fn load_config() -> Result<GatewayConfig, String> {
             .map_err(|e| format!("invalid IGGY_KAFKA_SHUTDOWN_DRAIN_TIMEOUT_SECS `{raw}`: {e}"))?;
         config.shutdown_drain_timeout = Duration::from_secs(secs);
     }
+    load_limits(&mut config)?;
     load_brokers(&mut config)?;
     // Not `parse_positive`: 0 is the default, and the right value for a single gateway.
     if let Some(raw) = env_var("IGGY_KAFKA_INSTANCE_ID") {
@@ -541,6 +553,39 @@ fn load_offsets_retention(raw: &str, log: CoordinatorLog) -> Result<Duration, St
         .checked_mul(60)
         .map(Duration::from_secs)
         .ok_or_else(|| format!("IGGY_KAFKA_OFFSETS_RETENTION_MINUTES {minutes} is too large"))
+}
+
+/// The consumer group caps and the topics one admin request can name, from the `IGGY_KAFKA_MAX_*`
+/// variables, in the range that [`GatewayConfig::check_limits`] accepts.
+fn load_limits(config: &mut GatewayConfig) -> Result<(), String> {
+    for (key, cap) in [
+        ("IGGY_KAFKA_MAX_GROUPS", &mut config.group.max_groups),
+        (
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            &mut config.group.max_members_per_group,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+            &mut config.group.max_total_members,
+        ),
+        (
+            "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+            &mut config.group.max_member_blob_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+            &mut config.group.max_group_roster_bytes,
+        ),
+        (
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+            &mut config.max_topics_per_admin_request,
+        ),
+    ] {
+        if let Some(raw) = env_var(key) {
+            *cap = parse_positive(key, &raw)?;
+        }
+    }
+    config.check_limits().map_err(|error| error.to_string())
 }
 
 /// This gateway's node id, the list of every gateway, and the endpoints named client networks are
@@ -860,6 +905,12 @@ fn reject_unread_topic_partitions(bridge_enabled: bool) -> Result<(), String> {
 }
 
 /// Wait for Ctrl-C (SIGINT) or, on Unix, SIGTERM (`docker stop`).
+#[expect(
+    clippy::expect_used,
+    reason = "the handlers install when the `select!` in `serve` first polls this future, after \
+              the server task started, and that `select!` has no arm that stops the task on an \
+              error"
+)]
 async fn shutdown_signal() {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -869,7 +920,7 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
+        let _: Option<()> = signal::unix::signal(signal::unix::SignalKind::terminate())
             .expect("failed to install SIGTERM handler")
             .recv()
             .await;
@@ -906,6 +957,13 @@ mod tests {
     ///
     /// # Safety
     /// Only sound under `#[serial]`, see the note on the first test below.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn clear_gateway_env() {
         for key in KNOWN_KAFKA_ENV_VARS.iter().chain(&TOPIC_PARTITIONS_VARS) {
             unsafe {
@@ -915,6 +973,13 @@ mod tests {
     }
 
     /// Runs `load_config` with exactly `vars` set, then clears them again.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn load_with(vars: &[(&str, &str)]) -> Result<super::GatewayConfig, String> {
         clear_gateway_env();
         for (key, value) in vars {
@@ -930,6 +995,12 @@ mod tests {
     /// On by default beside SASL and the bridge, off with `0`, and refused where nothing reads it.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_the_credential_cache_variable_should_set_turn_off_or_refuse_the_cache() {
         clear_gateway_env();
         let unset = load_credential_cache(true, true);
@@ -976,6 +1047,12 @@ mod tests {
     /// on its own.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys() {
         unsafe {
             std::env::set_var("IGGY_KAFKA_BIN_ADDR", "127.0.0.1:9093"); // typo: missing D
@@ -1146,6 +1223,12 @@ mod tests {
     /// are asked for.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_no_bridge_or_log_vars_when_loading_config_should_bridge_and_log_only_with_brokers() {
         let alone = load_with(&[]).expect("defaults load");
         assert_eq!(
@@ -1265,6 +1348,52 @@ mod tests {
         );
     }
 
+    /// The caps `load_limits` sets, in the order of its variables.
+    fn caps(config: &super::GatewayConfig) -> [usize; 6] {
+        [
+            config.group.max_groups,
+            config.group.max_members_per_group,
+            config.group.max_total_members,
+            config.group.max_member_blob_bytes,
+            config.group.max_group_roster_bytes,
+            config.max_topics_per_admin_request,
+        ]
+    }
+
+    const LIMIT_VARS: [&str; 6] = [
+        "IGGY_KAFKA_MAX_GROUPS",
+        "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+        "IGGY_KAFKA_MAX_TOTAL_MEMBERS",
+        "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+        "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+        "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+    ];
+
+    /// The README documents these defaults, so a change to one fails here first.
+    #[test]
+    #[serial]
+    fn given_limit_vars_when_loading_config_should_set_each_cap() {
+        let defaults = load_with(&[]).expect("defaults load");
+        let raised = load_with(&[
+            ("IGGY_KAFKA_MAX_GROUPS", "5000"),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", "2000"),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", "50000"),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", "1048576"),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", "16777216"),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", "4096"),
+        ])
+        .expect("raised caps load");
+
+        assert_eq!(
+            caps(&defaults),
+            [1000, 1000, 10_000, 64 * 1024, 4 * 1024 * 1024, 100]
+        );
+        assert_eq!(
+            caps(&raised),
+            [5000, 2000, 50_000, 1024 * 1024, 16 * 1024 * 1024, 4096]
+        );
+    }
+
     #[test]
     #[serial]
     fn given_an_invalid_offsets_retention_when_loading_config_should_refuse_and_name_it() {
@@ -1336,9 +1465,40 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial]
+    fn given_an_invalid_limit_when_loading_config_should_refuse_and_name_it() {
+        for var in LIMIT_VARS {
+            for raw in ["0", "-1", "64KiB", ""] {
+                let error = load_with(&[(var, raw)])
+                    .err()
+                    .unwrap_or_else(|| panic!("{var}=`{raw}` must be refused"));
+                assert!(error.contains(var), "{var}=`{raw}`: {error}");
+            }
+        }
+
+        // The bounds guard refuses a request with more than 4096 array elements, and the SyncGroup
+        // of a group leader holds one assignment per member.
+        for var in [
+            "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+            "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+        ] {
+            let at_bound = load_with(&[(var, "4096")]).expect("the largest cap loads");
+            assert!(caps(&at_bound).contains(&4096), "{var}");
+            let error = load_with(&[(var, "4097")]).expect_err("one more is refused");
+            assert!(error.contains(var) && error.contains("4096"), "{error}");
+        }
+    }
+
     /// `#[serial]` for the same reason as the test above: it mutates process-wide env state.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_iggy_tls_with_nothing_dialing_iggy_should_refuse_to_start() {
         unsafe {
             std::env::set_var("IGGY_KAFKA_IGGY_TLS_ENABLED", "true");
@@ -1584,6 +1744,12 @@ mod tests {
     /// `reject_unknown_kafka_env_vars_flags_typo_but_accepts_known_keys` above.
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_an_http_address_should_parse_it_and_refuse_a_host_name() {
         clear_gateway_env();
         let unset = load_http_addr();

@@ -15,7 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Rust implementation of the Apache Iggy C++ bridge.
+
+#![expect(
+    clippy::struct_field_names,
+    clippy::vec_box,
+    clippy::too_many_arguments,
+    clippy::unnecessary_box_returns,
+    reason = "the C++ API owns opaque Rust objects in boxes and fixes these method signatures"
+)]
+
 mod client;
+mod cluster;
+use cluster::{
+    JoinGrantSecret, derive_join_grant_verifier, derive_join_grant_verifier_from_secret,
+    generate_cluster_request_id, generate_join_grant_secret,
+};
 mod consumer;
 mod identifier;
 mod messages;
@@ -38,13 +53,22 @@ use producer::Producer;
 use reader::PartitionReader;
 use std::sync::LazyLock;
 
+#[expect(
+    clippy::expect_used,
+    reason = "bridge calls require a working process-wide Tokio runtime"
+)]
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap()
+        .expect("failed to initialize the C++ client runtime")
 });
 
+#[allow(
+    unsafe_code,
+    clippy::allow_attributes,
+    reason = "CXX generates unsafe ABI shims and its bridge parser does not accept expect"
+)]
 #[cxx::bridge(namespace = "iggy::ffi")]
 mod ffi {
     /// Local to one call. Read after a bridge exception; IDs remain exact u64 values.
@@ -469,7 +493,6 @@ mod ffi {
         /// batch first. Empty for every other error: cxx has no `Option`, and
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
-        #[allow(clippy::vec_box)]
         skip: Vec<Box<Continuation>>,
         /// True for messages that a lost read committed and that the reader
         /// could not read again. The error is then `fetch_progress_uncertain`.
@@ -633,6 +656,400 @@ mod ffi {
         quic: u16,
         http: u16,
         websocket: u16,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterObserverRole {
+        Unknown,
+        Primary,
+        Backup,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterReachability {
+        Unknown,
+        Reachable,
+        Unreachable,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterActivationBlockerReason {
+        Readiness,
+        DurableCrossing,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterPlacementPhase {
+        AwaitingMetadataMembership,
+        Moving,
+        Completed,
+        Cancelled,
+        Maintaining,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationChoice {
+        Cancel,
+        Wait,
+        AddNode,
+        RestoreNode,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterGroupMovePhase {
+        Planned,
+        Staging,
+        CutCommitted,
+        Confirmed,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterStoreBlockerReason {
+        UnverifiedRoot,
+        UnreadableSegment,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationBlocker {
+        None,
+        AwaitingJoiner,
+        Expired,
+        NoEligibleDestination,
+        FailureBudget,
+        GroupBusy,
+        AwaitingMetadataMembership,
+        AwaitingMoves,
+        StorageUnknown,
+        HistoryFull,
+        PrimaryDuties,
+        UnavailableVoter,
+        RackLoss,
+        UniqueRepairSource,
+        StoreDuty,
+        ConfigurationEpochExhausted,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterMemberIntent {
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterCommittedRole {
+        None,
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterNodeStopKind {
+        Removed,
+        Assessed,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationKind {
+        Admission,
+        PartitionMove,
+        Evacuation,
+        Redistribution,
+        Replacement,
+        Maintenance,
+        MetadataMembership,
+        ReleaseActivation,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationState {
+        Pending,
+        Bound,
+        Cancelled,
+        Expired,
+        InProgress,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterSelectorKind {
+        Active,
+        Operation,
+        Request,
+    }
+
+    struct ClusterNodeEndpoint {
+        name: String,
+        ip: String,
+        tcp: u16,
+        quic: u16,
+        http: u16,
+        websocket: u16,
+        replica: u16,
+    }
+
+    struct ClusterObservation {
+        observer: u8,
+        observer_role: ClusterObserverRole,
+        metadata_view: u32,
+        configuration_epoch: u64,
+        served_at: u64,
+    }
+
+    struct MemberObservation {
+        reachability: ClusterReachability,
+        ready: bool,
+        answer_age: Vec<u64>,
+    }
+
+    struct ClusterMember {
+        node_id: u8,
+        endpoint: ClusterNodeEndpoint,
+        rack: Vec<String>,
+        intent: ClusterMemberIntent,
+        committed_role: ClusterCommittedRole,
+        storage_incarnation: String,
+        observation: MemberObservation,
+    }
+
+    struct ClusterMemberPage {
+        items: Vec<ClusterMember>,
+        next: Vec<String>,
+    }
+
+    struct ClusterMembers {
+        cluster_id: String,
+        revision: u64,
+        observation: ClusterObservation,
+        active_operation: Vec<u64>,
+        members: ClusterMemberPage,
+    }
+
+    struct ClusterActivationBlocker {
+        reason: ClusterActivationBlockerReason,
+        namespace_id: u64,
+        incarnation: u64,
+        configuration_epoch: u64,
+        node_id: u8,
+        storage_incarnation: String,
+    }
+
+    struct ClusterActivationStatus {
+        source_level: u32,
+        target_level: u32,
+        groups_total: u64,
+        groups_crossed: u64,
+        used_entries: u64,
+        reserved_entries: u64,
+        remaining_entries: u64,
+        used_bytes: u64,
+        reserved_bytes: u64,
+        remaining_bytes: u64,
+        blocker: Vec<ClusterActivationBlocker>,
+    }
+
+    struct ClusterNodeStop {
+        kind: ClusterNodeStopKind,
+        node_id: u8,
+        incarnation: String,
+        decided_op: u64,
+        safe: bool,
+        primaries: u32,
+        revision: u64,
+    }
+
+    struct ClusterPlacementStatus {
+        phase: ClusterPlacementPhase,
+        operation_revision: u64,
+        subject_nodes: Vec<u8>,
+        awaiting_voters: Vec<u8>,
+        groups_remaining: u64,
+        moves_in_flight: u32,
+        moves_started: u64,
+        moves_completed: u64,
+        moves_abandoned: u64,
+        last_progress_op: u64,
+        blocked_group: Vec<u64>,
+        blocked_node: Vec<u8>,
+        choices: Vec<ClusterOperationChoice>,
+        cancellable: bool,
+        stop: Vec<ClusterNodeStop>,
+    }
+
+    struct ClusterMetadataTransition {
+        phase: ClusterGroupMovePhase,
+        target_epoch: u64,
+        source_voters: Vec<u8>,
+        target_voters: Vec<u8>,
+        primary_node: u8,
+        staged_nodes: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+    }
+
+    struct ClusterStoreBlocker {
+        node: u8,
+        reason: ClusterStoreBlockerReason,
+        start_offset: Vec<u64>,
+    }
+
+    struct ClusterGroupMovement {
+        phase: ClusterGroupMovePhase,
+        operation_id: u64,
+        target_epoch: u64,
+        target_nodes: Vec<u8>,
+        primary_node: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+        witnesses_needed: u8,
+        witnesses_present: Vec<u8>,
+        missing_nodes: Vec<u8>,
+        released_nodes: Vec<u8>,
+        store_blocker: Vec<ClusterStoreBlocker>,
+    }
+
+    struct ClusterGroupActivation {
+        barrier_op: u64,
+        crossed: bool,
+    }
+
+    struct ClusterGroupProgress {
+        namespace_id: u64,
+        created_revision: u64,
+        view: u32,
+        commit: u64,
+        age: u64,
+        stale: bool,
+        movement: Vec<ClusterGroupMovement>,
+        activation: Vec<ClusterGroupActivation>,
+    }
+
+    struct ClusterGroupPage {
+        items: Vec<ClusterGroupProgress>,
+        next: Vec<String>,
+    }
+
+    struct ClusterOperation {
+        operation_id: u64,
+        request_id: String,
+        kind: ClusterOperationKind,
+        state: ClusterOperationState,
+        revision: u64,
+        node_id: u8,
+        created_at: u64,
+        expires_at: u64,
+        updated_op: u64,
+        bound_incarnation: String,
+        blocker: ClusterOperationBlocker,
+        observation: ClusterObservation,
+        placement: Vec<ClusterPlacementStatus>,
+        metadata: Vec<ClusterMetadataTransition>,
+        activation: Vec<ClusterActivationStatus>,
+        groups: ClusterGroupPage,
+    }
+
+    struct ClusterMutation {
+        operation_id: u64,
+        revision: u64,
+        node_id: u8,
+        existing: bool,
+    }
+
+    struct ClusterOperationSelector {
+        kind: ClusterSelectorKind,
+        operation_id: u64,
+        request_id: String,
+    }
+
+    struct AdmitClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        // An empty vector omits the slot. A present slot has exactly one entry.
+        requested_slot: Vec<u8>,
+        endpoint: ClusterNodeEndpoint,
+        // An empty vector omits the rack. A present rack has exactly one entry.
+        rack: Vec<String>,
+        grant_verifier: String,
+        expires_at: u64,
+    }
+
+    struct CancelClusterOperation {
+        request_id: String,
+        expected_revision: u64,
+        operation_id: u64,
+    }
+
+    struct MoveClusterPartition {
+        request_id: String,
+        expected_revision: u64,
+        stream_id: u32,
+        topic_id: u32,
+        partition_id: u32,
+        target_nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct EvacuateClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct RedistributeClusterNodes {
+        request_id: String,
+        expected_revision: u64,
+        node_ids: Vec<u8>,
+    }
+
+    struct ReplaceClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+        spare_node_id: u8,
+    }
+
+    struct MaintainClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct PromoteMetadataVoters {
+        request_id: String,
+        expected_revision: u64,
+        nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct RemoveMetadataVoter {
+        request_id: String,
+        expected_revision: u64,
+        node: u8,
+        primary_node: u8,
+    }
+
+    struct ActivateRelease {
+        request_id: String,
+        expected_revision: u64,
+        source_level: u32,
+        target_level: u32,
     }
 
     struct ClusterNode {
@@ -1126,6 +1543,7 @@ mod ffi {
         /// a change of the partition history fails with HistoryUnavailable
         /// (87).
         type Continuation;
+        type JoinGrantSecret;
         type PartitionReader;
         /// A poll that runs in the background, from `start_poll_messages`.
         /// Destroying it cancels the poll.
@@ -1290,7 +1708,6 @@ mod ffi {
             group_id: Identifier,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        #[allow(clippy::too_many_arguments)]
         fn store_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1359,7 +1776,6 @@ mod ffi {
         /// FetchProgressUncertain (14010) and blocks the partition on this
         /// client: later polls of it fail with PartitionLaneBlocked (14009)
         /// until `abandon_operation` of the operation that the error names.
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1374,7 +1790,6 @@ mod ffi {
         /// Reads on from the continuation of a batch of the same partition.
         /// A continuation of another partition fails with InvalidCommand (3).
         #[cxx_name = "poll_messages"]
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages_from(
             self: &Client,
             stream_id: Identifier,
@@ -1413,7 +1828,6 @@ mod ffi {
 
         /// Starts a poll in the background, as `poll_messages` does, so the
         /// caller can wait for it in steps or cancel it.
-        #[allow(clippy::too_many_arguments)]
         fn start_poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1522,7 +1936,6 @@ mod ffi {
 
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
-        #[allow(clippy::too_many_arguments)]
         fn send_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1638,7 +2051,6 @@ mod ffi {
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<UsersPage>;
-        #[allow(clippy::too_many_arguments)]
         fn create_user(
             self: &Client,
             username: String,
@@ -1674,6 +2086,75 @@ mod ffi {
             new_password: String,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        fn generate_cluster_request_id() -> Result<String>;
+        fn generate_join_grant_secret() -> Result<Box<JoinGrantSecret>>;
+        fn expose_hex(self: &JoinGrantSecret) -> String;
+        fn derive_join_grant_verifier_from_secret(
+            cluster_id: &str,
+            secret: &JoinGrantSecret,
+        ) -> Result<String>;
+        fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String>;
+        fn get_cluster_members_page(
+            self: &Client,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMembers>;
+        fn get_cluster_operation(
+            self: &Client,
+            selector: &ClusterOperationSelector,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterOperation>;
+        fn admit_cluster_node(
+            self: &Client,
+            request: AdmitClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn cancel_cluster_operation(
+            self: &Client,
+            request: &CancelClusterOperation,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn move_cluster_partition(
+            self: &Client,
+            request: MoveClusterPartition,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn evacuate_cluster_node(
+            self: &Client,
+            request: &EvacuateClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn redistribute_cluster_nodes(
+            self: &Client,
+            request: RedistributeClusterNodes,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn replace_cluster_node(
+            self: &Client,
+            request: &ReplaceClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn maintain_cluster_node(
+            self: &Client,
+            request: &MaintainClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn promote_metadata_voters(
+            self: &Client,
+            request: PromoteMetadataVoters,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn remove_metadata_voter(
+            self: &Client,
+            request: &RemoveMetadataVoter,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn activate_release(
+            self: &Client,
+            request: &ActivateRelease,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
         fn get_cluster_metadata(
             self: &Client,
             error_info: &mut ErrorInfo,

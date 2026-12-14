@@ -42,6 +42,8 @@ const TEST_VERBOSITY_ENV_VAR: &str = "IGGY_TEST_VERBOSE";
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CHECK_BUDGET: Duration = Duration::from_secs(20);
 
+/// An `iggy-connectors` process for one iggy-server. Drop stops it and frees
+/// its port.
 pub struct ConnectorsRuntimeHandle {
     server_id: u32,
     config: ConnectorsRuntimeConfig,
@@ -67,10 +69,14 @@ impl std::fmt::Debug for ConnectorsRuntimeHandle {
 }
 
 impl ConnectorsRuntimeHandle {
-    pub fn http_address(&self) -> SocketAddr {
+    /// The address of the runtime's HTTP API, reserved at construction.
+    #[must_use]
+    pub const fn http_address(&self) -> SocketAddr {
         self.server_address
     }
 
+    /// The base URL of the runtime's HTTP API, without a trailing slash.
+    #[must_use]
     pub fn http_url(&self) -> String {
         format!(
             "http://{}:{}",
@@ -79,24 +85,38 @@ impl ConnectorsRuntimeHandle {
         )
     }
 
+    /// The state directory of the runtime, passed as
+    /// `IGGY_CONNECTORS_STATE_PATH`.
+    #[must_use]
     pub fn state_path(&self) -> PathBuf {
         self.context.connectors_runtime_state_path(self.server_id)
     }
 
+    /// The captured stdout and stderr of the process, or a placeholder for a
+    /// stream that has no readable log file.
+    #[must_use]
     pub fn collect_logs(&self) -> (String, String) {
         common::collect_logs(&self.stdout_path, &self.stderr_path)
     }
 
+    /// Query options that the next start appends to the iggy-server address
+    /// after a `?`.
     pub fn set_iggy_connection_options(&mut self, options: impl Into<String>) {
         self.iggy_connection_options = Some(options.into());
     }
 
+    /// Removes the options of [`Self::set_iggy_connection_options`] for the
+    /// next start.
     pub fn clear_iggy_connection_options(&mut self) {
         self.iggy_connection_options = None;
     }
 
     /// Kills the runtime with SIGKILL, so that no flush or offset store of a graceful stop
     /// runs. Start it again with [`TestBinary::start`] and [`IggyServerDependent::wait_ready`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::Io`] when the kill or the wait for the exit fails.
     pub fn kill(&mut self) -> Result<(), TestBinaryError> {
         let Some(mut child) = self.child_handle.take() else {
             return Ok(());
@@ -140,6 +160,13 @@ impl ConnectorsRuntimeHandle {
 }
 
 impl ConnectorsRuntimeHandle {
+    /// A handle that is not started, with the id `server_id` in its log and
+    /// state paths. It reserves a free loopback port for the HTTP API.
+    ///
+    /// # Panics
+    ///
+    /// When no port can be reserved.
+    #[must_use]
     pub fn with_server_id(
         config: ConnectorsRuntimeConfig,
         context: Arc<TestContext>,
@@ -254,16 +281,15 @@ impl TestBinary for ConnectorsRuntimeHandle {
         if let Some(pid) = self.pid().filter(|&p| !common::is_process_alive(p)) {
             let (stdout, stderr) = self.collect_logs();
             panic!(
-                "Connector runtime (pid {}) has crashed\n\n\
-                 === STDOUT ===\n{}\n\n\
-                 === STDERR ===\n{}",
-                pid, stdout, stderr
+                "Connector runtime (pid {pid}) has crashed\n\n\
+                 === STDOUT ===\n{stdout}\n\n\
+                 === STDERR ===\n{stderr}"
             );
         }
     }
 
     fn pid(&self) -> Option<u32> {
-        self.child_handle.as_ref().map(|c| c.id())
+        self.child_handle.as_ref().map(Child::id)
     }
 }
 

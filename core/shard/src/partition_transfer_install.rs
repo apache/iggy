@@ -23,17 +23,25 @@ use super::{
     transfer_offer_is_behind, transfer_rearm_backoff, view_repair_sources,
 };
 
+use crate::metadata_transfer::StateChunkRequest;
+use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
-use consensus::{ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer};
+use consensus::{
+    ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
+};
 use iggy_binary_protocol::{Command, StateChunkHeader, StateTransferTargetHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::IggyPartition;
+use partitions::{IggyPartition, PartitionsConfig};
 
-use partitions::state_transfer::TransferArtifact;
+use partitions::state_transfer::{SpillError, SpilledSegment, StagedSegmentMeta, TransferArtifact};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
+
+/// What a complete partition transfer installs: the consumer offsets table,
+/// the segment chain if the manifest held one, and the staged segments.
+type VerifiedPartitionArtifacts = (Vec<u8>, Option<Vec<u8>>, Vec<StagedSegmentMeta>);
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -53,7 +61,6 @@ where
     /// Refuses the same way while the partition is tiered and this node
     /// cannot read its object store: the peer sends stored segments as chain
     /// records alone, and this replica could not read them after the install.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn arm_partition_transfer(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -177,7 +184,6 @@ where
     /// and nothing else is recovering it. The idempotence guards mirror
     /// `maybe_request_metadata_repair`: no-op unless Normal, not
     /// transferring, behind the frontier, and no session live.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     /// Open a journal-repair session against `peer`, if this partition needs
     /// one and the shard has room for it. `true` when a session was recorded.
     ///
@@ -301,6 +307,25 @@ where
         {
             return false;
         }
+        self.arm_partition_repair_session(partition, peer, commit_to_op, fetch_to_op)
+            .await;
+        true
+    }
+
+    /// Mint a repair session for the window from the next op the partition
+    /// needs up to `fetch_to_op`, and send its first request to `peer`. The
+    /// caller checked that the window is missing and that the shard has room
+    /// for one more session.
+    async fn arm_partition_repair_session(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        peer: u8,
+        commit_to_op: u64,
+        fetch_to_op: u64,
+    ) where
+        B: MessageBus,
+    {
+        let consensus = partition.consensus();
         let nonce = iggy_common::random_id::get_uuid();
         let from_op = consensus
             .view_log_repair_op()
@@ -335,16 +360,17 @@ where
         );
         self.send_request_prepares(
             partition.consensus(),
-            peer,
-            nonce,
-            from_op,
-            fetch_to_op,
-            partition.consensus().group(),
-            partition.created_revision(),
-            partition.note_proof_walk_request(),
+            PreparesRequest {
+                target: peer,
+                nonce,
+                from_op,
+                to_op: fetch_to_op,
+                namespace: partition.consensus().group(),
+                partition_incarnation: partition.created_revision(),
+                held_below_hole: partition.note_proof_walk_request(),
+            },
         )
         .await;
-        true
     }
 
     /// Request the op the view-log proof names once it climbed above the one the
@@ -353,7 +379,6 @@ where
     /// `RepairDone` pulls the same op, but a body that lands after its `RepairDone`
     /// moves the proof when nothing is left to notice, and the op would wait out
     /// the retry timer.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn request_moved_proof_op(&self, partition: &mut IggyPartition<B, SB>)
     where
         B: MessageBus,
@@ -374,13 +399,15 @@ where
         };
         self.send_request_prepares(
             partition.consensus(),
-            peer,
-            nonce,
-            proof_op,
-            to_op,
-            partition.consensus().group(),
-            partition.created_revision(),
-            partition.note_proof_walk_request(),
+            PreparesRequest {
+                target: peer,
+                nonce,
+                from_op: proof_op,
+                to_op,
+                namespace: partition.consensus().group(),
+                partition_incarnation: partition.created_revision(),
+                held_below_hole: partition.note_proof_walk_request(),
+            },
         )
         .await;
     }
@@ -388,7 +415,6 @@ where
     /// Partition twin of [`Self::retarget_metadata_repair`]: re-request the
     /// window from the view's primary after a repaired prepare the view log does
     /// not vouch for.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn retarget_partition_repair(&self, partition: &mut IggyPartition<B, SB>)
     where
         B: MessageBus,
@@ -426,13 +452,15 @@ where
         );
         self.send_request_prepares(
             partition.consensus(),
-            primary,
-            nonce,
-            from_op,
-            to_op,
-            partition.consensus().group(),
-            partition.created_revision(),
-            partition.note_proof_walk_request(),
+            PreparesRequest {
+                target: primary,
+                nonce,
+                from_op,
+                to_op,
+                namespace: partition.consensus().group(),
+                partition_incarnation: partition.created_revision(),
+                held_below_hole: partition.note_proof_walk_request(),
+            },
         )
         .await;
     }
@@ -449,7 +477,6 @@ where
     ///
     /// `avoid` is the peer a stall just gave up on, so rotation lands on a
     /// different sender instead of the head of the same list.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn request_partition_view_repair(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -513,13 +540,15 @@ where
         );
         self.send_request_prepares(
             partition.consensus(),
-            peer,
-            nonce,
-            from_op,
-            to_op,
-            namespace,
-            partition.created_revision(),
-            partition.note_proof_walk_request(),
+            PreparesRequest {
+                target: peer,
+                nonce,
+                from_op,
+                to_op,
+                namespace,
+                partition_incarnation: partition.created_revision(),
+                held_below_hole: partition.note_proof_walk_request(),
+            },
         )
         .await;
     }
@@ -527,7 +556,6 @@ where
     /// Receiver side of a partition descriptor: accept the manifest, adopt
     /// any reusable staged segments from an earlier attempt, and start
     /// pulling, or fall back to journal repair when the peer cannot serve.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn on_partition_state_transfer_target(
         &self,
         msg: &Message<StateTransferTargetHeader>,
@@ -579,145 +607,18 @@ where
                 .observe_primary(header.view, header.replica);
         }
         if header.available == 0 {
-            // A refusal the peer marked transient (its offer build is still
-            // flushing or hashing, which is routine under produce load) must
-            // not charge the consecutive-failure count:
-            // that count is reset only by a completed install, so ten routine
-            // refusals pin the re-arm backoff at its 1024x ceiling while nothing
-            // else recovers the partition -- repair keeps hitting the refused
-            // floor and will not arm while a re-arm is pending. A hard refusal
-            // (unreadable segment, failed flush) still charges.
-            let transient = header.unavailable_transient == 1;
-            tracing::info!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = header.group,
-                peer = header.replica,
-                transient,
-                "partition transfer peer cannot serve; backing off before re-arming"
-            );
-            if transient {
-                // Keep asking the refusing peer only while it is the primary
-                // this replica last heard from: only the primary serves, and its
-                // partial offer-build progress is memoized per node. The
-                // refusal's own view proves nothing, since a lagging replica
-                // stamps a view that climbed alone.
-                let is_hinted_primary =
-                    partition.consensus().primary_hint() == Some(header.replica);
-                self.rearm_partition_transfer_after_refusal(
-                    partition,
-                    header.replica,
-                    !is_hinted_primary,
-                )
-                .await;
-            } else {
-                self.abandon_or_rearm_partition_transfer(partition, header.replica)
-                    .await;
-            }
+            self.on_partition_transfer_refused(partition, &header).await;
             return;
         }
-        // The serving replica's own progress, carried by every descriptor: an
-        // offer from a replica that knows LESS than this one does is the phantom
-        // view-0 primary signature (a group whose directory vanished boots
-        // `init()`, comes up Normal at view 0, and an empty log is trivially
-        // caught up). Installing it would unlink a chain this replica already
-        // holds; nonce match alone cannot tell the two apart.
-        let local_view = partition.consensus().view();
-        let local_log_view = partition.consensus().log_view();
-        let local_commit_max = partition.consensus().commit_max();
-        // `commit_op` past the sender's OWN `commit_max` is self-contradictory:
-        // the offer cannot be built past the frontier its builder had. Nothing
-        // downstream bounds it above -- the install only refuses values BELOW
-        // the local floor, and the offsets-artifact cross-check compares two
-        // numbers the same peer chose -- so without this a peer offering
-        // `commit_op = u64::MAX` drives this replica's commit floor, sequencer
-        // and `commit_max` there and it reports itself fully committed.
-        if header.commit_op > header.commit_max {
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = header.group,
-                peer = header.replica,
-                serving_commit_op = header.commit_op,
-                serving_commit_max = header.commit_max,
-                "refusing a partition transfer offer whose commit_op exceeds the sender's \
-                 own commit frontier"
-            );
-            self.abandon_or_rearm_partition_transfer(partition, header.replica)
-                .await;
+        if self
+            .refuse_untrusted_partition_offer(partition, &header)
+            .await
+        {
             return;
         }
-        if transfer_offer_is_behind(
-            header.view,
-            header.commit_max,
-            local_log_view,
-            local_commit_max,
-        ) {
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = header.group,
-                peer = header.replica,
-                serving_view = header.view,
-                serving_commit_max = header.commit_max,
-                local_view,
-                local_log_view,
-                local_commit_max,
-                "refusing a partition transfer offer from a replica behind this one"
-            );
-            // ALWAYS rotate: this refusal is evidence about the peer, not about
-            // its timing, so re-asking it is the one thing that cannot help.
-            self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
-                .await;
+        let Some(entries) = self.decoded_partition_manifest(msg, &header) else {
             return;
-        }
-        let manifest_bytes =
-            &msg.as_slice()[size_of::<StateTransferTargetHeader>()..header.size as usize];
-        let entries = match consensus::decode_state_manifest(manifest_bytes) {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = header.group,
-                    %error,
-                    "partition transfer manifest rejected"
-                );
-                return;
-            }
         };
-        // Saturating: 65k entries of hostile lengths must refuse, not
-        // overflow-panic the debug-build sum before the cap check fires.
-        let total_len = entries
-            .iter()
-            .fold(0u64, |total, entry| total.saturating_add(entry.len));
-        // Per-KIND ceilings: only SEGMENT_LOG artifacts spill to disk as
-        // they complete, so anything else accumulates whole in memory and
-        // must be bounded by what its decoder could ever accept, not by the
-        // segment cap. An unknown kind is refused here rather than pulled:
-        // the install cannot represent it anyway.
-        let kind_capped = entries.iter().all(|entry| match entry.kind {
-            consensus::artifact_kind::SEGMENT_LOG => {
-                entry.len <= self.partition_artifact_len_max.get()
-            }
-            consensus::artifact_kind::CONSUMER_OFFSETS => {
-                entry.len <= Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX
-            }
-            consensus::artifact_kind::SEGMENT_CHAIN => {
-                entry.len <= partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX
-            }
-            _ => false,
-        });
-        if !kind_capped || total_len > Self::PARTITION_TRANSFER_TOTAL_LEN_MAX {
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = header.group,
-                total_len,
-                "partition transfer manifest exceeds artifact caps; refusing descriptor"
-            );
-            return;
-        }
         if partition
             .transfer()
             .is_some_and(|session| session.target_accepted)
@@ -762,9 +663,182 @@ where
         self.on_partition_transfer_progress(header.group).await;
     }
 
+    /// The peer refused the descriptor: schedule a re-arm. A transient refusal
+    /// charges nothing and stays on the peer while it is the hinted primary;
+    /// a hard refusal charges a transfer failure and rotates to the next peer.
+    async fn on_partition_transfer_refused(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        header: &StateTransferTargetHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        // A refusal the peer marked transient (its offer build is still
+        // flushing or hashing, which is routine under produce load) must
+        // not charge the consecutive-failure count:
+        // that count is reset only by a completed install, so ten routine
+        // refusals pin the re-arm backoff at its 1024x ceiling while nothing
+        // else recovers the partition -- repair keeps hitting the refused
+        // floor and will not arm while a re-arm is pending. A hard refusal
+        // (unreadable segment, failed flush) still charges.
+        let transient = header.unavailable_transient == 1;
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = header.group,
+            peer = header.replica,
+            transient,
+            "partition transfer peer cannot serve; backing off before re-arming"
+        );
+        if transient {
+            // Keep asking the refusing peer only while it is the primary
+            // this replica last heard from: only the primary serves, and its
+            // partial offer-build progress is memoized per node. The
+            // refusal's own view proves nothing, since a lagging replica
+            // stamps a view that climbed alone.
+            let is_hinted_primary = partition.consensus().primary_hint() == Some(header.replica);
+            self.rearm_partition_transfer_after_refusal(
+                partition,
+                header.replica,
+                !is_hinted_primary,
+            )
+            .await;
+        } else {
+            self.abandon_or_rearm_partition_transfer(partition, header.replica)
+                .await;
+        }
+    }
+
+    /// Refuse an offer whose `commit_op` exceeds the sender's own commit
+    /// frontier, or that comes from a replica behind this one, and schedule
+    /// the re-arm. Returns `true` when it refused the offer.
+    async fn refuse_untrusted_partition_offer(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        header: &StateTransferTargetHeader,
+    ) -> bool
+    where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        // The serving replica's own progress, carried by every descriptor: an
+        // offer from a replica that knows LESS than this one does is the phantom
+        // view-0 primary signature (a group whose directory vanished boots
+        // `init()`, comes up Normal at view 0, and an empty log is trivially
+        // caught up). Installing it would unlink a chain this replica already
+        // holds; nonce match alone cannot tell the two apart.
+        let local_view = partition.consensus().view();
+        let local_log_view = partition.consensus().log_view();
+        let local_commit_max = partition.consensus().commit_max();
+        // `commit_op` past the sender's OWN `commit_max` is self-contradictory:
+        // the offer cannot be built past the frontier its builder had. Nothing
+        // downstream bounds it above -- the install only refuses values BELOW
+        // the local floor, and the offsets-artifact cross-check compares two
+        // numbers the same peer chose -- so without this a peer offering
+        // `commit_op = u64::MAX` drives this replica's commit floor, sequencer
+        // and `commit_max` there and it reports itself fully committed.
+        if header.commit_op > header.commit_max {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                peer = header.replica,
+                serving_commit_op = header.commit_op,
+                serving_commit_max = header.commit_max,
+                "refusing a partition transfer offer whose commit_op exceeds the sender's \
+                 own commit frontier"
+            );
+            self.abandon_or_rearm_partition_transfer(partition, header.replica)
+                .await;
+            return true;
+        }
+        if transfer_offer_is_behind(
+            header.view,
+            header.commit_max,
+            local_log_view,
+            local_commit_max,
+        ) {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                peer = header.replica,
+                serving_view = header.view,
+                serving_commit_max = header.commit_max,
+                local_view,
+                local_log_view,
+                local_commit_max,
+                "refusing a partition transfer offer from a replica behind this one"
+            );
+            // ALWAYS rotate: this refusal is evidence about the peer, not about
+            // its timing, so re-asking it is the one thing that cannot help.
+            self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
+                .await;
+            return true;
+        }
+        false
+    }
+
+    /// The manifest of an offered partition descriptor, or `None` when it does
+    /// not decode, names an unknown artifact kind, or exceeds a cap.
+    fn decoded_partition_manifest(
+        &self,
+        msg: &Message<StateTransferTargetHeader>,
+        header: &StateTransferTargetHeader,
+    ) -> Option<Vec<StateArtifact>> {
+        let manifest_bytes =
+            &msg.as_slice()[size_of::<StateTransferTargetHeader>()..header.size as usize];
+        let entries = match consensus::decode_state_manifest(manifest_bytes) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = header.group,
+                    %error,
+                    "partition transfer manifest rejected"
+                );
+                return None;
+            }
+        };
+        // Saturating: 65k entries of hostile lengths must refuse, not
+        // overflow-panic the debug-build sum before the cap check fires.
+        let total_len = entries
+            .iter()
+            .fold(0u64, |total, entry| total.saturating_add(entry.len));
+        // Per-KIND ceilings: only SEGMENT_LOG artifacts spill to disk as
+        // they complete, so anything else accumulates whole in memory and
+        // must be bounded by what its decoder could ever accept, not by the
+        // segment cap. An unknown kind is refused here rather than pulled:
+        // the install cannot represent it anyway.
+        let kind_capped = entries.iter().all(|entry| match entry.kind {
+            consensus::artifact_kind::SEGMENT_LOG => {
+                entry.len <= self.partition_artifact_len_max.get()
+            }
+            consensus::artifact_kind::CONSUMER_OFFSETS => {
+                entry.len <= Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX
+            }
+            consensus::artifact_kind::SEGMENT_CHAIN => {
+                entry.len <= partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX
+            }
+            _ => false,
+        });
+        if !kind_capped || total_len > Self::PARTITION_TRANSFER_TOTAL_LEN_MAX {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                total_len,
+                "partition transfer manifest exceeds artifact caps; refusing descriptor"
+            );
+            return None;
+        }
+        Some(entries)
+    }
+
     /// Receive one partition chunk; spill a completed segment artifact, and
     /// on the last artifact verify + install + hand the tail to repair.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_partition_state_chunk(&self, msg: &Message<StateChunkHeader>)
     where
         B: MessageBus + 'static,
@@ -827,7 +901,6 @@ where
     /// Drive an in-flight partition transfer: spill newly completed segment
     /// artifacts, request the next missing chunk, or -- with everything
     /// complete -- install and hand the tail to journal repair.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn on_partition_transfer_progress(&self, namespace: u64)
     where
         B: MessageBus + 'static,
@@ -859,10 +932,10 @@ where
             }
             return;
         }
-        let Some(session) = partition.transfer() else {
+        let Some(entry_session) = partition.transfer() else {
             return;
         };
-        if !session.target_accepted {
+        if !entry_session.target_accepted {
             return;
         }
         // The reuse scan writes the staging names that a spill writes, so
@@ -879,100 +952,39 @@ where
             Some((artifact, seeded, session.peer, result))
         });
         if let Some((index, seeded, peer, result)) = landed_spill {
-            match result {
-                Ok(spilled) => {
-                    let meta = partition.accept_transfer_segment_spill(spilled);
-                    if let Some(session) = partition.transfer_mut() {
-                        session
-                            .slot
-                            .staged(meta.size.saturating_add(meta.index_size));
-                        session.artifacts[index] = TransferArtifact::Staged(meta);
-                    }
-                }
-                // The local prefix is not a prefix of the offered segment. The
-                // spill took the buffer, so the artifact pulls again from its
-                // first byte, and nothing about the peer is charged.
-                Err(partitions::state_transfer::SpillError::ManifestChecksum { .. }) if seeded => {
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace,
-                        artifact = index,
-                        "the local segment prefix does not match the offered artifact, \
-                         so the pull fetches the whole artifact"
-                    );
-                    return Box::pin(self.on_partition_transfer_progress(namespace)).await;
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace,
-                        artifact = index,
-                        %reason,
-                        "partition transfer segment failed validation at spill"
-                    );
-                    self.abandon_or_rearm_partition_transfer(partition, peer)
-                        .await;
-                    return;
-                }
+            if self
+                .land_partition_spill(partition, namespace, index, seeded, peer, result)
+                .await
+            {
+                return Box::pin(self.on_partition_transfer_progress(namespace)).await;
             }
-            return Box::pin(self.on_partition_transfer_progress(namespace)).await;
+            return;
         }
-        let Some(session) = partition.transfer() else {
+        let Some(spill_session) = partition.transfer() else {
             return;
         };
 
-        if session.spill.is_some() {
+        if spill_session.spill.is_some() {
             return;
         }
 
         // Spill any segment artifact that just completed, freeing its buffer.
-        let spill_candidate = session
-            .artifacts
-            .iter()
-            .enumerate()
-            .find_map(|(index, artifact)| {
-                artifact
-                    .pending()
-                    .is_some_and(|progress| {
-                        progress.entry.kind == consensus::artifact_kind::SEGMENT_LOG
-                            && progress.complete()
-                    })
-                    .then_some(index)
-            });
-        if let Some(index) = spill_candidate {
-            let (entry, bytes, prefix) = {
-                let Some(session) = partition.transfer_mut() else {
-                    return;
-                };
-                let prefix = match session.seed.take() {
-                    Some(partitions::state_transfer::PrefixSeed::Seeded { artifact, prefix })
-                        if artifact as usize == index =>
-                    {
-                        Some(prefix)
-                    }
-                    seed => {
-                        session.seed = seed;
-                        None
-                    }
-                };
-                let Some(progress) = session.artifacts[index].pending_mut() else {
-                    return;
-                };
-                let bytes = std::mem::take(&mut progress.buf);
-                (progress.entry, bytes, prefix)
-            };
-            let seeded = prefix.is_some();
-            let work = partition.begin_transfer_segment_spill(&entry, bytes, prefix);
-            if let Some(session) = partition.transfer_mut() {
-                session.idle_ticks = 0;
-                session.spill = Some(partitions::state_transfer::SegmentSpill {
-                    artifact: index,
-                    seeded,
-                    work,
+        let spill_candidate =
+            spill_session
+                .artifacts
+                .iter()
+                .enumerate()
+                .find_map(|(index, artifact)| {
+                    artifact
+                        .pending()
+                        .is_some_and(|progress| {
+                            progress.entry.kind == consensus::artifact_kind::SEGMENT_LOG
+                                && progress.complete()
+                        })
+                        .then_some(index)
                 });
-            }
+        if let Some(index) = spill_candidate {
+            begin_partition_segment_spill(partition, index);
             return;
         }
 
@@ -990,6 +1002,82 @@ where
             return;
         }
 
+        self.install_pulled_partition_transfer(partition, namespace, &config)
+            .await;
+    }
+
+    /// Apply the result of a segment spill that finished: stage the verified
+    /// segment, or let the artifact pull again from its first byte when the
+    /// local prefix did not match, or re-arm the transfer when the segment
+    /// failed validation. Returns `true` when the transfer goes on and must be
+    /// driven again.
+    async fn land_partition_spill(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+        index: usize,
+        seeded: bool,
+        peer: u8,
+        result: Result<SpilledSegment, SpillError>,
+    ) -> bool
+    where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        match result {
+            Ok(spilled) => {
+                let meta = partition.accept_transfer_segment_spill(spilled);
+                if let Some(session) = partition.transfer_mut() {
+                    session
+                        .slot
+                        .staged(meta.size.saturating_add(meta.index_size));
+                    session.artifacts[index] = TransferArtifact::Staged(meta);
+                }
+                true
+            }
+            // The local prefix is not a prefix of the offered segment. The
+            // spill took the buffer, so the artifact pulls again from its
+            // first byte, and nothing about the peer is charged.
+            Err(partitions::state_transfer::SpillError::ManifestChecksum { .. }) if seeded => {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = namespace,
+                    artifact = index,
+                    "the local segment prefix does not match the offered artifact, \
+                     so the pull fetches the whole artifact"
+                );
+                true
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = namespace,
+                    artifact = index,
+                    %reason,
+                    "partition transfer segment failed validation at spill"
+                );
+                self.abandon_or_rearm_partition_transfer(partition, peer)
+                    .await;
+                false
+            }
+        }
+    }
+
+    /// Take the complete session, verify its artifacts and install them, or
+    /// re-arm the transfer when they fail verification. With an I/O
+    /// dispatcher the install is queued and finishes later; without one it
+    /// runs here and hands the tail to journal repair.
+    async fn install_pulled_partition_transfer(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+        config: &PartitionsConfig,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
         // Everything present: verify + decode the offsets artifact, install.
         let Some(session) = partition.take_transfer() else {
             return;
@@ -1004,12 +1092,68 @@ where
         );
         let commit_op = session.commit_op;
         let peer = session.peer;
+        let Some((offsets_bytes, chain_bytes, staged)) =
+            self.verified_partition_artifacts(namespace, commit_op, session.artifacts)
+        else {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace,
+                "partition transfer artifacts failed verification; refusing install"
+            );
+            self.abandon_or_rearm_partition_transfer(partition, peer)
+                .await;
+            return;
+        };
+        partition
+            .consensus()
+            .set_state_transfer_stage(consensus::StateTransferStage::Installing);
+        let outcome = if partition.has_io_dispatcher() {
+            match partition.queue_state_transfer_install_with_chain(
+                commit_op,
+                staged,
+                &offsets_bytes,
+                chain_bytes.as_deref(),
+                peer,
+            ) {
+                Ok(()) => {
+                    partition.hold_install_slot(session.slot);
+                    return;
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            partition
+                .install_state_transfer_with_chain(
+                    config,
+                    commit_op,
+                    staged,
+                    &offsets_bytes,
+                    chain_bytes.as_deref(),
+                )
+                .await
+        };
+        self.finish_partition_install(namespace, peer, outcome)
+            .await;
+    }
+
+    /// Check the artifacts of a complete transfer: keep the staged segments,
+    /// and take exactly one offsets table and at most one segment chain that
+    /// pass their checksums. `None` when an artifact is damaged, of an unknown
+    /// kind or a duplicate, the offsets table is missing, or its frontier
+    /// disagrees with `commit_op`.
+    fn verified_partition_artifacts(
+        &self,
+        namespace: u64,
+        commit_op: u64,
+        artifacts: Vec<TransferArtifact>,
+    ) -> Option<VerifiedPartitionArtifacts> {
         let mut offsets_bytes: Option<Vec<u8>> = None;
         let mut offsets_frontier: Option<u64> = None;
         let mut chain_bytes: Option<Vec<u8>> = None;
         let mut damaged = false;
         let mut staged = Vec::new();
-        for artifact in session.artifacts {
+        for artifact in artifacts {
             let progress = match artifact {
                 TransferArtifact::Staged(meta) => {
                     staged.push(meta);
@@ -1063,50 +1207,10 @@ where
             );
             damaged = true;
         }
-        let Some(offsets_bytes) = offsets_bytes.filter(|_| !damaged) else {
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = namespace,
-                "partition transfer artifacts failed verification; refusing install"
-            );
-            self.abandon_or_rearm_partition_transfer(partition, peer)
-                .await;
-            return;
-        };
-        partition
-            .consensus()
-            .set_state_transfer_stage(consensus::StateTransferStage::Installing);
-        let outcome = if partition.has_io_dispatcher() {
-            match partition.queue_state_transfer_install_with_chain(
-                commit_op,
-                staged,
-                &offsets_bytes,
-                chain_bytes.as_deref(),
-                peer,
-            ) {
-                Ok(()) => {
-                    partition.hold_install_slot(session.slot);
-                    return;
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            partition
-                .install_state_transfer_with_chain(
-                    &config,
-                    commit_op,
-                    staged,
-                    &offsets_bytes,
-                    chain_bytes.as_deref(),
-                )
-                .await
-        };
-        self.finish_partition_install(namespace, peer, outcome)
-            .await;
+        let offsets_bytes = offsets_bytes.filter(|_| !damaged)?;
+        Some((offsets_bytes, chain_bytes, staged))
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn finish_partition_install(
         &self,
         namespace: u64,
@@ -1131,7 +1235,8 @@ where
             Ok(outcome) => {
                 // The installed chain can start below the committed delete
                 // watermark, and only the reconciler trims to it.
-                self.reconcile_needed
+                let _: bool = self
+                    .reconcile_needed
                     .borrow_mut()
                     .insert(IggyNamespace::from_raw(namespace));
                 partition.note_transfer_progress();
@@ -1145,7 +1250,7 @@ where
                     "partition state transfer installed; handing tail to journal repair"
                 );
                 partition.commit_journal(&config).await;
-                self.maybe_request_partition_repair(partition, peer).await;
+                let _: bool = self.maybe_request_partition_repair(partition, peer).await;
             }
             Err(
                 error @ partitions::state_transfer::PartitionInstallError::ConvergeFailed {
@@ -1201,7 +1306,6 @@ where
     /// generation-keyed budget never exhausted on a committing cluster.
     /// Journal repair does not run meanwhile: the re-arm owns recovery (see
     /// [`Self::maybe_request_partition_repair`]).
-    #[allow(clippy::future_not_send)]
     pub(super) async fn abandon_or_rearm_partition_transfer(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -1234,7 +1338,6 @@ where
     /// remedy: a restarted primary comes back at `commit_max = 0` (the
     /// partition journal is memory-only), so a rejoining backup would otherwise
     /// pin itself to it at a flat interval until the group's next election.
-    #[allow(clippy::future_not_send)]
     async fn rearm_partition_transfer_after_refusal(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -1285,7 +1388,6 @@ where
     /// that can answer nothing but another refusal, and the serving side's
     /// partial offer-build progress is memoized PER NODE, so the round spent on
     /// the backup also advances no hashing.
-    #[allow(clippy::future_not_send)]
     async fn schedule_partition_transfer_rearm(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -1346,7 +1448,6 @@ where
     /// it has to grow `[partition] transfer_served_cache_bytes_max` in step -- that
     /// budget is sized for exactly the concurrent lockstep pulls the in-flight
     /// cap allows.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn request_pending_partition_chunk(&self, namespace: u64)
     where
         B: MessageBus,
@@ -1389,20 +1490,61 @@ where
             )
         };
         if let Some((nonce, peer, artifact, offset, len)) = request {
-            self.send_request_state_chunk(
-                consensus_ids.0,
-                consensus_ids.1,
-                consensus_ids.2,
-                peer,
+            self.send_request_state_chunk(StateChunkRequest {
+                cluster: consensus_ids.0,
+                self_id: consensus_ids.1,
+                members: consensus_ids.2,
+                target: peer,
                 nonce,
                 namespace,
-                partition.created_revision(),
-                partition.consensus().configuration_epoch(),
+                partition_incarnation: partition.created_revision(),
+                configuration_epoch: partition.consensus().configuration_epoch(),
                 artifact,
                 offset,
                 len,
-            )
+            })
             .await;
         }
+    }
+}
+
+/// Start the spill of the completed segment artifact `index`: hand its
+/// buffer, with the local prefix seeded for it, to a spill and record the spill
+/// on the session.
+fn begin_partition_segment_spill<B, SB>(partition: &mut IggyPartition<B, SB>, index: usize)
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let (entry, bytes, prefix) = {
+        let Some(session) = partition.transfer_mut() else {
+            return;
+        };
+        let prefix = match session.seed.take() {
+            Some(partitions::state_transfer::PrefixSeed::Seeded { artifact, prefix })
+                if artifact as usize == index =>
+            {
+                Some(prefix)
+            }
+            seed => {
+                session.seed = seed;
+                None
+            }
+        };
+        let Some(progress) = session.artifacts[index].pending_mut() else {
+            return;
+        };
+        let bytes = std::mem::take(&mut progress.buf);
+        (progress.entry, bytes, prefix)
+    };
+    let seeded = prefix.is_some();
+    let work = partition.begin_transfer_segment_spill(&entry, bytes, prefix);
+    if let Some(session) = partition.transfer_mut() {
+        session.idle_ticks = 0;
+        session.spill = Some(partitions::state_transfer::SegmentSpill {
+            artifact: index,
+            seeded,
+            work,
+        });
     }
 }

@@ -36,6 +36,7 @@ use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
 use async_broadcast::{Receiver, Sender};
 use futures::{FutureExt, future::join_all};
+use iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
 use iggy_binary_protocol::requests::system::{
@@ -43,6 +44,7 @@ use iggy_binary_protocol::requests::system::{
 };
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
+use iggy_binary_protocol::version::server_protocol;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
@@ -174,6 +176,8 @@ struct Table {
     /// The endpoints of the last roster. A sweep dials them after the
     /// configured endpoint.
     roster: Vec<String>,
+    /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
+    clustered: bool,
 }
 
 #[derive(Debug)]
@@ -256,6 +260,7 @@ impl ReplicaLinks {
             bootstrap: None,
             metadata_primary: None,
             roster: Vec::new(),
+            clustered: false,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -750,6 +755,9 @@ impl LinksShared {
         self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
+        if !self.session.epoch().bound {
+            self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
+        }
         if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
             if failure.link_lost {
                 warn!(
@@ -1026,7 +1034,7 @@ impl LinksShared {
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
-        let version = SessionOwner::server_protocol(registered.server_protocol_version);
+        let version = server_protocol(registered.server_protocol_version);
         if declared != version {
             let identity = SessionIdentity {
                 client_id: self.session.session()?.client_id(),
@@ -1044,9 +1052,18 @@ impl LinksShared {
 
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
-        let declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
-        let reply = self.bind_identity(link, identity, declared).await?;
-        let version = SessionOwner::server_protocol(reply.server_protocol_version);
+        let mut declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = match self.bind_identity(link, identity, declared).await {
+            Err(IggyError::IncompatibleProtocolVersion(..))
+                if declared != IGGY_PROTOCOL_VERSION_MIN =>
+            {
+                declared = IGGY_PROTOCOL_VERSION_MIN;
+                self.session.record_protocol(declared);
+                self.bind_identity(link, identity, declared).await?
+            }
+            result => result?,
+        };
+        let version = server_protocol(reply.server_protocol_version);
         if version != declared {
             let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
             self.session.record_protocol(version);
@@ -1095,8 +1112,7 @@ impl LinksShared {
 
     /// Rebuilds the slots from the roster that `via` carried. A removed
     /// replica or a moved endpoint retires its link, so the requests that
-    /// hold it finish first. The slot of a one-node roster dials the
-    /// configured endpoint.
+    /// hold it finish first. A one-node roster uses the configured endpoint only until the client has seen a cluster. After a shrink it keeps the advertised endpoint.
     async fn apply_roster(
         self: &Arc<Self>,
         roster: &ClusterMetadata,
@@ -1123,7 +1139,15 @@ impl LinksShared {
         // A single node advertises its own view of its address, such as a
         // bind address or a container name. Only the configured endpoint is
         // known to reach it.
-        if wanted.len() == 1
+        let clustered = {
+            let table = self.table();
+            table.clustered
+                || roster.nodes.len() > 1
+                || (!table.slots.is_empty()
+                    && wanted.keys().any(|id| !table.slots.contains_key(id)))
+        };
+        if !clustered
+            && wanted.len() == 1
             && let Some(endpoint) = wanted.values_mut().next()
         {
             endpoint.clone_from(&self.configured_endpoint);
@@ -1134,7 +1158,7 @@ impl LinksShared {
             .find(|node| node.role == ClusterNodeRole::Leader)
             .map(|node| node.replica_id)
             .filter(|id| wanted.contains_key(id));
-        let adopt = self.bootstrap_replica(&wanted).await;
+        let adopt = self.bootstrap_replica(&wanted, clustered).await;
 
         let mut retired = Vec::new();
         let mut table = self.table();
@@ -1176,6 +1200,7 @@ impl LinksShared {
             );
         }
         table.metadata_primary = primary;
+        table.clustered |= clustered;
         table.roster = wanted.into_values().collect();
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
@@ -1186,11 +1211,14 @@ impl LinksShared {
     }
 
     /// The replica that the bootstrap link reaches, told by the address of
-    /// its socket. With one replica in the roster, that replica, because no
-    /// other one serves this transport.
-    async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
+    /// its socket. A single replica matches automatically only before the client has seen a cluster. After a shrink its advertised endpoint must match the socket.
+    async fn bootstrap_replica(
+        &self,
+        wanted: &BTreeMap<u8, String>,
+        clustered: bool,
+    ) -> Option<(Arc<Link>, u8)> {
         let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
-        if wanted.len() == 1 {
+        if !clustered && wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
         let peer = link.peer();
@@ -2640,6 +2668,24 @@ mod tests {
 
         assert_eq!(links.connection_address(), endpoint(1));
         assert_eq!(links.metadata_primary(), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_cluster_that_shrinks_when_only_a_non_seed_voter_remains_should_keep_its_link()
+    {
+        let cluster = FakeCluster::new(2);
+        let links = connected(&cluster, 2).await;
+        let survivor = links.link(Target::Replica(1)).unwrap();
+        *cluster.nodes.lock().unwrap() = vec![node(1, &ip(1), PORT, true)];
+        for _ in 0..2 {
+            links.refresh_roster(&survivor).await.unwrap();
+            assert_eq!(links.connection_address(), endpoint(1));
+            assert_eq!(links.ready_replicas(), [1]);
+            assert!(Arc::ptr_eq(
+                &survivor,
+                &links.link(Target::Replica(1)).unwrap()
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]

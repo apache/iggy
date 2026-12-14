@@ -109,7 +109,7 @@ impl MergeSchedule {
     /// merges for gets its passes already.
     pub fn press(&mut self, key: RewriteKey) {
         if self.active.is_none_or(|(active, _)| active != key) {
-            self.pressed.insert(key);
+            let _: bool = self.pressed.insert(key);
         }
     }
 
@@ -127,7 +127,7 @@ impl MergeSchedule {
     /// Merge for `key` and for no other partition, and pass over it again
     /// at `due_at`.
     pub fn hold(&mut self, key: RewriteKey, due_at: u64) {
-        self.pressed.remove(&key);
+        let _: bool = self.pressed.remove(&key);
         self.active = Some((key, due_at));
     }
 
@@ -238,7 +238,6 @@ where
     /// pass over the partition this shard merges for when that is due, and
     /// when the shard merges for none, pass over a partition whose log is
     /// near its limit, or scan for the next one.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn tick_long_term_merges(&self)
     where
         MJ: JournalHandle,
@@ -273,7 +272,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_segment_merge_finished(&self, finished: FinishedSegmentMerge)
     where
         MJ: JournalHandle,
@@ -310,7 +308,6 @@ where
     /// send its command again while the long-term log can still list it,
     /// and start the partition's next merge otherwise. The shard stays with
     /// the partition until it has nothing left to merge.
-    #[allow(clippy::future_not_send)]
     async fn run_merge_pass(&self, key: RewriteKey, pass: MergePass)
     where
         MJ: JournalHandle,
@@ -338,7 +335,9 @@ where
             };
             match partition.settle_segment_merge() {
                 MergeSettled::Waiting(stored) => MergeStep::Resend(stored),
-                settled => {
+                settled @ (MergeSettled::Nothing
+                | MergeSettled::Committed { .. }
+                | MergeSettled::Retired) => {
                     if let MergeSettled::Committed { replaced } = settled {
                         self.metrics.record_long_term_merge(replaced);
                     }
@@ -405,13 +404,13 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedSegmentMerge {
+            let finished_merge = Box::new(FinishedSegmentMerge {
                 namespace,
                 created_revision,
                 id,
                 outcome: merger.merge(merge, scope).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::SegmentMergeFinished(finished));
+            let frame = ShardFrame::lifecycle(LifecycleFrame::SegmentMergeFinished(finished_merge));
             // The partition starts no other merge until it sees this
             // result, so a refused frame must not lose it.
             if let Err(
@@ -428,7 +427,6 @@ where
     /// segment it stored. A merge that stored none frees the shard for the
     /// next scan, so a store that refuses is asked again an interval later
     /// and not in a loop.
-    #[allow(clippy::future_not_send)]
     async fn settle_segment_merge(&self, finished: FinishedSegmentMerge)
     where
         MJ: JournalHandle,
@@ -464,7 +462,6 @@ where
     /// offsets of, the way a client write is committed. Nothing waits for
     /// the reply: a command that is refused or lost leaves the merged
     /// segment stored, and the next pass sends it again.
-    #[allow(clippy::future_not_send)]
     async fn replace_segments(&self, namespace: IggyNamespace, merged: &ManifestSegment)
     where
         MJ: JournalHandle,
@@ -503,7 +500,6 @@ where
     /// builds under the number it is given, the way a client write is
     /// committed. Nothing waits for the reply: the pass that sent it reads
     /// what came of it from the log, and sends it again if need be.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn submit_long_term_command(
         &self,
         namespace: IggyNamespace,

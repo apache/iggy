@@ -337,7 +337,7 @@ async fn wait_for_acked_readable(
     let stream = Identifier::named(STREAM_NAME).unwrap();
     let topic = Identifier::named(TOPIC_NAME).unwrap();
     let deadline = tokio::time::Instant::now() + budget;
-    let want = acked.len() as u32 + 16;
+    let want = u32::try_from(acked.len()).unwrap() + 16;
     let mut state;
     loop {
         match client
@@ -712,7 +712,7 @@ fn flip_interior_byte(path: &Path, numerator: u64, denominator: u64) {
         path.display(),
         bytes.len()
     );
-    let at = (bytes.len() as u64 * numerator / denominator) as usize;
+    let at = usize::try_from(bytes.len() as u64 * numerator / denominator).unwrap();
     bytes[at] ^= 0xFF;
     fs::write(path, bytes).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
 }
@@ -725,7 +725,9 @@ fn assert_segment_logs_identical(data_paths: &[PathBuf], invariant: &str) {
         .map(|root| disk::collect_comparable_files(root, false))
         .collect();
     assert!(
-        per_node[0].keys().any(|key| key.ends_with(".log")),
+        per_node[0].keys().any(|key| Path::new(key)
+            .extension()
+            .is_some_and(|extension| extension == "log")),
         "node 0 holds no segment .log; the comparison would be vacuous"
     );
     let mut problems = Vec::new();
@@ -776,7 +778,7 @@ async fn given_a_graceful_stop_when_the_cluster_restarts_should_not_report_segme
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     harness
         .stop_all_at_once()
@@ -935,7 +937,7 @@ async fn given_a_torn_segment_tail_when_a_node_recovers_should_keep_size_counter
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     harness
         .stop()
@@ -1061,7 +1063,7 @@ async fn require_torn_primary_recovery(harness: &mut TestHarness, extension: &st
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     harness
         .stop()
@@ -1120,9 +1122,10 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
          the surgery needs to leave a real surviving prefix behind the stranded entry",
         positions.len()
     );
-    let log_size = fs::metadata(&log_path)
-        .map(|meta| meta.len())
-        .unwrap_or_else(|error| panic!("stat {}: {error}", log_path.display()));
+    let log_size = fs::metadata(&log_path).map_or_else(
+        |error| panic!("stat {}: {error}", log_path.display()),
+        |meta| meta.len(),
+    );
     // Keep whole batches and strand the last index entry past the log end.
     // Persisted WAL references lose the same bytes through their hard link.
     let cut_at = positions[positions.len() - 1];
@@ -1191,15 +1194,17 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
         // What is: the index describes only bytes the walk proved, which is the
         // property the stranded entry violated.
         let recovered_positions = index_positions(&index_path);
-        let recovered_index_len = fs::metadata(&index_path)
-            .map(|meta| meta.len())
-            .unwrap_or_else(|error| panic!("stat {}: {error}", index_path.display()));
-        let recovered_log_len = fs::metadata(&log_path)
-            .map(|meta| meta.len())
-            .unwrap_or_else(|error| panic!("stat {}: {error}", log_path.display()));
+        let recovered_index_len = fs::metadata(&index_path).map_or_else(
+            |error| panic!("stat {}: {error}", index_path.display()),
+            |meta| meta.len(),
+        );
+        let recovered_log_len = fs::metadata(&log_path).map_or_else(
+            |error| panic!("stat {}: {error}", log_path.display()),
+            |meta| meta.len(),
+        );
         if recovered_log_len == cut_at {
             assert_eq!(
-                recovered_index_len as usize % INDEX_ENTRY_SIZE,
+                usize::try_from(recovered_index_len).unwrap() % INDEX_ENTRY_SIZE,
                 0,
                 "the recovered index must hold whole entries; it is {recovered_index_len} bytes"
             );
@@ -1271,7 +1276,7 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     harness
         .stop()

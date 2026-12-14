@@ -151,10 +151,12 @@ async fn given_a_moved_partition_when_a_client_routing_by_view_writes_should_ref
         dispatch_partition_request(
             &shard,
             request_message(Operation::SendMessages, CLIENT, 1, 1, &[]),
-            CLIENT,
-            1,
-            origin,
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: CLIENT,
+                bound_session: 1,
+                origin,
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             Some(namespace.inner()),
             None,
@@ -240,6 +242,7 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -275,10 +278,12 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
         dispatch_partition_request(
             &shard,
             request_message(Operation::SendMessages, CLIENT, 1, 1, &body),
-            CLIENT,
-            1,
-            ClientOrigin::capture(&shard.bus, CLIENT),
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: CLIENT,
+                bound_session: 1,
+                origin: ClientOrigin::capture(&shard.bus, CLIENT),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             Some(namespace),
             None,
@@ -562,6 +567,7 @@ async fn given_topics_that_swap_names_after_the_namespace_resolved_when_rewritin
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -668,10 +674,12 @@ async fn given_expired_metadata_when_partition_writes_name_revoked_or_missing_to
             let admission = dispatch_partition_request(
                 &shard,
                 request_message(operation, 1, 1, count, &body),
-                1,
-                1,
-                ClientOrigin::capture(&shard.bus, 91),
-                Some(READER),
+                PartitionRequester {
+                    vsr_client_id: 1,
+                    bound_session: 1,
+                    origin: ClientOrigin::capture(&shard.bus, 91),
+                    acting_user_id: Some(READER),
+                },
                 None,
                 None,
                 None,
@@ -726,6 +734,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -745,6 +754,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -924,10 +934,12 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         dispatch_partition_request(
             &shard,
             request,
-            1,
-            1,
-            ClientOrigin::capture(&shard.bus, 91),
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: 1,
+                bound_session: 1,
+                origin: ClientOrigin::capture(&shard.bus, 91),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             None,
             None,

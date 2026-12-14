@@ -48,21 +48,25 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_topics_shape;
 use crate::protocol::handlers::topic_config::keys::{ConfigContext, topic_entries};
 use crate::protocol::handlers::topic_config::{
-    MAX_CONFIG_TOPICS, find_duplicate_names, log_compaction, log_retention_below_segment,
-    plan_create, topic_cap_message,
+    RequestedNames, log_compaction, log_retention_below_segment, plan_create, topic_cap_message,
 };
 use crate::protocol::handlers::{
     another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, may_manage_topics, respond_or_close,
-    unsupported_version_response,
+    handle_versioned_request, is_supported_version, log_undecoded_admin_request, may_manage_topics,
+    respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_CREATE_TOPICS,
     min_version: 2,
     max_version: 5,
 };
 
+/// Answers one `CreateTopics` request: creates each named topic in Iggy, with the settings that it
+/// names.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every topic. `None`, on a listener that
+/// authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -97,8 +101,11 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode CreateTopics request");
+            log_undecoded_admin_request(
+                "CreateTopics",
+                "one INVALID_REQUEST result for a topic with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreateTopics",
@@ -117,23 +124,21 @@ pub async fn handle(
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
 
-    let topic_names: Vec<&str> = req.topics.iter().map(|topic| topic.name.as_str()).collect();
-    let duplicate_names = find_duplicate_names(topic_names.iter().copied());
+    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
 
-    let distinct_bridge_backed: HashSet<&str> = topic_names
-        .iter()
-        .copied()
-        .filter(|name| !duplicate_names.contains(name))
-        .collect();
-    if distinct_bridge_backed.len() > MAX_CONFIG_TOPICS {
+    // A repeated name counts once, as in the other admin APIs, so a request over the cap
+    // creates nothing even when the names it repeats are left out.
+    let cap = state.max_topics_per_admin_request;
+    if names.distinct > cap {
         tracing::warn!(
-            distinct_topics = distinct_bridge_backed.len(),
-            max = MAX_CONFIG_TOPICS,
-            "CreateTopics request addresses too many distinct topics; rejecting"
+            distinct_topics = names.distinct,
+            max = cap,
+            "CreateTopics request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         // A server-imposed limit, not a malformed request. INVALID_REQUEST would blame the
         // client for a request Kafka itself would accept.
-        let message = StrBytes::from(topic_cap_message("CreateTopics"));
+        let message = StrBytes::from(topic_cap_message("CreateTopics", cap));
         let results = req
             .topics
             .iter()
@@ -159,7 +164,7 @@ pub async fn handle(
         bridge,
         &state.partition_growth,
         &req.topics,
-        &duplicate_names,
+        &names.duplicates,
         &request,
         deadline,
     )
@@ -564,7 +569,17 @@ fn bridge_error_result(
                     "the Iggy node has reached its partition limit".to_string(),
                 )))
         }
-        other => {
+        other @ (BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::Timeout
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. }) => {
             tracing::error!(kafka_topic, %other, "CreateTopics failed against the Iggy bridge");
             result
                 .with_error_code(error_code)
@@ -755,6 +770,10 @@ fn encode_inner(version: i16, topics: &[CreatableTopic], forced_error: i16) -> R
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use kafka_protocol::messages::TopicName;
     use kafka_protocol::messages::create_topics_request::CreatableTopicConfig;
@@ -1066,15 +1085,15 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicate_names_finds_a_name_repeated_across_two_requested_topics() {
+    fn requested_names_count_a_name_repeated_across_two_requested_topics_once() {
         let topics = [creatable_topic(1, 1), creatable_topic(1, 1)];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        let duplicates = find_duplicate_names(names);
-        assert_eq!(duplicates, HashSet::from(["orders"]));
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 1);
+        assert_eq!(names.duplicates, HashSet::from(["orders"]));
     }
 
     #[test]
-    fn find_duplicate_names_is_empty_when_every_name_is_unique() {
+    fn requested_names_hold_no_duplicate_when_every_name_is_unique() {
         let topics = [
             creatable_topic(1, 1),
             CreatableTopic::default()
@@ -1082,8 +1101,9 @@ mod tests {
                 .with_num_partitions(1)
                 .with_replication_factor(1),
         ];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        assert!(find_duplicate_names(names).is_empty());
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 2);
+        assert!(names.duplicates.is_empty());
     }
 
     #[test]

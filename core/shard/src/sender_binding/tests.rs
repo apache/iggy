@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that it \
+              does not check with `let _`"
+)]
+
 use super::*;
 use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
@@ -96,7 +103,6 @@ fn given_a_group_ordered_unlike_its_node_ids_when_classifying_should_translate_t
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repair_pulls() {
     let (shard, _inbox) = shard_of(&[0, 1, 2], &[LEARNER_NODE]);
     let learner = from(LEARNER_NODE);
@@ -140,17 +146,9 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
         (Command::ConsumerSessionHeartbeat, 1, false),
         (Command::SessionRetirementProgress, LEARNER_NODE, false),
     ] {
-        let heartbeat = Message::<ConsumerSessionHeartbeatHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, header: &mut ConsumerSessionHeartbeatHeader| {
-                header.command = command;
-                header.replica = claimed;
-                header.size = u32::try_from(HEADER_SIZE).unwrap();
-                header.retired_through = u64::from(command == Command::SessionRetirementProgress);
-                header.seal();
-            });
         assert_eq!(
             shard
-                .bind_replica_frame(&MessageBag::ConsumerSessionHeartbeat(heartbeat), learner)
+                .bind_replica_frame(&consumer_session_heartbeat(command, claimed), learner)
                 .is_some(),
             allowed
         );
@@ -184,19 +182,9 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
             false,
         ),
     ] {
-        let size = HEADER_SIZE + body_size;
-        let completion = Message::<ForwardCompletionHeader>::new(size).transmute_header(
-            |_, header: &mut ForwardCompletionHeader| {
-                header.command = Command::ForwardCompletion;
-                header.size = u32::try_from(size).unwrap();
-                header.replica = LEARNER_NODE;
-                header.operation = operation;
-                header.seal();
-            },
-        );
         assert_eq!(
             shard
-                .bind_replica_frame(&MessageBag::ForwardCompletion(completion), learner)
+                .bind_replica_frame(&learner_completion(operation, body_size), learner)
                 .is_some(),
             allowed
         );
@@ -639,6 +627,7 @@ fn from(link_node: u8) -> FrameOrigin {
     FrameOrigin {
         link_node,
         queued_at: configuration_installs(),
+        link: None,
     }
 }
 
@@ -805,6 +794,37 @@ fn request_state_transfer(member: u8) -> MessageBag {
                 header.replica = member;
                 header.command = Command::RequestStateTransfer;
                 header.size = u32::try_from(HEADER_SIZE).unwrap();
+            },
+        ),
+    )
+}
+
+fn consumer_session_heartbeat(command: Command, claimed: u8) -> MessageBag {
+    MessageBag::ConsumerSessionHeartbeat(
+        Message::<ConsumerSessionHeartbeatHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut ConsumerSessionHeartbeatHeader| {
+                header.command = command;
+                header.replica = claimed;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+                header.retired_through = u64::from(command == Command::SessionRetirementProgress);
+                header.seal();
+            },
+        ),
+    )
+}
+
+/// A `ForwardCompletion` of `operation` from the learner, with a body of
+/// `body_size` bytes.
+fn learner_completion(operation: Operation, body_size: usize) -> MessageBag {
+    let size = HEADER_SIZE + body_size;
+    MessageBag::ForwardCompletion(
+        Message::<ForwardCompletionHeader>::new(size).transmute_header(
+            |_, header: &mut ForwardCompletionHeader| {
+                header.command = Command::ForwardCompletion;
+                header.size = u32::try_from(size).unwrap();
+                header.replica = LEARNER_NODE;
+                header.operation = operation;
+                header.seal();
             },
         ),
     )

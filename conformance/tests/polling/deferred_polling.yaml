@@ -154,19 +154,28 @@ tests:
           messages: [{payload: two}]
 
   - description: A cancelled deferred poll does not commit its consumer offset.
+    run_on:
+      - transports: [tcp]
     create_entities:
-      - client: {id: client0}
+      - client: {id: client0, through_proxy: true}
     operations:
       - object: admin
         name: send_messages
-        arguments:
+        arguments: &send_unseen
           stream_id: orders
           topic_id: events
           partitioning: {partition_id: 2}
           messages: [{payload: unseen}]
+      # A first poll learns the route of the partition, so that the deferred poll goes out at
+      # once and parks before the cancel.
       - object: client0
         name: poll_messages
-        arguments:
+        arguments: {stream_id: orders, topic_id: events, partition_id: 2, strategy: first, count: 1}
+        expect_result:
+          messages: [{payload: unseen}]
+      - object: client0
+        name: poll_messages
+        arguments: &parked_poll
           stream_id: orders
           topic_id: events
           partition_id: 2
@@ -188,7 +197,7 @@ tests:
         arguments: {duration_ms: 2000}
       - object: client0
         name: poll_messages
-        arguments:
+        arguments: &read_cancel_check
           stream_id: orders
           topic_id: events
           partition_id: 2
@@ -197,6 +206,17 @@ tests:
           count: 10
         expect_result:
           messages: [{payload: unseen}]
+    # A cancel reuses the request number of its poll. A cancel frame with the number of the
+    # parked poll shows that the poll still waited when the cancel came.
+    expect_frames:
+      - client: client0
+        commands: [message.poll_deferred, message.cancel_deferred]
+        direction: request
+        frames:
+          - {command: message.poll_deferred, outcome: forwarded}
+          - {command: message.poll_deferred, request: {$$capture: parked}, outcome: forwarded}
+          - {command: message.cancel_deferred, request: {$$ref: parked}, outcome: forwarded}
+          - {command: message.poll_deferred, request: {$$not: {$$ref: parked}}, outcome: forwarded}
 
   - description: A partition reader returns the partition that holds messages.
     run_on:
@@ -390,11 +410,14 @@ tests:
         expect_error: {name: fetch_progress_uncertain, operation_id: {$$capture: lost}}
       - object: client0
         name: connect
+        within: 30s
       - object: client0
         name: login_user
         arguments:
           username: {$$ref: root_username}
           password: {$$ref: root_password}
+        within: 30s
+        expect_result: {user_id: 0}
       - object: client0
         name: poll_messages
         arguments:
@@ -428,3 +451,28 @@ tests:
           commit: on_read
         expect_result:
           messages: [{payload: after}]
+
+  # The poll of the cancelled poll test without the cancel: it parks until its max wait and then
+  # stores the offset of its message.
+  - description: A deferred poll with fewer messages than its min count waits for its max wait and then commits.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: send_messages
+        arguments: *send_unseen
+      - object: client0
+        name: poll_messages
+        arguments: *parked_poll
+        background: poll0
+      - object: orchestrator
+        name: await
+        arguments: {task: poll0}
+        not_before: 1s
+        within: 3s
+        expect_result:
+          messages: [{payload: unseen}]
+      - object: client0
+        name: poll_messages
+        arguments: *read_cancel_check
+        expect_result: {messages: []}

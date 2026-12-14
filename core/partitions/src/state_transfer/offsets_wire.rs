@@ -20,10 +20,10 @@
 //! consumer group owners, the producers and the machines' snapshot.
 
 use super::{
-    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC, CONSUMER_OFFSETS_VERSION,
-    CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire, ConsumerOffsetsWireError, DEDUP_ENTRY_LEN,
-    OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN,
-    PRODUCER_ENTRY_PREFIX_LEN,
+    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC,
+    CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
+    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX,
+    PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
 };
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
@@ -63,7 +63,7 @@ impl ConsumerOffsetsWire {
         let reserved = self.encoded_size();
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(CONSUMER_OFFSETS_VERSION);
+        out.push(self.release_version());
         out.extend_from_slice(&self.next_offset.to_le_bytes());
         out.extend_from_slice(&self.emptied_at.to_le_bytes());
         out.extend_from_slice(&self.required_metadata_frontier.to_le_bytes());
@@ -140,6 +140,14 @@ impl ConsumerOffsetsWire {
         for (id, offset) in sections.iter().copied().flatten() {
             out.extend_from_slice(&id.to_le_bytes());
             out.extend_from_slice(&offset.to_le_bytes());
+        }
+    }
+
+    fn release_version(&self) -> u8 {
+        if crate::release_activation::release_part(self.machines.as_ref()).is_some() {
+            CONSUMER_OFFSETS_ACTIVATED_VERSION
+        } else {
+            CONSUMER_OFFSETS_VERSION
         }
     }
 
@@ -247,7 +255,7 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_VERSION).contains(&version) {
+        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ACTIVATED_VERSION).contains(&version) {
             return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
         }
         let next_offset = cursor.u64()?;
@@ -297,6 +305,15 @@ impl ConsumerOffsetsWire {
         } else {
             Self::decode_machine_section(&mut cursor)?
         };
+        let release_floor = crate::release_activation::release_part(machines.as_ref());
+        if (version == CONSUMER_OFFSETS_ACTIVATED_VERSION) != release_floor.is_some()
+            || release_floor.is_some_and(|floor| {
+                crate::release_activation::PartitionReleaseFloor::decode(floor)
+                    .is_none_or(|floor| floor.metadata_op() > required_metadata_frontier)
+            })
+        {
+            return Err(ConsumerOffsetsWireError::InvalidActivationFloor);
+        }
         if !cursor.remaining().is_empty() {
             // Distinct from `Truncated`: extra bytes past the optional machine
             // section, the last one version 9 can carry, point at a NEWER

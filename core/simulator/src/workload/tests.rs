@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use super::*;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::is_commit_for;
@@ -117,7 +122,6 @@ fn a_raw_eviction_is_recovered_by_re_registering() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_held_fixture_toggle()
  {
     const SEED: u64 = 0xE71C_7310;
@@ -127,24 +131,8 @@ fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_
     const FIRST_UNBOUND_BACKUP: u8 = 1;
     const SECOND_UNBOUND_BACKUP: u8 = 2;
     const PHASE_TICKS: u64 = 4_000;
-    const ONE_TICK: u64 = 1;
     for draining in [false, true] {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
-        let mut sim = Simulator::with_shards_shell(
-            usize::from(REPLICAS),
-            1,
-            [CLIENT].into_iter(),
-            PacketSimulatorOptions {
-                node_count: REPLICAS,
-                client_count: 1,
-                seed: SEED,
-                ..PacketSimulatorOptions::default()
-            },
-        );
+        let mut sim = shell_sim(REPLICAS, CLIENT, SEED);
         let fixture = IggyNamespace::new(1, 1, 0);
         sim.init_partition(fixture);
         let clients = [SimClient::new(CLIENT)];
@@ -169,18 +157,7 @@ fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_
             sim.submit_request(CLIENT, unbound_backup, request.into_generic());
             let mut observed_eviction = false;
             for _ in 0..PHASE_TICKS {
-                if draining {
-                    let _ = oracle::drive_to_quiesce(
-                        &mut sim,
-                        &mut workload,
-                        &clients,
-                        ONE_TICK,
-                        &mut invariants,
-                    );
-                } else {
-                    workload.tick();
-                    drive_tick(&mut sim, &mut workload, &clients, &mut invariants);
-                }
+                drive_one_tick(&mut sim, &mut workload, &clients, &mut invariants, draining);
                 if workload.evictions() > prior_evictions && !observed_eviction {
                     assert!(
                         workload.outstanding.contains_key(&(CLIENT, request_id)),
@@ -216,12 +193,7 @@ fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_
                 &mut invariants,
             ));
             let journal = &sim.replicas[usize::from(PRIMARY)].metadata_journal;
-            let copies = (1..=journal.last_op().unwrap())
-                .filter_map(|op| journal.entry_sync(op))
-                .filter(|entry| {
-                    entry.header().client == CLIENT && entry.header().request == request_id
-                })
-                .count();
+            let copies = journaled_copies(journal, journal.last_op().unwrap(), CLIENT, request_id);
             assert_eq!(
                 copies, 1,
                 "recovery must preserve the original request identity"
@@ -230,37 +202,93 @@ fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_
 
         workload.settle_fixture_replacements(&sim);
         assert!(workload.shadow.fixtures_restored());
-        let recreated = sim.replicas[usize::from(PRIMARY)].shards[0]
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .created_revision_for_namespace(fixture)
-            .unwrap();
+        let recreated =
+            fixture_revision(&sim.replicas[usize::from(PRIMARY)].shards[0], fixture).unwrap();
         let original_delete = original_delete.unwrap();
         let original_request = original_delete.header().request;
         sim.submit_request(CLIENT, PRIMARY, original_delete.into_generic());
-        let mut replay_answered = false;
-        for _ in 0..PHASE_TICKS {
-            if sim.step().iter().any(|reply| {
-                reply.header().client == CLIENT && reply.header().request == original_request
-            }) {
-                replay_answered = true;
-                break;
-            }
-        }
+        let replay_answered = step_until_answered(&mut sim, CLIENT, original_request, PHASE_TICKS);
         assert!(replay_answered, "the delayed old delete must be processed");
         assert_eq!(
-            sim.replicas[usize::from(PRIMARY)].shards[0]
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .created_revision_for_namespace(fixture),
+            fixture_revision(&sim.replicas[usize::from(PRIMARY)].shards[0], fixture),
             Some(recreated),
             "a delayed original delete must not delete the recreated fixture",
         );
     }
+}
+
+/// A shell cluster of `replicas` replicas with one shard each and client
+/// `client_id`.
+fn shell_sim(replicas: u8, client_id: u128, seed: u64) -> Simulator {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    Simulator::with_shards_shell(
+        usize::from(replicas),
+        1,
+        std::iter::once(client_id),
+        PacketSimulatorOptions {
+            node_count: replicas,
+            client_count: 1,
+            seed,
+            ..PacketSimulatorOptions::default()
+        },
+    )
+}
+
+/// Runs one workload tick: through the quiesce driver when `draining`,
+/// else as a traffic tick.
+fn drive_one_tick(
+    sim: &mut Simulator,
+    workload: &mut Workload,
+    clients: &[SimClient],
+    invariants: &mut Invariants,
+    draining: bool,
+) {
+    const ONE_TICK: u64 = 1;
+    if draining {
+        let _ = oracle::drive_to_quiesce(sim, workload, clients, ONE_TICK, invariants);
+    } else {
+        workload.tick();
+        drive_tick(sim, workload, clients, invariants);
+    }
+}
+
+/// How many entries of `journal` up to `last_op` carry request `request` of
+/// `client`.
+fn journaled_copies(
+    journal: &crate::deps::SimJournal<crate::deps::MemStorage>,
+    last_op: u64,
+    client: u128,
+    request: u64,
+) -> usize {
+    (1..=last_op)
+        .filter_map(|op| journal.entry_sync(op))
+        .filter(|entry| entry.header().client == client && entry.header().request == request)
+        .count()
+}
+
+/// The created revision of the committed partition `fixture` in the metadata
+/// that `shard` applied.
+fn fixture_revision(shard: &crate::replica::Replica, fixture: IggyNamespace) -> Option<u64> {
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(fixture)
+}
+
+/// Steps until a reply to request `request` of `client` arrives, for at most
+/// `steps`. Whether it did.
+fn step_until_answered(sim: &mut Simulator, client: u128, request: u64, steps: u64) -> bool {
+    (0..steps).any(|_| {
+        sim.step()
+            .iter()
+            .any(|reply| reply.header().client == client && reply.header().request == request)
+    })
 }
 
 #[test]
@@ -676,7 +704,6 @@ fn given_a_bound_backup_when_draining_should_follow_the_primary_before_retry_tim
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_duplicate_fixture_delete_when_a_copy_is_refused_should_settle_the_original_before_recreating()
  {
     const SEED: u64 = 0xE71C_5035;
@@ -684,22 +711,7 @@ fn given_a_duplicate_fixture_delete_when_a_copy_is_refused_should_settle_the_ori
     const PRIMARY: u8 = 0;
     const REPLICAS: u8 = 1;
     for admitted_before_refusal in [true, false] {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
-        let mut sim = Simulator::with_shards_shell(
-            usize::from(REPLICAS),
-            1,
-            [CLIENT].into_iter(),
-            PacketSimulatorOptions {
-                node_count: REPLICAS,
-                client_count: 1,
-                seed: SEED,
-                ..PacketSimulatorOptions::default()
-            },
-        );
+        let mut sim = shell_sim(REPLICAS, CLIENT, SEED);
         let fixture = IggyNamespace::new(1, 1, 0);
         sim.init_partition(fixture);
         let clients = [SimClient::new(CLIENT)];
@@ -711,34 +723,23 @@ fn given_a_duplicate_fixture_delete_when_a_copy_is_refused_should_settle_the_ori
         let key = (CLIENT, delete.header().request);
         if admitted_before_refusal {
             sim.submit_request(CLIENT, PRIMARY, delete.deep_copy().into_generic());
-            let pending = (0..crate::SETUP_TOTAL_STEPS)
-                .find_map(|_| {
-                    sim.step().into_iter().find(|reply| {
-                        reply.header().client == CLIENT
-                            && reply.header().request == key.1
-                            && result_code(reply.body())
-                                == Some(IggyError::TransientNotCommitted.as_code())
-                    })
-                })
-                .expect("the real delete intent must commit before its lifecycle finishes");
-            assert!(workload.on_reply(&pending).is_empty());
+            let pending = step_until_reply_with_code(
+                &mut sim,
+                key,
+                IggyError::TransientNotCommitted.as_code(),
+            )
+            .expect("the real delete intent must commit before its lifecycle finishes");
+            workload.on_reply(&pending);
         }
 
         consensus.begin_state_transfer_await();
         // A network duplicate does not increment the driver's attempt count.
         sim.submit_request(CLIENT, PRIMARY, delete.deep_copy().into_generic());
-        let refused = (0..crate::SETUP_TOTAL_STEPS)
-            .find_map(|_| {
-                sim.step().into_iter().find(|reply| {
-                    reply.header().client == CLIENT
-                        && reply.header().request == key.1
-                        && result_code(reply.body())
-                            == Some(IggyError::TransientNotAccepted.as_code())
-                })
-            })
-            .expect("the transferring primary must refuse this copy before admission");
+        let refused =
+            step_until_reply_with_code(&mut sim, key, IggyError::TransientNotAccepted.as_code())
+                .expect("the transferring primary must refuse this copy before admission");
         consensus.set_state_transfer_stage(StateTransferStage::Idle);
-        assert!(workload.on_reply(&refused).is_empty());
+        workload.on_reply(&refused);
         assert_eq!(
             workload.total_in_flight(),
             1,
@@ -771,42 +772,37 @@ fn given_a_duplicate_fixture_delete_when_a_copy_is_refused_should_settle_the_ori
         ));
         workload.settle_fixture_replacements(&sim);
         assert!(workload.shadow.fixtures_restored());
-        let recreated = primary
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .created_revision_for_namespace(fixture)
-            .unwrap();
+        let recreated = fixture_revision(&primary, fixture).unwrap();
 
         sim.submit_request(CLIENT, PRIMARY, delete.into_generic());
         assert!(
-            (0..crate::SETUP_TOTAL_STEPS).any(|_| {
-                sim.step()
-                    .iter()
-                    .any(|reply| reply.header().client == CLIENT && reply.header().request == key.1)
-            }),
+            step_until_answered(&mut sim, CLIENT, key.1, u64::from(crate::SETUP_TOTAL_STEPS)),
             "the delayed original must receive its cached reply"
         );
-        assert_eq!(
-            primary
-                .plane
-                .metadata()
-                .mux_stm
-                .streams()
-                .created_revision_for_namespace(fixture),
-            Some(recreated)
-        );
+        assert_eq!(fixture_revision(&primary, fixture), Some(recreated));
         let journal = &sim.replicas[usize::from(PRIMARY)].metadata_journal;
-        let deletes = (1..=journal.last_op().unwrap())
-            .filter_map(|op| journal.entry_sync(op))
-            .filter(|entry| entry.header().client == CLIENT && entry.header().request == key.1)
-            .count();
+        let deletes = journaled_copies(journal, journal.last_op().unwrap(), CLIENT, key.1);
         assert_eq!(
             deletes, 1,
             "all copies must resolve through the original request identity"
         );
     }
+}
+
+/// Steps until the reply to request `key` carries result `code`, for at most
+/// [`crate::SETUP_TOTAL_STEPS`]. The reply, if one came.
+fn step_until_reply_with_code(
+    sim: &mut Simulator,
+    key: (u128, u64),
+    code: u32,
+) -> Option<Message<ReplyHeader>> {
+    (0..crate::SETUP_TOTAL_STEPS).find_map(|_| {
+        sim.step().into_iter().find(|reply| {
+            reply.header().client == key.0
+                && reply.header().request == key.1
+                && result_code(reply.body()) == Some(code)
+        })
+    })
 }
 
 #[test]
@@ -815,7 +811,7 @@ fn given_a_token_limit_admission_reply_when_received_should_record_a_denial() {
     let error = IggyError::PersonalAccessTokensLimitReached(1, 1);
     let body = ApplyReply::err(error.as_code()).to_reply_body();
 
-    assert!(workload.on_reply(&reply_to(&request, 0, &body)).is_empty());
+    workload.on_reply(&reply_to(&request, 0, &body));
 
     assert_eq!(workload.total_in_flight(), 0);
     assert_eq!(
@@ -835,26 +831,18 @@ fn given_transient_status_replies_when_received_should_keep_the_original_until_i
         IggyError::TransientNotCommitted,
     ] {
         let (client, mut workload, request) = sample_only(Action::CreateStream, Vec::new());
-        assert!(
-            workload
-                .on_reply(&reply_to(&request, error.as_code(), &[]))
-                .is_empty()
-        );
+        workload.on_reply(&reply_to(&request, error.as_code(), &[]));
         assert_eq!(
             workload.total_in_flight(),
             1,
             "{error} abandoned an unresolved request"
         );
         assert!(workload.build_request(&client).is_none());
-        assert!(
-            workload
-                .on_reply(&reply_to(
-                    &request,
-                    0,
-                    &ApplyReply::default().to_reply_body()
-                ))
-                .is_empty()
-        );
+        workload.on_reply(&reply_to(
+            &request,
+            0,
+            &ApplyReply::default().to_reply_body(),
+        ));
         assert_eq!(workload.total_in_flight(), 0);
         assert_eq!(workload.auditor.stats().commits(Action::CreateStream), 1);
     }
@@ -932,11 +920,7 @@ fn replace_fixture(workload: &mut Workload, client: &SimClient) {
         let toggle = sample_toggle(workload, client);
         assert_eq!(toggle.header().operation, operation);
         let committed = ApplyReply::default().to_reply_body();
-        assert!(
-            workload
-                .on_reply(&reply_to(&toggle, 0, &committed))
-                .is_empty()
-        );
+        workload.on_reply(&reply_to(&toggle, 0, &committed));
     }
     workload.shadow.settle_fixtures(|_, _| true);
 }
@@ -965,7 +949,7 @@ fn sample_group_store(workload: &mut Workload, client: &SimClient) -> Message<Ro
         if request.consumer.kind == KIND_CONSUMER_GROUP {
             return store;
         }
-        let _ = workload.on_reply(&reply_to(&store, 0, &[]));
+        workload.on_reply(&reply_to(&store, 0, &[]));
     }
     panic!("no group store in {SAMPLE_ATTEMPTS} samples");
 }
@@ -1002,7 +986,7 @@ fn redirect_to_leader(
 /// Hand `reply` from replica `from` to `workload`, as the driver does.
 fn deliver(workload: &mut Workload, from: u8, reply: &Message<ReplyHeader>) {
     if !workload.is_stale(from, reply) {
-        let _ = workload.on_reply(reply);
+        workload.on_reply(reply);
     }
 }
 
@@ -1121,11 +1105,7 @@ fn given_lifecycle_busy_reply_when_received_should_release_the_request_without_e
     let (client, mut workload, request) = sample_only(Action::DeleteTopic, Vec::new());
     let busy = ApplyReply::err(IggyError::LifecycleBusy.as_code());
 
-    assert!(
-        workload
-            .on_reply(&reply_to(&request, 0, &busy.to_reply_body()))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&request, 0, &busy.to_reply_body()));
     assert_eq!(workload.auditor.stats().committed_rejections, 1);
     assert!(workload.client_idle(client.client_id()));
 }
@@ -1136,7 +1116,7 @@ fn given_lifecycle_busy_reply_when_received_should_release_the_request_without_e
 fn given_lifecycle_busy_for_a_user_op_when_received_should_fail_the_run() {
     let (_, mut workload, request) = sample_only(Action::CreateUser, Vec::new());
     let busy = ApplyReply::err(IggyError::LifecycleBusy.as_code());
-    let _ = workload.on_reply(&reply_to(&request, 0, &busy.to_reply_body()));
+    workload.on_reply(&reply_to(&request, 0, &busy.to_reply_body()));
 }
 
 /// With no replacement started, a fixture's history is stable, so
@@ -1147,7 +1127,7 @@ fn given_history_unavailable_on_a_stable_fixture_send_when_received_should_fail_
     let fixture = IggyNamespace::new(1, 1, 0);
     let (_, mut workload, request) = sample_only(Action::SendMessages, vec![fixture]);
     let unavailable = IggyError::HistoryUnavailable.as_code();
-    let _ = workload.on_reply(&reply_to(&request, unavailable, &[]));
+    workload.on_reply(&reply_to(&request, unavailable, &[]));
 }
 
 /// A send sampled before a fixture delete can reach the fenced history.
@@ -1160,11 +1140,7 @@ fn given_a_fixture_replacement_in_flight_when_a_send_gets_history_unavailable_sh
     assert_eq!(delete.header().operation, Operation::DeleteTopic);
 
     let unavailable = IggyError::HistoryUnavailable.as_code();
-    assert!(
-        workload
-            .on_reply(&reply_to(&send, unavailable, &[]))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&send, unavailable, &[]));
     assert_eq!(
         workload.auditor.stats().denials,
         1,
@@ -1190,7 +1166,7 @@ fn given_a_settled_fixture_replacement_when_a_later_send_gets_history_unavailabl
         .expect("the recreated fixture must take a send");
 
     let unavailable = IggyError::HistoryUnavailable.as_code();
-    let _ = workload.on_reply(&reply_to(&send, unavailable, &[]));
+    workload.on_reply(&reply_to(&send, unavailable, &[]));
 }
 
 /// A delete committed as a no-op replaced nothing, so a send sampled while
@@ -1208,10 +1184,10 @@ fn given_a_refused_fixture_delete_when_a_send_sampled_during_it_gets_history_una
         .build_request(&bound_client(2))
         .expect("the fixture must take a send while its delete is in flight");
     let busy = ApplyReply::err(IggyError::LifecycleBusy.as_code()).to_reply_body();
-    assert!(workload.on_reply(&reply_to(&delete, 0, &busy)).is_empty());
+    workload.on_reply(&reply_to(&delete, 0, &busy));
 
     let unavailable = IggyError::HistoryUnavailable.as_code();
-    let _ = workload.on_reply(&reply_to(&send, unavailable, &[]));
+    workload.on_reply(&reply_to(&send, unavailable, &[]));
 }
 
 #[test]
@@ -1219,7 +1195,7 @@ fn given_a_send_committed_during_a_fixture_delete_when_delete_refuses_should_kee
     let fixture = IggyNamespace::new(1, 1, 0);
     let (_, mut workload, send) = sample_only(Action::SendMessages, vec![fixture]);
     let delete = sample_toggle(&mut workload, &bound_client(2));
-    let _ = workload.on_reply(&reply_to(&send, 0, &[]));
+    workload.on_reply(&reply_to(&send, 0, &[]));
     let committed_messages = workload.shadow.sends_committed(fixture);
     assert!(
         committed_messages > 0,
@@ -1227,7 +1203,7 @@ fn given_a_send_committed_during_a_fixture_delete_when_delete_refuses_should_kee
     );
 
     let busy = ApplyReply::err(IggyError::LifecycleBusy.as_code());
-    let _ = workload.on_reply(&reply_to(&delete, 0, &busy.to_reply_body()));
+    workload.on_reply(&reply_to(&delete, 0, &busy.to_reply_body()));
     assert_eq!(workload.shadow.sends_committed(fixture), committed_messages);
 }
 
@@ -1236,10 +1212,10 @@ fn given_a_send_committed_during_a_fixture_delete_when_delete_succeeds_should_cl
     let fixture = IggyNamespace::new(1, 1, 0);
     let (_, mut workload, send) = sample_only(Action::SendMessages, vec![fixture]);
     let delete = sample_toggle(&mut workload, &bound_client(2));
-    let _ = workload.on_reply(&reply_to(&send, 0, &[]));
+    workload.on_reply(&reply_to(&send, 0, &[]));
     assert!(workload.shadow.sends_committed(fixture) > 0);
 
-    let _ = workload.on_reply(&reply_to(
+    workload.on_reply(&reply_to(
         &delete,
         0,
         &ApplyReply::default().to_reply_body(),
@@ -1255,7 +1231,7 @@ fn given_a_send_sampled_before_a_fixture_replacement_when_it_commits_after_shoul
     let (_, mut workload, send) = sample_only(Action::SendMessages, vec![fixture]);
     replace_fixture(&mut workload, &bound_client(2));
 
-    assert!(workload.on_reply(&reply_to(&send, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&send, 0, &[]));
     assert_eq!(
         workload.shadow.sends_committed(fixture),
         0,
@@ -1273,35 +1249,23 @@ fn given_a_recreated_fixture_when_offsets_commit_while_settling_should_retain_th
     workload.options.weights = ActionWeights::new(&[(Action::SendMessages, 100)]);
     let (_, old_send) = workload.build_request(&writer).unwrap();
     let committed = ApplyReply::default().to_reply_body();
-    assert!(
-        workload
-            .on_reply(&reply_to(&delete, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&delete, 0, &committed));
     let create = sample_toggle(&mut workload, &toggler);
-    assert!(
-        workload
-            .on_reply(&reply_to(&create, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&create, 0, &committed));
     assert!(!workload.shadow.fixtures_restored());
-    assert!(workload.on_reply(&reply_to(&old_send, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&old_send, 0, &[]));
     assert_eq!(workload.shadow.sends_committed(fixture), 0);
 
     workload.options.weights = ActionWeights::new(&[(Action::JoinFixtureGroup, 100)]);
     workload.shadow.enable_fixture_groups();
     for _ in 0..2 {
         let (_, join) = workload.build_request(&writer).unwrap();
-        assert!(
-            workload
-                .on_reply(&reply_to(&join, 0, &committed))
-                .is_empty()
-        );
+        workload.on_reply(&reply_to(&join, 0, &committed));
     }
     workload.options.weights = ActionWeights::new(&[(Action::StoreConsumerOffset, 100)]);
     let (_, store) = workload.build_request(&writer).unwrap();
     let (request, _) = StoreConsumerOffsetRequest::decode(store.body()).unwrap();
-    assert!(workload.on_reply(&reply_to(&store, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&store, 0, &[]));
     assert_eq!(
         workload.shadow.consumer_offset(
             fixture,
@@ -1337,21 +1301,13 @@ fn given_a_send_sampled_during_a_fixture_delete_when_it_commits_after_the_replac
         .build_request(&bound_client(2))
         .expect("the fixture must take a send while its delete is in flight");
     let committed = ApplyReply::default().to_reply_body();
-    assert!(
-        workload
-            .on_reply(&reply_to(&delete, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&delete, 0, &committed));
     let create = sample_toggle(&mut workload, &toggler);
     assert_eq!(create.header().operation, Operation::CreateTopic);
-    assert!(
-        workload
-            .on_reply(&reply_to(&create, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&create, 0, &committed));
     workload.shadow.settle_fixtures(|_, _| true);
 
-    assert!(workload.on_reply(&reply_to(&send, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&send, 0, &[]));
     assert_eq!(
         workload.shadow.sends_committed(fixture),
         0,
@@ -1370,7 +1326,7 @@ fn given_a_fixture_delete_of_unknown_fate_when_the_probe_finds_no_topic_should_r
     assert_eq!(probe.header().operation, Operation::DeleteTopic);
 
     let gone = ApplyReply::err(DeleteTopicResult::TopicNotFound).to_reply_body();
-    assert!(workload.on_reply(&reply_to(&probe, 0, &gone)).is_empty());
+    workload.on_reply(&reply_to(&probe, 0, &gone));
     assert_eq!(
         sample_toggle(&mut workload, &client).header().operation,
         Operation::CreateTopic,
@@ -1387,7 +1343,7 @@ fn given_a_first_fixture_delete_when_the_topic_is_gone_should_fail_the_run() {
     let (_, mut workload, delete) = sample_only(Action::ReplaceFixtureTopic, vec![fixture]);
     assert_eq!(delete.header().operation, Operation::DeleteTopic);
     let gone = ApplyReply::err(DeleteTopicResult::TopicNotFound).to_reply_body();
-    let _ = workload.on_reply(&reply_to(&delete, 0, &gone));
+    workload.on_reply(&reply_to(&delete, 0, &gone));
 }
 
 /// A first create after a committed delete must not find its topic: still
@@ -1398,15 +1354,11 @@ fn given_a_committed_fixture_delete_when_the_first_create_finds_the_topic_should
     let fixture = IggyNamespace::new(1, 1, 0);
     let (client, mut workload, delete) = sample_only(Action::ReplaceFixtureTopic, vec![fixture]);
     let committed = ApplyReply::default().to_reply_body();
-    assert!(
-        workload
-            .on_reply(&reply_to(&delete, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&delete, 0, &committed));
     let create = sample_toggle(&mut workload, &client);
     assert_eq!(create.header().operation, Operation::CreateTopic);
     let exists = ApplyReply::err(CreateTopicResult::NameAlreadyExists).to_reply_body();
-    let _ = workload.on_reply(&reply_to(&create, 0, &exists));
+    workload.on_reply(&reply_to(&create, 0, &exists));
 }
 
 /// A resend can find the topic its own first attempt already removed.
@@ -1420,7 +1372,7 @@ fn given_a_resent_fixture_delete_when_the_topic_is_gone_should_recreate_it() {
     assert_eq!(workload.due_resends().len(), 1, "the delete must be resent");
 
     let gone = ApplyReply::err(DeleteTopicResult::TopicNotFound).to_reply_body();
-    assert!(workload.on_reply(&reply_to(&delete, 0, &gone)).is_empty());
+    workload.on_reply(&reply_to(&delete, 0, &gone));
     assert_eq!(
         sample_toggle(&mut workload, &client).header().operation,
         Operation::CreateTopic,
@@ -1468,7 +1420,7 @@ fn given_a_redirected_fixture_delete_when_the_backup_refusal_arrives_again_shoul
     deliver(&mut workload, LEADER, &reply_to(&delete, 0, &committed));
 
     let unavailable = IggyError::HistoryUnavailable.as_code();
-    let _ = workload.on_reply(&reply_to(&send, unavailable, &[]));
+    workload.on_reply(&reply_to(&send, unavailable, &[]));
     assert_eq!(
         workload.auditor.stats().denials,
         1,
@@ -1493,7 +1445,7 @@ fn given_a_redirected_join_when_the_backup_refusal_arrives_again_should_apply_th
     deliver(&mut workload, LEADER, &reply_to(&join, 0, &committed));
 
     let store = sample_group_store(&mut workload, &client);
-    assert!(workload.on_reply(&reply_to(&store, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&store, 0, &[]));
     assert!(workload.client_idle(client.client_id()));
 }
 
@@ -1594,7 +1546,7 @@ fn given_a_never_joined_client_when_a_group_store_commits_should_fail_the_run() 
     let client = bound_client(1);
     let mut workload = fixture_group_workload(IggyNamespace::new(1, 1, 0));
     let store = sample_group_store(&mut workload, &client);
-    let _ = workload.on_reply(&reply_to(&store, 0, &[]));
+    workload.on_reply(&reply_to(&store, 0, &[]));
 }
 
 /// A topic delete drops its group with every member, so a join on the deleted
@@ -1611,15 +1563,11 @@ fn given_a_client_that_joined_only_a_deleted_incarnation_when_a_group_store_comm
         .build_request(&client)
         .expect("the fixture group must take a join");
     let committed = ApplyReply::default().to_reply_body();
-    assert!(
-        workload
-            .on_reply(&reply_to(&join, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&join, 0, &committed));
     replace_fixture(&mut workload, &client);
 
     let store = sample_group_store(&mut workload, &client);
-    let _ = workload.on_reply(&reply_to(&store, 0, &[]));
+    workload.on_reply(&reply_to(&store, 0, &[]));
 }
 
 /// A join that committed before a fixture delete belongs to the deleted
@@ -1645,21 +1593,13 @@ fn given_a_join_committed_before_a_replacement_when_its_store_commits_after_shou
     ] {
         let toggle = sample_toggle(&mut workload, &toggler);
         assert_eq!(toggle.header().operation, operation);
-        assert!(
-            workload
-                .on_reply(&committed_at(&toggle, op, &committed))
-                .is_empty()
-        );
+        workload.on_reply(&committed_at(&toggle, op, &committed));
     }
     workload.shadow.settle_fixtures(|_, _| true);
-    assert!(
-        workload
-            .on_reply(&committed_at(&join, JOIN_OP, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&committed_at(&join, JOIN_OP, &committed));
 
     let store = sample_group_store(&mut workload, &client);
-    let _ = workload.on_reply(&reply_to(&store, 0, &[]));
+    workload.on_reply(&reply_to(&store, 0, &[]));
 }
 
 /// A join of unknown fate can still commit after a replacement, on the
@@ -1678,7 +1618,7 @@ fn given_a_join_of_unknown_fate_when_a_store_commits_after_a_replacement_should_
     replace_fixture(&mut workload, &client);
 
     let store = sample_group_store(&mut workload, &client);
-    assert!(workload.on_reply(&reply_to(&store, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&store, 0, &[]));
     assert!(workload.client_idle(client.client_id()));
 }
 
@@ -1692,14 +1632,10 @@ fn given_a_joined_client_when_a_group_store_commits_should_apply_it() {
         .expect("the fixture group must take a join");
     assert_eq!(join.header().operation, Operation::JoinConsumerGroup);
     let committed = ApplyReply::default().to_reply_body();
-    assert!(
-        workload
-            .on_reply(&reply_to(&join, 0, &committed))
-            .is_empty()
-    );
+    workload.on_reply(&reply_to(&join, 0, &committed));
 
     let store = sample_group_store(&mut workload, &client);
-    assert!(workload.on_reply(&reply_to(&store, 0, &[])).is_empty());
+    workload.on_reply(&reply_to(&store, 0, &[]));
     assert!(workload.client_idle(client.client_id()));
 }
 
@@ -1781,28 +1717,12 @@ fn given_fixture_group_handoffs_under_traffic_when_quiesced_should_agree_on_owne
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_recaptured_assignment_when_storing_with_its_old_owner_should_refuse_in_the_workload() {
     const SEED: u64 = 0x57A1_E001;
     const REPLICAS: u8 = 3;
     const TRAFFIC_TICKS: u64 = 200;
     let namespace = IggyNamespace::new(1, 1, 0);
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let mut sim = Simulator::with_shards_shell(
-        usize::from(REPLICAS),
-        1,
-        [1].into_iter(),
-        PacketSimulatorOptions {
-            node_count: REPLICAS,
-            client_count: 1,
-            seed: SEED,
-            ..Default::default()
-        },
-    );
+    let mut sim = shell_sim(REPLICAS, 1, SEED);
     sim.init_partition(namespace);
     sim.seed_stream_topic_partition(namespace);
     let clients = [SimClient::new(1)];
@@ -1834,31 +1754,10 @@ fn given_a_recaptured_assignment_when_storing_with_its_old_owner_should_refuse_i
     let (stream, topic) = workload.shadow.fixture_names(0);
     let mut original = None;
     for join in [true, false, true] {
-        let request = if join {
-            clients[0].join_consumer_group(&stream, &topic, shadow::FIXTURE_GROUP_NAME)
-        } else {
-            clients[0].leave_consumer_group(&stream, &topic, shadow::FIXTURE_GROUP_NAME)
-        };
-        let operation = request.header().operation;
-        let reply = sim.await_setup_reply(
-            &clients[0],
-            0,
-            &request.into_generic(),
-            operation,
-            "owner handoff",
-        );
+        let reply = request_owner_handoff(&mut sim, &clients[0], &stream, &topic, join);
         assert_eq!(result_code(reply.body()), Some(0));
         assert!(
-            (0..crate::SETUP_TOTAL_STEPS).any(|_| {
-                sim.step();
-                sim.installed_group_owner(0, namespace, u64::from(shadow::FIXTURE_GROUP_ID))
-                    .is_some_and(|owner| {
-                        owner.is_unassigned() != join
-                            && original.is_none_or(|old: ConsumerGroupOwner| {
-                                owner.generation > old.generation
-                            })
-                    })
-            }),
+            step_until_owner_installed(&mut sim, namespace, join, original),
             "the requested owner handoff must install"
         );
         if original.is_none() {
@@ -1907,4 +1806,49 @@ fn given_a_recaptured_assignment_when_storing_with_its_old_owner_should_refuse_i
         convergence.owners_compared,
         convergence.offsets_compared_with_shadow,
     );
+}
+
+/// Joins `client` to the fixture group of `stream` and `topic`, or makes it
+/// leave the group, and waits for the setup reply on replica 0.
+fn request_owner_handoff(
+    sim: &mut Simulator,
+    client: &SimClient,
+    stream: &str,
+    topic: &str,
+    join: bool,
+) -> Message<ReplyHeader> {
+    let request = if join {
+        client.join_consumer_group(stream, topic, shadow::FIXTURE_GROUP_NAME)
+    } else {
+        client.leave_consumer_group(stream, topic, shadow::FIXTURE_GROUP_NAME)
+    };
+    let operation = request.header().operation;
+    sim.await_setup_reply(
+        client,
+        0,
+        &request.into_generic(),
+        operation,
+        "owner handoff",
+    )
+}
+
+/// Steps until replica 0 installs an owner of the fixture group in
+/// `namespace`, assigned when `join` is set and unassigned otherwise, of a
+/// later generation than `original`. At most [`crate::SETUP_TOTAL_STEPS`]
+/// steps. Whether it did.
+fn step_until_owner_installed(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    join: bool,
+    original: Option<ConsumerGroupOwner>,
+) -> bool {
+    (0..crate::SETUP_TOTAL_STEPS).any(|_| {
+        sim.step();
+        sim.installed_group_owner(0, namespace, u64::from(shadow::FIXTURE_GROUP_ID))
+            .is_some_and(|owner| {
+                owner.is_unassigned() != join
+                    && original
+                        .is_none_or(|old: ConsumerGroupOwner| owner.generation > old.generation)
+            })
+    })
 }

@@ -193,7 +193,7 @@ async fn given_a_server_when_asked_for_its_identity_should_name_its_origin_and_t
         .expect("the identity over tcp");
 
     assert_eq!(identity.geo_origin.as_deref(), Some(ORIGIN));
-    assert!(!identity.name.is_empty());
+    assert_ne!(identity.name, "");
     let claimed = claimed_cluster_uid(store.path().to_owned())
         .await
         .expect("the cluster claimed its bucket");

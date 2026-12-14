@@ -16,7 +16,17 @@
 // under the License.
 
 //! Test server spawn helper - compiled into each integration test binary via `#[path]`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
+#![allow(
+    clippy::unused_async,
+    reason = "the spawn helpers stay `async` like `spawn_test_server`, and clippy reports \
+              `unused_async` on them only in the targets that do not import them, so an \
+              `expect` is unfulfilled in the others"
+)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,7 +60,6 @@ pub async fn spawn_test_server() -> (SocketAddr, broadcast::Sender<()>) {
 /// `async` anyway (with the lint silenced) rather than churning every one of this suite's ~20
 /// call sites from `spawn_test_server_with_config(...).await` to a sync call for a test helper
 /// whose whole purpose is spawning an async task.
-#[allow(clippy::unused_async)]
 pub async fn spawn_test_server_with_config(
     config: GatewayConfig,
 ) -> (SocketAddr, broadcast::Sender<()>) {
@@ -59,7 +68,6 @@ pub async fn spawn_test_server_with_config(
 }
 
 /// Same as [`spawn_test_server_with_config`], with a verifier attached for the SASL suites.
-#[allow(clippy::unused_async)]
 pub async fn spawn_test_server_with_authenticator(
     config: GatewayConfig,
     authenticator: Arc<dyn SaslAuthenticator>,

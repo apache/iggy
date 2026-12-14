@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::{
     CREATE_REPLY_BUDGET, CompletionKey, CompletionRelays, commit_retention_truncate,
     committed_reply_commit, decode_relayed_truncation, forward_completion_message,
@@ -267,6 +276,7 @@ impl CreateFixture {
             },
             derived_options: WireOptions::empty(),
             partitions,
+            initial_segments_count: 1,
         };
         Self {
             shard: Rc::new(shard),
@@ -327,7 +337,10 @@ impl CreateFixture {
                 reply,
                 ..
             }) => Some((namespace, reply)),
-            _ => panic!("only primary reads go to the owner"),
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_)
+            | _ => panic!("only primary reads go to the owner"),
         }
     }
 }
@@ -1746,6 +1759,13 @@ fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refu
     };
     assert!(reports_for_itself(&release(BACKUP), BACKUP));
     assert!(!reports_for_itself(&release(2), BACKUP));
+    let bound_release = |node| ReportClusterTransitionRequest::BoundSourceReleased {
+        operation_id: 9,
+        node,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&bound_release(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&bound_release(2), BACKUP));
 
     let placement = ReportClusterTransitionRequest::AdvancePlacement {
         operation_id: 9,

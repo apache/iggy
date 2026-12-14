@@ -129,8 +129,10 @@ pub(super) async fn test_no_permissions(harness: &TestHarness, root_client: &Igg
 // =============================================================================
 
 pub(super) async fn test_system_permissions(harness: &TestHarness, root_client: &IggyClient) {
-    // User with read_servers only
     const READ_USER: &str = "read-servers-user";
+    const MANAGE_USER: &str = "manage-servers-user";
+
+    // User with read_servers only
     create_test_user(
         root_client,
         READ_USER,
@@ -177,7 +179,6 @@ pub(super) async fn test_system_permissions(harness: &TestHarness, root_client: 
     delete_test_user(root_client, READ_USER).await;
 
     // User with manage_servers (implies read_servers capabilities)
-    const MANAGE_USER: &str = "manage-servers-user";
     create_test_user(
         root_client,
         MANAGE_USER,
@@ -216,8 +217,10 @@ pub(super) async fn test_system_permissions(harness: &TestHarness, root_client: 
 // =============================================================================
 
 pub(super) async fn test_user_permissions(harness: &TestHarness, root_client: &IggyClient) {
-    // User with read_users only
     const READ_USER: &str = "read-users-user";
+    const MANAGE_USER: &str = "manage-users-user";
+
+    // User with read_users only
     create_test_user(
         root_client,
         READ_USER,
@@ -264,7 +267,6 @@ pub(super) async fn test_user_permissions(harness: &TestHarness, root_client: &I
     delete_test_user(root_client, READ_USER).await;
 
     // User with manage_users
-    const MANAGE_USER: &str = "manage-users-user";
     create_test_user(
         root_client,
         MANAGE_USER,
@@ -321,10 +323,12 @@ pub(super) async fn test_user_permissions(harness: &TestHarness, root_client: &I
 // =============================================================================
 
 pub(super) async fn test_stream_permissions(harness: &TestHarness, root_client: &IggyClient) {
+    const READ_USER: &str = "read-streams-user";
+    const MANAGE_USER: &str = "manage-streams-user";
+
     let stream_id = Identifier::named(STREAM_1).unwrap();
 
     // User with read_streams only
-    const READ_USER: &str = "read-streams-user";
     create_test_user(
         root_client,
         READ_USER,
@@ -375,7 +379,6 @@ pub(super) async fn test_stream_permissions(harness: &TestHarness, root_client: 
     delete_test_user(root_client, READ_USER).await;
 
     // User with manage_streams
-    const MANAGE_USER: &str = "manage-streams-user";
     create_test_user(
         root_client,
         MANAGE_USER,
@@ -436,11 +439,12 @@ pub(super) async fn test_stream_permissions(harness: &TestHarness, root_client: 
 // =============================================================================
 
 pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &IggyClient) {
+    const READ_USER: &str = "read-topics-user";
+
     let stream_id = Identifier::named(STREAM_1).unwrap();
     let topic_id = Identifier::named(TOPIC_1).unwrap();
 
     // User with read_topics only
-    const READ_USER: &str = "read-topics-user";
     create_test_user(
         root_client,
         READ_USER,
@@ -502,7 +506,16 @@ pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &
     delete_test_user(root_client, READ_USER).await;
 
     // User with manage_topics
+    assert_manage_topics_user(harness, root_client, &stream_id).await;
+}
+
+async fn assert_manage_topics_user(
+    harness: &TestHarness,
+    root_client: &IggyClient,
+    stream_id: &Identifier,
+) {
     const MANAGE_USER: &str = "manage-topics-user";
+
     create_test_user(
         root_client,
         MANAGE_USER,
@@ -521,7 +534,7 @@ pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &
     // Create topic
     client
         .create_topic(
-            &stream_id,
+            stream_id,
             "temp-topic",
             &TopicCreateOptions {
                 partitions_count: Some(1),
@@ -535,7 +548,7 @@ pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &
     // Update topic
     client
         .update_topic(
-            &stream_id,
+            stream_id,
             &Identifier::named("temp-topic").unwrap(),
             &TopicUpdateOptions {
                 name: Some("temp-topic-v2".to_owned()),
@@ -547,7 +560,7 @@ pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &
 
     // Delete topic
     client
-        .delete_topic(&stream_id, &Identifier::named("temp-topic-v2").unwrap())
+        .delete_topic(stream_id, &Identifier::named("temp-topic-v2").unwrap())
         .await
         .expect("manage_topics: delete_topic should work");
 

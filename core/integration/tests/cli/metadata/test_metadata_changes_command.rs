@@ -119,13 +119,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["metadata", "changes", "--help"],
-            format!(
-                r#"read the metadata change log
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["metadata", "changes", "--help"],
+        format!(
+            r"read the metadata change log
 
 Prints every answered page as one JSON object per line: the change
 records or current state items, the status and the cursor to continue
@@ -183,22 +182,21 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["metadata", "changes", "-h"],
             format!(
-                r#"read the metadata change log
+                r"read the metadata change log
 
 {USAGE_PREFIX} metadata changes [OPTIONS]
 
@@ -212,8 +210,8 @@ Options:
   -f, --follow               Keep reading new changes once the log has no more
       --interval <INTERVAL>  Pause between pages while following [default: 1s]
   -h, --help                 Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

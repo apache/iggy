@@ -52,7 +52,7 @@ pub(super) struct ProducerOutcome {
 }
 
 impl ProducerOutcome {
-    pub(super) fn sent_batches(&self) -> u64 {
+    pub(super) const fn sent_batches(&self) -> u64 {
         self.attempts.len() as u64
     }
 
@@ -61,6 +61,10 @@ impl ProducerOutcome {
     }
 
     /// New messages per second acknowledged while it was sending.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a rate is an estimate, and the cast rounds the count by less than one part in 2^52"
+    )]
     pub(super) fn achieved_rate(&self) -> f64 {
         if self.sending.is_zero() {
             return 0.0;
@@ -98,14 +102,7 @@ pub(super) async fn run_producer(
     // The rate and the measure window cover the main topic's producers only,
     // so the history producers keep the fixed pause and record no latencies.
     let main_topic = target.name == TOPIC_NAME;
-    // `(messages per second, time per batch)` of this producer's share.
-    let pacing = (config.rate > 0 && main_topic).then(|| {
-        let share = config.rate as f64 / f64::from(config.producers);
-        (
-            share,
-            Duration::from_secs_f64(f64::from(config.batch) / share),
-        )
-    });
+    let pacing = (config.rate > 0 && main_topic).then(|| pacing_for(&config));
     let mut outcome = ProducerOutcome {
         producer,
         partition,
@@ -148,42 +145,18 @@ pub(super) async fn run_producer(
         let measured = main_topic && context.measuring.load(Ordering::Relaxed);
         let first_attempt = Instant::now();
         let latency_start = due.map_or(first_attempt, |due| due.min(first_attempt));
-        let mut attempts = 0;
-        let acked =
-            loop {
-                attempts += 1;
-                let sent = call(client.send_messages(
-                    &target.stream,
-                    &target.topic,
-                    &partitioning,
-                    &mut messages,
-                ))
-                .await;
-                match sent {
-                    Ok(response) => {
-                        outcome.errors.succeeded();
-                        outcome
-                            .confirmations
-                            .extend(response.confirmations.iter().map(|confirmation| {
-                                Confirmation {
-                                    batch,
-                                    partition: confirmation.partition_id,
-                                    base_offset: confirmation.base_offset,
-                                }
-                            }));
-                        break true;
-                    }
-                    Err(failure) => {
-                        outcome.errors.record(&failure);
-                        if *phase.borrow() == ProducerPhase::Abandon {
-                            break false;
-                        }
-                        sleep(RETRY_PAUSE).await;
-                    }
-                }
-            };
+        let (acked, attempts) = send_until_acked(
+            &client,
+            &target,
+            &partitioning,
+            &mut messages,
+            batch,
+            &phase,
+            &mut outcome,
+        )
+        .await;
         if resend {
-            outcome.attempts[batch as usize] += attempts;
+            outcome.attempts[usize::try_from(batch).unwrap()] += attempts;
         } else {
             outcome.attempts.push(attempts);
         }
@@ -207,7 +180,7 @@ pub(super) async fn run_producer(
         }
         if let Some((share, batch_interval)) = pacing {
             // Pace new messages at this producer's share of the rate.
-            let mut next_due = pace_start + Duration::from_secs_f64(paced_messages as f64 / share);
+            let mut next_due = due_at(pace_start, paced_messages, share);
             if !measuring && next_due + batch_interval < acked_at {
                 // More than a batch behind: start the schedule over instead
                 // of bursting the backlog right after a fault. Inside the
@@ -224,4 +197,73 @@ pub(super) async fn run_producer(
         }
     }
     outcome
+}
+
+/// `(messages per second, time per batch)` of one producer's share of the
+/// rate.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the share is a pacing estimate, and the cast rounds `rate` by less than one part in 2^52"
+)]
+fn pacing_for(config: &ChaosConfig) -> (f64, Duration) {
+    let share = config.rate as f64 / f64::from(config.producers);
+    (
+        share,
+        Duration::from_secs_f64(f64::from(config.batch) / share),
+    )
+}
+
+/// When the next batch is due, `paced_messages` after `pace_start` at
+/// `share` messages per second.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the schedule is a pacing estimate, and the cast rounds the count by less than one part in 2^52"
+)]
+fn due_at(pace_start: Instant, paced_messages: u64, share: f64) -> Instant {
+    pace_start + Duration::from_secs_f64(paced_messages as f64 / share)
+}
+
+/// Sends `messages` until they are acknowledged or the phase turns to
+/// abandon. Returns whether they were acknowledged and the attempts made.
+async fn send_until_acked(
+    client: &IggyClient,
+    target: &Target,
+    partitioning: &Partitioning,
+    messages: &mut [IggyMessage],
+    batch: u64,
+    phase: &watch::Receiver<ProducerPhase>,
+    outcome: &mut ProducerOutcome,
+) -> (bool, usize) {
+    let mut attempts = 0;
+    let acked = loop {
+        attempts += 1;
+        let sent =
+            call(client.send_messages(&target.stream, &target.topic, partitioning, messages)).await;
+        match sent {
+            Ok(response) => {
+                outcome.errors.succeeded();
+                outcome
+                    .confirmations
+                    .extend(
+                        response
+                            .confirmations
+                            .iter()
+                            .map(|confirmation| Confirmation {
+                                batch,
+                                partition: confirmation.partition_id,
+                                base_offset: confirmation.base_offset,
+                            }),
+                    );
+                break true;
+            }
+            Err(failure) => {
+                outcome.errors.record(&failure);
+                if *phase.borrow() == ProducerPhase::Abandon {
+                    break false;
+                }
+                sleep(RETRY_PAUSE).await;
+            }
+        }
+    };
+    (acked, attempts)
 }

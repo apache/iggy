@@ -78,7 +78,6 @@ fn log_key(start_offset: u64) -> String {
 }
 
 /// The result of the upload in flight, once its frame reaches the inbox.
-#[allow(clippy::future_not_send)]
 async fn finished_upload(owner: &IoTestShard) -> FinishedSegmentUpload {
     until(owner, |owner| owner.inbox_len() > 0).await;
     match owner.inbox.try_recv() {
@@ -89,7 +88,6 @@ async fn finished_upload(owner: &IoTestShard) -> FinishedSegmentUpload {
 
 /// Commit sends of `messages` messages of `payload_len` bytes each into an
 /// empty partition, the last of which seals its active segment.
-#[allow(clippy::future_not_send)]
 async fn seal_segment(owner: &IoTestShard, messages: u64, payload_len: usize) {
     for request in 1..=messages {
         owner.senders[0]

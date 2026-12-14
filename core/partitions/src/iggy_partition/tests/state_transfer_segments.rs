@@ -16,8 +16,8 @@
 // under the License.
 
 use super::*;
-use crate::FreeSpaceReserve;
 use crate::state_transfer::{PartitionTransferSession, TransferArtifact, TransferSlot};
+use crate::{DiskSample, FreeSpaceReserve};
 use server_common::DiskUsage;
 use std::sync::Arc;
 use std::task::Poll;
@@ -597,9 +597,17 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
     .await;
     let manifest = Box::pin(serve_offer(&mut origin)).await.manifest();
     let total_len: u64 = manifest.iter().map(|entry| entry.len).sum();
-    USAGE.rebase(|| Some(((), USED)));
     let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
-    node.observe(RESERVE + 2 * total_len - 1, USED);
+    let (sample, settled_bytes) = USAGE
+        .rebase(|| {
+            let sample = DiskSample {
+                total: 2 * USED,
+                free: RESERVE + 2 * total_len - 1,
+            };
+            Some((sample, USED))
+        })
+        .expect("the measurement succeeds");
+    node.observe(sample, settled_bytes);
     let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1)
         .expect("a free transfer slot");
     let scan = receiver.begin_reuse_scan(&manifest);

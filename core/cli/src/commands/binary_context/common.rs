@@ -54,6 +54,18 @@ pub struct ContextConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_name: Option<String>,
 
+    /// Base URL of the connectors runtime HTTP API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectors_api_url: Option<String>,
+
+    /// Key sent in the `api-key` header of connectors runtime requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectors_api_key: Option<String>,
+
+    /// CA certificate used to verify the connectors runtime over HTTPS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectors_tls_ca_file: Option<String>,
+
     /// Transport and client settings, flattened into the context table.
     #[serde(flatten)]
     pub iggy: ArgsOptional,

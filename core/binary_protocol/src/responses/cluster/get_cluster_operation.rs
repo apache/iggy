@@ -24,7 +24,7 @@ use crate::primitives::cluster::{
 };
 use crate::primitives::metadata_changes::{put_flag, read_flag};
 use crate::responses::page::PageResponse;
-use crate::version::{ROUTES_BY_EPOCH, pack_protocol_version};
+use crate::version::{PLACEMENT_STATUS_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::borrow::Cow;
 
@@ -73,8 +73,64 @@ pub struct ClusterOperationResponse {
     pub placement: Option<WirePlacementStatus>,
     /// Present for a change of the metadata voters.
     pub metadata: Option<WireMetadataTransitionStatus>,
+    /// Present for a release activation operation.
+    pub activation: Option<WireActivationStatus>,
     /// One page of partition group progress, in ascending namespace order.
-    pub groups: PageResponse<ClusterGroupProgressResponse>,
+    pub groups: PageResponse<WireOperationGroup>,
+}
+
+/// Durable release activation status. The enclosing operation state indicates
+/// whether dispatch is pending, authorized, completed or cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireActivationStatus {
+    /// Behavior level before activation.
+    pub source_level: u32,
+    /// Behavior level requested for the frozen inventory.
+    pub target_level: u32,
+    /// Number of groups in the durable inventory.
+    pub groups_total: u64,
+    /// Groups with all required durable receipts.
+    pub groups_crossed: u64,
+    /// Activation history entries in use.
+    pub used_entries: u64,
+    /// Entries reserved to complete active work.
+    pub reserved_entries: u64,
+    /// Entries still available to reserve.
+    pub remaining_entries: u64,
+    /// Upper bound on bytes used by activation history.
+    pub used_bytes: u64,
+    /// Upper bound on bytes reserved to finish activation.
+    pub reserved_bytes: u64,
+    /// Bytes of unreserved activation capacity.
+    pub remaining_bytes: u64,
+    /// The participant whose evidence is still required.
+    pub blocker: Option<WireActivationBlocker>,
+}
+
+/// Evidence that still blocks release activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireActivationBlocker {
+    /// Whether the coordinator waits for readiness or for a durable crossing.
+    pub reason: WireActivationBlockerReason,
+    /// Consensus group the participant must cross.
+    pub namespace: u64,
+    /// Creation revision of the affected group.
+    pub incarnation: u64,
+    /// Frozen configuration epoch of the group.
+    pub configuration_epoch: u64,
+    /// Slot of the required participant.
+    pub node_id: u8,
+    /// Disk identity bound to the slot.
+    pub storage_incarnation: u128,
+}
+
+/// The evidence still required from an activation participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireActivationBlockerReason {
+    /// Awaiting authenticated per-boot readiness.
+    Readiness,
+    /// Awaiting a durable receipt for the ordered barrier.
+    DurableCrossing,
 }
 
 /// Where a change of the metadata group's own voters stands.
@@ -203,6 +259,22 @@ pub struct ClusterGroupProgressResponse {
     pub stale: bool,
     /// Progress of the partition group's move.
     pub movement: WireGroupMovement,
+}
+
+/// Group progress in the layout selected by the enclosing operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireOperationGroup {
+    /// The observer's partition progress.
+    Partition(ClusterGroupProgressResponse),
+    /// The frozen group's checkpoint receipts and the observer's partition progress.
+    Activation {
+        /// Latest observation for this incarnation.
+        progress: ClusterGroupProgressResponse,
+        /// Committed barrier op, zero until recorded.
+        barrier_op: u64,
+        /// Every participant reported a durable checkpoint at the barrier.
+        crossed: bool,
+    },
 }
 
 /// The move of one group, all zero for a group that is not moving.
@@ -455,6 +527,30 @@ impl WireDecode for WireMetadataTransitionStatus {
     }
 }
 
+impl WireEncode for WireOperationGroup {
+    fn encoded_size(&self) -> usize {
+        match self {
+            Self::Partition(_) => GROUP_SIZE,
+            Self::Activation { .. } => GROUP_SIZE + 9,
+        }
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Partition(progress) => progress.encode(buf),
+            Self::Activation {
+                progress,
+                barrier_op,
+                crossed,
+            } => {
+                progress.encode(buf);
+                buf.put_u64_le(*barrier_op);
+                put_flag(buf, *crossed);
+            }
+        }
+    }
+}
+
 impl WireEncode for ClusterGroupProgressResponse {
     fn encoded_size(&self) -> usize {
         GROUP_SIZE
@@ -505,12 +601,102 @@ impl ClusterGroupProgressResponse {
     }
 }
 
+impl WireEncode for WireActivationStatus {
+    fn encoded_size(&self) -> usize {
+        73 + usize::from(self.blocker.is_some()) * 42
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u32_le(self.source_level);
+        buf.put_u32_le(self.target_level);
+        buf.put_u64_le(self.groups_total);
+        buf.put_u64_le(self.groups_crossed);
+        buf.put_u64_le(self.used_entries);
+        buf.put_u64_le(self.reserved_entries);
+        buf.put_u64_le(self.remaining_entries);
+        buf.put_u64_le(self.used_bytes);
+        buf.put_u64_le(self.reserved_bytes);
+        buf.put_u64_le(self.remaining_bytes);
+        put_flag(buf, self.blocker.is_some());
+        if let Some(blocker) = &self.blocker {
+            buf.put_u8(match blocker.reason {
+                WireActivationBlockerReason::Readiness => 1,
+                WireActivationBlockerReason::DurableCrossing => 2,
+            });
+            buf.put_u64_le(blocker.namespace);
+            buf.put_u64_le(blocker.incarnation);
+            buf.put_u64_le(blocker.configuration_epoch);
+            buf.put_u8(blocker.node_id);
+            buf.put_u128_le(blocker.storage_incarnation);
+        }
+    }
+}
+
+impl WireDecode for WireActivationStatus {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let blocker = if read_flag(buf, 72)? {
+            let reason = match read_u8(buf, 73)? {
+                1 => WireActivationBlockerReason::Readiness,
+                2 => WireActivationBlockerReason::DurableCrossing,
+                value => {
+                    return Err(WireError::UnknownDiscriminant {
+                        type_name: "WireActivationBlockerReason",
+                        value,
+                        offset: 73,
+                    });
+                }
+            };
+            let blocker = WireActivationBlocker {
+                reason,
+                namespace: read_u64_le(buf, 74)?,
+                incarnation: read_u64_le(buf, 82)?,
+                configuration_epoch: read_u64_le(buf, 90)?,
+                node_id: check_node_id(read_u8(buf, 98)?, 98)?,
+                storage_incarnation: read_u128_le(buf, 99)?,
+            };
+            if blocker.storage_incarnation == 0 {
+                return Err(WireError::Validation(Cow::Borrowed(
+                    "activation blocker disk is unbound",
+                )));
+            }
+            Some(blocker)
+        } else {
+            None
+        };
+        let status = Self {
+            source_level: read_u32_le(buf, 0)?,
+            target_level: read_u32_le(buf, 4)?,
+            groups_total: read_u64_le(buf, 8)?,
+            groups_crossed: read_u64_le(buf, 16)?,
+            used_entries: read_u64_le(buf, 24)?,
+            reserved_entries: read_u64_le(buf, 32)?,
+            remaining_entries: read_u64_le(buf, 40)?,
+            used_bytes: read_u64_le(buf, 48)?,
+            reserved_bytes: read_u64_le(buf, 56)?,
+            remaining_bytes: read_u64_le(buf, 64)?,
+            blocker,
+        };
+        if status.groups_total == 0
+            || status.groups_crossed > status.groups_total
+            || status.source_level == 0
+            || status.source_level >= status.target_level
+            || (status.groups_crossed == status.groups_total && status.blocker.is_some())
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "invalid release activation status",
+            )));
+        }
+        Ok((status, status.encoded_size()))
+    }
+}
+
 impl WireEncode for ClusterOperationResponse {
     fn encoded_size(&self) -> usize {
         HEAD_SIZE
             + 2
             + self.placement.as_ref().map_or(0, WireEncode::encoded_size)
             + self.metadata.as_ref().map_or(0, WireEncode::encoded_size)
+            + self.activation.as_ref().map_or(0, WireEncode::encoded_size)
             + self.groups.encoded_size()
     }
 
@@ -529,8 +715,11 @@ impl ClusterOperationResponse {
     /// Encode the negotiated layout, returning `None` if it cannot represent this operation.
     #[must_use]
     pub fn to_bytes_for_protocol(&self, version: u32) -> Option<Bytes> {
-        let extended = version & !ROUTES_BY_EPOCH >= pack_protocol_version(0, 12, 4);
-        if !extended && !self.legacy_admission() {
+        let extended = version & !ROUTES_BY_EPOCH >= PLACEMENT_STATUS_PROTOCOL;
+        if (!extended && !self.legacy_admission())
+            || (self.kind == WireClusterOperationKind::ReleaseActivation
+                && version & !ROUTES_BY_EPOCH < RELEASE_ACTIVATION_PROTOCOL)
+        {
             return None;
         }
         let mut bytes = BytesMut::with_capacity(self.encoded_size());
@@ -541,11 +730,18 @@ impl ClusterOperationResponse {
     /// # Errors
     /// Returns a wire error for an invalid response in the negotiated layout.
     pub fn decode_for_protocol(buf: &[u8], version: u32) -> Result<Self, WireError> {
-        let extended = version & !ROUTES_BY_EPOCH >= pack_protocol_version(0, 12, 4);
+        let extended = version & !ROUTES_BY_EPOCH >= PLACEMENT_STATUS_PROTOCOL;
         let (status, _) = Self::decode_status(buf, extended)?;
         if !extended && !status.legacy_admission() {
             return Err(WireError::Validation(Cow::Borrowed(
                 "unknown admission status for protocol 0.12.3",
+            )));
+        }
+        if status.kind == WireClusterOperationKind::ReleaseActivation
+            && version & !ROUTES_BY_EPOCH < RELEASE_ACTIVATION_PROTOCOL
+        {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "release activation status requires a newer protocol",
             )));
         }
         Ok(status)
@@ -591,8 +787,13 @@ impl ClusterOperationResponse {
                 metadata.encode(buf);
             }
         }
-        self.groups
-            .encode_with(buf, |group, buf| group.encode_with_movement(buf, extended));
+        if let Some(activation) = &self.activation {
+            activation.encode(buf);
+        }
+        self.groups.encode_with(buf, |group, buf| match group {
+            WireOperationGroup::Partition(progress) => progress.encode_with_movement(buf, extended),
+            WireOperationGroup::Activation { .. } => group.encode(buf),
+        });
     }
 
     fn decode_status(buf: &[u8], extended: bool) -> Result<(Self, usize), WireError> {
@@ -633,9 +834,37 @@ impl ClusterOperationResponse {
         } else {
             None
         };
+        let activation = if kind == WireClusterOperationKind::ReleaseActivation {
+            let (activation, size) =
+                WireActivationStatus::decode(buf.get(position..).unwrap_or_default())?;
+            position += size;
+            Some(activation)
+        } else {
+            None
+        };
         let (groups, consumed) =
             PageResponse::decode_with(buf.get(position..).unwrap_or_default(), |bytes| {
-                ClusterGroupProgressResponse::decode_with_movement(bytes, extended)
+                let (progress, size) =
+                    ClusterGroupProgressResponse::decode_with_movement(bytes, extended)?;
+                if kind == WireClusterOperationKind::ReleaseActivation {
+                    let barrier_op = read_u64_le(bytes, size)?;
+                    let crossed = read_flag(bytes, size + 8)?;
+                    if crossed && barrier_op == 0 {
+                        return Err(WireError::Validation(Cow::Borrowed(
+                            "crossed activation group has no barrier",
+                        )));
+                    }
+                    Ok((
+                        WireOperationGroup::Activation {
+                            progress,
+                            barrier_op,
+                            crossed,
+                        },
+                        size + 9,
+                    ))
+                } else {
+                    Ok((WireOperationGroup::Partition(progress), size))
+                }
             })?;
         Ok((
             Self {
@@ -653,6 +882,7 @@ impl ClusterOperationResponse {
                 observation,
                 placement,
                 metadata,
+                activation,
                 groups,
             },
             position + consumed,
@@ -750,8 +980,9 @@ mod tests {
             },
             placement: None,
             metadata: None,
+            activation: None,
             groups: PageResponse {
-                items: vec![group()],
+                items: vec![WireOperationGroup::Partition(group())],
                 next: Some(WirePageCursor::Id(1)),
             },
         }
@@ -791,8 +1022,58 @@ mod tests {
             blocker: WireClusterBlocker::NoEligibleDestination,
             placement: Some(placement()),
             metadata: None,
+            activation: None,
             groups: PageResponse {
-                items: vec![moving_group(), group()],
+                items: vec![
+                    WireOperationGroup::Partition(moving_group()),
+                    WireOperationGroup::Partition(group()),
+                ],
+                next: None,
+            },
+            ..response()
+        }
+    }
+
+    fn activation() -> ClusterOperationResponse {
+        ClusterOperationResponse {
+            kind: WireClusterOperationKind::ReleaseActivation,
+            state: WireClusterOperationState::InProgress,
+            blocker: WireClusterBlocker::None,
+            placement: None,
+            metadata: None,
+            activation: Some(WireActivationStatus {
+                source_level: 1,
+                target_level: 2,
+                groups_total: 3,
+                groups_crossed: 1,
+                used_entries: 4,
+                reserved_entries: 5,
+                remaining_entries: 6,
+                used_bytes: 2048,
+                reserved_bytes: 2560,
+                remaining_bytes: 3072,
+                blocker: Some(WireActivationBlocker {
+                    reason: WireActivationBlockerReason::DurableCrossing,
+                    namespace: 7,
+                    incarnation: 8,
+                    configuration_epoch: 9,
+                    node_id: 31,
+                    storage_incarnation: u128::MAX - 1,
+                }),
+            }),
+            groups: PageResponse {
+                items: vec![
+                    WireOperationGroup::Activation {
+                        progress: group(),
+                        barrier_op: 17,
+                        crossed: true,
+                    },
+                    WireOperationGroup::Activation {
+                        progress: group(),
+                        barrier_op: 0,
+                        crossed: false,
+                    },
+                ],
                 next: None,
             },
             ..response()
@@ -800,10 +1081,84 @@ mod tests {
     }
 
     #[test]
+    fn given_an_activation_result_when_reading_status_should_require_the_new_client_protocol() {
+        let activation = activation();
+        let encoded = activation.to_bytes();
+        let status = &encoded[HEAD_SIZE + 2..HEAD_SIZE + 2 + 115];
+        assert_eq!(encoded[24], 18);
+        assert_eq!(&status[..8], &[1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(&status[8..16], &3u64.to_le_bytes());
+        assert_eq!(&status[16..24], &1u64.to_le_bytes());
+        assert_eq!(&status[72..74], &[1, 2]);
+        assert_eq!(&status[74..82], &7u64.to_le_bytes());
+        assert_eq!(&status[82..90], &8u64.to_le_bytes());
+        assert_eq!(&status[90..98], &9u64.to_le_bytes());
+        assert_eq!(status[98], 31);
+        assert_eq!(&status[99..], &(u128::MAX - 1).to_le_bytes());
+        for protocol in [
+            crate::version::IGGY_PROTOCOL_VERSION_MIN,
+            PLACEMENT_STATUS_PROTOCOL,
+        ] {
+            assert!(activation.to_bytes_for_protocol(protocol).is_none());
+            assert!(ClusterOperationResponse::decode_for_protocol(&encoded, protocol).is_err());
+        }
+        let negotiated = RELEASE_ACTIVATION_PROTOCOL | ROUTES_BY_EPOCH;
+        assert_eq!(
+            activation.to_bytes_for_protocol(negotiated),
+            Some(encoded.clone())
+        );
+        assert_eq!(
+            ClusterOperationResponse::decode_for_protocol(&encoded, negotiated).unwrap(),
+            activation,
+        );
+    }
+
+    #[test]
+    fn given_an_activation_status_when_a_blocker_cannot_identify_an_outstanding_disk_should_refuse_it()
+     {
+        let status = activation().activation.unwrap();
+        let blocker = status.blocker.unwrap();
+        let mut unknown_reason = status.to_bytes().to_vec();
+        unknown_reason[73] = 3;
+        assert!(WireActivationStatus::decode_from(&unknown_reason).is_err());
+        for inconsistent in [
+            WireActivationStatus {
+                blocker: Some(WireActivationBlocker {
+                    storage_incarnation: 0,
+                    ..blocker
+                }),
+                ..status
+            },
+            WireActivationStatus {
+                groups_crossed: status.groups_total,
+                ..status
+            },
+            WireActivationStatus {
+                groups_crossed: status.groups_total + 1,
+                blocker: None,
+                ..status
+            },
+        ] {
+            assert!(WireActivationStatus::decode_from(&inconsistent.to_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn given_an_activation_group_when_decoding_should_require_a_valid_crossing_flag_and_barrier() {
+        let bytes = activation().to_bytes();
+        let mut malformed = bytes.to_vec();
+        let last = malformed.last_mut().unwrap();
+        *last = 1;
+        assert!(ClusterOperationResponse::decode_from(&malformed).is_err());
+        *malformed.last_mut().unwrap() = 2;
+        assert!(ClusterOperationResponse::decode_from(&malformed).is_err());
+    }
+
+    #[test]
     fn given_a_legacy_protocol_when_reading_admission_should_use_the_original_paged_group_layout() {
         let admission = response();
-        let legacy = pack_protocol_version(0, 12, 3);
-        let current = pack_protocol_version(0, 12, 4);
+        let legacy = crate::version::IGGY_PROTOCOL_VERSION_MIN;
+        let current = PLACEMENT_STATUS_PROTOCOL;
         for version in [legacy, legacy | crate::ROUTES_BY_EPOCH] {
             let bytes = admission
                 .to_bytes_for_protocol(version)
@@ -892,7 +1247,7 @@ mod tests {
 
     #[test]
     fn given_an_operation_when_round_tripping_should_keep_every_field() {
-        for response in [response(), evacuation(), metadata_change()] {
+        for response in [response(), evacuation(), metadata_change(), activation()] {
             let bytes = response.to_bytes();
             assert_eq!(bytes.len(), response.encoded_size());
             assert_eq!(bytes[24], response.kind.as_u8());
@@ -914,7 +1269,7 @@ mod tests {
 
     #[test]
     fn given_a_truncated_or_padded_operation_when_decoding_should_refuse() {
-        for response in [response(), evacuation(), metadata_change()] {
+        for response in [response(), evacuation(), metadata_change(), activation()] {
             let mut bytes = response.to_bytes().to_vec();
             for length in 0..bytes.len() {
                 assert!(ClusterOperationResponse::decode(&bytes[..length]).is_err());

@@ -474,7 +474,7 @@ async fn await_in_sync(
     client: &TcpClient,
     stream: &Identifier,
     topic: &Identifier,
-    expected: impl Fn(&Partition) -> Vec<u8>,
+    expected: impl Fn(&Partition) -> Vec<u8> + Send + Sync,
 ) -> Vec<Partition> {
     timeout(POLL_BUDGET, async {
         loop {
@@ -624,7 +624,7 @@ const STEADY_POLLS: u32 = 25;
 async fn await_steady_in_sync(
     client: &TcpClient,
     topic: &Identifier,
-    check: impl Fn(&[u8]) -> bool,
+    check: impl Fn(&[u8]) -> bool + Send + Sync,
 ) {
     let stream = Identifier::named(STREAM_NAME).unwrap();
     timeout(REJOIN_BUDGET, async {

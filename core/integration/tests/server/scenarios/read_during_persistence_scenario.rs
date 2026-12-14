@@ -84,10 +84,9 @@ async fn should_read_messages_still_in_the_journal(harness: &integration::harnes
         let mut messages: Vec<IggyMessage> = (0..messages_per_batch)
             .map(|i| {
                 IggyMessage::builder()
-                    .id((base_offset + i as u64 + 1) as u128)
+                    .id(u128::from(base_offset + u64::from(i) + 1))
                     .payload(Bytes::from(format!(
-                        "{} - batch {} msg {}",
-                        payload, batches_sent, i
+                        "{payload} - batch {batches_sent} msg {i}"
                     )))
                     .build()
                     .expect("Failed to create message")
@@ -121,13 +120,17 @@ async fn should_read_messages_still_in_the_journal(harness: &integration::harnes
             .await;
 
         let polled_count = match &poll_result {
-            Ok(polled) => polled.messages.len() as u32,
+            Ok(polled) => u32::try_from(polled.messages.len()).unwrap(),
             Err(e) => {
-                println!("Poll error: {:?}", e);
+                println!("Poll error: {e:?}");
                 0
             }
         };
 
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the cast only formats the elapsed seconds of a panic message with two decimals"
+        )]
         if polled_count < messages_per_batch {
             let missing = messages_per_batch - polled_count;
             let elapsed_ms = start.elapsed().as_millis();
@@ -143,7 +146,7 @@ async fn should_read_messages_still_in_the_journal(harness: &integration::harnes
             );
         }
 
-        next_offset += messages_per_batch as u64;
+        next_offset += u64::from(messages_per_batch);
 
         if batches_sent.is_multiple_of(500) {
             println!(

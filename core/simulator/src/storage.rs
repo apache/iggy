@@ -17,8 +17,6 @@
 
 //! Deterministic filesystem model for persistence ordering and power-loss tests.
 
-#![allow(clippy::future_not_send)]
-
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode, StorageEntry};
 use server_common::iobuf::Frozen;
 use std::cell::{Cell, RefCell};
@@ -37,15 +35,20 @@ static NEXT_FILESYSTEM: AtomicU64 = AtomicU64::new(0);
 const CACHE_PAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Crash {
+pub(crate) enum Crash {
     Process,
     PowerLoss,
 }
 
+/// How an injected fault hits one storage operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultMode {
+    /// The operation fails with an error and changes nothing.
     Before,
+    /// The operation takes effect, then fails with an error.
     After,
+    /// A write stores the first half of its data, then fails with an error.
+    /// Any other operation takes effect and fails, as with `After`.
     TornWrite,
     /// A short write the kernel never reports. `TornWrite` returns an error, so
     /// every caller learns the record is incomplete; a device that writes half a
@@ -55,7 +58,7 @@ pub enum FaultMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StorageOperation {
+pub(crate) enum StorageOperation {
     Open,
     Create,
     Read,
@@ -74,11 +77,11 @@ pub enum StorageOperation {
 }
 
 #[derive(Clone, Default)]
-pub struct SimStorage {
+pub(crate) struct SimStorage {
     state: Rc<RefCell<State>>,
 }
 
-pub struct SimFile {
+pub(crate) struct SimFile {
     storage: SimStorage,
     inode: usize,
     epoch: u64,
@@ -116,18 +119,21 @@ struct State {
 }
 
 impl SimStorage {
+    #[cfg(test)]
     #[must_use]
-    pub fn trace(&self) -> Vec<StorageOperation> {
+    pub(crate) fn trace(&self) -> Vec<StorageOperation> {
         self.state.borrow().trace.clone()
     }
 
-    pub fn clear_trace(&self) {
+    #[cfg(test)]
+    pub(crate) fn clear_trace(&self) {
         let mut state = self.state.borrow_mut();
         state.trace.clear();
         state.fault = None;
     }
 
-    pub fn fail_at(&self, operation: usize, mode: FaultMode) {
+    #[cfg(test)]
+    pub(crate) fn fail_at(&self, operation: usize, mode: FaultMode) {
         let mut state = self.state.borrow_mut();
         state.trace.clear();
         state.fault = Some((operation, mode));
@@ -152,6 +158,7 @@ impl SimStorage {
     }
 
     /// Model background writeback without attributing a durability barrier to it.
+    #[cfg(test)]
     pub fn writeback(&self) {
         let mut state = self.state.borrow_mut();
         for inode in 0..state.inodes.len() {
@@ -169,6 +176,7 @@ impl SimStorage {
     ///
     /// # Panics
     /// Panics if `page_size` is zero.
+    #[cfg(test)]
     pub fn writeback_from_page(&self, page_size: usize, first: usize) {
         assert!(page_size > 0, "page size must be positive");
         let mut state = self.state.borrow_mut();
@@ -190,6 +198,7 @@ impl SimStorage {
     ///
     /// # Errors
     /// Returns an error if `path` does not resolve to a file.
+    #[cfg(test)]
     pub fn fail_writeback(&self, path: &Path) -> io::Result<()> {
         let mut state = self.state.borrow_mut();
         let inode = state.lookup(path)?;
@@ -208,6 +217,7 @@ impl SimStorage {
     /// are not on stable storage, and a sync writes it only after a new write
     /// to the page. The handles that were open see the error once, as with
     /// [`Self::fail_writeback`].
+    #[cfg(test)]
     pub fn fail_writeback_keeping_cache(&self) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
@@ -231,15 +241,18 @@ impl SimStorage {
         }
     }
 
-    pub fn pause_writes(&self) {
+    #[cfg(test)]
+    pub(crate) fn pause_writes(&self) {
         self.state.borrow_mut().paused = Some(StorageOperation::Write);
     }
 
-    pub fn pause_file_syncs(&self) {
+    #[cfg(test)]
+    pub(crate) fn pause_file_syncs(&self) {
         self.state.borrow_mut().paused = Some(StorageOperation::FileSync);
     }
 
-    pub fn resume(&self) {
+    #[cfg(test)]
+    pub(crate) fn resume(&self) {
         let waiters = {
             let mut state = self.state.borrow_mut();
             state.paused = None;
@@ -298,6 +311,11 @@ impl SimStorage {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the model applies these operations to its in-memory state at once, and only `open` \
+              and `hard_link` wait, in `wait_for`"
+)]
 impl DurableStorage for SimStorage {
     type File = SimFile;
 
@@ -504,6 +522,11 @@ impl DurableStorage for SimStorage {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the model applies these operations to its in-memory state at once, and only the \
+              writes and `sync` wait, in `wait_for`"
+)]
 impl DurableFile for SimFile {
     async fn read(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         self.storage.perform(StorageOperation::Read, |state, _| {
@@ -724,7 +747,9 @@ fn components(path: &Path) -> io::Result<Vec<OsString>> {
         .filter_map(|component| match component {
             Component::Normal(name) => Some(Ok(name.to_os_string())),
             Component::RootDir | Component::CurDir => None,
-            _ => Some(Err(invalid("unsupported modeled path"))),
+            Component::Prefix(_) | Component::ParentDir => {
+                Some(Err(invalid("unsupported modeled path")))
+            }
         })
         .collect()
 }

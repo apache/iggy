@@ -104,6 +104,7 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub(crate) const CONSUMER_OFFSETS_VERSION: u8 = 9;
+const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
 /// The oldest version that [`ConsumerOffsetsWire::decode`] reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -773,6 +774,8 @@ pub enum ConsumerOffsetsWireError {
     InvalidProducer,
     /// The state-machine snapshot is malformed or oversized.
     InvalidStateMachines(SnapshotDecodeError),
+    /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
+    InvalidActivationFloor,
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -847,6 +850,12 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 write!(
                     f,
                     "invalid state machine snapshot in consumer-offsets artifact: {source}"
+                )
+            }
+            Self::InvalidActivationFloor => {
+                write!(
+                    f,
+                    "consumer offset artifact release version differs from its activation floor"
                 )
             }
         }

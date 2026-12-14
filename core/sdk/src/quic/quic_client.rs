@@ -17,7 +17,7 @@
 
 use crate::binary::impl_binary_client;
 use crate::driver::OperationDriver;
-use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
+use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks, tls_crypto_provider};
 use crate::quic::skip_server_verification::SkipServerVerification;
 use crate::session_owner::SessionOwner;
 use iggy_common::{
@@ -27,13 +27,12 @@ use iggy_common::{
 use iggy_common::{IggyError, QuicClientConfig};
 use quinn::crypto::rustls::QuicClientConfig as QuinnQuicClientConfig;
 use quinn::{ClientConfig, IdleTimeout, VarInt};
-use rustls::crypto::CryptoProvider;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OnceCell;
-use tracing::{error, warn};
+use tracing::error;
 
 /// QUIC client whose replica links share one session and operation driver.
 #[derive(Debug)]
@@ -173,14 +172,7 @@ fn configure(config: &QuicClientConfig) -> Result<ClientConfig, IggyError> {
         let _: &mut quinn::TransportConfig = transport.max_idle_timeout(Some(max_idle_timeout));
     }
 
-    if CryptoProvider::get_default().is_none()
-        && let Err(e) = rustls::crypto::aws_lc_rs::default_provider().install_default()
-    {
-        warn!(
-            "Failed to install rustls crypto provider. Error: {:?}. This may be normal if another thread installed it first.",
-            e
-        );
-    }
+    let provider = tls_crypto_provider()?;
     let mut client_config = if config.validate_certificate {
         ClientConfig::try_with_platform_verifier().map_err(|error| {
             error!("Failed to create QUIC client configuration: {error}");
@@ -188,7 +180,12 @@ fn configure(config: &QuicClientConfig) -> Result<ClientConfig, IggyError> {
         })?
     } else {
         match QuinnQuicClientConfig::try_from(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|error| {
+                    error!("Failed to configure QUIC TLS protocol versions: {error}");
+                    IggyError::InvalidConfiguration
+                })?
                 .dangerous()
                 .with_custom_certificate_verifier(SkipServerVerification::new())
                 .with_no_client_auth(),

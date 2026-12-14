@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::*;
 
 use consensus::{LocalPipeline, PlaneKind};
@@ -31,7 +37,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn ordinary_start_view_replies_do_not_turn_missing_bodies_into_canonical_headers() {
     let bus = IggyMessageBus::new(0);
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -172,7 +177,6 @@ async fn ordinary_start_view_replies_do_not_turn_missing_bodies_into_canonical_h
 
 /// A primary with a consumer-offset WAL under `directory` whose journal
 /// holds op 1 that the WAL has not taken yet.
-#[allow(clippy::future_not_send)]
 async fn primary_with_journaled_offset_prepare(
     directory: &std::path::Path,
     durability: Durability,
@@ -214,7 +218,6 @@ async fn primary_with_journaled_offset_prepare(
 }
 
 /// Drive the WAL writer until the loopback carries a self-ack, bounded.
-#[allow(clippy::future_not_send)]
 async fn await_self_acks(
     partition: &mut IggyPartition<IggyMessageBus>,
 ) -> Vec<Message<GenericHeader>> {
