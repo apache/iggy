@@ -39,6 +39,9 @@
 //! - The web UI routes under `/ui`. `merge_web_ui` merges them from
 //!   `src/http/web.rs`, which this test does not parse, and the document does
 //!   not describe them.
+//!
+//! Any other way of adding routes, such as `.nest(...)` or a `.merge(...)` of a
+//! router built elsewhere, fails the test, so it cannot bypass the comparison.
 
 #![expect(
     clippy::panic,
@@ -51,7 +54,7 @@
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Handler of the metrics route, excluded from the comparison (see above).
@@ -60,7 +63,8 @@ const METRICS_HANDLER: &str = "get_metrics";
 /// Handlers of internal cluster routes, excluded from the comparison (see above).
 const INTERNAL_HANDLERS: [&str; 1] = ["answer_metadata_floor"];
 
-/// axum method-router constructors and their chained counterparts.
+/// axum method-router constructors and their chained counterparts, which are
+/// also the operation keys of a path item in the API document.
 const METHODS: [&str; 8] = [
     "get", "post", "put", "delete", "patch", "head", "options", "trace",
 ];
@@ -73,40 +77,29 @@ fn openapi_document_matches_route_table() {
     let routes = registered_routes(&manifest.join("src/http.rs"));
     let documented = documented_operations(&manifest.join("openapi.json"));
 
-    let route_keys: BTreeSet<&Operation> = routes.keys().collect();
-    let doc_keys: BTreeSet<&Operation> = documented.keys().collect();
-
-    let missing: Vec<String> = route_keys
-        .difference(&doc_keys)
-        .map(|(path, method)| {
-            format!(
-                "  {} {path} ({})",
-                method.to_uppercase(),
-                routes[&(path.clone(), method.clone())]
-            )
-        })
+    let line = |(path, method): &Operation, name: &str| {
+        format!("  {} {path} ({name})", method.to_uppercase())
+    };
+    let missing: Vec<String> = routes
+        .iter()
+        .filter(|(key, _)| !documented.contains_key(*key))
+        .map(|(key, handler)| line(key, handler))
         .collect();
-    let extra: Vec<String> = doc_keys
-        .difference(&route_keys)
-        .map(|(path, method)| {
-            format!(
-                "  {} {path} ({})",
-                method.to_uppercase(),
-                documented[&(path.clone(), method.clone())]
-            )
-        })
+    let extra: Vec<String> = documented
+        .iter()
+        .filter(|(key, _)| !routes.contains_key(*key))
+        .map(|(key, operation_id)| line(key, operation_id))
         .collect();
-    let mismatched: Vec<String> = route_keys
-        .intersection(&doc_keys)
-        .filter(|key| routes[**key] != documented[**key])
-        .map(|(path, method)| {
-            let key = (path.clone(), method.clone());
-            format!(
-                "  {} {path}: operationId is {:?}, handler is {:?}",
-                method.to_uppercase(),
-                documented[&key],
-                routes[&key]
-            )
+    let mismatched: Vec<String> = routes
+        .iter()
+        .filter_map(|((path, method), handler)| {
+            let operation_id = documented.get(&(path.clone(), method.clone()))?;
+            (operation_id != handler).then(|| {
+                format!(
+                    "  {} {path}: operationId is {operation_id:?}, handler is {handler:?}",
+                    method.to_uppercase()
+                )
+            })
         })
         .collect();
 
@@ -181,6 +174,16 @@ fn is_cfg_test(item: &syn::Item) -> bool {
     })
 }
 
+/// Router calls that add routes this test cannot read. Each one fails the test,
+/// so a route cannot reach the listener without reaching the comparison.
+const UNREAD_ROUTER_CALLS: [&str; 5] = [
+    "nest",
+    "nest_service",
+    "route_service",
+    "fallback",
+    "fallback_service",
+];
+
 /// Scan `tokens` for `. route ( ... )` and record each registration.
 fn collect_routes(
     tokens: TokenStream,
@@ -190,17 +193,39 @@ fn collect_routes(
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (index, tree) in trees.iter().enumerate() {
         if let TokenTree::Group(group) = tree {
-            let is_route_call = group.delimiter() == Delimiter::Parenthesis
+            let method = (group.delimiter() == Delimiter::Parenthesis
                 && index >= 2
-                && matches!(&trees[index - 1], TokenTree::Ident(ident) if ident == "route")
-                && matches!(&trees[index - 2], TokenTree::Punct(punct) if punct.as_char() == '.');
-            if is_route_call {
-                record_route(group.stream(), consts, routes);
+                && matches!(&trees[index - 2], TokenTree::Punct(punct) if punct.as_char() == '.'))
+            .then(|| match &trees[index - 1] {
+                TokenTree::Ident(ident) => Some(ident.to_string()),
+                _ => None,
+            })
+            .flatten();
+            match method.as_deref() {
+                Some("route") => record_route(group.stream(), consts, routes),
+                Some("merge") => check_merge(group.stream()),
+                Some(call) if UNREAD_ROUTER_CALLS.contains(&call) => panic!(
+                    "`.{call}(...)` in src/http.rs adds routes this test does not read; register them with `.route(...)` or teach the test the new form"
+                ),
+                _ => {}
             }
             // Route calls nest inside function bodies and argument lists.
             collect_routes(group.stream(), consts, routes);
         }
     }
+}
+
+/// A `.merge(...)` may take a router built in src/http.rs, named by a local
+/// binding, or the web UI router, which the document leaves out. Any other
+/// argument can carry routes from a file this test does not parse.
+fn check_merge(args: TokenStream) {
+    let trees: Vec<TokenTree> = args.into_iter().collect();
+    let merged = tokens_to_string(&trees);
+    let local_binding = matches!(trees.as_slice(), [TokenTree::Ident(_)]);
+    assert!(
+        local_binding || merged == "web :: router ()",
+        "`.merge({merged})` in src/http.rs can add routes this test does not read"
+    );
 }
 
 /// Record one `.route(path, method_router)` argument list.
@@ -393,10 +418,6 @@ fn tokens_to_string(tokens: &[TokenTree]) -> String {
 /// Every (path, method) operation in the API document, mapped to its
 /// `operationId`. The metrics operation is skipped (see the module docs).
 fn documented_operations(file: &Path) -> BTreeMap<Operation, String> {
-    const HTTP_METHODS: [&str; 8] = [
-        "get", "put", "post", "delete", "options", "head", "patch", "trace",
-    ];
-
     let source = std::fs::read_to_string(file)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()));
     let document: serde_json::Value = serde_json::from_str(&source)
@@ -407,12 +428,13 @@ fn documented_operations(file: &Path) -> BTreeMap<Operation, String> {
         .unwrap_or_else(|| panic!("{} has no `paths` object", file.display()));
 
     let mut operations = BTreeMap::new();
+    let mut metrics = Vec::new();
     for (path, item) in paths {
         let item = item
             .as_object()
             .unwrap_or_else(|| panic!("path item {path} is not an object"));
         for (method, operation) in item {
-            if !HTTP_METHODS.contains(&method.as_str()) {
+            if !METHODS.contains(&method.as_str()) {
                 continue;
             }
             let operation_id = operation
@@ -420,10 +442,34 @@ fn documented_operations(file: &Path) -> BTreeMap<Operation, String> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_else(|| panic!("{} {path} has no operationId", method.to_uppercase()));
             if operation_id == METRICS_HANDLER {
+                metrics.push(method.clone());
                 continue;
             }
             operations.insert((path.clone(), method.clone()), operation_id.to_owned());
         }
     }
+    assert_eq!(
+        metrics,
+        ["get"],
+        "{} must describe the metrics route once, as a GET",
+        file.display()
+    );
     operations
+}
+
+#[test]
+fn router_calls_that_hide_routes_fail_the_scan() {
+    let scan = |source: &str| {
+        collect_routes(
+            source.parse().expect("valid tokens"),
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+        );
+    };
+    let fails = |source: &str| std::panic::catch_unwind(|| scan(source)).is_err();
+    assert!(!fails("Router::new().merge(local).merge(web::router())"));
+    assert!(fails("Router::new().nest(\"/v2\", other)"));
+    assert!(fails("Router::new().route_service(\"/x\", service)"));
+    assert!(fails("Router::new().fallback(handler)"));
+    assert!(fails("Router::new().merge(other::router())"));
 }

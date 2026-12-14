@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.0",
-    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: either an access token from a login or refresh route, or a raw personal access token. Names and numeric IDs are both accepted wherever a path takes a stream, topic, consumer group, user or consumer. In a cluster, a follower forwards control plane writes to the primary. The web UI routes under `/ui` are not described here.",
+    "version": "0.10.1-edge.4",
+    "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: either an access token from a login or refresh route, or a raw personal access token. Names and numeric IDs are both accepted wherever a path takes a stream, topic, consumer group, user or consumer. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them access tokens work only on the node that issued them, and a node that is not the primary answers 503. The web UI routes under `/ui` are not described here.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -127,11 +127,6 @@
             "$ref": "#/components/parameters/Consistency"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "Server and storage statistics.",
@@ -180,11 +175,6 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/OptionsScope"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -247,11 +237,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "A ZIP archive sent as an attachment named `iggy_snapshot_<YYYYMMDD_HHMMSS>.zip`.",
@@ -310,11 +295,6 @@
           "System"
         ],
         "description": "Registered only when `http.metrics.enabled` is true, at the path set by `http.metrics.endpoint`. `/metrics` is the default in the shipped `config.toml`. Any authenticated user gets the aggregate series. Per-topic and disk series need the `read_servers` or `manage_servers` permission.",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "Metrics in the Prometheus text exposition format.",
@@ -351,11 +331,6 @@
           "Cluster"
         ],
         "description": "Any authenticated user may call this route. Node addresses are chosen for the caller's network when the cluster config has matching address selectors.",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The cluster name and its nodes.",
@@ -377,6 +352,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
@@ -389,11 +367,6 @@
           "Cluster"
         ],
         "description": "Any authenticated user may call this route. Any node answers from its configuration and the id of the metadata change log, so every node of one cluster gives the same answer. A caller given an address and a name checks them against this answer before it trusts the cluster behind the address.",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The cluster's name, geo origin and `cluster_uid`.",
@@ -415,6 +388,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
@@ -439,11 +415,6 @@
           },
           {
             "$ref": "#/components/parameters/PageCursor"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -505,11 +476,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -569,11 +535,6 @@
             "$ref": "#/components/parameters/PageCursor"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterOperation"
@@ -627,11 +588,6 @@
             "$ref": "#/components/parameters/PageCursor"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterOperation"
@@ -683,11 +639,6 @@
           },
           {
             "$ref": "#/components/parameters/PageCursor"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -744,11 +695,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -807,11 +753,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -870,11 +811,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -933,11 +869,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -996,11 +927,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -1059,11 +985,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -1122,11 +1043,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -1185,11 +1101,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -1248,11 +1159,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/ClusterMutation"
@@ -1306,11 +1212,6 @@
             "$ref": "#/components/parameters/GeoOrigin"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The peer was retired. The response has no body.",
@@ -1358,11 +1259,6 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -1419,11 +1315,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -1577,6 +1468,9 @@
           },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
@@ -1589,11 +1483,6 @@
           "Users"
         ],
         "description": "Ends the server-side session for the presented credential. The bearer token itself is not revoked and stays valid until it expires.",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The session was ended.",
@@ -1650,11 +1539,6 @@
           },
           {
             "$ref": "#/components/parameters/PageName"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -1726,11 +1610,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The created user.",
@@ -1802,11 +1681,6 @@
             "$ref": "#/components/parameters/Consistency"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The user and its permissions.",
@@ -1874,11 +1748,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The user was updated.",
@@ -1930,11 +1799,6 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -1999,11 +1863,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The password was changed.",
@@ -2075,11 +1934,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The permissions were replaced.",
@@ -2193,11 +2047,6 @@
           "Personal access tokens"
         ],
         "description": "Deletes the caller's own token named `login`. The login route outranks `/personal-access-tokens/{name}` for that name, so the delete has its own route.",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The token was deleted.",
@@ -2248,11 +2097,6 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -2317,11 +2161,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The raw token. It is returned only once.",
@@ -2390,11 +2229,6 @@
             "$ref": "#/components/parameters/PatName"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The token was deleted.",
@@ -2459,11 +2293,6 @@
           },
           {
             "$ref": "#/components/parameters/PageName"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -2535,11 +2364,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The created stream. The server assigns its ID.",
@@ -2608,11 +2432,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -2691,11 +2510,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The stream was updated.",
@@ -2746,11 +2560,6 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -2820,11 +2629,6 @@
           },
           {
             "$ref": "#/components/parameters/PageName"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -2904,11 +2708,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The created topic. The server assigns its ID.",
@@ -2980,11 +2779,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3066,11 +2860,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The topic was updated.",
@@ -3124,11 +2913,6 @@
           },
           {
             "$ref": "#/components/parameters/TopicId"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3201,11 +2985,6 @@
             "$ref": "#/components/parameters/PageCursor"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "One page of the topic's partitions.",
@@ -3275,11 +3054,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The partitions were added. The response has no body.",
@@ -3325,7 +3099,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`."
       },
       "delete": {
         "operationId": "delete_partitions",
@@ -3347,15 +3122,10 @@
             "description": "Number of partitions to remove, from 1 to 1000.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
+              "format": "int64",
               "minimum": 1,
               "maximum": 1000
             }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3394,7 +3164,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}": {
@@ -3421,19 +3192,15 @@
             "description": "Number of the oldest sealed segments to delete.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
             }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
           "204": {
-            "description": "The segments were deleted.",
+            "description": "The trim is committed. It names the end offset of the `segments_count`-th oldest sealed segment, or of the newest sealed segment when fewer exist, and nothing when no segment is sealed. Each replica removes the files later, oldest first. It never removes the active segment, and it stops at the first segment that ends above the lowest committed consumer or consumer group offset, unless that segment is only a local copy of segments held in the object store. So a stored offset can keep every sealed segment, and a 204 does not mean any file is gone yet.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -3456,7 +3223,14 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/SessionConflict"
+            "description": "The session ID minted for this credential is owned by another user, or the partition was deleted and re-created between resolving the trim and committing it (`PartitionHistoryChanged`, code 3014). For 3014, check which partition now exists before sending another delete.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -3501,11 +3275,6 @@
           },
           {
             "$ref": "#/components/parameters/PageName"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3588,11 +3357,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The created consumer group. The server assigns its ID.",
@@ -3669,11 +3433,6 @@
             "$ref": "#/components/parameters/Consistency"
           }
         ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "200": {
             "description": "The consumer group and its members.",
@@ -3734,11 +3493,6 @@
           },
           {
             "$ref": "#/components/parameters/GroupId"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3820,17 +3574,13 @@
             "description": "Partition ID. Defaults to 0.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
             }
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -3867,6 +3617,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
@@ -3887,7 +3640,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Waits for the partition's quorum commit before answering.",
+        "description": "Waits for the partition's quorum commit before answering. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3906,11 +3659,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "204": {
             "description": "The offset was committed.",
@@ -3969,7 +3717,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Answers 404 when no offset has been stored for the consumer.",
+        "description": "Answers 404 when no offset has been stored for the consumer. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3984,26 +3732,22 @@
             "name": "consumer_kind",
             "in": "query",
             "required": false,
-            "description": "Defaults to `consumer`. `consumer_group` is refused with 400.",
+            "description": "Defaults to `consumer`.",
             "schema": {
-              "$ref": "#/components/schemas/ConsumerKind"
+              "$ref": "#/components/schemas/OffsetWriteConsumerKind"
             }
           },
           {
             "name": "partition_id",
             "in": "query",
             "required": false,
-            "description": "Partition ID.",
+            "description": "Partition ID. Send it: a delete without one is refused with 400.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
             }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -4032,6 +3776,9 @@
           },
           "409": {
             "$ref": "#/components/responses/SessionConflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -4064,75 +3811,22 @@
             "$ref": "#/components/parameters/TopicId"
           },
           {
-            "name": "consumer_id",
-            "in": "query",
-            "required": false,
-            "description": "Consumer ID or name. Defaults to 1.",
-            "schema": {
-              "$ref": "#/components/schemas/Identifier"
-            }
+            "$ref": "#/components/parameters/PollConsumerId"
           },
           {
-            "name": "consumer_kind",
-            "in": "query",
-            "required": false,
-            "description": "Defaults to `consumer`. `consumer_group` is refused with 400.",
-            "schema": {
-              "$ref": "#/components/schemas/ConsumerKind"
-            }
+            "$ref": "#/components/parameters/PollConsumerKind"
           },
           {
-            "name": "partition_id",
-            "in": "query",
-            "required": false,
-            "description": "Partition ID. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/PollPartitionId"
           },
           {
-            "name": "kind",
-            "in": "query",
-            "required": false,
-            "description": "Where to start polling. Defaults to `offset`. The single letters `o`, `t`, `f`, `l` and `n` are also accepted.",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "offset",
-                "timestamp",
-                "first",
-                "last",
-                "next"
-              ],
-              "default": "offset"
-            }
+            "$ref": "#/components/parameters/PollStrategyKind"
           },
           {
-            "name": "value",
-            "in": "query",
-            "required": false,
-            "description": "Offset, or timestamp in microseconds, for the `offset` and `timestamp` kinds. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 0
-            }
+            "$ref": "#/components/parameters/PollStrategyValue"
           },
           {
-            "name": "context",
-            "in": "query",
-            "required": false,
-            "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":2,\"metadata_op\":3}`. The poll is refused with 400 if the partition was recreated or changed owner since, and with 503 if this node has not yet seen that context.",
-            "schema": {
-              "type": "string",
-              "contentMediaType": "application/json",
-              "contentSchema": {
-                "$ref": "#/components/schemas/PartitionContext"
-              }
-            }
+            "$ref": "#/components/parameters/PollContext"
           },
           {
             "name": "count",
@@ -4141,9 +3835,10 @@
             "description": "Maximum number of messages to return. Defaults to 10.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
+              "format": "int64",
               "minimum": 0,
-              "default": 10
+              "default": 10,
+              "maximum": 4294967295
             }
           },
           {
@@ -4159,11 +3854,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -4200,6 +3890,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "424": {
             "$ref": "#/components/responses/FailedDependency"
           },
@@ -4223,7 +3916,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `send_messages` permission for the topic.",
+        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4256,11 +3949,6 @@
             }
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "responses": {
           "201": {
             "description": "The batch was committed. The body lists where it landed.",
@@ -4343,7 +4031,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when the server has too many deferred polls waiting.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4352,135 +4040,37 @@
             "$ref": "#/components/parameters/TopicId"
           },
           {
-            "name": "consumer_id",
-            "in": "query",
-            "required": false,
-            "description": "Consumer ID or name. Defaults to 1.",
-            "schema": {
-              "$ref": "#/components/schemas/Identifier"
-            }
+            "$ref": "#/components/parameters/PollConsumerId"
           },
           {
-            "name": "consumer_kind",
-            "in": "query",
-            "required": false,
-            "description": "Defaults to `consumer`. `consumer_group` is refused with 400.",
-            "schema": {
-              "$ref": "#/components/schemas/ConsumerKind"
-            }
+            "$ref": "#/components/parameters/PollConsumerKind"
           },
           {
-            "name": "partition_id",
-            "in": "query",
-            "required": false,
-            "description": "Partition ID. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/PollPartitionId"
           },
           {
-            "name": "kind",
-            "in": "query",
-            "required": false,
-            "description": "Where to start polling. Defaults to `offset`. The single letters `o`, `t`, `f`, `l` and `n` are also accepted.",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "offset",
-                "timestamp",
-                "first",
-                "last",
-                "next"
-              ],
-              "default": "offset"
-            }
+            "$ref": "#/components/parameters/PollStrategyKind"
           },
           {
-            "name": "value",
-            "in": "query",
-            "required": false,
-            "description": "Offset, or timestamp in microseconds, for the `offset` and `timestamp` kinds. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 0
-            }
+            "$ref": "#/components/parameters/PollStrategyValue"
           },
           {
-            "name": "context",
-            "in": "query",
-            "required": false,
-            "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":2,\"metadata_op\":3}`. The poll is refused with 400 if the partition was recreated or changed owner since, and with 503 if this node has not yet seen that context.",
-            "schema": {
-              "type": "string",
-              "contentMediaType": "application/json",
-              "contentSchema": {
-                "$ref": "#/components/schemas/PartitionContext"
-              }
-            }
+            "$ref": "#/components/parameters/PollContext"
           },
           {
-            "name": "count",
-            "in": "query",
-            "required": false,
-            "description": "Maximum number of messages to return. Defaults to 10.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 10
-            }
+            "$ref": "#/components/parameters/DeferredPollCount"
           },
           {
-            "name": "wait_us",
-            "in": "query",
-            "required": false,
-            "description": "How long to wait for `min_count` messages, in microseconds. At most 600000000. 0 answers at once.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 1000000
-            }
+            "$ref": "#/components/parameters/DeferredPollWait"
           },
           {
-            "name": "min_count",
-            "in": "query",
-            "required": false,
-            "description": "Answer as soon as this many messages are available. At least 1 and no more than `count`.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 1
-            }
+            "$ref": "#/components/parameters/DeferredPollMinCount"
           },
           {
-            "name": "max_bytes",
-            "in": "query",
-            "required": false,
-            "description": "Upper bound on the reply size in bytes. At least 344.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 1048576
-            }
+            "$ref": "#/components/parameters/DeferredPollMaxBytes"
           },
           {
-            "name": "request_timeout_us",
-            "in": "query",
-            "required": false,
-            "description": "Server-side budget for the whole request, in microseconds, from 1 to 630000000. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 11000000
-            }
+            "$ref": "#/components/parameters/DeferredPollRequestTimeout"
           },
           {
             "name": "auto_commit",
@@ -4495,11 +4085,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -4536,6 +4121,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "424": {
             "$ref": "#/components/responses/FailedDependency"
           },
@@ -4559,7 +4147,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when the server has too many deferred polls waiting. With `auto_commit=true` the poll stores the consumer offset and counts as a write. No body is read.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4568,135 +4156,37 @@
             "$ref": "#/components/parameters/TopicId"
           },
           {
-            "name": "consumer_id",
-            "in": "query",
-            "required": false,
-            "description": "Consumer ID or name. Defaults to 1.",
-            "schema": {
-              "$ref": "#/components/schemas/Identifier"
-            }
+            "$ref": "#/components/parameters/PollConsumerId"
           },
           {
-            "name": "consumer_kind",
-            "in": "query",
-            "required": false,
-            "description": "Defaults to `consumer`. `consumer_group` is refused with 400.",
-            "schema": {
-              "$ref": "#/components/schemas/ConsumerKind"
-            }
+            "$ref": "#/components/parameters/PollConsumerKind"
           },
           {
-            "name": "partition_id",
-            "in": "query",
-            "required": false,
-            "description": "Partition ID. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/PollPartitionId"
           },
           {
-            "name": "kind",
-            "in": "query",
-            "required": false,
-            "description": "Where to start polling. Defaults to `offset`. The single letters `o`, `t`, `f`, `l` and `n` are also accepted.",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "offset",
-                "timestamp",
-                "first",
-                "last",
-                "next"
-              ],
-              "default": "offset"
-            }
+            "$ref": "#/components/parameters/PollStrategyKind"
           },
           {
-            "name": "value",
-            "in": "query",
-            "required": false,
-            "description": "Offset, or timestamp in microseconds, for the `offset` and `timestamp` kinds. Defaults to 0.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 0
-            }
+            "$ref": "#/components/parameters/PollStrategyValue"
           },
           {
-            "name": "context",
-            "in": "query",
-            "required": false,
-            "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":2,\"metadata_op\":3}`. The poll is refused with 400 if the partition was recreated or changed owner since, and with 503 if this node has not yet seen that context.",
-            "schema": {
-              "type": "string",
-              "contentMediaType": "application/json",
-              "contentSchema": {
-                "$ref": "#/components/schemas/PartitionContext"
-              }
-            }
+            "$ref": "#/components/parameters/PollContext"
           },
           {
-            "name": "count",
-            "in": "query",
-            "required": false,
-            "description": "Maximum number of messages to return. Defaults to 10.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 10
-            }
+            "$ref": "#/components/parameters/DeferredPollCount"
           },
           {
-            "name": "wait_us",
-            "in": "query",
-            "required": false,
-            "description": "How long to wait for `min_count` messages, in microseconds. At most 600000000. 0 answers at once.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 1000000
-            }
+            "$ref": "#/components/parameters/DeferredPollWait"
           },
           {
-            "name": "min_count",
-            "in": "query",
-            "required": false,
-            "description": "Answer as soon as this many messages are available. At least 1 and no more than `count`.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 1
-            }
+            "$ref": "#/components/parameters/DeferredPollMinCount"
           },
           {
-            "name": "max_bytes",
-            "in": "query",
-            "required": false,
-            "description": "Upper bound on the reply size in bytes. At least 344.",
-            "schema": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0,
-              "default": 1048576
-            }
+            "$ref": "#/components/parameters/DeferredPollMaxBytes"
           },
           {
-            "name": "request_timeout_us",
-            "in": "query",
-            "required": false,
-            "description": "Server-side budget for the whole request, in microseconds, from 1 to 630000000. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000.",
-            "schema": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0,
-              "default": 11000000
-            }
+            "$ref": "#/components/parameters/DeferredPollRequestTimeout"
           },
           {
             "name": "auto_commit",
@@ -4710,11 +4200,6 @@
           },
           {
             "$ref": "#/components/parameters/Consistency"
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
           }
         ],
         "responses": {
@@ -4802,23 +4287,24 @@
             "description": "Cursor from `next` of an earlier reply.",
             "schema": {
               "type": "string",
-              "pattern": "^mc1_[A-Za-z0-9_-]+$"
+              "pattern": "^mc1_[A-Za-z0-9_-]{59}$"
             }
           },
           {
             "name": "current_after",
             "in": "query",
             "required": false,
-            "description": "Token from `current_page_token`. Only with `from=current`.",
+            "description": "Token from `current_page_token`. Only with `from=current`, and with the same `groups` as the request that returned it, or the request is refused with 400.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^cs1_[A-Za-z0-9_-]+$"
             }
           },
           {
             "name": "groups",
             "in": "query",
             "required": false,
-            "description": "Comma-separated groups to include. Absent or empty means all.",
+            "description": "Comma-separated groups to include. Absent or empty means all. With `from=current` the set must also hold each group's parents, so a client can apply the cascades of deletes, or the request is refused with 400: `topics` needs `streams`; `partitions` and `consumer_groups` need `topics` and `streams`; `consumer_group_members` needs `consumer_groups`, `partitions`, `topics` and `streams`; `personal_access_tokens` and `sessions` need `users`.",
             "style": "form",
             "explode": false,
             "schema": {
@@ -4845,7 +4331,7 @@
             "description": "Only changes at or after this time, in microseconds. Not with `latest` or `current`.",
             "schema": {
               "type": "integer",
-              "format": "uint64",
+              "format": "int64",
               "minimum": 0
             }
           },
@@ -4856,7 +4342,7 @@
             "description": "Only changes at or before this time, in microseconds. Not with `latest` or `current`.",
             "schema": {
               "type": "integer",
-              "format": "uint64",
+              "format": "int64",
               "minimum": 0
             }
           },
@@ -4867,7 +4353,7 @@
             "description": "Page size.",
             "schema": {
               "type": "integer",
-              "format": "uint32",
+              "format": "int64",
               "minimum": 1,
               "maximum": 1000,
               "default": 100
@@ -4905,12 +4391,7 @@
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     }
   },
@@ -4920,7 +4401,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active and not be root."
+        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active and not be root. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
       }
     },
     "parameters": {
@@ -4973,7 +4454,7 @@
         "name": "consumer_id",
         "in": "path",
         "required": true,
-        "description": "Consumer ID or name. HTTP always uses a regular consumer, never a consumer group.",
+        "description": "Consumer ID or name. Its kind comes from the `consumer_kind` query parameter.",
         "schema": {
           "$ref": "#/components/schemas/Identifier"
         }
@@ -4985,8 +4466,9 @@
         "description": "Partition ID.",
         "schema": {
           "type": "integer",
-          "format": "uint32",
-          "minimum": 0
+          "format": "int64",
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "ClientId": {
@@ -4996,17 +4478,20 @@
         "description": "Client ID as listed by `GET /clients`.",
         "schema": {
           "type": "integer",
-          "format": "uint32",
-          "minimum": 0
+          "format": "int64",
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "PatName": {
         "name": "name",
         "in": "path",
         "required": true,
-        "description": "Name of the personal access token.",
+        "description": "Name of the personal access token, 3 to 30 bytes.",
         "schema": {
-          "type": "string"
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 30
         }
       },
       "OptionsScope": {
@@ -5027,7 +4512,7 @@
         "name": "consistency",
         "in": "query",
         "required": false,
-        "description": "`serializable` reads from this node's local state, which may lag the primary. `linearizable` reads at the primary: a follower that forwards requests relays the read to the primary, or for message and offset reads waits for the primary's commit point. A follower that does not forward redirects with 307 when it can resolve the primary's address, and answers 503 otherwise. Unknown values are rejected with 400.",
+        "description": "`serializable` reads from this node's local state, which may lag the primary. It first waits for the writes the same user made through this node, relayed writes included, and answers 503 if they do not apply in time. `linearizable` reads at the primary. On a follower that forwards requests, reads of streams, topics, partitions, consumer groups, users, personal access tokens and cluster members and operations are relayed to the primary, and message and offset reads wait for the primary's commit point. `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` describe the node that serves them and are never relayed: a follower redirects them with 307 even when it forwards requests. A follower that does not forward redirects every linearizable read. A redirect needs the primary's address; without it the follower answers 503. Unknown values are rejected with 400.",
         "schema": {
           "type": "string",
           "enum": [
@@ -5041,13 +4526,12 @@
         "name": "limit",
         "in": "query",
         "required": false,
-        "description": "The most items of the page, 1 to 1000.",
+        "description": "The most items of the page, 1 to 1000. A page read without `limit` holds up to 100.",
         "schema": {
           "type": "integer",
-          "format": "uint32",
+          "format": "int64",
           "minimum": 1,
-          "maximum": 1000,
-          "default": 100
+          "maximum": 1000
         }
       },
       "PageCursor": {
@@ -5110,7 +4594,7 @@
         "description": "Numeric ID of the cluster operation.",
         "schema": {
           "type": "integer",
-          "format": "uint64",
+          "format": "int64",
           "minimum": 0
         }
       },
@@ -5124,27 +4608,164 @@
           "minLength": 1,
           "maxLength": 255
         }
+      },
+      "PollConsumerId": {
+        "name": "consumer_id",
+        "in": "query",
+        "required": false,
+        "description": "Consumer ID or name. Defaults to 1.",
+        "schema": {
+          "$ref": "#/components/schemas/Identifier"
+        }
+      },
+      "PollConsumerKind": {
+        "name": "consumer_kind",
+        "in": "query",
+        "required": false,
+        "description": "Defaults to `consumer`, the only kind that can poll.",
+        "schema": {
+          "$ref": "#/components/schemas/PollConsumerKind"
+        }
+      },
+      "PollPartitionId": {
+        "name": "partition_id",
+        "in": "query",
+        "required": false,
+        "description": "Partition ID. Defaults to 0.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "PollStrategyKind": {
+        "name": "kind",
+        "in": "query",
+        "required": false,
+        "description": "Where to start polling. Defaults to `offset`. The single letters `o`, `t`, `f`, `l` and `n` are also accepted.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "offset",
+            "timestamp",
+            "first",
+            "last",
+            "next"
+          ],
+          "default": "offset"
+        }
+      },
+      "PollStrategyValue": {
+        "name": "value",
+        "in": "query",
+        "required": false,
+        "description": "Offset, or timestamp in microseconds, for the `offset` and `timestamp` kinds. Defaults to 0.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "PollContext": {
+        "name": "context",
+        "in": "query",
+        "required": false,
+        "description": "JSON-encoded `PartitionContext` from an earlier reply, such as `{\"incarnation\":1,\"owner_generation\":2,\"metadata_op\":3}`. The poll is refused with 400 if the partition was recreated or changed owner since, and with 503 if this node has not yet seen that context.",
+        "schema": {
+          "type": "string",
+          "contentMediaType": "application/json",
+          "contentSchema": {
+            "$ref": "#/components/schemas/PartitionContext"
+          }
+        }
+      },
+      "DeferredPollCount": {
+        "name": "count",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of messages to return, at least 1. Defaults to 10.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1,
+          "default": 10,
+          "maximum": 4294967295
+        }
+      },
+      "DeferredPollWait": {
+        "name": "wait_us",
+        "in": "query",
+        "required": false,
+        "description": "How long to wait for `min_count` messages, in microseconds. At most 600000000. 0 answers at once. The server shortens a longer wait to its `sharding.deferred_poll_max_wait`, 30 s by default, without an error.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0,
+          "default": 1000000,
+          "maximum": 600000000
+        }
+      },
+      "DeferredPollMinCount": {
+        "name": "min_count",
+        "in": "query",
+        "required": false,
+        "description": "Answer as soon as this many messages are available. At least 1 and no more than `count`.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1,
+          "default": 1,
+          "maximum": 4294967295
+        }
+      },
+      "DeferredPollMaxBytes": {
+        "name": "max_bytes",
+        "in": "query",
+        "required": false,
+        "description": "Upper bound in bytes on the binary messages the reply selects, at least 344. The server also stops a reply at its `sharding.deferred_poll_max_read_bytes`, 16 MiB by default. The first message is returned even when it alone is larger than either limit, so a poll always makes progress. The bound counts the stored binary form, so the JSON reply, with base64 payloads, is larger. Reaching it ends the wait, even below `min_count`.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 344,
+          "default": 1048576,
+          "maximum": 4294967295
+        }
+      },
+      "DeferredPollRequestTimeout": {
+        "name": "request_timeout_us",
+        "in": "query",
+        "required": false,
+        "description": "Server-side budget for the whole request, in microseconds, from 1 to 630000000. When `wait_us` is above 0 it must be at least `wait_us` plus 1000000.",
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1,
+          "default": 11000000,
+          "maximum": 630000000
+        }
       }
     },
     "headers": {
       "IggyView": {
-        "description": "Current consensus view number. Set on success and redirect responses when the node runs consensus. Never set on errors or on `/ping`.",
+        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`.",
         "schema": {
           "type": "integer",
-          "format": "uint64",
+          "format": "int64",
           "minimum": 0
         }
       },
       "IggyAppliedOp": {
-        "description": "Metadata operation number the serving node has applied. Set on success and redirect responses. Never set on errors or on `/ping`.",
+        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`.",
         "schema": {
           "type": "integer",
-          "format": "uint64",
+          "format": "int64",
           "minimum": 0
         }
       },
       "IggyDurabilityCommitted": {
-        "description": "Durability the commit achieved under the topic's message policy.",
+        "description": "Durability the commit achieved under the topic's `durability` option. `replicated`, the default, means a quorum committed the batch without waiting for stable storage, so a power loss of that quorum, or of the only node of a single-node server, can lose it. `persisted` means the quorum's copies are on stable storage.",
         "schema": {
           "type": "string",
           "enum": [
@@ -5183,7 +4804,7 @@
     },
     "responses": {
       "TemporaryRedirect": {
-        "description": "Only for `consistency=linearizable` on a follower that does not forward requests. Repeat the request against the primary at `Location`.",
+        "description": "Only for `consistency=linearizable` on a follower: on any read when the follower does not forward requests, and on `/stats`, `/snapshot`, `/clients` and `/clients/{client_id}` even when it does. Repeat the request against the primary at `Location`.",
         "headers": {
           "Location": {
             "$ref": "#/components/headers/Location"
@@ -5212,7 +4833,7 @@
         }
       },
       "Unauthenticated": {
-        "description": "The bearer credential is missing, invalid or expired.",
+        "description": "The bearer credential is missing, invalid or expired. In a cluster, a personal access token created through another node answers 401 until this node applies it. An access token issued by a node that is ahead of this one answers 503 instead.",
         "content": {
           "application/json": {
             "schema": {
@@ -5252,7 +4873,7 @@
         }
       },
       "PayloadTooLarge": {
-        "description": "The body is larger than `http.max_request_size`. The body is JSON with code `payload_too_large` on message and offset routes and when the node was forwarding the request, and plain text otherwise. The connection is closed on HTTP/1.",
+        "description": "The body is larger than `http.max_request_size`, 2 MB by default. The limit counts the JSON body, so base64 payloads reach it at about 1.5 MB of raw bytes. The body is JSON with code `payload_too_large` on message and offset routes and when the node was forwarding the request, and plain text otherwise. The connection is closed on HTTP/1.",
         "content": {
           "application/json": {
             "schema": {
@@ -5312,7 +4933,7 @@
         }
       },
       "ServiceUnavailable": {
-        "description": "A temporary condition, such as no caught-up primary, a node still recovering, or a busy node. Safe to retry after `Retry-After`.",
+        "description": "A temporary condition, such as no caught-up primary, a node still recovering, a busy node, or a serializable read whose wait for the caller's own writes timed out. Retry after `Retry-After`. In a cluster without `http.jwt` secrets or `cluster.auth`, a node that is not the primary answers 503 to every retry, so send the request to another node.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -5406,9 +5027,10 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Iggy error code, or the HTTP status code for errors raised by the HTTP layer itself."
+            "description": "Iggy error code, or the HTTP status code for errors raised by the HTTP layer itself.",
+            "maximum": 4294967295
           },
           "code": {
             "type": "string",
@@ -5435,7 +5057,7 @@
       },
       "Timestamp": {
         "type": "integer",
-        "format": "uint64",
+        "format": "int64",
         "minimum": 0,
         "description": "Microseconds since the Unix epoch."
       },
@@ -5445,9 +5067,9 @@
       },
       "Expiry": {
         "type": "integer",
-        "format": "uint64",
+        "format": "int64",
         "minimum": 0,
-        "description": "Expiry in microseconds. 0 means the server default and 18446744073709551615 (the largest unsigned 64-bit value) means never expire."
+        "description": "Token lifetime in microseconds. 0 and 18446744073709551615 (the largest unsigned 64-bit value) both make a token that never expires. Clients without unsigned 64-bit integers, such as JavaScript or `int64` clients, can send 0 instead."
       },
       "UserStatus": {
         "type": "string",
@@ -5494,7 +5116,7 @@
               "minimum": 0,
               "maximum": 255
             },
-            "description": "Default value as raw bytes in the encoding of `kind`. Empty when the key has no default."
+            "description": "Default value as raw bytes in the encoding of `kind`, with integers little-endian. Empty when the key has no default."
           },
           "description": {
             "type": "string"
@@ -5537,8 +5159,9 @@
         "properties": {
           "user_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "access_token": {
             "oneOf": [
@@ -5566,7 +5189,7 @@
           },
           "expiry": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Expiry time in seconds since the Unix epoch."
           }
@@ -5671,7 +5294,9 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique token name, 3 to 30 bytes."
+            "description": "Unique token name, 3 to 30 bytes.",
+            "minLength": 3,
+            "maxLength": 30
           },
           "expiry": {
             "$ref": "#/components/schemas/Expiry"
@@ -5828,8 +5453,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -5861,8 +5487,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -5905,12 +5532,16 @@
         "properties": {
           "username": {
             "type": "string",
-            "description": "Unique username, 3 to 50 bytes."
+            "description": "Unique username, 3 to 50 bytes.",
+            "minLength": 3,
+            "maxLength": 50
           },
           "password": {
             "type": "string",
             "format": "password",
-            "description": "Password, 3 to 100 bytes."
+            "description": "Password, 3 to 100 bytes.",
+            "minLength": 3,
+            "maxLength": 100
           },
           "status": {
             "$ref": "#/components/schemas/UserStatus"
@@ -5972,12 +5603,16 @@
           "current_password": {
             "type": "string",
             "format": "password",
-            "description": "Current password, 3 to 100 bytes."
+            "description": "Current password, 3 to 100 bytes.",
+            "minLength": 3,
+            "maxLength": 100
           },
           "new_password": {
             "type": "string",
             "format": "password",
-            "description": "New password, 3 to 100 bytes."
+            "description": "New password, 3 to 100 bytes.",
+            "minLength": 3,
+            "maxLength": 100
           }
         },
         "required": [
@@ -6007,8 +5642,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -6021,13 +5657,14 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "topics_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "options": {
             "type": "object",
@@ -6052,8 +5689,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -6066,13 +5704,14 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "topics_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "topics": {
             "type": "array",
@@ -6104,7 +5743,9 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique stream name, up to 255 bytes."
+            "description": "Unique stream name, 1 to 255 bytes.",
+            "minLength": 1,
+            "maxLength": 255
           },
           "options": {
             "type": "object",
@@ -6139,8 +5780,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -6153,13 +5795,14 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "options": {
             "type": "object",
@@ -6184,8 +5827,9 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -6198,13 +5842,14 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "partitions": {
             "type": "array",
@@ -6236,20 +5881,22 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
           },
           "segments_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "current_offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "size": {
@@ -6257,7 +5904,7 @@
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "context": {
@@ -6267,7 +5914,7 @@
             "type": "array",
             "items": {
               "type": "integer",
-              "format": "uint8",
+              "format": "int32",
               "minimum": 0,
               "maximum": 255
             },
@@ -6277,7 +5924,7 @@
             "type": "array",
             "items": {
               "type": "integer",
-              "format": "uint8",
+              "format": "int32",
               "minimum": 0,
               "maximum": 255
             },
@@ -6301,11 +5948,13 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique topic name, 1 to 255 bytes."
+            "description": "Unique topic name, 1 to 255 bytes.",
+            "minLength": 1,
+            "maxLength": 255
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
             "maximum": 1000,
             "description": "Number of partitions, up to 1000."
@@ -6326,7 +5975,7 @@
       },
       "UpdateTopic": {
         "type": "object",
-        "description": "Topic options to change, as one flat object. Only `name`, `message_expiry` and `max_topic_size` can be changed; the other topic options are fixed at create. Send only the keys to change. `null` keeps the current value. A body that changes nothing is refused with 400.",
+        "description": "Topic options to change, as one flat object. `GET /options/topic` lists every key and whether an update can set it; the keys here are the updatable ones. Send only the keys to change. `null` keeps the current value. A body that changes nothing is refused with 400.",
         "properties": {
           "name": {
             "type": [
@@ -6343,7 +5992,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Message expiry in microseconds, or a humantime string such as `7 days`."
           },
           "max_topic_size": {
             "oneOf": [
@@ -6353,7 +6003,136 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size."
+          },
+          "tiered_storage": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` turns tiered storage on. An update never turns it off, so `false` is refused with 400. Needs an object store on every node of the cluster."
+          },
+          "local_retention_age": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long a tiered topic, or a geo topic in `geo` or `geo_tiered`, keeps a segment on local disk once it is uploaded, in microseconds or a humantime string such as `6h`, or `never`. A value above a finite `message_expiry` is refused. No effect without `tiered_storage` on a normal topic."
+          },
+          "local_retention_size": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Topic-wide cap on the uploaded segments kept on local disk, split across all partitions, in bytes or a byte-size string such as `10 GiB`, or `unlimited`. A value above a finite `max_topic_size` is refused. No effect without `tiered_storage` on a normal topic."
+          },
+          "geo_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: switches between `geo` and `geo_tiered`. Any other switch is refused."
+          },
+          "fresh_upload_interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: the longest time a send waits for the upload of its fresh object to start, up to 10 s."
+          },
+          "consumer_offset_upload_interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: the shortest time between two uploads of the positions that consumer group offset stores wait for, up to 1 s. `0` or `disabled` answers such a store at its local commit."
+          },
+          "positions_publish_interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: how often a node uploads the changed positions of its consumer groups, longer than zero."
+          },
+          "tombstone_grace": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: how long the tombstone and objects of the deleted topic stay in the object store, longer than zero."
+          },
+          "positions_resume_timeout": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: how long, after a node starts, group polls wait for the positions of the geo peers."
+          },
+          "long_term_rewrite_max_interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geo topics only: the longest wait between two rewrites of a partition's committed messages into long-term segments, at least 1 s."
+          },
+          "read_cache_size": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing."
+          },
+          "read_ahead": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OptionInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off."
           },
           "reset": {
             "type": "array",
@@ -6362,10 +6141,12 @@
               "type": "string",
               "enum": [
                 "message_expiry",
-                "max_topic_size"
+                "max_topic_size",
+                "local_retention_age",
+                "local_retention_size"
               ]
             },
-            "description": "Options to return to their defaults."
+            "description": "Options to return to their defaults. Only these four can be reset."
           }
         },
         "additionalProperties": false,
@@ -6376,7 +6157,7 @@
         "properties": {
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 1,
             "maximum": 1000,
             "description": "Number of partitions to add, from 1 to 1000."
@@ -6391,21 +6172,24 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "name": {
             "type": "string"
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "members_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           }
         },
         "required": [
@@ -6420,21 +6204,24 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "name": {
             "type": "string"
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "members_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "members": {
             "type": "array",
@@ -6456,20 +6243,23 @@
         "properties": {
           "id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "partitions": {
             "type": "array",
             "items": {
               "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
             }
           }
         },
@@ -6484,7 +6274,9 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique consumer group name."
+            "description": "Unique consumer group name, 1 to 255 bytes.",
+            "minLength": 1,
+            "maxLength": 255
           }
         },
         "required": [
@@ -6495,7 +6287,7 @@
         "oneOf": [
           {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
             "maximum": 4294967295
           },
@@ -6510,18 +6302,19 @@
         "properties": {
           "partition_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "current_offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Current offset of the partition."
           },
           "stored_offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Offset stored for the consumer."
           }
@@ -6536,8 +6329,7 @@
         "type": "object",
         "properties": {
           "consumer_kind": {
-            "$ref": "#/components/schemas/ConsumerKind",
-            "description": "`consumer_group` is refused with 400."
+            "$ref": "#/components/schemas/OffsetWriteConsumerKind"
           },
           "consumer_id": {
             "$ref": "#/components/schemas/ConsumerId"
@@ -6547,15 +6339,16 @@
               "integer",
               "null"
             ],
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Partition ID."
+            "description": "Partition ID. Send it: a store without one is refused with 400.",
+            "maximum": 4294967295
           },
           "offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
-            "description": "Offset to store."
+            "description": "Offset to store. For a `consumer`, an offset above the partition's current offset, or any offset on an empty partition, is refused with 400 `InvalidOffset`. An `external_group` may store any value. A new consumer is refused with 400 `TooManyConsumerOffsets` once the partition holds `[partition] consumer_offsets_max` offsets, 4096 by default."
           },
           "context": {
             "oneOf": [
@@ -6578,8 +6371,9 @@
         "properties": {
           "process_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "cpu_usage": {
             "type": "number",
@@ -6600,7 +6394,7 @@
           },
           "run_time": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Process run time in microseconds."
           },
@@ -6618,38 +6412,44 @@
           },
           "streams_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "topics_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "partitions_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "segments_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "messages_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "clients_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "consumer_groups_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "hostname": {
             "type": "string"
@@ -6671,8 +6471,10 @@
               "integer",
               "null"
             ],
-            "format": "uint32",
-            "description": "Version as major * 1000000 + minor * 1000 + patch."
+            "format": "int64",
+            "description": "Version as major * 1000000 + minor * 1000 + patch.",
+            "maximum": 4294967295,
+            "minimum": 0
           },
           "cache_metrics": {
             "type": "object",
@@ -6683,8 +6485,9 @@
           },
           "threads_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "free_disk_space": {
             "$ref": "#/components/schemas/ByteSize"
@@ -6694,13 +6497,13 @@
           },
           "open_files_count": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "File descriptors the server process holds open, 0 when unknown. Can be up to 10 seconds old."
           },
           "open_files_limit": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Soft limit on open file descriptors, 0 when unknown."
           }
@@ -6743,12 +6546,12 @@
         "properties": {
           "hits": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "misses": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "hit_ratio": {
@@ -6822,7 +6625,7 @@
         "properties": {
           "replica_id": {
             "type": "integer",
-            "format": "uint8",
+            "format": "int32",
             "minimum": 0,
             "maximum": 255,
             "description": "The node's VSR replica ID. Key nodes by it, not by position."
@@ -6902,16 +6705,18 @@
         "properties": {
           "client_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "user_id": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "address": {
             "type": "string"
@@ -6921,8 +6726,9 @@
           },
           "consumer_groups_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           }
         },
         "required": [
@@ -6938,16 +6744,18 @@
         "properties": {
           "client_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "user_id": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "address": {
             "type": "string"
@@ -6957,8 +6765,9 @@
           },
           "consumer_groups_count": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "consumer_groups": {
             "type": "array",
@@ -6981,18 +6790,21 @@
         "properties": {
           "stream_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "topic_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "group_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           }
         },
         "required": [
@@ -7096,7 +6908,7 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "uint64",
+                "format": "int64",
                 "minimum": 0,
                 "description": "Numeric ID."
               },
@@ -7110,7 +6922,7 @@
           "payload": {
             "type": "string",
             "contentEncoding": "base64",
-            "description": "Base64 message payload."
+            "description": "Base64 message payload, at most 64000000 bytes once decoded. A larger payload is refused with 422 and a plain-text body."
           },
           "user_headers": {
             "oneOf": [
@@ -7129,7 +6941,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional user headers."
+            "description": "Optional user headers. Each key and value is 1 to 255 bytes, or the request is refused with 400. The encoded headers of one message are at most 100000 bytes, or the request is refused with 422 and a plain-text body."
           }
         },
         "required": [
@@ -7176,7 +6988,7 @@
             "items": {
               "$ref": "#/components/schemas/SendMessagesConfirmation"
             },
-            "description": "One entry per partition the batch landed in. Empty when the commit reported no offsets."
+            "description": "One entry per partition the batch landed in. Empty when the commit reported no offsets, or when the server could not read them from the commit's reply. An empty list on a 201 does not mean that nothing was written."
           }
         },
         "required": [
@@ -7188,22 +7000,25 @@
         "properties": {
           "stream_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "topic_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "partition_id": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "base_offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Offset of the first message of the batch in the partition."
           }
@@ -7223,21 +7038,23 @@
           },
           "partition_id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Partition the messages came from. An empty batch may carry a sentinel value instead."
+            "description": "Partition the messages came from. An empty batch may carry a sentinel value instead.",
+            "maximum": 4294967295
           },
           "current_offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Current offset of the partition."
           },
           "count": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Number of messages returned."
+            "description": "Number of messages returned.",
+            "maximum": 4294967295
           },
           "messages": {
             "type": "array",
@@ -7281,7 +7098,7 @@
         "properties": {
           "checksum": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "id": {
@@ -7291,34 +7108,36 @@
           },
           "offset": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "timestamp": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Server timestamp in microseconds."
           },
           "origin_timestamp": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Client timestamp in microseconds."
           },
           "user_headers_length": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "payload_length": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "reserved": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           }
         },
@@ -7377,17 +7196,17 @@
         "properties": {
           "incarnation": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "owner_generation": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "metadata_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           }
         },
@@ -7407,6 +7226,23 @@
         "default": "consumer",
         "description": "`consumer` is a single consumer. `external_group` is a group whose membership is managed outside Iggy, so only its offsets are stored here."
       },
+      "OffsetWriteConsumerKind": {
+        "type": "string",
+        "enum": [
+          "consumer",
+          "external_group"
+        ],
+        "default": "consumer",
+        "description": "The kinds whose offsets can be stored or deleted. `consumer_group` is refused with 400."
+      },
+      "PollConsumerKind": {
+        "type": "string",
+        "enum": [
+          "consumer"
+        ],
+        "default": "consumer",
+        "description": "Only a single consumer can poll over HTTP. `consumer_group` and `external_group` are refused with 400."
+      },
       "MetadataChanges": {
         "type": "object",
         "properties": {
@@ -7417,7 +7253,8 @@
               "behind",
               "expired",
               "reset"
-            ]
+            ],
+            "description": "`ok`: the page holds the records or items after the position. `behind`: this node has not applied the requested position yet. Repeat the same request later, or against a node that is caught up. The route is served by the node that receives it and is never redirected. `expired`: this node no longer holds every record after the position. `reset`: the position belongs to another history. After `expired` or `reset`, start again with `from=current`."
           },
           "phase": {
             "type": "string",
@@ -7436,17 +7273,17 @@
           },
           "oldest_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "retained_since": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "head_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "next": {
@@ -7454,7 +7291,7 @@
               "string",
               "null"
             ],
-            "description": "Cursor to pass as `after` for the next page."
+            "description": "Cursor to pass as `after` for the next page. On `behind` it repeats the request's cursor. It is null on `expired` and `reset`."
           },
           "has_more": {
             "type": "boolean"
@@ -7476,7 +7313,7 @@
               "string",
               "null"
             ],
-            "description": "Token to pass as `current_after` for the next page of the current phase."
+            "description": "Token to pass as `current_after` for the next page of the current phase, null once the scan is complete. On `behind` it repeats the token of the page to retry."
           }
         },
         "required": [
@@ -7499,13 +7336,14 @@
         "properties": {
           "op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0
           },
           "ordinal": {
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "checksum": {
             "type": "string",
@@ -7513,15 +7351,16 @@
           },
           "timestamp": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Microseconds since the Unix epoch."
           },
           "actor_user_id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Left out when no user made the change."
+            "description": "Left out when no user made the change.",
+            "maximum": 4294967295
           },
           "group": {
             "type": "string"
@@ -7569,14 +7408,14 @@
       },
       "ClusterNodeId": {
         "type": "integer",
-        "format": "uint8",
+        "format": "int32",
         "minimum": 0,
         "maximum": 31,
         "description": "A node slot, 0 to 31."
       },
       "Microseconds": {
         "type": "integer",
-        "format": "uint64",
+        "format": "int64",
         "minimum": 0,
         "description": "A duration in microseconds."
       },
@@ -7638,33 +7477,38 @@
           },
           "tcp": {
             "type": "integer",
-            "format": "uint16",
+            "format": "int32",
             "minimum": 0,
-            "description": "TCP port for clients. 0 is not served."
+            "description": "TCP port for clients. 0 is not served.",
+            "maximum": 65535
           },
           "quic": {
             "type": "integer",
-            "format": "uint16",
+            "format": "int32",
             "minimum": 0,
-            "description": "QUIC port for clients. 0 is not served."
+            "description": "QUIC port for clients. 0 is not served.",
+            "maximum": 65535
           },
           "http": {
             "type": "integer",
-            "format": "uint16",
+            "format": "int32",
             "minimum": 0,
-            "description": "HTTP port for clients. 0 is not served."
+            "description": "HTTP port for clients. 0 is not served.",
+            "maximum": 65535
           },
           "websocket": {
             "type": "integer",
-            "format": "uint16",
+            "format": "int32",
             "minimum": 0,
-            "description": "WebSocket port for clients. 0 is not served."
+            "description": "WebSocket port for clients. 0 is not served.",
+            "maximum": 65535
           },
           "replica": {
             "type": "integer",
-            "format": "uint16",
+            "format": "int32",
             "minimum": 0,
-            "description": "Replica plane port."
+            "description": "Replica plane port.",
+            "maximum": 65535
           }
         },
         "required": [
@@ -7697,13 +7541,14 @@
           },
           "metadata_view": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Metadata view in which the observer made the observations."
+            "description": "Metadata view in which the observer made the observations.",
+            "maximum": 4294967295
           },
           "configuration_epoch": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Configuration epoch of the metadata group as the observer knows it."
           },
@@ -7842,7 +7687,7 @@
           },
           "revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The membership revision. A membership change names it as its `expected_revision`."
           },
@@ -7853,7 +7698,7 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "uint64",
+                "format": "int64",
                 "minimum": 0
               },
               {
@@ -7891,7 +7736,7 @@
                 "properties": {
                   "start_offset": {
                     "type": "integer",
-                    "format": "uint64",
+                    "format": "int64",
                     "minimum": 0,
                     "description": "Starting offset of the unreadable segment."
                   }
@@ -7942,13 +7787,13 @@
           },
           "operation_id": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The move's operation ID, 0 before it starts."
           },
           "target_epoch": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Configuration epoch that the move installs, 0 before it starts."
           },
@@ -7972,21 +7817,22 @@
           },
           "cut_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The last op of the source, 0 before the cut commits."
           },
           "confirm_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The first op of the target, 0 before it is confirmed."
           },
           "witnesses_needed": {
             "type": "integer",
-            "format": "uint8",
+            "format": "int32",
             "minimum": 0,
-            "description": "Target witnesses the next step needs."
+            "description": "Target witnesses the next step needs.",
+            "maximum": 255
           },
           "witnesses_present": {
             "type": "array",
@@ -8034,7 +7880,7 @@
         "properties": {
           "barrier_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Group barrier op, 0 until a barrier is recorded."
           },
@@ -8054,25 +7900,26 @@
         "properties": {
           "namespace": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Packed stream, topic and partition key of the group."
           },
           "created_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Metadata creation revision of the partition. It changes when a partition ID is reused."
           },
           "view": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "View that the reporting primary leads in the partition group."
+            "description": "View that the reporting primary leads in the partition group.",
+            "maximum": 4294967295
           },
           "commit": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Commit op of the partition group on the primary."
           },
@@ -8151,7 +7998,7 @@
               },
               "decided_op": {
                 "type": "integer",
-                "format": "uint64",
+                "format": "int64",
                 "minimum": 0,
                 "description": "The metadata op that completed the removal."
               }
@@ -8181,13 +8028,14 @@
               },
               "primaries": {
                 "type": "integer",
-                "format": "uint32",
+                "format": "int64",
                 "minimum": 0,
-                "description": "Partitions the node still led."
+                "description": "Partitions the node still led.",
+                "maximum": 4294967295
               },
               "revision": {
                 "type": "integer",
-                "format": "uint64",
+                "format": "int64",
                 "minimum": 0,
                 "description": "The membership revision the verdict read."
               }
@@ -8222,7 +8070,7 @@
           },
           "operation_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The metadata op of the record's last change."
           },
@@ -8242,37 +8090,38 @@
           },
           "groups_remaining": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Groups that still hold a copy the operation must move."
           },
           "moves_in_flight": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Moves the operation started that still run."
+            "description": "Moves the operation started that still run.",
+            "maximum": 4294967295
           },
           "moves_started": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "All moves the operation started."
           },
           "moves_completed": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Started moves that completed."
           },
           "moves_abandoned": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Started moves that ended without completing, because their partition was deleted."
           },
           "last_progress_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The metadata op of the last step the operation took."
           },
@@ -8280,7 +8129,7 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "uint64",
+                "format": "int64",
                 "minimum": 0
               },
               {
@@ -8365,7 +8214,7 @@
           },
           "target_epoch": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Configuration epoch that the change installs."
           },
@@ -8396,13 +8245,13 @@
           },
           "cut_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The last op of the source, 0 before the cut commits."
           },
           "confirm_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The first op of the target, 0 before it is confirmed."
           }
@@ -8432,19 +8281,19 @@
           },
           "namespace": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Namespace of the group awaiting evidence."
           },
           "incarnation": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Incarnation of that group in the frozen inventory."
           },
           "configuration_epoch": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Configuration epoch captured for the group."
           },
@@ -8472,61 +8321,63 @@
         "properties": {
           "source_level": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Release level at the start of the operation."
+            "description": "Release level at the start of the operation.",
+            "maximum": 4294967295
           },
           "target_level": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Release level the operation will publish."
+            "description": "Release level the operation will publish.",
+            "maximum": 4294967295
           },
           "groups_total": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Groups in the frozen inventory."
           },
           "groups_crossed": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Groups for which every participant has crossed the barrier."
           },
           "used_entries": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Activation history entries already occupied."
           },
           "reserved_entries": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Entries set aside for outstanding activation work."
           },
           "remaining_entries": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "History entries available for more work."
           },
           "used_bytes": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Upper bound on the bytes occupied by activation history."
           },
           "reserved_bytes": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Upper bound on the bytes reserved for outstanding work."
           },
           "remaining_bytes": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "Capacity in bytes left after used and reserved entries."
           },
@@ -8554,7 +8405,7 @@
         "properties": {
           "operation_id": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "ID of the operation."
           },
@@ -8591,7 +8442,7 @@
           },
           "revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The membership revision now."
           },
@@ -8609,7 +8460,7 @@
           },
           "updated_op": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The metadata op of the operation's last change."
           },
@@ -8696,13 +8547,13 @@
         "properties": {
           "operation_id": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "ID of the operation that the request started or names."
           },
           "revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The membership revision after the change."
           },
@@ -8732,7 +8583,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -8792,7 +8643,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           }
@@ -8812,27 +8663,30 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "stream_id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Numeric ID of the stream that holds the partition."
+            "description": "Numeric ID of the stream that holds the partition.",
+            "maximum": 4294967295
           },
           "topic_id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "Numeric ID of the topic, in that stream, that holds the partition."
+            "description": "Numeric ID of the topic, in that stream, that holds the partition.",
+            "maximum": 4294967295
           },
           "partition_id": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "ID of the partition, in that topic, whose group moves."
+            "description": "ID of the partition, in that topic, whose group moves.",
+            "maximum": 4294967295
           },
           "target_nodes": {
             "type": "array",
@@ -8868,7 +8722,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -8893,7 +8747,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -8923,7 +8777,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -8953,7 +8807,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -8978,7 +8832,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -9013,7 +8867,7 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
@@ -9043,21 +8897,23 @@
           },
           "expected_revision": {
             "type": "integer",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "description": "The `revision` of the membership read this request follows. A stale revision answers 409."
           },
           "source_level": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "The release level the cluster is expected to be at now."
+            "description": "The release level the cluster is expected to be at now.",
+            "maximum": 4294967295
           },
           "target_level": {
             "type": "integer",
-            "format": "uint32",
+            "format": "int64",
             "minimum": 0,
-            "description": "The release level to publish once every group crosses its barrier."
+            "description": "The release level to publish once every group crosses its barrier.",
+            "maximum": 4294967295
           }
         },
         "required": [
