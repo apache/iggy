@@ -23,3 +23,5 @@ pub mod export;
 pub mod import;
 pub mod records;
 pub mod roots;
+
+const PARALLEL_PARTITIONS: usize = 4;

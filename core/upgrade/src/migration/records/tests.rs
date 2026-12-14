@@ -679,3 +679,24 @@ fn given_external_group_offsets_when_hashing_should_distinguish_them_from_native
     record.external_groups.push(record.external_groups[0]);
     assert!(OffsetsRecord::decode(&record.encode()).is_err());
 }
+
+#[test]
+fn given_an_unrepresentable_partition_when_signing_a_fence_should_refuse_the_key() {
+    let source = manifest();
+    let partition = key(1, 2, 0);
+    let first = chunk(
+        &source,
+        partition,
+        0,
+        genesis(source.digest, partition),
+        40,
+        3,
+    );
+    let mut record = final_manifest(&source, &first, &offsets(&source, partition));
+    let invalid = key(1, 2, u32::MAX);
+    record.partitions[0].key = invalid;
+    assert_eq!(
+        record.fence_root(),
+        Err(RecordError::UnknownPartition { key: invalid })
+    );
+}

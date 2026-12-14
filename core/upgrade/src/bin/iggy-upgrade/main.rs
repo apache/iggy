@@ -324,13 +324,14 @@ impl CommandError {
             return ExitCode::FAILURE;
         };
         match error.as_ref() {
-            MigrationError::Pending => ExitCode::from(HALTED),
+            MigrationError::Pending | MigrationError::CopyLagging { .. } => ExitCode::from(HALTED),
             MigrationError::Window
             | MigrationError::Reserved
             | MigrationError::GuardHeld { .. }
             | MigrationError::Occupied
             | MigrationError::InputChanged(_)
-            | MigrationError::Settings
+            | MigrationError::SourceGranted(_)
+            | MigrationError::PlanOpen { .. }
             | MigrationError::Configuration { .. }
             | MigrationError::InvalidProfile(_)
             | MigrationError::Key { .. }
@@ -354,7 +355,7 @@ impl CommandError {
             | MigrationError::Codec(_)
             | MigrationError::Unreachable { .. }
             | MigrationError::Changed(_)
-            | MigrationError::Certificate => ExitCode::FAILURE,
+            | MigrationError::Certificate { .. } => ExitCode::FAILURE,
         }
     }
 }
@@ -362,12 +363,8 @@ impl CommandError {
 async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
     let deployment = Deployment::load(&cli.deployment)?;
     match cli.command {
-        Command::Migrate(MigrateArguments { config, abort }) => {
-            let action = if abort {
-                Action::Abort
-            } else {
-                Action::Start(config.ok_or(MigrationError::Settings)?)
-            };
+        Command::Migrate(MigrateArguments { config, .. }) => {
+            let action = config.map_or(Action::Abort, Action::Start);
             migrate::execute(&cli.deployment, action).await?;
             status(&deployment, false)
         }
@@ -865,6 +862,10 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let held = match migrate::ensure_available(deployment) {
         Ok(()) => false,
+        Err(error @ MigrationError::SourceGranted(_)) => {
+            print(&error.to_string())?;
+            return Ok(ExitCode::from(REFUSED));
+        }
         Err(MigrationError::Reserved | MigrationError::GuardHeld { .. }) => true,
         Err(error) => return Err(error.into()),
     };
@@ -1261,7 +1262,19 @@ mod tests {
             (MigrationError::Pending, HALTED),
             (MigrationError::Window, REFUSED),
             (MigrationError::Occupied, REFUSED),
-            (MigrationError::Certificate, 1),
+            (
+                MigrationError::Certificate {
+                    failures: BTreeMap::from([(1, "invalid signature")]),
+                },
+                1,
+            ),
+            (
+                MigrationError::CopyLagging {
+                    remaining: 1099,
+                    limit: 1000,
+                },
+                HALTED,
+            ),
         ] {
             assert_eq!(CommandError::from(error).exit_code(), ExitCode::from(code));
         }

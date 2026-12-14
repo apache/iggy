@@ -16,13 +16,15 @@
 // under the License.
 
 use crate::ids::{Digest, MessageOffset, PlanGeneration};
+use crate::migration::PARALLEL_PARTITIONS;
 use crate::migration::records::{
     Catalog, ChunkMessage, ConsumerGroupEntry, ConsumerGroupId, ConsumerId, ConsumerOffset,
     FinalManifest, GroupOffset, HeaderBytes, Manifest, MessageChunk, OffsetInterval, OffsetsRecord,
     OptionEntry, PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange,
     StreamEntry, StreamId, TopicEntry, TopicId, TransferIdentity, UserEntry, UserId, genesis,
 };
-use crate::migration::roots::{RootBuilder, RootError};
+use crate::migration::roots::{OpenPartition, RootBuilder, RootError};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use iggy::prelude::{
     ClusterClient, Consumer, ConsumerGroupClient, DEFAULT_ROOT_USER_ID, Identifier, IggyClient,
     IggyError, IggyMessage, MessageClient, PollOptions, PollingStrategy, ResourceOptions,
@@ -278,7 +280,11 @@ impl<'c> ClusterLink<'c> {
         match self.request_rounds(key, step, 1).await {
             Ok(ImportPartitionResponse::End { next_offset: end }) if end == next_offset => Ok(true),
             Ok(_) => Err(RecordError::FinalMismatch { key }.into()),
-            Err(TransferError::Client(error)) if retries(&error) => Ok(false),
+            Err(TransferError::Client(error))
+                if retries(&error) || matches!(error, IggyError::ClusterOperationActive) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -289,6 +295,7 @@ impl<'c> ClusterLink<'c> {
         step: WireImportPartitionStep,
         rounds: u32,
     ) -> Result<ImportPartitionResponse, TransferError> {
+        let fence = matches!(step, WireImportPartitionStep::Fence { .. });
         let payload = ImportPartitionRequest {
             operation_id: self.binding.operation_id,
             generation: self.binding.generation.0,
@@ -329,7 +336,28 @@ impl<'c> ClusterLink<'c> {
                         }
                         return Ok(response);
                     }
-                    Err(error) if retries(&error) => last = error,
+                    Err(IggyError::NotPrimary) => last = IggyError::NotPrimary,
+                    Err(
+                        error
+                        @ (IggyError::TransientNotAccepted | IggyError::TransientNotCommitted),
+                    ) => {
+                        // Only the leader reports admission and commit progress.
+                        if previous != Some(replica)
+                            && let Ok(mut leaders) = self.leaders.lock()
+                        {
+                            let _old = leaders.insert(key, replica);
+                        }
+                        last = error;
+                        break;
+                    }
+                    // A partition leader can still be applying the operation observed on the metadata primary.
+                    Err(error)
+                        if retries(&error)
+                            || (fence && matches!(error, IggyError::ClusterOperationActive)) =>
+                    {
+                        last = error;
+                        break;
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -524,25 +552,28 @@ pub async fn export_manifest(
     mapping: &UserMapping,
 ) -> Result<Manifest, TransferError> {
     let catalog = read_catalog(link, CatalogSide::Source(mapping)).await?;
-    let mut partitions = Vec::new();
-    for key in catalog.partitions() {
-        let next_offset = link.read_end(key).await?;
-        let retained = if next_offset == 0 {
-            RetainedRange::NeverWritten
-        } else {
-            let first = link.poll(key, PollingStrategy::first(), 1).await?;
-            match first.first() {
-                Some(message) => RetainedRange::Messages(OffsetInterval::new(
-                    message.offset,
-                    MessageOffset(next_offset - 1),
-                )?),
-                None => RetainedRange::Emptied {
-                    next_offset: MessageOffset(next_offset),
-                },
-            }
-        };
-        partitions.push(PartitionDescriptor { key, retained });
-    }
+    let partitions = stream::iter(catalog.partitions())
+        .map(|key| async move {
+            let next_offset = link.read_end(key).await?;
+            let retained = if next_offset == 0 {
+                RetainedRange::NeverWritten
+            } else {
+                let first = link.poll(key, PollingStrategy::first(), 1).await?;
+                match first.first() {
+                    Some(message) => RetainedRange::Messages(OffsetInterval::new(
+                        message.offset,
+                        MessageOffset(next_offset - 1),
+                    )?),
+                    None => RetainedRange::Emptied {
+                        next_offset: MessageOffset(next_offset),
+                    },
+                }
+            };
+            Ok::<_, TransferError>(PartitionDescriptor { key, retained })
+        })
+        .buffered(PARALLEL_PARTITIONS)
+        .try_collect()
+        .await?;
     Ok(Manifest::new(identity, catalog, partitions)?)
 }
 
@@ -648,42 +679,54 @@ pub async fn logical_root(
     link: &ClusterLink<'_>,
     catalog: &Catalog,
 ) -> Result<Digest, TransferError> {
-    readback(link, catalog, None).await.map(|(root, _)| root)
+    readback(link, catalog, None, Readback::Unfenced)
+        .await
+        .map(|(root, _)| root)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Readback {
+    Unfenced,
+    Fenced,
 }
 
 pub(super) async fn readback(
     link: &ClusterLink<'_>,
     catalog: &Catalog,
     expected: Option<&FinalManifest>,
+    mode: Readback,
 ) -> Result<(Digest, u64), TransferError> {
     let mut payload_bytes = 0u64;
     let mut builder = RootBuilder::new(catalog)?;
-    for (index, key) in catalog.partitions().enumerate() {
-        builder.begin_partition(key)?;
-        let mut strategy = PollingStrategy::first();
-        loop {
-            let messages = link.poll(key, strategy, PAGE_MESSAGES).await?;
-            let Some(last) = messages.last().map(|message| message.offset.0) else {
-                break;
+    let mut reads = stream::iter(catalog.partitions().enumerate())
+        .map(|(index, key)| async move {
+            let entry = expected
+                .map(|record| {
+                    record
+                        .partitions
+                        .get(index)
+                        .filter(|entry| entry.key == key)
+                        .ok_or(TransferError::ManifestMismatch)
+                })
+                .transpose()?;
+            let end = match (mode, entry) {
+                (Readback::Fenced, Some(entry)) => Some(entry.retained.next_offset()?.0),
+                _ => None,
             };
-            for message in &messages {
-                builder.message(message)?;
-                payload_bytes = payload_bytes.saturating_add(message.payload.len() as u64);
-            }
-            strategy = PollingStrategy::offset(last + 1);
-        }
-        let manifest = expected.map_or(Digest([0; 32]), |record| record.manifest);
-        let offsets = read_offsets(link, manifest, key).await?;
-        if let Some(record) = expected {
-            let entry = record
-                .partitions
-                .get(index)
-                .filter(|entry| entry.key == key)
-                .ok_or(TransferError::ManifestMismatch)?;
-            if offsets.digest() != entry.offsets {
+            let (partition, bytes) = read_partition(link, key, end).await?;
+            let manifest = expected.map_or(Digest([0; 32]), |record| record.manifest);
+            let offsets = read_offsets(link, manifest, key).await?;
+            if let Some(entry) = entry
+                && offsets.digest() != entry.offsets
+            {
                 return Err(TransferError::OffsetsDiffer { key });
             }
-        }
+            Ok((partition, bytes, offsets))
+        })
+        .buffered(PARALLEL_PARTITIONS);
+    while let Some((partition, bytes, offsets)) = reads.try_next().await? {
+        builder.read_partition(partition)?;
+        payload_bytes = payload_bytes.saturating_add(bytes);
         let _range = builder.end_partition(
             &offsets.consumers,
             &offsets.groups,
@@ -691,6 +734,41 @@ pub(super) async fn readback(
         )?;
     }
     Ok((builder.finish()?, payload_bytes))
+}
+
+async fn read_partition(
+    link: &ClusterLink<'_>,
+    key: PartitionKey,
+    fenced_end: Option<u64>,
+) -> Result<(OpenPartition, u64), TransferError> {
+    let mut partition = OpenPartition::new(key);
+    let mut bytes = 0u64;
+    let mut strategy = PollingStrategy::first();
+    while fenced_end != Some(0) {
+        let messages = link.poll(key, strategy, PAGE_MESSAGES).await?;
+        let Some(last) = messages.last() else { break };
+        for message in &messages {
+            partition.message(message)?;
+            bytes = bytes.saturating_add(message.payload.len() as u64);
+        }
+        let next = last
+            .offset
+            .0
+            .checked_add(1)
+            .ok_or(RecordError::OffsetOverflow {
+                offset: last.offset.0,
+            })?;
+        if let Some(end) = fenced_end {
+            if next > end {
+                return Err(RecordError::FinalMismatch { key }.into());
+            }
+            if next == end {
+                break;
+            }
+        }
+        strategy = PollingStrategy::offset(next);
+    }
+    Ok((partition, bytes))
 }
 
 fn group_offsets(entries: &[WireStoredOffset]) -> Vec<GroupOffset> {
@@ -783,5 +861,6 @@ const fn retries(error: &IggyError) -> bool {
             | IggyError::TransientNotAccepted
             | IggyError::TransientNotCommitted
             | IggyError::ShardCommunicationError
+            | IggyError::ClusterOperationNotFound
     )
 }

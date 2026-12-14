@@ -95,12 +95,47 @@ pub struct RootBuilder {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct OpenPartition {
+pub(super) struct OpenPartition {
     key: PartitionKey,
     first: Option<MessageOffset>,
     last: Option<MessageOffset>,
     count: u64,
     messages: Digest,
+}
+
+impl OpenPartition {
+    pub(super) const fn new(key: PartitionKey) -> Self {
+        Self {
+            key,
+            first: None,
+            last: None,
+            count: 0,
+            messages: Digest([0; 32]),
+        }
+    }
+
+    pub(super) fn message(&mut self, message: &ChunkMessage) -> Result<(), RootError> {
+        if let Some(previous) = self.last {
+            if message.offset <= previous {
+                return Err(RootError::OffsetNotAscending {
+                    key: self.key,
+                    offset: message.offset.0,
+                    previous: previous.0,
+                });
+            }
+            if message.offset.0 != previous.0.saturating_add(1) {
+                return Err(RootError::SkippedOffset {
+                    key: self.key,
+                    expected: previous.0.saturating_add(1),
+                });
+            }
+        }
+        let _: &mut MessageOffset = self.first.get_or_insert(message.offset);
+        self.last = Some(message.offset);
+        self.count = self.count.saturating_add(1);
+        self.messages = extend_root(self.messages, message);
+        Ok(())
+    }
 }
 
 impl RootBuilder {
@@ -141,13 +176,7 @@ impl RootBuilder {
         encoder.u8(PARTITION_TAG);
         encode_key(&mut encoder, key);
         self.update(encoder);
-        self.open = Some(OpenPartition {
-            key,
-            first: None,
-            last: None,
-            count: 0,
-            messages: Digest([0; 32]),
-        });
+        self.open = Some(OpenPartition::new(key));
         Ok(())
     }
 
@@ -160,25 +189,12 @@ impl RootBuilder {
         let Some(open) = self.open.as_mut() else {
             return Err(RootError::OutOfOrder { read: "message" });
         };
-        if let Some(previous) = open.last {
-            if message.offset <= previous {
-                return Err(RootError::OffsetNotAscending {
-                    key: open.key,
-                    offset: message.offset.0,
-                    previous: previous.0,
-                });
-            }
-            if message.offset.0 != previous.0.saturating_add(1) {
-                return Err(RootError::SkippedOffset {
-                    key: open.key,
-                    expected: previous.0.saturating_add(1),
-                });
-            }
-        }
-        let _: &mut MessageOffset = open.first.get_or_insert(message.offset);
-        open.last = Some(message.offset);
-        open.count = open.count.saturating_add(1);
-        open.messages = extend_root(open.messages, message);
+        open.message(message)
+    }
+
+    pub(super) fn read_partition(&mut self, partition: OpenPartition) -> Result<(), RootError> {
+        self.begin_partition(partition.key)?;
+        self.open = Some(partition);
         Ok(())
     }
 

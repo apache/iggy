@@ -17,8 +17,9 @@
 
 use crate::ids::{Digest, MessageOffset};
 use crate::journal::{encode_frame, scan_frames};
+use crate::migration::PARALLEL_PARTITIONS;
 use crate::migration::export::{
-    CatalogSide, ClusterLink, PAGE_MESSAGES, PartitionExport, TransferError, UserMapping,
+    CatalogSide, ClusterLink, PAGE_MESSAGES, PartitionExport, Readback, TransferError, UserMapping,
     export_manifest, export_offsets, logical_root, read_catalog, readback,
 };
 use crate::migration::records::{
@@ -28,8 +29,7 @@ use crate::migration::records::{
     UserEntry, genesis,
 };
 use crate::migration::roots::{RootBuilder, extend_root};
-use futures_util::future::try_join_all;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy::prelude::PollingStrategy;
 use iggy_binary_protocol::codes::MANAGE_CLUSTER_CODE;
 use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_USERS;
@@ -69,7 +69,6 @@ pub struct Importer<'l, 'c> {
 }
 
 const PROGRESS_VERSION: u8 = 1;
-const PARALLEL_PARTITIONS: usize = 4;
 const CHECKPOINT_CHUNKS: u64 = 16;
 const CATCH_UP_ROUNDS: usize = 4;
 
@@ -188,13 +187,7 @@ impl<'l, 'c> Importer<'l, 'c> {
         manifest: &'l Manifest,
         progress_path: PathBuf,
     ) -> Result<Self, TransferError> {
-        let mut chains = BTreeMap::new();
-        for descriptor in &manifest.partitions {
-            let _: Option<ChunkChain> = chains.insert(
-                descriptor.key,
-                ChunkChain::new(manifest.digest, descriptor)?,
-            );
-        }
+        let mut chains = Self::initial_chains(manifest)?;
         read_progress(&progress_path, manifest.digest, &mut chains)?;
         Ok(Self {
             link,
@@ -202,6 +195,44 @@ impl<'l, 'c> Importer<'l, 'c> {
             progress_path,
             chains,
         })
+    }
+
+    pub(crate) async fn resume(
+        link: &'l ClusterLink<'c>,
+        manifest: &'l Manifest,
+        progress_path: PathBuf,
+    ) -> Result<Self, TransferError> {
+        let mut chains = Self::initial_chains(manifest)?;
+        let digest = manifest.digest;
+        let path = progress_path.clone();
+        let chains = tokio::task::spawn_blocking(move || {
+            read_progress(&path, digest, &mut chains)?;
+            Ok::<_, TransferError>(chains)
+        })
+        .await
+        .map_err(|error| TransferError::Progress {
+            path: progress_path.clone(),
+            source: std::io::Error::other(error),
+        })??;
+        Ok(Self {
+            link,
+            manifest,
+            progress_path,
+            chains,
+        })
+    }
+
+    fn initial_chains(
+        manifest: &Manifest,
+    ) -> Result<BTreeMap<PartitionKey, ChunkChain>, TransferError> {
+        let mut chains = BTreeMap::new();
+        for descriptor in &manifest.partitions {
+            let _: Option<ChunkChain> = chains.insert(
+                descriptor.key,
+                ChunkChain::new(manifest.digest, descriptor)?,
+            );
+        }
+        Ok(chains)
     }
 
     /// Install the catalog of the manifest: streams, topics, consumer groups,
@@ -294,8 +325,8 @@ impl<'l, 'c> Importer<'l, 'c> {
         let mut entry = ProgressEntry::start(self.manifest.digest, chain);
         entry.message_root = None;
         entry.extend(chunk)?;
-        self.append_chunk(chunk).await?;
-        self.persist(vec![entry]).await?;
+        Self::append_chunk(self.link, chunk).await?;
+        self.persist(entry).await?;
         Ok(ChunkVerdict::Appended)
     }
 
@@ -340,8 +371,10 @@ impl<'l, 'c> Importer<'l, 'c> {
     pub(crate) async fn copy_prefix(
         &mut self,
         source: &ClusterLink<'_>,
-    ) -> Result<bool, TransferError> {
-        for round in 0..=CATCH_UP_ROUNDS {
+        limit: u64,
+    ) -> Result<u64, TransferError> {
+        let mut round = 0;
+        loop {
             let ranges = stream::iter(&self.manifest.partitions)
                 .map(|descriptor| async move {
                     let end = source.read_end(descriptor.key).await?;
@@ -365,16 +398,13 @@ impl<'l, 'c> Importer<'l, 'c> {
                         .ok_or(RecordError::FinalMismatch { key })?,
                 );
             }
-            if pending == 0 || (round != 0 && pending <= u64::from(PAGE_MESSAGES)) {
+            if pending == 0 || (round != 0 && pending <= limit) || round == CATCH_UP_ROUNDS {
                 self.compact().await?;
-                return Ok(true);
-            }
-            if round == CATCH_UP_ROUNDS {
-                return Ok(false);
+                return Ok(pending);
             }
             self.copy_partitions(source, &ranges).await?;
+            round += 1;
         }
-        Ok(false)
     }
 
     async fn copy_partitions(
@@ -383,80 +413,74 @@ impl<'l, 'c> Importer<'l, 'c> {
         ranges: &[PartitionDescriptor],
     ) -> Result<(), TransferError> {
         let mut queue: VecDeque<_> = ranges.iter().copied().collect();
-        while !queue.is_empty() {
-            let batch: Vec<_> = queue
-                .drain(..queue.len().min(PARALLEL_PARTITIONS))
-                .collect();
-            let results = try_join_all(
-                batch
-                    .iter()
-                    .map(|descriptor| self.copy_batch(source, *descriptor)),
-            )
-            .await?;
-            let mut updates = Vec::with_capacity(batch.len());
-            for (range, entry) in batch.into_iter().zip(results) {
-                if entry.next_offset < range.retained.next_offset()?.0 {
-                    queue.push_back(range);
-                }
-                if entry.chunks > 0 {
-                    updates.push(entry);
-                }
+        let mut active = FuturesUnordered::new();
+        let target = self.link;
+        loop {
+            while active.len() < PARALLEL_PARTITIONS
+                && let Some(range) = queue.pop_front()
+            {
+                let chain = self
+                    .chains
+                    .get(&range.key)
+                    .ok_or(TransferError::ForeignRecord { key: range.key })?;
+                let entry = ProgressEntry::start(self.manifest.digest, chain);
+                let export = PartitionExport::resume(source, self.manifest, chain, range.retained)?;
+                active.push(async move {
+                    let update = Self::copy_batch(target, export, entry).await?;
+                    Ok::<_, TransferError>((range, update))
+                });
             }
-            if !updates.is_empty() {
-                self.persist(updates).await?;
+            let Some((range, entry)) = active.try_next().await? else {
+                return Ok(());
+            };
+            if entry.next_offset < range.retained.next_offset()?.0 {
+                queue.push_back(range);
+            }
+            if entry.chunks > 0 {
+                self.persist(entry).await?;
             }
         }
-        Ok(())
     }
 
     async fn copy_batch(
-        &self,
-        source: &ClusterLink<'_>,
-        range: PartitionDescriptor,
+        target: &ClusterLink<'_>,
+        mut export: PartitionExport<'_, '_>,
+        mut entry: ProgressEntry,
     ) -> Result<ProgressEntry, TransferError> {
-        let chain = self
-            .chains
-            .get(&range.key)
-            .ok_or(TransferError::ForeignRecord { key: range.key })?;
-        let mut entry = ProgressEntry::start(self.manifest.digest, chain);
-        let mut export = PartitionExport::resume(source, self.manifest, chain, range.retained)?;
         let mut next = export.next_chunk().await?;
         while let Some(chunk) = next {
             entry.extend(&chunk)?;
             if entry.chunks == CHECKPOINT_CHUNKS {
-                self.append_chunk(&chunk).await?;
+                Self::append_chunk(target, &chunk).await?;
                 break;
             }
-            ((), next) = tokio::try_join!(self.append_chunk(&chunk), export.next_chunk())?;
+            ((), next) = tokio::try_join!(Self::append_chunk(target, &chunk), export.next_chunk())?;
         }
         Ok(entry)
     }
 
-    async fn append_chunk(&self, chunk: &MessageChunk) -> Result<(), TransferError> {
+    async fn append_chunk(
+        target: &ClusterLink<'_>,
+        chunk: &MessageChunk,
+    ) -> Result<(), TransferError> {
         let mut start = 0;
         while start < chunk.messages.len() {
             let end = request_end(&chunk.messages, start);
-            self.append(chunk.key, &chunk.messages[start..end]).await?;
+            Self::append(target, chunk.key, &chunk.messages[start..end]).await?;
             start = end;
         }
         Ok(())
     }
 
-    async fn persist(&mut self, entries: Vec<ProgressEntry>) -> Result<(), TransferError> {
+    async fn persist(&mut self, entry: ProgressEntry) -> Result<(), TransferError> {
         let path = self.progress_path.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            write_progress(&path, &entries)?;
-            Ok::<_, TransferError>(entries)
-        })
-        .await
-        .map_err(|error| TransferError::Progress {
-            path: self.progress_path.clone(),
-            source: std::io::Error::other(error),
-        })??;
-        for entry in written {
-            entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)?;
-        }
-        Ok(())
+        tokio::task::spawn_blocking(move || write_progress(&path, &[entry]))
+            .await
+            .map_err(|error| TransferError::Progress {
+                path: self.progress_path.clone(),
+                source: std::io::Error::other(error),
+            })??;
+        entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)
     }
 
     async fn compact(&self) -> Result<(), TransferError> {
@@ -551,10 +575,16 @@ impl<'l, 'c> Importer<'l, 'c> {
         let mut builder = RootBuilder::new(&sealed.catalog)?;
         let mut partitions = Vec::with_capacity(sealed.partitions.len());
         let mut totals = FinalTotals::default();
-        for descriptor in &sealed.partitions {
+        let importer = &*self;
+        let mut transfers = stream::iter(&sealed.partitions)
+            .map(|descriptor| async move {
+                let offsets = export_offsets(source, importer.manifest, descriptor.key).await?;
+                importer.import_offsets(&offsets).await?;
+                Ok::<_, TransferError>((descriptor, offsets))
+            })
+            .buffered(PARALLEL_PARTITIONS);
+        while let Some((descriptor, offsets)) = transfers.try_next().await? {
             let key = descriptor.key;
-            let offsets = export_offsets(source, self.manifest, key).await?;
-            self.import_offsets(&offsets).await?;
             let chain = self
                 .chains
                 .get(&key)
@@ -591,25 +621,14 @@ impl<'l, 'c> Importer<'l, 'c> {
         Ok(record)
     }
 
-    /// Check every chain and stored offset against the sealed manifest and native target reads.
+    /// Verify the target independently of the copy progress file.
     ///
     /// # Errors
     /// Refuses a differing readback or an incomplete transfer.
     pub async fn verify_transfer(&self, record: &FinalManifest) -> Result<Digest, TransferError> {
-        record.validate(self.manifest)?;
-        for entry in &record.partitions {
-            let key = entry.key;
-            self.chains
-                .get(&key)
-                .ok_or(TransferError::ForeignRecord { key })?
-                .finish(entry)?;
-        }
-        let catalog = read_catalog(self.link, CatalogSide::Target).await?;
-        let (root, bytes) = readback(self.link, &catalog, Some(record)).await?;
-        if root != record.root || bytes != record.totals.payload_bytes {
-            return Err(TransferError::ManifestMismatch);
-        }
-        Ok(root)
+        self.link
+            .verify_record(self.manifest, record, Readback::Unfenced)
+            .await
     }
 
     /// Order an import fence at each sealed end and wait for every durable replica receipt.
@@ -617,25 +636,7 @@ impl<'l, 'c> Importer<'l, 'c> {
     /// # Errors
     /// Refuses a conflicting fence or missing receipt.
     pub async fn fence(&self, record: &FinalManifest) -> Result<(), TransferError> {
-        record.validate(self.manifest)?;
-        let mut pending = Vec::new();
-        for entry in &record.partitions {
-            let key = entry.key;
-            let next_offset = entry.retained.next_offset()?.0;
-            if !self.link.start_fence(key, next_offset).await? {
-                pending.push((key, next_offset));
-            }
-        }
-        for (key, next_offset) in pending {
-            let response = self
-                .link
-                .partition_request(key, WireImportPartitionStep::Fence { next_offset })
-                .await?;
-            if response != (ImportPartitionResponse::End { next_offset }) {
-                return Err(RecordError::FinalMismatch { key }.into());
-            }
-        }
-        Ok(())
+        self.link.fence_record(self.manifest, record).await
     }
 
     async fn store_offsets(
@@ -690,7 +691,7 @@ impl<'l, 'c> Importer<'l, 'c> {
     }
 
     async fn append(
-        &self,
+        target: &ClusterLink<'_>,
         key: PartitionKey,
         messages: &[ChunkMessage],
     ) -> Result<(), TransferError> {
@@ -700,8 +701,7 @@ impl<'l, 'c> Importer<'l, 'c> {
                 .iter()
                 .map(WireImportedMessage::from)
                 .collect();
-            let next_offset = match self
-                .link
+            let next_offset = match target
                 .partition_request(key, WireImportPartitionStep::Messages(request))
                 .await?
             {
@@ -722,6 +722,70 @@ impl<'l, 'c> Importer<'l, 'c> {
             start += messages[start..].partition_point(|message| message.offset.0 < next_offset);
         }
         Ok(())
+    }
+}
+
+impl ClusterLink<'_> {
+    /// Fence the archived ends and verify the destination after all import writes are durable.
+    /// This step needs only the validated manifests, even after losing the copy progress file.
+    ///
+    /// # Errors
+    /// Returns the first conflicting fence, incomplete import or mismatched readback.
+    pub async fn verify_fenced(
+        &self,
+        manifest: &Manifest,
+        record: &FinalManifest,
+    ) -> Result<Digest, TransferError> {
+        self.fence_record(manifest, record).await?;
+        self.verify_record(manifest, record, Readback::Fenced).await
+    }
+
+    async fn verify_record(
+        &self,
+        manifest: &Manifest,
+        record: &FinalManifest,
+        mode: Readback,
+    ) -> Result<Digest, TransferError> {
+        record.validate(manifest)?;
+        let catalog = read_catalog(self, CatalogSide::Target).await?;
+        let (root, bytes) = readback(self, &catalog, Some(record), mode).await?;
+        if root != record.root || bytes != record.totals.payload_bytes {
+            return Err(TransferError::ManifestMismatch);
+        }
+        Ok(root)
+    }
+
+    async fn fence_record(
+        &self,
+        manifest: &Manifest,
+        record: &FinalManifest,
+    ) -> Result<(), TransferError> {
+        record.validate(manifest)?;
+        let mut started = stream::iter(&record.partitions)
+            .map(|entry| async move {
+                let next_offset = entry.retained.next_offset()?.0;
+                let complete = self.start_fence(entry.key, next_offset).await?;
+                Ok::<_, TransferError>((entry.key, next_offset, complete))
+            })
+            .buffer_unordered(PARALLEL_PARTITIONS);
+        let mut pending = Vec::new();
+        while let Some((key, next_offset, complete)) = started.try_next().await? {
+            if !complete {
+                pending.push((key, next_offset));
+            }
+        }
+        stream::iter(pending)
+            .map(Ok::<_, TransferError>)
+            .try_for_each_concurrent(PARALLEL_PARTITIONS, |(key, next_offset)| async move {
+                let response = self
+                    .partition_request(key, WireImportPartitionStep::Fence { next_offset })
+                    .await?;
+                if response != (ImportPartitionResponse::End { next_offset }) {
+                    return Err(RecordError::FinalMismatch { key }.into());
+                }
+                Ok(())
+            })
+            .await
     }
 }
 

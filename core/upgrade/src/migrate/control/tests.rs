@@ -173,7 +173,7 @@ async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target
         .expect("reserve");
         assert!(matches!(
             ensure_available(deployment),
-            Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
+            Err(MigrationError::GuardHeld { .. })
         ));
     }
     drive(&mut journal, &mut Fake::default(), false)
@@ -181,13 +181,13 @@ async fn given_a_reserved_pair_when_restoring_should_block_both_until_the_target
         .expect("complete");
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
+        Err(MigrationError::SourceGranted(_))
     ));
     ensure_available(&target).expect("only the target may restart");
     fs::remove_file(target.journal.join(POINTER)).expect("lose destination guard");
     assert!(matches!(
         ensure_available(&target),
-        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
+        Err(MigrationError::Reserved)
     ));
 }
 
@@ -229,7 +229,7 @@ async fn given_a_grant_when_an_old_cancelled_guard_returns_should_still_block_th
     fs::write(&path, stale).expect("old pointer");
     assert!(matches!(
         ensure_available(&source),
-        Err(MigrationError::Reserved | MigrationError::GuardHeld { .. })
+        Err(MigrationError::Reserved)
     ));
 }
 
@@ -630,7 +630,7 @@ fn voter(slot: u8, path: &Path) -> SlotSettings {
         configuration: None,
         arguments: Vec::new(),
         environment: BTreeMap::from([(
-            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY".into(),
+            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE".into(),
             path.display().to_string(),
         )]),
         working_directory: None,
@@ -693,7 +693,7 @@ async fn given_one_lost_key_or_invalid_disk_when_certifying_should_use_the_two_r
             )
             .as_bytes())
             .into();
-            Some(proof)
+            Ok(proof)
         })
         .await
         .unwrap();
@@ -873,6 +873,7 @@ fn given_user_mappings_when_planning_should_check_file_access_coverage_and_targe
     let mut settings = Settings {
         destination: directory.path().join("target.toml"),
         recovery_window_seconds: 10,
+        max_copy_lag_messages: None,
         users: BTreeMap::from([("source".into(), user(1, "original-root"))]),
     };
     assert!(matches!(
@@ -953,6 +954,74 @@ async fn given_an_active_transfer_when_starting_should_allow_only_an_original_vo
         .unwrap();
     assert!(matches!(
         ensure_voter_start(&source, NodeSlot(0)),
-        Err(MigrationError::GuardHeld { .. })
+        Err(MigrationError::SourceGranted(_))
     ));
+}
+
+#[tokio::test]
+async fn given_a_lost_grant_reply_when_reading_status_should_explain_the_pending_outcome() {
+    let directory = tempdir().unwrap();
+    let source = deployment(directory.path(), "source");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let mut world = Fake {
+        fail: Some(Effect::Grant),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let text = summary(&source).unwrap().unwrap();
+    assert!(text.contains("active. Latest step Grant. Outcome pending. Run resume"));
+    drive(&mut journal, &mut world, false).await.unwrap();
+    assert!(!summary(&source).unwrap().unwrap().contains("pending"));
+}
+
+#[tokio::test]
+async fn given_insufficient_attestations_when_certifying_should_name_every_failed_slot() {
+    let directory = tempdir().unwrap();
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        fail: Some(Effect::Attest),
+        ..Fake::default()
+    };
+    assert!(drive(&mut journal, &mut world, false).await.is_err());
+    let plan = journal.state().open_plan().unwrap();
+    let valid = directory.path().join("voter.key");
+    fs::write(&valid, MigrationDigest::from([3; 32]).to_string()).unwrap();
+    let slots = [
+        voter(0, &directory.path().join("missing")),
+        voter(1, &valid),
+        voter(2, &valid),
+    ];
+    let error = live::certify_voters(
+        plan,
+        &slots,
+        world.decision.unwrap(),
+        [7; 32].into(),
+        async |_| Err("attestation timed out"),
+    )
+    .await
+    .unwrap_err();
+    let message = error.to_string();
+    for reason in [
+        "slot 0 (cannot read key file)",
+        "slot 1 (key differs",
+        "slot 2 (attestation timed out)",
+    ] {
+        assert!(message.contains(reason), "{message}");
+    }
+}
+
+#[test]
+fn given_a_new_destination_epoch_when_retiring_should_require_only_the_granted_cluster_identity() {
+    let directory = tempdir().unwrap();
+    let journal = accepted(directory.path());
+    let transfer = journal.state().open_plan().unwrap();
+    let mut current = transfer.plan.target.clone();
+    current.epoch += 1;
+    let _prior = current.voters.insert(NodeSlot(0), DiskIncarnation(200));
+    live::check_retirement_uid(transfer, Some(current.uid.0.into())).unwrap();
+    assert!(live::check_retirement_uid(transfer, None).is_err());
+    assert!(live::check_retirement_uid(transfer, Some(transfer.plan.source.uid.0.into())).is_err());
 }

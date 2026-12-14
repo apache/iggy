@@ -234,19 +234,13 @@ async fn prepare_and_open(
         ClusterMigrationPhase::Prepared,
     )
     .await;
-    resumed
-        .fence(&final_manifest)
-        .await
-        .expect("durable fences");
-    resumed
-        .fence(&final_manifest)
-        .await
-        .expect("idempotent fences");
+    let progress = progress_directory.join("import-progress.json");
+    fs::write(&progress, [0xffu8; 80]).expect("damage copy progress after Finish");
+    let fenced = || target_link.verify_fenced(manifest, &final_manifest);
+    assert_eq!(fenced().await.expect("durable fences"), root);
+    fs::remove_file(progress).expect("remove copy progress");
     assert_eq!(
-        resumed
-            .verify_transfer(&final_manifest)
-            .await
-            .expect("sealed readback"),
+        fenced().await.expect("idempotent fences and readback"),
         root
     );
     let opening = MigrationOpening {
@@ -841,7 +835,7 @@ async fn migration_cluster(name: &str, key_path: &str) -> TestHarness {
             "migration-import-test-secret-0123456789abcdef".to_owned(),
         ),
         (
-            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY".to_owned(),
+            "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE".to_owned(),
             key_path.to_owned(),
         ),
     ]);

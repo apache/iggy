@@ -16,6 +16,7 @@
 // under the License.
 
 use super::common_move::{MOVE_BUDGET, activated_client, create_topic, send};
+use super::membership_admin::admission;
 use iggy::prelude::*;
 use integration::harness::{TestHarness, TestServerConfig, cargo_bin_path};
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use upgrade::migrate::{self, Action};
 
-const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY";
+const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE";
 
 #[tokio::test]
 async fn given_two_clusters_when_handing_over_should_open_the_destination_once() {
@@ -62,6 +63,7 @@ async fn given_two_clusters_when_handing_over_should_open_the_destination_once()
         format!(
             r#"destination = "{}"
 recovery_window_seconds = 0
+max_copy_lag_messages = 0
 [users.{DEFAULT_ROOT_USERNAME}]
 id = 100
 username = "original-root"
@@ -100,6 +102,7 @@ password_file = "{}"
         .expect("read topic")
         .expect("imported topic");
     assert_eq!(topic_info.messages_count, 1_509);
+    change_destination(&target_client, &target_path).await;
     for slot in 0..3 {
         source.node_mut(slot).expect_exit();
     }
@@ -121,6 +124,37 @@ password_file = "{}"
     send(&target_client, &stream, &topic, 0, 9..10).await;
 }
 
+async fn change_destination(client: &IggyClient, target_path: &Path) {
+    let before = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("destination members");
+    let joining = client
+        .admit_cluster_node(&admission(before.revision, "joiner.example.invalid"))
+        .await
+        .expect("admit a learner after handover");
+    let after = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("changed destination members");
+    assert!(
+        after
+            .members
+            .items
+            .iter()
+            .any(|member| member.node_id == joining.node_id)
+    );
+    let current = fs::read_to_string(target_path).expect("target settings");
+    fs::write(
+        target_path,
+        current.replace(
+            "restart_policies_disabled = true",
+            "restart_policies_disabled = false",
+        ),
+    )
+    .expect("independent destination settings");
+}
+
 async fn expect_bootstrap_collision(path: &Path, source_path: &Path, config: &Path) {
     let invalid = path.join("invalid.toml");
     let settings = fs::read_to_string(config).expect("migration settings");
@@ -140,6 +174,7 @@ async fn expect_bootstrap_collision(path: &Path, source_path: &Path, config: &Pa
 async fn deployment(path: &Path, name: &str) -> (TestHarness, PathBuf) {
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
+        ("IGGY_SHARD_RUNTIME_CAPACITY".to_owned(), "256".to_owned()),
         ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
         ("IGGY_CLUSTER_AUTH_ENABLED".to_owned(), "true".to_owned()),
         (
@@ -174,6 +209,8 @@ replica_auth = true
         path.display()
     );
     for (slot, server) in harness.all_servers().iter().enumerate() {
+        let mut environment = server.preflight_envs(&HashMap::new());
+        environment.retain(|name, _| name.starts_with("IGGY_"));
         writeln!(
             configuration,
             r#"[[slots]]
@@ -185,14 +222,15 @@ tcp = "{}"
 http = "http://{}"
 arguments = ["--replica-id", "{slot}"]
 working_directory = "{}"
-environment = {{ {KEY} = "{}" }}"#,
+[slots.environment]
+{}"#,
             cargo_bin_path("iggy-server").expect("server").display(),
             server.data_path().display(),
             path.display(),
             server.raw_tcp_addr().expect("tcp"),
             server.http_addr().expect("http"),
             std::env::current_dir().unwrap().display(),
-            server.env(KEY).expect("key")
+            toml::to_string(&environment).expect("server launch settings")
         )
         .expect("slot");
     }

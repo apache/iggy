@@ -94,7 +94,7 @@ pub enum MigrationError {
     #[error(transparent)]
     Order(#[from] MigrationRefusal),
     /// Another migration holds the deployment reservation.
-    #[error("migration {id} is reserved by {journal}")]
+    #[error("this deployment is reserved by migration {id} (journal {journal})")]
     GuardHeld {
         /// Journal holding the reservation.
         journal: PathBuf,
@@ -146,21 +146,34 @@ pub enum MigrationError {
     /// Server-side encryption cannot be transferred by this profile.
     #[error("server encryption is unsupported for migration on slot {0}")]
     Encrypted(u8),
-    /// An essential migration setting is absent.
-    #[error("invalid transfer configuration")]
-    Settings,
+    /// A previous transfer permanently handed writes to its destination.
+    #[error(
+        "migration {0} granted ownership to the destination. The source stays sealed permanently"
+    )]
+    SourceGranted(MigrationId),
+    /// A controller already has an accepted plan for this deployment.
+    #[error("the {kind} plan for {generation} is still open")]
+    PlanOpen {
+        /// Controller holding this deployment.
+        kind: &'static str,
+        /// Generation that must be resolved first.
+        generation: PlanGeneration,
+    },
     /// An observed identity no longer matches the original transfer.
     #[error("migration state changed: {0}")]
     Changed(&'static str),
-    /// A deployment is busy or its guard no longer verifies.
-    #[error("another plan or migration guard prevents this action")]
+    /// The guard no longer agrees with the deployment journal.
+    #[error("the migration guard is missing or differs from the deployment journal")]
     Reserved,
     /// The requested action has no matching migration.
     #[error("no recorded transfer permits this action")]
     Missing,
     /// The decision or its independent signatures failed verification.
-    #[error("the decision could not be verified on two distinct source disks")]
-    Certificate,
+    #[error("the decision could not be verified on two distinct source disks. {}", describe_failures(.failures))]
+    Certificate {
+        /// Reason each skipped source voter failed verification.
+        failures: BTreeMap<u8, &'static str>,
+    },
     /// The source contains a tiered topic.
     #[error("topic {stream}/{topic} uses tiered storage. No object format converter is qualified")]
     Tiered {
@@ -185,9 +198,27 @@ pub enum MigrationError {
     /// The source must remain available for the recovery window.
     #[error("the source recovery window has not elapsed")]
     Window,
+    /// Source writes outpaced the copy before the seal.
+    #[error(
+        "the copy is still {remaining} messages behind the source, above the configured limit of {limit}. Reduce the producer rate and run resume"
+    )]
+    CopyLagging {
+        /// Messages left to copy across all partitions.
+        remaining: u64,
+        /// Maximum lag accepted before sealing.
+        limit: u64,
+    },
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
+}
+
+fn describe_failures(failures: &BTreeMap<u8, &'static str>) -> String {
+    failures
+        .iter()
+        .map(|(slot, reason)| format!("slot {slot} ({reason})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +226,7 @@ pub enum MigrationError {
 pub(super) struct Settings {
     destination: PathBuf,
     recovery_window_seconds: u64,
+    pub max_copy_lag_messages: Option<u64>,
     pub users: BTreeMap<String, User>,
 }
 
@@ -291,8 +323,13 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
             .migration
             .last()
             .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
+        let pending = if plan.outstanding_migration().is_some() {
+            " Outcome pending. Run resume to reconcile it."
+        } else {
+            ""
+        };
         format!(
-            "Migration {} generation {} is {:?}. Latest step {step}.",
+            "Migration {} generation {} is {}. Latest step {step}.{pending}",
             plan.plan.id,
             plan.generation.0,
             plan.status()
@@ -413,6 +450,9 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
         }
         return Ok(());
     }
+    if source && plan.terminal == Some(Terminal::Completed) && plan.verified().is_some() {
+        return Err(MigrationError::SourceGranted(guard.id));
+    }
     if target && plan.verified().is_some() && plan.terminal == Some(Terminal::Completed) {
         let origin = guard.journal.parent().ok_or(MigrationError::Reserved)?;
         return check_guard(&guard.journal, plan, origin, plan.plan.source.uid);
@@ -468,8 +508,11 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
     let previous = journal.state().latest_plan();
     let config = match &action {
         Action::Start(path) => {
-            if journal.state().open_plan().is_some() {
-                return Err(MigrationError::Reserved);
+            if let Some(plan) = journal.state().open_plan() {
+                return Err(MigrationError::PlanOpen {
+                    kind: "migration",
+                    generation: plan.generation,
+                });
             }
             ensure_available(&source)?;
             fs::canonicalize(path)?
@@ -480,10 +523,10 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
     };
     let (settings, configuration) = Settings::load(&config)?;
     let destination = Deployment::load(&settings.destination)?;
-    validate_paths(&source, &destination)?;
     let retiring = matches!(action, Action::Retire)
         || previous
             .is_some_and(|plan| matches!(action, Action::Resume) && plan.plan.retire.is_some());
+    validate_paths(&source, &destination, retiring)?;
     let target_lock = if retiring {
         None
     } else {
@@ -507,7 +550,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
         .await?;
     } else {
         let plan = previous.ok_or(MigrationError::Missing)?;
-        if inputs != plan.plan.inputs {
+        if source_input != plan.plan.source_input || (!retiring && inputs != plan.plan.inputs) {
             return Err(MigrationError::Changed(
                 "the migration settings or deployment files differ from the journal",
             ));
@@ -644,20 +687,30 @@ pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<[u8; 
 fn lock(deployment: &Deployment) -> Result<ControlJournal<RollingPlan>> {
     let (journal, _) = ControlJournal::<RollingPlan>::open(&deployment.journal)?;
     let coordinated = deployment.journal.join(COORDINATED_JOURNAL);
-    if journal.state().open_plan().is_some()
-        || (coordinated.try_exists()?
-            && ControlJournal::<CoordinatedPlan>::inspect(&coordinated)?
-                .open_plan()
-                .is_some())
+    if let Some(plan) = journal.state().open_plan() {
+        return Err(MigrationError::PlanOpen {
+            kind: "rolling",
+            generation: plan.generation,
+        });
+    }
+    if coordinated.try_exists()?
+        && let Some(plan) = ControlJournal::<CoordinatedPlan>::inspect(&coordinated)?.open_plan()
     {
-        return Err(MigrationError::Reserved);
+        return Err(MigrationError::PlanOpen {
+            kind: "coordinated",
+            generation: plan.generation,
+        });
     }
     Ok(journal)
 }
 
-fn validate_paths(source: &Deployment, target: &Deployment) -> Result<()> {
+fn validate_paths(source: &Deployment, target: &Deployment, retiring: bool) -> Result<()> {
     let mut trees = vec![&source.journal, &target.journal];
-    for deployment in [source, target] {
+    for (side, deployment) in [(live::Side::Source, source), (live::Side::Target, target)] {
+        trees.extend(deployment.slots.iter().map(|slot| &slot.data_directory));
+        if retiring && matches!(side, live::Side::Target) {
+            continue;
+        }
         if deployment.slots.len() != 3 {
             return Err(MigrationError::InvalidProfile(
                 "expected exactly three voters",
@@ -681,7 +734,6 @@ fn validate_paths(source: &Deployment, target: &Deployment) -> Result<()> {
         for slot in &deployment.slots {
             check_encryption(slot)?;
         }
-        trees.extend(deployment.slots.iter().map(|slot| &slot.data_directory));
     }
     for (index, path) in trees.iter().enumerate() {
         if !path.is_absolute()

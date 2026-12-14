@@ -31,8 +31,9 @@ use bytes::Bytes;
 pub use iggy::prelude::MigrationId;
 use iggy::prelude::{MigrationDigest, MigrationOpening};
 use iggy_binary_protocol::namespace::{
-    MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS, PARTITION_SHIFT, STREAM_SHIFT, TOPIC_SHIFT,
+    MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS, partition_namespace,
 };
+use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_OFFSETS;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -62,7 +63,7 @@ pub const MAX_PAYLOAD_BYTES: usize = 64_000_000;
 /// The longest user headers of one message.
 pub const MAX_USER_HEADERS_BYTES: usize = 100_000;
 /// The most stored offsets of one partition, per consumer kind.
-pub const MAX_OFFSET_ENTRIES: usize = 65_536;
+pub const MAX_OFFSET_ENTRIES: usize = MAX_IMPORT_OFFSETS;
 /// The longest encoded record.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 /// The highest consumer group counter a client can still address: group ids
@@ -1446,14 +1447,14 @@ impl FinalManifest {
     /// Digest of the exclusive partition ends signed by the supervisor.
     ///
     /// # Errors
-    /// Returns [`RecordError::OffsetOverflow`] when an end cannot be represented.
+    /// Returns [`RecordError::OffsetOverflow`] for an unrepresentable end or
+    /// [`RecordError::UnknownPartition`] for a key outside the wire namespace.
     pub fn fence_root(&self) -> Result<MigrationDigest, RecordError> {
         let mut ends = Vec::with_capacity(self.partitions.len());
         for entry in &self.partitions {
             let key = entry.key;
-            let namespace = u64::from(key.stream.0) << STREAM_SHIFT
-                | u64::from(key.topic.0) << TOPIC_SHIFT
-                | u64::from(key.partition.0) << PARTITION_SHIFT;
+            let namespace = partition_namespace(key.stream.0, key.topic.0, key.partition.0)
+                .ok_or(RecordError::UnknownPartition { key })?;
             ends.push((namespace, entry.retained.next_offset()?.0));
         }
         Ok(MigrationOpening::fence_root(ends))
