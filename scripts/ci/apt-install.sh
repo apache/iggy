@@ -70,7 +70,7 @@ missing=()
 for arg in "$@"; do
   if [[ "$arg" == -* ]]; then
     options+=("$arg")
-  elif [[ "$(dpkg-query -W -f='${Status}' "$arg" 2>/dev/null)" != 'install ok installed' ]]; then
+  elif ! dpkg-query -W -f='${db:Status-Status}\n' "$arg" 2>/dev/null | grep -qx installed; then
     missing+=("$arg")
   fi
 done

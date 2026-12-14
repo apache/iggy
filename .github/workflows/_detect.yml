@@ -83,7 +83,7 @@ permissions:
 
 jobs:
   detect:
-    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     outputs:
       runtime: ${{ steps.mk.outputs.runtime }}
