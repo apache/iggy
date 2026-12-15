@@ -39,7 +39,7 @@ use reqwest_retry::{
     policies::ExponentialBackoff,
 };
 use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::str::FromStr;
@@ -1022,15 +1022,11 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
     .find(|error| error.as_code() == id)
 }
 
-/// The id of the error that the server rendered into an error body.
+/// The id of the error that the server rendered into an error body. The body is read as a map,
+/// because a derived struct would also take its `id` from the first element of an array.
 fn error_id(body: &str) -> Option<u32> {
-    #[derive(Deserialize)]
-    struct ErrorId {
-        id: u32,
-    }
-    serde_json::from_str::<ErrorId>(body)
-        .ok()
-        .map(|error| error.id)
+    let error: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).ok()?;
+    error.get("id")?.as_u64()?.try_into().ok()
 }
 
 /// Unit tests for `HttpClient`.
