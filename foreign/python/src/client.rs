@@ -1409,21 +1409,23 @@ impl IggyClient {
     ///     An awaitable that resolves to the raw token as `str`.
     ///
     /// Raises:
-    ///     ValueError: If the expiry is invalid.
-    ///     PendingOperationError: If the reply is lost on TCP, QUIC, or WebSocket.
-    ///         The token may exist with its value lost. Until the operation is
+    ///     `ValueError`: If the expiry is invalid.
+    ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket.
+    ///         The token may exist, and its value is lost. Until the operation is
     ///         resolved or abandoned, every later metadata call on this client raises
     ///         `lane_blocked` with the earlier operation's ID, including
     ///         `delete_personal_access_token`. Deleting over HTTP or from another
     ///         client does not clear it. To recover, call
-    ///         `await client.resolve_operation(operation_id)`. Code 51 from that call
-    ///         means the name is taken and the token value is lost. Then delete the
-    ///         token by name and create it again. To stop waiting, call
-    ///         `await client.abandon_operation(operation_id)` first; this accepts
-    ///         the unknown outcome, and a token may remain. Code 51 from a plain
-    ///         create means the name already exists, not a blocked lane. HTTP never
-    ///         raises this error.
-    ///     RuntimeError: If the client rejects the name, or the server refuses the request.
+    ///         `await client.resolve_operation(operation_id)`. A successful resolve
+    ///         returns `None` and no token value, so resolve cannot recover the value.
+    ///         After `None`, the name is taken. Code 51 from resolve means the same.
+    ///         Delete that token only if nothing relies on an earlier token of the same
+    ///         name, then create it again. To stop waiting, call
+    ///         `await client.abandon_operation(operation_id)` first. This accepts the
+    ///         unknown outcome. A token may remain. On TCP, QUIC, and WebSocket, code
+    ///         51 from a plain create means the name already exists, not a blocked
+    ///         lane. HTTP never raises this error.
+    ///     `RuntimeError`: If the client rejects the name, or the server refuses the request.
     ///         On TCP, QUIC, and WebSocket, an empty name or a name over 255 bytes
     ///         raises code 4 before anything is sent. On TCP, QUIC, and WebSocket,
     ///         a name from 1 to 255 bytes is accepted. On HTTP, a name outside 3 to
