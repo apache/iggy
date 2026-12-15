@@ -21,8 +21,8 @@
 use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, GET_STREAM_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, GET_STREAM_CODE, PING_CODE,
+    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
 };
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -79,6 +79,9 @@ use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{Message, iobuf::Owned};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+
+/// The request id of every `PING`, outside the range a client counts through.
+const PING_REQUEST: u64 = u64::MAX;
 
 /// Key-encryption key [`SIM_STREAM_WRAP_SET`] is sealed under.
 pub const SIM_STREAM_KEK: &str = "c2ltdWxhdG9yLXN0cmVhbS1rZXktZW5jcnlwdGlvbi0=";
@@ -1186,6 +1189,18 @@ impl SimClient {
             &body,
             self.next_request_id(),
         )
+    }
+
+    /// Build a `PING`, the heartbeat an SDK sends on each of its connections.
+    ///
+    /// The server answers it without consensus and counts it as liveness of
+    /// the connection. Its request id is one no request uses, so its reply
+    /// never matches a request that waits for an answer.
+    ///
+    /// # Panics
+    /// Panics if the request buffer is invalid.
+    pub fn ping(&self) -> Message<RoutedRequestHeader> {
+        self.non_replicated_request(PING_CODE, METADATA_GROUP, &[], PING_REQUEST)
     }
 
     /// Build a `GET_STREAM` read for `name`.

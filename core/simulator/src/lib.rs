@@ -382,6 +382,9 @@ pub struct Simulator {
     /// re-commits, so they are parked here with their senders and returned by the
     /// next [`Self::step_with_senders`].
     deferred_client_replies: Vec<(u8, Message<ReplyHeader>)>,
+    /// Clients that ping every voter on a fixed period, as an SDK pings each
+    /// of its connections. See [`Self::start_client_heartbeats`].
+    client_heartbeats: Vec<ClientHeartbeat>,
     /// Dispatch-shell mode: inbound client packets go through the real
     /// `on_client_request` handler (see
     /// [`shard::IggyShard::deliver_client_request`]) instead of raw `dispatch`
@@ -407,6 +410,14 @@ pub struct Simulator {
     steps: u64,
     // The liveness fence directory survives replica restarts and is removed last.
     system_directory: Option<tempfile::TempDir>,
+}
+
+/// The `PING` of one client and the network tick of its next round.
+struct ClientHeartbeat {
+    client_id: u128,
+    ping: Message<GenericHeader>,
+    period: u64,
+    next: u64,
 }
 
 /// The pumps of a replica run on `run` of every `every` steps.
@@ -611,6 +622,7 @@ impl Simulator {
             partition_durabilities: HashMap::new(),
             partition_sent_views: HashMap::new(),
             deferred_client_replies: Vec::new(),
+            client_heartbeats: Vec::new(),
             seed,
             shell,
             seed_root,
@@ -1302,6 +1314,9 @@ impl Simulator {
             }
         }
 
+        // Phase 2b: the pings of the clients whose round is due.
+        self.send_client_heartbeats();
+
         // Phase 3: Advance network time.
         self.network.tick();
 
@@ -1363,6 +1378,52 @@ impl Simulator {
         let header = reply.header();
         let session = if self.shell { header.op } else { header.commit };
         (session > 0).then_some(session)
+    }
+
+    /// Ping every voter from `client` every `period` network ticks, as an SDK
+    /// pings each of its connections.
+    ///
+    /// The server counts any frame as liveness of a connection. A group member
+    /// that sends nothing for 1.2 heartbeat intervals loses its session, and
+    /// its group revokes its partitions. Call this again after the client binds
+    /// a new session, so that the ping carries it.
+    ///
+    /// # Panics
+    /// If `period` is zero.
+    pub fn start_client_heartbeats(&mut self, client: &SimClient, period: u64) {
+        assert!(period > 0, "a heartbeat needs a period");
+        let client_id = client.client_id();
+        self.client_heartbeats
+            .retain(|heartbeat| heartbeat.client_id != client_id);
+        self.client_heartbeats.push(ClientHeartbeat {
+            client_id,
+            ping: client.ping().into_generic(),
+            period,
+            next: self.network.current_tick() + period,
+        });
+    }
+
+    /// Stop the pings of `client_id`.
+    pub fn stop_client_heartbeats(&mut self, client_id: u128) {
+        self.client_heartbeats
+            .retain(|heartbeat| heartbeat.client_id != client_id);
+    }
+
+    fn send_client_heartbeats(&mut self) {
+        let now = self.network.current_tick();
+        for heartbeat in &mut self.client_heartbeats {
+            if now < heartbeat.next {
+                continue;
+            }
+            heartbeat.next = now + heartbeat.period;
+            for replica in 0..self.replica_count {
+                self.network.submit(
+                    ProcessId::Client(heartbeat.client_id),
+                    ProcessId::Replica(replica),
+                    heartbeat.ping.deep_copy(),
+                );
+            }
+        }
     }
 
     /// Take the evicted clients and refusing replicas since the last call.
