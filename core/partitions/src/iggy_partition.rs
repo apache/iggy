@@ -906,11 +906,17 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
-    removing: Option<Segment>,
-    /// The trim point the removal appends before it unlinks.
-    removal_trim: Option<u64>,
+    removing: Option<PendingSegmentRemoval>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
+}
+
+struct PendingSegmentRemoval {
+    segment: Segment,
+    paths: Arc<[Option<String>; 3]>,
+    /// The trim point submitted with the first attempt, not with cleanup retries.
+    trim: Option<u64>,
+    retry_at: u64,
 }
 
 impl PendingPartitionMaintenance {
@@ -923,14 +929,17 @@ impl PendingPartitionMaintenance {
         checkpoint: None,
         retention: None,
         removing: None,
-        removal_trim: None,
         eviction: None,
         tiering: None,
     };
 
+    const fn is_idle(&self) -> bool {
+        self.retention.is_none() && self.removing.is_none() && self.is_idle_except_retention()
+    }
+
     /// Destructured, so a new field fails to compile here instead of being
     /// freed while it still holds work.
-    const fn is_idle(&self) -> bool {
+    const fn is_idle_except_retention(&self) -> bool {
         let Self {
             flush_through,
             flush_drain,
@@ -938,9 +947,8 @@ impl PendingPartitionMaintenance {
             shutdown,
             shutdown_drain,
             checkpoint,
-            retention,
-            removing,
-            removal_trim,
+            retention: _,
+            removing: _,
             eviction,
             tiering,
         } = self;
@@ -950,9 +958,6 @@ impl PendingPartitionMaintenance {
             && shutdown.is_none()
             && shutdown_drain.is_none()
             && checkpoint.is_none()
-            && retention.is_none()
-            && removing.is_none()
-            && removal_trim.is_none()
             && eviction.is_none()
             && tiering.is_none()
     }

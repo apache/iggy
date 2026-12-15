@@ -41,6 +41,24 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+impl PendingInstall {
+    fn reuses_segment_start(&self, start_offset: u64) -> bool {
+        // An empty offer plants at next_offset. A remote segment can reuse
+        // the sidecar names even though the install does not stage its log.
+        (self.staged.is_empty() && self.offsets_wire.next_offset == start_offset)
+            || self
+                .staged
+                .binary_search_by_key(&start_offset, |meta| meta.start_offset)
+                .is_ok()
+            || self.chain.as_ref().is_some_and(|chain| {
+                chain
+                    .remote
+                    .binary_search_by_key(&start_offset, |record| record.start_offset)
+                    .is_ok()
+            })
+    }
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -202,7 +220,9 @@ where
             }
             InstallPhase::Drain => step = self.drive_install_drain(&mut install),
             InstallPhase::Frontier => step = self.drive_install_frontier(&mut install).await,
-            InstallPhase::RemoveSegments if self.log.segments().is_empty() => {
+            InstallPhase::RemoveSegments
+                if self.log.segments().is_empty() && self.pending_retention_start().is_none() =>
+            {
                 install.phase = InstallPhase::Sweep;
             }
             InstallPhase::RenameIndexes(cursor) if cursor == install.staged.len() => {
@@ -337,6 +357,16 @@ where
             crate::PartitionIoVerdict::Ready => {
                 install.disposition = InstallDisposition::Mutating;
                 self.cancel_history_maintenance();
+                if self
+                    .pending_retention_start()
+                    .is_some_and(|start| !install.reuses_segment_start(start))
+                {
+                    // No retention job is in flight here: the install owns the
+                    // lane. Drop the obsolete retry before publishing the new
+                    // history, which replaces the old stats and chain. The
+                    // install's existing WAL sweep still handles public files.
+                    let _: Option<_> = self.take_retention_paths();
+                }
                 self.invalidate_poll_history();
                 self.log.invalidate_sealed_read_state();
                 self.segment_checksum_cache.borrow_mut().clear();
@@ -647,21 +677,24 @@ where
     fn remove_segment_job(
         &mut self,
     ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
-        let (segment, storage) = self
-            .log
-            .retire_front()
-            .ok_or(iggy_common::IggyError::CannotDeleteFile)?;
-        let (messages, index) = storage.segment_and_index_paths();
+        let paths = if let Some(paths) = self.take_retention_paths() {
+            paths
+        } else {
+            let (segment, storage) = self
+                .log
+                .retire_front()
+                .ok_or(iggy_common::IggyError::CannotDeleteFile)?;
+            let (messages, index) = storage.segment_and_index_paths();
+            [
+                messages,
+                index,
+                self.anchor_cleanup_path(segment.start_offset),
+            ]
+        };
         Ok((
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
-                paths: [
-                    messages,
-                    index,
-                    self.anchor_cleanup_path(segment.start_offset),
-                ],
-                strict: true,
-                trim: None,
+                paths,
             },
             InstallFilePhase::RemoveSegment,
         ))

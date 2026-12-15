@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::path::Path;
+use std::time::Duration;
+
 use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
 use message_bus::IggyMessageBus;
 use server_common::SegmentStorage;
-use std::time::Duration;
 
 use crate::{
     IggyPartition, Segment, SegmentRemoval,
@@ -101,6 +103,133 @@ fn partition_with_sealed_run(sealed_count: u64) -> IggyPartition<IggyMessageBus>
     stats.increment_messages_count(sealed_count * MESSAGES_PER_SEGMENT);
     stats.increment_size_bytes(sealed_count * BYTES_PER_SEGMENT);
     partition
+}
+
+async fn attach_retention_files(partition: &mut IggyPartition<IggyMessageBus>, directory: &Path) {
+    let log_path = directory.join("00000000000000000000.log");
+    let index_path = directory.join("00000000000000000000.index");
+    std::fs::write(
+        &log_path,
+        vec![7u8; usize::try_from(BYTES_PER_SEGMENT).unwrap()],
+    )
+    .unwrap();
+    std::fs::write(&index_path, []).unwrap();
+    partition.set_partition_dir(directory.to_str().unwrap().to_owned());
+    partition.log.storages_mut()[0] = SegmentStorage::new(
+        log_path.to_str().unwrap(),
+        index_path.to_str().unwrap(),
+        BYTES_PER_SEGMENT,
+        0,
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_blocked_unlink_when_retention_retries_should_account_only_after_cleanup() {
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("00000000000000000000.log");
+    let index_path = directory.path().join("00000000000000000000.index");
+    let mut partition = partition_with_sealed_run(2);
+    attach_retention_files(&mut partition, directory.path()).await;
+    let initial_segments = partition.stats.segments_count_inconsistent();
+    std::fs::remove_file(&index_path).unwrap();
+    std::fs::create_dir(&index_path).unwrap();
+
+    let through = 2 * MESSAGES_PER_SEGMENT - 1;
+    let blocked = partition.remove_sealed_segments_up_to(through).await;
+    assert_eq!(
+        partition.log.segments()[0].start_offset,
+        MESSAGES_PER_SEGMENT
+    );
+    assert!(!log_path.exists());
+    assert!(index_path.is_dir());
+    assert_eq!(
+        blocked,
+        SegmentRemoval::default(),
+        "partial unlink is not a removal"
+    );
+    assert_eq!(
+        partition.stats.segments_count_inconsistent(),
+        initial_segments
+    );
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        2 * MESSAGES_PER_SEGMENT
+    );
+    assert_eq!(
+        partition.stats.size_bytes_inconsistent(),
+        2 * BYTES_PER_SEGMENT
+    );
+
+    std::fs::remove_dir(&index_path).unwrap();
+    std::fs::write(&index_path, []).unwrap();
+    let retried = partition.remove_sealed_segments_up_to(through).await;
+    assert_eq!(
+        (retried.segments, retried.messages),
+        (2, 2 * MESSAGES_PER_SEGMENT)
+    );
+    assert_eq!(
+        partition.stats.segments_count_inconsistent(),
+        initial_segments - 2
+    );
+    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
+    assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
+    assert!(!index_path.exists());
+    assert_eq!(
+        partition.remove_sealed_segments_up_to(through).await,
+        SegmentRemoval::default()
+    );
+}
+
+#[compio::test]
+async fn given_missing_segment_files_when_the_directory_sync_fails_should_retry_before_accounting()
+{
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("partition");
+    let moved = root.path().join("moved");
+    std::fs::create_dir(&directory).unwrap();
+    let mut partition = partition_with_sealed_run(1);
+    attach_retention_files(&mut partition, &directory).await;
+    std::fs::remove_file(directory.join("00000000000000000000.log")).unwrap();
+    std::fs::remove_file(directory.join("00000000000000000000.index")).unwrap();
+    std::fs::rename(&directory, &moved).unwrap();
+
+    let through = MESSAGES_PER_SEGMENT - 1;
+    assert_eq!(
+        partition.remove_sealed_segments_up_to(through).await,
+        SegmentRemoval::default()
+    );
+    assert_eq!(partition.stats.size_bytes_inconsistent(), BYTES_PER_SEGMENT);
+
+    std::fs::rename(&moved, &directory).unwrap();
+    let retried = partition.remove_sealed_segments_up_to(through).await;
+    assert_eq!(
+        (retried.segments, retried.messages),
+        (1, MESSAGES_PER_SEGMENT)
+    );
+    assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
+}
+
+#[compio::test]
+async fn given_writable_segment_files_when_retention_runs_should_unlink_and_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("00000000000000000000.log");
+    let index_path = directory.path().join("00000000000000000000.index");
+    let mut partition = partition_with_sealed_run(1);
+    attach_retention_files(&mut partition, directory.path()).await;
+    let removed = partition
+        .remove_sealed_segments_up_to(MESSAGES_PER_SEGMENT - 1)
+        .await;
+    assert_eq!(
+        (removed.segments, removed.messages),
+        (1, MESSAGES_PER_SEGMENT)
+    );
+    assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
+    assert!(!log_path.exists());
+    assert!(!index_path.exists());
 }
 
 #[test]
