@@ -83,6 +83,7 @@ impl ByDelivery {
         let _: u64 = self.counters[delivery.index()].inc_by(value);
     }
 
+    #[cfg(any(test, feature = "simulator"))]
     fn get(&self, delivery: PrepareDelivery) -> u64 {
         self.counters[delivery.index()].get()
     }
