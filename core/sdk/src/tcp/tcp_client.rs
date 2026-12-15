@@ -114,6 +114,13 @@ impl TcpClient {
                  The server identity will not be verified."
             );
         }
+        #[cfg(not(all(feature = "ipc", target_os = "linux")))]
+        if config.ipc_enabled {
+            warn!(
+                "This build has no shared memory link, so the client uses TCP. \
+                 The link needs the ipc feature on Linux."
+            );
+        }
         let session = Arc::new(SessionOwner::with_pending_operations(
             config.auto_login.clone(),
             config.pending_operations,
@@ -128,6 +135,28 @@ impl TcpClient {
             config,
             driver: OperationDriver::new(links),
         })
+    }
+
+    /// Whether the connection to the server on the host of this client uses
+    /// the shared memory link. A client moves at most one connection, the
+    /// first one whose server accepts the move, because it shares a host with
+    /// at most one server of the cluster. The connections to the other
+    /// servers stay on TCP. False before the move, while that connection is
+    /// down or back on TCP, and always on a system that is not Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn uses_ipc(&self) -> bool {
+        self.driver.links().uses_ipc()
+    }
+
+    /// Counts TCP starts on the connection that moved to shared memory,
+    /// bootstrap TCP links and roster changes that remove or replace the
+    /// owner of the link. A change means traffic may have used TCP even
+    /// when [`Self::uses_ipc`] returns true at both observations.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn tcp_link_starts(&self) -> u64 {
+        self.driver.links().tcp_link_starts()
     }
 
     #[cfg(test)]

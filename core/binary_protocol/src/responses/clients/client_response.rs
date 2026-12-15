@@ -89,6 +89,9 @@ pub struct ClientResponse {
 }
 
 impl ClientResponse {
+    /// The `transport` of a connection on the shared memory link. The codes
+    /// 1 to 4 are TCP, QUIC, HTTP and WebSocket.
+    pub const IPC_TRANSPORT: u8 = 5;
     const FIXED_SIZE: usize = 4 + 4 + 1 + 4 + 4; // 17
 }
 

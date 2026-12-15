@@ -59,9 +59,17 @@ runs:
         encryption-key: "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE="
 
     - name: Setup Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: "3.11"
+
+    # CPython from actions/python-versions records /opt/hostedtoolcache as
+    # its library directory, and PyO3 links tests against that path. A
+    # self-hosted runner keeps its tool cache elsewhere.
+    - name: Point the linker at the Python library
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
 
     - name: Install cargo-llvm-cov
       if: inputs.task == 'test'
@@ -72,8 +80,11 @@ runs:
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
+    # Self-hosted runners on one host share ~/.cache/uv, so a save there would
+    # upload every other job's entries.
     - name: Cache uv
-      uses: actions/cache@v5
+      if: runner.environment == 'github-hosted'
+      uses: actions/cache@v6
       with:
         path: ~/.cache/uv
         key: uv-${{ runner.os }}-${{ hashFiles('examples/python/uv.lock', 'foreign/python/uv.lock') }}

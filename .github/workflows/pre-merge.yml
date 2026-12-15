@@ -18,6 +18,28 @@
 # PR gate: detects changed components, builds test matrices, and runs
 # lint/test/build/conformance/examples jobs only for affected languages.
 # All jobs must pass before merge.
+#
+# Some Linux x86_64 jobs run on the self-hosted runner that ASF Infra
+# manages, because jobs on the shared GitHub-hosted pool of the ASF often
+# wait half an hour for a runner (INFRA-28560). The Infra runner takes the
+# common checks except License headers and Typos, change detection,
+# finalize_pr, and the Rust and SDK tasks listed in _rust.yml and
+# _test.yml. Everything else stays on GitHub-hosted runners.
+#
+# A pull request from a fork selects GitHub-hosted runners. This is routing,
+# not a security boundary: a fork can edit these files in its pull request,
+# so the approval policy for outside contributors is what keeps their code
+# off the Infra runner. Setting the repository variable ASF_INFRA_RUNNER to
+# false moves every job back to GitHub-hosted runners.
+#
+# The Infra image has Ubuntu 24.04 and no sudo, and it lacks musl-tools and
+# the keyring tools that the Rust test shards install. Its runners share
+# HOME, /tmp, one Docker daemon and one host network. A job stays hosted
+# when it binds a fixed port, tags a shared Docker image, or keeps state in
+# the shared HOME or /tmp (Bazel, Miri, golangci-lint, typos, HawkEye,
+# setup-java). The CI artifact builds stay hosted too: the test archive and
+# the coverage data record paths of the machine that built them, and the
+# Rust cache keys include runner paths.
 
 name: Pre-merge
 on:
@@ -232,7 +254,7 @@ jobs:
 
   # Final status check
   finalize_pr:
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     needs: [common, detect, runtime, rust-test-build, test-rust, test-rust-runtime, test-rust-runtime-checks, test-python, test-php, test-node, test-go, test-java, test-csharp, test-cpp, test-swift, test-conformance, test-examples, test-docs, test-helm-smoke, test-other]
     if: ${{ !cancelled() }}

@@ -491,10 +491,28 @@ class RuntimeSelection(unittest.TestCase):
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
 
-    def test_helm_task_count_includes_validation_and_smoke(self):
-        result, _ = self.detect(["helm/charts/iggy/values.yaml"])
+    def test_helm_task_count_includes_chart_validation_release_and_smoke(self):
+        result, outputs = self.detect(["helm/charts/iggy/values.yaml"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(", 2 tasks to run", result.stdout)
+        self.assertIn(", 3 tasks to run", result.stdout)
+        self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+
+    def test_helm_release_inputs_validate_without_smoke(self):
+        for path in (
+            "scripts/ci/package-helm.py",
+            "scripts/ci/test-helm-release.py",
+            "scripts/prepare-helm-release.py",
+            ".github/workflows/helm.yml",
+            ".github/workflows/publish.yml",
+            "core/server/Cargo.toml",
+            "core/web_ui/Cargo.toml",
+            "gateways/kafka/Cargo.toml",
+            "helm/README.md",
+        ):
+            with self.subTest(path=path):
+                outputs = self.select([path])
+                self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+                self.assertNotIn(("helm", "smoke"), self.tasks(outputs["helm_smoke_matrix"]))
 
     def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
         for extra in ([], ["core/server/src/main.rs"]):
@@ -758,6 +776,7 @@ class PublishSelection(unittest.TestCase):
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
+            "rust-ipc": "ipc-0.9.0-edge.1",
             "rust-sdk": "iggy-0.9.0-edge.1",
             "rust-cli": "cli-0.9.0-edge.1",
             "sdk-python": "python-sdk-0.9.0rc1",
@@ -831,7 +850,7 @@ const console = { log() {} };
     def test_partial_release_keeps_only_unreleased_crates_and_sdks(self):
         self.release("rust-sdk", "sdk-python")
         outputs = self.outputs()
-        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-cli"})
+        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-ipc", "rust-cli"})
         self.assertEqual({target["key"] for target in json.loads(outputs["targets"])["include"]},
                          (set(self.tags) - {"rust-sdk", "sdk-python"}) | {"rust-server"})
 

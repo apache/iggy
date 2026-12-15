@@ -150,3 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Partition IDs are **0-based**: the first partition of a topic is partition `0`. The consumer uses the default consumer identity and requests auto-commit. Its offset can advance before application processing finishes. Use explicit offset storage after successful processing when that distinction matters.
 
 For the full getting started tutorial, see [Getting Started](/docs/introduction/getting-started). For the high-level producer/consumer builders, see [High-level SDK](/docs/sdk/rust/high-level-sdk) and [Stream Builder](/docs/sdk/rust/stream-builder).
+
+## Shared memory link
+
+A TCP client can move its connection to a server on the same host to shared memory. It needs Linux and the cargo feature `ipc`. See [Shared memory link](/docs/server/shared-memory-link#rust-client).

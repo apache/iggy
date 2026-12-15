@@ -71,6 +71,7 @@ filter = '''
     + binary_id(iggy-gateway-kafka::phase1_e2e_tests)
     + binary_id(iggy-gateway-kafka::readiness_real_server_tests)
     + binary_id(iggy-gateway-kafka::sasl_real_server_tests)
+    + binary_id(iggy-gateway-kafka::ipc_real_bridge_tests)
 '''
 test-group = "kafka_bridge"
 
@@ -120,6 +121,13 @@ test-group = "ext-auth"
 # counts). Adding a test to that module picks up this override automatically.
 [[profile.default.overrides]]
 filter = 'package(integration) and test(/external_auth::serialized/)'
+threads-required = "num-cpus"
+
+# Each process with the shared memory link removes the files of dead
+# processes. These tests check that the server removes the files of a
+# process that they killed, so no other test may remove them first.
+[[profile.default.overrides]]
+filter = 'package(integration) and test(/sdk::ipc_lifecycle::given_a_killed_(server_when_it_boots_again|client_when_the_server_sweeps)/)'
 threads-required = "num-cpus"
 
 # The chaos monkey runs a five-node cluster for minutes (IGGY_TEST_CHAOS_DURATION_SECS, 120 by

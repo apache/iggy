@@ -115,7 +115,7 @@ jobs:
 
           # Check Rust crates for pre-release versions without tags
           CRATES_TO_PUBLISH=""
-          for crate in rust-common rust-binary-protocol rust-sdk rust-cli; do
+          for crate in rust-common rust-binary-protocol rust-ipc rust-sdk rust-cli; do
             VERSION=$(scripts/extract-version.sh "$crate")
             TAG=$(scripts/extract-version.sh "$crate" --tag)
 
