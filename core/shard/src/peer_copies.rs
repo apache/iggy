@@ -363,8 +363,9 @@ struct StartedCopy {
     token: TierScopeToken,
 }
 
-/// [`PeerCopyStore`] over the tier service of this node's own store. Its
-/// requests run in [`TierJobClass::PeerCopy`], except the reads of removal
+/// [`PeerCopyStore`] over the tier service of this node's own store.
+///
+/// Its requests run in [`TierJobClass::PeerCopy`], except the reads of removal
 /// markers, in [`TierJobClass::PeerCopyCheck`], and the streamed puts, whose
 /// bytes pass through the node as an upload's do.
 pub struct ExecutorPeerCopyStore<E> {

@@ -776,7 +776,11 @@ async fn given_fenced_store_writes_when_copying_inside_the_store_should_wait_for
         matches!(refused, ObjectStoreError::NotSent(_)),
         "{refused:?}"
     );
-    assert_eq!(store.provider().calls.get(), 1, "the fenced copy sent nothing");
+    assert_eq!(
+        store.provider().calls.get(),
+        1,
+        "the fenced copy sent nothing"
+    );
 }
 
 #[compio::test]

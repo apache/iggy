@@ -1109,7 +1109,7 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check
     let long_copy = service.submit(
         TierJobRequest::new(TierJobClass::PeerCopy, other_partition.token()),
         move |_store| async move {
-            let _: Result<(), _> = gate.await;
+            let _: Option<()> = gate.await.ok();
         },
     );
     let own = ExecutorPeerCopyStore::new(service, own_root());
@@ -1353,8 +1353,7 @@ fn given_several_missing_segments_when_copying_inside_the_store_should_copy_them
 /// for the credentials, and the second reports no CRC32C before that
 /// refusal holds.
 #[test]
-fn given_copies_at_once_that_stream_for_different_reasons_when_counting_should_count_each_reason()
-{
+fn given_copies_at_once_that_stream_for_different_reasons_when_counting_should_count_each_reason() {
     let peer = peer_with(&[(0, 9), (10, 19)]);
     let probe = answered_probe(&peer);
     let own = server_side_bucket(&peer);
