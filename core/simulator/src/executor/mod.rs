@@ -184,11 +184,13 @@ impl DetExecutor {
         if !self.paused.remove(&replica) {
             return;
         }
+        // A task aborted while parked, by a crash of its replica, has no
+        // owner any more and leaves the list.
         for id in std::mem::take(&mut self.parked) {
-            if self.owner_of(id) == Some(replica) {
-                self.ready.push(id);
-            } else {
-                self.parked.push(id);
+            match self.owner_of(id) {
+                Some(owner) if owner == replica => self.ready.push(id),
+                Some(_) => self.parked.push(id),
+                None => {}
             }
         }
     }
@@ -839,6 +841,29 @@ mod tests {
         );
         // A replica with no tracked spawns is a no-op.
         executor.abort_replica_spawned(2);
+    }
+
+    #[test]
+    fn resume_drops_parked_tasks_of_a_paused_replica_that_crashed() {
+        let mut executor = DetExecutor::new(37);
+        executor.set_replica_paused(1, true);
+        executor.set_replica_paused(2, true);
+        let resumed = executor.spawn_owned(1, async {});
+        let crashed = executor.spawn_owned(2, std::future::pending());
+        assert!(matches!(
+            executor.run_until_stalled(100),
+            RunOutcome::Quiescent { polls: 0 }
+        ));
+        assert_eq!(executor.parked.len(), 2);
+        assert!(executor.abort(crashed));
+
+        executor.set_replica_paused(1, false);
+
+        assert!(
+            executor.parked.is_empty(),
+            "the aborted task of the paused replica stays parked"
+        );
+        assert_eq!(executor.ready, vec![resumed]);
     }
 
     #[test]
