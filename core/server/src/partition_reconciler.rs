@@ -450,8 +450,8 @@ pub struct ReconcilerCtx {
     /// change.
     stats_registry: Arc<StatsRegistry>,
     failure_state: RefCell<AHashMap<(IggyNamespace, FailureCause), FailureRecord>>,
-    /// Owned namespaces boot left unbuilt, whose files a delete committed
-    /// before any build must still remove.
+    /// Owned files a delete must remove before the copy mounts, including
+    /// copies discovered after the boot inventory.
     unbuilt_owned: RefCell<AHashSet<IggyNamespace>>,
     /// The namespaces a pass must check. Ordered, so a capped pass resumes
     /// after the last namespace it checked.
@@ -2011,16 +2011,8 @@ async fn build_target(
             "additions: recreate committed mid-pass; deferring the build to the next pass"
         );
         counters.deferred += 1;
-        // Skipping alone settles it unless the directory is unmarked. The
-        // loader deletes a directory marked by an older incarnation and
-        // keeps one marked by the committed or a newer one, which can hold
-        // data this replica served. An unmarked directory, from an older
-        // server, it would adopt as the NEW incarnation, so that prior life
-        // has to go first. Teardown tombstones until its `ConfirmRemove`
-        // lands, which is what holds the next pass off. A marker that
-        // cannot be read is left to that pass's loader.
-        if prior_life_on_disk && matches!(read_created_revision(&partition_dir).await, Ok(None)) {
-            tear_down_owned_partition(ctx, ns, counters).await;
+        if prior_life_on_disk {
+            tear_down_unmarked(ctx, ns, &partition_dir, counters).await;
         }
         return Convergence::Pending;
     }
@@ -2031,6 +2023,7 @@ async fn build_target(
             .get()
             .is_some_and(|round| round.trigger == FullRoundTrigger::Boot)
         {
+            let _: bool = ctx.unbuilt_owned.borrow_mut().insert(ns);
             loads.push(BootLoad { ns, checked, now });
             return Convergence::Pending;
         }
@@ -2071,6 +2064,20 @@ async fn build_target(
     settle_built(ctx, ns, built, checked, plan, now, counters).await
 }
 
+/// The loader checks marked files against the committed revision. It would
+/// adopt unmarked files from an older server as the replacement's data.
+/// Leave unreadable markers for the loader to handle.
+async fn tear_down_unmarked(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    directory: &str,
+    counters: &mut PassCounters,
+) {
+    if matches!(read_created_revision(directory).await, Ok(None)) {
+        tear_down_owned_partition(ctx, ns, counters).await;
+    }
+}
+
 struct BootLoad {
     ns: IggyNamespace,
     checked: CheckedBuildInputs,
@@ -2086,6 +2093,11 @@ async fn load_boot_copies(
     loads: Vec<BootLoad>,
     counters: &mut PassCounters,
 ) {
+    enum Change {
+        Removed,
+        Recreated(IggyNamespace),
+    }
+
     let width = ctx
         .config
         .sharding
@@ -2094,19 +2106,29 @@ async fn load_boot_copies(
     let mut pending = stream::iter(loads)
         .map(|load| async move {
             // A delete or a move can commit while earlier copies load.
-            if committed_target(ctx, load.ns).is_none_or(|target| {
-                target.created_revision != load.checked.metadata.created_revision
-            }) {
-                return None;
+            let target = committed_target(ctx, load.ns).ok_or(Change::Removed)?;
+            if target.created_revision != load.checked.metadata.created_revision {
+                return Err(Change::Recreated(load.ns));
             }
             let built = load.checked.load(ctx, dates, load.ns).await;
-            Some((load, built))
+            Ok((load, built))
         })
         .buffered(width);
     while let Some(result) = pending.next().await {
-        let Some((BootLoad { ns, checked, now }, built)) = result else {
-            counters.deferred += 1;
-            continue;
+        let (BootLoad { ns, checked, now }, built) = match result {
+            Ok(loaded) => loaded,
+            Err(change) => {
+                counters.deferred += 1;
+                if let Change::Recreated(ns) = change {
+                    let directory = ctx.config.get_partition_path(
+                        ns.stream_id(),
+                        ns.topic_id(),
+                        ns.partition_id(),
+                    );
+                    tear_down_unmarked(ctx, ns, &directory, counters).await;
+                }
+                continue;
+            }
         };
         if settle_built(ctx, ns, built, checked, None, now, counters).await
             == Convergence::Converged
@@ -2495,7 +2517,6 @@ async fn reconcile_ghost(
         // From its tombstone on, the teardown carries itself to the end. A
         // teardown refused before it keeps the marks for the next check.
         if partitions.is_tombstoned(&ns) {
-            let _: bool = ctx.unbuilt_owned.borrow_mut().remove(&ns);
             ctx.record_success(ns, FailureCause::Add);
         }
         return Convergence::Pending;
@@ -2567,6 +2588,7 @@ async fn tear_down_owned_partition(
     if !partitions.is_tombstoned(&ns) {
         partitions.tombstone(ns);
     }
+    let _: bool = ctx.unbuilt_owned.borrow_mut().remove(&ns);
     let _: Option<PartitionLocation> = shards_table.remove(&ns);
 
     if let Some(teardown) = teardown

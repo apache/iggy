@@ -17,7 +17,8 @@
 
 use super::*;
 use crate::partition_reconciler::{
-    allow_history_acknowledgements, committed_target, load_boot_copies, partitions_awaiting_load,
+    BootLoad, allow_history_acknowledgements, committed_target, load_boot_copies,
+    partitions_awaiting_load,
 };
 use consensus::CopyHistory;
 use partitions::WakeAt;
@@ -150,20 +151,17 @@ async fn given_existing_copies_when_boot_hits_the_disk_limit_should_drain_loads_
     assert!(ctx.failure_state.borrow().is_empty());
 }
 
-#[compio::test]
-async fn given_a_queued_boot_load_when_the_stream_is_deleted_should_skip_the_copy_and_remove_its_files()
- {
-    let tmp = TempDir::new().expect("data directory");
-    let config = test_config(&tmp);
+async fn queue_recovered_copy(tmp: &TempDir) -> (Rc<ReconcilerCtx>, StorageDates, Vec<BootLoad>) {
+    let config = test_config(tmp);
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-a");
     seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
     let shard = build_test_shard(0, &config, mux);
-    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ctx = make_ctx(shard, Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
     let directory = ctx.config.get_partition_path(0, 0, 0);
     std::fs::create_dir_all(&directory).expect("existing copy");
-    ctx.mark_unbuilt([ns]);
+    // The metadata recovery discovered this copy after the boot inventory.
     fill_pending(&ctx, FullRoundTrigger::Boot).await;
     let dates = StorageDates::read(&ctx.config.get_system_path())
         .await
@@ -184,13 +182,50 @@ async fn given_a_queued_boot_load_when_the_stream_is_deleted_should_skip_the_cop
         Convergence::Pending
     );
     assert_eq!(loads.len(), 1);
-    seed_delete_stream(&shard.plane.metadata().mux_stm, 3, 0);
+    (ctx, dates, loads)
+}
+
+#[compio::test]
+async fn given_a_queued_boot_load_when_the_stream_is_deleted_should_skip_the_copy_and_remove_its_files()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+    let ns = loads[0].ns;
+    let mut counters = PassCounters::default();
+    seed_delete_stream(&ctx.shard.plane.metadata().mux_stm, 3, 0);
     Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
     assert_eq!(counters.deferred, 1);
-    assert!(!shard.has_staged_insert_owned(ns));
+    assert!(!ctx.shard.has_staged_insert_owned(ns));
     assert!(ctx.pending.borrow().contains(&ns));
     reconcile_pass(&ctx).await;
-    assert!(!Path::new(&directory).exists());
+    assert!(!Path::new(&ctx.config.get_partition_path(0, 0, 0)).exists());
+}
+
+#[compio::test]
+async fn given_a_queued_boot_load_when_ids_are_reused_should_remove_only_unmarked_files() {
+    for marked in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+        let ns = loads[0].ns;
+        let mux = &ctx.shard.plane.metadata().mux_stm;
+        seed_delete_topic(mux, 3, 0, 0);
+        seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+        let revision = committed_target(&ctx, ns).unwrap().created_revision;
+        assert_ne!(revision, loads[0].checked.metadata.created_revision);
+        let directory = ctx.config.get_partition_path(0, 0, 0);
+        if marked {
+            partitions::write_created_revision(&directory, revision)
+                .await
+                .unwrap();
+        }
+        let mut counters = PassCounters::default();
+        Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+        assert_eq!(counters.deferred, 1);
+        assert!(!ctx.shard.has_staged_insert_owned(ns));
+        assert!(ctx.pending.borrow().contains(&ns));
+        assert_eq!(Path::new(&directory).exists(), marked);
+        assert_eq!(ctx.shard.plane.partitions().is_tombstoned(&ns), !marked);
+    }
 }
 
 #[compio::test]
