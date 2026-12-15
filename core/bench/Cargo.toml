@@ -45,7 +45,10 @@ futures-util = { workspace = true }
 governor = { workspace = true }
 hostname = { workspace = true }
 human-repr = { workspace = true }
-iggy = { workspace = true }
+# `tcp --ipc` needs the SDK with the shared memory link. Through feature
+# unification, a build at the workspace root then compiles the link into
+# the CLI and the MCP server too, which never turn it on.
+iggy = { workspace = true, features = ["ipc"] }
 iggy_binary_protocol = { workspace = true }
 nonzero_lit = { workspace = true }
 rand = { workspace = true }

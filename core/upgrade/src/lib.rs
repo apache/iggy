@@ -37,5 +37,7 @@ pub mod matrix;
 pub mod release;
 /// The one-node-at-a-time rolling controller.
 pub mod rolling;
+/// The durable identity of a selected disk.
+pub mod selection;
 /// The Linux local executor of exactly the configured processes and volumes.
 pub mod supervisor;

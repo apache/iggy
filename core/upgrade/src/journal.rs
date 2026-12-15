@@ -487,8 +487,11 @@ pub enum JournalError {
         /// The byte offset of the damaged record.
         offset: u64,
     },
-    /// The checkpoint names a records file that does not exist.
-    #[error("the records file {0} that the checkpoint names is missing")]
+    /// The writer cannot establish which records are durable.
+    #[error("journal write outcome unknown, reopen the journal before writing again")]
+    ReopenRequired,
+    /// The initialized journal names a records file that does not exist.
+    #[error("the records file {0} is missing")]
     MissingRecords(PathBuf),
     /// The journal was written by another layout version.
     #[error("the journal format is {found}, this build reads {expected}")]
@@ -607,7 +610,7 @@ pub struct ControlJournal<P> {
     directory: PathBuf,
     lock: File,
     records_index: u64,
-    records: File,
+    records: Option<File>,
     state: JournalState<P>,
 }
 
@@ -669,6 +672,12 @@ impl<P: PlanPayload> ControlJournal<P> {
         if created {
             sync_directory(directory)?;
         }
+        // Persist initialization before the first claim so a lost records.0 cannot reset the journal.
+        if lock.metadata().map_err(io_at(&lock_path))?.len() == 0 {
+            lock.set_len(1).map_err(io_at(&lock_path))?;
+            lock.sync_all().map_err(io_at(&lock_path))?;
+            sync_directory(directory)?;
+        }
         let discarded_torn_bytes = loaded.torn_bytes;
         if discarded_torn_bytes > 0 {
             records
@@ -685,7 +694,7 @@ impl<P: PlanPayload> ControlJournal<P> {
             directory: directory.to_path_buf(),
             lock,
             records_index: loaded.records_index,
-            records,
+            records: Some(records),
             state: loaded.state,
         };
         let next_term = OwnerTerm(journal.state.term.0.saturating_add(1));
@@ -777,6 +786,9 @@ impl<P: PlanPayload> ControlJournal<P> {
         term: OwnerTerm,
         entry: JournalEntry<P>,
     ) -> Result<RecordSequence, JournalError> {
+        if self.records.is_none() {
+            return Err(JournalError::ReopenRequired);
+        }
         let record = JournalRecord {
             format: JOURNAL_FORMAT,
             sequence: self.state.next_sequence,
@@ -787,8 +799,10 @@ impl<P: PlanPayload> ControlJournal<P> {
         next.apply(&record)?;
         let frame = encode_frame(&serde_json::to_vec(&record)?)?;
         let path = records_path(&self.directory, self.records_index);
-        self.records.write_all(&frame).map_err(io_at(&path))?;
-        self.records.sync_data().map_err(io_at(&path))?;
+        let mut records = self.records.take().ok_or(JournalError::ReopenRequired)?;
+        records.write_all(&frame).map_err(io_at(&path))?;
+        records.sync_data().map_err(io_at(&path))?;
+        self.records = Some(records);
         self.state = next;
         Ok(record.sequence)
     }
@@ -814,6 +828,9 @@ impl<P: PlanPayload> ControlJournal<P> {
     /// Returns the write failure. The previous checkpoint stays valid until
     /// the new one and its directory entry are durable.
     pub fn compact(&mut self) -> Result<(), JournalError> {
+        if self.records.is_none() {
+            return Err(JournalError::ReopenRequired);
+        }
         let pruned = self.state.pruned();
         let next_index = self.records_index.saturating_add(1);
         let next_records_path = records_path(&self.directory, next_index);
@@ -834,12 +851,10 @@ impl<P: PlanPayload> ControlJournal<P> {
         write_synced(&staging, &encode_frame(&serde_json::to_vec(&checkpoint)?)?)?;
         let target = self.directory.join(CHECKPOINT_FILE);
         fs::rename(&staging, &target).map_err(io_at(&target))?;
+        self.records = None;
         sync_directory(&self.directory)?;
         let previous = records_path(&self.directory, self.records_index);
-        self.records = OpenOptions::new()
-            .append(true)
-            .open(&next_records_path)
-            .map_err(io_at(&next_records_path))?;
+        self.records = Some(next_records);
         self.records_index = next_index;
         self.state = pruned;
         fs::remove_file(&previous).map_err(io_at(&previous))?;
@@ -1295,6 +1310,12 @@ fn load<P: PlanPayload>(directory: &Path) -> Result<Loaded<P>, JournalError> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound && records_index == 0 => {
+            let lock = directory.join(LOCK_FILE);
+            if lock.try_exists().map_err(io_at(&lock))?
+                && fs::metadata(&lock).map_err(io_at(&lock))?.len() != 0
+            {
+                return Err(JournalError::MissingRecords(path));
+            }
             if directory.try_exists().map_err(io_at(directory))? {
                 for entry in fs::read_dir(directory).map_err(io_at(directory))? {
                     if records_index_of(&entry.map_err(io_at(directory))?).is_some() {

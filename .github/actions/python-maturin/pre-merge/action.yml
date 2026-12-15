@@ -63,6 +63,14 @@ runs:
       with:
         python-version: "3.11"
 
+    # CPython from actions/python-versions records /opt/hostedtoolcache as
+    # its library directory, and PyO3 links tests against that path. A
+    # self-hosted runner keeps its tool cache elsewhere.
+    - name: Point the linker at the Python library
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: echo "LIBRARY_PATH=${pythonLocation}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}" >> "$GITHUB_ENV"
+
     - name: Install cargo-llvm-cov
       if: inputs.task == 'test'
       uses: taiki-e/install-action@v2
@@ -72,7 +80,10 @@ runs:
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
+    # Self-hosted runners on one host share ~/.cache/uv, so a save there would
+    # upload every other job's entries.
     - name: Cache uv
+      if: runner.environment == 'github-hosted'
       uses: actions/cache@v5
       with:
         path: ~/.cache/uv

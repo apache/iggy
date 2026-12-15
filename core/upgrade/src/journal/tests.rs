@@ -829,3 +829,47 @@ fn given_an_unknown_journal_record_format_when_reopening_should_refuse() {
         matches!(TestJournal::open(directory.path()), Err(JournalError::Format { found, expected: JOURNAL_FORMAT }) if found == record.format)
     );
 }
+
+#[test]
+fn given_an_initialized_journal_when_the_first_records_disappear_should_refuse_to_reset() {
+    let directory = TempDir::new().unwrap();
+    let (mut journal, _) = TestJournal::open(directory.path()).unwrap();
+    let _generation = journal
+        .accept_plan(Digest::of(b"plan"), String::from("deployment"))
+        .unwrap();
+    drop(journal);
+    fs::remove_file(records_path(directory.path(), 0)).unwrap();
+    assert!(matches!(
+        TestJournal::inspect(directory.path()),
+        Err(JournalError::MissingRecords(_))
+    ));
+    assert!(matches!(
+        TestJournal::open(directory.path()),
+        Err(JournalError::MissingRecords(_))
+    ));
+}
+
+#[test]
+fn given_a_failed_append_when_writing_again_should_require_reopening_the_journal() {
+    let directory = TempDir::new().unwrap();
+    let (mut journal, _) = TestJournal::open(directory.path()).unwrap();
+    journal.records = Some(File::open(records_path(directory.path(), 0)).unwrap());
+    let attempt = |writer: &mut TestJournal| {
+        writer.accept_plan(Digest::of(b"plan"), String::from("deployment"))
+    };
+    assert!(matches!(
+        attempt(&mut journal),
+        Err(JournalError::Io { .. })
+    ));
+    assert!(matches!(
+        attempt(&mut journal),
+        Err(JournalError::ReopenRequired)
+    ));
+    assert!(matches!(
+        journal.compact(),
+        Err(JournalError::ReopenRequired)
+    ));
+    drop(journal);
+    let (mut reopened, _) = TestJournal::open(directory.path()).unwrap();
+    assert_eq!(attempt(&mut reopened).unwrap(), PlanGeneration(1));
+}

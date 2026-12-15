@@ -28,6 +28,7 @@ blake3 = { workspace = true }
 clap = { workspace = true }
 iggy = { workspace = true }
 iggy_binary_protocol = { workspace = true }
+iggy_common = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true }
 semver = { workspace = true }

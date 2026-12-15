@@ -37,8 +37,8 @@ use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{ControlJournal, JournalEntry, JournalError, PlanState, RecordSequence};
 use upgrade::matrix::StepMode;
 use upgrade::rolling::{
-    CANCEL_MARKER, RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy,
-    Survey, deployment_observation, rolling_plan, survey,
+    RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
+    cancel_marker, deployment_observation, rolling_plan, survey,
 };
 use upgrade::supervisor::{LocalExecutor, SelectedExecutable, Supervisor, SupervisorError};
 
@@ -262,11 +262,12 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
         Err(JournalError::Locked(directory)) => {
             let state = ControlJournal::<RollingPlan>::inspect(&directory)?;
             let plan = state.open_plan().ok_or(RollingError::NoOpenPlan)?;
-            let temp = directory.join(format!("{CANCEL_MARKER}.{}", std::process::id()));
+            let marker = cancel_marker(plan.generation);
+            let temp = directory.join(format!("{marker}.{}", std::process::id()));
             let mut file = fs::File::create(&temp)?;
             writeln!(file, "{}", plan.generation.0)?;
             file.sync_all()?;
-            fs::rename(temp, directory.join(CANCEL_MARKER))?;
+            fs::rename(temp, directory.join(marker))?;
             fs::File::open(&directory)?.sync_all()?;
             print(&format!(
                 "Cancellation requested for {}. Check status and use resume if the controller exits before applying it.",
@@ -341,6 +342,14 @@ async fn assessed(
         &deployment_observation(&survey),
         &control,
     )?;
+    if let Err(error) = survey.check_target(&selected) {
+        assessment.blockers.push(Blocker {
+            kind: BlockerKind::ArtifactDrift,
+            owner: BlockerOwner::Operator,
+            subject: error.to_string(),
+            next_action: NextAction::UnifySource,
+        });
+    }
     for (slot, error) in &survey.missing_evidence {
         assessment.blockers.push(Blocker {
             kind: BlockerKind::NoExclusiveControl,

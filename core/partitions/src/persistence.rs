@@ -1523,6 +1523,25 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         }
     }
 
+    /// The commit point after replay of a materialized partition.
+    pub fn replay_commit(&self, prepares: &[Message<PrepareHeader>], replicas: u8) -> u64 {
+        if replicas == 1 {
+            return self.head();
+        }
+        self.prepare_commit(prepares)
+    }
+
+    pub(crate) fn prepare_commit(&self, prepares: &[Message<PrepareHeader>]) -> u64 {
+        let checkpoint = self.checkpoint_op();
+        let head = self.head();
+        prepares
+            .iter()
+            .filter(|message| message.header().op != checkpoint)
+            .fold(checkpoint, |commit, message| {
+                commit.max(message.header().commit.min(head))
+            })
+    }
+
     /// The highest op the WAL accepted.
     pub const fn head(&self) -> u64 {
         self.accepted_head.get()

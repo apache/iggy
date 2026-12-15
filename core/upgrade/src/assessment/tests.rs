@@ -18,7 +18,8 @@
 use super::*;
 use crate::catalog::{compiled_matrix, historical_identities};
 use crate::matrix::{
-    Interruption, MatrixError, MigrationStep, Qualification, Rollback, RouteRefusal, StepConditions,
+    ClientProtocol, Interruption, MatrixError, MigrationStep, Qualification, Rollback,
+    RouteRefusal, StepConditions,
 };
 use crate::release::{
     ActivationLevel, ProtocolRange, ReleaseIdentity, SnapshotFormats, StorageMarker, WireRevision,
@@ -252,10 +253,13 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
         ..observation(15)
     };
     observation.slots[2].rack = Some(1);
-    observation.committed_groups =
-        BTreeSet::from([GroupNamespace(1), GroupNamespace(2), GroupNamespace(3)]);
+    observation.committed_groups = BTreeMap::from([
+        (GroupNamespace(METADATA_GROUP), 0),
+        (GroupNamespace(2), 2),
+        (GroupNamespace(3), 3),
+    ]);
     observation.groups = vec![
-        group(1, &[0, 1, 2], &[0, 1, 2]),
+        group(METADATA_GROUP, &[0, 1, 2], &[0, 1, 2]),
         group(2, &[0, 1], &[0, 1]),
         group(3, &[0, 1, 2], &[0, 2]),
     ];
@@ -270,7 +274,10 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
     assert_eq!(
         named,
         vec![
-            (BlockerKind::RackLoss, "group 1".to_owned()),
+            (
+                BlockerKind::RackLoss,
+                GroupNamespace(METADATA_GROUP).to_string()
+            ),
             (BlockerKind::GroupTooSmall, "group 2".to_owned()),
             (BlockerKind::GroupDegraded, "group 3".to_owned()),
         ]
@@ -356,7 +363,9 @@ fn request(target: ReleaseKey, modes: &[StepMode]) -> AssessmentRequest {
         profile: DeploymentProfile {
             replica_auth: true,
             activation_level: ActivationLevel(1),
-            installed_client_protocols: BTreeSet::from([pack_protocol_version(0, 12, 5)]),
+            installed_client_protocols: BTreeSet::from([ClientProtocol::Fixed(
+                pack_protocol_version(0, 12, 5),
+            )]),
             accepted_modes: modes.iter().copied().collect(),
         },
     }
@@ -366,9 +375,12 @@ fn observation(wire: u32) -> DeploymentObservation {
     DeploymentObservation {
         lifetime: ClusterLifetime(7),
         slots: slots(&wire_key(wire)),
-        committed_groups: BTreeSet::from([GroupNamespace(0), GroupNamespace(9)]),
+        committed_groups: BTreeMap::from([
+            (GroupNamespace(METADATA_GROUP), 0),
+            (GroupNamespace(9), 9),
+        ]),
         groups: vec![
-            group(0, &[0, 1, 2], &[0, 1, 2]),
+            group(METADATA_GROUP, &[0, 1, 2], &[0, 1, 2]),
             group(9, &[0, 1, 2], &[0, 1, 2]),
         ],
         pending_operations: Vec::new(),
@@ -409,6 +421,11 @@ fn slots(release: &ReleaseKey) -> Vec<SlotObservation> {
 fn group(namespace: u64, voters: &[u8], eligible: &[u8]) -> GroupEvidence {
     GroupEvidence {
         namespace: GroupNamespace(namespace),
+        created_revision: if namespace == METADATA_GROUP {
+            0
+        } else {
+            namespace
+        },
         voters: voters.iter().copied().map(NodeSlot).collect(),
         eligible: eligible.iter().copied().map(NodeSlot).collect(),
         busy: None,
@@ -595,7 +612,11 @@ fn given_missing_or_degraded_evidence_when_planning_a_restart_should_identify_wh
     assert!(observation.volumes[0].slots.remove(&NodeSlot(2)));
     let _absent = observation.slots.remove(1);
     let evidence = blockers(&observation);
-    for subject in ["group 0", "volume for node 2", "group 9 on node 1"] {
+    for subject in [
+        &GroupNamespace(METADATA_GROUP).to_string(),
+        "volume for node 2",
+        "group 9 on node 1",
+    ] {
         assert!(
             evidence
                 .iter()
@@ -692,5 +713,123 @@ fn given_a_seventh_hop_when_searching_should_only_report_a_limit_for_an_eligible
                 .any(|entry| entry.reason == RouteRefusal::LimitReached),
             qualified
         );
+    }
+}
+
+#[test]
+fn given_omitted_or_mismatched_metadata_voters_when_assessing_should_require_new_evidence() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let incomplete = |snapshot: &DeploymentObservation| {
+        let assessment = assess(&matrix, &request, snapshot, &exclusive()).unwrap();
+        assert!(
+            assessment
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == BlockerKind::IncompleteObservation
+                    && blocker.next_action == NextAction::ObserveAgain),
+            "{assessment:?}"
+        );
+    };
+    let mut missing = observation(15);
+    let _omitted = missing.groups.remove(0);
+    missing
+        .committed_groups
+        .retain(|namespace, _| namespace.0 == 9);
+    incomplete(&missing);
+    let mut mismatch = observation(15);
+    mismatch.slots[2].role = SlotRole::Learner;
+    incomplete(&mismatch);
+    let mut unbound = observation(15);
+    unbound.slots[2].disk = DiskIncarnation(0);
+    let _old = unbound
+        .recovery_point
+        .as_mut()
+        .unwrap()
+        .disks
+        .insert(NodeSlot(2), DiskIncarnation(0));
+    incomplete(&unbound);
+    let mut unknown = observation(15);
+    unknown.slots[0].health = SlotHealth::Unknown;
+    incomplete(&unknown);
+}
+
+#[test]
+fn given_an_online_transfer_when_no_copy_is_eligible_should_block_it() {
+    let matrix = illustrative_matrix(true);
+    let request = request(illustrative_key(2), &[StepMode::OnlineTransfer]);
+    let mut input = DeploymentObservation {
+        slots: slots(&illustrative_key(1)),
+        ..observation(15)
+    };
+    input.groups[1].eligible.clear();
+    let assessment = assess(&matrix, &request, &input, &exclusive()).unwrap();
+    assert!(
+        assessment
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::GroupDegraded)
+    );
+}
+
+#[test]
+fn given_an_unordered_or_conflicting_matrix_when_loading_should_canonicalize_or_refuse_it() {
+    let matrix = compiled_matrix().unwrap();
+    let mut value = serde_json::to_value(&matrix).unwrap();
+    value["steps"].as_array_mut().unwrap().reverse();
+    let identities = value["identities"].as_array_mut().unwrap();
+    identities.reverse();
+    assert_eq!(
+        serde_json::from_value::<SupportMatrix>(value.clone()).unwrap(),
+        matrix
+    );
+    let mut duplicate = value["identities"][0].clone();
+    duplicate["protocol"]["maximum"] = serde_json::json!(1);
+    value["identities"].as_array_mut().unwrap().push(duplicate);
+    assert!(serde_json::from_value::<SupportMatrix>(value).is_err());
+}
+
+#[test]
+fn given_reused_partition_ids_when_reassessing_should_require_current_creation_revisions() {
+    let matrix = compiled_matrix().unwrap();
+    let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
+    let mut snapshot = observation(15);
+    let assessment = |evidence: &DeploymentObservation| {
+        assess(&matrix, &request, evidence, &exclusive()).unwrap()
+    };
+    let original = assessment(&snapshot);
+    let _old = snapshot.committed_groups.insert(GroupNamespace(9), 42);
+    assert!(!assessment(&snapshot).is_executable());
+    snapshot.groups[1].created_revision = 42;
+    let current = assessment(&snapshot);
+    assert!(current.is_executable());
+    assert!(original.verify_unchanged(&current).is_err());
+    snapshot.volumes.push(snapshot.volumes[0].clone());
+    assert!(matches!(
+        assess(&matrix, &request, &snapshot, &exclusive()),
+        Err(AssessmentError::DuplicateVolume(_))
+    ));
+}
+
+#[test]
+fn given_negotiating_clients_when_assessing_revision_12_should_match_login_and_shared_protocols() {
+    let matrix = compiled_matrix().unwrap();
+    let mut request = request(wire_key(12), &[StepMode::CoordinatedRestart]);
+    let source = observation(10);
+    let check = |selection: &AssessmentRequest| {
+        assess(&matrix, selection, &source, &exclusive())
+            .unwrap()
+            .is_executable()
+    };
+    assert!(!check(&request));
+    let minimum = pack_protocol_version(0, 12, 3);
+    let maximum = pack_protocol_version(0, 12, 5);
+    for (registration, expected) in [(minimum, true), (maximum, false)] {
+        request.profile.installed_client_protocols = BTreeSet::from([ClientProtocol::Negotiated {
+            registration,
+            minimum,
+            maximum,
+        }]);
+        assert_eq!(check(&request), expected);
     }
 }
