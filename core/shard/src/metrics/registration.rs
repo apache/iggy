@@ -193,7 +193,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_transfer_slot_deferrals",
-            "partition transfer requests deferred for lack of receiver capacity",
+            "partition transfer requests deferred by receiver capacity or the per-source limit",
             self.partition_transfer_slot_deferrals.clone(),
         );
         registry.register(
