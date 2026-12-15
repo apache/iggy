@@ -402,6 +402,7 @@ where
         let Some((peer, nonce, to_op)) = next else {
             return;
         };
+        partition.note_repair_request();
         self.send_request_prepares(
             partition.consensus(),
             PreparesRequest {

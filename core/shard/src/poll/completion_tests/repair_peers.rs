@@ -514,8 +514,17 @@ async fn requests_after_a_repair_round(
     if answer_probe {
         answer_primary_probe(&owner, namespace).await;
     }
-    let repair_done = Message::<RepairRangeReplyHeader>::new(size_of::<RepairRangeReplyHeader>())
-        .transmute_header(|_, header: &mut RepairRangeReplyHeader| {
+
+    owner.on_repair_range_reply(&round_done(namespace)).await;
+
+    drain_prepare_requests(&sent)
+}
+
+/// The `RepairDone` that ends the round of [`backup_in_a_repair_round`] at
+/// `ROUND_CHUNK_LAST`.
+fn round_done(namespace: IggyNamespace) -> Message<RepairRangeReplyHeader> {
+    Message::<RepairRangeReplyHeader>::new(size_of::<RepairRangeReplyHeader>()).transmute_header(
+        |_, header: &mut RepairRangeReplyHeader| {
             header.command = Command::RepairDone;
             header.size = u32::try_from(size_of::<RepairRangeReplyHeader>()).unwrap();
             header.group = namespace.inner();
@@ -524,11 +533,49 @@ async fn requests_after_a_repair_round(
             header.nonce = ROUND_NONCE;
             header.op = ROUND_CHUNK_LAST;
             header.seal();
-        });
+        },
+    )
+}
 
-    owner.on_repair_range_reply(&repair_done).await;
+/// The next chunk of a round is a request of its own, so its answer wait
+/// counts from when it left, and a chunk that answers late lengthens the wait
+/// of the stall retry.
+#[compio::test]
+async fn given_a_repair_round_that_ends_when_the_next_chunk_answers_late_should_wait_longer_before_asking_again()
+ {
+    const WAITED_TICKS: u32 = 50;
+    const RETRY_TICKS: u32 = 1_000;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = backup_in_a_repair_round(namespace, 1..=ROUND_CHUNK_LAST).await;
+    let partitions = owner.plane.partitions();
+    let answered = |partitions: &IggyPartitions<_>| {
+        partitions
+            .get_mut_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .note_repair_answer();
+    };
+    answered(partitions);
 
-    drain_prepare_requests(&sent)
+    owner.on_repair_range_reply(&round_done(namespace)).await;
+    assert_eq!(
+        drain_prepare_requests(&sent),
+        vec![(ROUND_PEER, ROUND_CHUNK_LAST + 1, ROUND_TO_OP)]
+    );
+    let partition = partitions
+        .get_mut_by_ns(&namespace)
+        .expect("the fixture registers the partition");
+    for _ in 0..WAITED_TICKS {
+        partition.age_repair_request();
+    }
+    answered(partitions);
+
+    assert_eq!(
+        partitions
+            .get_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .repair_answer_wait_ticks(RETRY_TICKS),
+        2 * WAITED_TICKS
+    );
 }
 
 #[compio::test]

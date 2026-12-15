@@ -1306,6 +1306,7 @@ where
                 Some((live.peer, live.nonce, from_op, live.fetch_to_op))
             });
             if let Some((peer, nonce, from_op, to_op)) = next {
+                partition.note_repair_request();
                 self.send_request_prepares(
                     partition.consensus(),
                     PreparesRequest {
