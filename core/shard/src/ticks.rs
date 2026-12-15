@@ -1030,9 +1030,11 @@ where
             );
             return ControlFlow::Break(());
         }
+        let flow_replays = partitions.primary_replays_missing_ops(namespace, partition);
         ControlFlow::Continue(due_repair_retry(
             partition,
             session_live,
+            flow_replays,
             commit_min,
             sweep.repair_retry_ticks,
         ))
@@ -1228,11 +1230,12 @@ where
             let mut gap_ticks = partition.gap_ticks.get();
             if group_is_gap_stopped(&probe) {
                 let head = partition.log.journal().inner.last_op();
-                if delivers_in_order(
+                let in_order = delivers_in_order(
                     partition.gap_journal_head.replace(head),
                     head,
                     probe.commit_min,
-                ) {
+                );
+                if in_order || partitions.primary_replays_missing_ops(namespace, partition) {
                     gap_ticks = 0;
                 }
             }
@@ -1566,10 +1569,12 @@ where
 
 /// The window of a repair session that stalled, if its retry is due, with
 /// whether its peer rotates: the part of the stall retry that reads and
-/// updates the session.
+/// updates the session. A session counts no stall while `flow_replays`, the
+/// replication flow of the primary still bringing what it lacks.
 fn due_repair_retry<B, SB>(
     partition: &mut IggyPartition<B, SB>,
     session_live: bool,
+    flow_replays: bool,
     commit_min: u64,
     repair_retry_ticks: u32,
 ) -> Option<(StalledRepairWindow, bool)>
@@ -1583,7 +1588,7 @@ where
     partition.age_repair_request();
     let mut silent_retry = false;
     let retry_due = partition.repair_mut().is_some_and(|session| {
-        if !session_live || !fetch_ready {
+        if !session_live || !fetch_ready || flow_replays {
             return false;
         }
         session.idle_ticks += 1;

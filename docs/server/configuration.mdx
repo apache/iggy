@@ -534,7 +534,7 @@ Cluster mode is configured here but documented in [Clustering](/docs/clustering/
 | `request_start_view_retransmit_interval` | `"1s"` | Re-request cadence for the current view's StartView. |
 | `view_probe_attempts_max` | `5` | Unanswered probes a recovering replica tolerates before electing on its recovered log. Between 1 and 100. |
 | `repair_retry_interval` | `"1s"` | Re-request cadence for a stalled journal-repair stream. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval. |
-| `repair_gap_debounce_interval` | `"1s"` | How long a committed journal gap waits before repair starts, floored at 500 ms. Nonzero. Separate from retries of an already-open repair stream. |
+| `repair_gap_debounce_interval` | `"1s"` | How long a committed journal gap waits before repair starts, floored at 500 ms. Nonzero. Separate from retries of an already-open repair stream. A partition backup whose prepares arrive in order and that the primary still probes neither opens nor retries a repair while its last answer to a probe is less than 3 s old and its held prefix grew within 20 s, because the primary replays the missing ops itself. |
 | `repair_chunk_max` | `128` | Prepares served per repair round. Must stay strictly below `message_bus.peer_queue_capacity`. Between 1 and 1024. |
 | `superblock_wedged_fatal_timeout` | `"2m"` | Exit if a metadata or partition superblock remains unwritable past this window. `"0"` leaves it fenced indefinitely. Nonzero values must be at least `"30s"`. |
 | `default_replication_factor` | `"all"` | Copies per partition for new topics that omit `replication_factor`. Accepts `all` or 1 through 32, within cluster membership. |

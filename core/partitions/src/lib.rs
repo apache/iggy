@@ -69,6 +69,7 @@ pub use peer_log::{
 };
 mod persistence;
 mod poll_plan;
+mod primary_flow;
 pub mod producer_state;
 mod repair_memory;
 pub use persistence::FileSyncBarrier;
@@ -220,6 +221,7 @@ pub use journal::{
     BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, ReleasedBodies,
     ReleasedRead,
 };
+pub use primary_flow::{PRIMARY_FLOW_ANSWER_TICKS, PRIMARY_FLOW_STALL_TICKS};
 pub use view_fence::ViewWindowVerdict;
 
 /// Offsets a partition claims in its superblock ahead of the mint counter

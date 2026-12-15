@@ -935,6 +935,24 @@ where
                 .is_none_or(|last| last <= journal.held_through(commit_min))
     }
 
+    /// Whether this backup may leave the ops it lacks to the replication flow
+    /// of its primary, see [`crate::IggyPartitions::primary_replays_missing_ops`].
+    /// Only a stream that still arrives in order qualifies: an op that it
+    /// skipped was lost on the way, and repair finds it at any peer. A pending
+    /// view proof, a fence or a floor that holds the walk keeps its repair
+    /// too, since the flow replays only the ops past the held prefix.
+    #[must_use]
+    pub fn may_leave_repair_to_primary(&self) -> bool {
+        let commit_min = self.consensus.commit_min();
+        self.consensus.is_normal()
+            && !self.view_fenced()
+            && self.consensus.view_log_repair_op().is_none()
+            && self
+                .repair()
+                .is_none_or(|session| session.floor.is_none_or(|floor| floor <= commit_min))
+            && self.receives_prepares_in_order()
+    }
+
     /// The next chunk to pull right after a `RepairDone` while a floor holds
     /// the walk, or `None` when the resident prefix has not grown since the
     /// last such pull or reaches past `fetch_to_op`. A returned chunk is

@@ -194,7 +194,7 @@ where
                     // repair before the debounce of the gap sweep runs out.
                     // If the primary compacted past the gap, repair answers
                     // RangeEvicted and the refusal path converts to transfer.
-                    if !self.leaves_gap_to_sweep(partition) {
+                    if !self.leaves_gap_to_sweep(IggyNamespace::from_raw(header.group), partition) {
                         let _: bool = self
                             .maybe_request_partition_repair(partition, header.replica)
                             .await;
@@ -221,10 +221,19 @@ where
     /// debounced gap sweep. The primary paces its prepares to a backup that
     /// falls behind but not its commits, so an overloaded node hears of each
     /// op long before the op leaves its own inbox. While its prepares still
-    /// arrive in order, a repair would fetch the same ops a second time, and
-    /// the sweep restarts its debounce for as long as they arrive.
-    fn leaves_gap_to_sweep(&self, partition: &IggyPartition<B, SB>) -> bool {
-        self.node_overloaded() && partition.receives_prepares_in_order()
+    /// arrive in order, or while the primary still probes it and so replays
+    /// what it lacks, a repair would fetch the same ops a second time, and
+    /// the sweep restarts its debounce for as long as that lasts.
+    fn leaves_gap_to_sweep(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool {
+        (self.node_overloaded() && partition.receives_prepares_in_order())
+            || self
+                .plane
+                .partitions()
+                .primary_replays_missing_ops(namespace, partition)
     }
 
     /// Count each valid entry of a reply batch. An invalid entry does not stop
@@ -459,7 +468,7 @@ where
             return;
         }
         let planes = self.plane.inner();
-        let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
+        let (consensus, progress, probed_partition) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
         {
             if header.kind == PrepareProgressHeader::REPLY {
@@ -489,7 +498,7 @@ where
                 held_op: received,
                 received_op: received,
             };
-            (consensus, ready.then_some(prefix))
+            (consensus, ready.then_some(prefix), None)
         } else {
             let Some(partition) = planes.1.0.get_by_ns(&IggyNamespace::from_raw(header.group))
             else {
@@ -506,7 +515,7 @@ where
                 }
                 return;
             }
-            (consensus, partition.replication_progress())
+            (consensus, partition.replication_progress(), Some(partition))
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -520,6 +529,13 @@ where
         }
         if consensus.is_normal() && !consensus.is_transferring() {
             consensus.advance_commit_max(header.commit_op);
+        }
+        if let Some(partition) = probed_partition {
+            planes.1.0.note_primary_probe_answer(
+                IggyNamespace::from_raw(header.group),
+                partition,
+                progress.map(|prefix| prefix.held_op),
+            );
         }
         let reply = Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>())
             .transmute_header(|_, reply: &mut PrepareProgressHeader| {

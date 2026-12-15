@@ -17,6 +17,7 @@
 
 use crate::iggy_partition::ReliefFlush;
 use crate::poll_plan::{PollPlan, PollReadResult};
+use crate::primary_flow::PrimaryFlows;
 use crate::repair_memory::{Relief, RepairRingShed, RingCharge, RingTicket};
 use crate::state_transfer::TransferSlot;
 use crate::stream_keyring::{StreamKeyIdentity, StreamKeyring};
@@ -193,6 +194,7 @@ where
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
     tick_clock: TickClock,
+    primary_flows: PrimaryFlows,
     loopback_ready: Rc<LoopbackReady>,
     /// Debug-only tripwire: counts live [`Self::with_partition`] borrows so
     /// `remove` can assert no partition leaves while a sanctioned non-pump
@@ -435,6 +437,7 @@ where
             transfer_space: None,
             transfer_slots: None,
             tick_clock: TickClock::default(),
+            primary_flows: PrimaryFlows::default(),
             loopback_ready: Rc::default(),
             #[cfg(debug_assertions)]
             borrow_active: Cell::new(0),
@@ -540,6 +543,41 @@ where
     #[must_use]
     pub const fn tick_clock(&self) -> &TickClock {
         &self.tick_clock
+    }
+
+    /// Record the answer of the backup `partition` of `namespace` to the
+    /// checkpoint probe of the primary of its view: the held prefix, or
+    /// `None` when it answered that it cannot take prepares.
+    pub fn note_primary_probe_answer(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        held_op: Option<u64>,
+    ) {
+        self.primary_flows.note_answer(
+            namespace,
+            partition.consensus().view(),
+            held_op,
+            self.tick_clock.now(),
+        );
+    }
+
+    /// Whether a repair request of the backup `partition` of `namespace` now
+    /// would fetch ops that the replication flow of its primary still
+    /// brings: the primary probed it lately, and the backup may leave them to
+    /// the flow ([`IggyPartition::may_leave_repair_to_primary`]).
+    #[must_use]
+    pub fn primary_replays_missing_ops(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) -> bool {
+        partition.may_leave_repair_to_primary()
+            && self.primary_flows.replays_missing_ops(
+                namespace,
+                partition.consensus().view(),
+                self.tick_clock.now(),
+            )
     }
 
     /// Puts a partition that came due at the back of the checkpoint queue.
@@ -1645,6 +1683,7 @@ where
         self.free_slots.borrow_mut().push(local_idx);
         let partition = UnsafeCell::into_inner(*slot.partition);
         let _: Option<crate::PartitionTeardown> = self.teardown.borrow_mut().remove(namespace);
+        self.primary_flows.forget(*namespace);
         partition.invalidate_workerless_offset_files();
         partition.consensus().set_loopback_notifier(None);
         let _: Option<crate::PartitionIncarnation> = self

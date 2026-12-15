@@ -16,9 +16,17 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::PrepareProgressHeader;
+use partitions::PRIMARY_FLOW_ANSWER_TICKS;
 
 /// Long enough that no sweep arms before a test drives the debounce down.
 const DEBOUNCE_TICKS: u32 = 1_000;
+
+/// The peer, end and window of the repair round of
+/// [`requests_after_a_repair_round`].
+const ROUND_PEER: u8 = 1;
+const ROUND_CHUNK_LAST: u64 = 4;
+const ROUND_TO_OP: u64 = 12;
 
 /// A backup at view 1 of five, behind its own `commit_max`.
 fn gap_stopped_backup(
@@ -323,6 +331,152 @@ async fn given_a_backup_that_keeps_up_when_a_commit_outruns_its_next_prepare_sho
     let session = heartbeat_past_the_next_prepare(&owner, namespace).await;
 
     assert_eq!(session.map(|session| session.fetch_to_op), Some(8));
+}
+
+/// The primary of the backup's view probes it, and the backup answers.
+async fn answer_primary_probe(owner: &CompletionTestShard, namespace: IggyNamespace) {
+    let probe = {
+        let partitions = owner.plane.partitions();
+        let consensus = partitions
+            .get_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .consensus();
+        Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>()).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = u32::try_from(size_of::<PrepareProgressHeader>()).unwrap();
+                header.cluster = consensus.cluster();
+                header.view = consensus.view();
+                header.replica = consensus.primary_index(consensus.view());
+                header.group = namespace.inner();
+                header.partition_incarnation = consensus.partition_incarnation();
+                header.nonce = 1;
+                header.kind = PrepareProgressHeader::PROBE;
+                header.seal();
+            },
+        )
+    };
+    owner.on_prepare_progress(&probe).await;
+}
+
+/// Tick until the backup sends a `RequestPrepares`, and return the tick.
+async fn tick_until_prepares_requested(
+    owner: &CompletionTestShard,
+    sent: &SentFrames,
+    ticks_max: u64,
+) -> u64 {
+    let mut scratch = Vec::new();
+    for _ in 0..ticks_max {
+        assert!(owner.tick_partitions(&mut scratch).await.is_none());
+        if !drain_prepare_requests(sent).is_empty() {
+            return owner.ticks();
+        }
+    }
+    panic!("the backup never asked for prepares in {ticks_max} ticks");
+}
+
+/// The primary replays every op past the held prefix that a backup reports
+/// in its answer to a probe, so the gap sweep leaves those ops to the replay
+/// until the answer ages.
+#[compio::test]
+async fn given_a_backup_that_answered_the_probe_of_its_primary_when_its_gap_stops_should_arm_repair_once_the_answer_ages()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = gap_stopped_backup(namespace, 5);
+    answer_primary_probe(&owner, namespace).await;
+    let answered_at = owner.ticks();
+
+    let armed_at =
+        tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
+
+    assert!(
+        armed_at >= answered_at + PRIMARY_FLOW_ANSWER_TICKS,
+        "armed at tick {armed_at}, answered at tick {answered_at}"
+    );
+}
+
+#[compio::test]
+async fn given_an_open_repair_when_the_backup_answers_the_probe_of_its_primary_should_not_ask_again_until_the_answer_ages()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = gap_stopped_backup(namespace, 5);
+    let _: u64 = tick_until_prepares_requested(&owner, &sent, 64).await;
+    answer_primary_probe(&owner, namespace).await;
+    let answered_at = owner.ticks();
+
+    let asked_at =
+        tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
+
+    assert!(
+        asked_at >= answered_at + PRIMARY_FLOW_ANSWER_TICKS,
+        "asked again at tick {asked_at}, answered at tick {answered_at}"
+    );
+}
+
+/// A repair round ends while the backup still lacks ops, and the
+/// `RequestPrepares` that the round sends next.
+async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)> {
+    const NONCE: u128 = 0xf200;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = gap_stopped_backup(namespace, ROUND_TO_OP);
+    {
+        let partitions = owner.plane.partitions();
+        let partition = partitions
+            .get_mut_by_ns(&namespace)
+            .expect("the fixture registers the partition");
+        partition.set_repair(Some(RepairSession {
+            nonce: NONCE,
+            view: partition.consensus().view(),
+            from_op: 1,
+            commit_to_op: ROUND_TO_OP,
+            fetch_to_op: ROUND_TO_OP,
+            floor: None,
+            peer: ROUND_PEER,
+            idle_ticks: 0,
+            floor_pulled_from: 0,
+            requested_from: Some(1),
+        }));
+        for op in 1..=ROUND_CHUNK_LAST {
+            partition
+                .log
+                .journal()
+                .inner
+                .append(control_prepare(namespace, op).into_frozen())
+                .await
+                .expect("journal append");
+        }
+    }
+    if answer_probe {
+        answer_primary_probe(&owner, namespace).await;
+    }
+    let repair_done = Message::<RepairRangeReplyHeader>::new(size_of::<RepairRangeReplyHeader>())
+        .transmute_header(|_, header: &mut RepairRangeReplyHeader| {
+            header.command = Command::RepairDone;
+            header.size = u32::try_from(size_of::<RepairRangeReplyHeader>()).unwrap();
+            header.group = namespace.inner();
+            header.cluster = 1;
+            header.replica = ROUND_PEER;
+            header.nonce = NONCE;
+            header.op = ROUND_CHUNK_LAST;
+            header.seal();
+        });
+
+    owner.on_repair_range_reply(&repair_done).await;
+
+    drain_prepare_requests(&sent)
+}
+
+#[compio::test]
+async fn given_a_backup_that_answered_the_probe_of_its_primary_when_a_repair_round_ends_should_leave_the_next_chunk_to_the_primary()
+ {
+    assert_eq!(
+        Box::pin(requests_after_a_repair_round(false)).await,
+        vec![(ROUND_PEER, ROUND_CHUNK_LAST + 1, ROUND_TO_OP)]
+    );
+    assert_eq!(
+        Box::pin(requests_after_a_repair_round(true)).await,
+        Vec::new()
+    );
 }
 
 /// The incarnation fence runs before the heartbeat names a primary, so a

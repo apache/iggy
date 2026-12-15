@@ -30,7 +30,7 @@ Consensus runs on a **fixed 10ms tick**. Every duration below is converted to wh
 | `request_start_view_retransmit_interval` | `1s` | How often a recovering replica re-requests the current view's `StartView` |
 | `view_probe_attempts_max` | `5` | Unanswered `RequestStartView` probes a recovering replica tolerates before falling back to an election |
 | `repair_retry_interval` | `1s` | How long a stalled journal-repair stream waits before re-requesting its remaining window. A partition stream whose peer served frames and stays connected waits twice as long after each retry that brought nothing, up to 8 times this interval |
-| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms |
+| `repair_gap_debounce_interval` | `1s` | How long a committed-history gap waits before opening a repair session. Floored at 500ms. A partition backup whose prepares arrive in order and that the primary still probes neither opens nor retries a repair while its last answer to a probe is less than 3s old and its held prefix grew within 20s, because the primary replays the missing ops itself |
 | `repair_chunk_max` | `128` | Prepares a peer serves per repair round |
 
 Raise `heartbeat_timeout` on oversubscribed hosts where scheduling stalls fake primary death. Otherwise keep the defaults unless tests show a specific scheduling or network problem.

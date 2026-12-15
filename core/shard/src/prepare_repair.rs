@@ -1287,8 +1287,16 @@ where
                 })
                 .or_else(|| partition.next_proof_walk_pull())
                 .or_else(|| partition.next_floor_pull());
+            let flow_replays = self
+                .plane
+                .inner()
+                .1
+                .0
+                .primary_replays_missing_ops(IggyNamespace::from_raw(header.group), partition);
             let next = pull_from.and_then(|from_op| {
-                if !partition.repair_fetch_ready() {
+                // The stall retry pulls the window once the flow of the
+                // primary stops bringing it.
+                if !partition.repair_fetch_ready() || flow_replays {
                     partition.repair_mut()?.requested_from = None;
                     return None;
                 }
