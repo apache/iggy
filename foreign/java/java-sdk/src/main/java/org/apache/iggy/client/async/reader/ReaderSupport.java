@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -159,6 +160,13 @@ final class ReaderSupport {
             // The first read stores from the start offset on, so the close moves back before it.
             partition.baseline = partition.position.value();
         }
+    }
+
+    /** The position of each of {@code ready}, in its order. */
+    static Map<Long, PollingStrategy> targetsOf(List<Partition> ready) {
+        Map<Long, PollingStrategy> targets = new LinkedHashMap<>();
+        ready.forEach(partition -> targets.put(partition.id, partition.position));
+        return targets;
     }
 
     /** Polls {@code strategy} without a store. A {@code Last} poll asks for the count of the reader. */

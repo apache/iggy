@@ -22,6 +22,7 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
@@ -150,6 +151,57 @@ class PartitionReaderLastStoredOffsetTest {
         assertThat(transport.stores).containsExactly(new Store(1, 2));
         assertThat(transport.lookups).isEmpty();
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+    }
+
+    /**
+     * A seek to the next offset waited for the read that the close cancelled and wrote nothing, so the close looks up
+     * what that read stored.
+     */
+    @Test
+    void shouldReportTheStoreOfACancelledReadThatASeekWithoutAWriteWaitedForUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            leaveAStoringReadInFlight(transport, reader);
+            CompletableFuture<Void> sought = reader.seek(1L, PollingStrategy.next());
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            sought.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).isEmpty();
+            assertThat(transport.lookups).containsExactly(1L);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The store of the close back to 3 has an unknown outcome, and the server took it, so the read end 5 is gone. */
+    @Test
+    void shouldReportWhatTheServerHoldsAfterACloseStoreWithAnUnknownOutcomeUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false).groupedBy(partitions -> List.of(List.of(1L), List.of(2L)));
+        transport.starts.put(2L, 4L);
+        PartitionReader reader = standalone(transport, ON_READ, 1L, 2L);
+        try {
+            CompletableFuture<PolledMessages> polled = reader.next();
+            Read first = transport.nextRead();
+            Read second = transport.nextRead();
+            Read partitionOne = first.targets().containsKey(1L) ? first : second;
+            Read partitionTwo = partitionOne == first ? second : first;
+            partitionOne.answer(section(1, 0, 1));
+            polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            partitionTwo.answer(section(2, 4, 5));
+            await(() -> reader.lastStoredOffset(2L).isPresent());
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+
+            assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyOperationException.class);
+
+            assertThat(transport.offsets).containsEntry(2L, 3L);
+            assertThat(transport.lookups).containsExactly(2L);
+            assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(3));
+        } finally {
+            reader.closeAsync().exceptionally(error -> null).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
     }
 
     @Test

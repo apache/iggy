@@ -92,6 +92,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
 import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
 import static org.apache.iggy.client.async.reader.ReaderSupport.takeLookup;
+import static org.apache.iggy.client.async.reader.ReaderSupport.targetsOf;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -402,7 +403,8 @@ public final class PartitionReader implements AutoCloseable {
      * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a seek
      * or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of each
      * read, which the server stored with the read, so it can be ahead of the batches handed over. A read that the close
-     * cancels counts once the server answered the cancel, unless its partition left the assignment. A store by another
+     * cancels or whose reply was lost, and a write with an unknown outcome, count once a later read or lookup shows
+     * them. The close looks them up within its budget, unless the partition left the assignment. A store by another
      * member or session does not change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
@@ -425,8 +427,9 @@ public final class PartitionReader implements AutoCloseable {
      * so does the end of the close budget, 10 s after the close started. Their refusal then stands, and each write of
      * the close that was not sent yet still goes once. The close sends its writes one at a time, each bounded by the
      * request timeout of the client. So during an outage, a close can take about one request timeout for each partition
-     * with a pending store. The leave and the stop of the reader still run. A later call completes when the close ends,
-     * and its cancel does not end the close.
+     * with a pending store. Then, within the close budget, it looks up each offset that a read or write left unknown for
+     * {@link #lastStoredOffset}. The leave and the stop of the reader still run. A later call completes when the close
+     * ends, and its cancel does not end the close.
      *
      * @return a future that fails with the first failed store
      */
@@ -559,7 +562,9 @@ public final class PartitionReader implements AutoCloseable {
                         .thenComposeAsync(ignored -> seekThenRewind(reading), loop)
                 : flushThen();
         stores.handle((ignored, error) -> error)
-                .thenCompose(error -> transport.recordCancelledReads(reading).thenApply(ignored -> error))
+                .thenCompose(error -> transport
+                        .recordUnknownOutcomes(partitionIds, untilCloseBudget, closeDeadline)
+                        .thenApply(ignored -> error))
                 .thenCompose(storeError ->
                         leaveGroup(transport).thenApply(leaveError -> storeError == null ? leaveError : storeError))
                 .whenComplete((error, ignored) -> {
@@ -970,12 +975,6 @@ public final class PartitionReader implements AutoCloseable {
         }
         ready.sort(Comparator.comparingLong(partition -> partition.servedAt));
         return ready;
-    }
-
-    private static Map<Long, PollingStrategy> targetsOf(List<Partition> ready) {
-        Map<Long, PollingStrategy> targets = new LinkedHashMap<>();
-        ready.forEach(partition -> targets.put(partition.id, partition.position));
-        return targets;
     }
 
     private CompletableFuture<List<FetchedMessages>> read(
