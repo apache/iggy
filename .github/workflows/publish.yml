@@ -39,7 +39,7 @@ on:
         type: string
         required: true
       publish_crates:
-        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common)"
+        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common, rust-ipc)"
         type: string
         required: false
         default: ""
@@ -247,7 +247,7 @@ jobs:
 
             // Parse Rust crates
             ('${{ inputs.publish_crates }}').split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
-              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common'].includes(crate)) wants.push(crate);
+              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common','rust-ipc'].includes(crate)) wants.push(crate);
               else core.warning(`Unknown crate: ${crate}`);
             });
 
