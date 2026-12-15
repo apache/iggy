@@ -69,21 +69,40 @@ async fn given_each_partitioning_when_a_worker_asks_for_the_target_should_name_i
     };
 
     assert_eq!(
-        target(Partitioning::balanced()).await,
-        SendTarget::Picked(0)
+        target(Partitioning::balanced()).await.unwrap(),
+        SendTarget::Picked {
+            partition_id: 0,
+            partitions_count: 2
+        }
     );
     assert_eq!(
-        target(Partitioning::balanced()).await,
-        SendTarget::Picked(1)
+        target(Partitioning::balanced()).await.unwrap(),
+        SendTarget::Picked {
+            partition_id: 1,
+            partitions_count: 2
+        }
     );
     assert_eq!(
-        target(Partitioning::partition_id(1)).await,
+        target(Partitioning::partition_id(1)).await.unwrap(),
         SendTarget::Partition(1)
     );
-    let keyed = target(Partitioning::messages_key_str("order-42").unwrap()).await;
-    assert!(matches!(keyed, SendTarget::Partition(0 | 1)), "{keyed:?}");
+    let keyed = target(Partitioning::messages_key_str("order-42").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            keyed,
+            SendTarget::Keyed {
+                partition_id: 0 | 1,
+                partitions_count: 2
+            }
+        ),
+        "{keyed:?}"
+    );
     assert_eq!(
-        target(Partitioning::messages_key_str("order-42").unwrap()).await,
+        target(Partitioning::messages_key_str("order-42").unwrap())
+            .await
+            .unwrap(),
         keyed
     );
 }
@@ -146,7 +165,7 @@ async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_o
         .send_to_partition(producer.stream(), producer.topic(), messages, None, 1)
         .await;
 
-    assert_eq!(target, SendTarget::Partition(1));
+    assert_eq!(target.unwrap(), SendTarget::Partition(1));
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -177,8 +196,111 @@ async fn given_a_partitioner_and_an_encryptor_when_a_worker_asks_for_the_target_
         )
         .await;
 
-    assert_eq!(target, SendTarget::Unknown);
+    assert_eq!(target.unwrap(), SendTarget::Unknown);
     assert_eq!(partitioner.0.load(Ordering::SeqCst), 0);
+}
+
+/// Fails its first call and picks partition 0 after it.
+#[derive(Debug, Default)]
+struct FailingOncePartitioner(AtomicUsize);
+
+impl Partitioner for FailingOncePartitioner {
+    fn calculate_partition_id(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _messages: &[IggyMessage],
+    ) -> Result<u32, IggyError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(IggyError::InvalidCommand)
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_partitioner_that_fails_when_a_worker_targets_a_batch_should_report_it_without_another_call()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let partitioner = Arc::new(FailingOncePartitioner::default());
+    let (failures, failed) = flume::unbounded();
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioner(partitioner.clone())
+    .background(
+        BackgroundConfig::builder()
+            .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+            .build(),
+    )
+    .build();
+
+    producer.send(vec![message(b"new")]).await.unwrap();
+    producer.shutdown().await;
+
+    let failure = failed.try_recv().expect("the batch fails");
+    assert_eq!(*failure.cause, IggyError::InvalidCommand);
+    assert_eq!(failure.messages.len(), 1);
+    assert_eq!(failure.messages[0].payload, Bytes::from_static(b"new"));
+    assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
+#[tokio::test]
+async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_name_the_partition()
+{
+    let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+
+    let target = producer
+        .core
+        .target_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(Partitioning::partition_id(3))),
+        )
+        .await;
+
+    assert_eq!(target.unwrap(), SendTarget::Partition(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_should_look_up_the_topic_once()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..4).map(|_| Answer::Body(topic_body(2))),
+    );
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .batch_length(4)
+                .linger_time(IggyDuration::new_from_secs(60))
+                .build(),
+        )
+        .build();
+
+    for key in ["a", "b", "c", "d"] {
+        let partitioning = Partitioning::messages_key_str(key).unwrap();
+        producer
+            .send_with_partitioning(vec![message(b"new")], Some(Arc::new(partitioning)))
+            .await
+            .unwrap();
+    }
+    producer.shutdown().await;
+
+    assert_eq!(cluster.received(GET_TOPIC_CODE).len(), 1);
+    assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 4);
 }
 
 /// More refusals than one operation deadline retries.

@@ -36,6 +36,7 @@ use iggy_common::{
     SendMessagesConfirmationResponse, SendMessagesResponse, StreamDetails, TopicDetails,
     with_binary_lineage,
 };
+use send_targets::CountLookups;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
@@ -48,12 +49,14 @@ use tracing::{error, info, trace};
 #[cfg(test)]
 use mockall::automock;
 
+mod send_targets;
+
 /// The write path of a producer. The worker [`Shard`]s of a [`ProducerDispatcher`] send each
 /// batch through it, and [`ProducerCore`] implements it.
 ///
 /// A worker asks [`target_partition`](Self::target_partition) where a batch goes before it
-/// writes it. It writes the batches of one partition one at a time, in order, and the batches of
-/// different partitions independently, so a slow partition does not hold up the others. The
+/// writes it. It writes the batches of one partition of a topic one at a time, in order, and the
+/// batches of different partitions independently, so a slow partition does not hold up the others. The
 /// provided methods name no partition, and a backend that keeps them writes one batch at a time.
 ///
 /// [`Shard`]: crate::clients::producer_sharding::Shard
@@ -71,6 +74,12 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
 
     /// The partition that a send of `msgs` with `partitioning` goes to, if the backend can tell
     /// before the send. The default is [`SendTarget::Unknown`].
+    ///
+    /// # Errors
+    ///
+    /// An error fails the batch without a send. The worker reports an
+    /// [`IggyError::ProducerSendFailed`] to the error callback with the messages of the batch in
+    /// place of its `failed` ones.
     #[expect(
         unused_variables,
         reason = "the default names no partition, whatever the send"
@@ -81,8 +90,8 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
         topic: &Identifier,
         msgs: &[IggyMessage],
         partitioning: Option<Arc<Partitioning>>,
-    ) -> impl Future<Output = SendTarget> + Send {
-        async { SendTarget::Unknown }
+    ) -> impl Future<Output = Result<SendTarget, IggyError>> + Send {
+        async { Ok(SendTarget::Unknown) }
     }
 
     /// Sends `msgs` to `partition_id`, which [`target_partition`](Self::target_partition) named
@@ -123,10 +132,24 @@ pub enum SendTarget {
     Unknown,
     /// Every batch with this destination goes to this partition, so the worker keeps their order.
     Partition(u32),
-    /// The backend picked this partition for one batch of a destination without an order, such as
-    /// [`Partitioning::balanced()`]. Asked again, it can pick another, which the worker does when
-    /// this one still has a write in flight.
-    Picked(u32),
+    /// A messages key picked this partition out of `partitions_count`. A key can pick another
+    /// partition once the count changes, so a batch also waits for the keyed batches of its
+    /// stream and topic before it that saw another count.
+    Keyed {
+        /// The partition of the key.
+        partition_id: u32,
+        /// The partition count of the topic that the key was mapped with.
+        partitions_count: u32,
+    },
+    /// The backend picked this partition out of `partitions_count` for one batch of a destination
+    /// without an order, such as [`Partitioning::balanced()`]. The worker writes the batch to the
+    /// first partition from this one on that has no write in flight.
+    Picked {
+        /// The partition that the backend picked.
+        partition_id: u32,
+        /// The partition count of the topic, from which the worker takes another partition.
+        partitions_count: u32,
+    },
 }
 
 /// Reply for a send that produced no confirmation: nothing was sent, or the
@@ -147,7 +170,7 @@ impl MockProducerCoreBackend {
     pub(crate) fn sequential() -> Self {
         let mut mock = Self::new();
         mock.expect_target_partition()
-            .returning(|_, _, _, _| Box::pin(async { SendTarget::Unknown }));
+            .returning(|_, _, _, _| Box::pin(async { Ok(SendTarget::Unknown) }));
         mock.expect_end_write_retries().returning(|| ());
         mock
     }
@@ -176,6 +199,7 @@ pub struct ProducerCore {
     last_sent_at: Arc<AtomicU64>,
     uncertain_operations: Mutex<HashSet<u64>>,
     write_retries_ended: AtomicBool,
+    count_lookups: CountLookups,
     direct_config: Option<DirectConfig>,
     idempotence: Option<Idempotence>,
 }
@@ -289,32 +313,28 @@ impl ProducerCore {
         chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        match &self.idempotence {
+        if let Some(idempotence) = &self.idempotence {
             // Boxed, so the idempotent path does not grow the future of every send.
-            Some(idempotence) => {
-                Box::pin(self.try_send_idempotent(
-                    idempotence,
-                    stream,
-                    topic,
-                    partitioning,
-                    chunk,
-                    messages,
-                ))
-                .await
-            }
-            None => {
-                let mut partitioning =
-                    BinarySendPartitioning::new(partitioning).with_transforms(chunk.transforms);
-                if let Some(partition_id) = chunk.selected {
-                    partitioning = partitioning.with_selected(partition_id);
-                }
-                let result = self
-                    .try_send_messages(stream, topic, &mut partitioning, messages)
-                    .await;
-                chunk.transforms = partitioning.transforms();
-                result
-            }
+            return Box::pin(self.try_send_idempotent(
+                idempotence,
+                stream,
+                topic,
+                partitioning,
+                chunk,
+                messages,
+            ))
+            .await;
         }
+        let mut partitioning =
+            BinarySendPartitioning::new(partitioning).with_transforms(chunk.transforms);
+        if let Some(partition_id) = chunk.selected {
+            partitioning = partitioning.with_selected(partition_id);
+        }
+        let result = self
+            .try_send_messages(stream, topic, &mut partitioning, messages)
+            .await;
+        chunk.transforms = partitioning.transforms();
+        result
     }
 
     /// Sends one chunk with the producer section of its partition. See
@@ -642,28 +662,8 @@ impl ProducerCoreBackend for ProducerCore {
         topic: &Identifier,
         msgs: &[IggyMessage],
         partitioning: Option<Arc<Partitioning>>,
-    ) -> SendTarget {
-        if let Some(partitioner) = &self.partitioner {
-            // The partitioner sees the encrypted messages, which exist only once the send
-            // encrypts them, so its pick is left to the send.
-            if self.encryptor.is_some() {
-                return SendTarget::Unknown;
-            }
-            return partitioner
-                .calculate_partition_id(stream, topic, msgs)
-                .map_or(SendTarget::Unknown, SendTarget::Partition);
-        }
-        let partitioning = self.configured_partitioning(partitioning);
-        match self
-            .select_partition(stream, topic, &partitioning, false)
-            .await
-        {
-            Ok(partition_id) if partitioning.kind == PartitioningKind::Balanced => {
-                SendTarget::Picked(partition_id)
-            }
-            Ok(partition_id) => SendTarget::Partition(partition_id),
-            Err(_) => SendTarget::Unknown,
-        }
+    ) -> Result<SendTarget, IggyError> {
+        self.target(stream, topic, msgs, partitioning).await
     }
 
     async fn send_to_partition(
@@ -1289,6 +1289,7 @@ impl IggyProducer {
             last_sent_at: Arc::new(AtomicU64::new(0)),
             uncertain_operations: Mutex::default(),
             write_retries_ended: AtomicBool::new(false),
+            count_lookups: CountLookups::default(),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
                 SendMode::Background(_) => None,

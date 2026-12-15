@@ -196,10 +196,12 @@ impl ShardMessageWithPermit {
 /// destination, and writes them through [`ProducerCoreBackend::send_internal`].
 ///
 /// The task asks [`ProducerCoreBackend::target_partition`] for the partition of each merged
-/// batch. It writes one batch at a time per partition and different partitions concurrently, so
-/// a partition that answers late holds up only its own batches. The batches that wait for a
-/// partition are merged into one write of up to [`batch_size`](BackgroundConfig::batch_size)
-/// bytes when they share a destination. A batch without a known partition is written alone.
+/// batch, and goes on with its other sources while the backend looks it up. It writes one batch
+/// at a time per partition of a topic and different partitions concurrently, so a partition that
+/// answers late holds up only its own batches. The batches that wait for a partition are merged
+/// into one write of up to [`batch_size`](BackgroundConfig::batch_size) bytes when they share a
+/// destination. A batch without a known partition is written alone, and a batch whose lookup
+/// fails is reported to the error callback without a write.
 ///
 /// The dispatcher enqueues a batch by sending it on that channel, which returns once the batch is
 /// queued. Shards are created and owned by the dispatcher, so they are rarely handled directly.
@@ -216,7 +218,8 @@ impl ShardMessageWithPermit {
 ///   [`linger_time`](BackgroundConfig::linger_time) later, it flushes the buffer whether or not
 ///   either batching threshold was reached. An empty buffer arms nothing, so an idle shard does not
 ///   wake up.
-/// - **A finished write.** Starts the batches that waited for its partition.
+/// - **A finished target lookup or write.** Queues the batch whose partition is now known, or
+///   starts the batches that waited for the partition of the write.
 /// - **The stop broadcast** sent by the dispatcher on shutdown. Marks the shard closed
 ///   so later sends fail with [`IggyError::ProducerClosed`], drains what is still
 ///   queued, flushes once, waits for every write, then ends the loop. A send that races the
@@ -268,7 +271,7 @@ impl Shard {
 
             loop {
                 tokio::select! {
-                    maybe_msg = rx.recv_async(), if lanes.waiting() < QUEUE_CAPACITY => {
+                    maybe_msg = rx.recv_async(), if lanes.queued() < QUEUE_CAPACITY => {
                         if let Ok(msg) = maybe_msg {
                             if buffer.is_empty() {
                                 linger_deadline = tokio::time::Instant::now() + config.linger_time.get_duration();
@@ -293,7 +296,7 @@ impl Shard {
                                     exceed_batch_size,
                                 );
 
-                                lanes.route(Self::merge_batches(&mut buffer)).await;
+                                lanes.route(Self::merge_batches(&mut buffer));
                                 buffer_bytes = 0;
                             }
                         } else {
@@ -302,18 +305,18 @@ impl Shard {
                         }
                     }
                     () = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
-                        lanes.route(Self::merge_batches(&mut buffer)).await;
+                        lanes.route(Self::merge_batches(&mut buffer));
                         buffer_bytes = 0;
                     }
-                    Some(lane) = lanes.next_written(), if lanes.writing() => {
-                        lanes.written(lane).await;
+                    Some(event) = lanes.next_event(), if lanes.pending() => {
+                        lanes.handle(event).await;
                     }
                     _ = stop_rx.recv() => {
                         closed_clone.store(true, Ordering::Release);
                         while let Ok(msg) = rx.try_recv() {
                             buffer.push(msg);
                         }
-                        lanes.route(Self::merge_batches(&mut buffer)).await;
+                        lanes.route(Self::merge_batches(&mut buffer));
                         lanes.finish().await;
                         break;
                     }

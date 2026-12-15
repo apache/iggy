@@ -120,8 +120,8 @@ pub use traits::user_client::UserClient;
 pub use traits::validatable::Validatable;
 #[doc(hidden)]
 pub use traits::{
-    BinarySendPartitioning, SendTransforms, fetch_binary_messages, select_send_partition,
-    send_binary_messages,
+    BinarySendPartitioning, SendTransforms, fetch_binary_messages, select_counted_partition,
+    select_send_partition, send_binary_messages, send_partition_count,
 };
 pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};

@@ -139,7 +139,8 @@ pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
 
 /// The topic's partition count for client-side produce partitioning: the
 /// count of a usable cached route, else a fresh one.
-async fn topic_partition_count<B: BinaryClient>(
+#[doc(hidden)]
+pub async fn send_partition_count<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -280,8 +281,8 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     if partitioning.original.kind == PartitioningKind::PartitionId {
                         Cow::Borrowed(partitioning.original)
                     } else {
-                        let count = topic_partition_count(client, stream_id, topic_id).await?;
-                        Cow::Owned(Partitioning::partition_id(select_partition(
+                        let count = send_partition_count(client, stream_id, topic_id).await?;
+                        Cow::Owned(Partitioning::partition_id(select_counted_partition(
                             client,
                             stream_id,
                             topic_id,
@@ -318,14 +319,15 @@ pub async fn send_binary_messages<B: BinaryClient>(
                         partitioning.refreshed = true;
                         let count =
                             fresh_topic_partition_count(client, stream_id, topic_id).await?;
-                        partitioning.selected =
-                            Some(Cow::Owned(Partitioning::partition_id(select_partition(
+                        partitioning.selected = Some(Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
                                 client,
                                 stream_id,
                                 topic_id,
                                 partitioning.original,
                                 count,
-                            )?)));
+                            )?,
+                        )));
                     }
                     result => {
                         return result.map(|response| committed_send_confirmations(&response));
@@ -359,12 +361,15 @@ pub async fn select_send_partition<B: BinaryClient>(
     let count = if fresh {
         fresh_topic_partition_count(client, stream_id, topic_id).await?
     } else {
-        topic_partition_count(client, stream_id, topic_id).await?
+        send_partition_count(client, stream_id, topic_id).await?
     };
-    select_partition(client, stream_id, topic_id, partitioning, count)
+    select_counted_partition(client, stream_id, topic_id, partitioning, count)
 }
 
-fn select_partition<B: BinaryClient>(
+/// The partition of `count` that a send with a balanced or keyed `partitioning` goes to. A
+/// balanced pick moves the topic's cursor on.
+#[doc(hidden)]
+pub fn select_counted_partition<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,

@@ -29,7 +29,7 @@ mod users;
 
 pub use messages::{
     BinarySendPartitioning, SendTransforms, decode_send_confirmations, fetch_binary_messages,
-    select_send_partition, send_binary_messages,
+    select_counted_partition, select_send_partition, send_binary_messages, send_partition_count,
 };
 pub use messages::{group_cache_key, sync_group_assignment};
 

@@ -37,7 +37,7 @@ pub mod validatable;
 
 pub use binary_impls::{
     BinarySendPartitioning, SendTransforms, decode_send_confirmations, fetch_binary_messages,
-    select_send_partition, send_binary_messages,
+    select_counted_partition, select_send_partition, send_binary_messages, send_partition_count,
 };
 pub use binary_impls::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use binary_impls::{group_cache_key, sync_group_assignment};
