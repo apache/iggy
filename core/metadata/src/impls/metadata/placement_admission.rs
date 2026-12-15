@@ -93,13 +93,16 @@ where
     }
 
     /// Initial placement uses readiness only within the metadata view that observed it.
-    /// `followers` contains only reachable nodes outside the primary target set.
-    /// An empty slice and zero mask clear the evidence on loss of authority.
-    pub fn observe_replica_readiness(&self, eligible: &[bool], followers: u32) {
+    /// A full receiver can follow. An unconfirmed peer ranks below ready
+    /// followers but ahead of an unreachable peer when the factor demands it.
+    pub fn observe_replica_readiness(&self, eligible: &[bool], followers: u32, unconfirmed: u32) {
         if let Some(consensus) = self.consensus.as_ref() {
-            self.placement
-                .borrow_mut()
-                .observe_replicas(consensus.view(), eligible, followers);
+            self.placement.borrow_mut().observe_replicas(
+                consensus.view(),
+                eligible,
+                followers,
+                unconfirmed,
+            );
         }
     }
 

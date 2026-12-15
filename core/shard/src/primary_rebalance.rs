@@ -45,8 +45,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader,
-    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState,
+    PrepareHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -344,6 +344,8 @@ pub struct PrimaryRebalance {
     replication: PartitionReplication,
     /// The nodes the directory last narrowed in-sync reports to.
     live_nodes: u32,
+    /// The local voter can still follow while its receive slots are full.
+    local_follower: bool,
     replication_pass: PartitionReplicationPass,
     /// When this node started coordinating `view`.
     view_since: Instant,
@@ -952,6 +954,7 @@ impl Default for PrimaryRebalance {
             readiness_known: false,
             replication: PartitionReplication::default(),
             live_nodes: u32::MAX,
+            local_follower: false,
             replication_pass: PartitionReplicationPass::default(),
             view_since: Instant::now(),
             next_quorum_scan: Instant::now(),
@@ -1216,7 +1219,7 @@ where
             if self.id == 0 {
                 self.credit_held_probe(consensus);
             }
-            metadata.observe_replica_readiness(&[], 0);
+            metadata.observe_replica_readiness(&[], 0, 0);
             metadata.observe_tiered_storage_readiness(false);
             if self.id == 0 {
                 metadata
@@ -1323,13 +1326,26 @@ where
             state.stable_tick = self.ticks();
             state.keep_granted_moves();
         }
-        if changed || readiness_known != state.readiness_known || live_nodes != state.live_nodes {
+        let local_follower =
+            self.may_lead_partitions() && !state.eligible[usize::from(consensus.node_id())];
+        if changed
+            || readiness_known != state.readiness_known
+            || live_nodes != state.live_nodes
+            || local_follower != state.local_follower
+        {
             state.readiness_known = readiness_known;
+            state.local_follower = local_follower;
             if readiness_known {
-                let followers = live_nodes & !node_mask(&state.eligible);
-                metadata.observe_replica_readiness(&state.eligible, followers);
+                // Only this node knows that capacity was the sole reason
+                // for declining. A remote reply carries one readiness bit.
+                let local = 1_u32
+                    .checked_shl(u32::from(consensus.node_id()))
+                    .unwrap_or(0);
+                let followers = if local_follower { local } else { 0 };
+                let unconfirmed = live_nodes & !node_mask(&state.eligible) & !local;
+                metadata.observe_replica_readiness(&state.eligible, followers, unconfirmed);
             } else {
-                metadata.observe_replica_readiness(&[], 0);
+                metadata.observe_replica_readiness(&[], 0, 0);
             }
         }
         // Published every tick because this node's own flag can change
@@ -1700,7 +1716,9 @@ where
                 .iter()
                 .any(|&node| !state.eligible[usize::from(node)])
             && (self.ticks().saturating_sub(state.stable_tick)
-                < consensus.heartbeat_schedule().idle_timeout_ticks
+                < consensus
+                    .heartbeat_schedule()
+                    .backup_wait_ticks(HeartbeatState::Idle)
                 || self.plane.partitions().primary_changes_in_flight() > 0
                 || self
                     .senders

@@ -119,6 +119,27 @@ fn given_another_shard_with_votes_pending_when_the_heartbeat_wait_ends_should_bo
 }
 
 #[test]
+fn given_a_longer_busy_timeout_when_a_peer_is_lost_should_wait_for_the_backup_deadline() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut schedule = consensus.heartbeat_schedule();
+    schedule.busy_timeout_ticks = schedule.idle_timeout_ticks + 1;
+    consensus.set_heartbeat_schedule(schedule);
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    state.stable_tick = shard.ticks();
+    for _ in 0..schedule.idle_timeout_ticks {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    assert!(shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+    shard.plane.partitions().tick_clock().advance();
+    assert!(!shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+}
+
+#[test]
 fn given_a_lost_peer_when_planning_voluntary_moves_should_wait_for_failover_but_bound_the_wait() {
     let (shard, _inbox) = coordinator_with_primaries_on_source(12);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();

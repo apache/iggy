@@ -57,9 +57,10 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
-    /// Reachable nodes that declined new primaries. They can still hold a
-    /// follower or answer a probe to give up a healthy primary.
+    /// Nodes known to have declined a primary only for lack of receive slots.
     followers: u32,
+    /// A remote refusal can also mean shutdown or incomplete recovery.
+    unconfirmed: u32,
     /// A readiness coordinator has reported. A metadata plane without one has
     /// no evidence to wait for and counts every node as ready.
     readiness_reported: bool,
@@ -211,10 +212,17 @@ impl PlacementState {
         )
     }
 
-    pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool], followers: u32) {
+    pub(super) fn observe_replicas(
+        &mut self,
+        view: u32,
+        eligible: &[bool],
+        followers: u32,
+        unconfirmed: u32,
+    ) {
         self.readiness_reported = true;
         self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
         self.followers = followers;
+        self.unconfirmed = unconfirmed;
         self.last_scan = None;
     }
 
@@ -295,7 +303,7 @@ impl PlacementState {
     ) -> Option<PartitionPrimaryTransfer> {
         let replica_count = usize::from(replicas);
         let available = eligible.iter().filter(|&&available| available).count()
-            + self.followers.count_ones() as usize;
+            + usize::from(self.followers | self.unconfirmed != 0);
         if available < 2 || available <= replica_count / 2 {
             return None;
         }
@@ -409,9 +417,8 @@ impl PlacementState {
             counts.record(None, u32::from(primary));
             return Ok((Vec::new(), u32::from(primary)));
         };
-        // A copy in a rack the partition already uses does not survive that
-        // rack's loss, so each follower goes to an unused rack while one holds
-        // a reachable node.
+        // Prefer a healthy follower over a peer that may be leaving, then
+        // spread copies across racks within each readiness class.
         let rack = |node: u8| racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
@@ -426,8 +433,18 @@ impl PlacementState {
                     let (primaries, replicas) = load(node);
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
                     let can_lead = ready(node);
-                    let offline = !can_lead && self.followers & node_mask(&[node]) == 0;
-                    (offline, shares_rack, !can_lead, replicas, primaries, node)
+                    let bit = node_mask(&[node]);
+                    let unconfirmed = !can_lead && self.followers & bit == 0;
+                    let offline = unconfirmed && self.unconfirmed & bit == 0;
+                    (
+                        offline,
+                        unconfirmed,
+                        shares_rack,
+                        !can_lead,
+                        replicas,
+                        primaries,
+                        node,
+                    )
                 })
                 .ok_or(IggyError::TransientNotAccepted)?;
             let _: u8 = candidates.swap_remove(index);
@@ -618,19 +635,14 @@ impl PlacementState {
             self.classes = Some((nodes, self.observed_classes(nodes)));
         }
         let (_, classes) = self.classes.as_ref()?;
-        let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
-        let live = |node: u8| ready(node) || self.followers & node_mask(&[node]) != 0;
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
         let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
-                if !live(source) {
-                    return None;
-                }
-                let voters = members.nodes().iter().filter(|node| live(**node)).count();
-                if voters < quorum_view_change(members.len()) {
+                if !self.can_hand_off(source, &members, eligible) {
                     return None;
                 }
                 let target = members
@@ -683,6 +695,22 @@ impl PlacementState {
                 };
                 lowest(after_cursor).or_else(|| lowest((Bound::Unbounded, Bound::Unbounded)))
             })
+    }
+
+    /// Only the source gets a separate probe proving it can hand off this
+    /// partition before the coordinator issues a grant.
+    fn can_hand_off(&self, source: u8, members: &ReplicaSet, eligible: &[bool]) -> bool {
+        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
+        let reachable = (self.followers | self.unconfirmed) & node_mask(&[source]) != 0;
+        if !ready(source) && !reachable {
+            return false;
+        }
+        let voters = members
+            .nodes()
+            .iter()
+            .filter(|&&node| node == source || ready(node))
+            .count();
+        voters >= quorum_view_change(members.len())
     }
 
     /// Finds the hidden topics and counts the visible primaries again, unless
