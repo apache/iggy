@@ -226,13 +226,10 @@ async fn given_a_voter_missing_its_data_when_slots_fill_should_retry_without_ano
     );
 }
 
-#[compio::test]
-async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
- {
-    let bus = Rc::new(IggyMessageBus::new(0));
-    let (owner, _sender) = test_owner(&bus, None);
-    owner.set_repair_retry_ticks(1);
-    let namespace = IggyNamespace::new(0, 0, 3);
+fn learner_copy(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
     let members = ReplicaSet::all(3);
     let learner = Learner {
         node: 4,
@@ -244,20 +241,27 @@ async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due
         GroupConfiguration::derived(members),
         LearnerSet::new(&members, &[learner]).unwrap(),
         namespace.inner(),
-        Rc::clone(&bus),
+        Rc::clone(bus),
         LocalPipeline::new(),
         ConsensusClock::system(),
     )
     .unwrap();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(SEGMENT_BYTES),
+    )
+}
+
+#[compio::test]
+async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due_should_request_the_transfer_again()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 3);
     let partitions = owner.plane.partitions();
-    partitions.insert(
-        namespace,
-        IggyPartition::with_in_memory_storage(
-            Arc::new(PartitionStats::default()),
-            consensus,
-            IggyByteSize::from(SEGMENT_BYTES),
-        ),
-    );
+    partitions.insert(namespace, learner_copy(&bus, namespace));
     let partition = partitions.get_mut_by_ns(&namespace).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().to_str().unwrap();
@@ -282,10 +286,12 @@ async fn given_a_learner_awaiting_a_target_after_a_refusal_when_its_retry_is_due
             .is_none()
     );
 
-    assert_eq!(
-        stall_rounds(&owner, namespace, 2).await,
-        [(None, None), (None, Some(0))]
-    );
+    assert_eq!(stall_rounds(&owner, namespace, 1).await, [(None, None)]);
+    assert_eq!(partitions.transfers_inflight(), 0);
+    assert!(partitions.recovery_at_capacity(1));
+    assert!(!partitions.recovery_at_capacity(2));
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
+    assert_eq!(stall_rounds(&owner, namespace, 1).await, [(None, Some(0))]);
     assert_ne!(
         partitions
             .get_by_ns(&namespace)
@@ -973,6 +979,36 @@ async fn given_more_timed_out_backups_than_the_tick_limit_when_sweeping_should_c
         rounds, expected,
         "(votes cast, votes held) of each sweep that cast a vote"
     );
+}
+
+#[compio::test]
+async fn given_expired_learners_when_sweeping_should_leave_the_vote_budget_for_a_later_voter() {
+    const HEARTBEAT_TICKS: u64 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    for id in 0..PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX {
+        let namespace = IggyNamespace::new(0, 0, id);
+        let learner = learner_copy(&bus, namespace);
+        learner
+            .consensus()
+            .set_normal_heartbeat_ticks(HEARTBEAT_TICKS);
+        learner.consensus().init();
+        partitions.insert(namespace, learner);
+    }
+    let voter = IggyNamespace::new(0, 0, PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX);
+    partitions.insert(voter, quiet_backup(&bus, voter, HEARTBEAT_TICKS));
+    for _ in 0..HEARTBEAT_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    assert!(
+        partitions
+            .peek_by_ns(&voter)
+            .unwrap()
+            .consensus()
+            .votes_to_leave_view()
+    );
+    assert_eq!(owner.metrics().partition_view_changes_value().1, 0);
 }
 
 /// A view change counts against the limit however it started. At the limit

@@ -341,6 +341,8 @@ pub const RELIEF_WAIT_TICKS: u64 = 2 * consensus::TimeoutManager::VIEW_CHANGE_ST
 pub struct GaugeShare {
     /// Storage recovery stays visible while waiting for a source.
     pub storage_recovering: usize,
+    /// Placement also counts missing copies, including learners between retries.
+    pub recovery_backlog: usize,
     /// Bytes of the partition's WAL on disk, 0 without a WAL writer.
     pub wal_disk_bytes: u64,
     /// Bytes that the partition's WAL retains, 0 without a WAL writer.
@@ -367,6 +369,7 @@ impl GaugeShare {
         Self {
             storage_recovering: self.storage_recovering - old.storage_recovering
                 + new.storage_recovering,
+            recovery_backlog: self.recovery_backlog - old.recovery_backlog + new.recovery_backlog,
             stored_segments_missing: self.stored_segments_missing - old.stored_segments_missing
                 + new.stored_segments_missing,
             stored_segments_diverged: self.stored_segments_diverged - old.stored_segments_diverged

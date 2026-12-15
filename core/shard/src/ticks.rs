@@ -132,7 +132,7 @@ where
             self.metrics.set_wal_reload_budget(bytes_max);
         }
         let levels = partitions.gauge_sums();
-        partitions.set_recovering_partitions(levels.storage_recovering);
+        partitions.set_recovering_partitions(levels.recovery_backlog);
         self.metrics
             .set_partitions_storage_recovering(levels.storage_recovering);
         self.metrics.set_partition_levels(&levels);
