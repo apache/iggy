@@ -382,6 +382,60 @@ async fn given_a_send_waiting_for_the_space_of_a_refused_write_when_retries_end_
         .expect("the shutdown ends within one deadline");
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_client_that_encrypts_when_a_worker_picks_the_partition_and_resends_should_encrypt_once()
+ {
+    const PAYLOAD: &[u8] = b"plaintext of the record";
+    for idempotent in [false, true] {
+        let (cluster, _plain) = connected_producer().await;
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+        ));
+        let encrypting = IggyClient::create(
+            ClientWrapper::Tcp(TcpClient::from_links(connected(&cluster, 1).await)),
+            None,
+            Some(encryptor),
+        );
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            (0..4).map(|_| Answer::Body(topic_body(1))),
+        );
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                Answer::Refuse(IggyError::TransientNotAccepted),
+                confirmation(0),
+            ],
+        );
+        let mut builder = background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+            .partitioning(Partitioning::balanced());
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+
+        producer.send(vec![message(PAYLOAD)]).await.unwrap();
+        producer.shutdown().await;
+
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(sends.len(), 2, "idempotent={idempotent}");
+        assert!(
+            !sends[0]
+                .body
+                .windows(PAYLOAD.len())
+                .any(|window| window == PAYLOAD),
+            "idempotent={idempotent}"
+        );
+        assert_eq!(
+            sends[0].body.len(),
+            sends[1].body.len(),
+            "idempotent={idempotent}"
+        );
+    }
+}
+
 fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
 }

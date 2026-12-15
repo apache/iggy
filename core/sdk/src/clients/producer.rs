@@ -27,7 +27,7 @@ use crate::links::{RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, backoff};
 use bytes::Bytes;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    BatchProducer, BinarySendPartitioning, Client, MessageClient, StreamClient,
+    BinarySendPartitioning, Client, MessageClient, SendTransforms, StreamClient,
     StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
 use iggy_common::{
@@ -279,14 +279,14 @@ impl ProducerCore {
         .await
     }
 
-    /// Sends one chunk, in the idempotent mode when the producer has it, to the `selected`
-    /// partition when a background worker picked one.
+    /// Sends one chunk, in the idempotent mode when the producer has it, to the partition that
+    /// `chunk` names when a background worker picked one.
     async fn send_chunk(
         &self,
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Arc<Partitioning>,
-        selected: Option<u32>,
+        chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         match &self.idempotence {
@@ -297,14 +297,22 @@ impl ProducerCore {
                     stream,
                     topic,
                     partitioning,
-                    selected,
+                    chunk,
                     messages,
                 ))
                 .await
             }
             None => {
-                self.try_send_messages(stream, topic, partitioning, selected, None, messages)
-                    .await
+                let mut partitioning =
+                    BinarySendPartitioning::new(partitioning).with_transforms(chunk.transforms);
+                if let Some(partition_id) = chunk.selected {
+                    partitioning = partitioning.with_selected(partition_id);
+                }
+                let result = self
+                    .try_send_messages(stream, topic, &mut partitioning, messages)
+                    .await;
+                chunk.transforms = partitioning.transforms();
+                result
             }
         }
     }
@@ -317,11 +325,10 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Partitioning,
-        selected: Option<u32>,
+        chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
-        let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
-        let mut partition_id = match selected {
+        let mut partition_id = match chunk.selected {
             Some(partition_id) => partition_id,
             None => {
                 self.select_partition(stream, topic, partitioning, false)
@@ -331,7 +338,14 @@ impl ProducerCore {
         let mut refreshed = partitioning.kind == PartitioningKind::PartitionId;
         loop {
             match self
-                .send_idempotent_to(idempotence, stream, topic, partition_id, count, messages)
+                .send_idempotent_to(
+                    idempotence,
+                    stream,
+                    topic,
+                    partition_id,
+                    &mut chunk.transforms,
+                    messages,
+                )
                 .await
             {
                 // As for a plain send, only a missing partition permits one
@@ -359,9 +373,10 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partition_id: u32,
-        count: u32,
+        transforms: &mut SendTransforms,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
+        let count = u32::try_from(messages.len()).map_err(|_| IggyError::InvalidMessagesCount)?;
         let explicit = Partitioning::partition_id(partition_id);
         let topic_producer = idempotence.topic_producer(stream, topic);
         let lock = topic_producer.sequence(partition_id);
@@ -375,17 +390,14 @@ impl ProducerCore {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match self
-                .try_send_messages(
-                    stream,
-                    topic,
-                    &explicit,
-                    None,
-                    Some(chunk.producer()),
-                    messages,
-                )
-                .await
-            {
+            let mut partitioning = BinarySendPartitioning::new(&explicit)
+                .with_producer(chunk.producer())
+                .with_transforms(*transforms);
+            let sent = self
+                .try_send_messages(stream, topic, &mut partitioning, messages)
+                .await;
+            *transforms = partitioning.transforms();
+            match sent {
                 Ok(response) => {
                     chunk.written(count);
                     return Ok(response);
@@ -467,9 +479,7 @@ impl ProducerCore {
         &self,
         stream: &Identifier,
         topic: &Identifier,
-        partitioning: &Partitioning,
-        selected: Option<u32>,
-        producer: Option<BatchProducer>,
+        partitioning: &mut BinarySendPartitioning<'_>,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         super::with_client!(self, client => {
@@ -477,15 +487,8 @@ impl ProducerCore {
             timeout_at(deadline, self.prune_uncertain_operations(&client))
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
-            let mut partitioning = BinarySendPartitioning::new(partitioning);
-            if let Some(partition_id) = selected {
-                partitioning = partitioning.with_selected(partition_id);
-            }
-            if let Some(producer) = producer {
-                partitioning = partitioning.with_producer(producer);
-            }
             let mut result = client
-                .send_messages_with_partitioning(stream, topic, &mut partitioning, messages)
+                .send_messages_with_partitioning(stream, topic, partitioning, messages)
                 .await;
             let blocker = match &result {
                 Err(IggyError::LaneBlocked(op)) if self.uncertain_operations().contains(op) => {
@@ -503,7 +506,7 @@ impl ProducerCore {
                 // This call's chunk has not been sent. The earlier chunk is
                 // resolved separately and is never submitted as a fresh request.
                 result = client
-                    .send_messages_with_partitioning(stream, topic, &mut partitioning, messages)
+                    .send_messages_with_partitioning(stream, topic, partitioning, messages)
                     .await;
             }
             if let Err(IggyError::OperationUncertain(op)) = &result {
@@ -731,7 +734,14 @@ impl ProducerCore {
                     let end = (index + max).min(msgs.len());
                     let chunk = &mut msgs[index..end];
 
-                    match self.send_chunk(stream, topic, &part, selected, chunk).await {
+                    let mut attempts = ChunkAttempts {
+                        selected,
+                        ..ChunkAttempts::default()
+                    };
+                    match self
+                        .send_chunk(stream, topic, &part, &mut attempts, chunk)
+                        .await
+                    {
                         Ok(response) => confirmations.extend(response.confirmations),
                         Err(err) => {
                             let failed_tail = msgs.split_off(index);
@@ -749,8 +759,12 @@ impl ProducerCore {
                 }
                 Ok(SendMessagesResponse { confirmations })
             } else {
+                let mut attempts = ChunkAttempts {
+                    selected,
+                    ..ChunkAttempts::default()
+                };
                 let response = self
-                    .send_until_settled(stream, topic, &part, selected, &mut msgs)
+                    .send_until_settled(stream, topic, &part, &mut attempts, &mut msgs)
                     .await
                     .map_err(|err| {
                         let sent = msgs.len();
@@ -773,13 +787,13 @@ impl ProducerCore {
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Arc<Partitioning>,
-        selected: Option<u32>,
+        chunk: &mut ChunkAttempts,
         messages: &mut [IggyMessage],
     ) -> Result<SendMessagesResponse, IggyError> {
         let mut retry = 0_u32;
         loop {
             let error = match self
-                .send_chunk(stream, topic, partitioning, selected, messages)
+                .send_chunk(stream, topic, partitioning, chunk, messages)
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -836,6 +850,15 @@ impl ProducerCore {
             retry = retry.saturating_add(1);
         }
     }
+}
+
+/// What the attempts to send one chunk carry from one to the next.
+#[derive(Debug, Default)]
+struct ChunkAttempts {
+    /// The partition that a background worker picked for the chunk.
+    selected: Option<u32>,
+    /// What the client layers did to the messages in an earlier attempt.
+    transforms: SendTransforms,
 }
 
 /// The pause before retry `retry` of a background write, as a request pauses between its
@@ -1499,6 +1522,7 @@ impl IggyProducer {
 mod tests {
     use super::{IggyProducer, ProducerCoreBackend, SendTarget};
     use crate::client_wrappers::client_wrapper::ClientWrapper;
+    use crate::clients::client::IggyClient;
     use crate::clients::producer_builder::IggyProducerBuilder;
     use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
     use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};

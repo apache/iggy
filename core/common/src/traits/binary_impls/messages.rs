@@ -173,7 +173,17 @@ pub struct BinarySendPartitioning<'a> {
     selected: Option<Cow<'a, Partitioning>>,
     refreshed: bool,
     producer: Option<BatchProducer>,
+    transforms: SendTransforms,
+    /// The client layers that the send is inside of now.
+    layer: u8,
 }
+
+/// How many client layers, from the outermost, transformed the messages of a
+/// chunk. A resend of the chunk carries it, so that each layer transforms the
+/// messages once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendTransforms(u8);
 
 impl<'a> BinarySendPartitioning<'a> {
     #[must_use]
@@ -183,7 +193,38 @@ impl<'a> BinarySendPartitioning<'a> {
             selected: None,
             refreshed: false,
             producer: None,
+            transforms: SendTransforms(0),
+            layer: 0,
         }
+    }
+
+    /// A send of messages that an earlier send of the chunk left with `transforms`.
+    #[must_use]
+    pub const fn with_transforms(mut self, transforms: SendTransforms) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    #[must_use]
+    pub const fn transforms(&self) -> SendTransforms {
+        self.transforms
+    }
+
+    /// Enters the next client layer of the send. Returns whether the messages
+    /// still owe that layer its transform.
+    pub const fn enter_layer(&mut self) -> bool {
+        let owed = self.layer >= self.transforms.0;
+        self.layer = self.layer.saturating_add(1);
+        owed
+    }
+
+    /// Records that the layer entered last transformed the messages.
+    pub fn transformed_layer(&mut self) {
+        self.transforms.0 = self.transforms.0.max(self.layer);
+    }
+
+    pub const fn leave_layer(&mut self) {
+        self.layer = self.layer.saturating_sub(1);
     }
 
     /// The producer counts its sequence per partition, so `original` must
