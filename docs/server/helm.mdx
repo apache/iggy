@@ -3,14 +3,29 @@ title: Helm Charts
 description: "Install Iggy on Kubernetes, add and remove replicas from a running cluster, and scale the Kafka gateway."
 ---
 
-The [Iggy repository](https://github.com/apache/iggy/tree/master/helm/charts) contains two Helm charts. Run the examples from the repository root.
+## Choose a chart
+
+The Apache Iggy Helm repository contains three charts. Each link opens the chart on Artifact Hub.
 
 | Chart | What one release runs | How to scale |
 | --- | --- | --- |
-| `helm/charts/iggy` | One server Deployment by default, or a [fixed StatefulSet](#install-a-fixed-statefulset) for a new cluster. The Web UI is optional. | Choose one Deployment release per member to [add](#scale-out) or [evacuate](#scale-in) replicas. |
-| `helm/charts/iggy-kafka-gateway` | A set of Kafka brokers in front of Iggy | Change the gateway's [`replicaCount`](#kafka-gateway). |
+| [iggy](https://artifacthub.io/packages/helm/apache-iggy/iggy) | One server Deployment by default, or a [fixed StatefulSet](#install-a-fixed-statefulset) for a new cluster. The Web UI is optional. | Choose one Deployment release per member to [add](#scale-out) or [evacuate](#scale-in) replicas. |
+| [iggy-kafka-gateway](https://artifacthub.io/packages/helm/apache-iggy/iggy-kafka-gateway) | Kafka brokers in front of Iggy | Change the gateway's [`replicaCount`](#kafka-gateway). |
+| [iggy-connectors](https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors) | A [connectors runtime](/docs/connectors/helm) with source and sink plugins | Keep one runtime per checkpoint directory. |
 
-Use Helm 3.2 or newer and `kubectl`. Server Pods need Kubernetes 1.19 or newer and [Linux nodes that support Iggy's use of io_uring](/docs/server/introduction#system-requirements). The chart requests `IPC_LOCK` and an unconfined seccomp profile by default. Check that the namespace permits these settings. The cluster example also needs a default storage class that can provision persistent volumes.
+Add the repository once.
+
+```bash
+helm repo add apache-iggy https://downloads.apache.org/iggy/helm-chart
+```
+
+Run `helm repo update` to refresh the local index. Use `helm search repo apache-iggy --versions` to list releases. Each chart follows the version of its component. Choose compatible versions of the server, gateway and connectors.
+
+Helm selects the newest stable chart in the local index by default. To pin a release, add `--version X.Y.Z` to the install, upgrade or pull command. Replace `X.Y.Z` with the chart version from the list. The chart version selects the package. Its default image tags select the binaries that Kubernetes runs.
+
+Use Helm 3.2 or newer and `kubectl`. The server chart can render legacy Ingress resources for Kubernetes 1.18. The default Deployment uses the [Pod seccomp profile](https://kubernetes.io/docs/tutorials/security/seccomp/) from Kubernetes 1.19. A fixed StatefulSet requires Kubernetes 1.32 or newer.
+
+Use [Linux nodes that support Iggy's use of io_uring](/docs/server/introduction#system-requirements). Make sure that the namespace permits `IPC_LOCK` and an unconfined seccomp profile. The cluster example also needs a default storage class that can provision persistent volumes.
 
 Every connected **upgrade**, including a Deployment or UI-only upgrade, requires permission to list StatefulSets in the release namespace. Helm uses the release identity to detect a renamed or disabled server. For a StatefulSet install, grant `get` on Deployments and `list` on persistent volume claims. Running StatefulSet upgrades also list claims.
 
@@ -19,7 +34,7 @@ Every connected **upgrade**, including a Deployment or UI-only upgrade, requires
 For a disposable development instance, install the chart with its defaults.
 
 ```bash
-helm install iggy ./helm/charts/iggy --wait
+helm install iggy apache-iggy/iggy --wait
 kubectl port-forward service/iggy 3000:3000
 ```
 
@@ -34,7 +49,69 @@ In another terminal, run `curl http://localhost:3000/ping`. The default credenti
 | `ui.enabled` | Run the Web UI as a separate Deployment and Service on port 3050. Enabled by default. |
 | `server.serviceMonitor.enabled` | Enable [Prometheus scraping](/docs/server/monitoring). Set `server.serviceMonitor.authorization.credentials.name` to the bearer token Secret and `server.serviceMonitor.authorization.credentials.key` to its token key. |
 
-Use `helm show values ./helm/charts/iggy` for the full list of settings, including Ingress and ServiceAccount options. Pass your overrides with `helm install iggy ./helm/charts/iggy -f my-values.yaml`.
+Run `helm show values apache-iggy/iggy` to list the available values. To supply your own values, add `-f my-values.yaml` to the install command.
+
+Before upgrading, read the [upgrade guide](/docs/server/upgrading). Review your complete values file. An explicit `server.image.tag` takes precedence over the new chart's default. For a standalone server, replace `X.Y.Z` with the target chart version.
+
+```bash
+helm upgrade iggy apache-iggy/iggy --version X.Y.Z -f my-values.yaml --wait
+```
+
+## Get the server examples
+
+Download the chart and its example files into an empty working directory. Run the following examples from that directory. Use a fresh release for each example.
+
+```bash
+helm pull apache-iggy/iggy --untar --untardir helm/charts
+```
+
+## Tune a server for low latency
+
+The `helm/charts/iggy/examples/low-latency.yaml` file gives you a starting point for a dedicated node. It enables persistent storage and disables the separate Web UI. Before installing, create an `iggy-credentials` Secret with `username` and `password` keys in the release namespace. Choose a storage class with `server.persistence.storageClass` if the default does not meet your latency requirements.
+
+```bash
+helm install iggy ./helm/charts/iggy -f helm/charts/iggy/examples/low-latency.yaml --set server.users.root.existingSecret.name=iggy-credentials --wait
+```
+
+### Size the Pod
+
+The example sets the CPU and memory requests and limits in the top-level `resources` field to 4 CPUs and 4 GiB. This gives the single-container Pod the [Guaranteed quality of service class](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/#guaranteed). Allow memory for the workload and the filesystem cache. If you add sidecars, give each one matching requests and limits.
+
+The example sets `IGGY_SHARDING_CPU_ALLOCATION=4` and `IGGY_SHARDING_PIN_CORES=true` in `server.env`. Iggy pins four shards to the first four CPUs the container can use. Two logical CPUs can share a physical core. On a shared node, test `IGGY_SHARDING_PIN_CORES=false` so Linux can schedule the shards. Helm replaces the entire `server.env` list when you supply your own.
+
+The chart sets `MIMALLOC_ALLOW_THP=0` before the server starts, even if you replace `server.env`. An explicit entry in that list overrides the default. With mimalloc, this disables transparent huge pages for the server process. [Iggy measurements](/docs/server/linux-tuning#thp-measurements) showed fewer memory compaction stalls and lower p99.9 latency at the cost of more CPU cycles per request.
+
+### Prepare the node
+
+A CPU limit alone does not reserve cores. For exclusive CPUs, use a node with the [static CPU Manager policy](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/). On a multi-socket host, test placement on one socket. A socket can span several NUMA nodes, each with its own local memory. The [single-numa-node policy](https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/) can reject a Pod if its resources do not fit on one NUMA node.
+
+Make sure that the kernel and container runtime permit `io_uring`. Inspect the CPU set inside the Pod. On the host, leave CPUs for the kernel and network interrupts outside the shard CPU set. See [CPU placement](/docs/server/cpu-placement#containers) and [Linux storage tuning](/docs/server/linux-tuning#storage). Helm does not change host interrupt routing, kernel settings or disk mount options.
+
+On a [cloud VM](/docs/server/linux-tuning#cloud-vms), inspect the CPU topology and disk mounts at boot and after each resize. Make sure that the data volume is ready before the Pod starts. Local instance storage can disappear with the VM. Place replicas on separate nodes and plan for a lost disk.
+
+Inspect the [process limits](/docs/server/linux-tuning#runtime-access-and-process-limits) for open files and locked memory inside the container. On a mimalloc build, look for `THP_enabled: 0` in the server process status under `/proc`. An explicit [HugeTLB pool](/docs/server/linux-tuning#explicit-huge-pages) is a separate experiment. Measure writeback stalls before adjusting [kernel writeback limits](/docs/server/linux-tuning#swapping-and-writeback). Those limits affect the whole node.
+
+### Use a CPU-specific server image
+
+The server Pod runs the binary in the image. Helm does not compile Iggy. On a Linux build host with the same CPU features as your nodes, use the matching Iggy source release. If you need the embedded Web UI, run `./scripts/build-web-ui.sh` first. Build the [server and CLI for your CPU](/docs/server/linux-tuning#build-for-the-host-cpu) from the source root.
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --locked --release --bin iggy-server --bin iggy
+```
+
+The `runtime-prebuilt` stage copies these binaries into a Debian image. Make sure that the binary architecture and library versions match the image. Replace the example registry and tag with your own.
+
+```bash
+docker build -f core/server/Dockerfile --target runtime-prebuilt --build-arg PREBUILT_IGGY_SERVER=target/release/iggy-server --build-arg PREBUILT_IGGY_CLI=target/release/iggy -t registry.example.org/iggy:cpu-specific .
+```
+
+Push that image to a registry that your nodes can reach. Set `server.image.repository` to the image repository and `server.image.tag` to its fixed tag. Keep the public multi-architecture images for nodes with other CPUs.
+
+With `target-cpu=native`, the compiler targets the build machine. Label nodes that support the same instructions and set `server.nodeSelector` to match their label. If the binary uses an instruction the CPU lacks, the process can stop.
+
+### Compare the results
+
+[Benchmark](/docs/server/benchmarking) one change at a time. Use a separate load generator when possible. Keep the workload, CPU allocation, storage, replication and both durability policies constant between runs. Compare throughput, p50, p99 and p99.9 latency, memory use and errors. Include sustained writes to expose storage stalls.
 
 ## Start a three-replica cluster
 
@@ -50,21 +127,14 @@ This example starts a fresh cluster in the `antithesis` namespace. It uses the D
 
 ### Choose the server image
 
-The chart's default server image, `0.10.0`, predates replica DNS and live admission. Use the chart, server and CLI from the same checkout. Deployments using DNS require [replica DNS support](https://github.com/apache/iggy/commit/9832a45bdd). The StatefulSet also requires HTTP `/ready`. Older images without this endpoint leave Pods unready. For a local kind cluster, build and load the image once.
+[Download the server examples](#get-the-server-examples) once. Use the same chart directory for each voter and joiner.
 
-```bash
-docker build -f core/server/Dockerfile -t iggy-local:replica-dns .
-kind load docker-image iggy-local:replica-dns
-```
+The examples use the server image from the released chart. If you override it, use the same compatible image on every member. The server must support replica DNS and live admission. The StatefulSet also requires HTTP `/ready`. Older images without this endpoint leave Pods unready.
 
-For another Kubernetes cluster, use a pinned image accessible to every node. Save its settings in `image.yaml`. The chart rejects known incompatible official tags for DNS rosters and joiners. Check custom builds yourself. For kind, use one shard per Pod so all four servers can share a node. Helm replaces the entire `server.env` list, so keep the connection setting from the example.
+For a single-node kind cluster, save the following as `image.yaml`. The example uses one shard per Pod. Helm replaces the entire `server.env` list, so keep the connection setting from the example. For a larger cluster, adjust the shard count to match the CPUs available to each Pod.
 
 ```yaml
 server:
-  image:
-    repository: iggy-local
-    tag: replica-dns
-    pullPolicy: IfNotPresent
   env:
     - name: IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER
       value: "1"
@@ -123,16 +193,12 @@ Use this mode for a **new cluster on Kubernetes 1.32 or newer** with IPv4 Pod ne
 
 One release starts all voters in parallel. Choose `server.statefulSet.voters` once, from 1 to 32. The default is three. Each Pod takes its replica ID from the [Pod index label](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#pod-index-label). A missing index fails startup.
 
-[Build and load a compatible image](#choose-the-server-image) and [create the shared Secret](#create-the-shared-secret) first. The example references `iggy-cluster-secrets` for both root credentials and replica authentication. The chart fixes one connection per peer so that voters with different shard counts agree. Omit that variable from `server.env`. Use per-member Deployments for a different link count.
+[Download the server chart](#get-the-server-examples) and [create the shared Secret](#create-the-shared-secret) first. The example references `iggy-cluster-secrets` for both root credentials and replica authentication. The chart fixes one connection per peer so that voters with different shard counts agree. Omit that variable from `server.env`. Use per-member Deployments for a different link count.
 
-For a single-node kind test with the local image, save the following as `stateful-image.yaml`.
+For a single-node kind test, save the following as `stateful-image.yaml`.
 
 ```yaml
 server:
-  image:
-    repository: iggy-local
-    tag: replica-dns
-    pullPolicy: IfNotPresent
   env:
     - name: IGGY_SHARDING_CPU_ALLOCATION
       value: "1"
@@ -448,7 +514,7 @@ kubectl -n antithesis get pods
 
 Confirm that all server Pods have terminated. Back up every PVC and any object-store roots at this same recovery point. Save those backups before starting any new binary.
 
-Use the new chart and the updated values for each release. Start all members before waiting for individual rollouts.
+Download the target chart into a separate empty directory with `helm pull apache-iggy/iggy --version X.Y.Z --untar --untardir helm/charts`. Use the new chart and the updated values for each release. Start all members before waiting for individual rollouts.
 
 ```bash
 for release in "${releases[@]}"; do
@@ -469,7 +535,7 @@ The [Kafka gateway](/docs/gateways/kafka) chart requires Kubernetes 1.27 or newe
 
 ```bash
 cluster_domain=cluster.local
-helm upgrade --install kafka ./helm/charts/iggy-kafka-gateway -n antithesis \
+helm upgrade --install kafka apache-iggy/iggy-kafka-gateway -n antithesis \
   --set-string "iggy.address=iggy-n0.antithesis.svc.$cluster_domain:8090" \
   --set-string "kafka.clusterDomain=$cluster_domain" \
   --set iggy.existingSecret.name=kafka-credentials \

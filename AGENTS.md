@@ -18,6 +18,8 @@ Rust, .NET, Java, Python, Go, C++, Node.js, Swift. The connectors
   - [STOP and ask the user before](#stop-and-ask-the-user-before)
   - [Helping someone contribute](#helping-someone-contribute)
   - [Helping someone run, tune or benchmark Iggy](#helping-someone-run-tune-or-benchmark-iggy)
+    - [Prepare Kubernetes nodes and Pods](#prepare-kubernetes-nodes-and-pods)
+    - [Package Helm charts](#package-helm-charts)
   - [Quick reference](#quick-reference)
   - [Structure](#structure)
   - [Where to look](#where-to-look)
@@ -73,6 +75,23 @@ People ask agents how to prepare a host, tune it and run `iggy-bench`. The docs 
 - `cargo run -p iggy-gateway-kafka` is a debug build. For a measurement, add `--bin iggy-gateway-kafka` to the release build above and run `./target/release/iggy-gateway-kafka`. The `MIMALLOC_*` variables configure `iggy-server`, not the gateway.
 - Check the gateway release before you name an `IGGY_KAFKA_*` variable. Gateway 0.2.0 does not start on a variable it does not know, and on `master` the bridge and idempotent producers are on by default where 0.2.0 had them off.
 - Consumer latency through the gateway depends on what wakes a waiting Fetch. "Latency and throughput" in `docs/gateways/kafka.mdx` gives the rules, the `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_FETCH_SLOTS` and `IGGY_KAFKA_PRODUCE_SESSIONS` limits and the gateway metrics to read.
+
+### Prepare Kubernetes nodes and Pods
+
+Read `docs/server/helm.mdx` and `helm/charts/iggy/examples/low-latency.yaml` before recommending Kubernetes values. Render the chart with the user's values. Inspect the resulting Pod and the process on its node. A resource limit alone does not reserve a physical core.
+
+- Use the same server image on every voter. If the binary targets a specific CPU, use `server.nodeSelector` to restrict the Pod to compatible nodes. Compare the same binary on the host and in the image before attributing a difference to Kubernetes.
+- Check the VM type, CPU steal time, NUMA layout, SMT siblings, NIC queues, IRQ placement and the storage path. On dedicated nodes, check the kubelet CPU Manager policy, reserved system CPUs and topology policy. Inspect the actual CPU and memory node masks inside the container.
+- Set server requests and limits in the top-level `resources` field. For exclusive CPUs under the static policy, use whole CPU requests and Guaranteed Pods. Match the shard count to the allowed CPUs. On shared CPUs, test `IGGY_SHARDING_PIN_CORES=false`. Check cgroup throttling under load.
+- The server chart supplies `MIMALLOC_ALLOW_THP=0` at process startup. Preserve the setting when you replace `server.env`. Keep HugeTLB experiments separate. Do not change node sysctls, IRQs, mounts or huge page pools from a Pod.
+- Check kernel support for `io_uring`, the runtime seccomp policy and the process limits for locked memory and open files. Check the storage class, volume throughput and sustained write latency. Spread voters across failure domains and give each voter its own persistent disk. Never scale the server with an autoscaler.
+- Record the replica count, leader placement, network path, volume type, image version, CPU set and client placement alongside the benchmark conditions above. Keep the load generator off the server CPUs. Check each node for throttling, compaction and disk stalls.
+
+### Package Helm charts
+
+Read the [Helm release guide](helm/README.md) for the publisher setup and release process. Keep the server and Kafka gateway charts here. The connectors chart lives in `apache/iggy-connectors`. Run `scripts/ci/test-helm.sh validate` and `python3 scripts/ci/test-helm-release.py` with the pinned Helm and helm-docs tools. Release tests also need Python 3.11 or newer, PyYAML, GnuPG and gpgv.
+
+Both repositories publish development snapshots to separate ASF Nightlies directories. Keep them out of Artifact Hub and the stable index. Include the chart archives, signatures and checksums in the release vote. After approval, use `scripts/prepare-helm-release.py` with the current local copy of the ASF Helm repository, the signed archives and the verified project KEYS file. Publish the exact approved files. A Git tag alone does not authorize distribution.
 
 ## Quick reference
 

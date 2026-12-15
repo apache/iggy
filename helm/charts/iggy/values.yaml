@@ -259,7 +259,7 @@ server:
   # `cluster.enabled` is set.
   extraArgs: []
 
-  # -- Extra environment variables. Listener addresses default to a wildcard on the effective port.
+  # -- Extra environment variables. Listener addresses default to a wildcard on the effective port. `MIMALLOC_ALLOW_THP` defaults to `"0"` unless declared here.
   env:
     - name: RUST_LOG
       value: info

@@ -292,6 +292,10 @@ spec:
               value: {{ printf "0.0.0.0:%d" (int (get $ports $transport)) | quote }}
     {{- end }}
   {{- end }}
+  {{- if not (hasKey $env "MIMALLOC_ALLOW_THP") }}
+            - name: MIMALLOC_ALLOW_THP
+              value: "0"
+  {{- end }}
   {{- if .Values.server.env }}
     {{- range .Values.server.env }}
             - name: {{ .name }}

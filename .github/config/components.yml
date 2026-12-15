@@ -607,6 +607,10 @@ components:
       - "scripts/ci/setup-helm-tools.sh"
       - "scripts/ci/setup-helm-smoke-cluster.sh"
       - "scripts/ci/test-helm-packages.py"
+      - "scripts/ci/package-helm.py"
+      - "scripts/ci/test-helm-release.py"
+      - "scripts/prepare-helm-release.py"
+      - ".github/workflows/helm.yml"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
 

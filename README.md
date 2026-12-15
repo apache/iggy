@@ -237,13 +237,19 @@ To build the image from source instead, run `docker compose up` from the root of
 
 ## Kubernetes
 
-A Helm chart for the server and the Web UI is in [helm/charts/iggy](helm/charts/iggy):
+Install the server and Web UI in a disposable namespace with the official Helm chart.
 
 ```bash
-helm install iggy ./helm/charts/iggy --set server.image.tag=0.9.0
+helm install iggy iggy --repo https://downloads.apache.org/iggy/helm-chart --wait
 ```
 
-See the chart [README](helm/charts/iggy/README.md) and the [Helm Charts](https://iggy.apache.org/docs/server/helm) guide for its settings.
+The defaults use temporary storage and public credentials. For persistent storage, see the [Helm guide][helm].
+
+The same repository also contains the [Kafka gateway][gateway] and [connectors][connectors] charts.
+
+[helm]: https://iggy.apache.org/docs/server/helm
+[gateway]: https://iggy.apache.org/docs/server/helm#kafka-gateway
+[connectors]: https://iggy.apache.org/docs/connectors/helm
 
 ---
 

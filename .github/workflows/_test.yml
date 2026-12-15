@@ -220,6 +220,10 @@ jobs:
         if: matrix.component == 'helm' && matrix.task == 'validate'
         run: scripts/ci/test-helm.sh validate
 
+      - name: Test Helm release packages
+        if: matrix.component == 'helm' && matrix.task == 'validate'
+        run: python3 scripts/ci/test-helm-release.py
+
       - name: Smoke test Helm chart runtime
         if: matrix.component == 'helm' && matrix.task == 'smoke'
         run: scripts/ci/test-helm.sh smoke --cleanup
