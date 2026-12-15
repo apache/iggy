@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::executor::block_on;
 use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
@@ -41,10 +42,12 @@ use iggy_object_store::{
     PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
     TierScope, TierScopeToken,
 };
+use message_bus::IggyMessageBus;
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
 use super::pass::ProbeAnswer;
 use super::*;
+use crate::tier_service::{ClassLimits, TierService, TierServiceConfig};
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 7,
@@ -1085,6 +1088,63 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         block_on(own.list(&copy_root().incarnation_prefix(&PREFIX), &token)).unwrap(),
         Vec::<String>::new()
     );
+}
+
+/// A long copy of another partition holds the only slot of the copies, and
+/// the removal check of this one, which keeps its copy read, must not wait
+/// for it.
+#[compio::test]
+async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check_is_due_should_read_the_marker_at_once()
+ {
+    let config = TierServiceConfig {
+        peer_copy: ClassLimits {
+            jobs: 1,
+            bytes: None,
+        },
+        ..TierServiceConfig::default()
+    };
+    let service = TierService::new(MemoryStore::new(), Rc::new(IggyMessageBus::new(0)), &config);
+    let other_partition = TierScope::new();
+    let (open, gate) = oneshot::channel::<()>();
+    let long_copy = service.submit(
+        TierJobRequest::new(TierJobClass::PeerCopy, other_partition.token()),
+        move |_store| async move {
+            let _: Result<(), _> = gate.await;
+        },
+    );
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let now = 10 * HOUR;
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+    let wanted = manifest(None, &[(0, 9)]);
+    let pass = CopyPass {
+        peer_root: peer_root(),
+        copy_root: copy_root(),
+        committed: Some(wanted.clone()),
+        wanted,
+        held: Some(HeldCopy {
+            version: 1,
+            manifest: manifest(None, &[]),
+        }),
+        pending: Vec::new(),
+        failing: BTreeMap::new(),
+        removal_checked_at: Some(now - interval),
+        now,
+        grace: Duration::ZERO,
+        segments_per_pass: SEGMENTS_PER_PASS,
+        server_side: try_server_side(),
+    };
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &token))
+        .await
+        .expect("the removal check waited for the copy of another partition");
+
+    assert_eq!(outcome.error, None);
+    assert!(!outcome.removing);
+    assert_eq!(outcome.removal_checked_at, Some(now));
+    open.send(()).unwrap();
+    long_copy.await.unwrap();
 }
 
 fn target() -> PeerCopyTarget {

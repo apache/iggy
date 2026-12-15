@@ -101,6 +101,17 @@ pub trait PeerCopyStore {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
 
+    /// Whether the removal marker `key` is stored. No copy holds this read
+    /// back: a partition stops reading its copy when its last read is
+    /// [`super::REMOVAL_CHECK_BOUND`] old.
+    fn holds_marker<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<bool, ObjectStoreError>> {
+        async move { self.get(key, token).await.map(|object| object.is_some()) }.boxed_local()
+    }
+
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
     /// when that is given.
     fn put<'a>(
@@ -649,12 +660,12 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> bool {
         let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        match own.get(&marker, token).await {
-            Ok(None) => {
+        match own.holds_marker(&marker, token).await {
+            Ok(false) => {
                 outcome.removal_checked_at = Some(self.now);
                 true
             }
-            Ok(Some(_)) => {
+            Ok(true) => {
                 outcome.removing = true;
                 outcome.held = None;
                 outcome.removal_checked_at = None;

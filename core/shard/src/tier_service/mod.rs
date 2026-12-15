@@ -36,7 +36,8 @@
 //! uploads. The copies of geo peers' segments are a class apart as well: a
 //! copy inside the store holds no byte of the node and takes as long as the
 //! store does, so a burst of them neither waits behind the uploads nor holds
-//! them or housekeeping back.
+//! them or housekeeping back. The reads of their removal markers have a few
+//! slots apart from the copies, see [`PEER_COPY_CHECKS`].
 //!
 //! Jobs reach the store through [`TierStore`], which retries the calls that
 //! are safe to repeat, puts whose body is held in memory included, fails a
@@ -70,6 +71,14 @@ pub use store::{
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// The caps of [`TierJobClass::PeerCopyCheck`]. A pass reads at most one
+/// removal marker, a small object, so a few slots serve every partition of
+/// the shard.
+pub const PEER_COPY_CHECKS: ClassLimits = ClassLimits {
+    jobs: 4,
+    bytes: None,
+};
 
 /// How many jobs of one class run at once, and how many bytes they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +127,7 @@ impl TierServiceConfig {
             TierJobClass::Delete => self.delete,
             TierJobClass::Housekeeping => self.housekeeping,
             TierJobClass::PeerCopy => self.peer_copy,
+            TierJobClass::PeerCopyCheck => PEER_COPY_CHECKS,
         }
     }
 }
@@ -346,7 +356,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 7]>,
+    classes: RefCell<[ClassState; 8]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -447,14 +457,15 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 7], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; 8], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
         | TierJobClass::Delete
-        | TierJobClass::PeerCopy => true,
+        | TierJobClass::PeerCopy
+        | TierJobClass::PeerCopyCheck => true,
         TierJobClass::SpeculativeFetch => !waits(TierJobClass::DemandFetch),
         TierJobClass::Housekeeping => {
             !waits(TierJobClass::DemandFetch)
@@ -474,5 +485,6 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::Delete => 4,
         TierJobClass::Housekeeping => 5,
         TierJobClass::PeerCopy => 6,
+        TierJobClass::PeerCopyCheck => 7,
     }
 }
