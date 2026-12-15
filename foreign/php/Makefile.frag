@@ -17,7 +17,8 @@
 
 CARGO_TARGET_DIR ?= target
 
-modules/iggy_php.so: Cargo.toml $(wildcard src/*.rs)
+.PHONY: modules/iggy_php.so
+modules/iggy_php.so:
 	PHP="$(PHP_EXECUTABLE)" PHP_CONFIG="$(PHP_CONFIG)" cargo build --release --target-dir "$(CARGO_TARGET_DIR)"
 	mkdir -p modules
 	cp "$(CARGO_TARGET_DIR)/release/libiggy_php.$(SHLIB_SUFFIX_NAME)" "$@"
