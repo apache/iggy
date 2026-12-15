@@ -336,7 +336,7 @@ impl PeerCopyStore for Bucket {
             self.most_copies_in_flight
                 .set(self.most_copies_in_flight.get().max(in_flight));
             let copied = self.copy_inside(source, from, to, admits).await;
-            self.copies_in_flight.set(in_flight - 1);
+            self.copies_in_flight.set(self.copies_in_flight.get() - 1);
             copied
         }
         .boxed_local()
@@ -1274,6 +1274,7 @@ fn given_several_missing_segments_when_copying_inside_the_store_should_copy_them
 
     assert_eq!(outcome.error, None);
     assert_eq!(own.most_copies_in_flight.get(), 3);
+    assert_eq!(own.copies_in_flight.get(), 0);
     assert_eq!(outcome.copied_segments, 3);
     assert_eq!(outcome.server_side_objects, 6);
     assert_eq!(own.manifest(), Some(wanted));
