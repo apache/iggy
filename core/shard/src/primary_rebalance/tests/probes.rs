@@ -540,7 +540,7 @@ async fn given_a_target_backed_off_after_its_probe_when_it_answers_ready_should_
     assert!(shard.bus.sent.borrow().is_empty(), "no grant left");
     let state = shard.primary_rebalance.borrow();
     assert!(state.pending.is_empty());
-    assert!(state.granted.is_empty());
+    assert_eq!(state.granted.len(), 0);
 }
 
 /// A failed move backs off from its target, so the moves to it that wait for
