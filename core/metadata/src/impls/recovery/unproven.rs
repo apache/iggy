@@ -29,7 +29,7 @@ use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_binary_protocol::{WireDecode, WireError, WireIdentifier};
 use journal::prepare_journal::PrepareJournal;
 use server_common::sharding::IggyNamespace;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Hints from prepare bodies whose commit is still unknown on this replica.
 #[derive(Debug, Default)]
@@ -103,11 +103,18 @@ impl UnprovenAssignments {
     /// No earlier tentative create advances a slab or partition counter.
     #[must_use]
     pub fn local(mut self, state: &StreamsInner) -> (BTreeMap<IggyNamespace, u64>, Vec<u64>) {
+        let mut assigned = BTreeSet::new();
         for hint in self.creates {
             let Some((stream, topic, first)) = hint.scope.base(state) else {
                 self.unresolved.push(hint.op);
                 continue;
             };
+            if !assigned.insert((stream, topic, first)) {
+                if !hint.partitions.is_empty() {
+                    self.unresolved.push(hint.op);
+                }
+                continue;
+            }
             for relative in hint.partitions {
                 let Some(namespace) =
                     IggyNamespace::try_new(stream, topic, first.saturating_add(relative as usize))
@@ -294,7 +301,7 @@ impl UnprovenAssignments {
             })
             .map(|assignment| assignment.partition_id)
             .collect();
-        if !partitions.is_empty() {
+        if !assignments.is_empty() {
             self.creates.push(Creation {
                 op,
                 scope,
@@ -335,8 +342,15 @@ mod tests {
             },
             &[assignment(0, vec![0, 1]), assignment(1, vec![])],
         );
+        hints.created(
+            6,
+            Scope::New {
+                stream: WireIdentifier::numeric(1),
+            },
+            &[assignment(0, vec![0])],
+        );
         let (namespaces, unresolved) = streams.read(|inner| hints.local(inner));
-        assert_eq!(unresolved, Vec::<u64>::new());
+        assert_eq!(unresolved, [6]);
         assert_eq!(
             namespaces,
             BTreeMap::from([

@@ -16,8 +16,13 @@
 // under the License.
 
 use super::*;
+use crate::assessment::{
+    GroupEvidence, SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity,
+};
 use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
-use crate::ids::{BootIdentity, DiskIncarnation};
+use crate::ids::{ClusterLifetime, DiskIncarnation};
+use crate::matrix::DeploymentProfile;
+use crate::release::ActivationLevel;
 use crate::selection::Contradiction;
 use crate::staging::{self, StagingRequest};
 use crate::supervisor::{ExecutorRefusal, KernelBoot, ProcessId, StartTicks};
@@ -95,7 +100,7 @@ async fn given_three_running_slots_when_restarting_should_back_up_rehearse_selec
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
 
     let outcome = controller.run().await.expect("run");
@@ -149,7 +154,7 @@ async fn given_a_crash_at_every_executor_call_when_resuming_should_finish_with_t
             let directory = TempDir::new().expect("journal");
             let mut controller = controller_over(&world, directory.path());
             let _: PlanGeneration = controller
-                .accept(Digest::of(b"assessment"), restart_plan(&world))
+                .accept(restart_digest(), restart_plan(&world))
                 .expect("accept");
             let crashed = world.crashed.clone();
             tokio::select! {
@@ -181,7 +186,7 @@ async fn given_a_failed_backup_when_cancelling_should_start_the_source_on_the_un
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
 
     let halted = controller.run().await.expect("run");
@@ -212,7 +217,7 @@ async fn given_a_preflight_refused_on_one_disk_when_restarting_should_halt_namin
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
 
     let halted = controller.run().await.expect("run");
@@ -244,7 +249,7 @@ async fn given_a_selected_target_when_a_start_fails_should_refuse_cancellation_a
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
 
     let halted = controller.run().await.expect("run");
@@ -275,7 +280,7 @@ async fn given_a_contradictory_selector_when_starting_should_leave_the_source_ru
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
 
     let halted = controller.run().await.expect("run");
@@ -304,7 +309,7 @@ async fn given_a_completed_restart_and_later_writes_when_restoring_should_report
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
     let _: RunOutcome = controller.run().await.expect("restart");
     let at_backup = world.state().ledger();
@@ -350,7 +355,7 @@ async fn given_a_backup_for_other_paths_when_restoring_should_refuse_before_stop
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _generation = controller
-        .accept(Digest::of(b"restart"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
     let _outcome = controller.run().await.expect("run");
     let mut plan = restore_plan(&world);
@@ -374,7 +379,7 @@ async fn given_a_crash_at_every_restore_call_when_resuming_should_restore_the_sa
             let directory = TempDir::new().expect("journal");
             let mut controller = controller_over(&world, directory.path());
             let _: PlanGeneration = controller
-                .accept(Digest::of(b"assessment"), restart_plan(&world))
+                .accept(restart_digest(), restart_plan(&world))
                 .expect("accept");
             let _: RunOutcome = controller.run().await.expect("restart");
             let at_backup = world.state().ledger();
@@ -817,7 +822,7 @@ async fn completed_restart() -> EndState {
     let directory = TempDir::new().expect("journal");
     let mut controller = controller_over(&world, directory.path());
     let _: PlanGeneration = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("accept");
     let outcome = controller.run().await.expect("run");
     assert!(matches!(outcome, RunOutcome::Completed(_)), "{outcome:?}");
@@ -833,6 +838,70 @@ fn controller_over(world: &World, directory: &Path) -> CoordinatedRestart<FakeEx
         },
         compiled_matrix().expect("matrix"),
     )
+}
+
+fn restart_digest() -> Digest {
+    let inputs = restart_inputs();
+    assess(
+        &compiled_matrix().unwrap(),
+        &inputs.request,
+        &inputs.observation,
+        &inputs.control,
+    )
+    .unwrap()
+    .digest
+}
+
+fn restart_inputs() -> AssessmentInputs {
+    let voters: BTreeSet<NodeSlot> = (0..SLOTS).map(NodeSlot).collect();
+    AssessmentInputs {
+        request: AssessmentRequest {
+            target: target().identity.key,
+            profile: DeploymentProfile {
+                replica_auth: false,
+                activation_level: ActivationLevel(1),
+                installed_client_protocols: BTreeSet::new(),
+                accepted_modes: BTreeSet::from([StepMode::CoordinatedRestart]),
+            },
+        },
+        observation: DeploymentObservation {
+            lifetime: ClusterLifetime(CLUSTER),
+            slots: voters
+                .iter()
+                .map(|slot| SlotObservation {
+                    slot: *slot,
+                    disk: DiskIncarnation(u128::from(slot.0) + 1),
+                    release: Some(source().identity.key),
+                    executable: source().digest,
+                    configuration: Digest::of(b"configuration"),
+                    role: SlotRole::Voter,
+                    rack: None,
+                    health: SlotHealth::Ready,
+                })
+                .collect(),
+            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, 0)]),
+            groups: vec![GroupEvidence {
+                created_revision: 0,
+                namespace: crate::rolling::METADATA_NAMESPACE,
+                voters: voters.clone(),
+                eligible: voters.clone(),
+                busy: None,
+            }],
+            pending_operations: Vec::new(),
+            volumes: vec![VolumeCapacity {
+                slots: voters,
+                volume: "/fake".to_owned(),
+                available: 100,
+                required: 10,
+                reserve: 1,
+            }],
+            recovery_point: None,
+        },
+        control: ControlProof {
+            supervision: Supervision::ExclusiveLocal,
+            restart_policies_disabled: true,
+        },
+    }
 }
 
 fn restart_plan(world: &World) -> CoordinatedPlan {
@@ -888,7 +957,7 @@ fn plan(
             growth_allowance: 0,
         },
         canaries: vec![canary()],
-        assessment: None,
+        assessment: (kind == CoordinatedKind::Restart).then(restart_inputs),
         recovery,
     }
 }
@@ -944,7 +1013,7 @@ async fn given_a_halted_restart_when_restoring_its_backup_should_replace_the_pla
     let directory = TempDir::new().unwrap();
     let mut controller = controller_over(&world, directory.path());
     let _old = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .unwrap();
     assert!(matches!(
         controller.run().await.unwrap(),
@@ -983,7 +1052,7 @@ async fn given_a_failed_backup_when_source_verification_fails_should_not_report_
     let directory = TempDir::new().unwrap();
     let mut controller = controller_over(&world, directory.path());
     let _generation = controller
-        .accept(Digest::of(b"backup"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .unwrap();
     assert!(matches!(
         controller.run().await.unwrap(),
@@ -1004,7 +1073,7 @@ async fn given_an_interrupted_stop_or_swap_when_cancelling_a_restore_should_refu
         let directory = TempDir::new().expect("journal");
         let mut controller = controller_over(&world, directory.path());
         let _restart = controller
-            .accept(Digest::of(b"assessment"), restart_plan(&world))
+            .accept(restart_digest(), restart_plan(&world))
             .expect("restart");
         assert!(matches!(
             controller.run().await.expect("run"),
@@ -1046,7 +1115,7 @@ async fn given_new_messages_after_a_halted_verification_when_resuming_should_kee
     let mut controller = controller_over(&world, directory.path());
     let _verification = world.state().refuse.insert("verify".to_owned());
     let _restart = controller
-        .accept(Digest::of(b"assessment"), restart_plan(&world))
+        .accept(restart_digest(), restart_plan(&world))
         .expect("restart");
     assert!(matches!(
         controller.run().await.expect("run"),
@@ -1063,4 +1132,388 @@ async fn given_new_messages_after_a_halted_verification_when_resuming_should_kee
     let mut changed = world.state().ledger();
     changed.partitions[0].entries[0].digest = Digest::of(b"changed");
     assert!(!changed.starts_with(&cutoff));
+}
+
+#[test]
+fn given_missing_or_mismatched_assessment_when_accepting_a_restart_should_refuse() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let mut plan = restart_plan(&world);
+    plan.assessment = None;
+    assert!(matches!(
+        controller.accept(restart_digest(), plan),
+        Err(RestartError::InvalidPlan(_))
+    ));
+    assert!(matches!(
+        controller.accept(Digest::of(b"stale"), restart_plan(&world)),
+        Err(RestartError::InvalidPlan(_))
+    ));
+    assert!(controller.journal().state().open_plan().is_none());
+}
+
+#[test]
+fn given_duplicate_canaries_when_accepting_a_restart_should_refuse() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let mut plan = restart_plan(&world);
+    plan.canaries.push(canary());
+    assert!(matches!(
+        controller.accept(restart_digest(), plan),
+        Err(RestartError::InvalidPlan(_))
+    ));
+}
+
+#[tokio::test]
+async fn given_a_conflicting_selector_when_resuming_should_recheck_before_sampling() {
+    let world = World::new();
+    world.state().foreign_selector = Some((NodeSlot(2), SelectionEpoch(9)));
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _accepted = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    controller.resume().unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    assert!(
+        !world
+            .state()
+            .calls
+            .iter()
+            .any(|call| call == "sample" || call.starts_with("stop"))
+    );
+}
+
+#[tokio::test]
+async fn given_a_restored_process_that_exited_when_resuming_should_restart_it_before_verifying() {
+    let world = World::new();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _restart = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Completed(_)
+    ));
+    let _restore = controller
+        .accept(Digest::of(b"restore"), restore_plan(&world))
+        .unwrap();
+    assert_eq!(controller.journal().state().plans.len(), 1);
+    let _fault = world.state().refuse.insert("verify".to_owned());
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Halted(_)
+    ));
+    let _cleared = world.state().refuse.remove("verify");
+    let exited = world.state().running.remove(&NodeSlot(1)).unwrap();
+    drop(controller);
+    let mut reopened = controller_over(&world, directory.path());
+    reopened.resume().unwrap();
+    let RunOutcome::Completed(report) = reopened.run().await.unwrap() else {
+        panic!("restore did not resume");
+    };
+    assert_ne!(report.verified.processes[&NodeSlot(1)].boot, exited.boot);
+    assert_eq!(
+        world
+            .state()
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "restore")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn given_an_oversized_later_sample_when_restoring_should_keep_the_recorded_cutoff() {
+    let world = World::new();
+    let cutoff = world.state().ledger();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    let _restart = controller
+        .accept(restart_digest(), restart_plan(&world))
+        .unwrap();
+    assert!(matches!(
+        controller.run().await.unwrap(),
+        RunOutcome::Completed(_)
+    ));
+    let later = world.state().write(b"after restart");
+    world.state().messages.resize(120_000, later);
+    let _restore = controller
+        .accept(Digest::of(b"restore"), restore_plan(&world))
+        .unwrap();
+    let RunOutcome::Completed(report) = controller.run().await.unwrap() else {
+        panic!("oversized sample blocked restore");
+    };
+    assert!(!report.later_known);
+    assert!(report.sample_failure.unwrap().contains("8 MiB"));
+    assert_eq!(report.verified.ledger, cutoff);
+}
+
+#[cfg(target_os = "linux")]
+mod local_execution {
+    use super::*;
+    use crate::cluster_control::Credentials;
+    use crate::journal::StepNumber;
+    use crate::supervisor::SlotLaunch;
+    use std::time::Duration;
+
+    fn local_settings(directory: &Path) -> RestartSettings {
+        RestartSettings {
+            launches: vec![SlotLaunch {
+                slot: NodeSlot(0),
+                executable: source().executable,
+                data_directory: directory.to_owned(),
+                working_directory: directory.to_owned(),
+                log_file: directory.with_extension("log"),
+                environment: BTreeMap::new(),
+                arguments: Vec::new(),
+                configuration: None,
+            }],
+            endpoints: Vec::new(),
+            credentials: Credentials::new(String::new(), String::new()),
+            grace: Duration::from_secs(1),
+            call_timeout: Duration::from_secs(1),
+            restart_policies_disabled: true,
+            poll_interval: Duration::from_millis(10),
+            boot_budget: Duration::from_secs(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_swap_interrupted_between_renames_when_resuming_should_install_the_verified_copy()
+     {
+        let root = TempDir::new().unwrap();
+        let live = root.path().join("live");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("record"), b"cutoff").unwrap();
+        let backup = root.path().join("backup");
+        let staged = staging::stage(
+            &StagingRequest {
+                source: live.clone(),
+                generation: backup.clone(),
+                reserve: 0,
+                quota: None,
+            },
+            |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let slot = NodeSlot(0);
+        let mut plan = restart_plan(&World::new());
+        plan.slots.retain(|node, _| *node == slot);
+        let planned = plan.slots.get_mut(&slot).unwrap();
+        planned.data_directory.clone_from(&live);
+        planned.process = None;
+        let slots = BTreeMap::from([(
+            slot,
+            BackupCopy {
+                source: live.clone(),
+                generation: backup.clone(),
+                manifest: staged.digest,
+                bytes: staged.manifest.bytes,
+            },
+        )]);
+        let point = recovery_point(&slots, &[]);
+        let record = RecoveryRecord {
+            generation: PlanGeneration(1),
+            backup: BackupRecord {
+                slots,
+                recovery_point: point,
+                object_stores: Vec::new(),
+            },
+            cutoff: Ledger::default(),
+            build: source(),
+            slots: BTreeMap::from([(
+                slot,
+                SlotSelection {
+                    root: planned.root,
+                    configuration: planned.source_configuration,
+                    data_directory: live.clone(),
+                },
+            )]),
+        };
+        plan.kind = CoordinatedKind::Restore;
+        plan.recovery = Some(record.clone());
+        plan.assessment = None;
+        let journal_path = root.path().join("journal");
+        let (mut owner, _) = ControlJournal::open(&journal_path).unwrap();
+        let generation = owner.accept_plan(point, plan).unwrap();
+        let _intent = owner
+            .append(JournalEntry::StepIntended(StepIntent {
+                generation,
+                step: StepNumber(1),
+                request: RequestKey(1),
+                expected: ExpectedPrior::default(),
+                target: StepTarget {
+                    slot,
+                    disk: DiskIncarnation(1),
+                    boot: None,
+                },
+                effect: IntendedEffect::Coordinated(CoordinatedEffect::RestoreSet {
+                    backup: point,
+                }),
+            }))
+            .unwrap();
+        fs::write(live.join("record"), b"later").unwrap();
+        let _prepared = local::stage_swap(&backup, staged.digest, &live, generation, 0).unwrap();
+        let kept = root.path().join("live.superseded-g1");
+        fs::rename(&live, &kept).unwrap();
+        drop(owner);
+        let state = ControlJournal::<CoordinatedPlan>::inspect(&journal_path).unwrap();
+        let open = state.open_plan().unwrap();
+        assert!(LocalRestartExecutor::new(local_settings(&live)).is_err());
+        let mut executor = LocalRestartExecutor::resume(local_settings(&live), open).unwrap();
+        let _done = executor
+            .restore(&open.plan, generation, &record)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(live.join("record")).unwrap(), b"cutoff");
+        assert_eq!(fs::read(kept.join("record")).unwrap(), b"later");
+    }
+
+    #[test]
+    fn given_changed_paths_or_restart_policies_when_resuming_should_refuse_the_restart() {
+        let root = TempDir::new().unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.slots.retain(|slot, _| *slot == NodeSlot(0));
+        plan.slots.get_mut(&NodeSlot(0)).unwrap().data_directory = root.path().to_owned();
+        let (mut owner, _) = ControlJournal::open(&root.path().join("journal")).unwrap();
+        let _generation = owner.accept_plan(restart_digest(), plan).unwrap();
+        let open = owner.state().open_plan().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.restart_policies_disabled = false;
+        assert!(LocalRestartExecutor::resume(settings, open).is_err());
+        let moved = local_settings(&root.path().join("journal"));
+        assert!(matches!(
+            LocalRestartExecutor::resume(moved, open),
+            Err(RestartError::Selection(SelectionError::Contradiction(
+                Contradiction::DeploymentChanged
+            )))
+        ));
+    }
+
+    fn rehearsal_settings(root: &Path) -> RestartSettings {
+        let mut settings = local_settings(root);
+        settings.launches[0].environment = BTreeMap::from([
+            ("IGGY_CLUSTER_NODES_0_NAME".to_owned(), "local".to_owned()),
+            ("IGGY_CLUSTER_NODES_0_REPLICA_ID".to_owned(), "0".to_owned()),
+        ]);
+        settings
+    }
+
+    #[tokio::test]
+    async fn given_existing_rehearsal_data_when_preparing_should_only_reuse_the_owned_generation() {
+        let root = TempDir::new().unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.backup.rehearsal = root.path().join("rehearsal");
+        let existing = plan.backup.rehearsal.join("g1/source");
+        fs::create_dir_all(&existing).unwrap();
+        let original = existing.join("original");
+        fs::write(&original, b"unrelated").unwrap();
+        let mut executor = LocalRestartExecutor::new(rehearsal_settings(root.path())).unwrap();
+        assert!(
+            executor
+                .prepare_rehearsal(&plan, PlanGeneration(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            executor
+                .clear_clones(&plan, PlanGeneration(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(original).unwrap(), b"unrelated");
+        let generation = PlanGeneration(2);
+        executor.prepare_rehearsal(&plan, generation).await.unwrap();
+        executor.prepare_rehearsal(&plan, generation).await.unwrap();
+        plan.target.digest = Digest::of(b"other build");
+        assert!(executor.clear_clones(&plan, generation).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn given_unsafe_rehearsal_settings_when_preparing_should_refuse_before_a_stop() {
+        let root = TempDir::new().unwrap();
+        let mut plan = restart_plan(&World::new());
+        plan.backup.rehearsal = root.path().join("rehearsal");
+        fs::create_dir(&plan.backup.rehearsal).unwrap();
+        let mut settings = rehearsal_settings(root.path());
+        let _env = settings.launches[0]
+            .environment
+            .insert("IGGY_ENV_PATH".to_owned(), "launch.env".to_owned());
+        let env = root.path().join("launch.env");
+        fs::write(
+            &env,
+            "IGGY_TIERED_STORAGE_BACKEND=fs\nIGGY_TIERED_STORAGE_PATH=/production",
+        )
+        .unwrap();
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let generation = PlanGeneration(1);
+        let store_error = executor
+            .prepare_rehearsal(&plan, generation)
+            .await
+            .unwrap_err();
+        assert!(
+            store_error.to_string().contains("/production"),
+            "{store_error}"
+        );
+        fs::write(&env, "").unwrap();
+        let config = root.path().join("target.toml");
+        plan.target.configuration = Some(config.clone());
+        for (contents, expected) in [
+            ("[http.tls]\nenabled=true", "HTTPS"),
+            ("[tiered_storage]\nbackend='s3'", "s3"),
+        ] {
+            fs::write(&config, contents).unwrap();
+            let error = executor
+                .prepare_rehearsal(&plan, generation)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        fs::write(&config, "").unwrap();
+        fs::write(root.path().join("metadata.formation"), b"stored endpoints").unwrap();
+        let roster_error = executor
+            .prepare_rehearsal(&plan, generation)
+            .await
+            .unwrap_err();
+        assert!(
+            roster_error.to_string().contains("stored cluster roster"),
+            "{roster_error}"
+        );
+        assert!(!plan.backup.rehearsal.join("g1").exists());
+    }
+
+    #[tokio::test]
+    async fn given_a_hung_preflight_when_the_deadline_expires_should_kill_and_reap_the_process() {
+        let root = TempDir::new().unwrap();
+        let mut settings = local_settings(root.path());
+        settings.boot_budget = Duration::from_secs(1);
+        settings.launches[0].arguments = vec![
+            "-c".to_owned(),
+            "echo $$ > pid && exec /bin/sleep 120".to_owned(),
+        ];
+        let mut probe = source();
+        probe.executable = PathBuf::from("/bin/sh");
+        let mut executor = LocalRestartExecutor::new(settings).unwrap();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.preflight(NodeSlot(0), &probe),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(failure.to_string().contains("timed out"), "{failure}");
+        let pid = fs::read_to_string(root.path().join("pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
 }

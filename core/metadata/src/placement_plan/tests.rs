@@ -1366,7 +1366,7 @@ fn given_reports_no_whole_pass_of_this_view_checked_when_assessing_a_stop_should
     report_in_sync(&inner, 0, &[0, 1, 2]);
     report_in_sync(&inner, 1, &[0, 1, 2]);
     let unchecked = PlacementContext {
-        reports_current: false,
+        report_cutoff: None,
         ..context(0b1111)
     };
     assert_eq!(
@@ -1666,8 +1666,7 @@ fn context(available: u32) -> PlacementContext {
         primaries: [0; SLOTS],
         metadata_primary: None,
         revisions: (0, 0),
-        reports_current: true,
-        report_cutoff: None,
+        report_cutoff: Some(Instant::now().checked_sub(Duration::from_secs(60)).unwrap()),
     }
 }
 
@@ -1728,4 +1727,34 @@ fn given_a_cached_stop_when_one_report_predates_the_cutoff_should_require_a_new_
         assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
         None
     );
+}
+
+#[test]
+fn given_a_newer_observed_view_when_reusing_a_clear_stop_should_wait_for_its_primary() {
+    let inner = movable();
+    let directory = inner.stats_registry.directory();
+    report_in_sync(&inner, 0, &[0, 1, 2]);
+    report_in_sync(&inner, 1, &[0, 1, 2]);
+    let ready = context(0b1111);
+    let assess = || assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker;
+    assert_eq!(assess(), None);
+    let mut previous = status(&inner, 0, &[0, 1, 2]);
+    directory.require_view(
+        previous.namespace,
+        previous.created_revision,
+        previous.configuration_epoch,
+        1,
+    );
+    directory.record([previous], Instant::now());
+    assert_eq!(
+        assess(),
+        Some(blocked(
+            WireClusterBlocker::GroupBusy,
+            Some(namespace(0)),
+            None
+        ))
+    );
+    previous.view = 1;
+    directory.record([previous], Instant::now());
+    assert_eq!(assess(), None);
 }

@@ -43,15 +43,28 @@ use std::fs;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// The file in the journal directory that asks a running controller to cancel.
+/// Prefix of the cancellation marker for each plan generation.
 pub const CANCEL_MARKER: &str = "cancel.request";
 /// The namespace the assessment gives the metadata group.
-pub const METADATA_NAMESPACE: GroupNamespace = GroupNamespace(0);
+pub const METADATA_NAMESPACE: GroupNamespace =
+    GroupNamespace(iggy_binary_protocol::namespace::METADATA_GROUP);
 const GAUGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The cancellation marker of one generation, also valid after an owner change.
+#[must_use]
+pub fn cancel_marker(generation: PlanGeneration) -> String {
+    format!("{CANCEL_MARKER}.{}", generation.0)
+}
 
 /// The immutable inputs of one rolling plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollingPlan {
+    /// The coordinated selection this roll is allowed to advance, if any.
+    #[serde(default)]
+    pub selection_epoch: Option<crate::selection::SelectionEpoch>,
+    /// The metadata log lifetime, absent only on plans recorded before the identity check.
+    #[serde(default)]
+    pub lifetime: Option<ClusterLifetime>,
     /// The build line every slot runs before the plan.
     pub source: ReleaseKey,
     /// The executable every slot runs after the plan.
@@ -107,6 +120,14 @@ pub enum InvalidPlan {
     /// The release key matches but the formats differ.
     #[error("the target reports different formats for the same release")]
     DifferentFormats,
+    /// A same-build roll cannot replace the executable with different bytes.
+    #[error("the executable digest of {0} differs from the target for the same release")]
+    DifferentExecutable(NodeSlot),
+    /// An earlier journal cannot prove which cluster authorized the plan.
+    #[error(
+        "the plan records no cluster UID, verify the deployment and assess again before executing"
+    )]
+    MissingLifetime,
     /// The source spans more than one release.
     #[error("the slots do not run one build")]
     MixedSource,
@@ -171,6 +192,29 @@ pub struct Survey {
 }
 
 impl Survey {
+    /// Check same-release format and executable identity before offering a roll.
+    ///
+    /// # Errors
+    /// Returns the first contradiction between a running build and the target.
+    pub fn check_target(&self, target: &SelectedExecutable) -> Result<(), InvalidPlan> {
+        for (slot, release) in &self.releases {
+            if release.key != target.identity.key {
+                continue;
+            }
+            if *release != target.identity {
+                return Err(InvalidPlan::DifferentFormats);
+            }
+            if self
+                .processes
+                .get(slot)
+                .is_some_and(|process| process.executable != target.digest)
+            {
+                return Err(InvalidPlan::DifferentExecutable(*slot));
+            }
+        }
+        Ok(())
+    }
+
     /// Assess local ownership of voters and learners before accepting an upgrade.
     #[must_use]
     pub fn control_proof(
@@ -341,6 +385,21 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
     /// # Errors
     /// Returns [`RollingError::NoOpenPlan`] when no plan is open, or a journal failure.
     pub async fn drive(&mut self, resume: bool) -> Result<RollProgress, RollingError> {
+        if let Some(plan) = self.journal.state().open_plan()
+            && (resume || plan.recovery.is_none())
+            && !(plan.cancel_requested
+                && plan.outstanding().is_none()
+                && next_action(plan) == Action::Finish)
+        {
+            let planned = plan.plan.lifetime.ok_or(InvalidPlan::MissingLifetime)?;
+            let lifetime = self.cluster.lifetime().await?;
+            if lifetime != planned {
+                return Err(ControlError::Refused(ControlFailure::WrongCluster(
+                    planned.0, lifetime.0,
+                ))
+                .into());
+            }
+        }
         let mut may_clear = resume
             && self
                 .journal
@@ -348,7 +407,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 .open_plan()
                 .is_some_and(|plan| plan.recovery.is_some());
         loop {
-            self.take_cancel_marker()?;
+            let _cancelled = self.take_cancel_marker()?;
             let Some(plan) = self.journal.state().open_plan().cloned() else {
                 return match self
                     .journal
@@ -395,7 +454,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 Action::Start(slot) => self.start(slot).await?,
                 Action::Rejoin(slot) => self.rejoin(slot).await?,
                 Action::Close(slot) => self.close(slot).await?,
-                Action::Finish => self.finish_plan(&plan)?,
+                Action::Finish => self.finish_plan(&plan).await?,
             }
         }
     }
@@ -404,7 +463,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         match intent.effect {
             IntendedEffect::OpenMaintenance => self.settle_open(intent).await,
             IntendedEffect::StopProcess => self.settle_stop(intent, true).await,
-            IntendedEffect::StartProcess { .. } => self.settle_start(intent).await,
+            IntendedEffect::StartProcess { .. } => self.settle_start(intent, true).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
             IntendedEffect::CloseMaintenance => self.settle_close(intent).await,
             IntendedEffect::Coordinated(_) => Err(RollingError::IncompleteStep(
@@ -413,7 +472,13 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         }
     }
 
-    fn finish_plan(&mut self, plan: &PlanState<RollingPlan>) -> Result<(), RollingError> {
+    async fn finish_plan(&mut self, plan: &PlanState<RollingPlan>) -> Result<(), RollingError> {
+        if !plan.cancel_requested {
+            let members = self.cluster.members().await?;
+            if let Some(Gate::Halt(cause, choice, detail)) = roster_gate(plan, &members) {
+                return self.halt(None, cause, choice, detail);
+            }
+        }
         let generation = plan.generation;
         let entry = if plan.cancel_requested {
             tracing::warn!(
@@ -484,7 +549,8 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             Ok(members) => members,
             Err(error) => return Gate::Wait(error.to_string()),
         };
-        if let Some(gate) = disk_gate(plan, &members, slot) {
+        if let Some(gate) = roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
+        {
             return gate;
         }
         if let Some(node) = unready_voter(plan, &members, None) {
@@ -605,6 +671,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         };
         let deadline = Instant::now() + self.policy.stop_budget;
         loop {
+            if self.take_cancel_marker()? {
+                return Ok(());
+            }
             let state = match self.executor.probe(&process).await {
                 Ok(state) => state,
                 Err(ExecutorError::Uncertain(_)) if Instant::now() < deadline => {
@@ -623,12 +692,41 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             }
             match self.stop_gate(&plan, slot, operation).await {
                 Gate::Open(authorization) => {
+                    if self.take_cancel_marker()? {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return self.halt(
+                            Some(slot),
+                            RecoveryCause::StopNotSafe,
+                            RecoveryChoice::ClearBlockerThenResume,
+                            format!("the stop budget for {slot} expired"),
+                        );
+                    }
                     let intent = self.intend(
                         IntendedEffect::StopProcess,
                         authorization.expected(Some(operation)),
                         target,
                     )?;
-                    return self.settle_stop(&intent, false).await;
+                    self.settle_stop(&intent, false).await?;
+                    if !self
+                        .journal
+                        .state()
+                        .open_plan()
+                        .and_then(|active| active.steps.last())
+                        .is_some_and(|step| {
+                            matches!(
+                                step.outcome,
+                                Some(StepOutcome::Withheld {
+                                    reason: WithheldReason::AssessmentChanged,
+                                    ..
+                                })
+                            )
+                        })
+                    {
+                        return Ok(());
+                    }
+                    self.pause().await;
                 }
                 Gate::Wait(reason) if Instant::now() < deadline => {
                     tracing::debug!(slot = slot.0, "Waiting to stop {slot}: {reason}.");
@@ -660,6 +758,10 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             Ok(members) => members,
             Err(error) => return Gate::Wait(error.to_string()),
         };
+        let applied = match self.cluster.applied_position(members.observer).await {
+            Ok(applied) => applied,
+            Err(error) => return Gate::Wait(error.to_string()),
+        };
         let view = match self.cluster.operation(operation).await {
             Ok(view) => view,
             Err(error) => return Gate::Wait(error.to_string()),
@@ -679,7 +781,8 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 format!("{operation} is {} on {}", view.state, view.slot),
             );
         }
-        if let Some(gate) = disk_gate(plan, &members, slot) {
+        if let Some(gate) = roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
+        {
             return gate;
         }
         if let Some(node) = unready_voter(plan, &members, Some(slot)) {
@@ -711,15 +814,12 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 ));
             }
         }
-        match self.cluster.applied_position(members.observer).await {
-            Ok(applied) => Gate::Open(Authorization {
-                revision: members.revision,
-                observer: members.observer,
-                metadata_view: members.metadata_view,
-                floor: Some(applied),
-            }),
-            Err(error) => Gate::Wait(error.to_string()),
-        }
+        Gate::Open(Authorization {
+            revision: members.revision,
+            observer: members.observer,
+            metadata_view: members.metadata_view,
+            floor: Some(applied),
+        })
     }
 
     async fn settle_stop(
@@ -757,6 +857,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 }
                 Err(error) => return self.supervisor_halt(slot, &error),
             }
+            let process_id = self.cluster.process_id(slot).await;
+            if !uncertain && self.take_cancel_marker()? {
+                return self.withhold(
+                    intent,
+                    WithheldReason::AssessmentChanged,
+                    "cancelled before dispatch",
+                );
+            }
             match self.stop_gate(&plan, slot, operation).await {
                 Gate::Open(_) => {}
                 Gate::Wait(_) if uncertain && Instant::now() < deadline => {
@@ -779,7 +887,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     return self.withhold(intent, WithheldReason::AssessmentChanged, &reason);
                 }
             }
-            let pid = match self.cluster.process_id(slot).await {
+            let pid = match process_id {
                 Ok(pid) => pid,
                 Err(_) if Instant::now() < deadline => {
                     self.pause().await;
@@ -795,15 +903,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 }
             };
             if pid != process.pid.0 {
-                return self.halt(
-                    Some(slot),
-                    RecoveryCause::ForeignOccupant,
-                    RecoveryChoice::RemoveForeignProcessThenResume,
-                    format!(
-                        "the server on {slot} reports pid {pid}, expected {}",
-                        process.pid.0
-                    ),
-                );
+                return self.wrong_process(slot, process.pid.0, pid);
             }
             if self.dispatch_stop(intent, &process).await? {
                 return Ok(());
@@ -819,6 +919,20 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             uncertain = true;
             self.pause().await;
         }
+    }
+
+    fn wrong_process(
+        &mut self,
+        slot: NodeSlot,
+        expected: u32,
+        pid: u32,
+    ) -> Result<(), RollingError> {
+        self.halt(
+            Some(slot),
+            RecoveryCause::ForeignOccupant,
+            RecoveryChoice::RemoveForeignProcessThenResume,
+            format!("the server on {slot} reports pid {pid}, expected {expected}"),
+        )
     }
 
     async fn stopped(
@@ -848,6 +962,13 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         error: &ExecutorError,
     ) -> Result<(), RollingError> {
         let (cause, choice) = match error {
+            ExecutorError::Refused {
+                kind: ExecutorRefusal::WrongDisk,
+                ..
+            } => (
+                RecoveryCause::WrongDisk,
+                RecoveryChoice::ReattachDiskThenResume,
+            ),
             ExecutorError::Refused {
                 kind: ExecutorRefusal::ForeignOccupant | ExecutorRefusal::IdentityMismatch,
                 ..
@@ -940,13 +1061,25 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 boot: None,
             },
         )?;
-        self.settle_start(&intent).await
+        self.settle_start(&intent, false).await
     }
 
-    async fn settle_start(&mut self, intent: &StepIntent) -> Result<(), RollingError> {
+    async fn settle_start(
+        &mut self,
+        intent: &StepIntent,
+        mut uncertain: bool,
+    ) -> Result<(), RollingError> {
         let plan = self.open_plan()?;
         let slot = intent.target.slot;
-        let selected = plan.plan.target.clone();
+        let selected = &plan.plan.target;
+        let configuration = plan
+            .plan
+            .processes
+            .get(&slot)
+            .ok_or(RollingError::IncompleteStep(
+                "a start names a planned configuration",
+            ))?
+            .configuration;
         let deadline = Instant::now() + self.policy.request_budget;
         loop {
             let occupants = match self.executor.occupants(slot).await {
@@ -960,11 +1093,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             match occupants.as_slice() {
                 [] => {}
                 [process]
-                    if process.executable == selected.digest
-                        && plan.plan.processes.get(&slot).is_some_and(|planned| {
-                            planned.configuration == process.configuration
-                        }) =>
+                    if uncertain
+                        && process.executable == selected.digest
+                        && process.configuration == configuration =>
                 {
+                    if let Err(error) = self
+                        .executor
+                        .verify_started(process, intent.target.disk)
+                        .await
+                    {
+                        return self.supervisor_halt(slot, &error);
+                    }
                     tracing::info!(
                         slot = slot.0,
                         pid = process.pid.0,
@@ -981,7 +1120,11 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 }
                 others => return self.foreign(intent, others),
             }
-            match self.executor.start(slot, &selected).await {
+            match self
+                .executor
+                .start(slot, selected, configuration, intent.target.disk)
+                .await
+            {
                 Ok(process) => {
                     return self.finish(
                         intent,
@@ -992,6 +1135,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     );
                 }
                 Err(ExecutorError::Uncertain(detail)) if Instant::now() < deadline => {
+                    uncertain = true;
                     tracing::warn!(
                         slot = slot.0,
                         "The start reply for {slot} was lost: {detail}."
@@ -999,32 +1143,42 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     self.pause().await;
                 }
                 Err(ExecutorError::Refused {
-                    kind: ExecutorRefusal::ExecutableChanged,
-                    detail,
-                }) => {
-                    self.withhold(intent, WithheldReason::StartFailed, &detail)?;
-                    return self.halt(
-                        Some(slot),
-                        RecoveryCause::ExecutableChanged,
-                        RecoveryChoice::RestoreExecutableThenResume,
-                        detail,
-                    );
-                }
-                Err(ExecutorError::Refused {
                     kind: ExecutorRefusal::VolumeHeld,
                     ..
                 }) if Instant::now() < deadline => self.pause().await,
-                Err(error) => {
-                    self.withhold(intent, WithheldReason::StartFailed, &error.to_string())?;
-                    return self.halt(
-                        Some(slot),
-                        RecoveryCause::TargetStartFailed,
-                        RecoveryChoice::RepairForwardOrCoordinatedRestore,
-                        error.to_string(),
-                    );
-                }
+                Err(error) => return self.start_failed(intent, &error),
             }
         }
+    }
+
+    fn start_failed(
+        &mut self,
+        intent: &StepIntent,
+        error: &ExecutorError,
+    ) -> Result<(), RollingError> {
+        let detail = error.to_string();
+        self.withhold(intent, WithheldReason::StartFailed, &detail)?;
+        let (cause, choice) = match error {
+            ExecutorError::Refused {
+                kind: ExecutorRefusal::WrongDisk,
+                ..
+            } => (
+                RecoveryCause::WrongDisk,
+                RecoveryChoice::ReattachDiskThenResume,
+            ),
+            ExecutorError::Refused {
+                kind: ExecutorRefusal::ExecutableChanged,
+                ..
+            } => (
+                RecoveryCause::ExecutableChanged,
+                RecoveryChoice::RestoreExecutableThenResume,
+            ),
+            ExecutorError::Refused { .. } | ExecutorError::Uncertain(_) => (
+                RecoveryCause::TargetStartFailed,
+                RecoveryChoice::RepairForwardOrCoordinatedRestore,
+            ),
+        };
+        self.halt(Some(intent.target.slot), cause, choice, detail)
     }
 
     async fn rejoin(&mut self, slot: NodeSlot) -> Result<(), RollingError> {
@@ -1153,6 +1307,29 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         if member.health != NodeHealth::Ready {
             return Err(missing(format!("{slot} is {}", member.health)));
         }
+        let retry_after = self.policy.poll_interval.max(GAUGE_POLL_INTERVAL);
+        if let Some(lost) = unready_voter(plan, &members, Some(slot)) {
+            return Err(Missing {
+                reason: format!("{lost} is not ready"),
+                other_lost: Some(lost),
+                wrong_disk: false,
+                retry_after,
+            });
+        }
+        self.executor
+            .verify_started(process, intent.target.disk)
+            .await
+            .map_err(|error| Missing {
+                wrong_disk: matches!(
+                    error,
+                    ExecutorError::Refused {
+                        kind: ExecutorRefusal::WrongDisk,
+                        ..
+                    }
+                ),
+                retry_after,
+                ..missing(error.to_string())
+            })?;
         let floor = match (intent.expected.observer, intent.expected.applied_floor) {
             (Some(observer), Some(floor)) if observer == members.observer => floor,
             _ => self
@@ -1161,7 +1338,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 .await
                 .map_err(|error| missing(error.to_string()))?,
         };
-        let retry_after = self.policy.poll_interval.max(GAUGE_POLL_INTERVAL);
         let evidence = self
             .cluster
             .rejoin_evidence(slot, floor, process.pid.0)
@@ -1189,14 +1365,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                     "{slot} has {} copies awaiting load, {} recovering and {} untrusted",
                     evidence.awaiting_load, evidence.storage_recovering, evidence.untrusted_log
                 ))
-            });
-        }
-        if let Some(lost) = unready_voter(plan, &members, Some(slot)) {
-            return Err(Missing {
-                reason: format!("{lost} is not ready"),
-                other_lost: Some(lost),
-                wrong_disk: false,
-                retry_after,
             });
         }
         Ok(StepOutcome::Rejoined {
@@ -1252,30 +1420,6 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         let slot = intent.target.slot;
         let plan = self.open_plan()?;
         let process = current_process(&plan, slot)?;
-        if self.executor.probe(&process).await? == ProcessState::Exited {
-            let repeated = plan.steps.iter().any(|step| {
-                step.intent.target.slot == slot
-                    && step.intent.effect == IntendedEffect::CloseMaintenance
-                    && matches!(
-                        step.outcome,
-                        Some(StepOutcome::Withheld {
-                            reason: WithheldReason::StartFailed,
-                            ..
-                        })
-                    )
-            });
-            let detail = "the process exited before its maintenance window closed";
-            self.withhold(intent, WithheldReason::StartFailed, detail)?;
-            if repeated {
-                return self.halt(
-                    Some(slot),
-                    RecoveryCause::TargetStartFailed,
-                    RecoveryChoice::RepairForwardOrCoordinatedRestore,
-                    detail.to_owned(),
-                );
-            }
-            return Ok(());
-        }
         let operation = intent
             .expected
             .operation
@@ -1286,7 +1430,32 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             .ok_or(RollingError::IncompleteStep("a close names its revision"))?;
         let deadline = Instant::now() + self.policy.request_budget;
         loop {
-            let failure = match self.cluster.operation(operation).await {
+            let status = self.cluster.operation(operation).await;
+            if self.executor.probe(&process).await? == ProcessState::Exited {
+                let repeated = plan.steps.iter().any(|step| {
+                    step.intent.target.slot == slot
+                        && step.intent.effect == IntendedEffect::CloseMaintenance
+                        && matches!(
+                            step.outcome,
+                            Some(StepOutcome::Withheld {
+                                reason: WithheldReason::StartFailed,
+                                ..
+                            })
+                        )
+                });
+                let detail = "the process exited before its maintenance window closed";
+                self.withhold(intent, WithheldReason::StartFailed, detail)?;
+                if repeated {
+                    return self.halt(
+                        Some(slot),
+                        RecoveryCause::TargetStartFailed,
+                        RecoveryChoice::RepairForwardOrCoordinatedRestore,
+                        detail.to_owned(),
+                    );
+                }
+                return Ok(());
+            }
+            let failure = match status {
                 Ok(view) if view.state == ClusterOperationState::Cancelled => {
                     tracing::info!(
                         slot = slot.0,
@@ -1446,51 +1615,26 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         Ok(())
     }
 
-    fn take_cancel_marker(&mut self) -> Result<(), RollingError> {
-        let marker = self.journal.directory().join(CANCEL_MARKER);
-        let pending = marker.with_extension("applying");
-        // Claim the marker by rename. A concurrent cancel can then publish a fresh one without losing it.
-        if pending.try_exists().map_err(|source| JournalError::Io {
-            path: pending.clone(),
-            source,
-        })? {
-            self.apply_cancel_marker(&pending)?;
-        }
-        match fs::rename(&marker, &pending) {
-            Ok(()) => self.apply_cancel_marker(&pending),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(JournalError::Io {
-                path: marker,
-                source,
-            }
-            .into()),
-        }
-    }
-
-    fn apply_cancel_marker(&mut self, path: &std::path::Path) -> Result<(), RollingError> {
+    fn take_cancel_marker(&mut self) -> Result<bool, RollingError> {
+        let Some(plan) = self.journal.state().open_plan() else {
+            return Ok(false);
+        };
+        let path = self
+            .journal
+            .directory()
+            .join(cancel_marker(plan.generation));
         let at_marker = |source| JournalError::Io {
-            path: path.to_owned(),
+            path: path.clone(),
             source,
         };
-        let text = fs::read_to_string(path).map_err(at_marker)?;
-        // A generation survives an executor change and cannot be reused after compaction.
-        let generation = text
-            .split_whitespace()
-            .next()
-            .and_then(|field| field.parse::<u64>().ok());
-        match self.journal.state().open_plan() {
-            Some(plan) if generation == Some(plan.generation.0) => {
-                if !plan.cancel_requested {
-                    self.request_cancel()?;
-                }
-            }
-            _ => tracing::warn!(
-                ?generation,
-                "Discarding a cancellation without a matching open plan"
-            ),
+        if !path.try_exists().map_err(at_marker)? {
+            return Ok(plan.cancel_requested);
         }
-        fs::remove_file(path).map_err(at_marker)?;
-        Ok(())
+        if !plan.cancel_requested {
+            self.request_cancel()?;
+        }
+        fs::remove_file(&path).map_err(at_marker)?;
+        Ok(true)
     }
 
     async fn pause(&self) {
@@ -1653,9 +1797,10 @@ pub fn deployment_observation(survey: &Survey) -> DeploymentObservation {
     DeploymentObservation {
         lifetime: survey.lifetime,
         slots,
-        committed_groups: BTreeSet::from([METADATA_NAMESPACE]),
+        committed_groups: BTreeMap::from([(METADATA_NAMESPACE, 0)]),
         groups: vec![GroupEvidence {
             namespace: METADATA_NAMESPACE,
+            created_revision: 0,
             voters,
             eligible,
             busy: None,
@@ -1702,22 +1847,19 @@ pub fn rolling_plan(
         slots.sort_by_key(|slot| (*slot == survey.members.observer, *slot));
         slots
     });
-    if survey
-        .releases
-        .values()
-        .any(|release| release.key == target.identity.key && *release != target.identity)
-    {
-        return Err(InvalidPlan::DifferentFormats.into());
-    }
+    survey.check_target(&target)?;
     let sources: BTreeSet<_> = survey
         .releases
         .values()
         .map(|release| &release.key)
         .collect();
-    let [source] = sources.into_iter().collect::<Vec<_>>()[..] else {
-        return Err(InvalidPlan::MixedSource.into());
-    };
+    let source = *sources
+        .first()
+        .filter(|_| sources.len() == 1)
+        .ok_or(InvalidPlan::MixedSource)?;
     let plan = RollingPlan {
+        selection_epoch: None,
+        lifetime: Some(survey.lifetime),
         source: source.clone(),
         target,
         voters: members
@@ -1737,13 +1879,25 @@ pub fn rolling_plan(
 }
 
 fn validate(plan: &RollingPlan) -> Result<(), RollingError> {
+    if plan.lifetime.is_none() {
+        return Err(InvalidPlan::MissingLifetime.into());
+    }
     let unique: BTreeSet<&NodeSlot> = plan.order.iter().collect();
     if unique.len() != plan.order.len() || plan.order.is_empty() || unique.len() != plan.disks.len()
     {
         return Err(InvalidPlan::IncompleteOrder.into());
     }
     for slot in &plan.order {
-        if !plan.disks.contains_key(slot) || !plan.processes.contains_key(slot) {
+        if plan.source == plan.target.identity.key
+            && plan
+                .processes
+                .get(slot)
+                .is_some_and(|process| process.executable != plan.target.digest)
+        {
+            return Err(InvalidPlan::DifferentExecutable(*slot).into());
+        }
+        if plan.disks.get(slot).is_none_or(|disk| disk.0 == 0) || !plan.processes.contains_key(slot)
+        {
             return Err(InvalidPlan::UnverifiedSlot(*slot).into());
         }
     }
@@ -1843,6 +1997,26 @@ fn planned_disk(
         .ok_or(RollingError::IncompleteStep(
             "every planned slot has a disk",
         ))
+}
+
+fn roster_gate(plan: &PlanState<RollingPlan>, members: &MembersView) -> Option<Gate> {
+    let mut active = members
+        .members
+        .iter()
+        .filter(|member| member.role != MemberRole::None);
+    if active.clone().count() != plan.plan.disks.len()
+        || active.any(|member| {
+            !plan.plan.disks.contains_key(&member.slot)
+                || (member.role == MemberRole::Voter) != plan.plan.voters.contains(&member.slot)
+        })
+    {
+        return Some(Gate::Halt(
+            RecoveryCause::MaintenanceRefused,
+            RecoveryChoice::ClearBlockerThenResume,
+            "the voter or learner roster differs from the accepted plan".into(),
+        ));
+    }
+    None
 }
 
 fn disk_gate(plan: &PlanState<RollingPlan>, members: &MembersView, slot: NodeSlot) -> Option<Gate> {

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod canaries;
+
+use self::canaries::Observations;
 use super::{
     BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger, CoordinatedPlan, IdentityProof,
     Ledger, LedgerEntry, PinnedBuild, PlannedSlot, RecoveryRecord, RehearsalReport, RestartError,
@@ -23,8 +26,9 @@ use super::{
 use crate::assessment::{
     DeploymentObservation, GroupEvidence, SlotHealth, SlotObservation, SlotRole, VolumeCapacity,
 };
-use crate::cluster_control::{ClusterEndpoint, Credentials};
+use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
+use crate::journal::{IntendedEffect, PlanState};
 use crate::selection::{
     self, FileSelectors, Reconciliation, Selection, SelectionError, SlotSelection,
     read_root_identity,
@@ -35,10 +39,7 @@ use crate::supervisor::{
     StopReport, Supervisor, SupervisorError, digest_file,
 };
 use async_trait::async_trait;
-use iggy::prelude::{
-    Client, Consumer, Identifier, IdentityInfo, IggyError, MessageClient, PollOptions,
-    PollingStrategy, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, UserClient,
-};
+use iggy::prelude::IdentityInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,23 +47,23 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::ControlFlow;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 const DATA_PATH_VARIABLE: &str = "IGGY_PATH";
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
+const ENV_PATH_VARIABLE: &str = "IGGY_ENV_PATH";
 const PREFLIGHT_FLAG: &str = "--storage-preflight";
 const WIRE_LOG_FIELD: &str = "replica_wire_revision=";
 const APPLIED_OP: &str = "applied op ";
 const CHECKPOINT_OP: &str = "checkpoint op ";
 const LOGIN_PATH: &str = "/users/login";
 const STATS_PATH: &str = "/stats";
-const POLL_PAGE: u32 = 1000;
 const COPY_WORKERS: usize = 4;
 const REHEARSAL_ATTEMPTS: usize = 3;
 const CLONE_PORTS: &str = "ports.json";
@@ -127,28 +128,6 @@ struct ClonePorts {
 
 type Ports = BTreeMap<NodeSlot, ClonePorts>;
 
-#[derive(Default)]
-struct Observations {
-    ready: BTreeSet<NodeSlot>,
-    existing: BTreeSet<NodeSlot>,
-    histories: BTreeMap<NodeSlot, Vec<Vec<LedgerEntry>>>,
-    clients: BTreeMap<NodeSlot, TcpClient>,
-}
-
-impl Observations {
-    async fn disconnect(self, timeout: Duration) {
-        for client in self.clients.into_values() {
-            match tokio::time::timeout(timeout, client.disconnect()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!("The canary client did not disconnect cleanly: {error}");
-                }
-                Err(_) => tracing::debug!("The canary client timed out on disconnect"),
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum LedgerCheck<'ledger> {
     Stable,
@@ -163,12 +142,65 @@ impl LocalRestartExecutor {
     /// Returns the supervisor refusal of the launches.
     pub fn new(settings: RestartSettings) -> Result<Self, SupervisorError> {
         let control = Supervisor::new(settings.launches.clone())?;
-        Ok(Self {
+        Ok(Self::with_control(settings, control))
+    }
+
+    /// Reopen a recorded plan on the original slots, including an interrupted restore swap.
+    ///
+    /// # Errors
+    /// Refuses changed paths, automatic restarts and absent disks without a pending swap.
+    pub fn resume(
+        settings: RestartSettings,
+        open: &PlanState<CoordinatedPlan>,
+    ) -> Result<Self, RestartError> {
+        if !settings.restart_policies_disabled {
+            return Err(RestartError::InvalidPlan(
+                "disable automatic restarts before resuming the coordinated plan",
+            ));
+        }
+        let planned = &open.plan.slots;
+        let directories: BTreeMap<_, _> = settings
+            .launches
+            .iter()
+            .map(|launch| (launch.slot, &launch.data_directory))
+            .collect();
+        if planned.len() != directories.len()
+            || planned.iter().any(|(slot, choice)| {
+                directories.get(slot).copied() != Some(&choice.data_directory)
+            })
+        {
+            return Err(SelectionError::from(selection::Contradiction::DeploymentChanged).into());
+        }
+        let mut pending = BTreeSet::new();
+        if let Some(record) = &open.plan.recovery
+            && open.plan.kind == super::CoordinatedKind::Restore
+            && matches!(open.outstanding().map(|intent| intent.effect),
+                Some(IntendedEffect::Coordinated(super::CoordinatedEffect::RestoreSet { backup })) if backup == record.backup.recovery_point)
+        {
+            for (slot, copy) in &record.backup.slots {
+                let (staged, kept) = swap_paths(&copy.source, open.generation);
+                if !copy.source.exists()
+                    && directories.get(slot).copied() == Some(&copy.source)
+                    && kept.is_dir()
+                    && !kept.is_symlink()
+                    && staged.is_dir()
+                    && !staged.is_symlink()
+                {
+                    let _pending = pending.insert(*slot);
+                }
+            }
+        }
+        let control = Supervisor::with_pending_swaps(settings.launches.clone(), &pending)?;
+        Ok(Self::with_control(settings, control))
+    }
+
+    fn with_control(settings: RestartSettings, control: Supervisor) -> Self {
+        Self {
             settings,
             control,
             builds: BTreeMap::new(),
             http: reqwest::Client::new(),
-        })
+        }
     }
 
     /// The supervisor of the current launches.
@@ -200,7 +232,8 @@ impl LocalRestartExecutor {
         target: &PinnedBuild,
     ) -> Result<BTreeMap<NodeSlot, PlannedSlot>, RestartError> {
         for build in [source, target] {
-            for launch in launches_for(&self.settings.launches, build) {
+            for mut launch in launches_for(&self.settings.launches, build) {
+                resolve_environment(&mut launch)?;
                 let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
             }
         }
@@ -238,6 +271,16 @@ impl LocalRestartExecutor {
         root: &Path,
         recovery: RecoveryRecord,
         reserve: u64,
+    ) -> Result<CoordinatedPlan, RestartError> {
+        self.restore_from(root, recovery, reserve, None)
+    }
+
+    pub(super) fn restore_from(
+        &mut self,
+        root: &Path,
+        recovery: RecoveryRecord,
+        reserve: u64,
+        current: Option<(&PinnedBuild, &Selection)>,
     ) -> Result<CoordinatedPlan, RestartError> {
         if !self.settings.restart_policies_disabled {
             return Err(RestartError::InvalidPlan(
@@ -290,26 +333,22 @@ impl LocalRestartExecutor {
                     "the original launch configuration changed",
                 ));
             }
-            let occupants = self.control.occupants(*slot)?;
-            if occupants.len() > 1 {
-                return Err(RestartError::InvalidPlan(
-                    "multiple processes occupy a restore volume",
-                ));
-            }
+            let process = self.restore_occupant(*slot, current)?;
             let _slot = slots.insert(
                 *slot,
                 PlannedSlot {
                     data_directory: choice.data_directory.clone(),
                     root: choice.root,
-                    process: occupants.first().copied(),
-                    source_configuration: choice.configuration,
+                    process,
+                    source_configuration: process
+                        .map_or(choice.configuration, |process| process.configuration),
                     target_configuration: choice.configuration,
                 },
             );
         }
         Ok(CoordinatedPlan {
             kind: super::CoordinatedKind::Restore,
-            source: recovery.build.clone(),
+            source: current.map_or(&recovery.build, |(build, _)| build).clone(),
             target: recovery.build.clone(),
             slots,
             backup: BackupSettings {
@@ -345,20 +384,10 @@ impl LocalRestartExecutor {
         lifetime: ClusterLifetime,
         slots: &BTreeMap<NodeSlot, PlannedSlot>,
         source: &PinnedBuild,
+        target: &PinnedBuild,
         backup: &BackupSettings,
     ) -> Result<DeploymentObservation, RestartError> {
-        for launch in &self.settings.launches {
-            let _roster = rehearsal_roster(launch, self.control.slots().collect())?;
-            let store = configured_store(launch)?;
-            if store
-                .as_ref()
-                .is_some_and(|path| !backup.object_stores.contains(path))
-            {
-                return Err(RestartError::InvalidPlan(
-                    "the configured filesystem store must be in the backup set",
-                ));
-            }
-        }
+        self.check_rehearsal(source, target, backup)?;
         let mut observed = Vec::with_capacity(slots.len());
         let mut bytes = 0_u64;
         for (slot, planned) in slots {
@@ -403,8 +432,9 @@ impl LocalRestartExecutor {
         check_paths(slots, backup)?;
         Ok(DeploymentObservation {
             lifetime,
-            committed_groups: BTreeSet::from([crate::rolling::METADATA_NAMESPACE]),
+            committed_groups: BTreeMap::from([(crate::rolling::METADATA_NAMESPACE, 0)]),
             groups: vec![GroupEvidence {
+                created_revision: 0,
                 namespace: crate::rolling::METADATA_NAMESPACE,
                 voters: observed
                     .iter()
@@ -419,10 +449,73 @@ impl LocalRestartExecutor {
                 busy: None,
             }],
             slots: observed,
-            pending_operations: Vec::new(),
+            pending_operations: SdkClusterControl::new(
+                self.settings.endpoints.clone(),
+                self.settings.credentials.clone(),
+                self.settings.call_timeout,
+            )?
+            .members()
+            .await?
+            .active_operation
+            .map(|operation| operation.to_string())
+            .into_iter()
+            .collect(),
             volumes,
             recovery_point: None,
         })
+    }
+
+    fn restore_occupant(
+        &mut self,
+        slot: NodeSlot,
+        current: Option<(&PinnedBuild, &Selection)>,
+    ) -> Result<Option<ProcessIdentity>, RestartError> {
+        let occupants = if let Some((build, selected)) = current {
+            let occupants = self.supervisor_for(build)?.occupants(slot)?;
+            if occupants.iter().any(|process| {
+                process.executable != build.digest
+                    || selected
+                        .slots
+                        .get(&slot)
+                        .is_none_or(|entry| entry.configuration != process.configuration)
+            }) {
+                return Err(RestartError::InvalidPlan(
+                    "a restore occupant differs from the selected launch",
+                ));
+            }
+            occupants
+        } else {
+            self.control.occupants(slot)?
+        };
+        if occupants.len() > 1 {
+            return Err(RestartError::InvalidPlan(
+                "multiple processes occupy a restore volume",
+            ));
+        }
+        Ok(occupants.first().copied())
+    }
+
+    fn check_rehearsal(
+        &self,
+        source: &PinnedBuild,
+        target: &PinnedBuild,
+        backup: &BackupSettings,
+    ) -> Result<(), ExecutorError> {
+        for build in [source, target] {
+            for mut launch in launches_for(&self.settings.launches, build) {
+                resolve_environment(&mut launch)?;
+                let _roster = rehearsal_roster(&launch, self.control.slots().collect())?;
+                if let Some(store) = configured_store(&launch)?
+                    && !backup.object_stores.contains(&store)
+                {
+                    return Err(unavailable(format!(
+                        "the configured filesystem store {} must be in the backup set",
+                        store.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn supervisor_for(&mut self, build: &PinnedBuild) -> Result<&mut Supervisor, SupervisorError> {
@@ -446,7 +539,7 @@ impl LocalRestartExecutor {
         ports: &Ports,
     ) -> Result<RestartSettings, ExecutorError> {
         let mut settings = self.settings.clone();
-        settings.launches = clone_launches(&settings.launches, build, root);
+        settings.launches = clone_launches(&settings.launches, build, root)?;
         for endpoint in &mut settings.endpoints {
             let own = ports
                 .get(&endpoint.slot)
@@ -493,7 +586,13 @@ impl LocalRestartExecutor {
                         log.contains("Address already in use") || log.contains("AddrInUse")
                     })
                 });
-            self.clear_rehearsal(root, build, &plan.backup.object_stores)?;
+            check_reservation(
+                root.parent()
+                    .ok_or_else(|| unavailable("no rehearsal generation".into()))?,
+                plan,
+            )?;
+            self.clear_rehearsal(root, build, &plan.backup.object_stores)
+                .await?;
             if collision && attempt < REHEARSAL_ATTEMPTS {
                 tracing::warn!(
                     attempt,
@@ -516,7 +615,7 @@ impl LocalRestartExecutor {
         root: &Path,
         check: LedgerCheck<'_>,
     ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
-        let templates = clone_launches(&self.settings.launches, build, root);
+        let templates = clone_launches(&self.settings.launches, build, root)?;
         let source = backup.clone();
         let directory = root.to_path_buf();
         let reserve = plan.backup.reserve;
@@ -531,7 +630,9 @@ impl LocalRestartExecutor {
         let isolated = Self::new(settings)?;
         let mut metadata = MetadataPosition(0);
         for launch in &launches {
-            metadata = metadata.max(metadata_position(&run_preflight(launch)?));
+            metadata = metadata.max(metadata_position(
+                &run_preflight(launch, self.settings.boot_budget).await?,
+            ));
         }
         let mut supervisor = Supervisor::new(launches.clone())?;
         let mut processes = BTreeMap::new();
@@ -541,7 +642,7 @@ impl LocalRestartExecutor {
             let process = match supervisor.start(launch.slot, &build.executable, build.digest) {
                 Ok(process) => process,
                 Err(error) => {
-                    isolated.stop_clones(&mut supervisor)?;
+                    isolated.stop_clones(&mut supervisor).await?;
                     return Err(error.into());
                 }
             };
@@ -557,8 +658,8 @@ impl LocalRestartExecutor {
                 check,
             )
             .await;
-        isolated.stop_clones(&mut supervisor)?;
-        let served = result?;
+        isolated.stop_clones(&mut supervisor).await?;
+        let (served, _) = result?;
         let mut growth = 0;
         for launch in &launches {
             let before = backup.slots.get(&launch.slot).map_or(0, |copy| copy.bytes);
@@ -578,10 +679,10 @@ impl LocalRestartExecutor {
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         canaries: &[Canary],
         check: LedgerCheck<'_>,
-    ) -> Result<Ledger, ExecutorError> {
+    ) -> Result<(Ledger, usize), ExecutorError> {
         let deadline = Instant::now() + self.settings.boot_budget;
         let wire = build.identity.key.wire.0;
-        let mut previous: Option<Ledger> = None;
+        let mut previous = None;
         let mut last_failure = String::from("nothing was observed");
         let mut observed = Observations::default();
         if let LedgerCheck::Prefix(_, planned) = check {
@@ -593,36 +694,28 @@ impl LocalRestartExecutor {
             }
         }
         let result = loop {
-            match self
-                .observe_set(
-                    supervisor,
-                    launches,
-                    wire,
-                    processes,
-                    canaries,
-                    &mut observed,
-                )
+            let result = match self
+                .observe_set(supervisor, launches, wire, processes, &mut observed)
                 .await
             {
-                Ok(ledger) => match check {
-                    LedgerCheck::Exact(expected) if ledger == *expected => break Ok(ledger),
-                    LedgerCheck::Prefix(expected, _) if ledger.starts_with(expected) => {
-                        break Ok(ledger);
+                Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(additional) => {
+                    let count = message_count(&observed.sample);
+                    if !matches!(check, LedgerCheck::Stable) || previous == Some(count) {
+                        break Ok((std::mem::take(&mut observed.sample), additional));
                     }
-                    LedgerCheck::Exact(expected) | LedgerCheck::Prefix(expected, _) => {
-                        last_failure = format!(
-                            "the canaries served {} messages, the cutoff holds {}",
-                            message_count(&ledger),
-                            message_count(expected)
-                        );
-                    }
-                    LedgerCheck::Stable if previous.as_ref() == Some(&ledger) => break Ok(ledger),
-                    LedgerCheck::Stable => previous = Some(ledger),
-                },
+                    previous = Some(count);
+                }
                 Err(Observation::Fatal(detail)) => {
                     break Err(refused(ExecutorRefusal::StartFailed, detail));
                 }
-                Err(Observation::Pending(detail)) => last_failure = detail,
+                Err(Observation::Pending(detail)) => {
+                    previous = None;
+                    last_failure = detail;
+                }
             }
             if Instant::now() >= deadline {
                 break Err(refused(ExecutorRefusal::StartFailed, last_failure));
@@ -639,9 +732,8 @@ impl LocalRestartExecutor {
         launches: &[SlotLaunch],
         wire: u32,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
-        canaries: &[Canary],
         observed: &mut Observations,
-    ) -> Result<Ledger, Observation> {
+    ) -> Result<(), Observation> {
         for (slot, process) in processes {
             if supervisor
                 .probe(process)
@@ -699,9 +791,7 @@ impl LocalRestartExecutor {
                 }
             }
         }
-        self.read_ledger(canaries, observed)
-            .await
-            .map_err(Observation::Pending)
+        Ok(())
     }
 
     async fn process_id(&self, base: &str) -> Result<u32, String> {
@@ -739,143 +829,7 @@ impl LocalRestartExecutor {
         Ok(stats.process_id)
     }
 
-    /// The longest history of every canary any node serves.
-    async fn read_ledger(
-        &self,
-        canaries: &[Canary],
-        observed: &mut Observations,
-    ) -> Result<Ledger, String> {
-        let mut failures = Vec::new();
-        for endpoint in &self.settings.endpoints {
-            if let Err(error) = self.read_from(endpoint, canaries, observed).await {
-                let _failed = observed.clients.remove(&endpoint.slot);
-                let _stale = observed.histories.remove(&endpoint.slot);
-                failures.push(format!("{}: {error}", endpoint.slot));
-            }
-        }
-        let partitions = canaries
-            .iter()
-            .enumerate()
-            .map(|(index, canary)| {
-                observed
-                    .histories
-                    .values()
-                    .filter_map(|histories| histories.get(index))
-                    .max_by_key(|entries| entries.len())
-                    .map(|entries| CanaryLedger {
-                        canary: canary.clone(),
-                        entries: entries.clone(),
-                    })
-                    .ok_or_else(|| format!("no node served {canary}: {}", failures.join(", ")))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        if canaries.is_empty() && failures.len() == self.settings.endpoints.len() {
-            return Err(format!(
-                "no node accepted a client: {}",
-                failures.join(", ")
-            ));
-        }
-        Ok(Ledger { partitions })
-    }
-
-    async fn canary_call<T>(
-        &self,
-        call: impl Future<Output = Result<T, IggyError>>,
-    ) -> Result<T, IggyError> {
-        tokio::time::timeout(self.settings.call_timeout, call)
-            .await
-            .map_err(|_| IggyError::TaskTimeout)?
-    }
-
-    async fn read_from(
-        &self,
-        endpoint: &ClusterEndpoint,
-        canaries: &[Canary],
-        observed: &mut Observations,
-    ) -> Result<(), IggyError> {
-        let client = match observed.clients.entry(endpoint.slot) {
-            Entry::Occupied(occupied) => occupied.into_mut(),
-            Entry::Vacant(vacant) => {
-                let client = TcpClient::create(Arc::new(TcpClientConfig {
-                    server_address: endpoint.tcp.clone(),
-                    reconnection: TcpClientReconnectionConfig {
-                        enabled: false,
-                        ..TcpClientReconnectionConfig::default()
-                    },
-                    ..TcpClientConfig::default()
-                }))?;
-                self.canary_call(client.connect()).await?;
-                let _: IdentityInfo = self
-                    .canary_call(client.login_user(
-                        &self.settings.credentials.username,
-                        self.settings.credentials.password(),
-                    ))
-                    .await?;
-                vacant.insert(client)
-            }
-        };
-        let histories = observed
-            .histories
-            .entry(endpoint.slot)
-            .or_insert_with(|| vec![Vec::new(); canaries.len()]);
-        for (canary, entries) in canaries.iter().zip(histories) {
-            let stream = Identifier::named(&canary.stream)?;
-            let topic = Identifier::named(&canary.topic)?;
-            // Reread the boundary of this endpoint's history before extending it.
-            let mut boundary = entries.last().copied();
-            loop {
-                let next = match (boundary, entries.last()) {
-                    (Some(last), _) => last.offset,
-                    (None, Some(last)) => last
-                        .offset
-                        .checked_add(1)
-                        .ok_or(IggyError::InvalidIdentifier)?,
-                    (None, None) => 0,
-                };
-                let polled = self
-                    .canary_call(client.poll_messages(
-                        &stream,
-                        &topic,
-                        canary.partition,
-                        &Consumer::default(),
-                        &PollingStrategy::offset(next),
-                        PollOptions {
-                            count: POLL_PAGE,
-                            ..PollOptions::default()
-                        },
-                    ))
-                    .await?;
-                let mut page = polled.messages.iter().map(|message| {
-                    let mut hasher = blake3::Hasher::new();
-                    let length = u64::try_from(message.payload.len()).unwrap_or(u64::MAX);
-                    let _: &mut blake3::Hasher = hasher.update(&length.to_le_bytes());
-                    let _: &mut blake3::Hasher = hasher.update(&message.payload);
-                    if let Some(headers) = &message.user_headers {
-                        let _: &mut blake3::Hasher = hasher.update(headers);
-                    }
-                    LedgerEntry {
-                        offset: message.header.offset,
-                        digest: Digest(*hasher.finalize().as_bytes()),
-                    }
-                });
-                if let Some(last) = boundary.take() {
-                    if page.next() == Some(last) {
-                        entries.extend(page);
-                    } else {
-                        entries.clear();
-                    }
-                    continue;
-                }
-                if page.len() == 0 {
-                    break;
-                }
-                entries.extend(page);
-            }
-        }
-        Ok(())
-    }
-
-    fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
+    async fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
         let grace = self.settings.grace;
         let slots: Vec<NodeSlot> = supervisor.slots().collect();
         let mut failure = None;
@@ -899,8 +853,11 @@ impl LocalRestartExecutor {
                     ));
                     continue;
                 }
-                if let Err(error) = supervisor.stop(&occupant, grace) {
-                    failure = Some(error.into());
+                if let Err(error) = supervisor
+                    .stop_async(&occupant, grace, self.settings.poll_interval)
+                    .await
+                {
+                    failure = Some(error);
                 }
             }
         }
@@ -908,7 +865,7 @@ impl LocalRestartExecutor {
     }
 
     /// Stop whatever an interrupted rehearsal left running under `root` and remove it.
-    fn clear_rehearsal(
+    async fn clear_rehearsal(
         &self,
         root: &Path,
         build: &PinnedBuild,
@@ -920,6 +877,12 @@ impl LocalRestartExecutor {
         {
             return Ok(());
         }
+        if root.is_symlink() || !root.is_dir() {
+            return Err(unavailable(format!(
+                "invalid rehearsal directory {}",
+                root.display()
+            )));
+        }
         let path = root.join(CLONE_PORTS);
         let launches = match fs::read(&path) {
             Ok(bytes) => {
@@ -929,7 +892,7 @@ impl LocalRestartExecutor {
                 self.isolated(build, root, stores, &ports)?.launches
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                clone_launches(&self.settings.launches, build, root)
+                clone_launches(&self.settings.launches, build, root)?
             }
             Err(error) => {
                 return Err(unavailable(format!(
@@ -943,7 +906,7 @@ impl LocalRestartExecutor {
                 .into_iter()
                 .filter(|launch| launch.data_directory.exists()),
         )?;
-        self.stop_clones(&mut leftovers)?;
+        self.stop_clones(&mut leftovers).await?;
         fs::remove_dir_all(root)
             .map_err(|error| unavailable(format!("cannot remove {}: {error}", root.display())))
     }
@@ -951,23 +914,37 @@ impl LocalRestartExecutor {
 
 #[async_trait]
 impl RestartExecutor for LocalRestartExecutor {
+    async fn prepare_rehearsal(
+        &mut self,
+        plan: &CoordinatedPlan,
+        generation: PlanGeneration,
+    ) -> Result<(), ExecutorError> {
+        self.check_rehearsal(&plan.source, &plan.target, &plan.backup)?;
+        let root = rehearsal_root(plan, generation);
+        reserve_rehearsal(&root, plan)?;
+        Ok(())
+    }
+
     async fn clear_clones(
         &mut self,
         plan: &CoordinatedPlan,
         generation: PlanGeneration,
     ) -> Result<(), ExecutorError> {
         if plan.kind == super::CoordinatedKind::Restart {
-            let root = plan.backup.rehearsal.join(format!("g{}", generation.0));
+            let root = rehearsal_root(plan, generation);
+            check_reservation(&root, plan)?;
             self.clear_rehearsal(
                 &root.join("source"),
                 &plan.source,
                 &plan.backup.object_stores,
-            )?;
+            )
+            .await?;
             self.clear_rehearsal(
                 &root.join("target"),
                 &plan.target,
                 &plan.backup.object_stores,
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
@@ -975,16 +952,35 @@ impl RestartExecutor for LocalRestartExecutor {
         Ok(self.control.occupants(slot)?)
     }
 
+    async fn occupants_for(
+        &mut self,
+        slot: NodeSlot,
+        build: &PinnedBuild,
+    ) -> Result<Vec<ProcessIdentity>, ExecutorError> {
+        Ok(self.supervisor_for(build)?.occupants(slot)?)
+    }
+
     async fn stop(&mut self, process: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
-        Ok(self.control.stop(process, self.settings.grace)?)
+        self.control
+            .stop_async(process, self.settings.grace, self.settings.poll_interval)
+            .await
+    }
+
+    async fn exited(&mut self, process: &ProcessIdentity) -> Result<bool, ExecutorError> {
+        Ok(self.control.probe(process)? == ProcessState::Exited)
     }
 
     async fn sample(&mut self, canaries: &[Canary]) -> Result<Ledger, ExecutorError> {
         let mut observed = Observations::default();
         let result = self
-            .read_ledger(canaries, &mut observed)
+            .read_ledger(canaries, &mut observed, LedgerCheck::Stable)
             .await
-            .map_err(ExecutorError::Uncertain);
+            .map(|_| std::mem::take(&mut observed.sample))
+            .map_err(|error| match error {
+                Observation::Pending(detail) | Observation::Fatal(detail) => {
+                    ExecutorError::Uncertain(detail)
+                }
+            });
         observed.disconnect(self.settings.call_timeout).await;
         result
     }
@@ -1065,7 +1061,7 @@ impl RestartExecutor for LocalRestartExecutor {
         backup: &BackupRecord,
         floor: &Ledger,
     ) -> Result<RehearsalReport, ExecutorError> {
-        let root = plan.backup.rehearsal.join(format!("g{}", generation.0));
+        let root = rehearsal_root(plan, generation);
         let source_root = root.join("source");
         let target_root = root.join("target");
         self.clear_clones(plan, generation).await?;
@@ -1126,7 +1122,7 @@ impl RestartExecutor for LocalRestartExecutor {
         build: &PinnedBuild,
     ) -> Result<String, ExecutorError> {
         let launch = self.supervisor_for(build)?.launch(slot)?.clone();
-        run_preflight(&launch)
+        run_preflight(&launch, self.settings.boot_budget).await
     }
 
     async fn reconcile(&mut self, selection: &Selection) -> Result<Reconciliation, SelectionError> {
@@ -1187,7 +1183,7 @@ impl RestartExecutor for LocalRestartExecutor {
         }
         let launches = launches_for(&self.settings.launches, build);
         let mut supervisor = Supervisor::new(launches.clone())?;
-        let ledger = self
+        let (_, additional_messages) = self
             .await_set(
                 &mut supervisor,
                 &launches,
@@ -1200,7 +1196,7 @@ impl RestartExecutor for LocalRestartExecutor {
         Ok(StartReport {
             processes: processes.clone(),
             wire: build.identity.key.wire.0,
-            additional_messages: message_count(&ledger).saturating_sub(message_count(expected)),
+            additional_messages,
             ledger: expected.clone(),
         })
     }
@@ -1325,13 +1321,62 @@ fn worker_failure(error: &tokio::task::JoinError) -> ExecutorError {
     ExecutorError::Uncertain(error.to_string())
 }
 
+fn rehearsal_root(plan: &CoordinatedPlan, generation: PlanGeneration) -> PathBuf {
+    plan.backup.rehearsal.join(format!("g{}", generation.0))
+}
+
+fn reservation(root: &Path, plan: &CoordinatedPlan) -> Result<Digest, ExecutorError> {
+    let directory = staging::entry_metadata(root)?;
+    if !directory.is_dir() || directory.mode() & 0o077 != 0 {
+        return Err(unavailable(format!(
+            "{} is not a private rehearsal directory",
+            root.display()
+        )));
+    }
+    let bytes = serde_json::to_vec(&(root, directory.dev(), directory.ino(), plan))
+        .map_err(|error| unavailable(error.to_string()))?;
+    Ok(Digest::of(&bytes))
+}
+
+fn check_reservation(root: &Path, plan: &CoordinatedPlan) -> Result<(), ExecutorError> {
+    let marker = root.with_extension("owner");
+    let expected = reservation(root, plan)?;
+    if marker.is_symlink() || !fs::read(&marker).is_ok_and(|bytes| bytes == expected.0) {
+        return Err(unavailable(format!(
+            "{} is not reserved for this restart",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn reserve_rehearsal(root: &Path, plan: &CoordinatedPlan) -> Result<(), ExecutorError> {
+    let failed = |error| unavailable(format!("cannot reserve {}: {error}", root.display()));
+    match fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return check_reservation(root, plan);
+        }
+        Err(error) => return Err(failed(error)),
+    }
+    let marker = root.with_extension("owner");
+    let digest = reservation(root, plan)?;
+    let owner = File::create_new(marker).map_err(failed)?;
+    std::io::Write::write_all(&mut &owner, &digest.0).map_err(failed)?;
+    owner
+        .sync_all()
+        .and_then(|()| File::open(root)?.sync_all())
+        .and_then(|()| File::open(&plan.backup.rehearsal)?.sync_all())
+        .map_err(failed)
+}
+
 fn prepare_clones(
     launches: &[SlotLaunch],
     backup: &BackupRecord,
     root: &Path,
     reserve: u64,
 ) -> Result<(), ExecutorError> {
-    fs::create_dir_all(root).map_err(|error| {
+    fs::create_dir(root).map_err(|error| {
         refused(
             ExecutorRefusal::Unavailable,
             format!("cannot create {}: {error}", root.display()),
@@ -1465,6 +1510,51 @@ const fn unavailable(detail: String) -> ExecutorError {
     refused(ExecutorRefusal::Unavailable, detail)
 }
 
+fn resolve_environment(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
+    let directory = &launch.working_directory;
+    let path = launch.environment.get(ENV_PATH_VARIABLE).map_or_else(
+        || {
+            directory
+                .ancestors()
+                .map(|path| path.join(".env"))
+                .find(|path| path.is_file())
+        },
+        |file| Some(directory.join(file)),
+    );
+    if let Some(path) = path {
+        let invalid = || {
+            unavailable(format!(
+                "cannot resolve the environment file {} for rehearsal",
+                path.display()
+            ))
+        };
+        let contents = fs::read(&path).map_err(|_| invalid())?;
+        // dotenvy's variable expansion reads the controller environment, which differs from the launch.
+        if contents.contains(&b'$') {
+            return Err(unavailable(format!(
+                "resolve environment substitutions in {} before rehearsal",
+                path.display()
+            )));
+        }
+        for item in dotenvy::from_read_iter(contents.as_slice()) {
+            let (key, value) = item.map_err(|_| invalid())?;
+            let _resolved = launch.environment.entry(key).or_insert(value);
+        }
+        if let Some(file) = launch.environment.get(CONFIG_PATH_VARIABLE)
+            && launch.configuration.as_deref() != Some(Path::new(file))
+        {
+            return Err(unavailable(format!(
+                "declare the configuration path of {} in the deployment",
+                launch.slot
+            )));
+        }
+    }
+    let _previous = launch
+        .environment
+        .insert(ENV_PATH_VARIABLE.into(), "/dev/null".into());
+    Ok(())
+}
+
 fn launch_config(launch: &SlotLaunch) -> Result<toml::Table, ExecutorError> {
     let contents = launch
         .configuration
@@ -1483,6 +1573,34 @@ fn rehearsal_roster(
     mut slots: BTreeSet<NodeSlot>,
 ) -> Result<Vec<RosterNode>, ExecutorError> {
     let config = launch_config(launch)?;
+    for name in ["metadata.formation", "metadata.bootstrap"] {
+        let record = launch.data_directory.join(name);
+        if record
+            .try_exists()
+            .map_err(|error| unavailable(error.to_string()))?
+        {
+            return Err(unavailable(format!(
+                "cannot isolate the stored cluster roster in {}",
+                record.display()
+            )));
+        }
+    }
+    let https = launch.environment.get("IGGY_HTTP_TLS_ENABLED").map_or_else(
+        || {
+            config
+                .get("http")
+                .and_then(|http| http.get("tls"))
+                .and_then(|tls| tls.get("enabled"))
+                .is_some_and(|value| value.as_bool() != Some(false))
+        },
+        |value| !value.eq_ignore_ascii_case("false"),
+    );
+    if https {
+        return Err(unavailable(format!(
+            "cannot verify {} over HTTPS during rehearsal",
+            launch.slot
+        )));
+    }
     if config
         .get("geo")
         .and_then(|geo| geo.get("peers"))
@@ -1657,10 +1775,15 @@ fn configured_store(launch: &SlotLaunch) -> Result<Option<PathBuf>, ExecutorErro
 }
 
 /// The launches of `build` on clones below `root`, forced away from every original path.
-fn clone_launches(base: &[SlotLaunch], build: &PinnedBuild, root: &Path) -> Vec<SlotLaunch> {
+fn clone_launches(
+    base: &[SlotLaunch],
+    build: &PinnedBuild,
+    root: &Path,
+) -> Result<Vec<SlotLaunch>, ExecutorError> {
     launches_for(base, build)
         .into_iter()
         .map(|mut launch| {
+            resolve_environment(&mut launch)?;
             let directory = root.join(format!("node-{}", launch.slot.0));
             let _: Option<String> = launch.environment.insert(
                 DATA_PATH_VARIABLE.to_owned(),
@@ -1669,7 +1792,7 @@ fn clone_launches(base: &[SlotLaunch], build: &PinnedBuild, root: &Path) -> Vec<
             launch.log_file = root.join(format!("node-{}.log", launch.slot.0));
             launch.working_directory.clone_from(&directory);
             launch.data_directory = directory;
-            launch
+            Ok(launch)
         })
         .collect()
 }
@@ -1736,7 +1859,12 @@ async fn verify_originals(
     }
     let copies = backup.slots.values().chain(&backup.object_stores).cloned();
     let _verified = run_file_jobs(copies.collect(), |copy| {
-        let manifest = recorded_manifest(&copy.generation, copy.manifest)?;
+        let (manifest, digest) = staging::verify_generation(&copy.generation)?;
+        if digest != copy.manifest {
+            return Err(
+                StagingError::StaleManifest(staging::manifest_path(&copy.generation)).into(),
+            );
+        }
         staging::verify_tree(&copy.source, &manifest)?;
         Ok(())
     })
@@ -1828,6 +1956,16 @@ pub(super) struct StagedSwap {
     installed: bool,
 }
 
+fn swap_paths(target: &Path, generation: PlanGeneration) -> (PathBuf, PathBuf) {
+    let name = target
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+    let staged = parent.join(format!("{name}.restore-g{}", generation.0));
+    let kept = parent.join(format!("{name}.superseded-g{}", generation.0));
+    (staged, kept)
+}
+
 pub(super) fn stage_swap(
     copy: &Path,
     manifest: Digest,
@@ -1836,12 +1974,8 @@ pub(super) fn stage_swap(
     reserve: u64,
 ) -> Result<StagedSwap, ExecutorError> {
     let backup_manifest = recorded_manifest(copy, manifest)?;
-    let name = target
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let (staged, kept) = swap_paths(target, generation);
     let parent = target.parent().unwrap_or_else(|| Path::new("/"));
-    let staged = parent.join(format!("{name}.restore-g{}", generation.0));
-    let kept = parent.join(format!("{name}.superseded-g{}", generation.0));
     if kept.exists() && staging::verify_tree(target, &backup_manifest).is_ok() {
         return Ok(StagedSwap {
             target: target.to_owned(),
@@ -1941,22 +2075,62 @@ fn finish_swap(parent: &Path, staged: &Path) -> Result<(), ExecutorError> {
     Ok(())
 }
 
-fn run_preflight(launch: &SlotLaunch) -> Result<String, ExecutorError> {
-    let output = Command::new(&launch.executable)
+async fn run_preflight(launch: &SlotLaunch, budget: Duration) -> Result<String, ExecutorError> {
+    let failed = |error: io::Error| refused(ExecutorRefusal::StartFailed, error.to_string());
+    let mut child = Command::new(&launch.executable)
         .args(&launch.arguments)
         .arg(PREFLIGHT_FLAG)
         .env_clear()
         .envs(&launch.environment)
         .current_dir(&launch.working_directory)
-        .output()
-        .map_err(|error| refused(ExecutorRefusal::StartFailed, error.to_string()))?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| unavailable("no preflight stdout".into()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| unavailable("no preflight stderr".into()))?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let read = async {
+        tokio::try_join!(
+            child.wait(),
+            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out),
+            tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err),
+        )
+    };
+    let status = match tokio::time::timeout(budget, read).await {
+        Ok(Ok((status, _, _))) => status,
+        result => {
+            if child.try_wait().map_err(failed)?.is_none() {
+                child.kill().await.map_err(failed)?;
+            }
+            return Err(match result {
+                Ok(Err(error)) => failed(error),
+                _ => refused(
+                    ExecutorRefusal::StartFailed,
+                    format!(
+                        "the storage preflight of {} timed out after {budget:?}",
+                        launch.slot
+                    ),
+                ),
+            });
+        }
+    };
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
     );
     let text = strip_escapes(&text);
-    if !output.status.success() {
+    if !status.success() {
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines
             .get(lines.len().saturating_sub(5)..)
@@ -2080,6 +2254,7 @@ mod tests {
 mod backup_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 

@@ -19,6 +19,8 @@
 use super::common_move::expect_offset;
 use super::common_move::{MOVE_BUDGET, POLL_INTERVAL, create_topic, expect_messages, send};
 use super::membership_admin::assert_unauthorized;
+#[cfg(target_os = "linux")]
+use super::metadata_changes::node_reader;
 use super::metadata_membership::metadata_primary;
 #[cfg(target_os = "linux")]
 use super::metadata_membership::refused_boot;
@@ -1061,11 +1063,25 @@ async fn given_an_open_readiness_obligation_when_another_disk_takes_the_slot_sho
         .expect("stop the voter that owes readiness");
     let disk = harness.node(usize::from(replaced)).data_path();
     let aside = disk.with_extension("original");
-    copy_stopped_disk(&disk, &aside);
-    fs::remove_dir_all(&disk).expect("remove the original disk");
+    fs::rename(&disk, &aside).expect("move the stopped disk aside");
     fs::create_dir(&disk).expect("put an empty disk in its place");
     held.store(0, Ordering::Release);
-    let fresh_start = harness.start_node(usize::from(replaced));
+    let replacement = usize::from(replaced);
+    if let Err(error) = harness.start_node(replacement) {
+        harness
+            .kill_node(replacement)
+            .expect("stop any surviving process after the start failure");
+        panic!("start the replacement disk: {error}");
+    }
+    let reader = node_reader(&harness, replacement).await;
+    let stats = reader
+        .get_stats()
+        .await
+        .expect("read fresh local stats from the replacement");
+    assert_eq!(
+        Some(stats.process_id),
+        harness.node(replacement).process_id()
+    );
     let pending = await_operation(&client, operation.operation_id, |state| {
         state.state == ClusterOperationState::Pending
             && state
@@ -1077,11 +1093,9 @@ async fn given_an_open_readiness_obligation_when_another_disk_takes_the_slot_sho
                 })
     })
     .await;
-    if fresh_start.is_ok() {
-        harness
-            .kill_node(usize::from(replaced))
-            .expect("stop the voter on the other disk");
-    }
+    harness
+        .kill_node(replacement)
+        .expect("stop the voter on the other disk");
     let before_return = await_operation(&client, operation.operation_id, |_| true).await;
     fs::remove_dir_all(&disk).expect("remove the other disk");
     fs::rename(&aside, &disk).expect("return the original disk");

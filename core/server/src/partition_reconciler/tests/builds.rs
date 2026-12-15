@@ -20,6 +20,24 @@ use super::*;
 const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
 #[compio::test]
+async fn given_a_refused_assigned_copy_when_reporting_rejoin_should_keep_the_slot_blocked() {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    shard
+        .plane
+        .partitions()
+        .refuse(IggyNamespace::new(0, 0, 0), 2);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert_eq!(shard.metrics().partitions_awaiting_load_value(), 1);
+}
+
+#[compio::test]
 async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_only_those_still_waiting()
  {
     let tmp = tempfile::tempdir().expect("data directory");
@@ -49,7 +67,7 @@ async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_o
     assert_eq!(
         shard.metrics().partitions_awaiting_load_value(),
         3,
-        "a refused copy does not wait for a load"
+        "an unassigned copy does not block rejoin"
     );
     reconcile_pass(&ctx).await;
     assert_eq!(shard.metrics().partitions_awaiting_load_value(), 0);

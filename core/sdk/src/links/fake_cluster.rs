@@ -33,7 +33,7 @@ use crate::session_owner::SessionOwner;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
+    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
     STORE_CONSUMER_OFFSET_CODE,
 };
@@ -62,10 +62,14 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const PORT: u16 = 8090;
+pub const CLUSTER_NAME: &str = "fake";
 pub const FIRST_SESSION: u64 = 100;
 pub const INTERVAL: Duration = Duration::from_secs(1);
 pub const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
 pub const TEST_BUDGET: Duration = Duration::from_secs(120);
+/// The key of the shared memory link that every replica sends.
+pub const IPC_KEY: &str = "0/00000000000000fa";
+pub const IPC_CONNECTION_ID: u128 = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210;
 /// A request code that the fake replicas never answer.
 pub const UNANSWERED_CODE: u32 = GET_STATS_CODE;
 const USER_ID: u32 = 1;
@@ -515,6 +519,9 @@ impl FakeCluster {
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),
+            GET_IPC_KEY_CODE => {
+                Answer::Body(format!("{IPC_KEY}:{IPC_CONNECTION_ID:032x}").into_bytes())
+            }
             GET_PARTITION_EPOCH_ROUTE_CODE => {
                 let route = *self.route.lock().unwrap();
                 route.map_or_else(
@@ -562,7 +569,7 @@ impl FakeCluster {
 
     fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
-            name: "fake".to_owned(),
+            name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),
         }
         .to_bytes()

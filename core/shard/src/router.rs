@@ -1329,6 +1329,10 @@ where
                 config,
                 permit,
             } => self.install_wss_client(fd, meta, config, permit),
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 self.forward_replica_send(replica_id, msg).await;
             }
@@ -1388,8 +1392,8 @@ where
             LifecycleFrame::MetadataCommitTick => {
                 self.on_metadata_commit_tick();
             }
-            LifecycleFrame::PartitionPlacementViews(reports, statuses) => {
-                self.on_partition_placement_views(&reports, &statuses);
+            LifecycleFrame::PartitionPlacementViews(reports, statuses, confirmed_at) => {
+                self.on_partition_placement_views(&reports, &statuses, confirmed_at);
             }
             LifecycleFrame::PrimaryRebalance(frame) => {
                 self.on_local_rebalance(*frame).await;
@@ -1794,6 +1798,7 @@ where
         &self,
         reports: &[PartitionPlacementView],
         statuses: &[PartitionStatusEntry],
+        confirmed_at: Instant,
     ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -1803,8 +1808,9 @@ where
     {
         if self.id == 0 {
             self.plane.metadata().observe_partition_views(reports);
-            self.partition_status_outbox.record(statuses);
-            self.record_partition_statuses(statuses);
+            self.partition_status_outbox
+                .record_at(statuses, confirmed_at);
+            self.record_partition_statuses_at(statuses, confirmed_at);
         } else {
             self.metrics.record_frame_drop(
                 frame_drop_variant::PARTITION_PLACEMENT_VIEWS,

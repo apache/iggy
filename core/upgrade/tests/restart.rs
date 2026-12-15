@@ -183,9 +183,11 @@ async fn given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restar
     let (generation, restarted) = cluster.restart(&mut controller, &source, &target).await;
     write_round(&cluster, 1, "discarded").await;
     let later = cluster.ledger(&mut controller).await;
-    let restored = cluster.restore(&mut controller, generation).await;
+    drop(controller);
+    let mut reopened = cluster.controller(compiled_matrix().expect("matrix"));
+    let restored = cluster.restore(&mut reopened, generation).await;
     write_round(&cluster, 1, "rewritten").await;
-    let rewritten = cluster.ledger(&mut controller).await;
+    let rewritten = cluster.ledger(&mut reopened).await;
 
     assert!(
         rolling.selected.is_none(),
@@ -419,7 +421,7 @@ impl Cluster {
         let lifetime = self.lifetime().await;
         let observation = controller
             .executor_mut()
-            .observe(lifetime, &slots, source, &self.backup())
+            .observe(lifetime, &slots, source, target, &self.backup())
             .await
             .expect("observation");
         let inputs = AssessmentInputs {
@@ -500,9 +502,21 @@ impl Cluster {
         let point = recovery.backup.recovery_point;
         let backup = self.backup();
         let restore = controller
-            .executor_mut()
             .restore_plan(&backup.root, recovery, backup.reserve)
             .expect("preflight and assemble the restore");
+        let selected = controller
+            .journal()
+            .state()
+            .selection
+            .as_ref()
+            .expect("target selection");
+        assert_eq!(restore.source.digest, selected.build);
+        for (slot, planned) in &restore.slots {
+            assert_eq!(
+                planned.source_configuration,
+                selected.slots[slot].configuration
+            );
+        }
         let _generation = controller
             .accept(point, restore)
             .expect("accept the restore");

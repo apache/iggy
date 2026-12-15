@@ -28,7 +28,7 @@ use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const SOURCE: Digest = Digest([1; 32]);
+const SOURCE: Digest = TARGET;
 const TARGET: Digest = Digest([2; 32]);
 const HISTORICAL: Digest = Digest([3; 32]);
 
@@ -518,8 +518,9 @@ async fn given_cancel_requested_after_a_stop_when_driving_should_restart_the_nod
     drop(controller);
     let mut restarted = controller_over(&world, directory.path());
     let journal_state = restarted.journal().state();
+    let marker = cancel_marker(journal_state.open_plan().unwrap().generation);
     fs::write(
-        directory.path().join(CANCEL_MARKER),
+        directory.path().join(&marker),
         format!(
             "{} {}",
             journal_state.open_plan().unwrap().generation.0,
@@ -530,7 +531,7 @@ async fn given_cancel_requested_after_a_stop_when_driving_should_restart_the_nod
     let progress = restarted.drive(false).await.expect("drive");
 
     assert_eq!(progress, RollProgress::Cancelled);
-    assert!(!directory.path().join(CANCEL_MARKER).exists());
+    assert!(!directory.path().join(marker).exists());
     let state = world.snapshot();
     assert_eq!(
         state.events,
@@ -550,11 +551,7 @@ async fn given_cancel_requested_after_a_stop_when_driving_should_restart_the_nod
 
 fn world(voters: u8) -> FakeWorld {
     let candidate = candidate_identity().expect("candidate");
-    FakeWorld::new(
-        voters,
-        SOURCE,
-        BTreeMap::from([(SOURCE, candidate.clone()), (TARGET, candidate)]),
-    )
+    FakeWorld::new(voters, SOURCE, BTreeMap::from([(SOURCE, candidate)]))
 }
 
 async fn planned(
@@ -697,7 +694,11 @@ async fn given_a_stale_cancel_marker_when_driving_should_ignore_it() {
     let world = world(3);
     let directory = TempDir::new().unwrap();
     let mut controller = planned(&world, directory.path(), None).await;
-    fs::write(directory.path().join(CANCEL_MARKER), b"0 0").unwrap();
+    fs::write(
+        directory.path().join(cancel_marker(PlanGeneration(0))),
+        b"0 0",
+    )
+    .unwrap();
     assert_eq!(
         controller.drive(false).await.unwrap(),
         RollProgress::Completed
@@ -782,7 +783,7 @@ async fn given_a_cancel_marker_from_a_previous_owner_when_resuming_should_cancel
     let state = controller.journal().state();
     let generation = state.open_plan().expect("plan").generation;
     fs::write(
-        directory.path().join(CANCEL_MARKER),
+        directory.path().join(cancel_marker(generation)),
         format!("{} {}", generation.0, state.term.0),
     )
     .expect("marker");
@@ -934,4 +935,177 @@ async fn given_repeated_exits_before_closing_when_resuming_should_halt_after_the
     };
     assert_eq!(recovery.cause, RecoveryCause::TargetStartFailed);
     assert_eq!(world.snapshot().events.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_the_same_build_with_another_digest_when_planning_or_accepting_should_refuse() {
+    let world = world(3);
+    let observed = survey(&world, &mut world.clone()).await.unwrap();
+    let mut alternate = target();
+    alternate.digest = Digest::of(b"another executable");
+    assert!(rolling_plan(&observed, alternate.clone(), None).is_err());
+    let mut plan = rolling_plan(&observed, target(), None).unwrap();
+    plan.target = alternate;
+    let assessment = assess(
+        &compiled_matrix().unwrap(),
+        &request(),
+        &deployment_observation(&observed),
+        &exclusive(),
+    )
+    .unwrap();
+    let directory = TempDir::new().unwrap();
+    let mut controller = controller_over(&world, directory.path());
+    assert!(controller.accept(plan, &assessment).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_learner_added_between_windows_when_driving_should_stop_the_plan() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    let mut learner = world.snapshot().nodes[&NodeSlot(3)].clone();
+    learner.role = MemberRole::Learner;
+    let _old = world.state().nodes.insert(NodeSlot(4), learner);
+    assert!(matches!(
+        controller.drive(false).await.unwrap(),
+        RollProgress::Halted(_)
+    ));
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_absent_process_when_assessing_should_report_an_unreachable_slot() {
+    let world = world(3);
+    world.state().nodes.get_mut(&NodeSlot(2)).unwrap().process = None;
+    let observed = survey(&world, &mut world.clone()).await.unwrap();
+    let assessment = assess(
+        &compiled_matrix().unwrap(),
+        &request(),
+        &deployment_observation(&observed),
+        &exclusive(),
+    )
+    .unwrap();
+    assert!(assessment.explain().contains("unhealthy_slot on node 2"));
+    assert!(!assessment.explain().contains("unknown_build"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_every_second_check_revokes_the_stop_when_retrying_should_exhaust_one_budget() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    controller.policy.stop_budget = Duration::from_millis(32);
+    for nth in (2..=20).step_by(2) {
+        world.fault(Call::Operation, nth, Fault::Refuse);
+    }
+    let RollProgress::Halted(halt) = controller.drive(false).await.unwrap() else {
+        panic!("the repeated stop attempts must share one deadline");
+    };
+    assert_eq!(halt.cause, RecoveryCause::StopNotSafe);
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+    assert!(
+        steps(&controller).len() <= 5,
+        "one open and no more than four attempts"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_late_cancel_of_an_older_plan_when_driving_should_keep_the_current_request() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    let active = controller.journal().state().open_plan().unwrap().generation;
+    fs::write(
+        directory.path().join(cancel_marker(active)),
+        active.0.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join(cancel_marker(PlanGeneration(0))),
+        b"0",
+    )
+    .unwrap();
+    assert_eq!(
+        controller.drive(false).await.unwrap(),
+        RollProgress::Cancelled
+    );
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_cancel_while_waiting_for_a_stop_when_the_gate_opens_should_skip_the_signal() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    let active = controller.journal().state().open_plan().unwrap().generation;
+    world.state().unsafe_reads = 5;
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fs::write(
+            directory.path().join(cancel_marker(active)),
+            active.0.to_string(),
+        )
+        .unwrap();
+    };
+    let (progress, ()) = tokio::join!(controller.drive(false), cancel);
+    assert_eq!(progress.unwrap(), RollProgress::Cancelled);
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+    assert!(
+        !steps(&controller)
+            .iter()
+            .any(|step| step.intent.effect == IntendedEffect::StopProcess)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_local_disk_swap_when_the_primary_keeps_the_old_binding_should_block_launch() {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Stop, 1, Fault::CrashAfter);
+    tokio::select! {
+        result = controller.drive(false) => panic!("expected crash, got {result:?}"),
+        () = world.crashed() => {}
+    }
+    drop(controller);
+    {
+        let mut state = world.state();
+        let node = state.nodes.get_mut(&NodeSlot(2)).unwrap();
+        node.reported_disk = Some(node.disk);
+        node.disk = DiskIncarnation(999);
+        drop(state);
+    }
+    let mut resumed = controller_over(&world, directory.path());
+    let RollProgress::Halted(halt) = resumed.drive(true).await.unwrap() else {
+        panic!("cannot start a replacement disk");
+    };
+    assert_eq!(halt.cause, RecoveryCause::WrongDisk);
+    assert_eq!(world.snapshot().events.len(), 1);
+    assert!(world.snapshot().active.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_unbound_or_foreign_journal_when_resuming_should_refuse_before_a_window() {
+    for lifetime in [None, Some(ClusterLifetime(8))] {
+        let world = world(3);
+        let observed = survey(&world, &mut world.clone()).await.unwrap();
+        let mut plan = rolling_plan(&observed, target(), None).unwrap();
+        plan.lifetime = lifetime;
+        let directory = TempDir::new().unwrap();
+        let mut controller = controller_over(&world, directory.path());
+        let _generation = controller
+            .journal
+            .accept_plan(Digest::of(b"plan"), plan)
+            .unwrap();
+        drop(controller);
+        let mut recovered = controller_over(&world, directory.path());
+        let refused = recovered.drive(true).await;
+        assert!(matches!(
+            refused,
+            Err(RollingError::InvalidPlan(InvalidPlan::MissingLifetime)
+                | RollingError::Cluster(ControlError::Refused(ControlFailure::WrongCluster(8, 7))))
+        ));
+        assert_eq!(world.snapshot().events, Vec::<Event>::new());
+        assert_eq!(steps(&recovered).len(), 0);
+    }
 }

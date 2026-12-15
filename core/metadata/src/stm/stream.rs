@@ -432,6 +432,7 @@ impl PlacementIndex {
         index
     }
 
+    #[cfg(test)]
     pub(crate) fn layouts(&self, static_roster: u32) -> impl ExactSizeIterator<Item = u32> {
         self.member_masks
             .keys()

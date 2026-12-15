@@ -169,12 +169,15 @@ fn given_a_torn_plan_or_manifest_when_staging_or_verifying_should_refuse() {
     let generation = root.path().join("generation-1");
     let interrupted = stage(&request(&source, &generation), |_| ControlFlow::Break(()));
     let plan = root.path().join(".generation-1.staging-plan");
+    let original_plan = fs::read(&plan).unwrap();
     truncate_by(&plan, 3);
 
     let torn_plan = stage(
         &request(&source, &generation),
         |_| ControlFlow::Continue(()),
     );
+    assert!(discard(&generation).is_err());
+    fs::write(&plan, original_plan).unwrap();
     discard(&generation).expect("discard the attempt");
     let staged = stage(
         &request(&source, &generation),
@@ -405,7 +408,14 @@ fn given_progress_left_after_publication_when_reopening_should_clean_it_up() {
     let requested = request(&source, &generation);
     let _staged = stage(&requested, |_| ControlFlow::Continue(())).unwrap();
     let paths = Paths::of(&generation);
-    fs::write(&paths.plan, b"leftover").unwrap();
+    write_record(
+        &paths.plan,
+        &CopyPlan {
+            inventory: scan(&source).unwrap(),
+            directory: directory_identity(&generation).unwrap(),
+        },
+    )
+    .unwrap();
     fs::write(&paths.progress, b"leftover").unwrap();
     let _reopened = stage(&requested, |_| ControlFlow::Continue(())).unwrap();
     assert!(!paths.plan.exists() && !paths.progress.exists());
@@ -494,4 +504,69 @@ fn given_selinux_when_checking_attributes_should_allow_only_the_host_label() {
     assert!(
         matches!(failure, StagingError::UnsupportedAttribute { name, .. } if name=="system.posix_acl_default")
     );
+}
+
+#[test]
+fn given_occupied_staging_paths_when_copying_should_preserve_unowned_data() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("copy");
+    let paths = Paths::of(&generation);
+    fs::create_dir(&paths.staging).unwrap();
+    let marker = paths.staging.join("existing");
+    fs::write(&marker, b"unrelated").unwrap();
+    for input in [&paths.staging, &source] {
+        assert!(stage(&request(input, &generation), |_| ControlFlow::Continue(())).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"unrelated");
+    }
+}
+
+#[test]
+fn given_a_replaced_temporary_tree_when_resuming_should_preserve_the_replacement() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("copy");
+    let paths = Paths::of(&generation);
+    let request = request(&source, &generation);
+    let _interrupted = stage(&request, |_| ControlFlow::Break(()));
+    fs::rename(&paths.staging, root.path().join("interrupted")).unwrap();
+    fs::create_dir(&paths.staging).unwrap();
+    let marker = paths.staging.join("storage.identity");
+    fs::write(&marker, b"unrelated").unwrap();
+    assert!(stage(&request, |_| ControlFlow::Continue(())).is_err());
+    assert_eq!(fs::read(marker).unwrap(), b"unrelated");
+}
+
+#[test]
+fn given_a_link_that_reenters_the_source_when_staging_should_refuse_before_copy() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    symlink("../node-0/metadata", source.join("escape")).unwrap();
+    assert!(matches!(
+        backup_bytes(&source),
+        Err(StagingError::SymlinkOutside { .. })
+    ));
+    assert!(
+        stage(&request(&source, &root.path().join("copy")), |_| {
+            ControlFlow::Continue(())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn given_an_incomplete_copy_when_resuming_should_reclaim_partial_bytes_before_checking_capacity() {
+    let root = TempDir::new().unwrap();
+    let source = data_tree(root.path());
+    let generation = root.path().join("copy");
+    let mut request = request(&source, &generation);
+    let _interrupted = stage(&request, |_| ControlFlow::Break(()));
+    let partial = Paths::of(&generation).staging.join("storage.identity");
+    fs::write(&partial, b"partial").unwrap();
+    request.reserve = u64::MAX;
+    assert!(matches!(
+        stage(&request, |_| ControlFlow::Continue(())),
+        Err(StagingError::InsufficientSpace { .. })
+    ));
+    assert!(!partial.exists());
 }

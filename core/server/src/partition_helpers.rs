@@ -2161,7 +2161,7 @@ async fn rebuild_lost_chain(
 
 /// The anchors beside the segments starting at `stems` and at `front`, by
 /// the start offset of the segment each stands beside.
-async fn read_anchors(
+pub async fn read_anchors(
     partition_dir: &str,
     stems: &[u64],
     front: u64,

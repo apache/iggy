@@ -413,6 +413,7 @@ async fn root_bridge(server: &TestServer) -> IggyBridge {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
+        ipc_enabled: true,
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
