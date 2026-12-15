@@ -74,7 +74,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use partitions::{LONG_TERM_DELETE_DELAY, ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{LONG_TERM_DELETE_DELAY, ReadCache, RemoteSegments, StoreSlot};
 use server_common::sharding::IggyNamespace;
 
 use crate::peers::SharedPeerStatus;
@@ -83,7 +83,7 @@ use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
     CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits, PeerCopyStore,
-    PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
+    PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -156,7 +156,7 @@ pub struct PeerCopies {
     partitions: RefCell<HashMap<IggyNamespace, CopiedPartition>>,
     /// Where the passes read each peer's objects, by origin, for the peers
     /// that keep a copy.
-    sources: RefCell<Vec<(String, Rc<dyn RemoteObjects>)>>,
+    sources: RefCell<Vec<(String, Rc<dyn PeerReads>)>>,
     /// Results whose frame the inbox refused.
     undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
     passes: Cell<u64>,
@@ -359,7 +359,7 @@ struct StartedCopy {
     created_revision: u64,
     pass_id: u64,
     pass: CopyPass,
-    objects: Option<Rc<dyn RemoteObjects>>,
+    objects: Option<Rc<dyn PeerReads>>,
     token: TierScopeToken,
 }
 
@@ -892,7 +892,7 @@ where
     }
 
     /// Where the copy passes read the objects of the peer `origin`.
-    fn peer_copy_objects(&self, origin: &str) -> Option<Rc<dyn RemoteObjects>> {
+    fn peer_copy_objects(&self, origin: &str) -> Option<Rc<dyn PeerReads>> {
         self.peer_copies
             .sources
             .borrow()

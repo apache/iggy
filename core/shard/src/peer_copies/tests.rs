@@ -38,9 +38,9 @@ use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
     CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
-    MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
-    PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
-    TierScope, TierScopeToken,
+    MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError,
+    PartitionManifest, PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor,
+    TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
@@ -456,6 +456,26 @@ fn try_server_side() -> ServerSideCopy {
     server_side_with(&Rc::default(), admitted())
 }
 
+/// The peer's objects read directly, with no read slot to hold.
+struct Unheld(Rc<dyn RemoteObjects>);
+
+impl PeerReads for Unheld {
+    fn objects(&self) -> &dyn RemoteObjects {
+        &*self.0
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        future::ready(Ok(Rc::clone(&self.0))).boxed_local()
+    }
+}
+
+fn unheld(peer: Rc<MemoryStore>) -> Rc<dyn PeerReads> {
+    Rc::new(Unheld(peer))
+}
+
 struct Pass {
     wanted: PartitionManifest,
     /// The committed peer manifest, the wanted one unless a test says
@@ -514,7 +534,7 @@ impl Pass {
     }
 
     fn run(self, own: &Bucket, peer: Option<&Rc<MemoryStore>>) -> CopyPassOutcome {
-        let peer = peer.map(|peer| Rc::clone(peer) as Rc<dyn RemoteObjects>);
+        let peer = peer.map(|peer| unheld(Rc::clone(peer)));
         block_on(self.copy_pass().run(own, peer, &TierScope::new().token()))
     }
 
@@ -1050,7 +1070,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
     let scope = TierScope::new();
     let token = scope.token();
 
-    let outcome = block_on(pass.run(&own, Some(peer as Rc<dyn RemoteObjects>), &token));
+    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &token));
 
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.copied_segments, 1, "one segment a pass");
@@ -1462,6 +1482,72 @@ fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_sta
     }
 }
 
+/// The peer's objects, which answer only heads unless a read slot is held.
+struct HeldOnly {
+    peer: Rc<MemoryStore>,
+    holds: Cell<usize>,
+}
+
+impl RemoteObjects for HeldOnly {
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        future::ready(Err(ObjectStoreError::Unavailable(
+            "read without a held slot".to_owned(),
+        )))
+        .boxed_local()
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        RemoteObjects::head(&*self.peer, key)
+    }
+}
+
+impl PeerReads for HeldOnly {
+    fn objects(&self) -> &dyn RemoteObjects {
+        self
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        self.holds.set(self.holds.get() + 1);
+        future::ready(Ok(Rc::clone(&self.peer) as Rc<dyn RemoteObjects>)).boxed_local()
+    }
+}
+
+#[test]
+fn given_objects_that_stream_through_the_node_when_copying_should_read_each_on_a_held_slot() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let reads = Rc::new(HeldOnly {
+        peer,
+        holds: Cell::new(0),
+    });
+    let own = Bucket::default();
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+    let scope = TierScope::new();
+
+    let outcome = block_on(Pass::of(wanted.clone()).copy_pass().run(
+        &own,
+        Some(Rc::clone(&reads) as Rc<dyn PeerReads>),
+        &scope.token(),
+    ));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(reads.holds.get(), 4, "one slot for each streamed object");
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Unsupported, 4)])
+    );
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
 /// The pass asks once and streams the rest, and the shard remembers the
 /// refusal for the passes after it.
 #[test]
@@ -1679,10 +1765,7 @@ fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the
         second_own.copies.borrow().is_empty(),
         "one request for both passes"
     );
-    assert_eq!(
-        second.streamed,
-        BTreeMap::from([(CopyFallback::Denied, 2)])
-    );
+    assert_eq!(second.streamed, BTreeMap::from([(CopyFallback::Denied, 2)]));
 }
 
 /// While one copy probes the store, the copies of other passes wait for
@@ -1800,7 +1883,7 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         }
         .copy_pass()
     };
-    let peer_objects = || Some(Rc::clone(&peer) as Rc<dyn RemoteObjects>);
+    let peer_objects = || Some(unheld(Rc::clone(&peer)));
     let token = TierScope::new().token();
 
     let (first, second) = block_on(future::join(
@@ -1888,11 +1971,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         server_side: server_side_with(&Rc::default(), closed),
     };
 
-    let outcome = block_on(pass.run(
-        &own,
-        Some(peer as Rc<dyn RemoteObjects>),
-        &TierScope::new().token(),
-    ));
+    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &TierScope::new().token()));
 
     assert!(
         outcome

@@ -173,6 +173,21 @@ pub trait PeerCopyStore {
     }
 }
 
+/// How a pass reads the peer's objects.
+pub trait PeerReads {
+    /// Reads that each wait for a read slot of the peer.
+    fn objects(&self) -> &dyn RemoteObjects;
+
+    /// Reads that hold one read slot of the peer until they drop, for the
+    /// object that one put streams through this node. That put fails when
+    /// its body stops coming, so these reads never queue behind another
+    /// read, and no more objects stream at once than the peer has slots.
+    fn hold<'a>(
+        &'a self,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>>;
+}
+
 /// Whether the node still runs jobs on the peer's store, `Err` once the
 /// peer retired or no check verifies its store. A copy inside this
 /// cluster's store reads the peer's bucket without a job of the peer's own
@@ -548,7 +563,7 @@ impl CopyPass {
     pub async fn run(
         self,
         own: &dyn PeerCopyStore,
-        peer: Option<Rc<dyn RemoteObjects>>,
+        peer: Option<Rc<dyn PeerReads>>,
         token: &TierScopeToken,
     ) -> CopyPassOutcome {
         let mut outcome = CopyPassOutcome {
@@ -597,7 +612,7 @@ impl CopyPass {
             return outcome;
         }
         if let Some(peer) = peer
-            && let Err(error) = self.copy_missing(own, &peer, &mut outcome, token).await
+            && let Err(error) = self.copy_missing(own, &*peer, &mut outcome, token).await
         {
             outcome.error = Some(error);
         }
@@ -839,7 +854,7 @@ impl CopyPass {
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        peer: &dyn PeerReads,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -977,7 +992,7 @@ impl CopyPass {
     async fn copy_segment(
         &self,
         own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        peer: &dyn PeerReads,
         segment: &ManifestSegment,
         copied: &mut CopiedSegment,
         halted: &Cell<bool>,
@@ -985,6 +1000,7 @@ impl CopyPass {
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
         let index_size = peer
+            .objects()
             .head(&index_key)
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
@@ -1024,7 +1040,7 @@ impl CopyPass {
     async fn copy_object<'s>(
         &'s self,
         own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        peer: &dyn PeerReads,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
         copied: &mut CopiedSegment,
@@ -1070,7 +1086,11 @@ impl CopyPass {
                 }
             }
         };
-        let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
+        let reads = peer
+            .hold(token)
+            .await
+            .map_err(|error| format!("copying {} failed: {error}", object.from))?;
+        let body = streamed(reads, object.from.to_owned(), object.size);
         own.put(object.to, body, object.crc32c, token)
             .await
             .map_err(|error| format!("copying {} failed: {error}", object.from))?;
