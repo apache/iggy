@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::http::http_client::HttpClient;
-use crate::http::http_transport::HttpTransport;
+use crate::http::http_client::{HttpClient, refusal_retry_deadline};
 use crate::http::path::encode_segment;
 use crate::prelude::{
     Consumer, ConsumerKind, Identifier, IggyError, IggyMessage, PartitionContext, Partitioning,
@@ -32,7 +31,8 @@ use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
 use iggy_common::Sizeable;
 use iggy_common::binary_deadline_in_force;
-use tokio::time::timeout_at;
+use reqwest::Method;
+use tokio::time::{Instant, timeout_at};
 
 #[async_trait]
 impl MessageClient for HttpClient {
@@ -142,7 +142,7 @@ impl HttpClient {
     /// A send to an explicit partition carries the context of the partition it targets, so a
     /// resend after the partition was deleted or recreated is refused with
     /// `HistoryUnavailable` instead of landing in the new partition. On that refusal the send
-    /// reads a fresh context and is sent once more.
+    /// reads a fresh context and is sent once more, under the deadline of the first attempt.
     async fn post_messages(
         &self,
         stream_id: &Identifier,
@@ -167,19 +167,28 @@ impl HttpClient {
             batch: IggyMessagesBatch::from(messages),
             context: None,
         };
+        if let Some(partition_id) = partition_id {
+            command.context = self.send_context(stream_id, topic_id, partition_id).await?;
+        }
+        let deadline = refusal_retry_deadline();
         // Without a partition there is no context of this client to refresh.
-        let mut refresh_available = partition_id.is_some();
+        let mut refresh = partition_id;
         loop {
-            if let Some(partition_id) = partition_id {
-                command.context = self.send_context(stream_id, topic_id, partition_id).await?;
-            }
-            match self.post(&path, &command).await {
+            match self
+                .execute_with_json_body(Method::POST, &path, &command, deadline)
+                .await
+            {
                 Err(IggyError::HistoryUnavailable) => {
                     self.send_contexts.invalidate_topic(stream_id, topic_id);
-                    if !refresh_available {
+                    let Some(refreshed) = refresh.take() else {
                         return Err(IggyError::HistoryUnavailable);
-                    }
-                    refresh_available = false;
+                    };
+                    let context = self.send_context(stream_id, topic_id, refreshed);
+                    // A context that another send cached is ready at once, even past the deadline.
+                    command.context = match timeout_at(deadline, context).await {
+                        Ok(context) if Instant::now() < deadline => context?,
+                        _ => return Err(IggyError::HistoryUnavailable),
+                    };
                 }
                 result => return result,
             }
@@ -1188,6 +1197,61 @@ mod tests {
         assert_eq!(requests[1].context(), Some(CURRENT));
         assert_eq!(requests[3].context(), Some(RECREATED));
         sent.unwrap();
+    }
+
+    /// The resend under a fresh context is part of the same send, so it gets no budget of its own.
+    #[tokio::test(start_paused = true)]
+    async fn given_history_unavailable_between_refusals_below_the_reserve_when_sending_should_keep_one_deadline()
+     {
+        let refusals = |count| {
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached)).take(count)
+        };
+        let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
+        replies.extend(refusals(20));
+        replies.push(Reply::error(400, &IggyError::HistoryUnavailable));
+        replies.push(Reply::topic(&[(PARTITION_ID, RECREATED)]));
+        replies.extend(refusals(60));
+        let server = ScriptedServer::start(replies).await;
+        let client = server.client();
+
+        let refused = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        assert_eq!(refused.map(drop), Err(IggyError::FreeSpaceReserveReached));
+        let requests = server.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(last.context(), Some(RECREATED));
+        let span = last.at.checked_sub(requests[0].at).unwrap();
+        assert!(span < Duration::from_secs(30), "{span:?}");
+        assert!(
+            span + Duration::from_secs(1) >= Duration::from_secs(30),
+            "{span:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_refresh_that_outlives_the_deadline_when_sending_should_stop_it_and_not_resend()
+    {
+        let server = ScriptedServer::start(vec![
+            Reply::topic(&[(PARTITION_ID, CURRENT)]),
+            Reply::error(400, &IggyError::HistoryUnavailable),
+            Reply::stall(),
+            Reply::empty(201),
+        ])
+        .await;
+        let client = server.client();
+
+        let refused = timeout(
+            Duration::from_secs(31),
+            send(&client, &Partitioning::partition_id(PARTITION_ID)),
+        )
+        .await
+        .expect("the send ends at its 30 s deadline");
+
+        assert_eq!(refused.map(drop), Err(IggyError::HistoryUnavailable));
+        assert_eq!(
+            lines(&server.requests()),
+            [TOPIC_LINE, SEND_LINE, TOPIC_LINE]
+        );
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ use iggy_common::{
     IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind, TransportProtocol,
     UndecodedRecord, validate_api_url,
 };
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder};
 use reqwest_retry::{
@@ -55,7 +55,7 @@ const REFUSAL_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// No retry of a [`IggyError::LifecycleBusy`] or [`IggyError::FreeSpaceReserveReached`]
 /// refusal starts past this budget, which matches the time the binary transports wait for one
 /// reply.
-const REFUSAL_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+const REFUSAL_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 /// The query key of [`iggy_common::PollMessages::auto_commit`].
 const AUTO_COMMIT_QUERY_KEY: &str = "auto_commit";
@@ -175,9 +175,7 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        let url = self.get_url(path)?;
-        self.fail_if_not_authenticated(path).await?;
-        self.execute_with_json_body(Method::POST, url, payload)
+        self.execute_with_json_body(Method::POST, path, payload, refusal_retry_deadline())
             .await
     }
 
@@ -187,9 +185,8 @@ impl HttpTransport for HttpClient {
         path: &str,
         payload: &T,
     ) -> Result<Response, IggyError> {
-        let url = self.get_url(path)?;
-        self.fail_if_not_authenticated(path).await?;
-        self.execute_with_json_body(Method::PUT, url, payload).await
+        self.execute_with_json_body(Method::PUT, path, payload, refusal_retry_deadline())
+            .await
     }
 
     /// Invoke HTTP DELETE request to the Iggy API.
@@ -625,7 +622,7 @@ impl HttpClient {
     /// Sends one request. Each [`IggyError::LifecycleBusy`] refusal, and each 507 that carries
     /// [`IggyError::FreeSpaceReserveReached`], proves that nothing was applied, so the request is
     /// sent again as a new one after a pause that doubles up to [`REFUSAL_RETRY_MAX_INTERVAL`],
-    /// until a retry would start past [`REFUSAL_RETRY_DEADLINE`]. A write whose outcome is
+    /// until a retry would start past [`REFUSAL_RETRY_BUDGET`]. A write whose outcome is
     /// unknown is never sent again and fails with [`IggyError::TransientNotCommitted`], and so
     /// does a write answered with a 507 that is not the server's, as a proxy can send. The
     /// caller marks a write with `may_commit`, because a poll with `auto_commit` is a GET that
@@ -640,25 +637,43 @@ impl HttpClient {
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
     {
-        self.execute_with(method, url, may_commit, decorate, Self::handle_response)
-            .await
+        self.execute_with(
+            method,
+            url,
+            may_commit,
+            decorate,
+            Self::handle_response,
+            refusal_retry_deadline(),
+        )
+        .await
     }
 
     /// [`Self::execute`] for a write with a JSON body, which is serialized once for all attempts.
-    async fn execute_with_json_body<T: Serialize + Sync + ?Sized>(
+    /// No retry of a refusal starts past `deadline`, so requests of one call can share a budget.
+    pub(super) async fn execute_with_json_body<T: Serialize + Sync + ?Sized>(
         &self,
         method: Method,
-        url: Url,
+        path: &str,
         payload: &T,
+        deadline: Instant,
     ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
         let body = serde_json::to_vec(payload)
             .map(Bytes::from)
             .map_err(|_| IggyError::InvalidHttpRequest)?;
-        self.execute(method, url, true, |request| {
-            request
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.clone())
-        })
+        self.execute_with(
+            method,
+            url,
+            true,
+            |request| {
+                request
+                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                    .body(body.clone())
+            },
+            Self::handle_response,
+            deadline,
+        )
         .await
     }
 
@@ -673,11 +688,13 @@ impl HttpClient {
             true,
             |request| request,
             Self::handle_session_response,
+            refusal_retry_deadline(),
         )
         .await
     }
 
-    /// [`Self::execute`] with `handle` mapping each response.
+    /// [`Self::execute`] with `handle` mapping each response, and no retry of a refusal past
+    /// `deadline`. The resends of the middleware follow the retry count instead.
     async fn execute_with<F, H, R>(
         &self,
         method: Method,
@@ -685,6 +702,7 @@ impl HttpClient {
         may_commit: bool,
         decorate: F,
         handle: H,
+        deadline: Instant,
     ) -> Result<Response, IggyError>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
@@ -693,7 +711,6 @@ impl HttpClient {
     {
         let outcome_unknown = Arc::new(AtomicBool::new(false));
         let client = self.retrying_client(may_commit, &outcome_unknown);
-        let deadline = Instant::now() + REFUSAL_RETRY_DEADLINE;
         let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
             // The token is copied into the request, so no pause or slow reply holds its lock.
@@ -972,6 +989,11 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
         .max(MAX_RECORD_JSON_SIZE)
 }
 
+/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends.
+pub(super) fn refusal_retry_deadline() -> Instant {
+    Instant::now() + REFUSAL_RETRY_BUDGET
+}
+
 /// Decodes the refusals the client acts on: a producer never repeats `RequestTooOld`, a send
 /// refreshes its context once on `HistoryUnavailable`, `LifecycleBusy` is retried,
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
@@ -1141,9 +1163,9 @@ mod tests {
             "every pause doubles up to the cap"
         );
         let last = requests.last().unwrap().at;
-        assert!(last < REFUSAL_RETRY_DEADLINE, "{last:?}");
+        assert!(last < REFUSAL_RETRY_BUDGET, "{last:?}");
         assert!(
-            last + REFUSAL_RETRY_MAX_INTERVAL >= REFUSAL_RETRY_DEADLINE,
+            last + REFUSAL_RETRY_MAX_INTERVAL >= REFUSAL_RETRY_BUDGET,
             "another retry fit before the deadline: {last:?}"
         );
     }
