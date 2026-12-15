@@ -58,6 +58,7 @@ use crate::storage::StorageOperation;
 use crate::workload::TransientRejection;
 use crate::{Simulator, setup_reply_is_transient};
 
+mod activation_faults;
 mod client_liveness;
 mod evidence;
 mod network_faults;
