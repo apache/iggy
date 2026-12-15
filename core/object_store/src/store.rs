@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use futures::stream::{self, LocalBoxStream, Stream, StreamExt};
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::layout::KeyLayout;
 
@@ -379,12 +379,44 @@ pub trait ObjectStore {
             self.copy_from(source, from, to, size).await
         }
     }
+
+    /// Joins the objects under the keys of `sources`, in order, into one
+    /// object under `to`, inside the provider, so that no byte passes
+    /// through this node. It creates nothing unless the joined bytes are
+    /// `len` long and hash to `crc32c`, and it replaces an object under `to`.
+    ///
+    /// A store that checks the joined object only after it stored it
+    /// deletes it again on a mismatch.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the provider cannot join these
+    /// sources, such as too many of them or one too small to be a part,
+    /// [`ObjectStoreError::NotFound`] when a source is gone,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the joined bytes are not
+    /// `len` long or do not hash to `crc32c`, and any error the store
+    /// returns.
+    fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        let _: (&[ComposeSource], &str, u64, u32) = (sources, to, len, crc32c);
+        std::future::ready(Err(compose_unsupported()))
+    }
 }
 
 /// The error of a store that makes no server-side copy.
 #[must_use]
 pub fn copies_unsupported() -> ObjectStoreError {
     ObjectStoreError::Unsupported("server-side copies".to_owned())
+}
+
+/// The error of a store that joins no objects inside itself.
+#[must_use]
+pub fn compose_unsupported() -> ObjectStoreError {
+    ObjectStoreError::Unsupported("composing objects inside the store".to_owned())
 }
 
 /// What a provider takes of an upload in parts.

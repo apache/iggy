@@ -75,7 +75,7 @@ mod topic;
 pub use backend::Backend;
 pub use byte_cache::{AHEAD_SHARE, Admission, ByteCache, Lookup, UNHELD_SHARE};
 pub use conditional_writes::check_conditional_writes;
-pub use copy::{CopiedObject, CopySource};
+pub use copy::{ComposeSource, CopiedObject, CopySource};
 pub use error::{ErrorClass, ObjectStoreError};
 pub use fresh::{FreshObject, FreshObjectId, is_fresh_object};
 pub use fresh_index::{
@@ -108,8 +108,9 @@ pub use store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, MAX_KEY_LEN,
     MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST, MAX_METADATA_LEN, ObjectMeta,
     ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata, copies_unsupported,
-    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata, compose_unsupported,
+    copies_unsupported, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 pub use tier::{
     ScopeCancelled, TierExecutor, TierJobCancelled, TierJobClass, TierJobHandle, TierJobRequest,

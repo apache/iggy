@@ -35,7 +35,7 @@ use crate::store::{ObjectStore, validate_key};
 /// send.
 pub const MAX_COPY_LEN: u64 = 5 * 1024 * 1024 * 1024;
 
-const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
+pub(super) const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
 const CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 
 impl S3Store {
@@ -133,7 +133,7 @@ impl S3Store {
 
     /// The error of a refused copy. A store that does not implement it is
     /// `Unsupported`, and a missing object or bucket names the source.
-    fn copy_failure(
+    pub(super) fn copy_failure(
         &self,
         status: StatusCode,
         date: Option<DateTime<Utc>>,
@@ -159,7 +159,7 @@ impl S3Store {
 }
 
 /// The status that the code of an error in a 200 answer stands for.
-fn embedded_status(code: &str) -> StatusCode {
+pub(super) fn embedded_status(code: &str) -> StatusCode {
     match code {
         "AccessDenied" => StatusCode::FORBIDDEN,
         "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
@@ -170,7 +170,7 @@ fn embedded_status(code: &str) -> StatusCode {
     }
 }
 
-fn decode_crc32c(text: &str) -> Result<u32, ObjectStoreError> {
+pub(super) fn decode_crc32c(text: &str) -> Result<u32, ObjectStoreError> {
     let malformed = || ObjectStoreError::Malformed(format!("ChecksumCRC32C {text:?}"));
     let bytes = BASE64.decode(text.trim()).map_err(|_| malformed())?;
     let bytes: [u8; 4] = bytes.try_into().map_err(|_| malformed())?;

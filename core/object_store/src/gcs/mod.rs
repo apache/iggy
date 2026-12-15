@@ -23,6 +23,7 @@
 //! same condition as a header, but only the JSON API answers a missing
 //! bucket with a body on every call and lists from a start key.
 
+mod compose;
 mod copy;
 pub mod credentials;
 mod json;
@@ -44,7 +45,7 @@ use url::Url;
 
 pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -541,13 +542,13 @@ impl GcsStore {
         Ok(failed)
     }
 
-    /// Composes `sources`, each pinned to its generation, into the object
-    /// under `destination`, with `mode` as its condition. An error names
-    /// `subject`, the key of the upload.
-    async fn compose(
+    /// Composes `sources`, each pinned to its generation when it names one,
+    /// into the object under `destination`, with `mode` as its condition. An
+    /// error names `subject`.
+    async fn compose_into(
         &self,
         destination: &str,
-        sources: &[(String, u64)],
+        sources: &[(String, Option<u64>)],
         mode: &PutMode,
         metadata: &UserMetadata,
         crc32c: u32,
@@ -916,12 +917,12 @@ impl ObjectStore for GcsStore {
                         part.number, part.tag
                     ))
                 })?;
-                Ok((temporary_key(upload, part.number), generation))
+                Ok((temporary_key(upload, part.number), Some(generation)))
             })
             .collect::<Result<Vec<_>, ObjectStoreError>>()?;
         let composite_key = temporary_key(upload, COMPOSITE_NUMBER);
         let composite = self
-            .compose(
+            .compose_into(
                 &composite_key,
                 &sources,
                 &PutMode::Overwrite,
@@ -937,9 +938,9 @@ impl ObjectStore for GcsStore {
             });
         }
         let published = self
-            .compose(
+            .compose_into(
                 key,
-                &[(composite_key, composite.generation)],
+                &[(composite_key, Some(composite.generation))],
                 &options.mode,
                 &options.metadata,
                 expected,
@@ -996,6 +997,18 @@ impl ObjectStore for GcsStore {
     /// those of attempts that landed after the upload gave them up.
     async fn abort_parts(&self, upload: &PartsUpload, _parts: u32) -> Result<(), ObjectStoreError> {
         self.release_parts(upload).await
+    }
+
+    /// One `objects.compose` of up to [`MAX_COMPOSE_SOURCES`] objects,
+    /// checked once the store answered with what it stored.
+    async fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+    ) -> Result<(), ObjectStoreError> {
+        self.compose_sources(sources, to, len, crc32c).await
     }
 
     /// Lists every version of the temporary objects of uploads in parts,
@@ -1070,17 +1083,26 @@ fn temporary_key(upload: &PartsUpload, number: u32) -> String {
     format!("{}{number:05}", upload.id)
 }
 
-/// The body of a compose of `sources`, each pinned to its generation, into
-/// an object with `metadata`. The CRC32C goes along, although the API
-/// documents that a compose ignores it.
-fn compose_request(sources: &[(String, u64)], metadata: &UserMetadata, crc32c: u32) -> String {
+/// The body of a compose of `sources`, each pinned to its generation when
+/// it names one, into an object with `metadata`. The CRC32C goes along,
+/// although the API documents that a compose ignores it.
+fn compose_request(
+    sources: &[(String, Option<u64>)],
+    metadata: &UserMetadata,
+    crc32c: u32,
+) -> String {
     let sources: Vec<serde_json::Value> = sources
         .iter()
         .map(|(name, generation)| {
-            serde_json::json!({
-                "name": name,
-                "generation": generation.to_string(),
-            })
+            generation.map_or_else(
+                || serde_json::json!({ "name": name }),
+                |generation| {
+                    serde_json::json!({
+                        "name": name,
+                        "generation": generation.to_string(),
+                    })
+                },
+            )
         })
         .collect();
     let mut destination = serde_json::json!({
