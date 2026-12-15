@@ -106,6 +106,9 @@ impl PeerReplication {
         if self.is_idle() {
             return u64::MAX;
         }
+        if self.busy && self.outstanding() == 0 {
+            return self.due.max(self.retry_at);
+        }
         if self.replay_from.is_some() && !self.busy {
             // A probe can recover outstanding credit during history backoff.
             if self.outstanding() > 0 {
@@ -1420,6 +1423,32 @@ mod tests {
         ));
         flow.in_epoch(1, 1);
         assert_eq!(flow.peers[1].deadline(), u64::MAX);
+    }
+
+    #[test]
+    fn given_a_deferred_replay_when_busy_credits_every_byte_should_sleep_until_retry() {
+        const SIZE: u64 = 100;
+        const DEFERRED_AT: u64 = 7;
+        let mut flow = ReplicationFlow::new(3);
+        flow.in_epoch(0, 1);
+        assert!(send(&mut flow, 1, 1, SIZE, ReplicationSend::Live, 0).is_none());
+        flow.failed(1, 2);
+        flow.defer(1, DEFERRED_AT);
+        let Some(ReplicationWork::Probe { nonce, through, .. }) = flow.work(1, 2, DEFERRED_AT)
+        else {
+            panic!("a deferred replay must still probe for outstanding credit");
+        };
+        assert_eq!(
+            flow.reply(busy(1, nonce, through).header(), 2, DEFERRED_AT),
+            Some(ReplicationProgress::Busy)
+        );
+        let resume_at = DEFERRED_AT + PROGRESS_INTERVAL_MICROS;
+        assert_eq!(flow.peers[1].deadline(), resume_at);
+        assert!(flow.work(1, 2, resume_at - 1).is_none());
+        assert!(matches!(
+            flow.work(1, 2, resume_at),
+            Some(ReplicationWork::Probe { .. })
+        ));
     }
 
     #[test]
