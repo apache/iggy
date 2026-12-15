@@ -296,7 +296,13 @@ mod attestation_tests {
             operation_id: 12,
             challenge: [8; 32].into(),
         };
-        assert!(read_attestation(&reply, node, &request).is_ok());
+        let valid = read_attestation(&reply, node, &request).unwrap();
+        let mut invalid = valid;
+        invalid.disk = 0u128.into();
+        assert!(invalid.checked(node, &request).is_err());
+        let mut undecided = valid;
+        undecided.decision_op = 0;
+        assert!(undecided.checked(node, &request).is_err());
         assert!(read_attestation(&reply, ClusterNodeId::try_from(2).unwrap(), &request).is_err());
         assert!(
             read_attestation(

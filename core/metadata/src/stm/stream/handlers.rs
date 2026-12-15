@@ -555,7 +555,7 @@ fn created_topic_id(
 
 /// The options a created topic stores: the derived block, the explicit block
 /// over it, and every typed key at its resolved value.
-fn committed_topic_options(
+pub fn committed_topic_options(
     state: &StreamsInner,
     stream_id: usize,
     request: &CreateTopicWithAssignmentsRequest,

@@ -28,6 +28,7 @@ use crate::stm::result::{ApplyReply, ManageClusterResult, ReportClusterTransitio
 use crate::stm::snapshot::SnapshotError;
 use crate::stm::stream::StreamsInner;
 use iggy_binary_protocol::primitives::cluster::WireMigrationPhase;
+use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_CONSUMER_GROUPS;
 use iggy_binary_protocol::requests::cluster::{
     MIGRATION_DIGEST_SIZE, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
     WireClusterAction, WireMigrationDecision,
@@ -1532,6 +1533,7 @@ impl ClusterState {
             for (_, topic) in &stream.topics {
                 let resolved = &topic.resolved;
                 if topic.partitions.len() > MAX_PARTITIONS_PER_REQUEST as usize
+                    || topic.consumer_groups.len() > MAX_IMPORTED_CONSUMER_GROUPS
                     || topic.shadow.is_some()
                     || resolved.tiered_storage
                     || resolved.geo_mode.is_some()
@@ -1542,33 +1544,7 @@ impl ClusterState {
                 {
                     return Err(MigrationError::UnsupportedProfile);
                 }
-                for partition in &topic.partitions {
-                    let members = partition
-                        .members
-                        .as_ref()
-                        .map_or(static_members.as_slice(), |members| members.nodes());
-                    if members.len() != MIGRATION_REPLICATION_FACTOR {
-                        return Err(MigrationError::ReplicationFactor);
-                    }
-                    let participants = self
-                        .activation_bindings(members, &partition.incarnations, roster)
-                        .map_err(MigrationError::from)?;
-                    let key = ActivationGroupKey {
-                        namespace: IggyNamespace::new(stream.id, topic.id, partition.id).inner(),
-                        incarnation: partition.created_revision,
-                        configuration_epoch: partition.configuration_epoch,
-                    };
-                    let group = FrozenGroup {
-                        participants,
-                        seal: None,
-                        sealed_slots: 0,
-                        producer_slots: 0,
-                        unsealed_op: None,
-                    };
-                    if groups.insert(key, group).is_some() {
-                        return Err(MigrationError::InvalidRequest);
-                    }
-                }
+                self.freeze_topic(stream.id, topic, &static_members, roster, &mut groups)?;
             }
         }
         let subject_node = metadata

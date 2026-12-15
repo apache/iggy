@@ -318,3 +318,46 @@ fn prepare(operation: Operation, user_id: u32, body: &[u8]) -> Message<PrepareHe
     buffer.as_mut_slice()[header_size..].copy_from_slice(body);
     Message::try_from(buffer).expect("a valid prepare")
 }
+
+#[test]
+fn given_non_root_users_when_starting_an_import_should_leave_the_destination_open() {
+    let users = users();
+    let streams = Streams::default();
+    let body = ManageClusterResolvedRequest {
+        static_roster: 0b111,
+        request: ManageClusterRequest {
+            request_id: 1,
+            expected_revision: 0,
+            action: WireClusterAction::BeginImport {
+                migration_id: 1,
+                generation: 1,
+                source_cluster: 2,
+                manifest: [4; 32],
+                verification_key: [5; 32],
+            },
+        },
+    }
+    .to_bytes();
+    let request = prepare(
+        Operation::ManageClusterResolved,
+        DEFAULT_ROOT_USER_ID,
+        &body,
+    );
+    assert!(apply_user_import(&request, &users, &streams).is_none());
+    assert_eq!(
+        import(
+            &users,
+            &[imported(7, "existing", "hash", UserStatus::Active, None)]
+        )
+        .code,
+        0
+    );
+    let response = apply_user_import(&request, &users, &streams)
+        .expect("refusal")
+        .expect("reply");
+    assert_eq!(
+        response.code,
+        u32::from(ManageClusterResult::ImportNotEmpty)
+    );
+    assert!(streams.read(|state| state.cluster.migration.is_empty()));
+}

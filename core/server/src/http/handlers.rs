@@ -946,10 +946,14 @@ pub(in crate::http) async fn attest_cluster_migration(
         Permissioner::manage_cluster,
     ))
     .await?;
+    let request = AttestMigrationRequest::from(&request);
+    request
+        .validate()
+        .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
     SendWrapper::new(attest_migration_on_owner(
         &state.shard,
         identity.user_id,
-        AttestMigrationRequest::from(&request),
+        request,
     ))
     .await
     .and_then(MigrationAttestation::try_from)

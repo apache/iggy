@@ -110,15 +110,21 @@ fn given_a_closed_import_when_root_creates_a_stream_outside_import_catalog_shoul
 #[test]
 fn given_imported_topics_when_export_history_fills_should_keep_the_import_runtime() {
     let (mut inner, op, import) = closed_import();
-    inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].created_op = op + 1;
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0];
+    topic.created_op = op + 1;
+    topic.partitions[0].created_op = op + 1;
     let mut op = prepare_and_fence(&mut inner, import, op + 1);
     let open = open_request(&inner, 3, import, EVIDENCE);
     committed(&apply_at(&mut inner, &open, client(op)));
+    let topic = &inner.items.get(0).expect("stream").topics[0];
     assert!(
         inner
-            .partition_runtime(&inner.items.get(0).expect("stream").topics[0])
+            .partition_runtime(topic, &topic.partitions[0])
             .migration_import
     );
+    let mut later = topic.partitions[0].clone();
+    later.created_op = op + 1;
+    assert!(!inner.partition_runtime(topic, &later).migration_import);
     op += 1;
     for generation in 2..=MIGRATION_HISTORY as u64 + 2 {
         let request = u128::from(generation) * 100;
@@ -126,9 +132,10 @@ fn given_imported_topics_when_export_history_fills_should_keep_the_import_runtim
         op = abort_and_unseal(&mut inner, export, request + 1, op + 1);
     }
     assert!(inner.cluster.validate().is_ok());
+    let topic = &inner.items.get(0).expect("stream").topics[0];
     assert!(
         inner
-            .partition_runtime(&inner.items.get(0).expect("stream").topics[0])
+            .partition_runtime(topic, &topic.partitions[0])
             .migration_import
     );
 }

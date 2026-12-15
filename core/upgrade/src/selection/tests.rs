@@ -561,6 +561,8 @@ mod completed_roll {
         };
         let supervisor = Supervisor::new(slots().into_iter().map(launch)).unwrap();
         let roll = RollingPlan {
+            lifetime: Some(crate::ids::ClusterLifetime(1)),
+            selection_epoch: Some(selection.epoch),
             source: identity.key.clone(),
             target: SelectedExecutable {
                 path: executable,
@@ -620,17 +622,19 @@ mod completed_roll {
         let finished = journal.state().latest_plan().unwrap();
         owner.record_roll(finished, &supervisor).unwrap();
         owner.record_roll(finished, &supervisor).unwrap();
-        drop(owner);
-
-        let selected = ControlJournal::<CoordinatedPlan>::inspect(&path)
-            .unwrap()
-            .selection
-            .unwrap();
+        let selected = owner.state().selection.clone().unwrap();
         assert_eq!(selected.epoch, SelectionEpoch(2));
         for slot in slots() {
             selected
                 .check_launch(slot, build, Digest::of(b"new"), &mut FileSelectors)
                 .unwrap();
         }
+        let mut next = owner.state().pruned();
+        let mut newer = fixture.selection(3, Digest::of(b"new coordinated restart"));
+        newer.plan = PlanGeneration(2);
+        next.selection = Some(newer.clone());
+        owner.publish_checkpoint(next).unwrap();
+        assert!(owner.record_roll(finished, &supervisor).is_err());
+        assert_eq!(owner.state().selection.as_ref(), Some(&newer));
     }
 }

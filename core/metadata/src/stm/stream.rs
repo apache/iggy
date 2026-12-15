@@ -104,7 +104,8 @@ mod replication;
 mod seeding;
 
 pub(crate) use handlers::{
-    FixedTopic, PatchError, add_partitions, create_topic, patched_options, public_reply_options,
+    FixedTopic, PatchError, add_partitions, committed_topic_options, create_topic, patched_options,
+    public_reply_options,
 };
 
 /// Partition changes the feed in `StreamsInner` keeps. A reader that falls
@@ -432,6 +433,7 @@ impl PlacementIndex {
         index
     }
 
+    #[cfg(test)]
     pub(crate) fn layouts(&self, static_roster: u32) -> impl ExactSizeIterator<Item = u32> {
         self.member_masks
             .keys()
@@ -629,12 +631,8 @@ pub struct Topic {
     /// Monotonic group-id counter; never reused so the partition-plane offset
     /// key (keyed by group id) can't be inherited by a recreated group.
     ///
-    /// Ceiling: the partition-plane offset key is `u32`, so a group id must stay
-    /// within `u32::MAX` (the wire rewrite in `the server` clamps past-ceiling
-    /// ids to `u32::MAX` rather than panic). ~4 billion group creates on a
-    /// single topic is unreachable in practice, but the cap is real -- past it
-    /// clamped wire ids all collide on `u32::MAX`, including with a live
-    /// group's offset key.
+    /// The partition-plane offset key is a `u32`. The counter may reach
+    /// one past its maximum, at which point creation refuses new groups.
     pub next_consumer_group_id: u64,
     /// Op of the last apply that changed `next_consumer_group_id` or the group
     /// set. A partition expects one allocation boundary per op, so a reader

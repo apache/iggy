@@ -124,8 +124,8 @@ extract_cargo_version() {
     # readable file containing `cargo metadata --no-deps --format-version=1`
     # JSON, use it instead of re-forking cargo. This is the fast path used
     # by .github/workflows/_publish_rust_crates.yml's Extract versions and
-    # tags step, which needs 8 version lookups against the same workspace
-    # snapshot and would otherwise pay the cargo metadata cost 8 times.
+    # tags step, which needs 10 version lookups against the same workspace
+    # snapshot and would otherwise pay the cargo metadata cost 10 times.
     # File-based (not env-var-based) because cargo metadata for a 36-crate
     # workspace is ~220 KB, which exceeds Linux's per-env-var limit
     # MAX_ARG_STRLEN (128 KB) and would fail with E2BIG on exec().

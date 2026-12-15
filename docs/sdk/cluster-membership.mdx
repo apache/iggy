@@ -101,13 +101,15 @@ An inventory too large to fit returns `ClusterHistoryFull` before activation sta
 
 ## Operation kind compatibility
 
+Rust implementations of `ClusterClient` must add `begin_migration`, `seal_migration`, `decide_migration`, `begin_import`, `prepare_import`, `open_import` and `attest_migration`. Add the `migration` field to `ClusterOperation` literals. Set it to `None` for operations outside migration.
+
 Client protocol 0.12.6 adds migration export and import operations. Rust, Java, Swift, C++ and Python expose an unknown operation kind for cases they do not model. Update exhaustive switches and matches before upgrading those SDKs. Rust maps unrecognized HTTP operation kinds to `ClusterOperationKind::Unknown` and discards the original name. Binary decoding rejects an unrecognized kind because it cannot determine the layout of its operation-specific section.
 
 ## Export a cluster
 
 A migration export transfers authority over the source cluster's data to the destination. It requires release level 2, three metadata voters and authenticated replica links. Each topic needs three replicas and persisted message and offset durability.
 
-A topic with a different replica count fails with `InvalidReplicationFactor`. The source rejects encrypted streams, tiered storage, geo topics, shadow topics, long-term logs and topics with more than 1,000 partitions before the catalog freezes. These return `InvalidCommand`. A generation at or below a finished attempt fails with `ClusterOperationFinished`.
+A topic with a different replica count fails with `InvalidReplicationFactor`. The source rejects encrypted streams, tiered storage, geo topics, shadow topics, long-term logs and topics with more than 1,000 partitions before the catalog freezes. These return `ClusterMigrationUnsupportedProfile` (15061). A generation at or below a finished attempt fails with `ClusterOperationFinished`.
 
 Call the Rust methods `begin_migration`, `seal_migration` and `decide_migration`, or send `POST /cluster/migrations`, `POST /cluster/migrations/seal` and `POST /cluster/migrations/decisions`. Each request carries a request ID and the expected revision and follows the retry rules below. Only the Rust SDK and HTTP have these methods. Binary clients need protocol 0.12.6 to read migration status.
 
@@ -134,7 +136,7 @@ Use an empty destination with three metadata voters and authenticated replica li
 3. Use `ImportPartition` (704) to copy messages and offsets and read them back. Compare each partition's retained range and content against the sealed source. Check consumer, group and external group offsets separately. External group offsets can exceed the local log end. Call `prepare_import` or `POST /cluster/imports/prepare` with the root computed from that readback. Fence each partition at the source's exclusive end and wait for every replica to confirm.
 4. Verify the committed grant and archive its certificate before signing. Call `open_import` or `POST /cluster/imports/open` with the destination operation, the verified grant decision digest and the signature. The destination binds the signature to this migration, the source, the manifest, the target root and all durable fence ends. It trusts the holder of the signing key to verify the source decision and does not contact the source. Never sign after an abort or without a verified grant.
 
-Use `iggy-upgrade` to verify the certificate and sign the opening. The [binary protocol reference](/docs/binary-protocol/commands#migration-status-and-requests) gives the statement layout for independent signers. A signature mismatch returns `ClusterImportSignatureInvalid` (15064) and leaves the destination closed.
+Arrange an external verifier and signer before granting the export. This version of `iggy-upgrade` cannot verify the certificate or sign the opening. After an independent verifier confirms the grant, Rust callers can sign with `MigrationOpening::sign`. The [binary protocol reference](/docs/binary-protocol/commands#migration-status-and-requests) gives the statement layout for independent signers. A signature mismatch returns `ClusterImportSignatureInvalid` (15064) and leaves the destination closed.
 
 There is no destination abort. Before a grant, if the transfer cannot be completed, abort the source export and confirm it is writable again. Keep the partial destination offline and provision an empty destination for a new attempt. After a grant, preserve the destination, signing key and certificate. Complete the same opening even if the source is unavailable. Never restart the source as a writer.
 

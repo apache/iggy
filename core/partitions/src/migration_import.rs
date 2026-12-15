@@ -32,7 +32,6 @@ use server_common::iobuf::Owned;
 use server_common::send_messages::decode_batch_slice;
 use server_common::sharding::IggyNamespace;
 use server_common::{MESSAGE_ALIGN, Message};
-use std::sync::atomic::Ordering;
 
 pub(crate) use fence::{ImportFence, mark_import_resumption};
 pub use fence::{ImportFenceRecord, ImportFenceTarget, MIGRATION_IMPORT_FENCE};
@@ -144,36 +143,15 @@ where
     /// The offsets of consumers and groups this replica committed.
     #[must_use]
     pub fn stored_offsets(&self) -> StoredOffsets {
-        let consumers = self
-            .consumer_offsets
-            .borrow()
-            .iter()
-            .filter_map(|(id, offset)| {
-                Some((
-                    u32::try_from(*id).ok()?,
-                    offset.offset.load(Ordering::Relaxed),
-                ))
-            })
-            .collect();
-        let groups = self
-            .consumer_group_offsets
-            .borrow()
-            .iter()
-            .filter_map(|(id, offset)| {
-                Some((
-                    u32::try_from(id.0).ok()?,
-                    offset.offset.load(Ordering::Relaxed),
-                ))
-            })
-            .collect();
-        let mut external_groups = self
-            .durable_consumer_offsets
-            .committed_entries(ConsumerKind::ExternalGroup);
-        external_groups.sort_unstable_by_key(|&(id, _)| id);
+        let sorted = |kind| {
+            let mut offsets = self.durable_consumer_offsets.committed_entries(kind);
+            offsets.sort_unstable_by_key(|&(id, _)| id);
+            offsets
+        };
         StoredOffsets {
-            consumers,
-            groups,
-            external_groups,
+            consumers: sorted(ConsumerKind::Consumer),
+            groups: sorted(ConsumerKind::ConsumerGroup),
+            external_groups: sorted(ConsumerKind::ExternalGroup),
         }
     }
 
@@ -183,13 +161,23 @@ where
     ///
     /// # Errors
     /// [`IggyError::InvalidConfiguration`] when the namespace does not fit a
-    /// request.
+    /// request. A pending store returns [`IggyError::TransientNotAccepted`].
+    /// A retry that changes an imported position returns [`IggyError::ClusterRequestMismatch`].
     pub fn imported_offset_request(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
         offset: u64,
     ) -> Result<Message<RoutedRequestHeader>, IggyError> {
+        if self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        if self
+            .committed_offset(kind, consumer_id)
+            .is_some_and(|held| held != offset)
+        {
+            return Err(IggyError::ClusterRequestMismatch);
+        }
         Ok(self
             .build_poll_auto_commit_request(kind, consumer_id, offset)?
             .transmute_header(|mut header, stamped: &mut RoutedRequestHeader| {

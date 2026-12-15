@@ -42,6 +42,7 @@ use message_bus::{
     ReplicaLinkId, SharedTlsServerConfig,
 };
 use metadata::impls::metadata::PartitionPlacementView;
+use metadata::stm::migration::MigrationGate;
 use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -1329,6 +1330,10 @@ where
                 config,
                 permit,
             } => self.install_wss_client(fd, meta, config, permit),
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 self.forward_replica_send(replica_id, msg).await;
             }
@@ -1388,8 +1393,8 @@ where
             LifecycleFrame::MetadataCommitTick => {
                 self.on_metadata_commit_tick();
             }
-            LifecycleFrame::PartitionPlacementViews(reports, statuses) => {
-                self.on_partition_placement_views(&reports, &statuses);
+            LifecycleFrame::PartitionPlacementViews(reports, statuses, confirmed_at) => {
+                self.on_partition_placement_views(&reports, &statuses, confirmed_at);
             }
             LifecycleFrame::PrimaryRebalance(frame) => {
                 self.on_local_rebalance(*frame).await;
@@ -1798,6 +1803,7 @@ where
         &self,
         reports: &[PartitionPlacementView],
         statuses: &[PartitionStatusEntry],
+        confirmed_at: Instant,
     ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -1807,8 +1813,9 @@ where
     {
         if self.id == 0 {
             self.plane.metadata().observe_partition_views(reports);
-            self.partition_status_outbox.record(statuses);
-            self.record_partition_statuses(statuses);
+            self.partition_status_outbox
+                .record_at(statuses, confirmed_at);
+            self.record_partition_statuses_at(statuses, confirmed_at);
         } else {
             self.metrics.record_frame_drop(
                 frame_drop_variant::PARTITION_PLACEMENT_VIEWS,
@@ -1847,6 +1854,17 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
+        // A fenced partition still belongs to the closed import until this
+        // replica applies the opening for the whole catalog.
+        if self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
+        {
+            return;
+        }
         // Pump-side: the single writer of partition state. The timer
         // task already resolved the retention decision off-pump, so
         // this only mutates, serialized with reads on the same loop.

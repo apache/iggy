@@ -17,7 +17,7 @@
 
 use crate::cluster_control::{ClusterEndpoint, Credentials};
 use crate::ids::NodeSlot;
-use crate::matrix::{DeploymentProfile, StepMode};
+use crate::matrix::{ClientProtocol, DeploymentProfile, StepMode};
 use crate::release::ActivationLevel;
 use crate::rolling::RollingPolicy;
 use crate::supervisor::SlotLaunch;
@@ -69,7 +69,7 @@ pub struct ClusterAccess {
     pub activation_level: u32,
     /// The client protocol versions installed clients speak.
     #[serde(default)]
-    pub installed_client_protocols: BTreeSet<u32>,
+    pub installed_client_protocols: BTreeSet<ClientProtocol>,
 }
 
 /// Where a secret comes from.

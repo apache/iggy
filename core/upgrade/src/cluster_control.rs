@@ -18,17 +18,17 @@
 use crate::ids::{ClusterLifetime, DiskIncarnation, MetadataPosition, NodeSlot};
 use async_trait::async_trait;
 use iggy::prelude::{
-    CancelClusterOperation, Client, ClusterClient, ClusterCommittedRole, ClusterMembers,
-    ClusterNodeId, ClusterNodeStop, ClusterObserverRole, ClusterOperation, ClusterOperationBlocker,
-    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterReachability,
-    ClusterRequestId, IdentityInfo, IggyError, MaintainClusterNode, PageQuery, Stats, TcpClient,
-    TcpClientConfig, TcpClientReconnectionConfig, UserClient,
+    CancelClusterOperation, Client, ClusterClient, ClusterCommittedRole, ClusterIdentity,
+    ClusterMembers, ClusterNodeId, ClusterNodeStop, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
+    ClusterReachability, ClusterRequestId, IdentityInfo, IggyError, MaintainClusterNode, PageQuery,
+    Stats, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, UserClient,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -234,6 +234,9 @@ pub enum ControlFailure {
     /// The cluster has no identity yet.
     #[error("the cluster has no uid yet")]
     MissingUid,
+    /// An endpoint belongs to another metadata log lifetime.
+    #[error("cluster UID {1:032x} differs from the planned {0:032x}")]
+    WrongCluster(u128, u128),
     /// Login returned no token.
     #[error("the login returned no token")]
     MissingToken,
@@ -363,6 +366,7 @@ pub struct SdkClusterControl {
     credentials: Credentials,
     timeout: Duration,
     http: reqwest::Client,
+    lifetime: OnceLock<ClusterLifetime>,
     sessions: Mutex<BTreeMap<NodeSlot, Arc<TcpClient>>>,
     tokens: Mutex<BTreeMap<NodeSlot, String>>,
     primary: Mutex<Option<NodeSlot>>,
@@ -431,6 +435,7 @@ impl SdkClusterControl {
             credentials,
             timeout,
             http,
+            lifetime: OnceLock::new(),
             sessions: Mutex::new(BTreeMap::new()),
             tokens: Mutex::new(BTreeMap::new()),
             primary: Mutex::new(None),
@@ -438,11 +443,44 @@ impl SdkClusterControl {
     }
 
     /// The endpoints, the last known primary first.
-    async fn candidates(&self) -> Vec<ClusterEndpoint> {
+    async fn candidates(&self) -> impl Iterator<Item = &ClusterEndpoint> {
         let primary = *self.primary.lock().await;
-        let mut endpoints = self.endpoints.clone();
-        endpoints.sort_by_key(|endpoint| Some(endpoint.slot) != primary);
-        endpoints
+        let preferred =
+            primary.and_then(|slot| self.endpoints.iter().find(|endpoint| endpoint.slot == slot));
+        preferred.into_iter().chain(
+            self.endpoints
+                .iter()
+                .filter(move |endpoint| Some(endpoint.slot) != primary),
+        )
+    }
+
+    fn verify_identity(&self, identity: &ClusterIdentity) -> Result<(), ControlError> {
+        let found = identity
+            .cluster_uid
+            .map(u128::from)
+            .ok_or(ControlError::Refused(ControlFailure::MissingUid))?;
+        let expected = self.lifetime.get_or_init(|| ClusterLifetime(found));
+        if expected.0 != found {
+            return Err(ControlError::Refused(ControlFailure::WrongCluster(
+                expected.0, found,
+            )));
+        }
+        Ok(())
+    }
+
+    async fn local_members(
+        &self,
+        slot: NodeSlot,
+        base: &str,
+    ) -> Result<reqwest::Response, ControlError> {
+        let identity = self
+            .get(slot, base, "/cluster/identity")
+            .await?
+            .json::<ClusterIdentity>()
+            .await
+            .map_err(ControlError::from)?;
+        self.verify_identity(&identity)?;
+        self.get(slot, base, LOCAL_READ_PATH).await
     }
 
     async fn session(&self, endpoint: &ClusterEndpoint) -> Result<Arc<TcpClient>, ControlError> {
@@ -463,6 +501,7 @@ impl SdkClusterControl {
         let _: IdentityInfo = self
             .bounded(client.login_user(&self.credentials.username, &self.credentials.password))
             .await?;
+        self.verify_identity(&self.bounded(client.get_cluster_identity()).await?)?;
         let session = Arc::new(client);
         let _: Option<Arc<TcpClient>> = self
             .sessions
@@ -494,12 +533,11 @@ impl SdkClusterControl {
             .map_err(ControlError::from)
     }
 
-    async fn primary_endpoint(&self) -> Result<ClusterEndpoint, ControlError> {
+    async fn primary_endpoint(&self) -> Result<&ClusterEndpoint, ControlError> {
         let members = self.members().await?;
         self.endpoints
             .iter()
             .find(|endpoint| endpoint.slot == members.observer)
-            .cloned()
             .ok_or(ControlError::NoPrimary(ControlFailure::Unavailable(
                 members.observer,
             )))
@@ -509,7 +547,7 @@ impl SdkClusterControl {
         let Some(base) = endpoint.http.as_ref() else {
             return false;
         };
-        let Ok(response) = self.get(endpoint.slot, base, LOCAL_READ_PATH).await else {
+        let Ok(response) = self.local_members(endpoint.slot, base).await else {
             return false;
         };
         response
@@ -540,6 +578,42 @@ impl SdkClusterControl {
             first.members.next = page.members.next;
             query = next;
         }
+    }
+
+    async fn lookup_operation(
+        &self,
+        selector: ClusterOperationSelector,
+    ) -> Result<OperationView, ControlError> {
+        let query = PageQuery {
+            limit: 1,
+            ..PageQuery::default()
+        };
+        let mut last = ControlFailure::NoEndpoint;
+        for endpoint in self.candidates().await {
+            let attempt = async {
+                let session = self.session(endpoint).await?;
+                self.bounded(session.get_cluster_operation(selector, &query))
+                    .await
+            }
+            .await;
+            match attempt {
+                Ok(read) if read.observation.observer_role == ClusterObserverRole::Primary => {
+                    return Ok(OperationView::from(&read));
+                }
+                Ok(read) => {
+                    self.forget(endpoint.slot).await;
+                    last = ControlFailure::NotPrimary(NodeSlot(read.observation.observer.get()));
+                }
+                Err(ControlError::OperationNotFound) if self.answers_as_primary(endpoint).await => {
+                    return Err(ControlError::OperationNotFound);
+                }
+                Err(error) => {
+                    self.forget(endpoint.slot).await;
+                    last = ControlFailure::Candidate(Box::new(error));
+                }
+            }
+        }
+        Err(ControlError::NoPrimary(last))
     }
 
     async fn login_http(&self, slot: NodeSlot, base: &str) -> Result<String, ControlError> {
@@ -600,7 +674,7 @@ impl SdkClusterControl {
         slot: NodeSlot,
         base: &str,
     ) -> Result<MetadataPosition, ControlError> {
-        let local = self.get(slot, base, LOCAL_READ_PATH).await?;
+        let local = self.local_members(slot, base).await?;
         let applied = local
             .headers()
             .get(APPLIED_OP_HEADER)
@@ -681,17 +755,10 @@ impl ClusterControl for SdkClusterControl {
     async fn lifetime(&self) -> Result<ClusterLifetime, ControlError> {
         let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
-            let attempt = async {
-                let session = self.session(&endpoint).await?;
-                self.bounded(session.get_cluster_identity()).await
-            }
-            .await;
-            match attempt {
-                Ok(identity) => {
-                    return identity
-                        .cluster_uid
-                        .map(|uid| ClusterLifetime(u128::from(uid)))
-                        .ok_or(ControlError::Refused(ControlFailure::MissingUid));
+            match self.session(endpoint).await {
+                Ok(_) => {}
+                Err(error @ ControlError::Refused(ControlFailure::WrongCluster(..))) => {
+                    return Err(error);
                 }
                 Err(error) => {
                     self.forget(endpoint.slot).await;
@@ -699,14 +766,17 @@ impl ClusterControl for SdkClusterControl {
                 }
             }
         }
-        Err(ControlError::NoPrimary(last))
+        self.lifetime
+            .get()
+            .copied()
+            .ok_or(ControlError::NoPrimary(last))
     }
 
     async fn members(&self) -> Result<MembersView, ControlError> {
         let mut last = ControlFailure::NoEndpoint;
         for endpoint in self.candidates().await {
             let attempt = async {
-                let session = self.session(&endpoint).await?;
+                let session = self.session(endpoint).await?;
                 self.read_members(&session).await
             }
             .await;
@@ -719,6 +789,8 @@ impl ClusterControl for SdkClusterControl {
                     return Ok(view);
                 }
                 Ok(members) => {
+                    // A client can keep routing reads to the primary from its initial login.
+                    self.forget(endpoint.slot).await;
                     last = ControlFailure::NotPrimary(NodeSlot(members.observation.observer.get()));
                 }
                 Err(error) => {
@@ -732,40 +804,8 @@ impl ClusterControl for SdkClusterControl {
     }
 
     async fn operation(&self, operation: OperationId) -> Result<OperationView, ControlError> {
-        let query = PageQuery {
-            limit: 1,
-            ..PageQuery::default()
-        };
-        let mut last = ControlFailure::NoEndpoint;
-        for endpoint in self.candidates().await {
-            let attempt = async {
-                let session = self.session(&endpoint).await?;
-                self.bounded(session.get_cluster_operation(
-                    ClusterOperationSelector::Operation(operation.0),
-                    &query,
-                ))
-                .await
-            }
-            .await;
-            match attempt {
-                Ok(read) if read.observation.observer_role == ClusterObserverRole::Primary => {
-                    return Ok(OperationView::from(&read));
-                }
-                Ok(read) => {
-                    last = ControlFailure::NotPrimary(NodeSlot(read.observation.observer.get()));
-                }
-                Err(ControlError::OperationNotFound)
-                    if self.answers_as_primary(&endpoint).await =>
-                {
-                    return Err(ControlError::OperationNotFound);
-                }
-                Err(error) => {
-                    self.forget(endpoint.slot).await;
-                    last = ControlFailure::Candidate(Box::new(error));
-                }
-            }
-        }
-        Err(ControlError::NoPrimary(last))
+        self.lookup_operation(ClusterOperationSelector::Operation(operation.0))
+            .await
     }
 
     async fn operation_by_request(
@@ -775,37 +815,11 @@ impl ClusterControl for SdkClusterControl {
         let selector = ClusterOperationSelector::Request(
             ClusterRequestId::try_from(request.0).map_err(ControlError::from)?,
         );
-        let query = PageQuery {
-            limit: 1,
-            ..PageQuery::default()
-        };
-        let mut last = ControlFailure::NoEndpoint;
-        for endpoint in self.candidates().await {
-            let attempt = async {
-                let session = self.session(&endpoint).await?;
-                self.bounded(session.get_cluster_operation(selector, &query))
-                    .await
-            }
-            .await;
-            match attempt {
-                Ok(read) if read.observation.observer_role == ClusterObserverRole::Primary => {
-                    return Ok(Some(OperationView::from(&read)));
-                }
-                Ok(read) => {
-                    last = ControlFailure::NotPrimary(NodeSlot(read.observation.observer.get()));
-                }
-                Err(ControlError::OperationNotFound)
-                    if self.answers_as_primary(&endpoint).await =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => {
-                    self.forget(endpoint.slot).await;
-                    last = ControlFailure::Candidate(Box::new(error));
-                }
-            }
+        match self.lookup_operation(selector).await {
+            Ok(view) => Ok(Some(view)),
+            Err(ControlError::OperationNotFound) => Ok(None),
+            Err(error) => Err(error),
         }
-        Err(ControlError::NoPrimary(last))
     }
 
     async fn open_maintenance(
@@ -821,7 +835,7 @@ impl ClusterControl for SdkClusterControl {
             node_id: ClusterNodeId::try_from(slot.0).map_err(ControlError::from)?,
         };
         let attempt = async {
-            let session = self.session(&endpoint).await?;
+            let session = self.session(endpoint).await?;
             self.bounded(session.maintain_cluster_node(&maintenance))
                 .await
         }
@@ -850,7 +864,7 @@ impl ClusterControl for SdkClusterControl {
             operation_id: operation.0,
         };
         let attempt = async {
-            let session = self.session(&endpoint).await?;
+            let session = self.session(endpoint).await?;
             self.bounded(session.cancel_cluster_operation(&cancellation))
                 .await
         }
@@ -1091,3 +1105,29 @@ pub fn gauge_sum(metrics: &str, name: &str) -> Option<i64> {
 
 #[cfg(test)]
 pub(crate) mod fake;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_identical_cluster_names_when_a_second_endpoint_has_another_uid_should_refuse_it() {
+        let control = SdkClusterControl::new(
+            Vec::new(),
+            Credentials::new(String::new(), String::new()),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let identity = |uid: u128| ClusterIdentity {
+            name: "same".to_owned(),
+            geo_origin: None,
+            cluster_uid: Some(uid.into()),
+        };
+        control.verify_identity(&identity(10)).unwrap();
+        assert_eq!(
+            control.verify_identity(&identity(20)),
+            Err(ControlError::Refused(ControlFailure::WrongCluster(10, 20)))
+        );
+        control.verify_identity(&identity(10)).unwrap();
+    }
+}

@@ -22,6 +22,7 @@ GET_CLUSTER_IDENTITY = 19                 # non-replicated
 GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
+GET_IPC_KEY = 23                          # non-replicated
 
 # Users
 GET_USER = 31                             # non-replicated
@@ -536,6 +537,10 @@ All section headers precede the records. Records follow in table order. A failed
 
 GetMetadataChanges is code 17. It supports Earliest, Latest, After and Current starts, group selection, bounded result counts and optional time bounds. The [request codec](https://github.com/apache/iggy/blob/server-0.10.0/core/binary_protocol/src/requests/system/get_metadata_changes.rs) defines its flags and position encodings. See [Metadata changes](/docs/sdk/metadata-changes) for the follow and rebuild contract.
 
+### Shared memory link key
+
+GetIpcKey is code 23. The request body is empty. The UTF-8 reply contains the [shared memory link key](/docs/server/shared-memory-link#link-key) and the ID of the connection that sent the request, in the form `<key>:<32 hexadecimal digits>`. The reply is empty when the link is off. A server without the command refuses it with `InvalidCommand` and keeps the connection.
+
 ### Cluster membership
 
 Commands 700 through 703 need root or the global `manage_servers` permission. Only root can install a catalog or use command 704. The two paged reads end with the [page block](/docs/binary-protocol/encodings#page-block) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
@@ -758,9 +763,9 @@ Migration needs authenticated replica links and release level 2. A source topic 
 | Error | When it occurs |
 | --- | --- |
 | `FeatureUnavailable` (5) | The voter cannot attest without its key, disk identity or active cluster. |
-| `ClusterRequestMismatch` (15001) | A transfer step names the wrong generation or disagrees with stored data. |
+| `ClusterRequestMismatch` (15001) | A transfer step disagrees with stored data. |
 | `ClusterOperationActive` (15002) | The voter has no applied decision to attest, the migration blocks a change, or a fence arrived before PrepareImport applied. |
-| `ClusterOperationNotFound` (15003) | The operation is unknown. |
+| `ClusterOperationNotFound` (15003) | The operation is unknown or the destination received a different generation. |
 | `ClusterActivationRequiresAuth` (15053) | Replica authentication is disabled. |
 | `ClusterMigrated` (15057) | The granted source rejects writes and new cluster changes. |
 | `ClusterImportClosed` (15058) | The destination has yet to open for application traffic. |

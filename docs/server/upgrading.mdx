@@ -76,6 +76,10 @@ Later revision 13 builds write each partition manifest in the bucket with the cl
 
 An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
 
+Builds with the [shared memory link](/docs/server/shared-memory-link) add the client transport `IPC`, which the binary protocol sends as the transport code `5`. The link is on by default, and a connection moves to it only when its client asks for the link. The client details show each connection on the link with that transport. An SDK that does not know the transport cannot show it, and such a .NET SDK fails with a `JsonException` on the HTTP client list. Before a client asks for the link, upgrade the SDKs that read client details. See [Client details](/docs/server/shared-memory-link#client-details). An [external authentication](/docs/server/external-authentication) service gets the transport `ipc` for a login on a connection that is on the link. If the service allows only a list of transports, add `ipc` to that list.
+
+With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its OS user cannot use them, the server does not start. For example, another user on the host created `/tmp/iceoryx2` first. To keep the link off, set `ipc.enabled = false` or `IGGY_IPC_ENABLED=false`. See [Requirements](/docs/server/shared-memory-link#requirements).
+
 ## Release compatibility
 
 Run the same server build on every node unless one stable release explicitly lists the other in its compiled compatibility table. The table currently lists no pairs. Edge builds can have the same version string and different replica wire revisions. An identity mismatch produces `incompatible_build`.
@@ -91,7 +95,7 @@ Replace one node at a time. Record the metadata and partition operations below b
 - For each hosted partition, use `OperationCommitted` events with `plane="partitions"` in the `iggy.sim` logs. Record the primary's `namespace_raw` and `op`. Wait for the restarted node to log an `op` at or above the recorded value in that namespace. If the partition is idle, an acknowledged write lets you observe a fresh commit.
 - Inspect `storage.revision` with `od -An -tx1 -j8 -N8 local_data/storage.revision`. Wait until its eight bytes are no longer all `ff`. The node logs `Metadata replica <id> left storage recovery in view <view>.` shortly before it writes the revision.
 - While the record is pending, look for `Node <id> waits for nodes [..]` in the local log. Check the named nodes and their replica links. If the peers answered but the proof could not be written, the local error is `Cannot record the storage proof of this node`. The metrics endpoint becomes available once verification succeeds.
-- Wait until both `partitions_awaiting_load` and `partitions_storage_recovering` read 0 on every shard. Partitions load in batches after metadata recovery. The first gauge counts copies awaiting load and reads -1 when the initial inventory is still unknown. The second counts mounted copies in recovery.
+- Wait until both `partitions_awaiting_load` and `partitions_storage_recovering` read 0 on every shard. Partitions load in batches after metadata recovery. The first gauge includes assigned copies that recovery refused and reads -1 until the initial inventory is known. The second counts mounted copies in recovery.
 - Check `partitions_untrusted_log` for groups waiting for trusted history. Search each peer's log for `partition_refused` and the namespace. A refused copy stays unmounted and does not appear in the mounted recovery gauges. A recovered copy logs `Partition <id> of topic <id> in stream <id> left storage recovery in view <view>.`
 
 A restarted node votes and acknowledges again in a group only after the other voters of that group answered it: the metadata group and every replicated partition it hosts. A disk with valid checksums can still hold an older copy, and their answers rule out a newer view it no longer remembers. A voter with a mounted copy registers the restarted node's new boot before answering. From then on it refuses any `DoViewChange` the node sent before the restart.
@@ -252,13 +256,13 @@ List every `IGGY_*` environment variable set by the service manager. Use the sam
 
 The supervisor checks visible working directories, executables and open files in `/proc`. It refuses an inaccessible server process, but an inaccessible backup or restore process under another user may be invisible. Stop those jobs and keep them disabled until all slots have rejoined. Close shells and log viewers holding files in the data directory.
 
-Both `assess` and `roll` read local membership, `/stats` and the HTTP metrics endpoint on each running replica. Enable `http.metrics` on every server. The cluster user needs access to all three routes. Before opening a window, the supervisor checks that each endpoint reports the expected node and process and exposes partition recovery gauges. A running build without `--build-identity` blocks a roll. The supervisor cannot infer its identity from the file name.
+`assess` and `roll` need access to `/cluster/identity`, local membership, `/stats` and the HTTP metrics endpoint on every replica. Enable `http.metrics` on each server. All TCP and HTTP endpoints must report the same cluster UID. Before opening maintenance, the supervisor checks each replica ID, process ID and partition recovery gauges. A running build without `--build-identity` blocks the roll.
 
 | Setting | Meaning |
 | --- | --- |
 | `cluster.activation_level` | Use the latest completed release activation's `activation.target_level` from `GET /cluster/operations/{operation_id}?consistency=linearizable`. Use level 1 if no activation has ever completed. Verify the operation history before planning because the supervisor relies on this setting. |
 | `cluster.replica_auth` | Whether replica authentication is enabled. Defaults to false. |
-| `cluster.installed_client_protocols` | Packed protocol versions used by installed clients. Include every version to check compatibility. |
+| `cluster.installed_client_protocols` | List each fixed protocol as a packed number. For clients that negotiate, give the packed login version and supported range, for example `{ registration = 12291, minimum = 12291, maximum = 12293 }` for a client that registers at 0.12.3 and can negotiate through 0.12.5. |
 | `cluster.password` | Use a file readable only by the owner or `{ source = "environment", variable = "IGGY_UPGRADE_PASSWORD" }`. The file form uses the first line. |
 | `cluster.call_timeout_ms` | Timeout for one cluster call. Defaults to 10000 ms. |
 | `cluster.metrics_path` | Set this to the server's `http.metrics.endpoint` path. Defaults to `/metrics`. |
@@ -303,31 +307,31 @@ Pass `--json` to `assess` or `status` for machine-readable output. By default a 
 
 After a roll, update the deployment file and service units to use the selected executable and configuration. The service manager does not adopt processes that the supervisor started. To return control, follow the normal maintenance procedure one replica at a time. Wait for a safe stop, stop the supervised process, start its service and verify that it has rejoined before moving on. Enable automatic restarts only after the handoff.
 
-Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
+Every step is written to the journal before it runs, so a crash of the supervisor resumes at the same step or stops with the recovery choice it needs. The catalog qualifies rolling only between processes of the same build with identical executable digests, and coordinated restart for each adjacent revision from 14 on. Run the same build on every node unless the catalog qualifies the pair.
 
 ### Coordinated recovery
 
 Finish membership changes, pause clients and prevent reconnects before starting a coordinated restart. Keep them paused through verification. Downtime includes backup, rehearsal on the source and target, preflight and startup. Reserve room for the copies with `--reserve` and allow for per-slot growth with `--growth-allowance`, both in bytes.
 
-The serialized canary ledger is limited to 8 MiB. If it is larger, use smaller canary partitions. The supervisor checks this before stopping any slot.
+Select each canary partition once. The serialized canary ledger is limited to 8 MiB. If it is larger, choose smaller partitions before restarting. A restore keeps the original cutoff even if a later sample exceeds this limit or a canary is no longer readable. The report explains why the number of discarded messages is unknown.
 
 Rehearsal requires the target copies to serve the exact stopped history. On the live set, verification also accepts new messages after that history and reports their count. A missing or changed message in the original history still blocks completion.
 
 For `restart`, name a build that predates `--build-identity` with `--source-release <server version>/<wire revision>` or `--target-release <server version>/<wire revision>`. Use `--target-configuration` for a different configuration file on the target. Include every object-store root in the backup and specify a `--canary` for each partition to sample.
 
-Rehearsal creates a private loopback roster from the deployment and server configuration. Both the source and the target must have no geo peers configured. The supervisor refuses a restart before stopping the cluster if either configuration would connect a rehearsal copy to another datacenter.
+Rehearsal uses private loopback addresses. Before stopping any slot, the supervisor checks both builds for a static roster, HTTP without TLS, no geo peers and a backup for each filesystem store. It refuses stored formation records and unsupported object stores. The supervisor reads launch environment files before setting the private paths and ports. Supply explicit values for variables that use substitutions in those files.
 
 Keep the executable and original configuration for each recovery point. The supervisor checks the backup manifests, disk identities, launch configuration and free space before it stops a running cluster for a restore.
 
-Local copies preserve permissions, ownership, internal relative links and hard links. The supervisor refuses absolute symlinks and links that fail to resolve inside the tree. Reserve the full logical size of sparse files because the destination can allocate more blocks than the original.
+Local copies preserve permissions, ownership, internal relative links and hard links. The supervisor refuses absolute symlinks and relative links that leave the tree, even if they point back to the original directory. Keep the staging plan with any interrupted copy. The supervisor refuses to clean up a temporary directory unless the plan identifies it. Reserve the full logical size of sparse files because the destination can allocate more blocks than the original.
 
 On Linux the destination filesystem assigns its own SELinux labels. Staging refuses other extended attributes, including ACLs. The supervisor checks the data directories, object stores, backup root and rehearsal root before stopping the cluster.
 
 Restore swaps directories by renaming them within the parent filesystem. A data directory that is itself a mount point cannot be swapped. The backup directory holds the recovery record `g<N>.recovery`. Select it with `restore --backup <dir> --generation <N>`.
 
-Disable automatic restarts before restoring a backup. Once the supervisor records its first stop or directory swap intent, the restore can only resume. It cannot be cancelled even if no process was running at the start. The supervisor checks for new occupants before replacing a data directory.
+Disable automatic restarts and keep all slot paths unchanged until the restart or restore finishes. Use the same settings on resume. Once the supervisor records its first stop or directory swap intent, the restore can only resume. It cannot be cancelled even if no process was running at the start. The supervisor checks for new occupants before replacing a data directory.
 
-After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue an interrupted restore with `restore --resume`. Keep superseded directories until the restored cluster has been verified.
+After a target fails to start or verify, restore can replace the halted restart with its recorded backup. Continue a restart with `restart --resume` and a restore with `restore --resume`. Keep superseded directories until the restored cluster has been verified.
 
 A cancellation retains the backup directory. If no recovery record exists, inspect the reported generation directory after the plan ends and remove abandoned copies only after confirming the source is serving.
 

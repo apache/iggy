@@ -206,10 +206,20 @@ where
         {
             return Some((IggyError::InvalidCommand, refusal));
         }
-        if command.kind == MIGRATION_IMPORT_FENCE
-            && let Some(refusal) = self.import_fence_command_refusal(command)
-        {
-            return Some((IggyError::InvalidCommand, refusal));
+        if command.kind == MIGRATION_IMPORT_FENCE {
+            // Queue promotion cannot revalidate the fence against earlier commits.
+            if !self.consensus().pipeline_is_empty()
+                || !self.pending_consumer_offset_commits.is_empty()
+                || self.local_request_must_queue()
+            {
+                return Some((
+                    IggyError::TransientNotAccepted,
+                    "import writes are still pending",
+                ));
+            }
+            if let Some(refusal) = self.import_fence_command_refusal(command) {
+                return Some((IggyError::InvalidCommand, refusal));
+            }
         }
         if !self.state_machines_current() {
             return Some((

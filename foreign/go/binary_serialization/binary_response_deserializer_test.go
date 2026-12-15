@@ -421,6 +421,7 @@ func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
 		{1, "tcp"},
 		{2, "quic"},
 		{4, "ws"},
+		{5, "ipc"},
 		{3, "Unknown"},
 	}
 	address := "127.0.0.1:50000"

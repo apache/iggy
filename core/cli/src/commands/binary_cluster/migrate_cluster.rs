@@ -17,14 +17,13 @@
 
 use super::place_cluster_partitions::print_mutation;
 use super::{cluster_revision, print_result};
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use crate::commands::cli_command::{CliCommand, print_json};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
     AttestMigration, BeginMigration, Client, ClusterMutation, ClusterNodeId, ClusterRequestId,
     ClusterUid, DecideMigration, IggyError, MigrationDecision, MigrationId, SealMigration,
 };
-use tracing::{Level, event};
 
 /// One step of a migration export requested by the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +207,10 @@ impl AttestClusterMigrationCmd {
 
 #[async_trait]
 impl CliCommand for AttestClusterMigrationCmd {
+    fn stdout_is_data(&self) -> bool {
+        true
+    }
+
     fn explain(&self) -> String {
         format!(
             "attest migration {} on node {}",
@@ -220,9 +223,6 @@ impl CliCommand for AttestClusterMigrationCmd {
             .attest_migration(self.node_id, &self.request)
             .await
             .with_context(|| format!("Problem trying to {}", self.explain()))?;
-        let json = serde_json::to_string_pretty(&attestation)
-            .context("Problem printing the migration attestation")?;
-        event!(target: PRINT_TARGET, Level::INFO, "{json}");
-        Ok(())
+        print_json(&attestation)
     }
 }

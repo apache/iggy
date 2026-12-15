@@ -117,6 +117,7 @@ pub struct SnapshotFormats {
     /// The format the build writes once a release level is activated.
     pub activated: u32,
     /// The format the build writes while it holds a migration record, zero without one.
+    #[serde(default)]
     pub migration: u32,
 }
 
@@ -357,6 +358,24 @@ impl TryFrom<ReportedIdentity> for ReleaseIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_an_earlier_journal_identity_when_replaying_should_read_the_original_snapshot_formats()
+    {
+        let identity = stable("0.10.1-edge.4", 17);
+        let mut previous = serde_json::to_value(&identity).expect("journal identity");
+        assert_eq!(
+            previous["snapshots"]
+                .as_object_mut()
+                .expect("formats")
+                .remove("migration"),
+            Some(0.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ReleaseIdentity>(previous).expect("previous identity"),
+            identity
+        );
+    }
 
     #[test]
     fn given_an_export_only_build_when_reading_identity_should_keep_import_disabled() {

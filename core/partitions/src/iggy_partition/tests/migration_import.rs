@@ -101,6 +101,7 @@ async fn given_an_emptied_source_when_fencing_should_preserve_the_next_offset_an
         partition.import_fence().expect("applied fence").target,
         target
     );
+    assert_eq!(partition.migration_end_offset(), 41);
     assert!(!partition.takes_imports());
     assert_eq!(
         hand_over(&mut partition, &origin_batch(0, 1), LinkedGap::Refuse).await,
@@ -353,7 +354,7 @@ async fn fence_import<B: MessageBus>(partition: &mut IggyPartition<B>, next_offs
 }
 
 #[compio::test]
-async fn given_an_import_fence_waiting_in_the_queue_when_importing_should_refuse_further_steps() {
+async fn given_an_offset_pending_when_fencing_should_wait_for_the_prior_commit() {
     let mut partition = import_partition(test_partition_with_pipeline(
         3,
         LocalPipeline::with_capacities(1, 3),
@@ -375,8 +376,62 @@ async fn given_an_import_fence_waiting_in_the_queue_when_importing_should_refuse
     let request = partition
         .import_fence_request(target, 17)
         .expect("fence request");
-    partition.on_request(request, None).await;
+    let (sender, answer) = consensus::oneshot_channel();
+    partition.on_request(request, Some(sender)).await;
+    assert_eq!(
+        answer.await.expect("reply").header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
     assert_eq!(partition.import_fence(), None);
+    commit_all(&mut partition).await;
+    fence_import(&mut partition, target.next_offset).await;
     assert!(!partition.takes_imports());
+}
+
+#[compio::test]
+async fn given_a_local_poll_when_exporting_offsets_should_only_return_committed_positions() {
+    let mut partition = test_partition_with_replicas(3);
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let result = poll_read_result(&partition, consumer, true, Some(0));
+    let _completion = partition.complete_poll(result).expect("local poll");
+    assert_eq!(partition.get_consumer_offset(consumer), Some(0));
+    assert_eq!(partition.stored_offsets(), StoredOffsets::default());
+}
+
+#[compio::test]
+async fn given_an_offset_ahead_of_new_data_when_fencing_should_refuse_the_inconsistent_import() {
+    let mut partition = import_partition(test_partition());
+    partition
+        .register_builtin_state_machines()
+        .expect("fence machine");
+    let offset = partition
+        .imported_offset_request(ConsumerKind::Consumer, 3, 37)
+        .expect("offset");
+    partition.on_request(offset, None).await;
+    commit_all(&mut partition).await;
+    assert!(matches!(
+        partition.imported_offset_request(ConsumerKind::Consumer, 3, 7),
+        Err(IggyError::ClusterRequestMismatch)
+    ));
+    hand_over(&mut partition, &origin_batch(0, 6), LinkedGap::Refuse)
+        .await
+        .expect("batch");
+    commit_all(&mut partition).await;
+    let target = ImportFenceTarget {
+        operation_id: 17,
+        namespace: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
+        next_offset: 6,
+    };
+    let fence = partition.import_fence_request(target, 17).expect("fence");
+    let (sender, answer) = consensus::oneshot_channel();
+    partition.on_request(fence, Some(sender)).await;
+    commit_all(&mut partition).await;
+    assert_eq!(
+        answer.await.expect("reply").header().status,
+        IggyError::InvalidCommand.as_code()
+    );
+    assert_eq!(partition.import_fence(), None);
 }

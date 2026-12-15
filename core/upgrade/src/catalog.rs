@@ -51,7 +51,7 @@ pub const STOPPED_VOTERS_EVIDENCE: &str = include_str!("stopped_voters.txt").tri
 pub const STOPPED_REVISION_10_EVIDENCE: &str =
     "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
 /// The client protocol change on wire 17 rules out rolling even between two wire-17 builds.
-pub const PROTOCOL_RESTART_EVIDENCE: &str = "assessment::tests::given_wire_17_and_a_new_client_protocol_when_planning_should_require_coordinated_restart";
+pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_17_voters_on_edge_5_when_restarting_on_edge_6_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "upgrade::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
@@ -143,7 +143,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
         ReleaseKey::parse("0.10.1-edge.5", 17)?,
         ReleaseKey::parse("0.10.1-edge.6", 17)?,
         1,
-        &[PROTOCOL_RESTART_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
+        &[PROTOCOL_RESTART_EVIDENCE],
     )];
     for identity in &historical {
         let from = &identity.key;
