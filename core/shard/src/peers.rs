@@ -1393,7 +1393,7 @@ mod tests {
         let sweep = service.submit(
             TierJobRequest::new(TierJobClass::Housekeeping, scope.token()),
             move |_store| async move {
-                let _: Result<(), _> = gate.await;
+                let _: Option<()> = gate.await.ok();
             },
         );
         while service.load(TierJobClass::Housekeeping).running == 0 {
