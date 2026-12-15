@@ -89,6 +89,35 @@ async fn given_a_route_whose_primary_keeps_answering_when_sending_past_the_idle_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_an_idle_route_when_its_primary_keeps_answering_for_another_partition_should_not_look_it_up_again()
+ {
+    const IDLE: u32 = 1;
+    const BUSY: u32 = 2;
+    let f = Fixture::new().await;
+    let send_to = async |partition_id| {
+        let target = RequestTarget::Partition(PartitionTarget {
+            stream_id: &f.stream_id,
+            topic_id: &f.topic_id,
+            partition_id,
+            context: None,
+        });
+        f.call(SEND_MESSAGES_CODE, target).await.unwrap();
+    };
+    send_to(IDLE).await;
+    send_to(BUSY).await;
+    let between_sends = route_cache::ROUTE_IDLE_MAX / 2 + Duration::from_millis(1);
+    for _ in 0..3 {
+        sleep(between_sends).await;
+        send_to(BUSY).await;
+    }
+
+    send_to(IDLE).await;
+
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
+    assert_eq!(endpoints(&f.sends()), vec![endpoint(PRIMARY); 6]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_many_cached_routes_when_an_unrelated_metadata_write_commits_should_look_up_each_route_once_more()
  {
     const TOPICS: u32 = 4;

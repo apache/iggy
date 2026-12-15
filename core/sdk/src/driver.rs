@@ -1451,11 +1451,12 @@ impl OperationDriver {
         }
     }
 
-    /// Keeps the route that chose `hop` usable after its primary answered
-    /// `call`.
+    /// Keeps the routes of the primary that answered `call` on `hop` usable.
     fn confirm_route(&self, call: &Call, hop: &Hop) {
-        if let (Some(partition), Some(route)) = (&call.partition, &hop.route) {
-            self.routes().confirm(&partition.key, route);
+        if call.partition.is_some()
+            && let Some(route) = &hop.route
+        {
+            self.routes().confirm(route.primary_replica);
         }
     }
 
