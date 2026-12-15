@@ -19,23 +19,19 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-revision_8=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.3^{commit}')
-revision_10=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^')
-revision_12=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^{commit}')
-revision_13=$(git -C "$repo" rev-parse --verify ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest')
-revision_14=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]!: activate release levels after a coordinated restart')
-revision_15=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: support DNS names for replica traffic')
-revision_16=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: manage membership and placement from every SDK')
-revision_17=$(git -C "$repo" rev-parse --verify ':/^fix[(]metadata[)]: report one segment per partition in create topic reply')
-# A later commit with the same subject would move the selector off the stopped-chain baseline.
-if [[ "$revision_16" != 970b9de1b45312860afe7a09b432ddedcccc7a48 ]]; then
-  echo "Revision 16 resolved to $revision_16, not 970b9de1b45312860afe7a09b432ddedcccc7a48" >&2
-  exit 1
-fi
+
+# Pin server builds independently of SDK release tags and commit subject matches.
+revision_8=7a873b5f02129595b59425d7dbe366305b6f2cf2   # PR 5116
+revision_10=85a0c6cdc4158c7f223081757bf1eb69ec19d779  # PR 4404
+revision_12=0d9cce8920d2925d745ffe59d8aee3f0987db7b7  # PR 5181
+revision_13=e2c6cb2a1c7e64f6db5988f3a68459b56e17ada5  # PR 5296
+revision_14=d0a4133384f64ec927153c770a03d2d0b5e9566e  # PR 5301
+revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
+revision_16=970b9de1b45312860afe7a09b432ddedcccc7a48  # PR 5327
+revision_17=ed6e492e7cc5b1029e6dfa60d7c86b08f76a8be1  # PR 5251
+
 cache_key="$(
   {
-    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13" "$revision_14" "$revision_15" \
-      "$revision_16" "$revision_17"
     rustc -vV
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1
