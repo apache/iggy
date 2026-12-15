@@ -234,7 +234,7 @@ where
     }
 
     /// Fence new admission while accepted history work drains for this grant,
-    /// and the prepares in the pipeline for [`PRIMARY_TRANSFER_PIPELINE_WAIT`]
+    /// and the prepares in the pipeline for `PRIMARY_TRANSFER_PIPELINE_WAIT`
     /// at most. Refusal leaves the current history owner unchanged.
     pub fn defer_primary_transfer(&mut self, request: crate::PreparedPrimaryTransfer) -> bool {
         if self.transition.is_some()

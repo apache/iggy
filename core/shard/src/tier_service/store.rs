@@ -160,8 +160,9 @@ pub struct StoreWriter {
     pub layout: Option<KeyLayout>,
     /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
-    /// The node's applied frontier, which refuses each put, delete and
-    /// sweep of uploads while the store writes of this node are fenced.
+    /// The node's applied frontier, which refuses each put, copy or compose
+    /// inside the store, delete and sweep of uploads while the store writes
+    /// of this node are fenced.
     /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
@@ -835,6 +836,8 @@ where
         size: u64,
         admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
+        // The copy writes `to`, as a put does.
+        let _mutation = self.admit_mutation()?;
         let timeout = self
             .policy
             .request_timeout
@@ -867,6 +870,7 @@ where
         len: u64,
         crc32c: u32,
     ) -> Result<(), ObjectStoreError> {
+        // The compose writes `to`, as a put does.
         let _mutation = self.admit_mutation()?;
         let timeout = self
             .policy

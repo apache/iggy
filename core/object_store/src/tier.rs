@@ -63,11 +63,15 @@ pub enum TierJobClass {
     /// no byte of the node, so it has slots of its own and never waits behind
     /// an [`Self::Upload`].
     PeerCopy,
+    /// The reads of the removal markers of those copies. A shadow partition
+    /// stops reading its copy when no read of the marker succeeded for a
+    /// while, so they never wait behind a [`Self::PeerCopy`].
+    PeerCopyCheck,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
@@ -75,6 +79,7 @@ impl TierJobClass {
         Self::Delete,
         Self::Housekeeping,
         Self::PeerCopy,
+        Self::PeerCopyCheck,
     ];
 }
 

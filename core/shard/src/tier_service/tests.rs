@@ -27,6 +27,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -36,6 +37,7 @@ use iggy_object_store::{
     TierScope,
 };
 use message_bus::IggyMessageBus;
+use metadata::AppliedFrontier;
 
 use super::test_store::TestStore;
 use super::*;
@@ -760,6 +762,87 @@ async fn given_a_gate_that_closes_after_a_failed_copy_when_retrying_should_send_
     );
     assert_eq!(store.provider().calls.get(), 1, "the retry was not sent");
     assert_eq!(asked.get(), 2, "asked before each attempt, then stopped");
+}
+
+/// A copy inside the store writes its destination, so the node reports its
+/// store writes settled only once no copy runs.
+#[compio::test]
+async fn given_fenced_store_writes_when_copying_inside_the_store_should_wait_for_the_copy_in_flight_and_send_no_other()
+ {
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let frontier = Arc::new(AppliedFrontier::default());
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider.hangs.set(true);
+    let writer = StoreWriter {
+        frontier: Some(Arc::clone(&frontier)),
+        ..StoreWriter::default()
+    };
+    let store = TierStore::new(provider, bus(), quick_calls(), writer);
+
+    let mut in_flight = Box::pin(store.copy_from(&source, "a/b", "c/d", 1));
+    assert!(in_flight.as_mut().now_or_never().is_none());
+    assert_eq!(store.provider().calls.get(), 1);
+    assert!(
+        !frontier.fence_store_mutations_for_tests(true),
+        "the copy in flight is a store write"
+    );
+    drop(in_flight);
+    assert!(frontier.fence_store_mutations_for_tests(true));
+
+    store.provider().hangs.set(false);
+    let refused = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap_err();
+    assert!(
+        matches!(refused, ObjectStoreError::NotSent(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.provider().calls.get(),
+        1,
+        "the fenced copy sent nothing"
+    );
+}
+
+#[compio::test]
+async fn given_fenced_store_writes_when_composing_should_wait_for_the_compose_in_flight_and_send_no_other()
+ {
+    let frontier = Arc::new(AppliedFrontier::default());
+    let provider = TestStore::default();
+    provider.hangs.set(true);
+    let writer = StoreWriter {
+        frontier: Some(Arc::clone(&frontier)),
+        ..StoreWriter::default()
+    };
+    let store = TierStore::new(provider, bus(), quick_calls(), writer);
+
+    let mut in_flight = Box::pin(store.compose(&[], "c/d", 1, 0));
+    assert!(in_flight.as_mut().now_or_never().is_none());
+    assert_eq!(store.provider().calls.get(), 1);
+    assert!(
+        !frontier.fence_store_mutations_for_tests(true),
+        "the compose in flight is a store write"
+    );
+    drop(in_flight);
+    assert!(frontier.fence_store_mutations_for_tests(true));
+
+    store.provider().hangs.set(false);
+    let refused = store.compose(&[], "c/d", 1, 0).await.unwrap_err();
+    assert!(
+        matches!(refused, ObjectStoreError::NotSent(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.provider().calls.get(),
+        1,
+        "the fenced compose sent nothing"
+    );
 }
 
 #[compio::test]

@@ -328,3 +328,39 @@ fn given_a_peer_that_is_not_read_when_passing_after_a_merge_should_keep_the_sour
     assert_eq!(read.composed_segments, 1);
     assert_eq!(own.manifest(), Some(wanted));
 }
+
+/// The merged segment is still joining when the version of another copy
+/// fails, and its `.index` must not follow.
+#[test]
+fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_start_no_other_object()
+{
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let (version, _) = own.current().unwrap();
+    *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 0, 19, SegmentObject::Log));
+    *own.refuse.borrow_mut() = Some(format!("manifest-{:020}.bin", version + 1).leak());
+    let wanted = listing(vec![merged, segment(30, 39)]);
+
+    let outcome = Pass::after(&first, wanted, 10 * HOUR + 1).run(&own, Some(&peer));
+
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("storing the copy manifest failed")),
+        "{outcome:?}"
+    );
+    assert_eq!(own.composes.borrow().len(), 1, "the join was in flight");
+    assert_eq!(own.holds(0, 19, SegmentObject::Index), None);
+    assert_eq!(outcome.failed, [], "the stop cut the copy short");
+    let pending = queued(&outcome);
+    for object in SegmentObject::ALL {
+        assert!(pending.contains(&key(&copy_root(), 0, 19, object).as_str()));
+    }
+    assert_eq!(
+        own.manifest(),
+        Some(manifest(None, &[(0, 9), (10, 19)])),
+        "the sources stay listed"
+    );
+}

@@ -74,7 +74,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use partitions::{LONG_TERM_DELETE_DELAY, ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{LONG_TERM_DELETE_DELAY, ReadCache, RemoteSegments, StoreSlot};
 use server_common::sharding::IggyNamespace;
 
 use crate::peers::SharedPeerStatus;
@@ -83,7 +83,7 @@ use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
     ComposeFallback, CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits,
-    PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
+    PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -156,7 +156,7 @@ pub struct PeerCopies {
     partitions: RefCell<HashMap<IggyNamespace, CopiedPartition>>,
     /// Where the passes read each peer's objects, by origin, for the peers
     /// that keep a copy.
-    sources: RefCell<Vec<(String, Rc<dyn RemoteObjects>)>>,
+    sources: RefCell<Vec<(String, Rc<dyn PeerReads>)>>,
     /// Results whose frame the inbox refused.
     undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
     passes: Cell<u64>,
@@ -233,8 +233,7 @@ struct CopiedPartition {
     /// and that the copy still lacks, with the number of the pass that last
     /// failed each.
     failing: BTreeMap<(u64, u64), u64>,
-    /// The pass in flight and its number. Dropping the scope cancels it.
-    running: Option<(u64, TierScope)>,
+    running: Option<RunningPass>,
     /// A newer manifest came while a pass ran: run another once it ends.
     again: bool,
     /// Since when, in microseconds since the Unix epoch, each wanted
@@ -243,6 +242,16 @@ struct CopiedPartition {
     /// The segments that waited past [`COPY_STALL_BOUND`], which polls read
     /// from the peer's store.
     exposed: BTreeSet<(u64, u64)>,
+}
+
+/// The pass in flight on a partition.
+struct RunningPass {
+    id: u64,
+    /// Dropping it cancels the pass.
+    _scope: TierScope,
+    /// When the pass found no removal marker, as soon as it did, see
+    /// [`CopyPass::checked`].
+    checked: Rc<Cell<Option<u64>>>,
 }
 
 impl PeerCopies {
@@ -292,11 +301,13 @@ impl CopiedPartition {
         }
     }
 
-    /// Whether the last read of the removal marker is too old at `now` for
-    /// the partition to read the copy.
+    /// Whether the last read of the removal marker, by the pass in flight
+    /// too, is too old at `now` for the partition to read the copy.
     fn removal_lapsed(&self, now: u64) -> bool {
         let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap_or(u64::MAX);
+        let running = self.running.as_ref().and_then(|pass| pass.checked.get());
         self.removal_checked_at
+            .max(running)
             .is_none_or(|checked_at| now.saturating_sub(checked_at) >= bound)
     }
 
@@ -359,15 +370,16 @@ struct StartedCopy {
     created_revision: u64,
     pass_id: u64,
     pass: CopyPass,
-    objects: Option<Rc<dyn RemoteObjects>>,
+    objects: Option<Rc<dyn PeerReads>>,
     token: TierScopeToken,
 }
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
 ///
 /// Its requests run in [`TierJobClass::PeerCopy`], the composes included,
-/// except the streamed puts, whose bytes pass through the node as an
-/// upload's do.
+/// except the reads of removal markers, in [`TierJobClass::PeerCopyCheck`],
+/// and the streamed puts, whose bytes pass through the node as an upload's
+/// do.
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -382,17 +394,15 @@ impl<E> ExecutorPeerCopyStore<E> {
     }
 }
 
-impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<E> {
-    fn layout(&self) -> &KeyLayout {
-        &self.layout
-    }
-
-    fn get<'a>(
+impl<E: TierExecutor + Clone + 'static> ExecutorPeerCopyStore<E> {
+    /// The whole object under `key`, read in `class`.
+    fn get_in<'a>(
         &'a self,
+        class: TierJobClass,
         key: &'a str,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
-        let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
+        let request = TierJobRequest::new(class, token.clone());
         let key = key.to_owned();
         let job = self.executor.submit(request, move |store| async move {
             match ObjectStore::get_range(&*store, &key, 0..u64::MAX).await {
@@ -406,6 +416,29 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
                 .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
         }
         .boxed_local()
+    }
+}
+
+impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<E> {
+    fn layout(&self) -> &KeyLayout {
+        &self.layout
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
+        self.get_in(TierJobClass::PeerCopy, key, token)
+    }
+
+    fn holds_marker<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<bool, ObjectStoreError>> {
+        let read = self.get_in(TierJobClass::PeerCopyCheck, key, token);
+        async move { read.await.map(|object| object.is_some()) }.boxed_local()
     }
 
     fn create<'a>(
@@ -860,6 +893,7 @@ where
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
         let scope = TierScope::new();
+        let checked = Rc::new(Cell::new(None));
         let started = StartedCopy {
             namespace,
             created_revision: copy.created_revision,
@@ -873,6 +907,7 @@ where
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),
                 removal_checked_at: copy.removal_checked_at,
+                checked: Rc::clone(&checked),
                 now: now.as_micros(),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
@@ -886,12 +921,16 @@ where
             token: scope.token(),
         };
         copy.again = false;
-        copy.running = Some((pass_id, scope));
+        copy.running = Some(RunningPass {
+            id: pass_id,
+            _scope: scope,
+            checked,
+        });
         Some(started)
     }
 
     /// Where the copy passes read the objects of the peer `origin`.
-    fn peer_copy_objects(&self, origin: &str) -> Option<Rc<dyn RemoteObjects>> {
+    fn peer_copy_objects(&self, origin: &str) -> Option<Rc<dyn PeerReads>> {
         self.peer_copies
             .sources
             .borrow()
@@ -950,7 +989,7 @@ where
                     && copy
                         .running
                         .as_ref()
-                        .is_some_and(|(pass, _)| *pass == finished.pass)
+                        .is_some_and(|pass| pass.id == finished.pass)
             }) else {
                 return;
             };
@@ -1029,12 +1068,9 @@ where
             self.metrics
                 .record_peer_compose_fallback(origin, fallback.label());
         }
-        if let Some(fallback) = outcome.fallback {
-            self.metrics.record_peer_copy_fallbacks(
-                origin,
-                fallback.label(),
-                outcome.streamed_objects,
-            );
+        for (fallback, objects) in &outcome.streamed {
+            self.metrics
+                .record_peer_copy_fallbacks(origin, fallback.label(), *objects);
         }
         let Some(refused) = outcome.refused else {
             return;

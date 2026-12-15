@@ -111,6 +111,17 @@ pub trait PeerCopyStore {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
 
+    /// Whether the removal marker `key` is stored. No copy holds this read
+    /// back: a partition stops reading its copy when its last read is
+    /// [`super::REMOVAL_CHECK_BOUND`] old.
+    fn holds_marker<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<bool, ObjectStoreError>> {
+        async move { self.get(key, token).await.map(|object| object.is_some()) }.boxed_local()
+    }
+
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
     /// when that is given.
     fn put<'a>(
@@ -188,6 +199,21 @@ pub trait PeerCopyStore {
     }
 }
 
+/// How a pass reads the peer's objects.
+pub trait PeerReads {
+    /// Reads that each wait for a read slot of the peer.
+    fn objects(&self) -> &dyn RemoteObjects;
+
+    /// Reads that hold one read slot of the peer until they drop, for the
+    /// object that one put streams through this node. That put fails when
+    /// its body stops coming, so these reads never queue behind another
+    /// read, and no more objects stream at once than the peer has slots.
+    fn hold<'a>(
+        &'a self,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>>;
+}
+
 /// Whether the node still runs jobs on the peer's store, `Err` once the
 /// peer retired or no check verifies its store. A copy inside this
 /// cluster's store reads the peer's bucket without a job of the peer's own
@@ -196,7 +222,7 @@ pub type PeerAdmits = Rc<dyn Fn() -> Result<(), ObjectStoreError>>;
 
 /// Why a pass streams an object through this node rather than copy it
 /// inside the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CopyFallback {
     /// The two stores cannot copy between them: another provider, an
     /// endpoint that this cluster's does not reach, an object too large for
@@ -510,6 +536,10 @@ pub struct CopyPass {
     /// When a pass last found no removal marker of the copy that `held`
     /// describes, in microseconds since the Unix epoch.
     pub removal_checked_at: Option<u64>,
+    /// Set to `now` once this pass finds no removal marker, before it ends,
+    /// so copies that outlast [`super::REMOVAL_CHECK_BOUND`] do not stop the
+    /// partition from reading its copy.
+    pub checked: Rc<Cell<Option<u64>>>,
     /// In microseconds since the Unix epoch.
     pub now: u64,
     /// How long an object no listed segment names waits before it is
@@ -544,9 +574,8 @@ pub struct CopyPassOutcome {
     /// The objects that the store copied inside itself, and their bytes.
     pub server_side_objects: usize,
     pub server_side_bytes: u64,
-    /// The objects streamed through this node, and why.
-    pub streamed_objects: usize,
-    pub fallback: Option<CopyFallback>,
+    /// The objects streamed through this node, by why they were.
+    pub streamed: BTreeMap<CopyFallback, usize>,
     /// A refusal of a copy inside the store that this pass met first, and
     /// that holds for the passes of the peer from then on.
     pub refused: Option<CopyFallback>,
@@ -567,8 +596,9 @@ impl CopyPassOutcome {
         self.copied_bytes += copied.bytes;
         self.server_side_objects += copied.server_side_objects;
         self.server_side_bytes += copied.server_side_bytes;
-        self.streamed_objects += copied.streamed_objects;
-        self.fallback = copied.fallback.or(self.fallback);
+        for fallback in &copied.streamed {
+            *self.streamed.entry(*fallback).or_default() += 1;
+        }
         self.refused = self.refused.or(copied.refused);
         if let Some(bytes) = copied.composed {
             self.composed_segments += 1;
@@ -620,7 +650,7 @@ impl CopyPass {
     pub async fn run(
         self,
         own: &dyn PeerCopyStore,
-        peer: Option<Rc<dyn RemoteObjects>>,
+        peer: Option<Rc<dyn PeerReads>>,
         token: &TierScopeToken,
     ) -> CopyPassOutcome {
         let mut outcome = CopyPassOutcome {
@@ -674,7 +704,7 @@ impl CopyPass {
         }
         if let Some(peer) = peer
             && let Err(error) = self
-                .copy_missing(own, &peer, &merges, &mut outcome, token)
+                .copy_missing(own, &*peer, &merges, &mut outcome, token)
                 .await
         {
             outcome.error = Some(error);
@@ -738,12 +768,13 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> bool {
         let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        match own.get(&marker, token).await {
-            Ok(None) => {
+        match own.holds_marker(&marker, token).await {
+            Ok(false) => {
                 outcome.removal_checked_at = Some(self.now);
+                self.checked.set(Some(self.now));
                 true
             }
-            Ok(Some(_)) => {
+            Ok(true) => {
                 outcome.removing = true;
                 outcome.held = None;
                 outcome.removal_checked_at = None;
@@ -949,11 +980,12 @@ impl CopyPass {
     /// first and those that failed before last. Each is listed once its
     /// objects are stored, in one version with the copies that ended while
     /// the version before was stored. A segment whose copy fails leaves the
-    /// others to go on.
+    /// others to go on. Once a version cannot be stored, no copy starts
+    /// another object, and the pass waits for the copies in flight.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        peer: &dyn PeerReads,
         merges: &Merges,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
@@ -998,18 +1030,17 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
+        let halted = Cell::new(false);
+        let reach = Reach {
+            own,
+            peer,
+            halted: &halted,
+            token,
+        };
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
             .map(|segment| async move {
-                let mut copied = CopiedSegment::default();
-                let result = if let Some(sources) = merges.joinable.get(&bounds(segment)) {
-                    self.copy_merged(own, peer, segment, sources, &mut copied, token)
-                        .await
-                } else {
-                    copied.compose_fallback = merges.unjoinable.get(&bounds(segment)).copied();
-                    self.copy_segment(own, peer, segment, true, &mut copied, token)
-                        .await
-                };
+                let (copied, result) = self.copy_attempt(reach, merges, segment).await;
                 (segment, copied, result)
             })
             .collect();
@@ -1028,11 +1059,14 @@ impl CopyPass {
                 match result {
                     Ok(()) => stored.push(segment),
                     Err(error) => {
-                        outcome.failed.push(bounds(segment));
                         if copied.sent {
                             self.queue_objects(segment, outcome);
                         }
-                        let _: &mut String = first_error.get_or_insert(error);
+                        // A copy that the stop cut short did not fail.
+                        if stopped.is_none() {
+                            outcome.failed.push(bounds(segment));
+                            let _: &mut String = first_error.get_or_insert(error);
+                        }
                     }
                 }
             }
@@ -1043,6 +1077,7 @@ impl CopyPass {
                 && let Err(error) = self.list_copied(own, &stored, outcome, token).await
             {
                 stopped = Some(error);
+                reach.halted.set(true);
             }
             if stopped.is_some() {
                 // A write that failed may have stored the version, or another
@@ -1111,19 +1146,38 @@ impl CopyPass {
             })
     }
 
+    /// Copy `segment`, and join its `.log` from the copy where `merges`
+    /// joins it.
+    async fn copy_attempt(
+        &self,
+        reach: Reach<'_>,
+        merges: &Merges,
+        segment: &ManifestSegment,
+    ) -> (CopiedSegment, Result<(), String>) {
+        let mut copied = CopiedSegment::default();
+        let result = if let Some(sources) = merges.joinable.get(&bounds(segment)) {
+            self.copy_merged(reach, segment, sources, &mut copied).await
+        } else {
+            copied.compose_fallback = merges.unjoinable.get(&bounds(segment)).copied();
+            self.copy_segment(reach, segment, true, &mut copied).await
+        };
+        (copied, result)
+    }
+
     /// Join the `.log` of `segment`, a merged one, from the copies of
     /// `sources` inside this cluster's store, and copy its `.index` from the
     /// peer. A join that fails for a reason that no retry changes copies the
-    /// `.log` from the peer too.
+    /// `.log` from the peer too. Nothing starts once `halted` is set.
     async fn copy_merged(
         &self,
-        own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        reach: Reach<'_>,
         segment: &ManifestSegment,
         sources: &[ManifestSegment],
         copied: &mut CopiedSegment,
-        token: &TierScopeToken,
     ) -> Result<(), String> {
+        if reach.halted.get() {
+            return Err("the pass stopped".to_owned());
+        }
         let joined: Vec<ComposeSource> = sources
             .iter()
             .map(|source| ComposeSource {
@@ -1135,8 +1189,9 @@ impl CopyPass {
         let to = self.copy_key(&self.wanted, segment, SegmentObject::Log);
         // A compose that fails may have stored its object.
         copied.sent = true;
-        let log_joined = match own
-            .compose(&joined, &to, segment.size, segment.crc32c, token)
+        let log_joined = match reach
+            .own
+            .compose(&joined, &to, segment.size, segment.crc32c, reach.token)
             .await
         {
             Ok(()) => {
@@ -1150,8 +1205,7 @@ impl CopyPass {
                 false
             }
         };
-        self.copy_segment(own, peer, segment, !log_joined, copied, token)
-            .await
+        self.copy_segment(reach, segment, !log_joined, copied).await
     }
 
     /// Queue both objects of `segment` in the copy for deletion.
@@ -1162,18 +1216,24 @@ impl CopyPass {
     }
 
     /// Copy the `.index` and then, with `with_log`, the `.log` of
-    /// `segment`, counting what it did in `copied`.
+    /// `segment`, counting what it did in `copied`, and copy no further
+    /// object once `halted` is set.
     async fn copy_segment(
         &self,
-        own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        reach: Reach<'_>,
         segment: &ManifestSegment,
         with_log: bool,
         copied: &mut CopiedSegment,
-        token: &TierScopeToken,
     ) -> Result<(), String> {
+        let Reach {
+            own,
+            peer,
+            halted,
+            token,
+        } = reach;
         let index_key = self.peer_key(segment, SegmentObject::Index);
         let index_size = peer
+            .objects()
             .head(&index_key)
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
@@ -1187,6 +1247,9 @@ impl CopyPass {
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
         for (segment_object, size, crc32c) in objects.into_iter().flatten() {
+            if halted.get() {
+                return Err("the pass stopped".to_owned());
+            }
             let from = self.peer_key(segment, segment_object);
             let to = self.copy_key(&self.wanted, segment, segment_object);
             let copied_key = CopiedKey {
@@ -1211,7 +1274,7 @@ impl CopyPass {
     async fn copy_object<'s>(
         &'s self,
         own: &dyn PeerCopyStore,
-        peer: &Rc<dyn RemoteObjects>,
+        peer: &dyn PeerReads,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
         copied: &mut CopiedSegment,
@@ -1257,12 +1320,15 @@ impl CopyPass {
                 }
             }
         };
-        let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
+        let reads = peer
+            .hold(token)
+            .await
+            .map_err(|error| format!("copying {} failed: {error}", object.from))?;
+        let body = streamed(reads, object.from.to_owned(), object.size);
         own.put(object.to, body, object.crc32c, token)
             .await
             .map_err(|error| format!("copying {} failed: {error}", object.from))?;
-        copied.streamed_objects += 1;
-        copied.fallback = Some(fallback);
+        copied.streamed.push(fallback);
         Ok(())
     }
 
@@ -1554,8 +1620,8 @@ struct CopiedSegment {
     bytes: u64,
     server_side_objects: usize,
     server_side_bytes: u64,
-    streamed_objects: usize,
-    fallback: Option<CopyFallback>,
+    /// Why each object it streamed was.
+    streamed: Vec<CopyFallback>,
     refused: Option<CopyFallback>,
     /// A copy of one of its objects was sent, so both of its keys may hold
     /// an object.
@@ -1563,6 +1629,16 @@ struct CopiedSegment {
     /// The bytes of its `.log`, which the store joined from the copy.
     composed: Option<u64>,
     compose_fallback: Option<ComposeFallback>,
+}
+
+/// The stores that the copies of one pass write and read, and the flag that
+/// stops them from starting another object.
+#[derive(Clone, Copy)]
+struct Reach<'a> {
+    own: &'a dyn PeerCopyStore,
+    peer: &'a dyn PeerReads,
+    halted: &'a Cell<bool>,
+    token: &'a TierScopeToken,
 }
 
 /// One object that a pass copies: its key in the peer's store and in the

@@ -688,7 +688,7 @@ impl ObjectStore for S3Store {
     }
 
     /// `CreateMultipartUpload` with the user metadata and a full object
-    /// CRC32C, see [`S3Store::create_upload`].
+    /// CRC32C.
     async fn begin_parts(
         &self,
         key: &str,
@@ -883,7 +883,7 @@ impl ObjectStore for S3Store {
     }
 
     /// A multipart upload whose parts are `UploadPartCopy`s of the sources,
-    /// see [`S3Store::compose_sources`].
+    /// completed with the full object CRC32C.
     async fn compose(
         &self,
         sources: &[ComposeSource],

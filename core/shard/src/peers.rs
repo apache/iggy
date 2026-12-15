@@ -52,11 +52,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use consensus::PartitionsHandle;
-use futures::FutureExt;
-use futures::future::LocalBoxFuture;
+use futures::channel::{mpsc, oneshot};
+use futures::future::{self, Either, LocalBoxFuture};
+use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
-    ObjectStoreError, ReadOnlyStore, TierJobClass,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStore,
+    ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -66,6 +67,7 @@ use partitions::{
 };
 
 use crate::IggyShard;
+use crate::peer_copies::PeerReads;
 use crate::peer_links::PeerLinks;
 use crate::peer_manifest_follows::PeerManifestSource;
 use crate::shards_table::ShardsTable;
@@ -260,26 +262,7 @@ where
         key: &'a str,
         range: Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
-        let status = self.status.get();
-        let served = if self.polls {
-            status.serves_polls()
-        } else {
-            status.serves_jobs()
-        };
-        if !served {
-            // A poll of a retired peer waits for the check that accepts the
-            // claim on its root.
-            let unread = ObjectStoreError::Unavailable(if status.retired && !self.polls {
-                format!(
-                    "geo peer {} retired, so this node follows nothing of it",
-                    self.origin
-                )
-            } else {
-                format!(
-                    "this node reads nothing from geo peer {} until a check verifies its store",
-                    self.origin
-                )
-            });
+        if let Some(unread) = unread(&self.origin, &self.status, self.polls) {
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.get_range(key, range)
@@ -297,6 +280,125 @@ where
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.head(key)
+    }
+}
+
+/// Why the node sends no read to the peer `origin` now, as a poll's when
+/// `polls` says so and as a job's otherwise.
+fn unread(origin: &str, status: &SharedPeerStatus, polls: bool) -> Option<ObjectStoreError> {
+    let status = status.get();
+    let served = if polls {
+        status.serves_polls()
+    } else {
+        status.serves_jobs()
+    };
+    if served {
+        return None;
+    }
+    // A poll of a retired peer waits for the check that accepts the claim on
+    // its root.
+    Some(ObjectStoreError::Unavailable(if status.retired && !polls {
+        format!("geo peer {origin} retired, so this node follows nothing of it")
+    } else {
+        format!("this node reads nothing from geo peer {origin} until a check verifies its store")
+    }))
+}
+
+/// The reads of the copies of a peer's segments, in the class of peer copies
+/// of the peer's tier service, gated as a job is.
+pub struct PeerCopyObjects<B> {
+    objects: PeerObjects<B>,
+    service: PeerService<B>,
+}
+
+impl<B> PeerReads for PeerCopyObjects<B>
+where
+    B: MessageBus + Clone + Unpin + 'static,
+{
+    fn objects(&self) -> &dyn RemoteObjects {
+        &self.objects
+    }
+
+    /// A job of the class serves the returned reads one after the other,
+    /// until they drop.
+    fn hold<'a>(
+        &'a self,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        let origin = &self.objects.origin;
+        if let Some(unread) = unread(origin, &self.objects.status, false) {
+            return async move { Err(unread) }.boxed_local();
+        }
+        let (requests, mut asked) = mpsc::unbounded::<HeldRead>();
+        let (started, on_start) = oneshot::channel::<()>();
+        let job = self.service.submit(
+            TierJobRequest::new(TierJobClass::PeerCopy, token.clone()),
+            move |store| async move {
+                let _: Option<()> = started.send(()).ok();
+                while let Some(read) = asked.next().await {
+                    let range = ObjectStore::get_range(&*store, &read.key, read.range).await;
+                    // A stream that stopped dropped its receiver.
+                    let _: Option<()> = read.answer.send(range).ok();
+                }
+            },
+        );
+        let held = HeldReads {
+            origin: origin.clone(),
+            status: self.objects.status.clone(),
+            requests,
+        };
+        async move {
+            match future::select(on_start, job).await {
+                Either::Left((Ok(()), _)) => Ok(Rc::new(held) as Rc<dyn RemoteObjects>),
+                Either::Left((Err(_), _)) | Either::Right(_) => Err(ObjectStoreError::Transport(
+                    format!("the read slot of geo peer {} was cancelled", held.origin),
+                )),
+            }
+        }
+        .boxed_local()
+    }
+}
+
+/// Reads of a peer that one job serves on the read slot it holds, see
+/// [`PeerReads::hold`].
+struct HeldReads {
+    origin: String,
+    status: SharedPeerStatus,
+    requests: mpsc::UnboundedSender<HeldRead>,
+}
+
+struct HeldRead {
+    key: String,
+    range: Range<u64>,
+    answer: oneshot::Sender<Result<ObjectRange, ObjectStoreError>>,
+}
+
+impl RemoteObjects for HeldReads {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        if let Some(unread) = unread(&self.origin, &self.status, false) {
+            return async move { Err(unread) }.boxed_local();
+        }
+        let (answer, answered) = oneshot::channel();
+        let asked = self.requests.unbounded_send(HeldRead {
+            key: key.to_owned(),
+            range,
+            answer,
+        });
+        async move {
+            let ended = || {
+                ObjectStoreError::Transport(format!(
+                    "the read slot of geo peer {} ended",
+                    self.origin
+                ))
+            };
+            asked.map_err(|_| ended())?;
+            answered.await.unwrap_or_else(|_| Err(ended()))
+        }
+        .boxed_local()
     }
 }
 
@@ -662,12 +764,15 @@ where
     /// service, in the class of peer copies, so the copies and the manifest
     /// reads never queue behind each other. Gated on each read as a job is.
     #[must_use]
-    pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
-        Rc::new(PeerObjects {
-            origin: self.origin.clone(),
-            reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::PeerCopy),
-            status: self.status.clone(),
-            polls: false,
+    pub fn copy_objects(&self) -> Rc<dyn PeerReads> {
+        Rc::new(PeerCopyObjects {
+            objects: PeerObjects {
+                origin: self.origin.clone(),
+                reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::PeerCopy),
+                status: self.status.clone(),
+                polls: false,
+            },
+            service: self.service.clone(),
         })
     }
 
@@ -818,6 +923,7 @@ mod tests {
     use message_bus::IggyMessageBus;
 
     use super::*;
+    use crate::tier_service::ClassLimits;
 
     const PEER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
     const OTHER: u128 = 7;
@@ -1402,7 +1508,7 @@ mod tests {
 
         let read = compio::time::timeout(
             Duration::from_secs(10),
-            peer.copy_objects().get_range(&key, 0..5),
+            peer.copy_objects().objects().get_range(&key, 0..5),
         )
         .await;
 
@@ -1412,6 +1518,78 @@ mod tests {
         );
         open.send(()).unwrap();
         sweep.await.unwrap();
+    }
+
+    /// A copy that streams holds the only read slot for all of its reads,
+    /// which never queue behind the reads that wait for the slot, and the
+    /// next stream starts once it ends.
+    #[compio::test]
+    async fn given_one_copy_read_slot_when_two_copies_stream_should_hold_it_one_at_a_time() {
+        let key = KeyLayout::new("iggy")
+            .unwrap()
+            .manifest_key(&iggy_object_store::ObjectPrefix {
+                stream_id: 1,
+                topic_id: 1,
+                partition_id: 0,
+                created_revision: 4,
+            });
+        let stored = claimed(PEER);
+        stored
+            .put(&key, PutBody::from_bytes("bytes"), &PutOptions::default())
+            .await
+            .unwrap();
+        let config = TierServiceConfig {
+            peer_copy: ClassLimits {
+                jobs: 1,
+                bytes: None,
+            },
+            ..TierServiceConfig::default()
+        };
+        let peer = PeerStore::new(
+            "dc-b".to_owned(),
+            KeyLayout::new("iggy").unwrap(),
+            ReadOnlyStore::new(RecordingStore::new(stored)),
+            Rc::new(IggyMessageBus::new(0)),
+            &config,
+            SharedPeerStatus::default(),
+        );
+        peer.status
+            .set(PeerStatus::default().after(PeerRead::Found(PEER)));
+        let reads = peer.copy_objects();
+        let scope = TierScope::new();
+        let token = scope.token();
+        let bound = Duration::from_secs(10);
+        let read = |held: Rc<dyn RemoteObjects>| {
+            let key = key.clone();
+            async move { held.get_range(&key, 0..5).await.map(|range| range.bytes) }
+        };
+
+        let first = reads.hold(&token).await.unwrap();
+        let mut second = reads.hold(&token);
+        let mut head = reads.objects().head(&key);
+        for _ in 0..10 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(head.as_mut().now_or_never().is_none());
+
+        let first_read = compio::time::timeout(bound, read(first)).await;
+        assert!(
+            matches!(&first_read, Ok(Ok(bytes)) if bytes.as_ref() == b"bytes"),
+            "{first_read:?}"
+        );
+        let second = compio::time::timeout(bound, second).await.unwrap().unwrap();
+        assert!(
+            head.as_mut().now_or_never().is_none(),
+            "the second stream holds it"
+        );
+        let second_read = compio::time::timeout(bound, read(second)).await;
+        assert!(
+            matches!(&second_read, Ok(Ok(bytes)) if bytes.as_ref() == b"bytes"),
+            "{second_read:?}"
+        );
+        let head = compio::time::timeout(bound, head).await;
+        assert!(matches!(&head, Ok(Ok(meta)) if meta.size == 5), "{head:?}");
     }
 
     /// Once its origin retired, a peer takes the reads of polls alone: no
