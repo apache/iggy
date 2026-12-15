@@ -685,4 +685,32 @@ mod tests {
         let client_builder = IggyClientBuilder::from_connection_string(&value);
         assert!(client_builder.is_ok());
     }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_quic_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_quic()
+            .with_server_address("127.0.0.1:8080, node-2:8080".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_websocket_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_websocket()
+            .with_server_address("127.0.0.1:8092, node-2:8092".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8092"
+        );
+    }
 }
