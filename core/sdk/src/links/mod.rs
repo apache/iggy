@@ -342,6 +342,11 @@ pub mod test_support {
 
     /// A reply that refuses the request with the status `error`.
     pub fn refusal(request: u64, error: &IggyError) -> Vec<u8> {
+        refusal_in_view(request, error, 0)
+    }
+
+    /// [`refusal`] from a replica in `view`.
+    pub fn refusal_in_view(request: u64, error: &IggyError, view: u32) -> Vec<u8> {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
@@ -349,6 +354,7 @@ pub mod test_support {
             request,
             size: u32::try_from(HEADER_SIZE).unwrap(),
             status: error.as_code(),
+            view,
             ..Default::default()
         };
         bytemuck::bytes_of(&header).to_vec()

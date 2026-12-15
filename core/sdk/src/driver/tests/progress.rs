@@ -110,3 +110,76 @@ async fn given_a_resent_send_when_the_old_primary_replies_late_should_complete_o
         [endpoint(MOVED.primary_replica)]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_refusals_that_name_no_newer_view_when_retrying_should_look_the_route_up_once_per_interval()
+ {
+    const REFUSALS: usize = 8;
+    // A partition primary names its view, a node that refuses before the
+    // partition echoes the zero view of the request.
+    for view in [ROUTE.view, 0] {
+        let f = Fixture::new().await;
+        let looked_up = Instant::now();
+        f.send_messages().await.unwrap();
+        let warm_lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len();
+        f.script_sends(
+            repeat_n(
+                Answer::RefuseInView(IggyError::TransientNotAccepted, view),
+                REFUSALS,
+            )
+            .chain([Answer::Commit(COMMIT)]),
+        );
+
+        f.send_messages().await.unwrap();
+
+        let elapsed = looked_up.elapsed();
+        let sends = f.sends();
+        assert_eq!(sends.len(), 2 + REFUSALS);
+        assert!(sends.iter().all(|send| send.endpoint == endpoint(PRIMARY)));
+        let lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len() - warm_lookups;
+        assert!(
+            ROUTE_PROGRESS_INTERVAL * u32::try_from(lookups).unwrap() <= elapsed,
+            "view {view}: {lookups} lookups in {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_primary_that_refuses_in_a_newer_view_when_retrying_should_look_up_at_the_metadata_primary_and_resend_to_the_new_primary()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.send_messages().await.unwrap();
+    let warm_lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE).len();
+    f.script_sends([Answer::RefuseInView(
+        IggyError::TransientNotAccepted,
+        MOVED.view,
+    )]);
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    f.cluster.script(
+        &endpoint(MOVED.primary_replica),
+        SEND_MESSAGES_CODE,
+        [Answer::Commit(COMMIT)],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() < RETRY_BACKOFF_MAX,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [
+            endpoint(PRIMARY),
+            endpoint(PRIMARY),
+            endpoint(MOVED.primary_replica)
+        ]
+    );
+    assert_eq!(
+        endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)[warm_lookups..]),
+        [endpoint(metadata_primary)]
+    );
+}

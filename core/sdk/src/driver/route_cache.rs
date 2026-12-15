@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::PartitionTarget;
+use super::{PartitionTarget, ROUTE_PROGRESS_INTERVAL};
 
 /// The most routes that one client keeps. A new route beyond it evicts the
 /// oldest lookup.
@@ -267,6 +267,35 @@ impl RouteCache {
             entry.stale = true;
             entry.ask_first = None;
         });
+    }
+
+    /// Notes that the primary of `route` refused a request with
+    /// `TransientNotAccepted` in `view`. A partition primary names its own
+    /// view, so a view above that of the route means that the primary went
+    /// into a view change, and the next lookup asks the metadata primary.
+    /// Otherwise the primary holds its admission for a while, as it does while
+    /// it drains a planned primary transfer or catches up on metadata, and a
+    /// lookup would name it again. So the route keeps serving until
+    /// [`ROUTE_PROGRESS_INTERVAL`] passed since its lookup.
+    pub(crate) fn refused(
+        &mut self,
+        route: &PartitionEpochRouteResponse,
+        partition_id: u32,
+        view: Option<u32>,
+    ) {
+        match view {
+            Some(view) if view > route.view => self.invalidate(route, partition_id),
+            Some(_) => {
+                let now = Instant::now();
+                self.update_aliases(route, partition_id, |entry| {
+                    if now.duration_since(entry.looked_up_at) >= ROUTE_PROGRESS_INTERVAL {
+                        entry.stale = true;
+                        entry.ask_first = Some(route.primary_replica.wrapping_add(1));
+                    }
+                });
+            }
+            None => self.failed(route, partition_id),
+        }
     }
 
     /// Marks the history of `route` stale after its primary refused or failed
@@ -854,6 +883,47 @@ mod tests {
 
         assert_eq!(cache.merge(&partition, route, FENCE), Some(route));
         assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_transient_refusals_when_noting_their_view_should_keep_the_route_until_a_newer_view_or_the_progress_interval()
+     {
+        let (mut cache, route) = cached(5, 2);
+        let partition = key(PARTITION_ID);
+
+        cache.refused(&route, PARTITION_ID, Some(route.view));
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
+        tokio::time::advance(ROUTE_PROGRESS_INTERVAL).await;
+        cache.refused(&route, PARTITION_ID, Some(route.view));
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), None);
+        assert_eq!(
+            cache.lookup_hint(&partition, FENCE),
+            (Some(route.primary_replica + 1), None)
+        );
+
+        cache.merge(&partition, route, FENCE).unwrap();
+        cache.refused(&route, PARTITION_ID, Some(0));
+        assert_eq!(
+            cache.usable(&partition, FENCE, METADATA_OP),
+            Some(route),
+            "a refusal before the partition names no view"
+        );
+        cache.refused(&route, PARTITION_ID, None);
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), None);
+        assert_eq!(
+            cache.lookup_hint(&partition, FENCE),
+            (Some(route.primary_replica + 1), None),
+            "a refusal without a reply fails the route"
+        );
+
+        cache.merge(&partition, route, FENCE).unwrap();
+        cache.refused(&route, PARTITION_ID, Some(route.view + 1));
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), None);
+        assert_eq!(
+            cache.lookup_hint(&partition, FENCE),
+            (None, None),
+            "a primary in a newer view sends the lookup to the metadata primary"
+        );
     }
 
     #[test]

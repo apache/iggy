@@ -25,7 +25,7 @@ use crate::links::{
     committing_cancelled, lost_link, pause_before_retry, read_reply,
 };
 use crate::session_owner::{LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner};
-use crate::vsr::{decode_reply_for, reply_commit};
+use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
@@ -922,6 +922,7 @@ impl OperationDriver {
         reply: Reply,
         lineage: u64,
     ) -> ControlFlow<Result<Bytes, Next>, Result<Bytes, IggyError>> {
+        call.reply_view = Some(reply_view(&reply.header));
         let Ok(outcome) = decode_reply_for(request, &reply.header, reply.body) else {
             hop.link.close();
             return ControlFlow::Continue(Err(IggyError::Disconnected));
@@ -1331,7 +1332,8 @@ impl OperationDriver {
             IggyError::TransientNotAccepted => {
                 call.refusal = error;
                 call.settle_sent();
-                self.refresh(call, hop, Failure::Refused).await;
+                let view = call.reply_view.take();
+                self.refresh(call, hop, Failure::Refused(view)).await;
                 Err(Next::Pause)
             }
             // The caller chose the replica, so its refusal is the answer.
@@ -1440,9 +1442,8 @@ impl OperationDriver {
             }
             match failure {
                 Failure::NotPrimary => routes.not_primary(route, partition_id, fence),
-                Failure::Refused | Failure::LostLink => {
-                    routes.failed(route, partition_id);
-                }
+                Failure::Refused(view) => routes.refused(route, partition_id, view),
+                Failure::LostLink => routes.failed(route, partition_id),
             }
         } else if matches!(failure, Failure::LostLink) {
             let _: bool = self.discover(call.deadline, Some(&hop.link)).await;
@@ -1824,6 +1825,9 @@ struct Call {
     fetch: Option<FetchMessagesRequest>,
     /// The metadata commit that the last reply named.
     reply_commit: u64,
+    /// The view that the reply of this attempt named, until a refusal
+    /// takes it.
+    reply_view: Option<u32>,
 }
 
 struct CallReply {
@@ -1931,7 +1935,8 @@ enum Next {
 
 /// How an attempt failed before a definitive outcome.
 enum Failure {
-    Refused,
+    /// Refused with `TransientNotAccepted` in the view the reply named.
+    Refused(Option<u32>),
     NotPrimary,
     LostLink,
 }
@@ -2032,6 +2037,7 @@ impl Call {
             restarted: false,
             fetch: None,
             reply_commit: 0,
+            reply_view: None,
         }
     }
 

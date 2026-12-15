@@ -27,7 +27,9 @@
 )]
 
 use super::dial::test_support::{Accepted, ScriptedDialer};
-use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
+use super::test_support::{
+    DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, refusal_in_view, reply,
+};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
@@ -85,6 +87,8 @@ pub enum Answer {
     },
     /// A refusal with the status of this error.
     Refuse(IggyError),
+    /// A refusal with the status of this error from a replica in this view.
+    RefuseInView(IggyError, u32),
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
@@ -361,6 +365,9 @@ impl FakeCluster {
                         continue;
                     }
                     Answer::Refuse(error) => refusal(request.request, &error),
+                    Answer::RefuseInView(error, view) => {
+                        refusal_in_view(request.request, &error, view)
+                    }
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
