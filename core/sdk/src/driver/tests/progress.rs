@@ -183,3 +183,40 @@ async fn given_a_primary_that_refuses_in_a_newer_view_when_retrying_should_look_
         [endpoint(metadata_primary)]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_metadata_primary_when_a_held_send_waits_should_ask_another_replica_for_the_route()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.send_messages().await.unwrap();
+    f.script_sends([Answer::Silence]);
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        repeat_n(Answer::Silence, 64),
+    );
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    f.cluster.script(
+        &endpoint(MOVED.primary_replica),
+        SEND_MESSAGES_CODE,
+        [Answer::Commit(COMMIT)],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() < 4 * ROUTE_PROGRESS_INTERVAL,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [
+            endpoint(PRIMARY),
+            endpoint(PRIMARY),
+            endpoint(MOVED.primary_replica)
+        ]
+    );
+}

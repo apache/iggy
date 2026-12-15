@@ -842,7 +842,8 @@ impl OperationDriver {
     /// Returns once a replica other than the primary of `route` answers a
     /// newer position of the history of `key`, which the route cache then
     /// holds. Asks every [`ROUTE_PROGRESS_INTERVAL`] and never returns while
-    /// the route holds.
+    /// the route holds. A round that no replica answers starts the next round
+    /// one replica later, so a silent replica cannot use up every round.
     async fn watch_route(
         &self,
         key: &PartitionKey,
@@ -850,29 +851,34 @@ impl OperationDriver {
         lineage: u64,
         deadline: Instant,
     ) {
+        let mut unanswered = 0;
         loop {
             sleep(ROUTE_PROGRESS_INTERVAL).await;
             // Boxed, so the future of every write does not carry a lookup
             // that only a late reply starts.
-            if Box::pin(self.route_moved(key, route, lineage, deadline)).await {
-                return;
+            match Box::pin(self.probe_route(key, route, lineage, deadline, unanswered)).await {
+                RouteProbe::Moved => return,
+                RouteProbe::Held => {}
+                RouteProbe::Unanswered => unanswered += 1,
             }
         }
     }
 
-    /// Whether the first replica other than the primary of `route` that
-    /// answers a lookup of `key`, the metadata primary first, names a newer
-    /// position of its history and the route cache takes it.
-    async fn route_moved(
+    /// Asks the replicas other than the primary of `route` for the route of
+    /// `key`, the metadata primary first and then in id order, with the first
+    /// `skipped` of them moved to the end, until one answers. All of them
+    /// share one [`ROUTE_PROGRESS_INTERVAL`].
+    async fn probe_route(
         &self,
         key: &PartitionKey,
         route: PartitionEpochRouteResponse,
         lineage: u64,
         deadline: Instant,
-    ) -> bool {
+        skipped: usize,
+    ) -> RouteProbe {
         let Ok(body) = GetPartitionRouteRequest::try_from(key).map(|request| request.to_bytes())
         else {
-            return false;
+            return RouteProbe::Held;
         };
         let fence = self.session.fence();
         let mut replicas = self.links.ready_replicas();
@@ -880,6 +886,10 @@ impl OperationDriver {
         if let Some(first) = self.links.metadata_primary() {
             let start = replicas.partition_point(|id| *id < first);
             replicas.rotate_left(start);
+        }
+        if !replicas.is_empty() {
+            let skipped = skipped % replicas.len();
+            replicas.rotate_left(skipped);
         }
         let answer_by = deadline.min(Instant::now() + ROUTE_PROGRESS_INTERVAL);
         for replica in replicas {
@@ -903,13 +913,18 @@ impl OperationDriver {
                 continue;
             };
             if answer.incarnation != route.incarnation || position(&answer) <= position(&route) {
-                return false;
+                return RouteProbe::Held;
             }
             let mut routes = self.routes();
-            return self.session.fence() == fence
+            let taken = self.session.fence() == fence
                 && routes.merge_lookup(key, answer, fence, None).is_some();
+            return if taken {
+                RouteProbe::Moved
+            } else {
+                RouteProbe::Held
+            };
         }
-        false
+        RouteProbe::Unanswered
     }
 
     /// The result of the reply to an attempt that started in `lineage`. `Break` ends the
@@ -1931,6 +1946,17 @@ enum Next {
     AwaitLink(watch::Receiver<()>),
     Fail(IggyError),
     Committed(IggyError),
+}
+
+/// What one round of route lookups of [`OperationDriver::watch_route`] found.
+enum RouteProbe {
+    /// A replica named a newer position of the history, which the route
+    /// cache took.
+    Moved,
+    /// A replica answered, and the route holds.
+    Held,
+    /// No replica answered.
+    Unanswered,
 }
 
 /// How an attempt failed before a definitive outcome.
