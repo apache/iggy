@@ -401,7 +401,8 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a seek
      * or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of each
-     * read, which the server stored with the read, so it can be ahead of the batches handed over. A store by another
+     * read, which the server stored with the read, so it can be ahead of the batches handed over. A read that the close
+     * cancels counts once the server answered the cancel, unless its partition left the assignment. A store by another
      * member or session does not change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
@@ -558,6 +559,7 @@ public final class PartitionReader implements AutoCloseable {
                         .thenComposeAsync(ignored -> seekThenRewind(reading), loop)
                 : flushThen();
         stores.handle((ignored, error) -> error)
+                .thenCompose(error -> transport.recordCancelledReads(reading).thenApply(ignored -> error))
                 .thenCompose(storeError ->
                         leaveGroup(transport).thenApply(leaveError -> storeError == null ? leaveError : storeError))
                 .whenComplete((error, ignored) -> {
@@ -1163,7 +1165,7 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        CompletableFuture<List<FetchedMessages>> recorded = transport.trackRead(sent);
+        CompletableFuture<List<FetchedMessages>> recorded = transport.trackRead(prepared, sent);
         recorded.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);

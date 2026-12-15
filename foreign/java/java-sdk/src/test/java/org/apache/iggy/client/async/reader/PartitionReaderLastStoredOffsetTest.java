@@ -20,6 +20,9 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
+import org.apache.iggy.client.async.reader.FakeTransport.Store;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,7 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.next;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The last stored offset that the reader reports per partition. */
 class PartitionReaderLastStoredOffsetTest {
@@ -87,6 +91,67 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
+    /** After another session moved the stored offset back, the next read from the next offset stores below 4. */
+    @Test
+    void shouldReportTheEndOfAReadAfterAnotherSessionMovedTheOffsetBackUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            CompletableFuture<PolledMessages> first = reader.next();
+            transport.nextRead().answer(section(1, 0, 1, 2, 3, 4));
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            transport.offsets.put(1L, 1L);
+
+            CompletableFuture<PolledMessages> second = reader.next();
+            transport.nextRead().answer(section(1, 2, 3));
+            second.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The server stored up to 5 with the read that the close cancelled, and the store of the close back to 2 failed. */
+    @Test
+    void shouldReportTheStoreOfAReadThatTheCloseCancelledWhenTheCloseStoresNothingUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            leaveAStoringReadInFlight(transport, reader);
+            transport.storeFailures.add(
+                    IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]));
+
+            assertThatThrownBy(() -> reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyServerException.class);
+
+            assertThat(transport.sent).containsExactly(new Store(1, 2));
+            assertThat(transport.lookups).containsExactly(1L);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        } finally {
+            reader.closeAsync().exceptionally(error -> null).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * The close moves the offset back after the server answered the cancel, so its store counts over that of the read,
+     * and the close sends no lookup for the read.
+     */
+    @Test
+    void shouldReportTheStoreOfTheCloseOverTheReadThatItCancelledUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            leaveAStoringReadInFlight(transport, reader);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        assertThat(transport.stores).containsExactly(new Store(1, 2));
+        assertThat(transport.lookups).isEmpty();
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+    }
+
     @Test
     void shouldKeepTheStoredOffsetOnASeekUnderManual() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -125,5 +190,21 @@ class PartitionReaderLastStoredOffsetTest {
 
         assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(3));
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+    }
+
+    /**
+     * Hands the batch of offsets 0 to 2 over, then leaves the next read of partition 1 in flight. The server stores up
+     * to 5 with that read, as it can until it answers the cancel of the close.
+     */
+    private static void leaveAStoringReadInFlight(FakeTransport transport, PartitionReader reader) throws Exception {
+        CompletableFuture<PolledMessages> first = reader.next();
+        transport.nextRead().answer(section(1, 0, 1, 2));
+        first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+
+        CompletableFuture<PolledMessages> pending = reader.next();
+        transport.nextRead();
+        transport.offsets.put(1L, 5L);
+        assertThat(pending).isNotDone();
     }
 }
