@@ -51,7 +51,10 @@ impl CatchUp {
     pub fn observe(&self, now: Instant, commit_min: u64, commit_max: u64, repairing: bool) {
         let trailing = commit_min < commit_max;
         // A trail that ended since the last observation still counts.
-        let trail_start = self.trailing_since.get().or(trailing.then_some(now));
+        let trail_start = self
+            .trailing_since
+            .get()
+            .or_else(|| trailing.then_some(now));
         self.trailing_since.set(trail_start.filter(|_| trailing));
         let trailed_long =
             trail_start.is_some_and(|since| now.duration_since(since) > CATCH_UP_TRAIL_MAX);
