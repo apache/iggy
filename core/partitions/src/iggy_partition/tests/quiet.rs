@@ -146,6 +146,7 @@ async fn given_a_quiet_backup_when_one_state_gives_a_tick_work_should_stay_awake
                 peer: 1,
                 retry_at: 4,
                 priority: false,
+                slot_deferred: false,
             });
         }),
         ("gap debounce", |partition| partition.gap_ticks.set(1)),

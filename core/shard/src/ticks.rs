@@ -1633,6 +1633,7 @@ where
                         && partitions
                             .transfer_slots_full(crate::PARTITION_TRANSFERS_INFLIGHT_MAX) =>
                 {
+                    self.note_transfer_slot_deferral(partition);
                     None
                 }
                 Some(pending) => {

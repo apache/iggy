@@ -118,6 +118,59 @@ async fn given_a_tombstoned_receiver_when_deletion_stalls_should_release_capacit
 }
 
 #[compio::test]
+async fn given_a_refused_transfer_when_retry_is_blocked_should_count_one_local_deferral() {
+    for same_source in [false, true] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        owner.set_repair_retry_ticks(1);
+        let partitions = owner.plane.partitions();
+        let directory = tempfile::tempdir().unwrap();
+        let [retry, other] = [3, 4].map(|id| IggyNamespace::new(0, 0, id));
+        arm_missing_voter(&owner, &bus, directory.path(), retry).await;
+        let nonce = partitions
+            .peek_by_ns(&retry)
+            .unwrap()
+            .transfer()
+            .unwrap()
+            .nonce;
+        owner
+            .on_message(transient_transfer_refusal(retry, (REPAIR_PRIMARY, nonce)))
+            .await;
+        let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
+        let slots = if same_source {
+            vec![
+                partitions
+                    .try_recovery_slot(cap, REPAIR_PRIMARY, other)
+                    .unwrap(),
+            ]
+        } else {
+            (0..cap)
+                .map(|_| partitions.try_transfer_slot(cap).unwrap())
+                .collect()
+        };
+        assert_eq!(stall_rounds(&owner, retry, 1).await, [(None, None)]);
+        assert!(
+            owner
+                .metrics()
+                .scrape()
+                .contains("partition_transfer_slot_deferrals_total 0")
+        );
+        assert_eq!(stall_rounds(&owner, retry, 3).await, [(None, None); 3]);
+        assert!(
+            owner
+                .metrics()
+                .scrape()
+                .contains("partition_transfer_slot_deferrals_total 1")
+        );
+        drop(slots);
+        assert_eq!(
+            stall_rounds(&owner, retry, 1).await,
+            [(None, Some(REPAIR_PRIMARY))]
+        );
+    }
+}
+
+#[compio::test]
 async fn given_missing_voters_when_a_source_is_busy_should_park_and_wake_in_order() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
@@ -680,6 +733,7 @@ async fn given_spent_rings_at_ceiling_when_transfers_cannot_arm_should_admit_wai
                 peer: REPAIR_PRIMARY,
                 retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
                 priority: false,
+                slot_deferred: false,
             });
         } else {
             backup.set_repair(None);
@@ -1574,6 +1628,7 @@ async fn given_hole_filled_while_a_long_re_arm_waits_when_a_new_gap_opens_should
         peer: REPAIR_PRIMARY,
         retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
         priority: false,
+        slot_deferred: false,
     });
     for prepare in primary_prepares(&bus, namespace, HEAD).await {
         backup.on_replicate(prepare).await;

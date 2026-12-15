@@ -100,6 +100,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
                     peer: SOURCE,
                     retry_at: 2,
                     priority: false,
+                    slot_deferred: false,
                 });
             }
             "repair" => {

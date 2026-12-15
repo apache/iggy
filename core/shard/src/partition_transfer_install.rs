@@ -118,25 +118,16 @@ where
         let Some(slot) = slot else {
             if partition
                 .transfer_rearm
-                .is_some_and(|pending| pending.peer == peer)
+                .is_none_or(|pending| pending.peer != peer)
             {
-                return;
+                let delay = if partition.requires_state_transfer() {
+                    0
+                } else {
+                    self.repair_retry_ticks.get()
+                };
+                partition.schedule_transfer_rearm(peer, delay);
             }
-            self.metrics.record_transfer_slot_deferral();
-            tracing::debug!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = partition.consensus().group(),
-                peer,
-                cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
-                "Waiting for a local transfer slot or source."
-            );
-            let delay = if partition.requires_state_transfer() {
-                0
-            } else {
-                self.repair_retry_ticks.get()
-            };
-            partition.schedule_transfer_rearm(peer, delay);
+            self.note_transfer_slot_deferral(partition);
             return;
         };
         partition.transfer_rearm = None;
@@ -158,6 +149,24 @@ where
         }));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
+    }
+
+    pub(super) fn note_transfer_slot_deferral(&self, partition: &mut IggyPartition<B, SB>) {
+        if let Some(pending) = &mut partition.transfer_rearm
+            && !pending.slot_deferred
+        {
+            pending.slot_deferred = true;
+            let peer = pending.peer;
+            self.metrics.record_transfer_slot_deferral();
+            tracing::debug!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = partition.consensus().group(),
+                peer,
+                cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
+                "Waiting for a local transfer slot or source."
+            );
+        }
     }
 
     /// Reserve room for what the reuse scan left to pull, `false` when the arm was put off.

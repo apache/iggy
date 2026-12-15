@@ -42,6 +42,7 @@ async fn given_scheduled_transfer_when_repair_catches_up_should_cancel_only_caug
             peer: 0,
             retry_at: u64::from(repair_finished) + 1,
             priority: false,
+            slot_deferred: false,
         });
         partition.set_repair(repair_finished.then_some(partitions::RepairSession {
             nonce: 1,
@@ -419,6 +420,7 @@ async fn given_ring_that_cannot_convert_when_ring_is_spent_should_never_arm_a_tr
                 peer: REPAIR_PRIMARY,
                 retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
                 priority: false,
+                slot_deferred: false,
             });
         }
         owner.plane.partitions().insert(namespace, partition);
@@ -902,6 +904,7 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
                 peer: REPAIR_PRIMARY,
                 retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
                 priority: false,
+                slot_deferred: false,
             });
         }),
         ("a transfer stage", LAGGING_COMMIT_MAX, |partition| {
@@ -1270,6 +1273,7 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
         peer: REPAIR_PRIMARY,
         retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
         priority: false,
+        slot_deferred: false,
     });
     owner.plane.partitions().insert(namespace, backup);
 

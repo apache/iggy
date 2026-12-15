@@ -314,6 +314,7 @@ where
             peer,
             retry_at,
             priority: false,
+            slot_deferred: false,
         });
     }
 

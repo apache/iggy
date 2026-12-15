@@ -461,6 +461,8 @@ pub struct PendingTransferRearm {
     pub retry_at: u64,
     /// A remote refusal can leave a reservation on the serving shard.
     pub priority: bool,
+    /// The first local capacity delay has already been counted for this retry.
+    pub slot_deferred: bool,
 }
 
 /// One artifact slot of an in-flight partition transfer.

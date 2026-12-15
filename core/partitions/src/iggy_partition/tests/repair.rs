@@ -164,6 +164,7 @@ async fn given_local_ops_below_repair_floor_when_completing_should_apply_them_an
         peer: 0,
         retry_at: 2,
         priority: false,
+        slot_deferred: false,
     });
     assert_eq!(partition.recovered_durable_offset, None);
 
