@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -68,7 +69,9 @@ func WithLogger(logger *slog.Logger) Option {
 
 // WithEncryptor encrypts the payload and the user headers of each message
 // that SendMessages sends, and decrypts those of each message that
-// PollMessages returns. A nil encryptor leaves messages as they are.
+// PollMessages returns. A nil encryptor leaves messages as they are, and
+// NewIggyClient refuses a nil *iggcon.Aes256GcmEncryptor with
+// ierror.ErrInvalidConfiguration.
 //
 // With an encryptor, PollMessages refuses CommitOnRead with
 // ierror.ErrInvalidConfiguration: the server would store the offset of a
@@ -114,6 +117,10 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	for _, opt := range options {
 		opt(&opts)
 	}
+	// A nil pointer makes the interface non-nil, so the first send would panic.
+	if encryptor, ok := opts.encryptor.(*iggcon.Aes256GcmEncryptor); ok && encryptor == nil {
+		return nil, fmt.Errorf("%w: the encryptor is a nil *Aes256GcmEncryptor", ierror.ErrInvalidConfiguration)
+	}
 
 	var cli *tcp.IggyTcpClient
 	switch opts.protocol {
@@ -126,7 +133,10 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 }
 
 // SendMessages sends messages as the client of the protocol does. With an
-// encryptor, it sends encrypted copies and leaves messages unchanged.
+// encryptor, it sends encrypted copies and leaves messages unchanged. A
+// message that encryption makes longer than iggcon.MaxPayloadSize or
+// iggcon.MaxUserHeadersSize fails the send with ierror.ErrTooBigMessagePayload
+// or ierror.ErrTooBigUserHeaders, because consumers would refuse it.
 func (c IggyClient) SendMessages(
 	ctx context.Context,
 	streamId iggcon.Identifier,
@@ -162,6 +172,9 @@ func (c IggyClient) SendMessages(
 		if ctx.Err() != nil {
 			return nil, ierror.ErrTransientNotAccepted
 		}
+		if len(payload) > iggcon.MaxPayloadSize {
+			return nil, ierror.ErrTooBigMessagePayload
+		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
 		if len(message.UserHeaders) > 0 {
@@ -171,6 +184,9 @@ func (c IggyClient) SendMessages(
 			}
 			if ctx.Err() != nil {
 				return nil, ierror.ErrTransientNotAccepted
+			}
+			if len(userHeaders) > iggcon.MaxUserHeadersSize {
+				return nil, ierror.ErrTooBigUserHeaders
 			}
 			message.UserHeaders = userHeaders
 			message.Header.UserHeaderLength = uint32(len(userHeaders))
@@ -226,7 +242,9 @@ func (c IggyClient) PollMessages(
 			return nil, ierror.ErrTransientNotAccepted
 		}
 		message := &polled.Messages[i]
-		payload, err := c.encryptor.Decrypt(message.Payload)
+		// The fields of a batch lie in one buffer. Clip keeps an encryptor that
+		// appends to its input from writing over the next field.
+		payload, err := c.encryptor.Decrypt(slices.Clip(message.Payload))
 		if err != nil {
 			return nil, fmt.Errorf("payload of the message at offset %d: %w", message.Header.Offset, err)
 		}
@@ -236,13 +254,16 @@ func (c IggyClient) PollMessages(
 			if ctx.Err() != nil {
 				return nil, ierror.ErrTransientNotAccepted
 			}
-			userHeaders, err := c.encryptor.Decrypt(message.UserHeaders)
+			userHeaders, err := c.encryptor.Decrypt(slices.Clip(message.UserHeaders))
 			if err != nil {
 				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)
 			}
 			message.UserHeaders = userHeaders
 			message.Header.UserHeaderLength = uint32(len(userHeaders))
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ierror.ErrTransientNotAccepted
 	}
 	return polled, nil
 }

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/contracts"
@@ -76,6 +77,17 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 		return b, errors.New("cannot encode an empty message batch")
 	}
 
+	// The id sits under the frame checksum, so it must exist before the frame
+	// is hashed; the server never mints ids. It is set before compression
+	// copies the batch, so a caller that sends the batch again keeps the ids.
+	for i := range s.Messages {
+		id := &s.Messages[i].Header.Id
+		if *id == (iggcon.MessageID{}) {
+			binary.LittleEndian.PutUint64(id[0:8], rand.Uint64())
+			binary.LittleEndian.PutUint64(id[8:16], rand.Uint64())
+		}
+	}
+
 	s.compressPayloads()
 
 	size, originTimestamp, err := s.measure(len(b))
@@ -106,12 +118,6 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 	blobStart := len(b)
 	for i := range s.Messages {
 		message := &s.Messages[i]
-		// The id sits under the frame checksum, so it must exist before the
-		// frame is hashed; the server never mints ids.
-		if message.Header.Id == (iggcon.MessageID{}) {
-			binary.LittleEndian.PutUint64(message.Header.Id[0:8], rand.Uint64())
-			binary.LittleEndian.PutUint64(message.Header.Id[8:16], rand.Uint64())
-		}
 		// The header lengths and the appended slices must agree, or every
 		// message boundary after a mismatch mis-frames; deriving both from
 		// the same slice makes the disagreement impossible.
@@ -227,11 +233,13 @@ func reserve(b []byte, size, ceiling int) []byte {
 	return grown
 }
 
-// compressPayloads compresses each payload in place, except an empty one. The
-// poll decoder decompresses every other payload, so one sent raw would fail
-// the poll. The header length is updated through the slice index: writing it
-// to a range copy would leave the wire header claiming the uncompressed
-// length, and the encoder would then mis-frame every message that follows.
+// compressPayloads compresses each payload except an empty one. The poll
+// decoder decompresses every other payload, so one sent raw would fail the
+// poll. It works on a copy of the messages: the caller owns the slice, and a
+// second send of the batch would compress the payloads twice. The header
+// length is updated through the slice index: writing it to a range copy would
+// leave the wire header claiming the uncompressed length, and the encoder
+// would then mis-frame every message that follows.
 func (s *SendMessages) compressPayloads() {
 	switch s.Compression {
 	case iggcon.MESSAGE_COMPRESSION_S2,
@@ -241,6 +249,7 @@ func (s *SendMessages) compressPayloads() {
 		return
 	}
 
+	s.Messages = slices.Clone(s.Messages)
 	for i := range s.Messages {
 		payload := s.Messages[i].Payload
 		if len(payload) == 0 {

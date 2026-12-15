@@ -255,9 +255,7 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
 		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
 	}
-	// compressPayloads sends a payload under 32 bytes raw, so a shorter one
-	// would make a batch no Go sender emits.
-	following := []byte("payload after the empty one, long enough for S2")
+	following := []byte("payload after the empty one")
 	for _, tt := range tests {
 		t.Run(string(tt.compression), func(t *testing.T) {
 			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -242,6 +243,13 @@ func TestWithEncryptorSetsTheClientEncryptor(t *testing.T) {
 	}
 }
 
+func TestWithEncryptorRefusesANilAesEncryptor(t *testing.T) {
+	var encryptor *iggcon.Aes256GcmEncryptor
+	if _, err := NewIggyClient(WithEncryptor(encryptor)); !errors.Is(err, ierror.ErrInvalidConfiguration) {
+		t.Fatalf("NewIggyClient: %v, want ErrInvalidConfiguration", err)
+	}
+}
+
 func TestPartitionReaderRefusesAClientWithAnEncryptor(t *testing.T) {
 	built, err := NewIggyClient(WithEncryptor(testEncryptor(t, 1)))
 	if err != nil {
@@ -391,14 +399,19 @@ func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
 	send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
 		[]iggcon.IggyMessage{testMessage(t, "first", true), testMessage(t, "second", true)})
 	sent := transport.sent
+	withoutHeaders := slices.Clone(sent[:1])
+	withoutHeaders[0].UserHeaders = nil
 
 	for _, test := range []struct {
 		name     string
 		cancelAt int
+		messages []iggcon.IggyMessage
 	}{
-		{"before the user headers", 1},
-		{"between messages", 2},
-		{"in the last payload", 3},
+		{"before the user headers", 1, sent},
+		{"between messages", 2, sent},
+		{"before the last user headers", 3, sent},
+		{"in the last user headers", 4, sent},
+		{"in the last payload", 1, withoutHeaders},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -409,7 +422,7 @@ func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
 					cancel()
 				}
 			}
-			transport := &messageTransport{polled: append([]iggcon.IggyMessage(nil), sent...)}
+			transport := &messageTransport{polled: slices.Clone(test.messages)}
 			client := IggyClient{Client: transport, encryptor: encryptor}
 
 			polled, err := client.PollMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, 0,
@@ -511,5 +524,62 @@ func TestBuiltInEncryptorGetsThePayloadWithoutACopy(t *testing.T) {
 	})
 	if through != direct {
 		t.Fatalf("encrypting through the client made %v allocations, want %v", through, direct)
+	}
+}
+
+// Encryption adds a nonce and a tag, so a message within the limits can end up above them.
+func TestEncryptorRefusesMessagesAboveTheLimitsOnceEncrypted(t *testing.T) {
+	const overhead = 12 + 16
+	for _, test := range []struct {
+		name                 string
+		payload, userHeaders int
+		want                 error
+	}{
+		{"largest payload", iggcon.MaxPayloadSize - overhead, 0, nil},
+		{"payload too big", iggcon.MaxPayloadSize - overhead + 1, 0, ierror.ErrTooBigMessagePayload},
+		{"largest user headers", 1, iggcon.MaxUserHeadersSize - overhead, nil},
+		{"user headers too big", 1, iggcon.MaxUserHeadersSize - overhead + 1, ierror.ErrTooBigUserHeaders},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &messageTransport{}
+			client := IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+			message := iggcon.IggyMessage{Payload: make([]byte, test.payload), UserHeaders: make([]byte, test.userHeaders)}
+
+			_, err := client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{},
+				iggcon.PartitionId(0), []iggcon.IggyMessage{message})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("SendMessages: %v, want %v", err, test.want)
+			}
+			if sent := transport.sent != nil; sent != (test.want == nil) {
+				t.Fatalf("the batch was sent: %t", sent)
+			}
+		})
+	}
+}
+
+// appendingEncryptor leaves data as it is, but appends a scratch byte to its input.
+type appendingEncryptor struct{ iggcon.Encryptor }
+
+func (appendingEncryptor) Decrypt(data []byte) ([]byte, error) {
+	return append(data, 0xff)[:len(data)], nil
+}
+
+// The payload and the user headers of a polled message lie in one buffer.
+func TestEncryptorThatAppendsToItsInputKeepsTheNextField(t *testing.T) {
+	buffer := []byte("payloadheadersnext")
+	transport := &messageTransport{polled: []iggcon.IggyMessage{
+		{Payload: buffer[:7], UserHeaders: buffer[7:14]},
+		{Payload: buffer[14:]},
+	}}
+
+	polled, err := poll(&IggyClient{Client: transport, encryptor: appendingEncryptor{}}, iggcon.DefaultPollOptions())
+	if err != nil {
+		t.Fatalf("PollMessages: %v", err)
+	}
+	if got := string(polled.Messages[0].UserHeaders); got != "headers" {
+		t.Fatalf("user headers = %q, want %q", got, "headers")
+	}
+	if got := string(polled.Messages[1].Payload); got != "next" {
+		t.Fatalf("second payload = %q, want %q", got, "next")
 	}
 }

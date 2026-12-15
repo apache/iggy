@@ -655,3 +655,37 @@ func generateTestMessage(t *testing.T, payload string) iggcon.IggyMessage {
 	}
 	return msg
 }
+
+// A caller can send the same batch again after a failed send. Both requests
+// must carry the payload compressed once, under the same message id.
+func TestSerialize_SendMessagesCompressesACopyOfTheBatch(t *testing.T) {
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(1))
+	for _, payload := range [][]byte{bytes.Repeat([]byte{0xa5}, 28), bytes.Repeat([]byte("abcdefgh"), 32)} {
+		messages := []iggcon.IggyMessage{{Payload: bytes.Clone(payload)}}
+		var ids []iggcon.MessageID
+		for range 2 {
+			request := SendMessages{
+				StreamId:     streamId,
+				TopicId:      topicId,
+				Partitioning: iggcon.PartitionId(0),
+				Messages:     messages,
+				Compression:  iggcon.MESSAGE_COMPRESSION_S2,
+			}
+			if _, err := request.MarshalBinary(); err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := s2.Decode(nil, request.Messages[0].Payload)
+			if err != nil || !bytes.Equal(decoded, payload) {
+				t.Fatalf("the payload decodes to %x, %v; want %x", decoded, err, payload)
+			}
+			if !bytes.Equal(messages[0].Payload, payload) {
+				t.Fatalf("the caller's payload became %x, want %x", messages[0].Payload, payload)
+			}
+			ids = append(ids, request.Messages[0].Header.Id)
+		}
+		if ids[0] != ids[1] || ids[0] == (iggcon.MessageID{}) {
+			t.Fatalf("the two sends carry the ids %x and %x", ids[0], ids[1])
+		}
+	}
+}
