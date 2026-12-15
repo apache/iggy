@@ -1461,6 +1461,18 @@ impl IggyProducer {
         .await
     }
 
+    /// Ends the retries of background writes, as [`shutdown()`](Self::shutdown) does first: a
+    /// write that fails from then on goes to the error callback at once. A refused write keeps
+    /// its buffer space while it retries, so a send that waits for that space can wait until the
+    /// partition accepts. A caller that shares the producer calls this before it waits for its
+    /// other senders to finish. A direct producer has no background writes, so this does
+    /// nothing for it.
+    pub fn end_write_retries(&self) {
+        if self.dispatcher.is_some() {
+            self.core.end_write_retries();
+        }
+    }
+
     /// Shuts the producer down.
     ///
     /// For a background producer, this drains the dispatcher queues, flushes the remaining shard

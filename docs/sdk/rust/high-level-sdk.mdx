@@ -107,7 +107,7 @@ A background write that a replica refused, so that nothing of it was stored, goe
 
 `batch_size` and `batch_length` are flush triggers checked after adding a send. The final send can take the buffer past the byte threshold. The linger deadline starts when an empty buffer receives a send. The first trigger reached causes a flush. Each worker also has a bounded queue, which can make dispatch wait independently of `failure_mode`. A send larger than the entire byte budget fails under every backpressure mode. Nonzero `max_buffer_size` and `max_in_flight` values must not exceed `tokio::sync::Semaphore::MAX_PERMITS`. Constructing the dispatcher with a larger value panics.
 
-Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
+Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. A refused write keeps its buffer space while it retries, so a send that waits for space can wait as long. When tasks share the producer, call `producer.end_write_retries()` before you wait for them to finish. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
 
 ### Send confirmations
 

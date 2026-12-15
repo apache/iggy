@@ -324,6 +324,64 @@ async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_retri
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_send_waiting_for_the_space_of_a_refused_write_when_retries_end_should_queue_it_and_shut_down()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let batch_bytes = ShardMessage {
+        stream: Arc::new(Identifier::numeric(1).unwrap()),
+        topic: Arc::new(Identifier::numeric(1).unwrap()),
+        messages: vec![message(b"a")],
+        partitioning: None,
+    }
+    .get_size_bytes();
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioning(Partitioning::partition_id(0))
+    .background(
+        BackgroundConfig::builder()
+            .max_buffer_size(batch_bytes)
+            .build(),
+    )
+    .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        refusals.take(100 * REFUSALS),
+    );
+    producer.send(vec![message(b"a")]).await.unwrap();
+    eventually("the write is refused", || {
+        !cluster.received(SEND_MESSAGES_CODE).is_empty()
+    })
+    .await;
+    let end_retries = async {
+        tokio::time::sleep(OPERATION_TIMEOUT).await;
+        producer.end_write_retries();
+    };
+
+    let started = Instant::now();
+
+    let (queued, ()) = tokio::join!(producer.send(vec![message(b"b")]), end_retries);
+
+    queued.unwrap();
+    assert!(
+        started.elapsed() < 3 * OPERATION_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(OPERATION_TIMEOUT, producer.shutdown())
+        .await
+        .expect("the shutdown ends within one deadline");
+}
+
 fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
 }
