@@ -356,7 +356,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         }
         Some(MigrationSealReceipt {
             record,
-            end_offset: self.offset_frontier(),
+            end_offset: self.migration_end_offset(),
         })
     }
 
@@ -379,8 +379,19 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         ) {
             return None;
         }
-        (self.migration_seal().is_some() || self.command_in_flight(MIGRATION_SEAL))
+        self.migration_sealing()
             .then_some("partition is sealed for a migration")
+    }
+
+    pub(crate) fn migration_sealing(&self) -> bool {
+        self.migration_seal().is_some() || self.command_in_flight(MIGRATION_SEAL)
+    }
+
+    /// The next client offset, including a gap inherited from an earlier import.
+    #[must_use]
+    pub fn migration_end_offset(&self) -> u64 {
+        let frontier = self.offset_frontier();
+        self.import_fence_resumes_at(frontier).unwrap_or(frontier)
     }
 
     /// Why the primary refuses a seal or unseal command, if it does.

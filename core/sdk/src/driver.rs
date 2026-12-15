@@ -522,6 +522,23 @@ impl OperationDriver {
         payload: Bytes,
         replica_id: u8,
     ) -> Result<Bytes, IggyError> {
+        self.drive(Self::replica_call(code, payload, replica_id)?)
+            .await
+    }
+
+    pub(crate) async fn send_to_replica_once(
+        &self,
+        code: u32,
+        payload: Bytes,
+        replica_id: u8,
+    ) -> Result<Bytes, IggyError> {
+        let call = Self::replica_call(code, payload, replica_id)?;
+        self.drive_with_retries(call, Attempts::Once)
+            .await
+            .map(|reply| reply.body)
+    }
+
+    fn replica_call(code: u32, payload: Bytes, replica_id: u8) -> Result<Call, IggyError> {
         if operation_for_code(code) != Operation::NonReplicated
             || matches!(
                 code,
@@ -534,8 +551,12 @@ impl OperationDriver {
         {
             return Err(IggyError::InvalidCommand);
         }
-        self.send(code, payload, RequestTarget::Replica(replica_id))
-            .await
+        Ok(Call::new(
+            code,
+            payload,
+            RequestTarget::Replica(replica_id),
+            operation_deadline(),
+        ))
     }
 
     /// Sends one request and returns the body of its reply. A poll goes
@@ -592,7 +613,15 @@ impl OperationDriver {
         self.drive_reply(call).await.map(|reply| reply.body)
     }
 
-    async fn drive_reply(&self, mut call: Call) -> Result<CallReply, IggyError> {
+    async fn drive_reply(&self, call: Call) -> Result<CallReply, IggyError> {
+        self.drive_with_retries(call, Attempts::UntilDeadline).await
+    }
+
+    async fn drive_with_retries(
+        &self,
+        mut call: Call,
+        attempts: Attempts,
+    ) -> Result<CallReply, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
         let started = SessionEpoch {
             lineage,
@@ -617,6 +646,15 @@ impl OperationDriver {
             };
             call.settle_sent();
             match next {
+                Next::Pause | Next::AwaitLink(_) | Next::Again
+                    if matches!(attempts, Attempts::Once) =>
+                {
+                    return Err(if call.uncertain {
+                        call.end(IggyError::TransientNotCommitted)
+                    } else {
+                        call.expire()
+                    });
+                }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
                 Next::Again => return Err(call.expire()),
                 // The reader of the call cancelled it, so its refusal is the answer.
@@ -744,10 +782,13 @@ impl OperationDriver {
             .settlement()
             .filter(|_| committing)
             .map(|settlement| -> LateReply {
+                // That reply can come after the link left the table, so the callback holds it.
+                let link = Arc::clone(&hop.link);
                 Box::new(move |reply| {
                     if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
                         settlement.settle(uncertain);
                     }
+                    drop(link);
                 })
             });
         let result = hop
@@ -1775,6 +1816,12 @@ impl Drop for ExplicitSignIn<'_> {
                 .fail_sign_in(self.lineage.lineage(), || self.driver.links.disconnect());
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Attempts {
+    Once,
+    UntilDeadline,
 }
 
 /// What a call does after an attempt that did not end it.

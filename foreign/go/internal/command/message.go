@@ -48,6 +48,13 @@ func (s *SendMessages) Code() Code {
 // frames and backpatched once every frame checksum is known.
 var zeroBatchHeader [batch.HeaderSize]byte
 
+const (
+	frameChecksumSize = 8 // u64 checksum that leads each message frame
+	// checksumBlockSize is the size of the block that the frame checksums of a
+	// batch are hashed through.
+	checksumBlockSize = 1024
+)
+
 func (s *SendMessages) MarshalBinary() ([]byte, error) {
 	return s.AppendBinary(nil)
 }
@@ -56,6 +63,13 @@ func (s *SendMessages) MarshalBinary() ([]byte, error) {
 // [stream id][topic id][partitioning][messages_count u32], then one canonical
 // batch record: a 256-byte batch header followed by one frame per message.
 func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
+	return s.AppendBinaryWithin(b, math.MaxInt)
+}
+
+// AppendBinaryWithin is AppendBinary for a buffer of a pool that takes back
+// at most ceiling bytes of capacity. A request that fits within ceiling
+// leaves b within it, so the pool takes the buffer back.
+func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error) {
 	// The server rejects an empty batch at admission. Refuse it before the
 	// wire, matching every other SDK encoder.
 	if len(s.Messages) == 0 {
@@ -64,9 +78,15 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 
 	s.compressPayloads()
 
+	size, originTimestamp, err := s.measure(len(b))
+	if err != nil {
+		return b, err
+	}
+	// One reservation holds the whole request, so encoding never regrows b.
+	b = reserve(b, size, ceiling)
+
 	metadataStart := len(b)
 	b = binary.LittleEndian.AppendUint32(b, 0)
-	var err error
 	if b, err = s.StreamId.AppendBinary(b); err != nil {
 		return b, err
 	}
@@ -80,18 +100,10 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 	metadataLength := len(b) - metadataStart - 4
 	binary.LittleEndian.PutUint32(b[metadataStart:], uint32(metadataLength))
 
-	var originTimestamp uint64
-	for i := range s.Messages {
-		if i == 0 || s.Messages[i].Header.OriginTimestamp < originTimestamp {
-			originTimestamp = s.Messages[i].Header.OriginTimestamp
-		}
-	}
-
 	headerStart := len(b)
 	b = append(b, zeroBatchHeader[:]...)
 
 	blobStart := len(b)
-	frameChecksums := make([]byte, 0, len(s.Messages)*8)
 	for i := range s.Messages {
 		message := &s.Messages[i]
 		// The id sits under the frame checksum, so it must exist before the
@@ -105,28 +117,21 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 		// the same slice makes the disagreement impossible.
 		message.Header.PayloadLength = uint32(len(message.Payload))
 		message.Header.UserHeaderLength = uint32(len(message.UserHeaders))
-		timestampDelta := message.Header.OriginTimestamp - originTimestamp
-		if timestampDelta > math.MaxUint32 {
-			return b, fmt.Errorf(
-				"message origin timestamp %d runs more than %d microseconds past the batch's earliest %d",
-				message.Header.OriginTimestamp, uint64(math.MaxUint32), originTimestamp)
-		}
 
 		frameStart := len(b)
 		b = binary.LittleEndian.AppendUint64(b, 0)
 		b = append(b, message.Header.Id[:]...)
 		b = binary.LittleEndian.AppendUint32(b, uint32(i))
-		b = binary.LittleEndian.AppendUint32(b, uint32(timestampDelta))
+		b = binary.LittleEndian.AppendUint32(b, uint32(message.Header.OriginTimestamp-originTimestamp))
 		b = binary.LittleEndian.AppendUint32(b, message.Header.UserHeaderLength)
 		b = binary.LittleEndian.AppendUint32(b, message.Header.PayloadLength)
 		b = binary.LittleEndian.AppendUint64(b, 0)
 		b = append(b, message.Payload...)
 		b = append(b, message.UserHeaders...)
 
-		checksum := xxh3.Hash(b[frameStart+8:])
+		checksum := xxh3.Hash(b[frameStart+frameChecksumSize:])
 		binary.LittleEndian.PutUint64(b[frameStart:], checksum)
 		message.Header.Checksum = checksum
-		frameChecksums = binary.LittleEndian.AppendUint64(frameChecksums, checksum)
 	}
 
 	batchHeader := batch.Header{
@@ -134,9 +139,92 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 		BatchLength:     uint64(batch.HeaderSize + len(b) - blobStart),
 		MessageCount:    uint32(len(s.Messages)),
 	}
-	batchHeader.BatchChecksum = batchHeader.Checksum(frameChecksums)
+	// The batch checksum hashes the header meta fields and then every frame
+	// checksum. Those sit at the head of each frame, apart from one another,
+	// so they are gathered into a block on the stack and hashed from there. A
+	// buffer that holds all of them grows with the message count.
+	var hasher xxh3.Hasher
+	var block [checksumBlockSize]byte
+	gathered := batchHeader.AppendChecksumMeta(block[:0])
+	frame := blobStart
+	for i := range s.Messages {
+		if len(gathered)+frameChecksumSize > len(block) {
+			_, _ = hasher.Write(gathered)
+			gathered = block[:0]
+		}
+		gathered = append(gathered, b[frame:frame+frameChecksumSize]...)
+		frame += batch.MessageHeaderSize + len(s.Messages[i].Payload) + len(s.Messages[i].UserHeaders)
+	}
+	_, _ = hasher.Write(gathered)
+	batchHeader.BatchChecksum = hasher.Sum64()
 	batchHeader.EncodeInto(b[headerStart:blobStart])
 	return b, nil
+}
+
+// measure is the sizing pass, which runs before any byte is reserved. It
+// returns the number of bytes AppendBinary appends behind the prologue bytes
+// that the buffer already holds, and the earliest origin timestamp of the
+// batch. It refuses a batch that has no encoding: one whose timestamps lie
+// further apart than the u32 delta of a frame holds, and one whose request is
+// longer than a slice can be. It runs after compression has settled every
+// payload length.
+func (s *SendMessages) measure(prologue int) (int, uint64, error) {
+	const (
+		metadataLengthSize = 4 // u32 length of the metadata that follows it
+		kindAndLengthSize  = 2 // u8 kind and u8 length ahead of an identifier or partitioning value
+		messagesCountSize  = 4 // u32 message count that ends the metadata
+	)
+	// The sum runs in uint64. Payloads can share their bytes, so on a 32-bit
+	// platform the lengths of a batch that fits in memory add up past an int.
+	end := uint64(prologue) + metadataLengthSize +
+		kindAndLengthSize + uint64(s.StreamId.Length()) +
+		kindAndLengthSize + uint64(s.TopicId.Length()) +
+		kindAndLengthSize + uint64(len(s.Partitioning.Value)) +
+		messagesCountSize +
+		batch.HeaderSize +
+		batch.MessageHeaderSize*uint64(len(s.Messages))
+	earliest, latest := s.Messages[0].Header.OriginTimestamp, s.Messages[0].Header.OriginTimestamp
+	for i := range s.Messages {
+		message := &s.Messages[i]
+		earliest = min(earliest, message.Header.OriginTimestamp)
+		latest = max(latest, message.Header.OriginTimestamp)
+		// Each step adds one length to a sum that still fits an int, so the
+		// sum never wraps.
+		if end <= math.MaxInt {
+			end += uint64(len(message.Payload))
+		}
+		if end <= math.MaxInt {
+			end += uint64(len(message.UserHeaders))
+		}
+	}
+	if latest-earliest > math.MaxUint32 {
+		return 0, 0, fmt.Errorf(
+			"message origin timestamp %d runs more than %d microseconds past the batch's earliest %d",
+			latest, uint64(math.MaxUint32), earliest)
+	}
+	if end > math.MaxInt {
+		return 0, 0, fmt.Errorf("a batch of %d messages is longer than a request can be", len(s.Messages))
+	}
+	return int(end) - prologue, earliest, nil
+}
+
+// reserve returns b with room for size more bytes. A buffer that is too short
+// grows by a quarter at least, so a run of batches that each grow a little
+// does not allocate for every batch. That quarter stops at ceiling when the
+// request fits within it. The caller guarantees that len(b)+size fits an int.
+func reserve(b []byte, size, ceiling int) []byte {
+	need := len(b) + size
+	if need <= cap(b) {
+		return b
+	}
+	quarter := min(cap(b)/4, math.MaxInt-cap(b))
+	capacity := max(need, cap(b)+quarter)
+	if need <= ceiling {
+		capacity = min(capacity, ceiling)
+	}
+	grown := make([]byte, len(b), capacity)
+	copy(grown, b)
+	return grown
 }
 
 // compressPayloads compresses each payload in place. The header length is

@@ -97,6 +97,21 @@ pub(crate) fn apply_user_import(
         return None;
     }
     let resolved = ManageClusterResolvedRequest::decode_from(prepare.body()).ok()?;
+    if matches!(
+        resolved.request.action,
+        WireClusterAction::BeginImport { .. }
+    ) {
+        // A replay of an accepted begin can follow its own imported users.
+        let first = streams.read(|state| state.cluster.migration.is_empty());
+        return (first
+            && users.read(|state| {
+                state
+                    .items
+                    .iter()
+                    .any(|(id, _)| id != DEFAULT_ROOT_USER_ID as usize)
+            }))
+        .then(|| Ok(ApplyReply::err(ManageClusterResult::ImportNotEmpty)));
+    }
     let WireClusterAction::ImportCatalog(WireImportCatalog {
         operation_id,
         generation,

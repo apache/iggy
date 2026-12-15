@@ -424,6 +424,9 @@ impl IggyAuthenticator {
     /// A bare transport client, not an `IggyClient`. The wrapper starts a heartbeat the moment it
     /// connects, and on a lockstep connection that ping queues the permission read behind it.
     /// Nothing here needs a heartbeat anyway: the client lives for one login and one read.
+    ///
+    /// It stays on TCP, unlike the bridge's clients. For one login and one read, a move to the
+    /// shared memory link would only add a socket bind.
     fn verifier(
         &self,
         address: &str,

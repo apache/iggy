@@ -626,6 +626,7 @@ public final class BytesDeserializer {
             case 1 -> "Tcp";
             case 2 -> "Quic";
             case 4 -> "WebSocket";
+            case 5 -> "Ipc";
             default -> "Unknown";
         };
         var addressLength = response.readUnsignedIntLE();

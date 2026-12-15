@@ -243,6 +243,14 @@ impl PlacementState {
                     }
                     self.track(namespace, previous, -1);
                 }
+                if observed.report.view > partition.view_floor() {
+                    inner.stats_registry.directory().require_view(
+                        namespace.inner(),
+                        report.created_revision,
+                        report.configuration_epoch,
+                        observed.report.view,
+                    );
+                }
                 self.track(namespace, observed, 1);
                 let _: Option<ObservedView> = self.observations.insert(namespace, observed);
                 self.observed_generation += 1;

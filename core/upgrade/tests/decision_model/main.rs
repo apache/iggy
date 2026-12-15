@@ -210,7 +210,7 @@ fn given_a_durable_grant_known_only_to_a_lost_primary_when_survivors_elect_shoul
     let spec = deep_decision();
     let root = observer_lost(&spec);
 
-    let report = explore_from(&spec, root, Stop::Never);
+    let report = explore_from(&spec, &root, Stop::Never);
 
     assert_finishes(&report);
     assert_reached(
@@ -419,7 +419,7 @@ fn given_prepares_counted_as_signatures_when_views_change_should_archive_a_decis
 
     let report = mutant_from(
         &spec,
-        root,
+        &root,
         Guard::SignAppliedDecision,
         Stop::AtHistoryViolation,
     );
@@ -436,7 +436,7 @@ fn given_prepares_counted_as_signatures_when_views_change_should_archive_a_decis
 fn given_one_voter_reused_across_boots_when_archiving_should_count_one_voter_twice() {
     let report = mutant_from(
         &voter_crash(),
-        World::initial(&voter_crash()),
+        &World::initial(&voter_crash()),
         Guard::DistinctSigners,
         Stop::AtAnyViolation,
     );
@@ -458,7 +458,7 @@ fn given_no_recovery_of_a_durable_decision_when_its_only_observer_is_lost_should
     let spec = deep_decision().disabling(Guard::RecoverCommittedDecision);
     let root = observer_lost(&spec);
 
-    let report = explore_from(&spec, root, Stop::Never);
+    let report = explore_from(&spec, &root, Stop::Never);
 
     assert_stall(&report, 2, Prerequisite::CommitUnknown);
 }
@@ -632,14 +632,14 @@ fn observer_lost(spec: &Spec) -> World {
 }
 
 fn explore_prepared(spec: &Spec) -> Report {
-    explore_from(spec, scripted(spec, &PREPARED), Stop::Never)
+    explore_from(spec, &scripted(spec, &PREPARED), Stop::Never)
 }
 
 fn explore(spec: &Spec, stop: Stop) -> Report {
-    explore_from(spec, World::initial(spec), stop)
+    explore_from(spec, &World::initial(spec), stop)
 }
 
-fn explore_from(spec: &Spec, root: World, stop: Stop) -> Report {
+fn explore_from(spec: &Spec, root: &World, stop: Stop) -> Report {
     let mut spec = spec.clone();
     if matches!(stop, Stop::Never)
         && spec.disabled.is_none()
@@ -656,11 +656,11 @@ fn explore_from(spec: &Spec, root: World, stop: Stop) -> Report {
 }
 
 fn mutant(spec: &Spec, guard: Guard) -> Report {
-    mutant_from(spec, World::initial(spec), guard, Stop::AtHistoryViolation)
+    mutant_from(spec, &World::initial(spec), guard, Stop::AtHistoryViolation)
 }
 
 /// The guarded model must refuse the counterexample the mutant found.
-fn mutant_from(spec: &Spec, root: World, guard: Guard, stop: Stop) -> Report {
+fn mutant_from(spec: &Spec, root: &World, guard: Guard, stop: Stop) -> Report {
     let report = explore_from(&spec.disabling(guard), root, stop);
     for (_, trace) in report
         .history_violation
@@ -672,11 +672,11 @@ fn mutant_from(spec: &Spec, root: World, guard: Guard, stop: Stop) -> Report {
     report
 }
 
-fn assert_guard_refuses_trace(spec: &Spec, guard: Guard, root: World, trace: &[Action]) {
+fn assert_guard_refuses_trace(spec: &Spec, guard: Guard, root: &World, trace: &[Action]) {
     let model = Model { spec };
     let disabled = spec.disabling(guard);
     let mutant = Model { spec: &disabled };
-    let mut world = root;
+    let mut world = *root;
     for &action in trace {
         let changed = mutant
             .apply(&world, action, &mut false)
@@ -828,7 +828,7 @@ fn given_writes_during_capture_when_sealing_should_preserve_the_acknowledged_cut
     spec.scenario = spec::Scenario::CaptureWrite;
     spec.bounds.group_restarts = 1;
     let original = scripted(&spec, &[Action::Write { deployment: 0 }]);
-    let report = explore_from(&spec, original, Stop::Never);
+    let report = explore_from(&spec, &original, Stop::Never);
     assert_finishes(&report);
     assert_reached(
         &report,
@@ -843,7 +843,7 @@ fn given_a_stale_capture_cut_when_sealing_should_lose_the_acknowledged_write() {
     let original = scripted(&spec, &[Action::Write { deployment: 0 }]);
     let report = mutant_from(
         &spec,
-        original,
+        &original,
         Guard::RefreshCapturedCut,
         Stop::AtHistoryViolation,
     );
@@ -888,5 +888,53 @@ fn given_an_unsynced_replica_when_losing_power_should_never_count_it_toward_the_
         scripted(&spec, &prefix).ledger.committed[0],
         Some(Decision::Grant)
     );
-    assert_finishes(&explore_from(&spec, root, Stop::Never));
+    assert_finishes(&explore_from(&spec, &root, Stop::Never));
+}
+
+#[test]
+fn given_a_stopped_target_when_writing_should_not_acknowledge() {
+    let mut spec = Spec::reference("target stopped after opening");
+    spec.dispatch = true;
+    spec.bounds.target_crashes = 1;
+    let model = Model { spec: &spec };
+    let mut world = World::initial(&spec);
+    let deployment = world.destination();
+    world.record.selection = Selection::Target;
+    world.ledger.owner = deployment;
+    world.group_mut(deployment, 0).phase = state::Phase::Serving;
+    let stopped = model
+        .apply(&world, Action::CrashTarget, &mut false)
+        .unwrap();
+    assert!(
+        model
+            .apply(&stopped, Action::Write { deployment }, &mut false)
+            .is_none()
+    );
+}
+
+#[test]
+fn given_an_import_admitted_before_a_write_when_sealing_should_require_another_copy() {
+    let mut spec = Spec::reference("stale admitted cut");
+    spec.scenario = spec::Scenario::CaptureWrite;
+    let world = scripted(
+        &spec,
+        &[
+            Action::AdmitImport {
+                generation: 1,
+                group: 0,
+            },
+            Action::Write { deployment: 0 },
+            Action::StartSealing,
+            Action::Seal {
+                generation: 1,
+                group: 0,
+            },
+            Action::CompleteImport {
+                deployment: 1,
+                group: 0,
+            },
+        ],
+    );
+    assert_eq!(world.group(1, 0).progress, 0);
+    assert_ne!(world.group(1, 0).content, world.cut(1, 0));
 }

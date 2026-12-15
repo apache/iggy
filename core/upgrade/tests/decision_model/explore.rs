@@ -22,7 +22,6 @@ use crate::state::{
     Phase, Restored, Selection, Stage, VoterStatus, World, generation_bits, group_bit, prepare_bit,
     stop_bit,
 };
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -152,19 +151,19 @@ type StateMap<K, V> = HashMap<K, V, BuildHasherDefault<StateHasher>>;
 impl<'a> Explorer<'a> {
     #[must_use]
     pub fn new(spec: &'a Spec, stop: Stop) -> Self {
-        Self::from_root(spec, World::initial(spec), stop)
+        Self::from_root(spec, &World::initial(spec), stop)
     }
 
     /// Explore from `root`, a state a scripted prefix reached.
     #[must_use]
-    pub const fn from_root(spec: &'a Spec, root: World, stop: Stop) -> Self {
+    pub const fn from_root(spec: &'a Spec, root: &World, stop: Stop) -> Self {
         assert!(
             spec.bounds.views < 8,
             "view masks hold views zero through seven"
         );
         Self {
             model: Model { spec },
-            root,
+            root: *root,
             stop,
         }
     }
@@ -222,7 +221,7 @@ impl<'a> Explorer<'a> {
             if expansion.bounded {
                 graph.flags[current_index] |= BOUNDED;
             }
-            for (position, (_, next, fault)) in expansion.successors.into_iter().enumerate() {
+            for (position, (action, next, fault)) in expansion.successors.into_iter().enumerate() {
                 let target = if let Some(&known) = seen.get(&next) {
                     known
                 } else {
@@ -240,6 +239,17 @@ impl<'a> Explorer<'a> {
                     queue.push_back((id, key));
                     id
                 };
+                if matches!(action, Action::Archive { .. })
+                    && world
+                        .metadata
+                        .voters
+                        .iter()
+                        .any(|voter| voter.status == VoterStatus::Lost)
+                {
+                    reached
+                        .entry(Situation::ArchivedWithoutLostVoter)
+                        .or_insert(target as usize);
+                }
                 graph.edges.push(target);
                 graph.faults.push(fault);
             }
@@ -424,10 +434,8 @@ impl<'a> Explorer<'a> {
                         world.metadata.prepares & prepare_bit(voter.view, decision) == 0
                     })
             }),
-            Situation::ArchivedWithoutLostVoter => {
-                world.coordinator.archive.is_some()
-                    && voters.iter().any(|voter| voter.status == VoterStatus::Lost)
-            }
+            // Only the archive transition proves that the loss preceded archival.
+            Situation::ArchivedWithoutLostVoter => false,
             Situation::CoordinatorReplaced => world.coordinator.term > 0,
             Situation::LateSealAfterCancellation => (1..=world.generation).any(|generation| {
                 (0..GROUPS).any(|group| {
@@ -467,9 +475,10 @@ impl<'a> Explorer<'a> {
     fn liveness(&self, graph: &Graph, report: &mut Report) {
         let count = graph.parents.len();
         let all = reverse(graph, |_| true);
-        let fault_free = reverse(graph, |edge| !graph.faults[edge]);
         let can_finish = reaches(graph, &all, FINISHED);
         let can_finish_or_bound = reaches(graph, &all, FINISHED | BOUNDED);
+        drop(all);
+        let fault_free = reverse(graph, |edge| !graph.faults[edge]);
         let fault_free_finish = reaches(graph, &fault_free, FINISHED | BOUNDED);
         report.finished = graph
             .flags
@@ -537,7 +546,11 @@ impl<'a> Explorer<'a> {
         report.bound_only_trace = shallowest_bound_only
             .map(|state| self.replay(graph, u32::try_from(state).expect("state index fits")));
         self.fairness(graph, report);
-        report.finish_trace = self.finish_from(graph, 0);
+        report.finish_trace = graph
+            .flags
+            .iter()
+            .position(|flags| flags & FINISHED != 0)
+            .map(|state| self.replay(graph, u32::try_from(state).expect("state index fits")));
     }
 
     /// Tarjan over non-fault steps between states that are neither finished
@@ -578,38 +591,6 @@ impl<'a> Explorer<'a> {
                 }
             }
         }
-    }
-
-    /// The shortest finish from `start` inside the explored graph.
-    fn finish_from(&self, graph: &Graph, start: usize) -> Option<Vec<Action>> {
-        let mut parent: HashMap<usize, (usize, u32)> = HashMap::new();
-        let mut queue = VecDeque::from([start]);
-        parent.insert(start, (start, 0));
-        let mut end = None;
-        while let Some(state) = queue.pop_front() {
-            if graph.flags[state] & FINISHED != 0 {
-                end = Some(state);
-                break;
-            }
-            let edges = &graph.edges[graph.offsets[state]..graph.offsets[state + 1]];
-            for (position, &next) in edges.iter().enumerate() {
-                if let Entry::Vacant(slot) = parent.entry(next as usize) {
-                    slot.insert((state, u32::try_from(position).expect("fits")));
-                    queue.push_back(next as usize);
-                }
-            }
-        }
-        let mut suffix = Vec::new();
-        let mut state = end?;
-        while state != start {
-            let (previous, position) = parent[&state];
-            suffix.push(position);
-            state = previous;
-        }
-        suffix.reverse();
-        let mut positions = positions_to(graph, u32::try_from(start).expect("fits"));
-        positions.extend(suffix);
-        Some(self.replay_positions(&positions).0)
     }
 }
 

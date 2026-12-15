@@ -157,7 +157,6 @@ use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -711,6 +710,15 @@ pub enum ListClientsReply {
     /// The number of connected clients only, for the readers that need no
     /// client details.
     Count(Sender<usize>),
+    /// Ask the owning shard for the TCP peer of an IPC upgrade.
+    BoundTcpAddress {
+        /// The transport id returned with the key.
+        connection_id: u128,
+        /// The VSR id of the client.
+        client_id: u128,
+        /// Gets the address only if the connection is still bound to this client.
+        reply: Sender<Option<std::net::SocketAddr>>,
+    },
 }
 
 /// Best-effort client list plus whether every shard answered.
@@ -1537,6 +1545,13 @@ pub enum LifecycleFrame {
         /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
+    /// Shard 0 hands the shard a frame about shared memory clients: the
+    /// setup of a client whose handshake shard 0 accepted, or the node of
+    /// a client process that is dead. Shard 0 refuses the client of a
+    /// dropped setup, so that client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again on its next sweep.
+    #[cfg(target_os = "linux")]
+    Ipc(message_bus::installer::ipc::IpcFrame),
     /// A non-owning shard forwards a replica send to the owning shard's
     /// local bus; the owning shard then takes the fast path.
     ForwardReplicaSend {
@@ -1657,7 +1672,11 @@ pub enum LifecycleFrame {
     /// Serving views that changed, with the statuses of the partitions this
     /// node leads. A status with no node in sync retracts one this node
     /// stopped leading.
-    PartitionPlacementViews(Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>),
+    PartitionPlacementViews(
+        Vec<PartitionPlacementView>,
+        Vec<PartitionStatusEntry>,
+        Instant,
+    ),
     /// A rebalance probe or grant for a partition of this shard, which the
     /// metadata owner checked first.
     PrimaryRebalance(Box<primary_rebalance::LocalRebalance>),
@@ -4159,18 +4178,6 @@ where
         segments_count: stats.segments_count_inconsistent(),
         in_sync_nodes,
     }
-}
-
-/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
-/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
-fn counters_hash(status: &PartitionStatusEntry) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one((
-        status.commit,
-        status.current_offset,
-        status.messages_count,
-        status.size_bytes,
-        status.segments_count,
-    ))
 }
 
 /// Floor under the gap detector's debounce, in ticks.

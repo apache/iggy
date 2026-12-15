@@ -278,7 +278,7 @@ async fn given_a_denied_capture_when_aborting_should_release_both_guards_without
     )
     .expect("target");
     let mut world = Fake {
-        deny_capture: true,
+        capture_failure: Some(IggyError::InvalidCommand),
         ..Fake::default()
     };
     assert!(matches!(
@@ -425,8 +425,8 @@ fn accepted(directory: &Path) -> Journal {
 struct Fake {
     reservations: usize,
     captures: usize,
-    deny_capture: bool,
-    transient_capture: bool,
+    capture_failure: Option<IggyError>,
+    fail_release: bool,
     fail: Option<Effect>,
     opens: usize,
     grants: Vec<RequestKey>,
@@ -435,6 +435,13 @@ struct Fake {
 }
 
 impl World for Fake {
+    fn release_target(&mut self, _plan: &Plan) -> Result<()> {
+        if self.fail_release {
+            return Err(MigrationError::Pending);
+        }
+        Ok(())
+    }
+
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {
         yield_now().await;
         if intent.effect == Effect::Reserve {
@@ -452,11 +459,8 @@ impl World for Fake {
             Effect::Reserve => Outcome::Reserved,
             Effect::Capture => {
                 self.captures += 1;
-                if self.deny_capture {
-                    return Err(MigrationError::Client(IggyError::InvalidCommand));
-                }
-                if std::mem::take(&mut self.transient_capture) {
-                    return Err(MigrationError::Client(IggyError::ClusterNodeStorageUnknown));
+                if let Some(error) = self.capture_failure.take() {
+                    return Err(MigrationError::Client(error));
                 }
                 Outcome::Capturing(17)
             }
@@ -794,7 +798,10 @@ http="http://127.0.0.1:3000"
     assert!(drive(&mut journal, &mut world, false).await.is_err());
     assert!(ensure_available(&target).is_err());
     drop(journal);
-    execute(&file, Action::Abort).await.unwrap();
+    assert_eq!(
+        execute(&file, Action::Abort).await.unwrap(),
+        Terminal::Cancelled
+    );
     ensure_available(&source).unwrap();
     ensure_available(&target).unwrap();
     let mut replacement = lock(&target).unwrap();
@@ -838,7 +845,7 @@ async fn given_a_transient_capture_refusal_when_resuming_should_keep_the_same_tr
     let directory = tempdir().unwrap();
     let mut journal = accepted(directory.path());
     let mut world = Fake {
-        transient_capture: true,
+        capture_failure: Some(IggyError::ClusterNodeStorageUnknown),
         ..Default::default()
     };
     assert!(matches!(
@@ -889,6 +896,8 @@ fn given_user_mappings_when_planning_should_check_file_access_coverage_and_targe
     assert!(live::check_users(live::Side::Source, &mapping, []).is_err());
     for candidate in [
         user(0, "writer"),
+        user(100_000, "writer"),
+        user(65_538, "writer"),
         user(1, "writer"),
         user(2, "original-root"),
         user(2, "ab"),
@@ -1024,4 +1033,84 @@ fn given_a_new_destination_epoch_when_retiring_should_require_only_the_granted_c
     live::check_retirement_uid(transfer, Some(current.uid.0.into())).unwrap();
     assert!(live::check_retirement_uid(transfer, None).is_err());
     assert!(live::check_retirement_uid(transfer, Some(transfer.plan.source.uid.0.into())).is_err());
+}
+
+#[test]
+fn given_an_accepted_source_before_reservation_when_starting_an_upgrade_should_refuse_it() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let _journal = accepted(&source.journal.join(DIRECTORY));
+    assert!(matches!(
+        ensure_available(&source),
+        Err(MigrationError::Reserved)
+    ));
+}
+
+#[tokio::test]
+async fn given_a_producer_history_block_when_resuming_should_cancel_without_retrying_capture() {
+    let directory = tempdir().expect("directory");
+    let mut journal = accepted(directory.path());
+    let mut world = Fake {
+        capture_failure: Some(IggyError::ClusterMigrationProducerState),
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Client(
+            IggyError::ClusterMigrationProducerState
+        ))
+    ));
+    drive(&mut journal, &mut world, false)
+        .await
+        .expect("finish cancellation");
+    assert_eq!(world.captures, 1);
+    assert_eq!(
+        journal.state().latest_plan().expect("plan").terminal,
+        Some(Terminal::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn given_a_replaced_guard_when_replaying_a_release_should_preserve_the_new_transfer() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let mut target_lock = lock(&target).expect("target");
+    let plan = journal.state().open_plan().expect("plan");
+    reserve(
+        journal.directory(),
+        plan,
+        &mut target_lock,
+        plan.plan.target.uid,
+    )
+    .expect("reserve");
+    let mut world = Fake {
+        fail_release: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        drive(&mut journal, &mut world, false).await,
+        Err(MigrationError::Pending)
+    ));
+    let old = journal.state().open_plan().expect("still open");
+    release_target(journal.directory(), old, &mut target_lock).expect("released");
+    let second = accepted(&target.journal.join(DIRECTORY));
+    let next = second.state().open_plan().expect("next");
+    reserve(
+        second.directory(),
+        next,
+        &mut target_lock,
+        next.plan.source.uid,
+    )
+    .expect("new guard");
+    let guard = target_lock.state().migration_guard;
+    target_lock.compact().expect("compact");
+    drop(target_lock);
+    let mut reopened = lock(&target).expect("after crash");
+    release_target(journal.directory(), old, &mut reopened).expect("old receipt");
+    assert!(finish_released(&mut journal, Digest::of(b"source")).expect("finish old plan"));
+    assert_eq!(terminal(&journal).expect("completed"), Terminal::Completed);
+    assert_eq!(reopened.state().migration_guard, guard);
+    assert!(ensure_available(&target).is_err());
 }

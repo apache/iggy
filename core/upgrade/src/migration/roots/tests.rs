@@ -17,8 +17,8 @@
 
 use super::*;
 use crate::migration::records::{
-    ConsumerGroupEntry, ConsumerGroupId, ConsumerId, HeaderBytes, PartitionId, StreamEntry,
-    StreamId, TopicEntry, TopicId, UserEntry, UserId,
+    ConsumerGroupEntry, ConsumerGroupId, ConsumerId, HeaderBytes, OptionEntry, PartitionId,
+    StreamEntry, StreamId, TopicEntry, TopicId, UserEntry, UserId,
 };
 
 type Change = (&'static str, fn(&mut State));
@@ -130,6 +130,10 @@ fn given_reads_that_stop_early_when_finishing_should_name_the_first_partition_no
         .expect("partition ends");
 
     assert_eq!(retained, RetainedRange::NeverWritten);
+    assert_eq!(
+        builder.begin_partition(key(0)),
+        Err(RootError::UnexpectedPartition { key: key(0) })
+    );
     assert_eq!(builder.finish(), Err(RootError::Incomplete { key: key(1) }));
 }
 

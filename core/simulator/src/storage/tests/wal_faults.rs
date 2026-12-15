@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::selector_volume_tests::modes_for;
 use std::collections::BTreeMap;
 
 #[test]
@@ -523,7 +524,7 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
                                 refused += 1;
                             }
                             Ok(recovered) => {
-                                assert_head(&recovered, mutation, completed, &case);
+                                assert_head(&storage, &recovered, mutation, completed, &case).await;
                                 let mut surfaced = BTreeSet::new();
                                 for entry in recovered.prepares().await.unwrap() {
                                     let header = bytemuck::checked::from_bytes::<PrepareHeader>(
@@ -568,13 +569,30 @@ fn given_a_silent_tear_at_any_wal_write_when_recovering_should_surface_no_torn_r
     });
 }
 
-fn assert_head(
+async fn assert_head(
+    storage: &SimStorage,
     recovered: &PartitionPrepareJournal<SimStorage>,
     mutation: Mutation,
     completed: bool,
     case: &str,
 ) {
     let checkpoint = recovered.checkpoint_op();
+    let expected = match checkpoint {
+        2 => Some(b"1,2"),
+        7 => Some(b"1-7"),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        let file = storage
+            .open(Path::new("/partition/materialized"), OpenMode::Read)
+            .await
+            .unwrap();
+        assert_eq!(
+            file.read(0, expected.len()).await.unwrap(),
+            expected,
+            "{case}"
+        );
+    }
     let valid_checkpoint = match mutation {
         Mutation::Checkpoint | Mutation::CheckpointBufferedTail => matches!(checkpoint, 0 | 2),
         Mutation::Reset if recovered.head() == 7 => checkpoint == 7,
@@ -679,13 +697,8 @@ fn given_a_second_failure_while_recovering_a_wal_when_reopened_should_keep_ackno
                         )
                         .await,
                     );
-                    for second_cut in 0..probe.trace().len() {
-                        for mode in [
-                            FaultMode::Before,
-                            FaultMode::After,
-                            FaultMode::TornWrite,
-                            FaultMode::SilentTornWrite,
-                        ] {
+                    for (second_cut, operation) in probe.trace().into_iter().enumerate() {
+                        for mode in modes_for(operation) {
                             for writeback in [false, true] {
                                 let storage = image.fork();
                                 storage.fail_at(second_cut, mode);

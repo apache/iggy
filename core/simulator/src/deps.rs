@@ -137,6 +137,8 @@ pub struct SimJournal<S: Storage> {
     /// until then. A process restart finds them in the page cache, a power
     /// loss takes them.
     unsynced: RefCell<Vec<(PrepareHeader, usize)>>,
+    /// Durable entries hidden by unsynced writes rediscovered on a process restart.
+    cached: RefCell<HashMap<u64, Option<(PrepareHeader, usize)>>>,
     /// Entries power losses took from the unsynced tail, for fault counts.
     lost_to_power: Cell<usize>,
     /// Appends park between their write and their sync while set. See
@@ -172,6 +174,7 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             #[cfg(test)]
             append_waiters: RefCell::new(Vec::new()),
             unsynced: RefCell::new(Vec::new()),
+            cached: RefCell::default(),
             lost_to_power: Cell::new(0),
             sync_hold: Cell::new(false),
             #[cfg(test)]
@@ -308,6 +311,7 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let _guard = JournalAccessGuard::new(&self.accessing);
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
+        self.cached.borrow_mut().retain(|op, _| !ops.contains(op));
         let doomed: Vec<u64> = headers
             .keys()
             .copied()
@@ -442,6 +446,7 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
             .retain(|(written, _)| written.op != header.op);
         #[cfg(debug_assertions)]
         let _access = JournalAccessGuard::new(&self.accessing);
+        self.cached.borrow_mut().clear();
         self.index(header, offset);
         Ok(())
     }
@@ -476,6 +481,7 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let end_op = *ops.end();
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
+        self.cached.borrow_mut().retain(|op, _| !ops.contains(op));
         let held = headers.len();
         headers.retain(|op, _| !ops.contains(op));
         offsets.retain(|op, _| !ops.contains(op));
@@ -516,21 +522,44 @@ impl SimJournal<MemStorage> {
             *self.sync_delay.borrow_mut() = None;
         }
         let unsynced = std::mem::take(&mut *self.unsynced.borrow_mut());
+        #[cfg(debug_assertions)]
+        let _access = JournalAccessGuard::new(&self.accessing);
+        // SAFETY: the simulator stops the only accessor before it crashes this journal.
+        let (headers, offsets) = unsafe { (&mut *self.headers.get(), &mut *self.offsets.get()) };
+        let mut cached = self.cached.borrow_mut();
         match crash {
             Crash::Process => {
                 for (header, offset) in unsynced {
-                    self.index(header, offset);
+                    let op = header.op;
+                    cached.entry(op).or_insert_with(|| {
+                        headers.get(&op).copied().zip(offsets.get(&op).copied())
+                    });
+                    headers.insert(op, header);
+                    offsets.insert(op, offset);
                 }
             }
-            Crash::PowerLoss => self
-                .lost_to_power
-                .set(self.lost_to_power.get() + unsynced.len()),
+            Crash::PowerLoss => {
+                self.lost_to_power
+                    .set(self.lost_to_power.get() + unsynced.len() + cached.len());
+                for (op, previous) in cached.drain() {
+                    if let Some((header, offset)) = previous {
+                        headers.insert(op, header);
+                        offsets.insert(op, offset);
+                    } else {
+                        headers.remove(&op);
+                        offsets.remove(&op);
+                    }
+                }
+            }
         }
+        drop(cached);
+        self.last_op.set(headers.keys().copied().max());
     }
 
     /// Simulate background writeback of a still-unacknowledged prepare.
     #[cfg(test)]
     pub(crate) fn writeback(&self) {
+        self.cached.borrow_mut().clear();
         for (header, offset) in self.unsynced.borrow_mut().drain(..) {
             self.index(header, offset);
         }
@@ -575,7 +604,7 @@ impl SimJournal<MemStorage> {
     #[cfg(test)]
     #[must_use]
     pub fn unsynced_entries(&self) -> usize {
-        self.unsynced.borrow().len()
+        self.unsynced.borrow().len() + self.cached.borrow().len()
     }
 
     /// Highest op appended, `None` when empty. Survives a restart because the
@@ -833,6 +862,30 @@ mod recovery_tests {
         };
         header.checksum = header.identity_checksum();
         message
+    }
+
+    #[test]
+    fn given_an_unsynced_prepare_when_power_fails_after_restart_should_keep_only_written_back_data()
+    {
+        for writeback in [false, true] {
+            let journal = SimJournal::<MemStorage>::default();
+            journal
+                .append(prepare(1, 0, 0))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            journal.hold_syncs();
+            assert!(journal.append(prepare(2, 1, 0)).now_or_never().is_none());
+            journal.crash(Crash::Process);
+            assert_eq!(journal.last_op(), Some(2));
+            journal.crash(Crash::Process);
+            if writeback {
+                journal.writeback();
+            }
+            journal.crash(Crash::PowerLoss);
+            assert_eq!(journal.last_op(), Some(if writeback { 2 } else { 1 }));
+            assert_eq!(journal.header(2).is_some(), writeback);
+        }
     }
 
     #[test]

@@ -33,6 +33,7 @@ const (
 	GetMeCode                Code = 20
 	GetClientCode            Code = 21
 	GetClientsCode           Code = 22
+	GetIpcKeyCode            Code = 23
 	GetUserCode              Code = 31
 	GetUsersCode             Code = 32
 	CreateUserCode           Code = 33

@@ -275,3 +275,64 @@ fn given_a_checkpoint_batch_when_restarting_should_recover_the_source_root_and_t
         Err(TransferError::CorruptProgress { .. })
     ));
 }
+
+#[test]
+fn given_three_explicit_chunks_when_replaying_the_middle_one_should_bind_its_previous_digest() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("progress");
+    let manifest = Digest::of(b"manifest");
+    let key = PartitionKey {
+        stream: StreamId(3),
+        topic: TopicId(4),
+        partition: PartitionId(0),
+    };
+    let chains = || {
+        BTreeMap::from([(
+            key,
+            ChunkChain::resume(manifest, key, MessageOffset(0), vec![]),
+        )])
+    };
+    let mut state = chains();
+    let mut chunks = Vec::new();
+    for ordinal in 0..3 {
+        let chain = &state[&key];
+        let chunk = MessageChunk::new(
+            manifest,
+            key,
+            ordinal,
+            chain.last_digest(),
+            vec![message(ordinal, 1)],
+        )
+        .expect("chunk");
+        let mut entry = ProgressEntry::start(manifest, chain);
+        entry.message_root = None;
+        entry.extend(&chunk).expect("advance");
+        write_progress(&path, &[entry]).expect("persist");
+        entry.apply(manifest, &mut state, &path).expect("update");
+        chunks.push(chunk);
+    }
+    let complete = fs::metadata(&path).unwrap().len();
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0x01, 0x02])
+        .unwrap();
+    let mut resumed = chains();
+    read_progress(&path, manifest, &mut resumed).expect("resume");
+    assert_eq!(fs::metadata(&path).unwrap().len(), complete);
+    assert_eq!(resumed[&key].next_ordinal(), 3);
+    let resent = &mut chunks[1];
+    let replay = |chunk: &MessageChunk| {
+        verify_saved_chunk(&path, manifest, key, chunk.ordinal, chunk.digest())
+    };
+    assert_eq!(replay(resent).unwrap(), ChunkVerdict::Duplicate);
+    resent.previous = Digest::of(b"other");
+    assert!(matches!(
+        replay(resent),
+        Err(TransferError::Record(RecordError::ConflictingDuplicate {
+            ordinal: 1,
+            ..
+        }))
+    ));
+}

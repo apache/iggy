@@ -255,23 +255,31 @@ impl Fixture {
 
     /// Fresh volumes holding the older selection, durably.
     fn reconciled_older(&self) -> Volumes {
-        let mut volumes = Volumes::new(&self.root);
+        let volumes = Volumes::new(&self.root);
         let older_directories = self
             .older
             .slots
             .iter()
             .map(|(slot, choice)| (*slot, choice.data_directory.clone()))
             .collect();
-        reconcile(Some(&self.older), &older_directories, &mut volumes)
-            .expect("the older selection reconciles");
+        reconcile(
+            Some(&self.older),
+            &older_directories,
+            &mut Volumes::view(&volumes),
+        )
+        .expect("the older selection reconciles");
         volumes.clear_traces();
         volumes
     }
 
     fn clean_update_traces(&self) -> Vec<Vec<StorageOperation>> {
-        let mut volumes = self.reconciled_older();
-        reconcile(Some(&self.newer), &self.directories(), &mut volumes)
-            .expect("the clean update reconciles");
+        let volumes = self.reconciled_older();
+        reconcile(
+            Some(&self.newer),
+            &self.directories(),
+            &mut Volumes::view(&volumes),
+        )
+        .expect("the clean update reconciles");
         volumes.storages.iter().map(SimStorage::trace).collect()
     }
 
@@ -283,7 +291,17 @@ impl Fixture {
         let (volumes, torn, expected) = self.fail_update(first);
         self.assert_whole_selectors(&volumes, expected, torn)
             .unwrap_or_else(|violation| panic!("{first:?}: {violation:?}"));
-        if torn.is_some() {
+        if let Some(slot) = torn {
+            assert!(
+                check(
+                    Some(&self.newer),
+                    slot,
+                    self.newer.build,
+                    &mut Volumes::view(&volumes)
+                )
+                .is_err(),
+                "{first:?}: a torn selector allowed a launch on {slot:?}"
+            );
             counts.torn_selectors_refused += 1;
         }
 
@@ -531,28 +549,6 @@ impl Volumes {
     }
 }
 
-impl SelectorIo for Volumes {
-    fn read(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        Self::view(self).read(path)
-    }
-
-    fn write_synced(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        Self::view(self).write_synced(path, bytes)
-    }
-
-    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-        Self::view(self).rename(from, to)
-    }
-
-    fn sync_directory(&mut self, directory: &Path) -> io::Result<()> {
-        Self::view(self).sync_directory(directory)
-    }
-
-    fn remove(&mut self, path: &Path) -> io::Result<()> {
-        Self::view(self).remove(path)
-    }
-}
-
 impl SelectorIo for Unguarded<'_> {
     fn read(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         let storage = self.volumes.storage(path);
@@ -596,7 +592,7 @@ impl SelectorIo for Unguarded<'_> {
 
 /// Write and read fail in every mode that applies to them. Any other
 /// operation fails before or after its effect.
-fn modes_for(operation: StorageOperation) -> Vec<FaultMode> {
+pub fn modes_for(operation: StorageOperation) -> Vec<FaultMode> {
     if operation == StorageOperation::Write {
         vec![
             FaultMode::Before,

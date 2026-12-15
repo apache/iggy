@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::ids::{BootIdentity, Digest, NodeSlot};
+use crate::ids::{BootIdentity, Digest, DiskIncarnation, NodeSlot};
 use crate::release::{IdentityError, ReleaseIdentity};
+use crate::selection::{self, SelectionError};
 use async_trait::async_trait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
 use rustix::process::{Signal, getegid, geteuid};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -152,6 +153,8 @@ pub enum ExecutorRefusal {
     VolumeHeld,
     /// The executable bytes or identity differ from the plan.
     ExecutableChanged,
+    /// The stopped or running slot lost its assigned disk.
+    WrongDisk,
     /// The executable did not start.
     StartFailed,
     /// The supervisor cannot observe or act on the machine.
@@ -196,6 +199,18 @@ pub enum SupervisorError {
     /// A configured path is relative.
     #[error("the path {0} must be absolute")]
     NotAbsolute(PathBuf),
+    /// A destructive launch flag would erase the slot.
+    #[error("the launch for {0} must not use --fresh or -f")]
+    FreshStart(NodeSlot),
+    /// The selected disk could not be verified.
+    #[error(transparent)]
+    DiskIdentity(#[from] SelectionError),
+    /// The local disk does not match the recorded slot and incarnation.
+    #[error("the local storage identity differs from the planned disk of {0}")]
+    WrongDisk(NodeSlot),
+    /// The launch inputs changed after the plan was accepted.
+    #[error("the launch configuration for {0} differs from the accepted plan")]
+    ConfigurationChanged(NodeSlot),
     /// No launch is configured for the slot.
     #[error("no launch is configured for {0}")]
     UnknownSlot(NodeSlot),
@@ -340,11 +355,19 @@ pub trait SlotExecutor: Send + Sync {
         &mut self,
         slot: NodeSlot,
         selected: &SelectedExecutable,
+        configuration: Digest,
+        disk: DiskIncarnation,
     ) -> Result<ProcessIdentity, ExecutorError>;
     /// Check that the volume lease will be available when this process stops.
     async fn check_lease(&self, _process: &ProcessIdentity) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// Verify the started process holds the inherited lease over its assigned disk.
+    async fn verify_started(
+        &self,
+        process: &ProcessIdentity,
+        disk: DiskIncarnation,
+    ) -> Result<(), ExecutorError>;
     /// The running image's identity, or `None` if it cannot report one.
     async fn release_of(
         &mut self,
@@ -367,6 +390,13 @@ struct Held {
     child: Option<Child>,
 }
 
+struct PlannedLaunch<'plan> {
+    identity: &'plan ReleaseIdentity,
+    timeout: Duration,
+    configuration: Digest,
+    disk: DiskIncarnation,
+}
+
 impl Supervisor {
     /// A supervisor of `launches`.
     ///
@@ -375,8 +405,22 @@ impl Supervisor {
     /// [`SupervisorError::OverlappingVolumes`] when two data directories
     /// nest, or the failure to read the machine boot.
     pub fn new(launches: impl IntoIterator<Item = SlotLaunch>) -> Result<Self, SupervisorError> {
+        Self::with_pending_swaps(launches, &BTreeSet::new())
+    }
+
+    pub(crate) fn with_pending_swaps(
+        launches: impl IntoIterator<Item = SlotLaunch>,
+        pending: &BTreeSet<NodeSlot>,
+    ) -> Result<Self, SupervisorError> {
         let mut by_slot = BTreeMap::new();
         for launch in launches {
+            if launch
+                .arguments
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-f" | "--fresh"))
+            {
+                return Err(SupervisorError::FreshStart(launch.slot));
+            }
             for path in [
                 &launch.executable,
                 &launch.data_directory,
@@ -390,9 +434,23 @@ impl Supervisor {
                     return Err(SupervisorError::NotAbsolute(path.clone()));
                 }
             }
+            let path = &launch.data_directory;
+            let data_directory = match fs::canonicalize(path) {
+                Ok(resolved) => resolved,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && pending.contains(&launch.slot)
+                        && !path.is_symlink() =>
+                {
+                    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+                        return Err(io_at(path)(error));
+                    };
+                    fs::canonicalize(parent).map_err(io_at(parent))?.join(name)
+                }
+                Err(error) => return Err(io_at(path)(error)),
+            };
             let launch = SlotLaunch {
-                data_directory: fs::canonicalize(&launch.data_directory)
-                    .map_err(io_at(&launch.data_directory))?,
+                data_directory,
                 ..launch
             };
             let _: Option<SlotLaunch> = by_slot.insert(launch.slot, launch);
@@ -522,7 +580,7 @@ impl Supervisor {
         slot: NodeSlot,
         executable: &Path,
         expected: Digest,
-        verify: Option<(&ReleaseIdentity, Duration)>,
+        verify: Option<PlannedLaunch<'_>>,
     ) -> Result<Held, SupervisorError> {
         let holders = self.volume_holders(slot)?;
         if !holders.is_empty() {
@@ -533,9 +591,9 @@ impl Supervisor {
         }
         let launch = self.launch(slot)?;
         let lease = lock_volume(launch, slot)?;
-        if let Some((identity, timeout)) = verify {
-            let reported = Self::report_identity(executable, Some(expected), timeout)?;
-            if &reported.release != identity {
+        if let Some(plan) = &verify {
+            let reported = Self::report_identity(executable, Some(expected), plan.timeout)?;
+            if &reported.release != plan.identity {
                 return Err(SupervisorError::BuildIdentity {
                     path: executable.to_owned(),
                     detail: BuildIdentityError::Changed,
@@ -545,6 +603,12 @@ impl Supervisor {
             check_digest(executable, expected)?;
         }
         let configuration = self.configuration_digest(slot)?;
+        if let Some(plan) = verify {
+            if configuration != plan.configuration {
+                return Err(SupervisorError::ConfigurationChanged(slot));
+            }
+            check_disk(launch, plan.disk)?;
+        }
         let owner = fs::metadata(&launch.data_directory).map_err(io_at(&launch.data_directory))?;
         let mut log = OpenOptions::new()
             .create(true)
@@ -722,6 +786,57 @@ impl Supervisor {
             slot: recorded.slot,
             pid: recorded.pid.0,
         })
+    }
+
+    pub(crate) async fn stop_async(
+        &mut self,
+        recorded: &ProcessIdentity,
+        grace: Duration,
+        poll_interval: Duration,
+    ) -> Result<StopReport, ExecutorError> {
+        if self.signal_stop(recorded)? == ProcessState::Exited {
+            return Ok(StopReport { forced: false });
+        }
+        let mut forced = false;
+        let mut deadline = Instant::now() + grace;
+        loop {
+            if self.wait_exit(recorded, Duration::ZERO)? {
+                return Ok(StopReport { forced });
+            }
+            if Instant::now() >= deadline {
+                if forced {
+                    return Err(SupervisorError::StopFailed {
+                        slot: recorded.slot,
+                        pid: recorded.pid.0,
+                    }
+                    .into());
+                }
+                tracing::warn!(
+                    slot = recorded.slot.0,
+                    pid = recorded.pid.0,
+                    "Process {} of {} did not exit within its grace period and is killed.",
+                    recorded.pid.0,
+                    recorded.slot
+                );
+                let _: ProcessState = self.kill(recorded)?;
+                forced = true;
+                deadline = Instant::now() + grace;
+            }
+            if let Some(held) = self.held.get(&recorded.slot) {
+                let handle = held
+                    .pidfd
+                    .try_clone()
+                    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
+                let pid = recorded.pid;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ready =
+                    tokio::task::spawn_blocking(move || wait_readable(&handle, remaining, pid))
+                        .await
+                        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
+            } else {
+                tokio::time::sleep(poll_interval).await;
+            }
+        }
     }
 
     /// Every process that uses the data directory of `slot`, identified.
@@ -983,49 +1098,9 @@ impl SlotExecutor for LocalExecutor {
     }
 
     async fn stop(&mut self, recorded: &ProcessIdentity) -> Result<StopReport, ExecutorError> {
-        if self.supervisor.signal_stop(recorded)? == ProcessState::Exited {
-            return Ok(StopReport { forced: false });
-        }
-        let mut forced = false;
-        let mut deadline = Instant::now() + self.grace;
-        loop {
-            if self.supervisor.wait_exit(recorded, Duration::ZERO)? {
-                return Ok(StopReport { forced });
-            }
-            if Instant::now() >= deadline {
-                if forced {
-                    return Err(SupervisorError::StopFailed {
-                        slot: recorded.slot,
-                        pid: recorded.pid.0,
-                    }
-                    .into());
-                }
-                tracing::warn!(
-                    slot = recorded.slot.0,
-                    pid = recorded.pid.0,
-                    "Process {} of {} did not exit within its grace period and is killed.",
-                    recorded.pid.0,
-                    recorded.slot
-                );
-                let _: ProcessState = self.supervisor.kill(recorded)?;
-                forced = true;
-                deadline = Instant::now() + self.grace;
-            }
-            if let Some(held) = self.supervisor.held.get(&recorded.slot) {
-                let handle = held
-                    .pidfd
-                    .try_clone()
-                    .map_err(|error| ExecutorError::Uncertain(error.to_string()))?;
-                let pid = recorded.pid;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let _ready =
-                    tokio::task::spawn_blocking(move || wait_readable(&handle, remaining, pid))
-                        .await
-                        .map_err(|error| ExecutorError::Uncertain(error.to_string()))??;
-            } else {
-                tokio::time::sleep(self.poll_interval).await;
-            }
-        }
+        self.supervisor
+            .stop_async(recorded, self.grace, self.poll_interval)
+            .await
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
@@ -1040,6 +1115,8 @@ impl SlotExecutor for LocalExecutor {
         &mut self,
         slot: NodeSlot,
         selected: &SelectedExecutable,
+        configuration: Digest,
+        disk: DiskIncarnation,
     ) -> Result<ProcessIdentity, ExecutorError> {
         self.supervisor.ensure_stopped(slot)?;
         let launch = self.supervisor.launch(slot)?.clone();
@@ -1050,7 +1127,12 @@ impl SlotExecutor for LocalExecutor {
                 slot,
                 &selected.path,
                 selected.digest,
-                Some((&selected.identity, timeout)),
+                Some(PlannedLaunch {
+                    identity: &selected.identity,
+                    timeout,
+                    configuration,
+                    disk,
+                }),
             )
         })
         .await
@@ -1065,6 +1147,22 @@ impl SlotExecutor for LocalExecutor {
             .await
             .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
             .map_err(ExecutorError::from)
+    }
+
+    async fn verify_started(
+        &self,
+        process: &ProcessIdentity,
+        disk: DiskIncarnation,
+    ) -> Result<(), ExecutorError> {
+        let launch = self.supervisor.launch(process.slot)?.clone();
+        let process = *process;
+        tokio::task::spawn_blocking(move || {
+            verify_inherited_lease(&launch, &process)?;
+            check_disk(&launch, disk)
+        })
+        .await
+        .map_err(|error| ExecutorError::Uncertain(error.to_string()))?
+        .map_err(ExecutorError::from)
     }
 
     async fn release_of(
@@ -1089,14 +1187,6 @@ impl SlotExecutor for LocalExecutor {
             Err(SupervisorError::BuildIdentity { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if reported.digest != process.executable {
-            return Err(SupervisorError::ExecutableMismatch {
-                path: proc_path(process.pid, "exe"),
-                expected: process.executable,
-                found: reported.digest,
-            }
-            .into());
-        }
         Ok(Some(reported.release))
     }
 }
@@ -1226,22 +1316,43 @@ fn holds_volume(base: &Path, volume: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn check_disk(launch: &SlotLaunch, disk: DiskIncarnation) -> Result<(), SupervisorError> {
+    let identity = selection::read_root_identity(&launch.data_directory)?;
+    if identity.node != launch.slot.0 || identity.disk != disk {
+        return Err(SupervisorError::WrongDisk(launch.slot));
+    }
+    Ok(())
+}
+
 fn probe_lease(launch: &SlotLaunch, process: &ProcessIdentity) -> Result<(), SupervisorError> {
     match lock_volume(launch, launch.slot) {
         Ok(_) => Ok(()),
-        Err(error @ SupervisorError::VolumeHeld { .. }) => {
-            let path = lease_path(launch);
-            let held = fs::metadata(&path).map_err(io_at(&path))?;
-            // A server started by this supervisor inherits its own lease as stdin.
-            if fs::metadata(proc_path(process.pid, "fd/0"))
-                .is_ok_and(|own| (own.dev(), own.ino()) == (held.dev(), held.ino()))
-            {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        }
+        Err(SupervisorError::VolumeHeld { .. }) => verify_inherited_lease(launch, process),
         Err(error) => Err(error),
+    }
+}
+
+fn verify_inherited_lease(
+    launch: &SlotLaunch,
+    process: &ProcessIdentity,
+) -> Result<(), SupervisorError> {
+    let path = lease_path(launch);
+    let held = fs::metadata(&path).map_err(io_at(&path))?;
+    let stdin = proc_path(process.pid, "fd/0");
+    let own = fs::metadata(&stdin).map_err(io_at(&stdin))?;
+    let info = proc_path(process.pid, "fdinfo/0");
+    let descriptor = fs::read_to_string(&info).map_err(io_at(&info))?;
+    if (own.dev(), own.ino()) == (held.dev(), held.ino())
+        && descriptor.lines().any(|line| {
+            line.starts_with("lock:") && line.contains("FLOCK") && line.contains("WRITE")
+        })
+    {
+        Ok(())
+    } else {
+        Err(SupervisorError::IdentityMismatch {
+            slot: launch.slot,
+            pid: process.pid.0,
+        })
     }
 }
 
@@ -1304,23 +1415,15 @@ fn observed_configuration(
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
         .collect();
-    let mut observed = launch.clone();
-    if let Some(path) = vars
-        .iter()
-        .find_map(|var| var.strip_prefix(b"IGGY_CONFIG_PATH="))
+    if launch.configuration.as_deref() != launch.environment.get("IGGY_CONFIG_PATH").map(Path::new)
+        || launch
+            .configuration
+            .as_deref()
+            .is_some_and(Path::is_relative)
     {
-        let Ok(path) = std::str::from_utf8(path) else {
-            return Ok(None);
-        };
-        if !Path::new(path).is_absolute() || !launch.environment.contains_key("IGGY_CONFIG_PATH") {
-            return Ok(None);
-        }
-        observed.configuration = Some(PathBuf::from(path));
-        let _prior = observed
-            .environment
-            .insert("IGGY_CONFIG_PATH".into(), path.into());
+        return Ok(None);
     }
-    let declared = observed
+    let declared = launch
         .environment
         .keys()
         .filter(|key| key.starts_with("IGGY_"))
@@ -1330,14 +1433,14 @@ fn observed_configuration(
         .filter(|entry| entry.starts_with(b"IGGY_"))
         .count();
     if actual != declared
-        || !observed
+        || !launch
             .environment
             .iter()
             .all(|(key, value)| vars.contains(&format!("{key}={value}").as_bytes()))
     {
         return Ok(None);
     }
-    Supervisor::launch_digest(&observed).map(Some)
+    Supervisor::launch_digest(launch).map(Some)
 }
 
 impl From<SupervisorError> for ExecutorError {
@@ -1362,6 +1465,9 @@ impl From<SupervisorError> for ExecutorError {
             return Self::Uncertain(error.to_string());
         }
         let kind = match &error {
+            SupervisorError::DiskIdentity(_) | SupervisorError::WrongDisk(_) => {
+                ExecutorRefusal::WrongDisk
+            }
             SupervisorError::StopFailed { .. } => ExecutorRefusal::StopFailed,
             SupervisorError::ForeignOccupant { .. } => ExecutorRefusal::ForeignOccupant,
             SupervisorError::IdentityMismatch { .. } => ExecutorRefusal::IdentityMismatch,
@@ -1374,6 +1480,8 @@ impl From<SupervisorError> for ExecutorError {
             SupervisorError::Spawn { .. } => ExecutorRefusal::StartFailed,
             SupervisorError::Io { .. }
             | SupervisorError::NotAbsolute(_)
+            | SupervisorError::ConfigurationChanged(_)
+            | SupervisorError::FreshStart(_)
             | SupervisorError::UnknownSlot(_)
             | SupervisorError::OverlappingVolumes { .. }
             | SupervisorError::Signal { .. }

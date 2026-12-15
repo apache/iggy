@@ -83,7 +83,7 @@ fn given_a_decision_trace_when_replaying_should_agree_on_grant_final_and_signer_
             );
             assert!(Effect::Abort.admit(&history).is_err());
         }
-        let report = Explorer::from_root(&spec, root, Stop::Never).run();
+        let report = Explorer::from_root(&spec, &root, Stop::Never).run();
         println!("{}", report.render());
         let trace = report.finish_trace.expect("finishing trace");
         replay(&model, root, &trace, &mut history);
@@ -193,12 +193,12 @@ fn before_attestation(decision: Decision) -> Vec<MigrationStepState> {
 }
 
 fn proof(other: u8) -> Outcome {
-    let attestation = |slot: u8| {
+    let attestation = |slot: u8, boot| {
         MigrationAttestation::try_from(MigrationAttestationResponse {
             operation_id: 1,
             slot,
             disk: u128::from(slot) + 1,
-            boot: 1,
+            boot,
             decision_op: 10,
             decision_checksum: 11,
             configuration_epoch: 0,
@@ -208,5 +208,5 @@ fn proof(other: u8) -> Outcome {
         })
         .expect("valid attestation")
     };
-    Outcome::Certified(Box::new([attestation(0), attestation(other)]))
+    Outcome::Certified(Box::new([attestation(0, 1), attestation(other, 2)]))
 }

@@ -240,6 +240,7 @@ impl Model<'_> {
             Action::OpenGroup { group } => self.open_group(&mut next, group)?,
             Action::RecordGrant { group } => record_grant(&mut next, group)?,
             Action::Write { deployment } => {
+                require(self.process_up(&next, deployment))?;
                 write(
                     &mut next,
                     deployment,
@@ -328,9 +329,10 @@ impl Model<'_> {
         require(self.process_up(next, destination) && self.import_open(next, destination, group))?;
         let floor_guard = self.guarded(Guard::GenerationFloor);
         let progress_guard = self.guarded(Guard::ProgressAfterData);
+        let cut = next.cut(generation, group);
         let state = next.group_mut(destination, group);
-        require(state.in_flight == 0 && (generation > state.floor || !floor_guard))?;
-        state.in_flight = generation;
+        require(state.in_flight.is_none() && (generation > state.floor || !floor_guard))?;
+        state.in_flight = Some((generation, cut));
         if !progress_guard {
             state.progress = state.progress.max(generation);
         }
@@ -340,12 +342,11 @@ impl Model<'_> {
     /// A completion that finds the import phase closed is confined to
     /// unreachable staging and changes nothing visible.
     fn complete_import(&self, next: &mut World, deployment: u8, group: usize) -> Option<()> {
-        let generation = next.group(deployment, group).in_flight;
-        require(generation != 0 && self.process_up(next, deployment))?;
-        let open = self.import_open(next, deployment, group);
-        let cut = next.cut(generation, group);
+        let (generation, cut) = next.group(deployment, group).in_flight?;
+        require(self.process_up(next, deployment))?;
+        let open = self.import_open(next, deployment, group) && cut == next.cut(generation, group);
         let state = next.group_mut(deployment, group);
-        state.in_flight = 0;
+        state.in_flight = None;
         if open {
             state.content = cut;
             state.progress = state.progress.max(generation);
@@ -361,7 +362,7 @@ impl Model<'_> {
         let destination = next.destination();
         let drained = (0..GROUPS).all(|group| {
             let state = next.group(destination, group);
-            state.progress >= generation && state.in_flight == 0
+            state.progress >= generation && state.in_flight.is_none()
         });
         require(
             next.metadata.manifest
@@ -686,7 +687,7 @@ impl Model<'_> {
             let staging = next.group_mut(destination, group);
             staging.phase = Phase::Absent;
             staging.content = Content::EMPTY;
-            staging.in_flight = 0;
+            staging.in_flight = None;
             staging.progress = 0;
             staging.floor = generation;
             staging.disposition = Disposition::Aborted;
@@ -829,8 +830,8 @@ impl Model<'_> {
         let forgets = !self.guarded(Guard::DispositionWithFloor);
         let state = next.group_mut(deployment, group);
         let restores_seal = matches!(state.phase, Phase::Granted { .. });
-        require(state.in_flight != 0 || restores_seal)?;
-        state.in_flight = 0;
+        require(state.in_flight.is_some() || restores_seal)?;
+        state.in_flight = None;
         if restores_seal {
             if forgets {
                 state.disposition = Disposition::Undecided;
@@ -882,7 +883,7 @@ impl Model<'_> {
             let state = next.group_mut(destination, group);
             state.phase = Phase::Staging { generation };
             state.content = Content::EMPTY;
-            state.in_flight = 0;
+            state.in_flight = None;
             state.progress = 0;
         }
         *next.target_mut(destination) = Target {
@@ -1179,7 +1180,7 @@ fn stop_target(next: &mut World) {
     next.process.up = false;
     let destination = next.destination();
     for group in 0..GROUPS {
-        next.group_mut(destination, group).in_flight = 0;
+        next.group_mut(destination, group).in_flight = None;
     }
 }
 

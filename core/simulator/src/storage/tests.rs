@@ -214,6 +214,11 @@ async fn replace(storage: &SimStorage, path: &Path, bytes: &[u8]) -> io::Result<
     let mut file = storage.open(&temporary, OpenMode::Create).await?;
     file.write(0, bytes.to_vec()).await?;
     file.sync().await?;
+    if file.read(0, bytes.len()).await? != bytes {
+        return Err(io::Error::other(
+            "materialized state differs from the intended checkpoint",
+        ));
+    }
     storage.rename(&temporary, path).await?;
     storage.sync_directory(path.parent().unwrap()).await
 }

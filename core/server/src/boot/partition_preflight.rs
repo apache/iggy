@@ -20,7 +20,7 @@ use super::topology::TcpTopology;
 use crate::partition_helpers::{
     GroupPlacement, StorageDates, decode_partition_superblock, history_record_pending, keeps_chain,
     partition_initialization_path, partition_retirement_fence, prepare_history_missing,
-    validate_recorded_group,
+    read_anchors, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -40,15 +40,19 @@ use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
     builtin_state_machines, inspect_offsets, inspect_retry_checkpoint, install_backup_path,
-    prepared_data_end, unowned_commands, verify_remote_segments,
+    prepared_data_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
 };
-use partitions::segment_chain::CHAIN_FILE;
+use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
 use partitions::{
     CREATED_REVISION_FILE, PartitionPathLayout, PartitionPersistence, PartitionsConfig,
     SegmentFiles, SegmentInspection, inspect_segments, install_backup, object_prefix,
     read_revision_record,
+};
+use partitions::{
+    ChainLoss, LocalFront, RebuildInput, StoreViewRequest, chain_loss, read_store_view,
+    rebuild_front,
 };
 use partitions::{PartitionRecoveryError, SegmentInspectionError};
 use server_common::PartitionRuntimeOptions;
@@ -70,8 +74,6 @@ pub(super) struct PartitionsReport {
     fenced: Vec<IggyNamespace>,
     unmaterialized: Vec<IggyNamespace>,
     totals: CopyFigures,
-    /// Remote segments whose store this preflight cannot read without a cloud call.
-    unverified_remote: u64,
 }
 
 /// What one copy adds to the totals.
@@ -123,10 +125,8 @@ impl LocatedCopy {
         let directory = self.wal_directory.parent().ok_or_else(|| {
             RefusalReason::Layout(io::Error::other("missing partition directory"))
         })?;
-        for (verified, bytes) in &segments.verified_prefixes {
-            let name = verified
-                .file_name()
-                .ok_or_else(|| RefusalReason::Layout(io::Error::other("missing log name")))?;
+        for (verified, bytes, start_offset) in &segments.verified_prefixes {
+            let name = format!("{start_offset:020}.log");
             if !self
                 .storage
                 .preserves_prefix(&directory.join(name), verified, *bytes)
@@ -149,7 +149,8 @@ impl LocatedCopy {
 /// What the prepare WAL of a copy recovered.
 struct WalFacts {
     head: u64,
-    checkpoint_op: u64,
+    proven_commit: u64,
+    tiered_floor: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
 }
@@ -286,7 +287,7 @@ impl Preflight<'_> {
             && history_record_pending(self.config, copy.namespace, copy.metadata.created_revision)
                 .await
                 .map_err(|source| RefusalReason::HistoryRecord(Box::new(source)))?;
-        let located = match self.locate(copy, initialized).await? {
+        let located = match self.locate(copy, initialized, placement).await? {
             Located::Settled(Verdict::Unmaterialized) if pending => {
                 return Err(RefusalReason::HistoryPending);
             }
@@ -312,8 +313,6 @@ impl Preflight<'_> {
                 return Err(RefusalReason::MissingChain);
             }
         }
-        let requires_frontier = located.history_required
-            || placement.requires_singleton_frontier(self.topology.self_replica_id, !initialized);
         let missing = materialization_is_missing(
             &located.effective.to_string_lossy(),
             copy.metadata.created_revision,
@@ -325,13 +324,13 @@ impl Preflight<'_> {
                 copy,
                 &located,
                 machines,
-                requires_frontier,
+                placement.replica_count(),
                 state.as_ref(),
                 missing,
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal)
+            .inspect_files(copy, &located, state.as_ref(), &wal, initialized)
             .await?;
         if pending {
             return Err(RefusalReason::HistoryPending);
@@ -377,9 +376,15 @@ impl Preflight<'_> {
 
     /// The directory of the copy as boot finds it, after an interrupted install
     /// rolls back in memory, or what boot does without one.
-    async fn locate(&self, copy: &OwnedCopy, initialized: bool) -> Result<Located, RefusalReason> {
+    async fn locate(
+        &self,
+        copy: &OwnedCopy,
+        initialized: bool,
+        placement: &GroupPlacement,
+    ) -> Result<Located, RefusalReason> {
         let created_revision = copy.metadata.created_revision;
         let history_required = initialized
+            || placement.requires_singleton_frontier(self.topology.self_replica_id, !initialized)
             || self.dates.missing_copy_needs_recovery(
                 copy.metadata.created_op,
                 copy.metadata.created_at.as_micros(),
@@ -462,7 +467,7 @@ impl Preflight<'_> {
         copy: &OwnedCopy,
         located: &LocatedCopy,
         machines: &mut StateMachines,
-        requires_frontier: bool,
+        replicas: u8,
         recovered: Option<&VsrState>,
         missing: bool,
     ) -> Result<WalFacts, RefusalReason> {
@@ -487,7 +492,7 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::PrepareWal)?;
-        if requires_frontier && !persistence.recovered_frontier() {
+        if located.history_required && !persistence.recovered_frontier() {
             return Err(RefusalReason::MissingFrontier);
         }
         if let Some(log_view) = persistence.certified_log_view()
@@ -540,9 +545,11 @@ impl Preflight<'_> {
             copy.linked,
         )
         .map_err(RefusalReason::Replay)?;
+        let proven_commit = persistence.replay_commit(&prepares, replicas);
         Ok(WalFacts {
             head: persistence.head(),
-            checkpoint_op,
+            proven_commit: proven_commit.max(recovered.map_or(0, |state| state.commit_max)),
+            tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
         })
@@ -556,6 +563,7 @@ impl Preflight<'_> {
         located: &LocatedCopy,
         state: Option<&VsrState>,
         wal: &WalFacts,
+        initialized: bool,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
             namespace, runtime, ..
@@ -569,13 +577,14 @@ impl Preflight<'_> {
         } else {
             SegmentFiles::Logs
         };
-        let segments = inspect_segments(
+        let mut segments = inspect_segments(
             &partitions_config,
             *namespace,
             &located.effective.to_string_lossy(),
             runtime.durability.is_persisted(),
             wal.segment_checkpoint,
             files,
+            &located.storage,
         )
         .await
         .map_err(RefusalReason::Segments)?;
@@ -614,9 +623,12 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
-        let proven_commit = state
-            .map_or(0, |state| state.commit_max)
-            .max(wal.checkpoint_op);
+        let rebuild = if initialized && segments.missing_chain {
+            self.check_missing_chain(copy, located, wal, &mut segments)
+                .await?
+        } else {
+            None
+        };
         let figures = CopyFigures {
             local_segments: segments.local_segments,
             batches: segments.batches,
@@ -627,7 +639,7 @@ impl Preflight<'_> {
                 .verify_remote(*namespace, copy.metadata.created_revision, &segments)
                 .await?,
             remote_segments: segments.remote_segments.len() as u64,
-            ops_above_commit: wal.head.saturating_sub(proven_commit),
+            ops_above_commit: wal.head.saturating_sub(wal.proven_commit),
         };
         let changes: Vec<String> = located
             .storage
@@ -635,6 +647,7 @@ impl Preflight<'_> {
             .iter()
             .map(ToString::to_string)
             .chain(segments.repairs.iter().map(ToString::to_string))
+            .chain(rebuild)
             .chain(clamps)
             .collect();
         Ok(if changes.is_empty() {
@@ -682,6 +695,77 @@ impl Preflight<'_> {
         )
         .map_err(|error| RefusalReason::Superblock(Box::new(error)))?;
         Ok(state)
+    }
+
+    async fn check_missing_chain(
+        &self,
+        copy: &OwnedCopy,
+        located: &LocatedCopy,
+        wal: &WalFacts,
+        segments: &mut SegmentInspection,
+    ) -> Result<Option<String>, RefusalReason> {
+        let local = LocalFront {
+            front: segments.first_start,
+            watermark: copy.metadata.deleted_up_to_offset,
+            floor: wal.tiered_floor,
+            stems_without_log: &segments.stems_without_log,
+        };
+        match chain_loss(&local) {
+            ChainLoss::Fresh => return Ok(None),
+            ChainLoss::Refuse(_) => return Err(RefusalReason::MissingChain),
+            ChainLoss::Rebuild => {}
+        }
+        let Some((store, layout)) = &self.store else {
+            return Err(RefusalReason::ChainRebuild(
+                "the required remote objects were not inspected".into(),
+            ));
+        };
+        let front = local.front.ok_or(RefusalReason::MissingChain)?;
+        let created_revision = copy.metadata.created_revision;
+        segments
+            .local_sealed
+            .retain(|(_, end)| wal.tiered_floor.is_some_and(|floor| *end <= floor));
+        let request = StoreViewRequest {
+            prefix: object_prefix(copy.namespace, created_revision),
+            from: local.first_kept(),
+            front,
+            local_sealed: segments
+                .local_sealed
+                .iter()
+                .map(|(start, _)| *start)
+                .collect(),
+        };
+        let view = read_store_view(store, layout, request)
+            .await
+            .map_err(|error| RefusalReason::ChainRebuild(error.to_string()))?;
+        let anchors = read_anchors(
+            &located.effective.to_string_lossy(),
+            &segments.stems_without_log,
+            front,
+        )
+        .await
+        .map_err(|error| RefusalReason::ChainRebuild(error.to_string()))?;
+        let rebuilt = rebuild_front(
+            &view,
+            &RebuildInput {
+                local,
+                created_revision,
+                anchors: &anchors,
+                local_sealed: &segments.local_sealed,
+                checkpoint_start: wal.segment_checkpoint.map(|position| position.start_offset),
+                front_gap_start: segments.first_gap_start,
+            },
+        )
+        .map_err(|error| RefusalReason::ChainRebuild(format!("{error:?}")))?;
+        for record in rebuilt.records {
+            if let ChainRecord::Remote(segment) = record {
+                segments.remote_segments.push(segment);
+            }
+        }
+        Ok(Some(format!(
+            "rebuild remote.chain with {} remote segments",
+            rebuilt.remote_segments
+        )))
     }
 
     /// How many remote segments the filesystem store holds as their records
@@ -745,7 +829,6 @@ impl PartitionsReport {
         totals.remote_verified += figures.remote_verified;
         totals.remote_segments += figures.remote_segments;
         totals.ops_above_commit += figures.ops_above_commit;
-        self.unverified_remote += figures.remote_segments - figures.remote_verified;
     }
 }
 
@@ -830,7 +913,7 @@ impl fmt::Display for PartitionsReport {
             totals.external_positions,
             totals.ops_above_commit,
             totals.remote_verified,
-            self.unverified_remote,
+            totals.remote_segments - totals.remote_verified,
         )
     }
 }
@@ -850,7 +933,7 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
                         owned.push(OwnedCopy {
                             namespace: IggyNamespace::new(stream.id, topic_id, partition.id),
                             metadata: partition.clone(),
-                            runtime: inner.partition_runtime(topic),
+                            runtime: inner.partition_runtime(topic, partition),
                             linked: topic.shadow.is_some_and(|shadow| shadow.is_linked()),
                             movement: partition
                                 .transition
@@ -985,6 +1068,14 @@ mod tests {
             preflight.inspect_copy(&copy, &mut machines).await,
             Ok(Verdict::Unmaterialized)
         ));
+        copy.metadata.configuration_epoch = 1;
+        copy.metadata.incarnations = vec![StorageIncarnation::from(1u128)];
+        assert!(matches!(
+            preflight.inspect_copy(&copy, &mut machines).await,
+            Err(RefusalReason::MissingCopy)
+        ));
+        copy.metadata.configuration_epoch = 0;
+        copy.metadata.incarnations.clear();
         copy.metadata.members = None;
         assert!(matches!(
             preflight.inspect_copy(&copy, &mut machines).await,

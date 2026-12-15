@@ -408,7 +408,7 @@ fn collect_owned_partitions(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: inner.partition_runtime(topic),
+                            runtime: inner.partition_runtime(topic, partition),
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption

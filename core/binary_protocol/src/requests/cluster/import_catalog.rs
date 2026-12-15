@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, bounded_capacity, read_u8, read_u32_le, read_u64_le};
+use crate::codec::{
+    WireDecode, WireEncode, bounded_capacity, read_bytes, read_u8, read_u32_le, read_u64_le,
+};
 use crate::primitives::identifier::WireName;
 use crate::primitives::options::{WireOptions, decode_options_prefixed};
 use crate::primitives::partition_assignment::{
@@ -26,6 +28,8 @@ use crate::requests::topics::CreateTopicRequest;
 use crate::requests::users::CreateUserRequest;
 use bytes::{BufMut, BytesMut};
 
+/// The most vacant slots an imported stream or user may leave below its id.
+pub const MAX_IMPORT_SLOT_GAP: usize = 65_536;
 /// The most consumer groups one step installs.
 pub const MAX_IMPORTED_CONSUMER_GROUPS: usize = 4096;
 /// The most users one step installs.
@@ -305,12 +309,12 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
     let topic_id = read_u32_le(buf, start)?;
     let created_at_us = read_u64_le(buf, start + 4)?;
     let body_size = read_u32_le(buf, start + 12)? as usize;
-    let body = slice(buf, start + 16, body_size)?;
+    let body = read_bytes(buf, start + 16, body_size)?;
     let request_size = read_u32_le(body, 0)? as usize;
-    let (request, consumed) = CreateTopicRequest::decode(slice(body, 4, request_size)?)?;
-    if consumed != request_size {
+    let request = CreateTopicRequest::decode_from(read_bytes(body, 4, request_size)?)?;
+    if request.stream_id.as_u32().is_none() {
         return Err(WireError::Validation(
-            "trailing imported topic request bytes".into(),
+            "imported topic requires a numeric stream id".into(),
         ));
     }
     let (derived_options, derived_size) = decode_options_prefixed(body, 4 + request_size)?;
@@ -350,17 +354,6 @@ fn decode_topic(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
         }),
         16 + body_size,
     ))
-}
-
-fn slice(buf: &[u8], start: usize, size: usize) -> Result<&[u8], WireError> {
-    start
-        .checked_add(size)
-        .and_then(|end| buf.get(start..end))
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset: start,
-            need: size,
-            have: buf.len().saturating_sub(start),
-        })
 }
 
 fn decode_consumer_groups(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), WireError> {
@@ -436,10 +429,7 @@ fn decode_users(buf: &[u8], start: usize) -> Result<(WireImportStep, usize), Wir
             ));
         }
         let size = read_u32_le(buf, offset + 4)? as usize;
-        let (user, consumed) = CreateUserRequest::decode(slice(buf, offset + 8, size)?)?;
-        if consumed != size {
-            return Err(WireError::Validation("trailing imported user bytes".into()));
-        }
+        let user = CreateUserRequest::decode_from(read_bytes(buf, offset + 8, size)?)?;
         offset += 8 + size;
         users.push(WireImportUser { user_id, user });
     }
@@ -512,6 +502,18 @@ mod tests {
             WireImportCatalog::decode_from(&bytes),
             Err(WireError::UnknownDiscriminant { value: 9, .. })
         ));
+    }
+
+    #[test]
+    fn given_an_imported_topic_when_the_stream_is_named_should_refuse_it() {
+        let mut topic = topic(Vec::new());
+        topic.request.stream_id = WireIdentifier::named("source").unwrap();
+        let request = WireImportCatalog {
+            operation_id: 1,
+            generation: 1,
+            step: WireImportStep::Topic(topic),
+        };
+        assert!(WireImportCatalog::decode_from(&request.to_bytes()).is_err());
     }
 
     #[test]

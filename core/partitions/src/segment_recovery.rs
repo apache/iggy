@@ -44,6 +44,8 @@ use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
+use journal::durable_storage::DurableStorage;
+use journal::read_only_storage::ReadOnlyStorage;
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::truncate_file;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
@@ -980,77 +982,23 @@ async fn load_segments(
         topic_id,
         partition_id,
     };
-    // Read before the sweep, which must keep the `.index` and `.anchor` of
-    // every segment whose `.log` left the disk.
-    let mut chain = read_partition_chain(identity).await?;
-    let remote = chain.as_ref().map_or_default(remote_segments);
-    let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
-    // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
-    // orphan `.index` files, never a `.log`, so the log stems it already
-    // collects ARE the post-sweep start-offset set. Note the error policy is
-    // the collect side's (NotFound => empty, anything else => refuse boot); the
-    // sweep's silent return would swallow an EACCES that must not be ignored.
-    let SweptDirectory {
-        mut start_offsets,
-        stems_without_log,
-        ..
-    } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems, true)
-        .await?;
-    start_offsets.sort_unstable();
-    let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
-    if let Some(checkpoint) = checkpoint {
-        start_offsets.retain(|offset| {
-            *offset < checkpoint.next_offset || *offset == checkpoint.start_offset
-        });
-    }
-
-    let max_size = segment_size;
-    let mut scratch = ScanScratch::default();
     let load = SegmentLoad {
         identity,
         checkpoint,
         either_shape,
         durable_segments,
-        max_size,
-        stage_index: true,
+        max_size: segment_size,
+        overlay: None,
     };
-
-    // Pass A: derive every segment's bounds without touching an existing
-    // byte (the only write is each rebuilt index staged to a fresh
-    // `.staging` scratch file). Nothing moves until the WHOLE chain is
-    // accepted, so a refusal raised by a later segment (or by the chain
-    // guard) leaves the earlier segments' files byte-identical for the
-    // caller's quarantine to keep.
-    let mut planned = Vec::with_capacity(tiered.len() + start_offsets.len());
-    for record in &tiered {
-        planned.push(PlannedSegment::tiered(config, namespace, record, max_size));
-    }
-    for start_offset in start_offsets {
-        let previous_end = planned.last().map(|previous| previous.segment.end_offset);
-        planned.push(plan_local_segment(&load, start_offset, previous_end, &mut scratch).await?);
-    }
-
+    let SegmentPlan {
+        mut chain,
+        mut planned,
+        stems_without_log,
+        ..
+    } = plan_segments(config, namespace, files, &load).await?;
     if let Some(last) = planned.last_mut() {
         last.segment.sealed = false;
     }
-
-    // Local on purpose: metadata at boot can trail the last truncation this
-    // replica enforced, so comparing with it would refuse healthy replicas.
-    if let (Some(trim_point), Some(first)) =
-        (chain.as_ref().and_then(Chain::trim_point), planned.first())
-        && first.segment.start_offset > trim_point.saturating_add(1)
-    {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
-                first_start: first.segment.start_offset,
-                trim_point,
-            }),
-        );
-    }
-
-    // Pass B: the chain guard reads the planned bounds and, for a gap, the
-    // anchor beside it, so it can refuse BEFORE anything is truncated.
-    ensure_contiguous_chain(identity, &planned).await?;
 
     // Pass C: the chain is accepted; make disk match the bounds and open
     // storage over them.
@@ -1079,6 +1027,101 @@ async fn load_segments(
     })
 }
 
+struct SegmentPlan {
+    chain: Option<Chain>,
+    planned: Vec<PlannedSegment>,
+    stems_without_log: Vec<u64>,
+    swept: Vec<PathBuf>,
+    tiered: Vec<SegmentRecord>,
+    scratch: ScanScratch,
+}
+
+async fn plan_segments(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    files: SegmentFiles,
+    load: &SegmentLoad<'_>,
+) -> Result<SegmentPlan, PartitionRecoveryError> {
+    let identity = load.identity;
+    let checkpoint = load.checkpoint;
+    // Read before the sweep, which must keep the `.index` and `.anchor` of
+    // every segment whose `.log` left the disk.
+    let chain = read_partition_chain(identity).await?;
+    let remote = chain.as_ref().map_or_default(remote_segments);
+    let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
+    // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
+    // orphan `.index` files, never a `.log`, so the log stems it already
+    // collects ARE the post-sweep start-offset set. Note the error policy is
+    // the collect side's (NotFound => empty, anything else => refuse boot); the
+    // sweep's silent return would swallow an EACCES that must not be ignored.
+    let SweptDirectory {
+        mut start_offsets,
+        stems_without_log,
+        swept,
+    } = sweep_scratch_files_and_collect_offsets(
+        identity.partition_path,
+        &remote,
+        keep_front_stems,
+        load.overlay,
+    )
+    .await?;
+    start_offsets.sort_unstable();
+    let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
+    if let Some(checkpoint) = checkpoint {
+        start_offsets.retain(|offset| {
+            *offset < checkpoint.next_offset || *offset == checkpoint.start_offset
+        });
+    }
+
+    let mut scratch = ScanScratch::default();
+    // Pass A: derive every segment's bounds without touching an existing
+    // byte (the only write is each rebuilt index staged to a fresh
+    // `.staging` scratch file). Nothing moves until the WHOLE chain is
+    // accepted, so a refusal raised by a later segment (or by the chain
+    // guard) leaves the earlier segments' files byte-identical for the
+    // caller's quarantine to keep.
+    let mut planned = Vec::with_capacity(tiered.len() + start_offsets.len());
+    for record in &tiered {
+        planned.push(PlannedSegment::tiered(
+            config,
+            namespace,
+            record,
+            load.max_size,
+        ));
+    }
+    for start_offset in start_offsets {
+        let previous_end = planned.last().map(|previous| previous.segment.end_offset);
+        planned.push(plan_local_segment(load, start_offset, previous_end, &mut scratch).await?);
+    }
+
+    // Local on purpose: metadata at boot can trail the last truncation this
+    // replica enforced, so comparing with it would refuse healthy replicas.
+    if let (Some(trim_point), Some(first)) =
+        (chain.as_ref().and_then(Chain::trim_point), planned.first())
+        && first.segment.start_offset > trim_point.saturating_add(1)
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
+                first_start: first.segment.start_offset,
+                trim_point,
+            }),
+        );
+    }
+
+    // Pass B: the chain guard reads the planned bounds and, for a gap, the
+    // anchor beside it, so it can refuse BEFORE anything is truncated.
+    ensure_contiguous_chain(identity, &planned).await?;
+
+    Ok(SegmentPlan {
+        chain,
+        planned,
+        stems_without_log,
+        swept,
+        tiered,
+        scratch,
+    })
+}
+
 /// What pass A reads every local segment of one partition load with.
 #[derive(Clone, Copy)]
 struct SegmentLoad<'load> {
@@ -1087,8 +1130,8 @@ struct SegmentLoad<'load> {
     either_shape: bool,
     durable_segments: bool,
     max_size: IggyByteSize,
-    /// Off for the read-only inspection, which only names the staging file.
-    stage_index: bool,
+    /// The logical directory after replay. Only boot may stage an index.
+    overlay: Option<(&'load ReadOnlyStorage, &'load Path)>,
 }
 
 /// Pass A for one local segment: derive its bounds without touching an
@@ -1107,7 +1150,18 @@ async fn plan_local_segment(
         durable_segments,
         ..
     } = *load;
-    let messages_path = format!("{}/{start_offset:0>20}.log", identity.partition_path);
+    let mut messages_path = format!("{}/{start_offset:0>20}.log", identity.partition_path);
+    if let Some((storage, directory)) = load.overlay
+        && !Path::new(&messages_path)
+            .try_exists()
+            .map_err(|_| IggyError::CannotReadFile)?
+    {
+        messages_path = storage
+            .backing_path(&directory.join(format!("{start_offset:0>20}.log")))
+            .map_err(|_| IggyError::CannotReadFile)?
+            .to_string_lossy()
+            .into_owned();
+    }
     let index_path = format!("{}/{start_offset:0>20}.index", identity.partition_path);
 
     let raw_messages_size = file_len(&messages_path).await?;
@@ -1276,7 +1330,9 @@ async fn plan_walked_segment(
     // Staged now so pass C can install it with one atomic rename, and so
     // a long chain never holds more than one rebuilt index in memory.
     let rebuilt_index_staging = match bounds.rebuilt_index {
-        Some(entries) if load.stage_index => Some(stage_rebuilt_index(&index_path, entries).await?),
+        Some(entries) if load.overlay.is_none() => {
+            Some(stage_rebuilt_index(&index_path, entries).await?)
+        }
         Some(_) => Some(format!("{index_path}{STAGING_SUFFIX}")),
         None => None,
     };
@@ -2000,27 +2056,34 @@ async fn sweep_scratch_files_and_collect_offsets(
     partition_path: &str,
     remote: &BTreeMap<u64, SegmentRecord>,
     keep_front_stems: bool,
-    sweep: bool,
+    overlay: Option<(&ReadOnlyStorage, &Path)>,
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
-    let entries = match segment_dir_entries(partition_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("listing directory {partition_path}"))
-    {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SweptDirectory::default());
-        }
-        Err(source) => {
-            error!(
-                partition_path,
-                error = %source,
-                "failed to list partition directory during recovery"
-            );
-            return Err(IggyError::CannotReadPartitions.into());
-        }
+    let listed = match overlay {
+        Some((storage, directory)) => storage.entries(directory).await.map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| Path::new(partition_path).join(entry.name))
+                .collect()
+        }),
+        None => segment_dir_entries(partition_path).await,
     };
+    let entries =
+        match listed.note_descriptor_exhaustion(|| format!("listing directory {partition_path}")) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SweptDirectory::default());
+            }
+            Err(source) => {
+                error!(
+                    partition_path,
+                    error = %source,
+                    "failed to list partition directory during recovery"
+                );
+                return Err(IggyError::CannotReadPartitions.into());
+            }
+        };
     let mut swept = Vec::new();
     let mut orphan_candidates = Vec::new();
     let mut log_stems = std::collections::HashSet::new();
@@ -2069,7 +2132,7 @@ async fn sweep_scratch_files_and_collect_offsets(
         }
         !remote.contains_key(&start_offset)
     }));
-    for path in swept.iter().filter(|_| sweep) {
+    for path in swept.iter().filter(|_| overlay.is_none()) {
         if let Err(error) = fs::remove_file(path).await {
             warn!(
                 partition_path,

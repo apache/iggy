@@ -663,6 +663,9 @@ impl MigrationAttestation {
         node: ClusterNodeId,
         request: &AttestMigration,
     ) -> Result<Self, IggyError> {
+        if self.decision_op == 0 || !self.disk.is_bound() {
+            return Err(IggyError::ClusterAttestationMismatch);
+        }
         if self.node_id != node {
             tracing::warn!(
                 requested_node = u8::from(node),

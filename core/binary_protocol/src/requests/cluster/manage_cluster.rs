@@ -16,7 +16,9 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_array, read_u8, read_u32_le, read_u64_le, read_u128_le,
+};
 use crate::primitives::cluster::{
     ANY_NODE_SLOT, CLUSTER_NODE_SLOTS, JOIN_GRANT_VERIFIER_SIZE, WireClusterActionKind,
     WireNodeEndpoint, check_node_id, optional_wire_name_size, put_optional_name,
@@ -340,18 +342,7 @@ impl WireMigrationDecision {
 /// # Errors
 /// `UnexpectedEof` when fewer than 32 bytes follow `offset`.
 pub fn read_digest(buf: &[u8], offset: usize) -> Result<[u8; MIGRATION_DIGEST_SIZE], WireError> {
-    read_fixed(buf, offset)
-}
-
-fn read_fixed<const SIZE: usize>(buf: &[u8], offset: usize) -> Result<[u8; SIZE], WireError> {
-    buf.get(offset..)
-        .and_then(|bytes| bytes.get(..SIZE))
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| WireError::UnexpectedEof {
-            offset,
-            need: SIZE,
-            have: buf.len().saturating_sub(offset),
-        })
+    read_array(buf, offset)
 }
 
 /// `[node_count:1][nodes:node_count]`, 1 to [`CLUSTER_NODE_SLOTS`] node ids.
@@ -598,12 +589,12 @@ impl WireEncode for ManageClusterRequest {
     }
 }
 
-impl WireDecode for ManageClusterRequest {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The wire discriminants are enumerated together to preserve the existing encodings"
-    )]
-    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+impl ManageClusterRequest {
+    /// Read the fixed part before allocating any action-specific data.
+    ///
+    /// # Errors
+    /// Returns an error on a short header or unknown action.
+    pub fn decode_header(buf: &[u8]) -> Result<(u128, u64, WireClusterActionKind), WireError> {
         let request_id = read_u128_le(buf, 0)?;
         let expected_revision = read_u64_le(buf, 16)?;
         let code = read_u8(buf, 24)?;
@@ -613,6 +604,17 @@ impl WireDecode for ManageClusterRequest {
                 value: code,
                 offset: 24,
             })?;
+        Ok((request_id, expected_revision, kind))
+    }
+}
+
+impl WireDecode for ManageClusterRequest {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The wire discriminants are enumerated together to preserve the existing encodings"
+    )]
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (request_id, expected_revision, kind) = Self::decode_header(buf)?;
         let (action, action_size) = match kind {
             WireClusterActionKind::AdmitNode => {
                 let (admit, size) = WireAdmitNode::decode(buf, HEAD_SIZE)?;
@@ -715,7 +717,7 @@ impl WireDecode for ManageClusterRequest {
                 WireClusterAction::OpenImport {
                     operation_id: read_u64_le(buf, HEAD_SIZE)?,
                     evidence: read_digest(buf, HEAD_SIZE + 8)?,
-                    signature: read_fixed(buf, HEAD_SIZE + 8 + MIGRATION_DIGEST_SIZE)?,
+                    signature: read_array(buf, HEAD_SIZE + 8 + MIGRATION_DIGEST_SIZE)?,
                 },
                 8 + MIGRATION_DIGEST_SIZE + 64,
             ),

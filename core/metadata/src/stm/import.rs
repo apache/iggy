@@ -26,7 +26,10 @@ use crate::stm::migration::{
 };
 use crate::stm::partitions_per_prepare;
 use crate::stm::result::{ApplyReply, ManageClusterResult};
-use crate::stm::stream::{FixedTopic, Stream, StreamsInner, Topic, admits_slab_key, create_topic};
+use crate::stm::stream::{
+    FixedTopic, Partition, Stream, StreamsInner, Topic, admits_slab_key, committed_topic_options,
+    create_topic,
+};
 use ahash::AHashMap;
 use bytes::Bytes;
 use iggy_binary_protocol::WireDecode;
@@ -42,16 +45,16 @@ use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CO
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
 use iggy_common::wire_conversions::resource_options_from_wire;
 use iggy_common::{
-    Durability, HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions, stream_wrap_set,
+    Durability, HeaderKey, IggyError, IggyTimestamp, OptionKey, TopicCreateOptions,
+    fix_options_by_mode, stream_wrap_set,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::{IggyNamespace, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// The most unoccupied stream slots an imported stream may leave below its
-/// id. Every passed slot costs an entry in the slab's free set.
-pub const MAX_IMPORT_SLOT_GAP: usize = 65_536;
+pub use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORT_SLOT_GAP;
 
 /// The replication factor of every partition the first transfer profile
 /// imports.
@@ -118,23 +121,26 @@ enum Installed {
 }
 
 impl StreamsInner {
-    /// The runtime options a partition of `topic` is built with: the topic's
-    /// own, and whether a migration import feeds it.
-    ///
-    /// A topic takes imports when an import retained in the history created
-    /// it, before that import opened. Both ops are fixed once the topic
-    /// exists, so a replica that builds the partition before it applies the
-    /// open and one that builds it after decide the same.
+    /// Only partitions created during the import may contain imported batches.
     #[must_use]
-    pub fn partition_runtime(&self, topic: &Topic) -> PartitionRuntimeOptions {
+    pub fn partition_runtime(
+        &self,
+        topic: &Topic,
+        partition: &Partition,
+    ) -> PartitionRuntimeOptions {
         PartitionRuntimeOptions {
-            migration_import: self
-                .cluster
-                .migration
-                .operations()
-                .any(|operation| created_during_import(operation, topic.created_op)),
+            migration_import: self.imported_partition(partition),
             topic: topic.resolved.runtime,
         }
+    }
+
+    /// Whether an import created this partition incarnation.
+    #[must_use]
+    pub fn imported_partition(&self, partition: &Partition) -> bool {
+        self.cluster
+            .migration
+            .operations()
+            .any(|operation| created_during_import(operation, partition.created_op))
     }
 
     /// Why a partition read of the migration `operation_id` at `generation`
@@ -180,36 +186,48 @@ impl ClusterState {
         let mut groups = BTreeMap::new();
         for (_, stream) in &streams.items {
             for (_, topic) in &stream.topics {
-                for partition in &topic.partitions {
-                    let members = partition
-                        .members
-                        .as_ref()
-                        .map_or(static_members.as_slice(), |members| members.nodes());
-                    if members.len() != MIGRATION_REPLICATION_FACTOR {
-                        return Err(MigrationError::ReplicationFactor);
-                    }
-                    let participants = self
-                        .activation_bindings(members, &partition.incarnations, roster)
-                        .map_err(MigrationError::from)?;
-                    let key = ActivationGroupKey {
-                        namespace: IggyNamespace::new(stream.id, topic.id, partition.id).inner(),
-                        incarnation: partition.created_revision,
-                        configuration_epoch: partition.configuration_epoch,
-                    };
-                    let group = FrozenGroup {
-                        participants,
-                        seal: None,
-                        sealed_slots: 0,
-                        producer_slots: 0,
-                        unsealed_op: None,
-                    };
-                    if groups.insert(key, group).is_some() {
-                        return Err(MigrationError::InvalidRequest);
-                    }
-                }
+                self.freeze_topic(stream.id, topic, &static_members, roster, &mut groups)?;
             }
         }
         Ok(groups)
+    }
+
+    pub(crate) fn freeze_topic(
+        &self,
+        stream_id: usize,
+        topic: &Topic,
+        static_members: &[u8],
+        roster: u32,
+        groups: &mut BTreeMap<ActivationGroupKey, FrozenGroup>,
+    ) -> Result<(), MigrationError> {
+        for partition in &topic.partitions {
+            let members = partition
+                .members
+                .as_ref()
+                .map_or(static_members, |members| members.nodes());
+            if members.len() != MIGRATION_REPLICATION_FACTOR {
+                return Err(MigrationError::ReplicationFactor);
+            }
+            let participants = self
+                .activation_bindings(members, &partition.incarnations, roster)
+                .map_err(MigrationError::from)?;
+            let key = ActivationGroupKey {
+                namespace: IggyNamespace::new(stream_id, topic.id, partition.id).inner(),
+                incarnation: partition.created_revision,
+                configuration_epoch: partition.configuration_epoch,
+            };
+            let group = FrozenGroup {
+                participants,
+                seal: None,
+                sealed_slots: 0,
+                producer_slots: 0,
+                unsealed_op: None,
+            };
+            if groups.insert(key, group).is_some() {
+                return Err(MigrationError::InvalidRequest);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -411,8 +429,13 @@ fn install_stream(
 ) -> Result<Installed, ImportRefusal> {
     let stream_id = step.stream_id as usize;
     let name: Arc<str> = Arc::from(step.name.as_str());
+    let options =
+        resource_options_from_wire(&step.options, true).map_err(|_| ImportRefusal::Malformed)?;
     if let Some(existing) = state.items.get(stream_id) {
-        return if existing.name == name && existing.created_at.as_micros() == step.created_at_us {
+        return if existing.name == name
+            && existing.created_at.as_micros() == step.created_at_us
+            && existing.options == options
+        {
             Ok(Installed::Already)
         } else {
             Err(ImportRefusal::Occupied)
@@ -430,8 +453,6 @@ fn install_stream(
     if state.index.contains_key(&name) {
         return Err(ImportRefusal::DuplicateName);
     }
-    let options =
-        resource_options_from_wire(&step.options, true).map_err(|_| ImportRefusal::Malformed)?;
     if options.contains_key(&HeaderKey::from(OptionKey::EncryptionKey))
         || !matches!(stream_wrap_set(&options), Ok(None))
     {
@@ -486,10 +507,22 @@ fn install_topic(
         .items
         .get(stream_id)
         .ok_or(ImportRefusal::MissingParent)?;
+    let create = CreateTopicWithAssignmentsRequest {
+        request: step.request.clone(),
+        derived_options: step.derived_options.clone(),
+        partitions: step.partitions.clone(),
+        initial_segments_count: 0,
+    };
     if let Some(existing) = stream.topics.get(topic_id) {
+        let ControlFlow::Continue(mut options) = committed_topic_options(state, stream_id, &create)
+        else {
+            return Err(ImportRefusal::Malformed);
+        };
+        let _resolved = fix_options_by_mode(&mut options, None);
         return if &*existing.name == name
             && existing.created_at.as_micros() == step.created_at_us
             && existing.partitions.len() == step.request.partitions_count as usize
+            && existing.options == options
         {
             Ok(Installed::Already)
         } else {
@@ -506,12 +539,6 @@ fn install_topic(
     if step.partitions.len() != step.request.partitions_count as usize {
         return Err(ImportRefusal::Malformed);
     }
-    let create = CreateTopicWithAssignmentsRequest {
-        request: step.request.clone(),
-        derived_options: step.derived_options.clone(),
-        partitions: step.partitions.clone(),
-        initial_segments_count: 0,
-    };
     if let Some(feature) = unsupported_topic_feature(&create) {
         return Err(ImportRefusal::Unsupported(feature));
     }

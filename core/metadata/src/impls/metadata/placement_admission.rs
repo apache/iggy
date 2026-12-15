@@ -392,7 +392,6 @@ where
                 primaries,
                 metadata_primary: Some(consensus.primary_node(consensus.view())),
                 revisions: (inner.revision, inner.cluster.revision),
-                reports_current: report_cutoff.is_some(),
                 report_cutoff,
             })
         })

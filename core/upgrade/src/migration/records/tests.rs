@@ -700,3 +700,19 @@ fn given_an_unrepresentable_partition_when_signing_a_fence_should_refuse_the_key
         Err(RecordError::UnknownPartition { key: invalid })
     );
 }
+
+#[test]
+fn given_a_chunk_above_the_frame_limit_when_constructing_should_refuse_it_before_encoding() {
+    let manifest = manifest();
+    let key = key(1, 2, 0);
+    let previous = genesis(manifest.digest, key);
+    let mut messages = chunk(&manifest, key, 0, previous, 40, 5).messages;
+    let payload = Bytes::from(vec![0; MAX_RECORD_BYTES / messages.len()]);
+    for message in &mut messages {
+        message.payload = payload.clone();
+    }
+    assert!(matches!(
+        MessageChunk::new(manifest.digest, key, 0, previous, messages),
+        Err(RecordError::RecordTooLong { .. })
+    ));
+}

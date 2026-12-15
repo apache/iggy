@@ -686,9 +686,10 @@ impl Transfer {
         }
         self.source.await_export(self.export, ExportPhase::Granted);
         self.assert_authority(false, true);
+        let result = self.source.send(self.namespace);
         assert!(
-            self.source.send(self.namespace).is_err(),
-            "restarted source admitted writes"
+            matches!(result, Err(Violation::Refused { code, .. }) if code == IggyError::ClusterOperationActive.as_code()),
+            "expected the restarted source to refuse a sealed partition write, got {result:?}"
         );
         self.source.sim.replica_crash(0);
         self.source.sim.replica_restart_losing_unsynced_messages(0);
@@ -824,7 +825,12 @@ impl Cluster {
                     .topics
                     .get(namespace.topic_id())
                     .expect("topic");
-                state.partition_runtime(topic)
+                state.partition_runtime(
+                    topic,
+                    state
+                        .committed_partition(namespace)
+                        .expect("imported partition"),
+                )
             });
             assert!(runtime.migration_import);
             shard

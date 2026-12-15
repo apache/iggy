@@ -110,8 +110,8 @@ pub struct Group {
     pub content: Content,
     pub floor: u8,
     pub disposition: Disposition,
-    /// Generation of the import write in flight, zero when none. A restart drops it.
-    pub in_flight: u8,
+    /// The generation and cut admitted for this write. A restart drops it.
+    pub in_flight: Option<(u8, Content)>,
     /// Highest generation whose import receipt is durable.
     pub progress: u8,
 }
@@ -305,7 +305,7 @@ impl Group {
             content,
             floor: 0,
             disposition: Disposition::Undecided,
-            in_flight: 0,
+            in_flight: None,
             progress: 0,
         }
     }

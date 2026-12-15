@@ -301,15 +301,16 @@ where
         message: &Message<PrepareHeader>,
     ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
-        let accepted_origin =
-            if let (Some(start), Some(fence)) = (batch.linked, self.import_fence()) {
-                message.header().op < fence.op
-                    || (message.header().op > fence.op
-                        && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
-                        && batch.header.base_offset == fence.target.next_offset)
-            } else {
-                self.holds_batches_from(batch.linked.is_some())
-            };
+        let accepted_origin = if let Some(start) = batch.linked
+            && let Some(fence) = self.import_fence()
+        {
+            message.header().op < fence.op
+                || (message.header().op > fence.op
+                    && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
+                    && batch.header.base_offset == fence.target.next_offset)
+        } else {
+            self.holds_batches_from(batch.linked.is_some())
+        };
         if !self.holds_batches_of(batch.placement.is_some())
             || self.peer_log.is_some()
             || !accepted_origin

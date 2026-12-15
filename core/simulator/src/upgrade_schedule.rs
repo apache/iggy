@@ -895,8 +895,6 @@ struct Ledger {
     unsynced_from: BTreeMap<IggyNamespace, usize>,
     /// Every acknowledged explicit store per key, in acknowledgment order.
     stores: BTreeMap<OffsetKey, Vec<u64>>,
-    /// The store index each node last showed for a key.
-    observed: BTreeMap<(u8, OffsetKey), usize>,
     /// The last request each partition answered, with its reply body.
     last_request: BTreeMap<IggyNamespace, (Message<RoutedRequestHeader>, Vec<u8>)>,
     /// The next sequence of each partition's producer, and its last batch.
@@ -1742,7 +1740,7 @@ impl Cluster {
     /// Each stored offset is the newest acknowledged store of its key, and a
     /// node never shows an older store than it showed before unless an
     /// explicit store put it there.
-    fn check_offsets(&mut self, node: u8) -> Result<(), Violation> {
+    fn check_offsets(&self, node: u8) -> Result<(), Violation> {
         for namespace in self.namespaces.clone() {
             let Some(held) = self.sim.replicas[usize::from(node)]
                 .partition_shard(namespace)
@@ -1772,25 +1770,13 @@ impl Cluster {
                         observed: *observed,
                     });
                 };
-                let floor = self
-                    .ledger
-                    .observed
-                    .get(&(node, *key))
-                    .copied()
-                    .unwrap_or(0);
-                let newest = history.len() - 1;
-                let Some(index) = (floor..history.len())
-                    .rev()
-                    .find(|index| history[*index] == *observed)
-                    .filter(|index| *index == newest)
-                else {
+                if history.last() != Some(observed) {
                     return Err(Violation::OffsetMovedBackwards {
                         node,
                         key: *key,
                         observed: *observed,
                     });
-                };
-                self.ledger.observed.insert((node, *key), index);
+                }
             }
             if let Some(key) = self
                 .ledger
@@ -2221,13 +2207,23 @@ impl Cluster {
     /// the SDK reconnects to the voter it sends to. Returns whether the
     /// connection is bound.
     fn connect(&mut self, target: u8) -> bool {
-        if self.topology != Topology::Shell || self.connected == Some(target) {
+        if self.topology != Topology::Shell {
+            return true;
+        }
+        for (client, node) in self.sim.take_evictions() {
+            if client == CLIENT {
+                self.disconnect(node);
+            }
+        }
+        if self.connected == Some(target) {
             return true;
         }
         self.sim.submit_handshake(&self.client, target);
         let session = (0..REPLY_STEPS).find_map(|_| {
             self.sim.step().into_iter().find_map(|reply| {
-                (reply.header().client == CLIENT && reply.header().operation == Operation::Register)
+                (reply.header().client == CLIENT
+                    && reply.header().operation == Operation::Register
+                    && reply.header().status == 0)
                     .then(|| self.sim.handshake_session(&reply))
                     .flatten()
             })

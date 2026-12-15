@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::release::{ActivationLevel, LinkRefusal, LinkVerdict, ReleaseIdentity, ReleaseKey};
+use crate::release::{
+    ActivationLevel, LinkRefusal, LinkVerdict, ProtocolRange, ReleaseIdentity, ReleaseKey,
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,6 +126,42 @@ pub struct MigrationStep {
     pub qualification: Qualification,
 }
 
+/// How an installed client registers and selects a protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ClientProtocol {
+    /// A client that always sends this packed protocol version.
+    Fixed(u32),
+    /// A client that registers first and binds at the highest shared protocol.
+    Negotiated {
+        /// Packed version sent on the initial login.
+        registration: u32,
+        /// Oldest packed protocol the client can use.
+        minimum: u32,
+        /// Newest packed protocol the client can use.
+        maximum: u32,
+    },
+}
+
+impl ClientProtocol {
+    fn refused_by(self, target: ProtocolRange) -> Option<u32> {
+        match self {
+            Self::Fixed(version) => (!target.accepts(version)).then_some(version),
+            Self::Negotiated {
+                registration,
+                minimum,
+                maximum,
+            } => {
+                let supported = ProtocolRange { minimum, maximum };
+                if !target.accepts(registration) {
+                    return Some(registration);
+                }
+                supported.intersection(target).is_none().then_some(maximum)
+            }
+        }
+    }
+}
+
 /// The facts about a deployment that decide which routes it can take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentProfile {
@@ -131,8 +169,8 @@ pub struct DeploymentProfile {
     pub replica_auth: bool,
     /// The activated release level of the deployment.
     pub activation_level: ActivationLevel,
-    /// The newest client protocol of each installed client, packed.
-    pub installed_client_protocols: BTreeSet<u32>,
+    /// The registration and supported protocols of each installed client.
+    pub installed_client_protocols: BTreeSet<ClientProtocol>,
     /// The modes the operator accepts for this upgrade.
     pub accepted_modes: BTreeSet<StepMode>,
 }
@@ -227,10 +265,26 @@ pub struct RouteSearch {
 
 /// The directed steps between build lines, separate from the compiled peer table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MatrixFields")]
 pub struct SupportMatrix {
     steps: Vec<MigrationStep>,
     identities: Vec<ReleaseIdentity>,
     listed: BTreeMap<Version, Vec<Version>>,
+}
+
+#[derive(Deserialize)]
+struct MatrixFields {
+    steps: Vec<MigrationStep>,
+    identities: Vec<ReleaseIdentity>,
+    listed: BTreeMap<Version, Vec<Version>>,
+}
+
+impl TryFrom<MatrixFields> for SupportMatrix {
+    type Error = MatrixError;
+
+    fn try_from(fields: MatrixFields) -> Result<Self, Self::Error> {
+        Self::new(fields.steps, fields.identities, fields.listed)
+    }
 }
 
 /// A malformed release or two incompatible descriptions of one matrix entry.
@@ -442,11 +496,9 @@ impl SupportMatrix {
         if let Some(protocol) = deployment
             .installed_client_protocols
             .iter()
-            .find(|protocol| !to.protocol.accepts(**protocol))
+            .find_map(|client| client.refused_by(to.protocol))
         {
-            return Some(RouteRefusal::ClientProtocolRefused {
-                protocol: *protocol,
-            });
+            return Some(RouteRefusal::ClientProtocolRefused { protocol });
         }
         matches!(step.qualification, Qualification::Unqualified)
             .then_some(RouteRefusal::UnqualifiedStep)
