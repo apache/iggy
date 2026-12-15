@@ -336,7 +336,7 @@ impl ProducerCore {
             {
                 // As for a plain send, only a missing partition permits one
                 // fresh selection.
-                Err(IggyError::PartitionNotFound(..)) if !refreshed => {
+                Err(IggyError::PartitionNotFound(..)) if !refreshed && !self.retries_ended() => {
                     refreshed = true;
                     partition_id = self
                         .select_partition(stream, topic, partitioning, true)
@@ -394,14 +394,19 @@ impl ProducerCore {
                 // starts the next epoch at sequence 0. Not after an uncertain
                 // send: it can have landed before the partition dropped the
                 // producer, and the new epoch would write it twice.
-                Err(IggyError::ProducerUnknown) if attempts <= RESENDS && uncertain.is_none() => {
+                Err(IggyError::ProducerUnknown)
+                    if attempts <= RESENDS && uncertain.is_none() && !self.retries_ended() =>
+                {
                     topic_producer.next_epoch(chunk.producer());
                     self.ensure_producer_id(&topic_producer).await?;
                     chunk.renumber(idempotence)?;
                 }
                 // The same producer section makes a resend safe, whether or
-                // not the first send landed.
-                Err(IggyError::OperationUncertain(op)) if attempts <= RESENDS => {
+                // not the first send landed. Without a resend, the operation
+                // stays retained for its recovery.
+                Err(IggyError::OperationUncertain(op))
+                    if attempts <= RESENDS && !self.retries_ended() =>
+                {
                     self.abandon_operation(op).await;
                     uncertain = Some(op);
                 }
@@ -780,7 +785,7 @@ impl ProducerCore {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
-            if self.write_retries_ended.load(Ordering::Acquire) {
+            if self.retries_ended() {
                 return Err(error);
             }
             if let IggyError::OperationUncertain(op) = error {
@@ -802,6 +807,12 @@ impl ProducerCore {
         }
     }
 
+    /// Whether [`ProducerCoreBackend::end_write_retries`] was called, after which a write sends
+    /// nothing again.
+    fn retries_ended(&self) -> bool {
+        self.write_retries_ended.load(Ordering::Acquire)
+    }
+
     /// Replays the uncertain chunk `op` until a replay proves its commit. A commit is the only
     /// outcome a replay of a send proves, so any other answer once retries end leaves it unknown.
     async fn resolve_uncertain(&self, op: u64) -> Result<(), IggyError> {
@@ -818,7 +829,7 @@ impl ProducerCore {
                     return Ok(());
                 }
                 Err(IggyError::OperationUncertain(_) | IggyError::TransientNotAccepted)
-                    if !self.write_retries_ended.load(Ordering::Acquire) => {}
+                    if !self.retries_ended() => {}
                 Err(_) => return Err(IggyError::OperationUncertain(op)),
             }
             sleep(write_retry_pause(retry)).await;
@@ -2849,274 +2860,5 @@ mod tests {
         }
     }
 
-    fn partitioned_producer(
-        client: IggyRwLock<ClientWrapper>,
-        partitioner: Arc<CountingPartitioner>,
-    ) -> IggyProducerBuilder {
-        IggyProducerBuilder::new(
-            client,
-            Identifier::numeric(1).unwrap(),
-            "stream".to_owned(),
-            Identifier::numeric(1).unwrap(),
-            "topic".to_owned(),
-            None,
-            None,
-        )
-        .partitioner(partitioner)
-    }
-
-    /// Picks partition 1 and counts its calls.
-    #[derive(Debug, Default)]
-    struct CountingPartitioner(AtomicUsize);
-
-    impl Partitioner for CountingPartitioner {
-        fn calculate_partition_id(
-            &self,
-            _stream_id: &Identifier,
-            _topic_id: &Identifier,
-            _messages: &[IggyMessage],
-        ) -> Result<u32, IggyError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(1)
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_each_partitioning_when_a_worker_asks_for_the_target_should_name_its_partition() {
-        let (cluster, producer) = connected_producer().await;
-        cluster.script(
-            &endpoint(0),
-            GET_TOPIC_CODE,
-            (0..4).map(|_| Answer::Body(topic_body(2))),
-        );
-        let target = |partitioning: Partitioning| {
-            producer.core.target_partition(
-                producer.stream(),
-                producer.topic(),
-                &[],
-                Some(Arc::new(partitioning)),
-            )
-        };
-
-        assert_eq!(
-            target(Partitioning::balanced()).await,
-            SendTarget::Picked(0)
-        );
-        assert_eq!(
-            target(Partitioning::balanced()).await,
-            SendTarget::Picked(1)
-        );
-        assert_eq!(
-            target(Partitioning::partition_id(1)).await,
-            SendTarget::Partition(1)
-        );
-        let keyed = target(Partitioning::messages_key_str("order-42").unwrap()).await;
-        assert!(matches!(keyed, SendTarget::Partition(0 | 1)), "{keyed:?}");
-        assert_eq!(
-            target(Partitioning::messages_key_str("order-42").unwrap()).await,
-            keyed
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_partition_picked_before_the_send_when_it_is_missing_should_reselect_once() {
-        let (cluster, producer) = connected_producer().await;
-        cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(2))]);
-        let missing = IggyError::PartitionNotFound(
-            1,
-            Identifier::numeric(1).unwrap(),
-            Identifier::numeric(1).unwrap(),
-        );
-        cluster.script(
-            &endpoint(0),
-            SEND_MESSAGES_CODE,
-            [Answer::Refuse(missing), confirmation_on(0, 0)],
-        );
-
-        let result = producer
-            .core
-            .send_to_partition(
-                producer.stream(),
-                producer.topic(),
-                vec![message(b"new")],
-                Some(Arc::new(Partitioning::balanced())),
-                1,
-            )
-            .await;
-
-        assert!(result.is_ok(), "{result:?}");
-        let partitions: Vec<_> = cluster
-            .received(SEND_MESSAGES_CODE)
-            .iter()
-            .map(|sent| sent_partition(&sent.body))
-            .collect();
-        assert_eq!(
-            partitions,
-            [
-                WirePartitioning::PartitionId(1),
-                WirePartitioning::PartitionId(0)
-            ]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_once() {
-        let (cluster, plain) = connected_producer().await;
-        let partitioner = Arc::new(CountingPartitioner::default());
-        let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone()).build();
-        cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation_on(1, 0)]);
-        let messages = vec![message(b"new")];
-
-        let target = producer
-            .core
-            .target_partition(producer.stream(), producer.topic(), &messages, None)
-            .await;
-        let result = producer
-            .core
-            .send_to_partition(producer.stream(), producer.topic(), messages, None, 1)
-            .await;
-
-        assert_eq!(target, SendTarget::Partition(1));
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(partitioner.0.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            sent_partition(&cluster.received(SEND_MESSAGES_CODE)[0].body),
-            WirePartitioning::PartitionId(1)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_partitioner_and_an_encryptor_when_a_worker_asks_for_the_target_should_leave_the_pick_to_the_send()
-     {
-        let (_cluster, plain) = connected_producer().await;
-        let partitioner = Arc::new(CountingPartitioner::default());
-        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
-            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
-        ));
-        let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone())
-            .encryptor(encryptor)
-            .build();
-
-        let target = producer
-            .core
-            .target_partition(
-                producer.stream(),
-                producer.topic(),
-                &[message(b"new")],
-                None,
-            )
-            .await;
-
-        assert_eq!(target, SendTarget::Unknown);
-        assert_eq!(partitioner.0.load(Ordering::SeqCst), 0);
-    }
-
-    /// More refusals than one operation deadline retries.
-    const REFUSALS: usize = 120;
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_background_write_refused_past_its_deadline_when_the_partition_accepts_should_deliver_it()
-     {
-        let (cluster, plain) = connected_producer().await;
-        let producer = background_producer(plain.core.client.clone());
-        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-        cluster.script(
-            &endpoint(0),
-            SEND_MESSAGES_CODE,
-            refusals.take(REFUSALS).chain([confirmation(0)]),
-        );
-        let started = Instant::now();
-
-        let result = producer
-            .core
-            .send_to_partition(
-                producer.stream(),
-                producer.topic(),
-                vec![message(b"new")],
-                None,
-                0,
-            )
-            .await;
-
-        assert!(result.is_ok(), "{result:?}");
-        assert!(started.elapsed() > OPERATION_TIMEOUT);
-        assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), REFUSALS + 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_background_write_with_an_unknown_outcome_when_a_replay_proves_the_commit_should_not_send_it_again()
-     {
-        let (cluster, plain) = connected_producer().await;
-        let producer = background_producer(plain.core.client.clone());
-        cluster.script(
-            &endpoint(0),
-            SEND_MESSAGES_CODE,
-            [Answer::Silence, confirmation(0)],
-        );
-
-        let result = producer
-            .core
-            .send_to_partition(
-                producer.stream(),
-                producer.topic(),
-                vec![message(b"new")],
-                None,
-                0,
-            )
-            .await;
-
-        assert!(result.is_ok(), "{result:?}");
-        let requests: Vec<_> = cluster
-            .received(SEND_MESSAGES_CODE)
-            .iter()
-            .map(|sent| sent.header.request)
-            .collect();
-        assert!(requests.len() >= 2, "{requests:?}");
-        assert!(requests.iter().all(|request| *request == requests[0]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_ended_write_retries_when_a_background_write_is_refused_should_report_it() {
-        let (cluster, plain) = connected_producer().await;
-        let producer = background_producer(plain.core.client.clone());
-        let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
-        cluster.script(
-            &endpoint(0),
-            SEND_MESSAGES_CODE,
-            refusals.take(REFUSALS).chain([confirmation(0)]),
-        );
-        producer.core.end_write_retries();
-
-        let result = producer
-            .core
-            .send_to_partition(
-                producer.stream(),
-                producer.topic(),
-                vec![message(b"new")],
-                None,
-                0,
-            )
-            .await;
-
-        let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
-            panic!("expected a failed send, got {result:?}");
-        };
-        assert_eq!(*cause, IggyError::TransientNotAccepted);
-        assert!(cluster.received(SEND_MESSAGES_CODE).len() < REFUSALS);
-    }
-
-    fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
-        IggyProducerBuilder::new(
-            client,
-            Identifier::numeric(1).unwrap(),
-            "stream".to_owned(),
-            Identifier::numeric(1).unwrap(),
-            "topic".to_owned(),
-            None,
-            None,
-        )
-        .partitioning(Partitioning::partition_id(0))
-        .background(BackgroundConfig::builder().build())
-        .build()
-    }
+    mod background;
 }
