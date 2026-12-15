@@ -1286,6 +1286,7 @@ impl LinksShared {
                     table.slots.get(id).map(|slot| &slot.endpoint)
                 })
                 .cloned();
+            drop(table);
             (clustered, reached)
         };
         if !clustered
