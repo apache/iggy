@@ -196,9 +196,6 @@ where
         else {
             return crate::PartitionIoStep::Pending;
         };
-        if !matches!(install.phase, InstallPhase::Submitted(_)) {
-            self.note_install_progress(&mut install);
-        }
         let mut step = crate::PartitionIoStep::Progress;
         match install.phase {
             InstallPhase::StageOffsets(cursor) if cursor == install.planned_offsets.len() => {
@@ -283,6 +280,9 @@ where
                 ));
                 return self.plan_install_io();
             }
+        }
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            self.note_install_progress(&mut install);
         }
         self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
             install,

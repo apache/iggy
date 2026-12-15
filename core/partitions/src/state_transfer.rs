@@ -2056,7 +2056,7 @@ pub(crate) struct PendingInstall {
     _floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
     queued_at_micros: u64,
-    last_progress_micros: u64,
+    pub(crate) last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
