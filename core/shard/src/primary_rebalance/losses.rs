@@ -169,9 +169,10 @@ where
                 .granted
                 .iter()
                 .any(|&(granted, view, _)| granted == namespace && view == previous.view)
-                || state.moves.iter().any(|moved| {
-                    moved.plan.namespace == namespace && moved.plan.view == previous.view
-                });
+                || state
+                    .moves
+                    .get(&namespace)
+                    .is_some_and(|moved| moved.plan.view == previous.view);
             if planned
                 || !live(&state, left)
                 || self.partition_primary_node(namespace.inner(), report.view) == Some(left)

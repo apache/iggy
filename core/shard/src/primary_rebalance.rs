@@ -295,8 +295,9 @@ pub struct PrimaryRebalance {
     admission_opened: Option<Instant>,
     /// Moves a source carried out, watched until the target holds the
     /// partition for `MOVE_WATCH_INTERVAL`, loses it to a view change, or
-    /// stops answering probes as ready.
-    moves: Vec<MovedPrimary>,
+    /// stops answering probes as ready. A later move of a partition replaces
+    /// its watch.
+    moves: BTreeMap<IggyNamespace, MovedPrimary>,
     /// A round fills `moves` with thousands of entries, so they are judged
     /// once per probe interval instead of on every tick.
     next_watch: Instant,
@@ -810,7 +811,7 @@ impl Default for PrimaryRebalance {
             received_probe: None,
             held_probe: None,
             admission_opened: None,
-            moves: Vec::new(),
+            moves: BTreeMap::new(),
             next_watch: Instant::now(),
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
@@ -1397,12 +1398,13 @@ where
             // The planned view ended after the grant, so watch whether
             // the target keeps the partition.
             if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
-                let namespace = pending.plan.namespace;
-                moves.retain(|moved| moved.plan.namespace != namespace);
-                moves.push(MovedPrimary {
-                    plan: pending.plan,
-                    since: now,
-                });
+                let _: Option<MovedPrimary> = moves.insert(
+                    pending.plan.namespace,
+                    MovedPrimary {
+                        plan: pending.plan,
+                        since: now,
+                    },
+                );
             }
             false
         });
@@ -1423,8 +1425,8 @@ where
                 eligible,
                 ..
             } = &mut *state;
-            moves.retain(|moved| {
-                if pending.contains_key(&moved.plan.namespace) {
+            moves.retain(|namespace, moved| {
+                if pending.contains_key(namespace) {
                     return false;
                 }
                 let target = moved.plan.target;
@@ -1479,7 +1481,7 @@ where
                 let probing = backoff.wait > Duration::ZERO
                     && state
                         .moves
-                        .iter()
+                        .values()
                         .filter(|moved| now.duration_since(moved.since) < MOVE_HOLD_INTERVAL)
                         .map(|moved| moved.plan)
                         .chain(state.pending.values().map(|pending| pending.plan))

@@ -529,7 +529,10 @@ async fn given_a_watched_move_when_the_coordinator_moves_the_partition_again_sho
     let state = shard.primary_rebalance.borrow();
     assert_eq!(state.backoffs[usize::from(TARGET)].wait, Duration::ZERO);
     assert!(
-        state.moves.iter().all(|moved| moved.plan.target != TARGET),
+        state
+            .moves
+            .values()
+            .all(|moved| moved.plan.target != TARGET),
         "the watch of the earlier move ended"
     );
 }

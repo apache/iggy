@@ -196,11 +196,13 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                     .granted
                     .push((namespace, PARTITION_VIEW, now));
             }
-            "watched move" => shard
-                .primary_rebalance
-                .borrow_mut()
-                .moves
-                .push(MovedPrimary { plan, since: now }),
+            "watched move" => {
+                shard
+                    .primary_rebalance
+                    .borrow_mut()
+                    .moves
+                    .insert(namespace, MovedPrimary { plan, since: now });
+            }
             "same primary" => report.1 = PARTITION_VIEW + u32::from(REPLICAS),
             "new configuration" => report.0 = 1,
             "older view" => report.1 = PARTITION_VIEW - 1,

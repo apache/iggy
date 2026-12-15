@@ -197,6 +197,60 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
     );
 }
 
+/// Every move of a round can end in the same tick. Each partition keeps one
+/// watch, the one of its latest move.
+#[compio::test]
+async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_partition_once() {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    tick_with_ready_peers(&shard, planned_at).await;
+    let plans: Vec<_> = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for pending in state.pending.values_mut() {
+            pending.phase = MovePhase::Transfer;
+        }
+        state.pending.values().map(|pending| pending.plan).collect()
+    };
+    let earlier = PartitionPrimaryTransfer {
+        target: SOURCE,
+        ..plans[0]
+    };
+    shard.primary_rebalance.borrow_mut().moves.insert(
+        earlier.namespace,
+        MovedPrimary {
+            plan: earlier,
+            since: planned_at,
+        },
+    );
+    let nodes = u32::from(REPLICAS);
+    let views: Vec<_> = plans
+        .iter()
+        .map(|plan| PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: 0,
+            view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
+        })
+        .collect();
+    shard.plane.metadata().observe_partition_views(&views);
+
+    tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert_eq!(state.moves.len(), plans.len());
+    for plan in &plans {
+        assert_eq!(
+            state
+                .moves
+                .get(&plan.namespace)
+                .map(|moved| moved.plan.target),
+            Some(plan.target)
+        );
+    }
+}
+
 /// A target whose wait after a failed move ran out is on probation: it gets
 /// one move, and no second one before the first holds.
 #[compio::test]
