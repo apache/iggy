@@ -1135,6 +1135,8 @@ mod tests {
                 ),
             ),
             ("no body", Reply::empty(507)),
+            // The server renders its error as an object with an `id`.
+            ("an array that holds only 4109", Reply::text(507, "[4109]")),
             // The server answers 58 with a 503, never with a 507.
             (
                 "a server error other than 4109",
