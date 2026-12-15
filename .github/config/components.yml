@@ -653,6 +653,8 @@ components:
       - "scripts/ci/coverage-replay.sh"
       - "scripts/ci/restore-runtime.sh"
       - "scripts/ci/test-runtime-artifacts.py"
+      - "scripts/ci/apt-install.sh"
+      - "scripts/ci/test-apt-install.py"
       - "scripts/run-examples-from-readme.sh"
       - "scripts/utils.sh"
       - ".github/workflows/**/*.yml"

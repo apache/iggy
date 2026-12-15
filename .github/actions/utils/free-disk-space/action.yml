@@ -25,7 +25,8 @@ runs:
   using: "composite"
   steps:
     - name: Cleanup disk space (light)
-      if: runner.os == 'Linux'
+      # A self-hosted runner has its own disk and no sudo.
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted'
       shell: bash
       run: |
         echo "Disk space before cleanup:"
