@@ -450,9 +450,9 @@ pub struct ReconcilerCtx {
     /// change.
     stats_registry: Arc<StatsRegistry>,
     failure_state: RefCell<AHashMap<(IggyNamespace, FailureCause), FailureRecord>>,
-    /// Owned files a delete must remove before the copy mounts, including
-    /// copies discovered after the boot inventory.
-    unbuilt_owned: RefCell<AHashSet<IggyNamespace>>,
+    /// Boot inventory starts without a revision. Once a load queues, keep
+    /// its revision across a missing target until the copy mounts or retires.
+    unbuilt_owned: RefCell<AHashMap<IggyNamespace, Option<u64>>>,
     /// The namespaces a pass must check. Ordered, so a capped pass resumes
     /// after the last namespace it checked.
     pending: RefCell<BTreeSet<IggyNamespace>>,
@@ -539,7 +539,7 @@ impl ReconcilerCtx {
             replica_count,
             stats_registry,
             failure_state: RefCell::new(AHashMap::new()),
-            unbuilt_owned: RefCell::new(AHashSet::new()),
+            unbuilt_owned: RefCell::new(AHashMap::new()),
             pending: RefCell::new(BTreeSet::new()),
             resume_after: Cell::new(None),
             round_last: Cell::new(None),
@@ -570,7 +570,7 @@ impl ReconcilerCtx {
         let mut unbuilt = self.unbuilt_owned.borrow_mut();
         for namespace in namespaces {
             self.shard.plane.partitions().await_load(namespace);
-            let _: bool = unbuilt.insert(namespace);
+            let _: &mut Option<u64> = unbuilt.entry(namespace).or_default();
         }
         self.shard
             .metrics()
@@ -1400,7 +1400,7 @@ async fn fill_pending(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
 /// the tombstones, the namespaces boot left unbuilt and the failed checks.
 fn rare_traces(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
     let mut traces = ctx.shard.plane.partitions().tombstoned_namespaces();
-    traces.extend(ctx.unbuilt_owned.borrow().iter().copied());
+    traces.extend(ctx.unbuilt_owned.borrow().keys().copied());
     traces.extend(ctx.failure_state.borrow().keys().map(|(ns, _)| *ns));
     traces
 }
@@ -1567,7 +1567,7 @@ async fn reconcile_namespace(
     loads: &mut Vec<BootLoad>,
 ) -> Convergence {
     if ctx.shard.plane.partitions().contains(&ns) {
-        let _: bool = ctx.unbuilt_owned.borrow_mut().remove(&ns);
+        let _: Option<Option<u64>> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
         Some(target) => Box::pin(reconcile_target(ctx, dates, ns, target, counters, loads)).await,
@@ -2001,7 +2001,12 @@ async fn build_target(
     // describe the incarnation the row will carry, so the committed record
     // wins over the earlier read on both counts.
     let created_revision = checked.metadata.created_revision;
-    if created_revision != epoch {
+    let queued = ctx.unbuilt_owned.borrow().get(&ns).copied().flatten();
+    let superseded = queued.is_some_and(|revision| revision != created_revision);
+    let unmarked = prior_life_on_disk
+        && (created_revision != epoch || superseded)
+        && tear_down_unmarked(ctx, ns, &partition_dir, counters).await;
+    if created_revision != epoch || unmarked {
         trace!(
             shard = shard_id,
             ns_raw = ns.inner(),
@@ -2011,9 +2016,6 @@ async fn build_target(
             "additions: recreate committed mid-pass; deferring the build to the next pass"
         );
         counters.deferred += 1;
-        if prior_life_on_disk {
-            tear_down_unmarked(ctx, ns, &partition_dir, counters).await;
-        }
         return Convergence::Pending;
     }
 
@@ -2023,7 +2025,10 @@ async fn build_target(
             .get()
             .is_some_and(|round| round.trigger == FullRoundTrigger::Boot)
         {
-            let _: bool = ctx.unbuilt_owned.borrow_mut().insert(ns);
+            let _: Option<Option<u64>> = ctx
+                .unbuilt_owned
+                .borrow_mut()
+                .insert(ns, Some(created_revision));
             loads.push(BootLoad { ns, checked, now });
             return Convergence::Pending;
         }
@@ -2072,10 +2077,12 @@ async fn tear_down_unmarked(
     ns: IggyNamespace,
     directory: &str,
     counters: &mut PassCounters,
-) {
+) -> bool {
     if matches!(read_created_revision(directory).await, Ok(None)) {
         tear_down_owned_partition(ctx, ns, counters).await;
+        return true;
     }
+    false
 }
 
 struct BootLoad {
@@ -2125,7 +2132,7 @@ async fn load_boot_copies(
                         ns.topic_id(),
                         ns.partition_id(),
                     );
-                    tear_down_unmarked(ctx, ns, &directory, counters).await;
+                    let _: bool = tear_down_unmarked(ctx, ns, &directory, counters).await;
                 }
                 continue;
             }
@@ -2507,7 +2514,7 @@ async fn reconcile_ghost(
     //     guards.
     //   * Files without a partition or a tombstone: a namespace boot left
     //     unbuilt, or one a failed build left.
-    let unbuilt = ctx.unbuilt_owned.borrow().contains(&ns);
+    let unbuilt = ctx.unbuilt_owned.borrow().contains_key(&ns);
     if partitions.contains(&ns)
         || partitions.is_tombstoned(&ns)
         || unbuilt
@@ -2588,7 +2595,7 @@ async fn tear_down_owned_partition(
     if !partitions.is_tombstoned(&ns) {
         partitions.tombstone(ns);
     }
-    let _: bool = ctx.unbuilt_owned.borrow_mut().remove(&ns);
+    let _: Option<Option<u64>> = ctx.unbuilt_owned.borrow_mut().remove(&ns);
     let _: Option<PartitionLocation> = shards_table.remove(&ns);
 
     if let Some(teardown) = teardown

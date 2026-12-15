@@ -18,7 +18,7 @@
 use super::*;
 use crate::partition_reconciler::{
     BootLoad, allow_history_acknowledgements, committed_target, load_boot_copies,
-    partitions_awaiting_load,
+    partitions_awaiting_load, reconcile_namespace,
 };
 use consensus::CopyHistory;
 use partitions::WakeAt;
@@ -225,6 +225,44 @@ async fn given_a_queued_boot_load_when_ids_are_reused_should_remove_only_unmarke
         assert!(ctx.pending.borrow().contains(&ns));
         assert_eq!(Path::new(&directory).exists(), marked);
         assert_eq!(ctx.shard.plane.partitions().is_tombstoned(&ns), !marked);
+    }
+}
+
+#[compio::test]
+async fn given_a_removed_boot_load_when_ids_return_next_pass_should_not_adopt_unmarked_files() {
+    for marked in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (ctx, dates, loads) = queue_recovered_copy(&tmp).await;
+        let ns = loads[0].ns;
+        let mux = &ctx.shard.plane.metadata().mux_stm;
+        seed_delete_topic(mux, 3, 0, 0);
+        let mut counters = PassCounters::default();
+        Box::pin(load_boot_copies(&ctx, dates, loads, &mut counters)).await;
+        assert_eq!(counters.deferred, 1);
+        assert!(ctx.pending.borrow().contains(&ns));
+        seed_topic(mux, 4, 0, "replacement", vec![assignment(0, 1)]);
+        let directory = ctx.config.get_partition_path(0, 0, 0);
+        if marked {
+            let revision = committed_target(&ctx, ns).unwrap().created_revision;
+            partitions::write_created_revision(&directory, revision)
+                .await
+                .unwrap();
+        }
+        let mut next = Vec::new();
+        assert_eq!(
+            Box::pin(reconcile_namespace(
+                &ctx,
+                dates,
+                ns,
+                &mut counters,
+                &mut next
+            ))
+            .await,
+            Convergence::Pending
+        );
+        assert_eq!(Path::new(&directory).exists(), marked);
+        assert_eq!(ctx.shard.plane.partitions().is_tombstoned(&ns), !marked);
+        assert_eq!(next.len(), usize::from(marked));
     }
 }
 
