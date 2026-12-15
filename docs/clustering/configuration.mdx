@@ -59,7 +59,7 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run. While any shard of a node is overloaded:
 
-- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since.
+- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since. Each handoff refuses new requests for its partition while the writes it accepted commit, for half a second at most, and the next primary commits the rest.
 - It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.

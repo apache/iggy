@@ -778,6 +778,8 @@ pub enum PendingPartitionTransition {
     },
     PrimaryTransfer {
         request: crate::PreparedPrimaryTransfer,
+        /// Until when the drain waits for the prepares in the pipeline.
+        pipeline_until: std::time::Instant,
         drain: Option<crate::PersistenceDrain>,
     },
     Truncate {
