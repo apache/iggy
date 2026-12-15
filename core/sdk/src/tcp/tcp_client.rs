@@ -818,6 +818,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_seed_endpoints_when_the_first_leaves_an_explicit_sign_in_unanswered_should_sign_in_on_the_next()
+     {
+        for connect_first in [false, true] {
+            let cluster = FakeCluster::new(2);
+            cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+            let client = TcpClient::from_links(ReplicaLinks::new(
+                cluster.dialer(),
+                format!("{},{}", endpoint(0), endpoint(1)),
+                policy(),
+                Arc::new(SessionOwner::new(AutoLogin::Disabled)),
+            ));
+            if connect_first {
+                client.connect().await.unwrap();
+            }
+            let started = Instant::now();
+
+            client.login_user(USERNAME, PASSWORD).await.unwrap();
+
+            assert!(
+                started.elapsed() < OPERATION_TIMEOUT,
+                "connect_first={connect_first}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                cluster.codes(&endpoint(1)).first(),
+                Some(&LOGIN_REGISTER_CODE),
+                "connect_first={connect_first}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_automatic_sign_in_when_explicitly_signing_in_should_use_explicit_credentials() {
         let cluster = FakeCluster::new(1);
         let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));

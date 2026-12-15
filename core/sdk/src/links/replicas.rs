@@ -187,6 +187,8 @@ struct Table {
     roster: Vec<String>,
     /// Stays set after seeing multiple nodes or a new replica ID, so a later singleton keeps its advertised address.
     clustered: bool,
+    /// Endpoints that left an explicit sign-in unanswered, which a sweep tries last.
+    passed: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -215,6 +217,8 @@ enum SlotStart {
 struct Bootstrap {
     endpoint: String,
     link: ReadyLink,
+    /// Whether an endpoint that no sign-in passed followed this one in its sweep.
+    followed: bool,
     /// `None` while the sweep still uses the link.
     watcher: Option<AbortHandle>,
 }
@@ -277,6 +281,7 @@ impl ReplicaLinks {
             metadata_primary: None,
             roster: Vec::new(),
             clustered: false,
+            passed: Vec::new(),
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -331,6 +336,56 @@ impl ReplicaLinks {
                 return result;
             }
         }
+    }
+
+    /// Runs the explicit sign-in `sign_in` until it ends. While the bootstrap
+    /// link of an unbound session has an endpoint after it, `sign_in` gets
+    /// [`ENDPOINT_SIGN_IN_TIMEOUT`] there, and a transient failure gives the
+    /// next endpoint its turn, as a sweep does for an automatic sign-in.
+    pub(crate) async fn sign_in_on_each_endpoint<T, F>(
+        &self,
+        mut sign_in: impl FnMut() -> F,
+    ) -> Result<T, IggyError>
+    where
+        F: Future<Output = Result<T, IggyError>>,
+    {
+        self.shared.table().passed.clear();
+        let result = loop {
+            if let Err(error) = self.prepare_sign_in().await {
+                break Err(error);
+            }
+            let Some(endpoint) = self.followed_bootstrap() else {
+                break sign_in().await;
+            };
+            let node_deadline = Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT;
+            match with_binary_deadline(node_deadline, sign_in()).await {
+                Err(IggyError::TransientNotAccepted | IggyError::TransientNotCommitted) => {
+                    warn!("The sign-in on {endpoint} did not complete.");
+                    self.shared.pass_endpoint(&endpoint);
+                }
+                result => break result,
+            }
+        };
+        self.shared.table().passed.clear();
+        result
+    }
+
+    /// The endpoint of the bootstrap link that a sign-in of an unbound
+    /// session goes to, while an endpoint follows it.
+    fn followed_bootstrap(&self) -> Option<String> {
+        let epoch = self.shared.session.epoch();
+        if epoch.bound {
+            return None;
+        }
+        let table = self.shared.table();
+        let bootstrap = table
+            .bootstrap
+            .as_ref()
+            .filter(|bootstrap| bootstrap.followed)?;
+        table
+            .primary_link(epoch)
+            .filter(|ready| Arc::ptr_eq(&ready.link, &bootstrap.link.link))
+            .map(|_| bootstrap.endpoint.clone())
     }
 
     pub(crate) fn disconnect(&self) {
@@ -656,7 +711,7 @@ impl LinksShared {
             // The last sweep lost its caller halfway.
             self.disconnect();
         }
-        let (candidates, stopped) = {
+        let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
             let mut table = self.table();
             match table.state {
@@ -681,7 +736,7 @@ impl LinksShared {
                 ClientState::Disconnected | ClientState::Connecting => {}
             }
             table.state = ClientState::Connecting;
-            (self.candidates(&table.roster), table.clear())
+            (self.candidates(&table.roster, &table.passed), table.clear())
         };
         for link in &stopped {
             link.close();
@@ -692,7 +747,7 @@ impl LinksShared {
             let mut config_fault = None;
             let mut sign_in_failure = None;
             for (index, endpoint) in candidates.iter().enumerate() {
-                let followed = index + 1 < candidates.len();
+                let followed = index + 1 < unpassed;
                 match self
                     .try_endpoint(endpoint, automatic_sign_in, followed)
                     .await
@@ -739,8 +794,10 @@ impl LinksShared {
     }
 
     /// The configured endpoints, then the endpoints of the last roster, each
-    /// spelling once. Spellings need no name lookup, which can stall a sweep.
-    fn candidates(&self, roster: &[String]) -> Vec<String> {
+    /// spelling once, with those in `passed` moved to the end in that order,
+    /// and the number of endpoints before them. Spellings need no name
+    /// lookup, which can stall a sweep.
+    fn candidates(&self, roster: &[String], passed: &[String]) -> (Vec<String>, usize) {
         let mut candidates = vec![self.configured_endpoint.clone()];
         for endpoint in self.seed_endpoints.iter().chain(roster) {
             if !candidates
@@ -750,7 +807,18 @@ impl LinksShared {
                 candidates.push(endpoint.clone());
             }
         }
-        candidates
+        let passed_at = |endpoint: &String| {
+            passed
+                .iter()
+                .position(|known| is_same_spelling(known, endpoint))
+        };
+        let (mut candidates, mut tried): (Vec<String>, Vec<String>) = candidates
+            .into_iter()
+            .partition(|endpoint| passed_at(endpoint).is_none());
+        tried.sort_by_key(passed_at);
+        let unpassed = candidates.len();
+        candidates.append(&mut tried);
+        (candidates, unpassed)
     }
 
     /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
@@ -773,7 +841,7 @@ impl LinksShared {
             Err(IggyError::CannotEstablishConnection) => return Err(Attempt::EndpointFailed),
             Err(error) => return Err(Attempt::ConfigFault(error)),
         };
-        if let Err(error) = self.install_bootstrap(endpoint, &link) {
+        if let Err(error) = self.install_bootstrap(endpoint, &link, followed) {
             link.close();
             return Err(Attempt::Failed(error));
         }
@@ -836,7 +904,12 @@ impl LinksShared {
         clippy::significant_drop_tightening,
         reason = "the bootstrap is installed under the lock that checked the state"
     )]
-    fn install_bootstrap(&self, endpoint: &str, link: &Arc<Link>) -> Result<(), IggyError> {
+    fn install_bootstrap(
+        &self,
+        endpoint: &str,
+        link: &Arc<Link>,
+        followed: bool,
+    ) -> Result<(), IggyError> {
         let mut table = self.table();
         sweeping(table.state)?;
         table.bootstrap = Some(Bootstrap {
@@ -845,10 +918,29 @@ impl LinksShared {
                 link: Arc::clone(link),
                 bound_fence: None,
             },
+            followed,
             watcher: None,
         });
         table.state = ClientState::Connected;
         Ok(())
+    }
+
+    /// Closes the bootstrap link at `endpoint`, which left an explicit sign-in
+    /// unanswered, and makes every later sweep try that endpoint last.
+    fn pass_endpoint(&self, endpoint: &str) {
+        let link = {
+            let mut table = self.table();
+            table.passed.push(endpoint.to_owned());
+            table
+                .bootstrap
+                .as_ref()
+                .filter(|bootstrap| bootstrap.endpoint == endpoint)
+                .map(|bootstrap| Arc::clone(&bootstrap.link.link))
+        };
+        if let Some(link) = link {
+            link.close();
+            self.bootstrap_down(&link);
+        }
     }
 
     /// Drops a bootstrap link that its sign-in lost. The sweep goes on.
@@ -1663,7 +1755,6 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
     !epoch.bound || ready.bound_fence == Some(epoch.fence)
 }
 
-/// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
 /// Runs `future` with every request of it bound by `deadline`, if any.
 async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
     match deadline {
@@ -1672,6 +1763,7 @@ async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
     }
 }
 
+/// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
 const fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
         ClientState::Connecting => Ok(()),
