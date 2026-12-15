@@ -598,6 +598,7 @@ components:
   helm:
     paths:
       - "helm/**"
+      - "!helm/README.md"
       # The smoke builds both images.
       - "core/server/Dockerfile"
       - ".dockerignore"
@@ -609,6 +610,21 @@ components:
       - "scripts/ci/test-helm-packages.py"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
+
+  helm-release:
+    paths:
+      - "helm/**"
+      - "core/server/Cargo.toml"
+      - "core/web_ui/Cargo.toml"
+      - "gateways/kafka/Cargo.toml"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - "scripts/ci/setup-helm-tools.sh"
+      - "scripts/ci/package-helm.py"
+      - "scripts/ci/test-helm-release.py"
+      - "scripts/prepare-helm-release.py"
+      - ".github/workflows/helm.yml"
+      - ".github/workflows/publish.yml"
+    tasks: ["validate"]
 
   rust-bench-dashboard:
     paths:
