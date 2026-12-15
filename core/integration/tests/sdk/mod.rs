@@ -24,6 +24,10 @@ mod decode_diagnostics;
 mod disconnect_relogin;
 mod hello_world;
 mod http_refresh;
+#[cfg(target_os = "linux")]
+mod ipc_lifecycle;
+#[cfg(target_os = "linux")]
+mod ipc_link;
 mod metadata_changes;
 mod options;
 mod producer;

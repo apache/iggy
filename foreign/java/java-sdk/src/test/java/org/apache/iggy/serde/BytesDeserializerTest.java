@@ -1148,7 +1148,7 @@ class BytesDeserializerTest {
         }
 
         @ParameterizedTest
-        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "3, Unknown", "255, Unknown"})
+        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "5, Ipc", "3, Unknown", "255, Unknown"})
         void shouldMapTransportCode(int code, String expected) {
             // given
             ByteBuf buffer = Unpooled.buffer();
