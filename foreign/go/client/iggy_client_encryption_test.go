@@ -22,6 +22,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/apache/iggy/foreign/go/client/reader"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -284,7 +286,7 @@ func (s *sessionTransport) SendMessages(ctx context.Context, streamId, topicId i
 	return s.messageTransport.SendMessages(ctx, streamId, topicId, partitioning, messages)
 }
 
-// hookEncryptor runs before each call of Encrypt.
+// hookEncryptor counts the calls of Encrypt and Decrypt and runs before each one.
 type hookEncryptor struct {
 	iggcon.Encryptor
 	calls  int
@@ -297,6 +299,14 @@ func (h *hookEncryptor) Encrypt(data []byte) ([]byte, error) {
 		h.before()
 	}
 	return h.Encryptor.Encrypt(data)
+}
+
+func (h *hookEncryptor) Decrypt(data []byte) ([]byte, error) {
+	h.calls++
+	if h.before != nil {
+		h.before()
+	}
+	return h.Encryptor.Decrypt(data)
 }
 
 func TestEncryptorSendStartsBeforeEncryption(t *testing.T) {
@@ -315,35 +325,139 @@ func TestEncryptorSendStartsBeforeEncryption(t *testing.T) {
 }
 
 func TestEncryptorSendStopsWhenTheContextEnds(t *testing.T) {
+	withHeaders, withoutHeaders := testMessage(t, "first", true), testMessage(t, "second", false)
 	tests := []struct {
-		name        string
-		cancelFirst bool
-		wantCalls   int
+		name string
+		// cancelAt is the call of Encrypt that the context ends in, 0 for before the send.
+		cancelAt int
+		messages []iggcon.IggyMessage
 	}{
-		{"before the batch", true, 0},
-		{"between messages", false, 1},
+		{"before the batch", 0, []iggcon.IggyMessage{withHeaders}},
+		{"before the user headers", 1, []iggcon.IggyMessage{withHeaders}},
+		{"between messages", 2, []iggcon.IggyMessage{withHeaders, withoutHeaders}},
+		{"in the last payload", 1, []iggcon.IggyMessage{withoutHeaders}},
+		{"in the last user headers", 2, []iggcon.IggyMessage{withHeaders}},
 	}
 	for _, test := range tests {
-		transport := &messageTransport{}
-		ctx, cancel := context.WithCancel(context.Background())
-		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: cancel}
-		if test.cancelFirst {
-			cancel()
-		}
-		client := IggyClient{Client: transport, encryptor: encryptor}
-		messages := []iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)}
+		t.Run(test.name, func(t *testing.T) {
+			transport := &messageTransport{}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
+			encryptor.before = func() {
+				if encryptor.calls == test.cancelAt {
+					cancel()
+				}
+			}
+			if test.cancelAt == 0 {
+				cancel()
+			}
+			client := IggyClient{Client: transport, encryptor: encryptor}
 
-		_, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), messages)
-		cancel()
+			_, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), test.messages)
+			if !errors.Is(err, ierror.ErrTransientNotAccepted) {
+				t.Fatalf("SendMessages: %v, want ErrTransientNotAccepted", err)
+			}
+			if encryptor.calls != test.cancelAt {
+				t.Fatalf("Encrypt ran %d times, want %d", encryptor.calls, test.cancelAt)
+			}
+			if transport.sent != nil {
+				t.Fatal("the batch was sent")
+			}
+		})
+	}
+}
+
+func TestEncryptorSendWithAnEndedContextAllocatesNoBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := IggyClient{Client: &messageTransport{}, encryptor: testEncryptor(t, 1)}
+	messages := make([]iggcon.IggyMessage, 1024)
+	partitioning := iggcon.PartitionId(0)
+
+	allocs := testing.AllocsPerRun(10, func() {
+		if _, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{},
+			partitioning, messages); !errors.Is(err, ierror.ErrTransientNotAccepted) {
+			t.Fatalf("SendMessages: %v, want ErrTransientNotAccepted", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("a send with an ended context made %v allocations, want 0", allocs)
+	}
+}
+
+func TestEncryptorPollStopsWhenTheContextEnds(t *testing.T) {
+	transport := &messageTransport{}
+	send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+		[]iggcon.IggyMessage{testMessage(t, "first", true), testMessage(t, "second", true)})
+	sent := transport.sent
+
+	for _, test := range []struct {
+		name     string
+		cancelAt int
+	}{
+		{"before the user headers", 1},
+		{"between messages", 2},
+		{"in the last payload", 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
+			encryptor.before = func() {
+				if encryptor.calls == test.cancelAt {
+					cancel()
+				}
+			}
+			transport := &messageTransport{polled: append([]iggcon.IggyMessage(nil), sent...)}
+			client := IggyClient{Client: transport, encryptor: encryptor}
+
+			polled, err := client.PollMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, 0,
+				iggcon.DefaultConsumer(), iggcon.OffsetPollingStrategy(0), iggcon.DefaultPollOptions())
+			if polled != nil || !errors.Is(err, ierror.ErrTransientNotAccepted) {
+				t.Fatalf("PollMessages: %v, %v, want ErrTransientNotAccepted", polled, err)
+			}
+			if encryptor.calls != test.cancelAt {
+				t.Fatalf("Decrypt ran %d times, want %d", encryptor.calls, test.cancelAt)
+			}
+		})
+	}
+}
+
+func TestEncryptorPollTimeoutCoversDecryption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &messageTransport{}
+		send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+			[]iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)})
+		transport.polled = transport.sent
+		options := iggcon.WaitPollOptions(time.Second)
+		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { time.Sleep(options.RequestTimeout()) }}
+
+		_, err := poll(&IggyClient{Client: transport, encryptor: encryptor}, options)
 		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
-			t.Fatalf("%s: %v, want ErrTransientNotAccepted", test.name, err)
+			t.Fatalf("PollMessages: %v, want ErrTransientNotAccepted", err)
 		}
-		if encryptor.calls != test.wantCalls {
-			t.Fatalf("%s: Encrypt ran %d times, want %d", test.name, encryptor.calls, test.wantCalls)
+		if encryptor.calls != 1 {
+			t.Fatalf("Decrypt ran %d times, want 1", encryptor.calls)
 		}
-		if transport.sent != nil {
-			t.Fatalf("%s: the batch was sent", test.name)
-		}
+	})
+}
+
+func TestEncryptorRefusesANilContext(t *testing.T) {
+	transport := &messageTransport{}
+	client := IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	var ctx context.Context
+
+	if _, err := client.SendMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0),
+		[]iggcon.IggyMessage{testMessage(t, "payload", false)}); !errors.Is(err, ierror.ErrNilContext) {
+		t.Fatalf("SendMessages: %v, want ErrNilContext", err)
+	}
+	if _, err := client.PollMessages(ctx, iggcon.Identifier{}, iggcon.Identifier{}, 0, iggcon.DefaultConsumer(),
+		iggcon.OffsetPollingStrategy(0), iggcon.DefaultPollOptions()); !errors.Is(err, ierror.ErrNilContext) {
+		t.Fatalf("PollMessages: %v, want ErrNilContext", err)
+	}
+	if transport.sent != nil || transport.polls != 0 {
+		t.Fatal("a call without a context reached the server")
 	}
 }
 
@@ -377,5 +491,25 @@ func TestEncryptorThatWritesInPlaceKeepsTheMessages(t *testing.T) {
 	}
 	if !bytes.Equal(messages[0].Payload, original.Payload) || !bytes.Equal(messages[0].UserHeaders, original.UserHeaders) {
 		t.Fatal("the encryptor changed the caller's message")
+	}
+}
+
+// Only the output is allocated for the built-in encryptor, which never writes to its input.
+func TestBuiltInEncryptorGetsThePayloadWithoutACopy(t *testing.T) {
+	encryptor := testEncryptor(t, 1)
+	payload := make([]byte, 4096)
+	direct := testing.AllocsPerRun(100, func() {
+		if _, err := encryptor.Encrypt(payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	client := IggyClient{Client: &messageTransport{}, encryptor: encryptor}
+	through := testing.AllocsPerRun(100, func() {
+		if _, err := client.encrypt(payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if through != direct {
+		t.Fatalf("encrypting through the client made %v allocations, want %v", through, direct)
 	}
 }

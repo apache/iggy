@@ -390,26 +390,38 @@ func TestSerialize_SendMessagesCompressesThePayloadCoherently(t *testing.T) {
 	}
 }
 
-func TestSerialize_SendMessagesSkipsCompressionBelowTheFloor(t *testing.T) {
-	message, err := iggcon.NewIggyMessage([]byte("short"))
-	if err != nil {
-		t.Fatal(err)
-	}
+// The poll decoder decompresses every payload that is not empty, so the
+// encoder must compress each of them, however short.
+func TestSerialize_SendMessagesCompressesEveryNonemptyPayload(t *testing.T) {
 	streamId, _ := iggcon.NewIdentifier(uint32(1))
 	topicId, _ := iggcon.NewIdentifier(uint32(1))
-	request := SendMessages{
-		StreamId:     streamId,
-		TopicId:      topicId,
-		Partitioning: iggcon.PartitionId(0),
-		Messages:     []iggcon.IggyMessage{message},
-		Compression:  iggcon.MESSAGE_COMPRESSION_S2,
-	}
-
-	if _, err := request.MarshalBinary(); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(request.Messages[0].Payload, []byte("short")) {
-		t.Fatal("a payload under 32 bytes must pass through uncompressed")
+	for _, compression := range []iggcon.IggyMessageCompression{
+		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
+	} {
+		for length := range 34 {
+			payload := bytes.Repeat([]byte{0xa5}, length)
+			request := SendMessages{
+				StreamId:     streamId,
+				TopicId:      topicId,
+				Partitioning: iggcon.PartitionId(0),
+				Messages:     []iggcon.IggyMessage{{Payload: payload}},
+				Compression:  compression,
+			}
+			if _, err := request.MarshalBinary(); err != nil {
+				t.Fatal(err)
+			}
+			sent := request.Messages[0].Payload
+			if length == 0 {
+				if len(sent) != 0 {
+					t.Fatalf("%s: an empty payload was sent as %d bytes", compression, len(sent))
+				}
+				continue
+			}
+			decoded, err := s2.Decode(nil, sent)
+			if err != nil || !bytes.Equal(decoded, payload) {
+				t.Fatalf("%s: a payload of %d bytes decodes to %x, %v", compression, length, decoded, err)
+			}
+		}
 	}
 }
 

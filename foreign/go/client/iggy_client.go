@@ -148,24 +148,29 @@ func (c IggyClient) SendMessages(
 		ctx, cancel = starter.OperationContext(ctx)
 		defer cancel()
 	}
+	// The client of the protocol returns ErrTransientNotAccepted for a send
+	// whose context ends before it is written, and so do the checks here.
+	if ctx.Err() != nil {
+		return nil, ierror.ErrTransientNotAccepted
+	}
 	encrypted := make([]iggcon.IggyMessage, 0, len(messages))
 	for _, message := range messages {
-		// The client of the protocol returns this for a send whose context
-		// ends before it is written.
-		if ctx.Err() != nil {
-			return nil, ierror.ErrTransientNotAccepted
-		}
-		// The encryptor gets copies, so it cannot change the caller's messages.
-		payload, err := c.encryptor.Encrypt(bytes.Clone(message.Payload))
+		payload, err := c.encrypt(message.Payload)
 		if err != nil {
 			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ierror.ErrTransientNotAccepted
 		}
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
 		if len(message.UserHeaders) > 0 {
-			userHeaders, err := c.encryptor.Encrypt(bytes.Clone(message.UserHeaders))
+			userHeaders, err := c.encrypt(message.UserHeaders)
 			if err != nil {
 				return nil, err
+			}
+			if ctx.Err() != nil {
+				return nil, ierror.ErrTransientNotAccepted
 			}
 			message.UserHeaders = userHeaders
 			message.Header.UserHeaderLength = uint32(len(userHeaders))
@@ -175,9 +180,20 @@ func (c IggyClient) SendMessages(
 	return c.Client.SendMessages(ctx, streamId, topicId, partitioning, encrypted)
 }
 
+// encrypt gives a custom encryptor a copy of data, so it cannot change the
+// caller's messages. The built-in one never writes to its input.
+func (c IggyClient) encrypt(data []byte) ([]byte, error) {
+	if _, builtIn := c.encryptor.(*iggcon.Aes256GcmEncryptor); !builtIn {
+		data = bytes.Clone(data)
+	}
+	return c.encryptor.Encrypt(data)
+}
+
 // PollMessages polls messages as the client of the protocol does. With an
 // encryptor, it refuses CommitOnRead with ierror.ErrInvalidConfiguration, and
 // returns the messages decrypted or fails with ierror.ErrCannotDecryptData.
+// The request timeout of options covers decryption too: a poll whose context
+// ends before the last message is decrypted fails with ierror.ErrTransientNotAccepted.
 func (c IggyClient) PollMessages(
 	ctx context.Context,
 	streamId iggcon.Identifier,
@@ -190,15 +206,25 @@ func (c IggyClient) PollMessages(
 	if c.encryptor == nil {
 		return c.Client.PollMessages(ctx, streamId, topicId, partitionId, consumer, strategy, options)
 	}
+	if ctx == nil {
+		return nil, ierror.ErrNilContext
+	}
 	if options.Commit.Kind == iggcon.CommitOnRead {
 		return nil, fmt.Errorf("%w: the server would store the offset of messages that fail to decrypt; "+
 			"poll with a manual commit and store the offset after decrypting", ierror.ErrInvalidConfiguration)
 	}
+	ctx, cancel := context.WithTimeout(ctx, options.RequestTimeout())
+	defer cancel()
 	polled, err := c.Client.PollMessages(ctx, streamId, topicId, partitionId, consumer, strategy, options)
 	if err != nil {
 		return nil, err
 	}
 	for i := range polled.Messages {
+		// The client of the protocol returns this for a poll that its context
+		// ends, and the poll stored no offset.
+		if ctx.Err() != nil {
+			return nil, ierror.ErrTransientNotAccepted
+		}
 		message := &polled.Messages[i]
 		payload, err := c.encryptor.Decrypt(message.Payload)
 		if err != nil {
@@ -207,6 +233,9 @@ func (c IggyClient) PollMessages(
 		message.Payload = payload
 		message.Header.PayloadLength = uint32(len(payload))
 		if len(message.UserHeaders) > 0 {
+			if ctx.Err() != nil {
+				return nil, ierror.ErrTransientNotAccepted
+			}
 			userHeaders, err := c.encryptor.Decrypt(message.UserHeaders)
 			if err != nil {
 				return nil, fmt.Errorf("user headers of the message at offset %d: %w", message.Header.Offset, err)

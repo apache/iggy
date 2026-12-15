@@ -139,10 +139,11 @@ func (s *SendMessages) AppendBinary(b []byte) ([]byte, error) {
 	return b, nil
 }
 
-// compressPayloads compresses each payload in place. The header length is
-// updated through the slice index: writing it to a range copy would leave the
-// wire header claiming the uncompressed length, and the encoder would then
-// mis-frame every message that follows.
+// compressPayloads compresses each payload in place, except an empty one. The
+// poll decoder decompresses every other payload, so one sent raw would fail
+// the poll. The header length is updated through the slice index: writing it
+// to a range copy would leave the wire header claiming the uncompressed
+// length, and the encoder would then mis-frame every message that follows.
 func (s *SendMessages) compressPayloads() {
 	switch s.Compression {
 	case iggcon.MESSAGE_COMPRESSION_S2,
@@ -154,7 +155,7 @@ func (s *SendMessages) compressPayloads() {
 
 	for i := range s.Messages {
 		payload := s.Messages[i].Payload
-		if len(payload) < 32 {
+		if len(payload) == 0 {
 			continue
 		}
 		switch s.Compression {

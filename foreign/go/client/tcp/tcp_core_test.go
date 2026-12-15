@@ -820,8 +820,8 @@ func TestSendMessages_CachesTheContextAndRefreshesItOnceAfterARefusal(t *testing
 			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
 		}
 	})
-	// The encoder compresses payloads of 32 bytes or more in place, so a second
-	// encode of this batch changes the frame.
+	// The encoder compresses payloads in place, so a second encode of this
+	// batch changes the frame.
 	message, err := iggcon.NewIggyMessage([]byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"))
 	require.NoError(t, err)
 	send := func(servedIncarnation, acceptedIncarnation uint64) error {
