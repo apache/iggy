@@ -530,9 +530,10 @@ How the copy works:
 - The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
   new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
-  into this cluster's bucket, whether or not a consumer reads it. A pass tries at most 8
-  segments, and the next one starts as soon as it ends while it copied one. A segment whose copy
-  fails does not hold back the later ones: the pass goes on with them, and tries the failed ones
+  into this cluster's bucket, whether or not a consumer reads it. A pass copies up to 8 segments
+  at once and lists each one in the copy manifest once its objects are stored, together with the
+  copies that ended meanwhile, and the next pass starts as soon as it ends while it copied one. A
+  segment whose copy fails does not hold back the others, and the passes try the failed ones
   again after the others, the one that failed longest ago first. Each object is copied inside the
   store where the store allows it, see [Copies inside the store](#copies-inside-the-store), and
   otherwise read from the peer's bucket in ranges of 8 MiB as it is written to this one, so no
@@ -629,6 +630,22 @@ without falling back: the pass goes on with the later segments and tries that on
 them. A GCS rewrite that takes several calls resumes a retry with the token of its last answered
 call. Each copy request, a retry included, is sent only while the node runs jobs on the peer's
 store: once the peer retires or fails its identity check, the copies inside the store stop.
+
+##### How fast the copy keeps up
+
+The copies of a shard run as jobs of a class of their own, at most `[tiered_storage.jobs]
+peer_copies` requests at once (8 by default): the copies inside the store, the reads of the peer's
+objects that they need, and the reads and writes of the copy manifests. A copy inside the store
+holds no byte of the node and keeps its slot until the store answers, so these jobs never wait
+behind the node's own segment uploads, and the node's own uploads, merges and sweeps never wait
+behind them. A copy that streams through the node takes a slot of `jobs.uploads` for its put, as
+an upload does.
+
+A copy inside the store between two regions takes as long as the provider takes to move the
+object, and a peer that merges its long-term segments brings a burst of merged segments to copy
+every few minutes. While `geo_peer_copy_behind_segments` stays above zero for long, or
+`geo_peer_copy_exposed_segments_total` grows, raise `peer_copies`. Each slot is one request in
+flight to this cluster's store, or to the peer's for the reads.
 
 What it costs:
 
@@ -2365,6 +2382,7 @@ Alert on these first:
 | `[tiered_storage] fresh_pending_bytes`           | `32 MiB`    | The most bytes of messages one shard holds for sends to geo topics that have not reached their partitions: in the open window, in fresh objects that upload or wait for a slot, and in stored objects whose partition has no room yet. A send past it is answered with 58 and sent again by the client. A send larger than it still gets in while nothing waits on the shard. At least `4 MiB`, one fresh object.                         |
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
+| `[tiered_storage.jobs] peer_copies`              | `8`         | Requests of the copies that `keep_copy` makes that run at once on one shard: the copies inside the store, their reads of the peer's objects and the copy manifests. They never wait behind segment uploads. Raise it while `geo_peer_copy_behind_segments` stays above zero. At least 1.                                                                                                                                                  |
 | `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of the partitions it leads in its bucket, when they changed. A group that commits on read and fails over reads again at most this long, plus the poll interval of the other datacenter. A geo topic can set its own.                                                                                                                                                                 |
 | `[geo] consumer_offset_upload_interval`          | `50 ms`     | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
 | `[geo] positions_poll_interval`                  | `1 s`       | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |

@@ -1385,7 +1385,8 @@ A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
 The listings and reads go to the peer's own tier service, in its
-housekeeping class. A slow or unreachable peer therefore takes no job slot of
+housekeeping class, and the reads of the copies that `keep_copy` makes in its
+class of peer copies. A slow or unreachable peer therefore takes no job slot of
 this cluster's store, and none that a poll of a shadow partition waits for.
 After a listing that fails, the node waits twice as long before the next
 one, up to a minute.

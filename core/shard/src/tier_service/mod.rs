@@ -33,7 +33,10 @@
 //! uploads of fresh objects are a class apart from them, because producers
 //! wait for those and a segment upload can take minutes. Deletes
 //! have their own quota and never wait either, so deletion keeps pace with
-//! uploads.
+//! uploads. The copies of geo peers' segments are a class apart as well: a
+//! copy inside the store holds no byte of the node and takes as long as the
+//! store does, so a burst of them neither waits behind the uploads nor holds
+//! them or housekeeping back.
 //!
 //! Jobs reach the store through [`TierStore`], which retries the calls that
 //! are safe to repeat, puts whose body is held in memory included, fails a
@@ -97,6 +100,9 @@ pub struct TierServiceConfig {
     pub delete: ClassLimits,
     /// The caps of [`TierJobClass::Housekeeping`] jobs.
     pub housekeeping: ClassLimits,
+    /// The caps of [`TierJobClass::PeerCopy`], the copies of geo peers'
+    /// segments.
+    pub peer_copy: ClassLimits,
     /// How the store of the service times, retries and splits its calls.
     pub calls: StoreCallPolicy,
 }
@@ -111,6 +117,7 @@ impl TierServiceConfig {
             TierJobClass::SpeculativeFetch => self.speculative_fetch,
             TierJobClass::Delete => self.delete,
             TierJobClass::Housekeeping => self.housekeeping,
+            TierJobClass::PeerCopy => self.peer_copy,
         }
     }
 }
@@ -144,6 +151,10 @@ impl Default for TierServiceConfig {
             },
             housekeeping: ClassLimits {
                 jobs: 1,
+                bytes: None,
+            },
+            peer_copy: ClassLimits {
+                jobs: 8,
                 bytes: None,
             },
             calls: StoreCallPolicy::default(),
@@ -335,7 +346,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 6]>,
+    classes: RefCell<[ClassState; 7]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -436,13 +447,14 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 6], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; 7], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
-        | TierJobClass::Delete => true,
+        | TierJobClass::Delete
+        | TierJobClass::PeerCopy => true,
         TierJobClass::SpeculativeFetch => !waits(TierJobClass::DemandFetch),
         TierJobClass::Housekeeping => {
             !waits(TierJobClass::DemandFetch)
@@ -461,5 +473,6 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::SpeculativeFetch => 3,
         TierJobClass::Delete => 4,
         TierJobClass::Housekeeping => 5,
+        TierJobClass::PeerCopy => 6,
     }
 }

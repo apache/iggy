@@ -58,17 +58,23 @@ pub enum TierJobClass {
     /// Verify passes, manifests and the orphan sweep, which run when the shard
     /// is idle.
     Housekeeping,
+    /// The copies of a geo peer's segments into this cluster's store, with
+    /// the reads and writes of their manifests. A copy inside the store holds
+    /// no byte of the node, so it has slots of its own and never waits behind
+    /// an [`Self::Upload`].
+    PeerCopy,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
         Self::SpeculativeFetch,
         Self::Delete,
         Self::Housekeeping,
+        Self::PeerCopy,
     ];
 }
 

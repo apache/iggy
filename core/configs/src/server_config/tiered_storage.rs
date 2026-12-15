@@ -492,6 +492,12 @@ pub struct TierJobsConfig {
     /// when they are all taken.
     #[serde(default = "default_parts_in_flight")]
     pub parts_in_flight: u32,
+    /// Copies of the segments of the geo peers that keep a copy, with the
+    /// reads and writes of their manifests. A copy inside the store holds no
+    /// byte of the node, so these have slots of their own and never wait
+    /// behind a segment upload.
+    #[serde(default = "default_peer_copies")]
+    pub peer_copies: u32,
 }
 
 /// What the `mock_s3` backend adds to the time of each store call.
@@ -576,6 +582,7 @@ impl Default for TierJobsConfig {
             housekeeping: default_housekeeping(),
             second_attempts: default_second_attempts(),
             parts_in_flight: default_parts_in_flight(),
+            peer_copies: default_peer_copies(),
         }
     }
 }
@@ -652,7 +659,8 @@ impl Display for TierJobsConfig {
             f,
             "{{ demand_fetches: {}, demand_fetch_bytes: {}, uploads: {}, upload_bytes: {}, \
              fresh_uploads: {}, speculative_fetches: {}, speculative_fetch_bytes: {}, \
-             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {} }}",
+             deletes: {}, housekeeping: {}, second_attempts: {}, parts_in_flight: {}, \
+             peer_copies: {} }}",
             self.demand_fetches,
             self.demand_fetch_bytes,
             self.uploads,
@@ -664,6 +672,7 @@ impl Display for TierJobsConfig {
             self.housekeeping,
             self.second_attempts,
             self.parts_in_flight,
+            self.peer_copies,
         )
     }
 }
@@ -745,6 +754,7 @@ impl TieredStorageConfig {
             ("housekeeping", jobs.housekeeping),
             ("second_attempts", jobs.second_attempts),
             ("parts_in_flight", jobs.parts_in_flight),
+            ("peer_copies", jobs.peer_copies),
         ];
         if let Some((name, _)) = counts.iter().find(|(_, count)| *count == 0) {
             return refuse(&format!("jobs.{name} must be greater than zero"));
@@ -1081,6 +1091,10 @@ const fn default_second_attempts() -> u32 {
 }
 
 const fn default_parts_in_flight() -> u32 {
+    8
+}
+
+const fn default_peer_copies() -> u32 {
     8
 }
 
@@ -1852,6 +1866,26 @@ mod tests {
         ] {
             assert!(printed.contains(shown), "{shown} in {printed}");
         }
+    }
+
+    #[test]
+    fn given_the_peer_copies_key_when_reading_the_section_should_default_take_and_refuse_zero() {
+        let default: TieredStorageConfig =
+            serde_json::from_str(r#"{"backend": "s3", "bucket": "b", "region": "r"}"#).unwrap();
+        let set: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 32}}"#,
+        )
+        .unwrap();
+        let zero: TieredStorageConfig = serde_json::from_str(
+            r#"{"backend": "s3", "bucket": "b", "region": "r", "jobs": {"peer_copies": 0}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(default.jobs.peer_copies, 8);
+        assert!(default.to_string().contains("peer_copies: 8"), "{default}");
+        assert_eq!(set.jobs.peer_copies, 32);
+        assert!(set.validate().is_ok(), "{set}");
+        assert!(zero.validate().is_err(), "{zero}");
     }
 
     #[test]

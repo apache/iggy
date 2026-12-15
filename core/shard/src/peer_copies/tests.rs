@@ -148,7 +148,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// refuses the puts of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and reports the CRC32C that `copy_crc32c` says. With
-/// `copy_yields` set, each such copy lets other tasks run before it starts.
+/// `copy_yields` set, each such copy lets other tasks run before it starts,
+/// and the copy to `slow_copy` lets them run several times.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -159,7 +160,10 @@ struct Bucket {
     copy_error: Cell<Option<fn() -> ObjectStoreError>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
+    slow_copy: RefCell<Option<String>>,
     copies: RefCell<Vec<String>>,
+    copies_in_flight: Cell<usize>,
+    most_copies_in_flight: Cell<usize>,
 }
 
 impl Bucket {
@@ -327,38 +331,61 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
-            if self.copy_yields.get() {
-                yield_once().await;
-            }
-            assert_eq!(*source, peer_source());
-            admits()?;
-            self.copies.borrow_mut().push(to.to_owned());
-            if let Some(error) = self.copy_error.get() {
-                return Err(error());
-            }
-            let Some(peer) = self.copies_from.borrow().clone() else {
-                return Err(iggy_object_store::copies_unsupported());
-            };
-            let bytes = ObjectStore::get_range(&*peer, from, 0..u64::MAX)
-                .await?
-                .bytes;
-            let crc32c = crc32c::crc32c(&bytes);
-            ObjectStore::put(
-                &*self.store,
-                to,
-                PutBody::from_bytes(bytes),
-                &PutOptions::default(),
-            )
-            .await?;
-            Ok(CopiedObject {
-                crc32c: match self.copy_crc32c.get() {
-                    Reported::Actual => Some(crc32c),
-                    Reported::Value(value) => Some(value),
-                    Reported::Nothing => None,
-                },
-            })
+            let in_flight = self.copies_in_flight.get() + 1;
+            self.copies_in_flight.set(in_flight);
+            self.most_copies_in_flight
+                .set(self.most_copies_in_flight.get().max(in_flight));
+            let copied = self.copy_inside(source, from, to, admits).await;
+            self.copies_in_flight.set(in_flight - 1);
+            copied
         }
         .boxed_local()
+    }
+}
+
+impl Bucket {
+    async fn copy_inside(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        admits: &PeerAdmits,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
+            4
+        } else {
+            usize::from(self.copy_yields.get())
+        };
+        for _ in 0..yields {
+            yield_once().await;
+        }
+        assert_eq!(*source, peer_source());
+        admits()?;
+        self.copies.borrow_mut().push(to.to_owned());
+        if let Some(error) = self.copy_error.get() {
+            return Err(error());
+        }
+        let Some(peer) = self.copies_from.borrow().clone() else {
+            return Err(iggy_object_store::copies_unsupported());
+        };
+        let bytes = ObjectStore::get_range(&*peer, from, 0..u64::MAX)
+            .await?
+            .bytes;
+        let crc32c = crc32c::crc32c(&bytes);
+        ObjectStore::put(
+            &*self.store,
+            to,
+            PutBody::from_bytes(bytes),
+            &PutOptions::default(),
+        )
+        .await?;
+        Ok(CopiedObject {
+            crc32c: match self.copy_crc32c.get() {
+                Reported::Actual => Some(crc32c),
+                Reported::Value(value) => Some(value),
+                Reported::Nothing => None,
+            },
+        })
     }
 }
 
@@ -527,12 +554,12 @@ fn given_published_segments_when_copying_should_store_each_before_the_manifest_l
             version(1),
             key(&copy_root(), 0, 9, SegmentObject::Index),
             key(&copy_root(), 0, 9, SegmentObject::Log),
-            version(2),
             key(&copy_root(), 10, 19, SegmentObject::Index),
             key(&copy_root(), 10, 19, SegmentObject::Log),
-            version(3),
+            version(2),
         ],
-        "a version that lists nothing comes before the first object"
+        "a version that lists nothing comes before the first object, and one version lists the \
+         copies that ended together"
     );
 }
 
@@ -1218,6 +1245,83 @@ fn given_a_store_that_copies_inside_itself_when_copying_should_stream_nothing_th
     );
 }
 
+/// A probe that knows the store copies inside itself, as after the first
+/// copy of a peer on the shard.
+fn answered_probe(peer: &Rc<MemoryStore>) -> Rc<CopyProbe> {
+    let probe = Rc::default();
+    let first = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .run(&server_side_bucket(peer), Some(peer));
+    assert_eq!(first.server_side_objects, 2);
+    probe
+}
+
+#[test]
+fn given_several_missing_segments_when_copying_inside_the_store_should_copy_them_at_once() {
+    let peer = peer_with(&[(0, 9), (10, 19), (20, 29)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    let wanted = manifest(None, &[(0, 9), (10, 19), (20, 29)]);
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(wanted.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.most_copies_in_flight.get(), 3);
+    assert_eq!(outcome.copied_segments, 3);
+    assert_eq!(outcome.server_side_objects, 6);
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
+#[test]
+fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_queue_the_keys_of_every_copy()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19), (20, 29)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 20, 29, SegmentObject::Log));
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19), (20, 29)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert!(outcome.error.is_some());
+    assert!(
+        own.copies
+            .borrow()
+            .contains(&key(&copy_root(), 20, 29, SegmentObject::Log)),
+        "the copy in flight ended"
+    );
+    assert_eq!(outcome.copied_segments, 0);
+    assert_eq!(outcome.failed, []);
+    assert_eq!(own.manifest(), Some(manifest(None, &[])));
+    let pending: BTreeSet<&str> = outcome
+        .pending
+        .iter()
+        .map(|pending| pending.key.as_str())
+        .collect();
+    let copied: Vec<String> = [(0, 9), (10, 19), (20, 29)]
+        .into_iter()
+        .flat_map(|(start, end)| {
+            SegmentObject::ALL.map(|object| key(&copy_root(), start, end, object))
+        })
+        .collect();
+    assert_eq!(
+        pending,
+        copied.iter().map(String::as_str).collect::<BTreeSet<_>>()
+    );
+}
+
 /// The pass asks once and streams the rest, and the shard remembers the
 /// refusal for the passes after it.
 #[test]
@@ -1832,7 +1936,7 @@ fn given_a_manifest_write_that_fails_after_both_uploads_when_the_peer_trims_the_
  {
     let peer = peer_with(&[(0, 9), (10, 19)]);
     let own = Bucket::default();
-    *own.refuse.borrow_mut() = Some("manifest-00000000000000000003.bin");
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
 
     let failed = Pass::of(wanted).run(&own, Some(&peer));
@@ -1841,6 +1945,8 @@ fn given_a_manifest_write_that_fails_after_both_uploads_when_the_peer_trims_the_
     assert_eq!(
         objects(failed.pending.iter().map(|pending| &pending.key)),
         [
+            key(&copy_root(), 0, 9, SegmentObject::Log),
+            key(&copy_root(), 0, 9, SegmentObject::Index),
             key(&copy_root(), 10, 19, SegmentObject::Log),
             key(&copy_root(), 10, 19, SegmentObject::Index),
         ]
@@ -1850,6 +1956,8 @@ fn given_a_manifest_write_that_fails_after_both_uploads_when_the_peer_trims_the_
     let trimmed = manifest(Some(19), &[]);
     Pass::after(&failed, trimmed, 12 * HOUR).run(&own, Some(&peer));
 
-    assert_eq!(own.holds(10, 19, SegmentObject::Log), None);
-    assert_eq!(own.holds(10, 19, SegmentObject::Index), None);
+    for (start, end) in [(0, 9), (10, 19)] {
+        assert_eq!(own.holds(start, end, SegmentObject::Log), None);
+        assert_eq!(own.holds(start, end, SegmentObject::Index), None);
+    }
 }

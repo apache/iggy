@@ -659,10 +659,16 @@ where
     }
 
     /// Where the copies of this peer's segments read them: the peer's tier
-    /// service, in the housekeeping class, gated on each read as a job is.
+    /// service, in the class of peer copies, so the copies and the manifest
+    /// reads never queue behind each other. Gated on each read as a job is.
     #[must_use]
     pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
-        self.manifest_objects()
+        Rc::new(PeerObjects {
+            origin: self.origin.clone(),
+            reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::PeerCopy),
+            status: self.status.clone(),
+            polls: false,
+        })
     }
 
     /// The reads of the polls of this peer's shadow partitions, in `class`
@@ -801,8 +807,10 @@ mod tests {
     )]
 
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use futures::FutureExt;
+    use futures::channel::oneshot;
     use iggy_object_store::{
         IdentityRead, ListRequest, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
         RecordingStore, StoreIdentity, TierExecutor, TierJobClass, TierJobRequest, TierScope,
@@ -1359,6 +1367,51 @@ mod tests {
                 .serves_jobs()
         );
         assert!(retired(verified).after(PeerRead::Found(PEER)).retired);
+    }
+
+    #[compio::test]
+    async fn given_a_running_housekeeping_job_when_a_copy_reads_the_peer_should_not_wait_for_it() {
+        let key = KeyLayout::new("iggy")
+            .unwrap()
+            .manifest_key(&iggy_object_store::ObjectPrefix {
+                stream_id: 1,
+                topic_id: 1,
+                partition_id: 0,
+                created_revision: 4,
+            });
+        let stored = claimed(PEER);
+        stored
+            .put(&key, PutBody::from_bytes("bytes"), &PutOptions::default())
+            .await
+            .unwrap();
+        let peer = peer("dc-b", RecordingStore::new(stored));
+        peer.status
+            .set(PeerStatus::default().after(PeerRead::Found(PEER)));
+        let service = peer.service().unwrap();
+        let scope = TierScope::new();
+        let (open, gate) = oneshot::channel::<()>();
+        let sweep = service.submit(
+            TierJobRequest::new(TierJobClass::Housekeeping, scope.token()),
+            move |_store| async move {
+                let _: Result<(), _> = gate.await;
+            },
+        );
+        while service.load(TierJobClass::Housekeeping).running == 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let read = compio::time::timeout(
+            Duration::from_secs(10),
+            peer.copy_objects().get_range(&key, 0..5),
+        )
+        .await;
+
+        assert!(
+            matches!(&read, Ok(Ok(range)) if range.bytes.as_ref() == b"bytes"),
+            "{read:?}"
+        );
+        open.send(()).unwrap();
+        sweep.await.unwrap();
     }
 
     /// Once its origin retired, a peer takes the reads of polls alone: no

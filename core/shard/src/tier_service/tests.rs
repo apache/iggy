@@ -67,6 +67,7 @@ fn single_slots() -> TierServiceConfig {
         speculative_fetch: one,
         delete: one,
         housekeeping: one,
+        peer_copy: one,
         calls: StoreCallPolicy::default(),
     }
 }
@@ -399,6 +400,52 @@ async fn given_uploads_at_their_cap_when_a_fresh_upload_comes_should_start_it_at
         open.send(()).unwrap();
     }
     assert!(upload.await.is_ok() && waiting_upload.await.is_ok() && next_fresh.await.is_ok());
+}
+
+/// A copy inside the store holds no byte of the node and waits on the store
+/// alone, and a geo peer's merges bring them in bursts.
+#[compio::test]
+async fn given_uploads_at_their_cap_and_one_waiting_when_a_peer_copy_comes_should_start_it_at_once()
+{
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let job = |class, name| gated(&service, request(class, &scope), name, &started);
+    let (open_upload, upload) = job(TierJobClass::Upload, "upload");
+    let (open_waiting_upload, waiting_upload) = job(TierJobClass::Upload, "waiting upload");
+    let (open_copy, copy) = job(TierJobClass::PeerCopy, "copy");
+    until(|| started.borrow().len() == 2).await;
+    settle().await;
+    assert_eq!(*started.borrow(), ["upload", "copy"]);
+
+    for open in [open_upload, open_waiting_upload, open_copy] {
+        open.send(()).unwrap();
+    }
+    assert!(upload.await.is_ok() && waiting_upload.await.is_ok() && copy.await.is_ok());
+}
+
+#[compio::test]
+async fn given_a_waiting_peer_copy_when_housekeeping_comes_should_start_it_at_once() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let job = |class, name| gated(&service, request(class, &scope), name, &started);
+    let (open_copy, copy) = job(TierJobClass::PeerCopy, "copy");
+    let (open_waiting_copy, waiting_copy) = job(TierJobClass::PeerCopy, "waiting copy");
+    let (open_sweep, sweep) = job(TierJobClass::Housekeeping, "sweep");
+    until(|| started.borrow().len() == 2).await;
+    settle().await;
+    assert_eq!(*started.borrow(), ["copy", "sweep"]);
+    assert_eq!(service.load(TierJobClass::PeerCopy).queued, 1);
+
+    open_copy.send(()).unwrap();
+    assert_eq!(copy.await, Ok("copy"));
+    until(|| started.borrow().len() == 3).await;
+    assert_eq!(*started.borrow(), ["copy", "sweep", "waiting copy"]);
+    for open in [open_waiting_copy, open_sweep] {
+        open.send(()).unwrap();
+    }
+    assert!(waiting_copy.await.is_ok() && sweep.await.is_ok());
 }
 
 #[compio::test]

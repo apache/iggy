@@ -363,7 +363,9 @@ struct StartedCopy {
     token: TierScopeToken,
 }
 
-/// [`PeerCopyStore`] over the tier service of this node's own store.
+/// [`PeerCopyStore`] over the tier service of this node's own store. Its
+/// requests run in [`TierJobClass::PeerCopy`], except the streamed puts,
+/// whose bytes pass through the node as an upload's do.
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -388,7 +390,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         key: &'a str,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
-        let request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
+        let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
         let key = key.to_owned();
         let job = self.executor.submit(request, move |store| async move {
             match ObjectStore::get_range(&*store, &key, 0..u64::MAX).await {
@@ -411,7 +413,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let request =
-            TierJobRequest::new(TierJobClass::Upload, token.clone()).with_bytes(body.len());
+            TierJobRequest::new(TierJobClass::PeerCopy, token.clone()).with_bytes(body.len());
         let key = key.to_owned();
         let options = PutOptions {
             mode: PutMode::IfAbsent,
@@ -464,7 +466,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             let mut keys = Vec::new();
             let mut next: Option<String> = None;
             loop {
-                let job_request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
+                let job_request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
                 let page_prefix = prefix.to_owned();
                 let continuation = next.clone();
                 let page = self
@@ -522,8 +524,6 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         RemoteSegments::peer_copy(self.executor.clone(), layout, cache, slot)
     }
 
-    /// An upload whose bytes never pass through this node, so it holds no
-    /// bytes of the cap of its class.
     fn copy<'a>(
         &'a self,
         source: &'a CopySource,
@@ -533,7 +533,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
-        let request = TierJobRequest::new(TierJobClass::Upload, token.clone());
+        let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
         let (source, from, to) = (source.clone(), from.to_owned(), to.to_owned());
         let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {

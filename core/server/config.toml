@@ -1841,6 +1841,12 @@ handshake_grace = "10 s"
 # 'parts_in_flight' are the parts of uploads in parts that run at once (see
 # 'part_size'), over every upload of the shard. An upload with no part in flight
 # sends one even when they are all taken.
+# 'peer_copies' are the requests of the copies of geo peers with 'keep_copy':
+# the copies inside the store, the reads of the peer's objects they need and
+# the copy manifests. A copy inside the store holds no byte of the node and
+# keeps its slot until the store answers, so they have slots of their own and
+# never wait behind 'uploads'. Raise it while geo_peer_copy_behind_segments
+# stays above zero. A copy that streams through the node puts in 'uploads'.
 #[tiered_storage.jobs]
 #demand_fetches = 16
 #demand_fetch_bytes = "64 MiB"
@@ -1853,6 +1859,7 @@ handshake_grace = "10 s"
 #housekeeping = 1
 #second_attempts = 4
 #parts_in_flight = 8
+#peer_copies = 8
 # The gcs backend: Google Cloud Storage, over its JSON API. A put is a
 # create-only upload where it must be (ifGenerationMatch=0), and GCS checks
 # the CRC32C of each body. GCS takes one write per second to one object name,

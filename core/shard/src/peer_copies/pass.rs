@@ -71,7 +71,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::channel::oneshot;
 use futures::future::{self, FutureExt, LocalBoxFuture};
-use futures::stream;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use iggy_object_store::{
     CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ManifestWriter,
     ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
@@ -79,8 +79,8 @@ use iggy_object_store::{
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
-/// The most segments one pass tries to copy, so a long backlog does not
-/// hold a pass, and the trims it misses meanwhile, for long.
+/// The most segments one pass tries to copy, all at once, so a long backlog
+/// does not hold a pass, and the trims it misses meanwhile, for long.
 pub const SEGMENTS_PER_PASS: usize = 8;
 
 /// The bytes of one ranged read of the peer's store while an object is
@@ -484,6 +484,16 @@ pub struct CopyPassOutcome {
 }
 
 impl CopyPassOutcome {
+    /// Count what the copy of one segment did.
+    fn count(&mut self, copied: &CopiedSegment) {
+        self.copied_bytes += copied.bytes;
+        self.server_side_objects += copied.server_side_objects;
+        self.server_side_bytes += copied.server_side_bytes;
+        self.streamed_objects += copied.streamed_objects;
+        self.fallback = copied.fallback.or(self.fallback);
+        self.refused = self.refused.or(copied.refused);
+    }
+
     /// Queue `key` for deletion at `now`, once.
     fn queue(&mut self, key: String, now: u64) {
         if self.queued.insert(key.clone()) {
@@ -809,9 +819,11 @@ impl CopyPass {
         Ok(())
     }
 
-    /// Copy the wanted segments the copy lacks, oldest first and those that
-    /// failed before last, each listed once its objects are stored. A
-    /// segment whose copy fails leaves the later ones to go on.
+    /// Copy the wanted segments the copy lacks, all at once, started oldest
+    /// first and those that failed before last. Each is listed once its
+    /// objects are stored, in one version with the copies that ended while
+    /// the version before was stored. A segment whose copy fails leaves the
+    /// others to go on.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
@@ -857,43 +869,99 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
+        let mut copies: FuturesUnordered<_> = attempts
+            .iter()
+            .map(|segment| async move {
+                let mut copied = CopiedSegment::default();
+                let result = self
+                    .copy_segment(own, peer, segment, &mut copied, token)
+                    .await;
+                (segment, copied, result)
+            })
+            .collect();
         let mut first_error = None;
-        for segment in attempts {
-            if let Err(error) = self.copy_segment(own, peer, &segment, outcome, token).await {
-                outcome.failed.push(bounds(&segment));
-                let _: &mut String = first_error.get_or_insert(error);
+        // Set once a version could not be stored. The copies in flight still
+        // end, and their keys wait in the queue as that version's do.
+        let mut stopped = None;
+        while let Some(first) = copies.next().await {
+            let mut ended = vec![first];
+            while let Some(Some(next)) = copies.next().now_or_never() {
+                ended.push(next);
+            }
+            let mut stored = Vec::new();
+            for (segment, copied, result) in ended {
+                outcome.count(&copied);
+                match result {
+                    Ok(()) => stored.push(segment),
+                    Err(error) => {
+                        outcome.failed.push(bounds(segment));
+                        if copied.sent {
+                            self.queue_objects(segment, outcome);
+                        }
+                        let _: &mut String = first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if stored.is_empty() {
                 continue;
             }
-            let Some(held) = outcome.held.as_ref() else {
-                break;
-            };
-            let mut segments: Vec<&ManifestSegment> = held.manifest.segments.iter().collect();
-            segments.push(&segment);
-            segments.sort_by_key(|listed| listed.start_offset);
-            let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
-            // A write that failed may have stored the version, or another
-            // primary's may name these keys, so they wait in the queue, which
-            // drops them once a held version names them.
-            if let Err(error) = self.store_manifest(own, next, outcome, token).await {
-                for object in SegmentObject::ALL {
-                    outcome.queue(self.copy_key(&self.wanted, &segment, object), self.now);
-                }
-                return Err(error);
+            if stopped.is_none()
+                && let Err(error) = self.list_copied(own, &stored, outcome, token).await
+            {
+                stopped = Some(error);
             }
-            outcome.copied_segments += 1;
+            if stopped.is_some() {
+                // A write that failed may have stored the version, or another
+                // primary's may name these keys, so they wait in the queue,
+                // which drops them once a held version names them.
+                for segment in stored {
+                    self.queue_objects(segment, outcome);
+                }
+            }
         }
-        first_error.map_or(Ok(()), Err)
+        stopped.or(first_error).map_or(Ok(()), Err)
     }
 
-    /// Copy the `.index` and then the `.log` of `segment`. On a failure
-    /// both keys wait to be deleted: a put that failed may have stored its
-    /// object, and the `.index` may be stored already.
+    /// Store the version of the copy manifest after the held one, which
+    /// lists `copied` too.
+    async fn list_copied(
+        &self,
+        own: &dyn PeerCopyStore,
+        copied: &[&ManifestSegment],
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        let Some(held) = outcome.held.as_ref() else {
+            return Err("the copy manifest is not held".to_owned());
+        };
+        let mut segments: Vec<&ManifestSegment> = held
+            .manifest
+            .segments
+            .iter()
+            .chain(copied.iter().copied())
+            .collect();
+        segments.sort_by_key(|listed| listed.start_offset);
+        let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
+        self.store_manifest(own, next, outcome, token).await?;
+        outcome.copied_segments += copied.len();
+        Ok(())
+    }
+
+    /// Queue both objects of `segment` in the copy for deletion.
+    fn queue_objects(&self, segment: &ManifestSegment, outcome: &mut CopyPassOutcome) {
+        for object in SegmentObject::ALL {
+            outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
+        }
+    }
+
+    /// Copy the `.index` and then the `.log` of `segment`, counting what it
+    /// did in `copied`.
     async fn copy_segment(
         &self,
         own: &dyn PeerCopyStore,
         peer: &Rc<dyn RemoteObjects>,
         segment: &ManifestSegment,
-        outcome: &mut CopyPassOutcome,
+        copied: &mut CopiedSegment,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
@@ -902,14 +970,14 @@ impl CopyPass {
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
             .size;
-        let copied = [
+        let objects = [
             (SegmentObject::Index, index_size, None),
             (SegmentObject::Log, segment.size, Some(segment.crc32c)),
         ];
         // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
-        for (segment_object, size, crc32c) in copied {
+        for (segment_object, size, crc32c) in objects {
             let from = self.peer_key(segment, segment_object);
             let to = self.copy_key(&self.wanted, segment, segment_object);
             let copied_key = CopiedKey {
@@ -918,14 +986,11 @@ impl CopyPass {
                 size,
                 crc32c,
             };
-            let copy = self.copy_object(own, peer, &copied_key, &mut claim, outcome, token);
-            if let Err(error) = copy.await {
-                for object in SegmentObject::ALL {
-                    outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
-                }
-                return Err(error);
-            }
-            outcome.copied_bytes += size;
+            // A copy that fails may have stored its object.
+            copied.sent = true;
+            self.copy_object(own, peer, &copied_key, &mut claim, copied, token)
+                .await?;
+            copied.bytes += size;
         }
         Ok(())
     }
@@ -940,7 +1005,7 @@ impl CopyPass {
         peer: &Rc<dyn RemoteObjects>,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
-        outcome: &mut CopyPassOutcome,
+        copied: &mut CopiedSegment,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let fallback = match &self.server_side {
@@ -963,8 +1028,8 @@ impl CopyPass {
                                     side.probe.copies();
                                     *claim = None;
                                 }
-                                outcome.server_side_objects += 1;
-                                outcome.server_side_bytes += object.size;
+                                copied.server_side_objects += 1;
+                                copied.server_side_bytes += object.size;
                                 return Ok(());
                             }
                             Some(fallback) => {
@@ -973,7 +1038,7 @@ impl CopyPass {
                                     self.now,
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
-                                    outcome.refused = Some(fallback);
+                                    copied.refused = Some(fallback);
                                 }
                                 *claim = None;
                                 fallback
@@ -987,8 +1052,8 @@ impl CopyPass {
         own.put(object.to, body, object.crc32c, token)
             .await
             .map_err(|error| format!("copying {} failed: {error}", object.from))?;
-        outcome.streamed_objects += 1;
-        outcome.fallback = Some(fallback);
+        copied.streamed_objects += 1;
+        copied.fallback = Some(fallback);
         Ok(())
     }
 
@@ -1271,6 +1336,21 @@ impl CopyPass {
             })
             .collect()
     }
+}
+
+/// What the copy of one segment did, for the outcome of its pass.
+#[derive(Debug, Default)]
+struct CopiedSegment {
+    /// The bytes of the objects it stored.
+    bytes: u64,
+    server_side_objects: usize,
+    server_side_bytes: u64,
+    streamed_objects: usize,
+    fallback: Option<CopyFallback>,
+    refused: Option<CopyFallback>,
+    /// A copy of one of its objects was sent, so both of its keys may hold
+    /// an object.
+    sent: bool,
 }
 
 /// One object that a pass copies: its key in the peer's store and in the
