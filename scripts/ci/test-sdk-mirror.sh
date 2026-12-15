@@ -124,13 +124,22 @@ for sdk in php swift; do
 done
 
 git tag -f php-sdk-1.2.3 "$latest"
-if sync_sdk php > "$temp/rejected" 2>&1; then
-    echo "Unexpectedly accepted a moved PHP tag" >&2
-    exit 1
-fi
-grep -q 'Refusing to move refs/tags/v1.2.3' "$temp/rejected"
+sync_sdk php > "$temp/conflict" 2>&1
+grep -q '::warning::.*refs/tags/v1.2.3' "$temp/conflict"
 [[ $(sort -u "$temp/php.keys" | wc -l) == 3 ]]
 git --git-dir="$temp/php.git" show-ref | diff "$temp/php.refs" -
+
+sed 's/^version = .*/version = "1.2.4"/' foreign/php/Cargo.toml > "$temp/next.toml"
+mv "$temp/next.toml" foreign/php/Cargo.toml
+git commit -qam 'Release the PHP correction while the old tag still conflicts'
+git tag php-sdk-1.2.4
+sync_sdk php
+(
+    cd "$temp/php.git"
+    [[ $(git rev-parse v1.2.3) == $(awk '$2 == "refs/tags/v1.2.3" {print $1}' "$temp/php.refs") ]]
+    [[ $(git rev-parse v1.2.4) == $(git rev-parse main) ]]
+    git grep -q '^version = "1\.2\.4"$' main -- Cargo.toml
+)
 
 echo 'public static let sdkVersion = "1.2.3"' > foreign/swift/Sources/Iggy/Iggy.swift
 git commit -qam 'Prepare the Swift vote'

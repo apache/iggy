@@ -133,15 +133,19 @@ jobs:
 
           release() {
             local source=$1 version=$2 tag="refs/tags/v$2" declared target
-            git merge-base --is-ancestor "$source" iggy/master
             if git show-ref --verify --quiet "$tag"; then
               if [[ $(git log -1 --format='%(trailers:key=Iggy-Commit,valueonly)' "$tag") != "$source" ]]; then
+                if [[ "$sdk" == php ]]; then
+                  echo "::warning::Keeping $tag unchanged. The source tag php-sdk-$version moved to $source."
+                  return
+                fi
                 echo "::error::Refusing to move $tag"
                 exit 1
               fi
               return
             fi
 
+            git merge-base --is-ancestor "$source" iggy/master
             if [[ "$sdk" == php ]]; then
               declared=$(git show "$source:foreign/php/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p')
             else
