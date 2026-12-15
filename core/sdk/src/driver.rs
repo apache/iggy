@@ -24,7 +24,9 @@ use crate::links::{
     Frame, LateReply, Link, ReplicaLinks, Reply, Target, committing_cancel_requested,
     committing_cancelled, lost_link, pause_before_retry, read_reply,
 };
-use crate::session_owner::{LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner};
+use crate::session_owner::{
+    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner,
+};
 use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -751,16 +753,7 @@ impl OperationDriver {
         let late = ticket
             .settlement()
             .filter(|_| committing)
-            .map(|settlement| -> LateReply {
-                // That reply can come after the link left the table, so the callback holds it.
-                let link = Arc::clone(&hop.link);
-                Box::new(move |reply| {
-                    if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
-                        settlement.settle(uncertain);
-                    }
-                    drop(link);
-                })
-            });
+            .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
         let answered = self
             .reply_or_move(
                 hop.link
@@ -1858,6 +1851,23 @@ struct CallReply {
 /// applies the same list to the error id of a deferred poll reply.
 pub const fn fetch_error_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Request.proves_nothing_stored(error)
+}
+
+/// Settles `settlement` with the reply to the cancel of the committing `request`. That reply can
+/// come after the link left the table, so the callback holds `link`.
+fn late_settlement(
+    settlement: FetchSettlement,
+    request: &RequestHeader,
+    fetch: bool,
+    link: Arc<Link>,
+) -> LateReply {
+    let request = *request;
+    Box::new(move |reply| {
+        if let Some(uncertain) = late_uncertain(&request, fetch, reply) {
+            settlement.settle(uncertain);
+        }
+        drop(link);
+    })
 }
 
 /// The targets whose outcome the reply to the cancel of a committing request leaves unknown, or

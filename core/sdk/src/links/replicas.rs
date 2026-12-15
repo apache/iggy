@@ -1378,15 +1378,7 @@ impl LinksShared {
                 || roster.nodes.len() > 1
                 || (!table.slots.is_empty()
                     && wanted.keys().any(|id| !table.slots.contains_key(id)));
-            let reached = table
-                .bootstrap
-                .as_ref()
-                .map(|bootstrap| &bootstrap.endpoint)
-                .or_else(|| {
-                    let id = wanted.keys().next()?;
-                    table.slots.get(id).map(|slot| &slot.endpoint)
-                })
-                .cloned();
+            let reached = table.reached_endpoint(&wanted);
             drop(table);
             (clustered, reached)
         };
@@ -2035,6 +2027,19 @@ impl Table {
         if self.ipc_replica == Some(id) && matches!(link.transport(), Transport::Tcp { .. }) {
             self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
         }
+    }
+
+    /// The endpoint that reached the node of the one-node roster `wanted`:
+    /// that of the bootstrap link, else the one its slot already has.
+    fn reached_endpoint(&self, wanted: &BTreeMap<u8, String>) -> Option<String> {
+        self.bootstrap
+            .as_ref()
+            .map(|bootstrap| &bootstrap.endpoint)
+            .or_else(|| {
+                let id = wanted.keys().next()?;
+                self.slots.get(id).map(|slot| &slot.endpoint)
+            })
+            .cloned()
     }
 
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
