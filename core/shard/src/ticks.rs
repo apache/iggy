@@ -1579,7 +1579,9 @@ where
 {
     let proof_op = partition.consensus().view_log_repair_op();
     let fetch_ready = partition.repair_fetch_ready();
-    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks);
+    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks)
+        .max(partition.repair_answer_wait_ticks(repair_retry_ticks));
+    partition.age_repair_request();
     let mut silent_retry = false;
     let retry_due = partition.repair_mut().is_some_and(|session| {
         if !session_live || !fetch_ready {
@@ -1638,6 +1640,7 @@ where
     // would rotate a served session away while this replica's own
     // walk stalls.
     due.map(|stalled| {
+        partition.note_repair_request();
         let walk_owns_progress = group_is_walk_stalled(&partition_gap_probe(partition));
         (
             stalled,

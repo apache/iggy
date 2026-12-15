@@ -28,6 +28,7 @@ use consensus::{
 use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
+use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -463,15 +464,16 @@ where
         let Some(session) = self.repair().copied() else {
             return RepairIngest::Handled;
         };
-        let consensus = self.consensus();
         // NOT `is_normal` alone: a primary-elect repairing toward its parked
         // merged log runs this in `ViewChange`, and dropping the session on its
         // first inbound frame leaves the coverage scan re-arming every tick over
         // a stream it can never keep.
-        if !repair_session_live(consensus) || consensus.view() != session.view {
+        if !repair_session_live(self.consensus()) || self.consensus().view() != session.view {
             self.set_repair(None);
             return RepairIngest::Handled;
         }
+        self.note_repair_answer();
+        let consensus = self.consensus();
         if header.op <= consensus.commit_min() || header.op > session.fetch_to_op {
             return RepairIngest::Handled;
         }
@@ -918,6 +920,19 @@ where
             op += 1;
         }
         Some(op)
+    }
+
+    /// Whether the prepares of this backup still arrive in order: no op
+    /// arrived past a missing one, neither held in the journal nor dropped by
+    /// the gap check, so the missing op may still be on its way.
+    #[must_use]
+    pub fn receives_prepares_in_order(&self) -> bool {
+        let journal = &self.log.journal().inner;
+        let commit_min = self.consensus().commit_min();
+        self.prepare_gap_skipped_op.get() <= commit_min
+            && journal
+                .last_op()
+                .is_none_or(|last| last <= journal.held_through(commit_min))
     }
 
     /// The next chunk to pull right after a `RepairDone` while a floor holds

@@ -17,6 +17,9 @@
 
 use super::*;
 
+/// Long enough that no sweep arms before a test drives the debounce down.
+const DEBOUNCE_TICKS: u32 = 1_000;
+
 /// A backup at view 1 of five, behind its own `commit_max`.
 fn gap_stopped_backup(
     namespace: IggyNamespace,
@@ -258,6 +261,68 @@ async fn given_a_primary_heard_at_a_newer_view_when_the_metadata_gap_stops_shoul
         back, heard_primary,
         "the stall rotation goes to the primary heard again"
     );
+}
+
+/// A primary's commit outruns the next prepare of a backup at view 1 whose
+/// commit point is 5, and the backup's repair session after it, if any.
+async fn heartbeat_past_the_next_prepare(
+    owner: &CompletionTestShard,
+    namespace: IggyNamespace,
+) -> Option<RepairSession> {
+    let primary = {
+        let partitions = owner.plane.partitions();
+        let consensus = partitions
+            .get_by_ns(&namespace)
+            .expect("the fixture registers the partition")
+            .consensus();
+        consensus.primary_index(consensus.view())
+    };
+    owner
+        .on_commit(&primary_commit(namespace, primary, 1, 8))
+        .await;
+    owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .expect("the partition stays registered")
+        .repair()
+        .copied()
+}
+
+/// An overloaded node takes its prepares out of its inbox long after the
+/// commits that announce them, so the commit heartbeat leaves the gap to the
+/// debounced sweep while the prepares arrive in order.
+#[compio::test]
+async fn given_an_overloaded_backup_when_a_commit_outruns_its_next_prepare_should_leave_the_gap_to_the_sweep()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, _sent) = gap_stopped_backup(namespace, 5);
+    owner.set_repair_gap_debounce_ticks(DEBOUNCE_TICKS);
+    let _: i64 = owner.senders[usize::from(owner.id)]
+        .placement()
+        .pump_overloaded
+        .set(1);
+
+    assert!(
+        heartbeat_past_the_next_prepare(&owner, namespace)
+            .await
+            .is_none()
+    );
+
+    owner.set_repair_gap_debounce_ticks(1);
+    tick_until_repair_peer_changes(&owner, namespace, None).await;
+}
+
+#[compio::test]
+async fn given_a_backup_that_keeps_up_when_a_commit_outruns_its_next_prepare_should_arm_repair_at_once()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, _sent) = gap_stopped_backup(namespace, 5);
+    owner.set_repair_gap_debounce_ticks(DEBOUNCE_TICKS);
+
+    let session = heartbeat_past_the_next_prepare(&owner, namespace).await;
+
+    assert_eq!(session.map(|session| session.fetch_to_op), Some(8));
 }
 
 /// The incarnation fence runs before the heartbeat names a primary, so a

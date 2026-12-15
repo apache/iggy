@@ -352,6 +352,10 @@ where
     /// the rest of the tick reads the partition through, so a `&mut` here would
     /// buy a second lookup of the same group per tick.
     prepare_gap_drops: Cell<u64>,
+    /// The highest op above the head that the backup gap check dropped.
+    /// While it lies above `commit_min`, the stream skipped an op that this
+    /// replica still lacks.
+    prepare_gap_skipped_op: Cell<u64>,
     prepare_gap_log_after: Cell<u64>,
     /// Fault injection for the harness, armed by
     /// [`Self::inject_commit_failure`]. Behind a feature only the simulator's
@@ -553,6 +557,12 @@ where
     /// journal took. A peer that never did may be gone, and keeps the base
     /// retry pace so that its session rotates away as fast as before.
     repair_peer_served: bool,
+    /// Ticks since the oldest request of the open repair session that no
+    /// repaired frame answered yet, `None` while no request waits.
+    repair_unanswered_ticks: Option<u32>,
+    /// Ticks that the last answered repair request waited for its first
+    /// frame. Survives the sessions, see [`Self::repair_answer_wait_ticks`].
+    repair_answer_ticks: u32,
     /// `commit_min` at the last repair stall round. A walk past it is real
     /// progress, see [`Self::burn_repair_attempt`].
     repair_walked_to: u64,

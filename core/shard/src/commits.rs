@@ -20,6 +20,7 @@ use super::{
     refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
     split_local_actions,
 };
+use partitions::IggyPartition;
 use partitions::state_transfer::TransferPeer;
 use server_common::sharding::METADATA_GROUP;
 
@@ -189,15 +190,15 @@ where
                 if !partition.consensus().is_transferring() {
                     partition.commit_journal(config).await;
                     // Same-view late-joiner backstop: a lagging backup drops
-                    // out-of-order prepares silently and StartView adoption
-                    // is otherwise the only repair-arming site, so without
-                    // this a same-view gap wedges until a view change. If
-                    // the primary compacted past the gap, repair answers
-                    // RangeEvicted and the refusal path converts to
-                    // transfer.
-                    let _: bool = self
-                        .maybe_request_partition_repair(partition, header.replica)
-                        .await;
+                    // out-of-order prepares silently, and this arms its
+                    // repair before the debounce of the gap sweep runs out.
+                    // If the primary compacted past the gap, repair answers
+                    // RangeEvicted and the refusal path converts to transfer.
+                    if !self.leaves_gap_to_sweep(partition) {
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, header.replica)
+                            .await;
+                    }
                 }
             }
             CommitOutcome::RespondStartView => {
@@ -214,6 +215,16 @@ where
             }
             CommitOutcome::Accepted | CommitOutcome::Ignored => {}
         }
+    }
+
+    /// Whether the commit heartbeat leaves the gap of `partition` to the
+    /// debounced gap sweep. The primary paces its prepares to a backup that
+    /// falls behind but not its commits, so an overloaded node hears of each
+    /// op long before the op leaves its own inbox. While its prepares still
+    /// arrive in order, a repair would fetch the same ops a second time, and
+    /// the sweep restarts its debounce for as long as they arrive.
+    fn leaves_gap_to_sweep(&self, partition: &IggyPartition<B, SB>) -> bool {
+        self.node_overloaded() && partition.receives_prepares_in_order()
     }
 
     /// Count each valid entry of a reply batch. An invalid entry does not stop

@@ -144,6 +144,7 @@ where
             catch_up: CatchUp::default(),
             primary_tenure: PrimaryTenure::default(),
             prepare_gap_drops: Cell::new(0),
+            prepare_gap_skipped_op: Cell::new(0),
             prepare_gap_log_after: Cell::new(0),
             #[cfg(any(test, feature = "fault-injection"))]
             injected_commit_failure: false,
@@ -218,6 +219,8 @@ where
             repair_rotations: 0,
             repair_silent_retries: 0,
             repair_peer_served: false,
+            repair_unanswered_ticks: None,
+            repair_answer_ticks: 0,
             repair_walked_to: 0,
             repair_charged_view: 0,
             transfer_failures: 0,

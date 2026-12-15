@@ -940,3 +940,97 @@ async fn given_received_prepares_when_one_arrives_again_should_tell_held_from_ne
     let ahead = PrepareHeader { op: 3, ..held };
     assert!(!partition.holds_prepare(&ahead), "an op not received yet");
 }
+
+#[compio::test]
+async fn given_an_op_journaled_past_a_missing_one_should_not_count_as_arriving_in_order() {
+    let partition = test_partition();
+    let first = journal_sealed(&partition, 1, 0, 1).await;
+    assert!(partition.receives_prepares_in_order());
+
+    journal_sealed(&partition, 3, first.checksum, 3).await;
+
+    assert!(!partition.receives_prepares_in_order());
+}
+
+/// An op that the gap check drops past a missing one shows that the stream
+/// skipped it, until the replica applies past the dropped op.
+#[compio::test]
+async fn given_a_prepare_dropped_past_a_missing_op_should_not_count_as_arriving_in_order_until_applied()
+ {
+    const BACKUP: u8 = 1;
+    const LAST: u64 = 3;
+    const COMMIT_ROUNDS_MAX: usize = 8;
+    let directory = tempfile::tempdir().unwrap();
+    let (config, mut partition) = replica_with_prepare_history(directory.path(), BACKUP).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let mut parent = 0;
+    let prepares: Vec<_> = (1..=LAST)
+        .map(|op| {
+            let prepare = checksummed_segment_prepare(op, parent, op - 1, b"in order");
+            parent = prepare.header().checksum;
+            prepare
+        })
+        .collect();
+    partition.on_replicate(prepares[0].clone()).await;
+    assert!(partition.receives_prepares_in_order());
+
+    partition.on_replicate(prepares[2].clone()).await;
+    assert!(
+        !partition.receives_prepares_in_order(),
+        "op 3 arrived past the missing op 2"
+    );
+
+    partition.on_replicate(prepares[1].clone()).await;
+    partition.on_replicate(prepares[2].clone()).await;
+    partition.consensus().advance_commit_max(LAST);
+    for _ in 0..COMMIT_ROUNDS_MAX {
+        partition.commit_journal(&config).await;
+        persistence
+            .drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+        partition.drive_persistence().await;
+        if partition.consensus().commit_min() == LAST {
+            break;
+        }
+    }
+    assert_eq!(partition.consensus().commit_min(), LAST);
+    assert!(partition.receives_prepares_in_order());
+}
+
+/// A replica starved of CPU takes an answer out of its inbox long after the
+/// peer sent it, so the stall retry waits twice as long as the last request
+/// waited before it asks for the same window again.
+#[compio::test]
+async fn given_a_request_answered_late_should_wait_twice_as_long_before_asking_again() {
+    const RETRY_TICKS: u32 = 10;
+    const ANSWER_TICKS: u32 = 7;
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    assert_eq!(partition.repair_answer_wait_ticks(RETRY_TICKS), 0);
+    for _ in 0..ANSWER_TICKS {
+        partition.age_repair_request();
+    }
+    partition.note_repair_request();
+
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        2 * ANSWER_TICKS,
+        "the wait counts from the oldest request, not from the one sent again"
+    );
+    partition.note_repair_request();
+    for _ in 0..RETRY_TICKS * 100 {
+        partition.age_repair_request();
+    }
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(2, 1, 2))
+        .await;
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        RETRY_TICKS << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
+    );
+}

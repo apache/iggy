@@ -585,6 +585,10 @@ where
     fn record_prepare_gap(&self, header: &PrepareHeader, sequence: u64, message: &'static str) {
         self.prepare_gap_drops
             .set(self.prepare_gap_drops.get().saturating_add(1));
+        if header.op > sequence.saturating_add(1) {
+            self.prepare_gap_skipped_op
+                .set(self.prepare_gap_skipped_op.get().max(header.op));
+        }
         let now = self.consensus().message_bus().monotonic_micros();
         if now < self.prepare_gap_log_after.get() {
             return;
