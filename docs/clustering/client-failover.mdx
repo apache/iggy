@@ -13,9 +13,11 @@ Partition requests use the partition route. It identifies the primary, view, par
 
 Moving a partition to another set of voters starts a new configuration epoch. The new voters can run lower views than the old ones, so the SDK orders routes by incarnation, then by configuration epoch, then by view. A client that does not report epoch routing gets `EpochRoutesRequired` for a moved partition. Partitions that never moved keep their routes.
 
+The SDK retains this context with a request. A route refresh does not replace the history of an already uncertain operation. `HistoryUnavailable` requires an application decision about the new history. Readers expose a seek operation to choose a new start.
+
 The Rust SDK caches each partition route. A route that got no reply from its primary for five seconds is looked up again before the next request, and the lookup asks the metadata primary first. A client that writes to a partition only now and then therefore finds a primary that handed the partition off in the meantime, instead of waiting for a slow node to refuse the request.
 
-The SDK retains this context with a request. A route refresh does not replace the history of an already uncertain operation. `HistoryUnavailable` requires an application decision about the new history. Readers expose a seek operation to choose a new start.
+A partition write that waits two seconds for its reply makes the Rust SDK ask another replica for the route, and it asks again every two seconds. When the partition has a new primary, the SDK sends the same request there, with the same session and request number. The new primary answers it from its log, so the write does not wait for the old primary until its deadline.
 
 ## Reconnect and bind
 

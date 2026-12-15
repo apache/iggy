@@ -66,7 +66,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
 mod route_cache;
@@ -79,6 +79,11 @@ pub const MAX_DEFERRED_REQUESTS_PER_CONSUMER: usize = 32;
 /// instead of 333. Sixteen is a small share of the requests that one link
 /// holds, so the polls and sends of the client keep their room.
 const MAX_ROUTE_LOOKUPS_IN_FLIGHT: usize = 16;
+/// How often a partition write that waits for its reply asks another replica
+/// for the route of its partition. A primary that hands the partition off
+/// and then starves can hold the request until its deadline, while the new
+/// primary answers the same request from its log.
+const ROUTE_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
     pub(crate) static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
@@ -737,8 +742,11 @@ impl OperationDriver {
         let deadline = call.deadline;
         let fetch = call.fetch.is_some();
         let committing = call.committing();
+        let watched = self.watched_route(call, &hop);
         let (frame, ticket) = call.frame(ticket, context, started.lineage)?;
         let request = frame.header;
+        // An unbound link closes once a request leaves it unanswered.
+        let watched = watched.filter(|_| request.session != 0);
         // A committing request whose caller leaves gets one reply to its cancel, which settles it.
         let late = ticket
             .settlement()
@@ -750,11 +758,25 @@ impl OperationDriver {
                     }
                 })
             });
-        let result = hop
-            .link
-            .send_settled(frame, deadline, ticket.sent_flag(), late)
+        let answered = self
+            .reply_or_move(
+                hop.link
+                    .send_settled(frame, deadline, ticket.sent_flag(), late),
+                watched,
+                started.lineage,
+                deadline,
+            )
             .await;
         let sent = *ticket.sent_flag();
+        let Some(result) = answered else {
+            // The new primary answers the same frame from its log: with the
+            // receipt of a committed op, as not committed while the op waits
+            // in its pipeline, or by admitting it, since an op that the old
+            // primary could still commit is in the log of the new view. The
+            // old link stays, and a late reply finds no waiter.
+            call.uncertain |= sent;
+            return Err(Next::Again);
+        };
         let result = match result {
             Ok(reply) => match self
                 .reply_result(call, &hop, &request, reply, started.lineage)
@@ -779,6 +801,115 @@ impl OperationDriver {
             }
         };
         self.settle(call, &hop, result, sent).await
+    }
+
+    /// The partition and route that [`Self::watch_route`] follows while
+    /// `call` waits for its reply on `hop`: those of a replicated write that
+    /// the driver routes by epoch routes.
+    fn watched_route(
+        &self,
+        call: &Call,
+        hop: &Hop,
+    ) -> Option<(PartitionKey, PartitionEpochRouteResponse)> {
+        if call.fetch.is_some()
+            || operation_for_code(call.code) == Operation::NonReplicated
+            || self.session.uses_static_routes()
+        {
+            return None;
+        }
+        let partition = call.partition.as_ref()?;
+        hop.route.map(|route| (partition.key.clone(), route))
+    }
+
+    /// The reply that `send` waits for, or `None` once [`Self::watch_route`]
+    /// finds a newer primary of the partition of `watched`.
+    async fn reply_or_move(
+        &self,
+        send: impl Future<Output = Result<Reply, IggyError>>,
+        watched: Option<(PartitionKey, PartitionEpochRouteResponse)>,
+        lineage: u64,
+        deadline: Instant,
+    ) -> Option<Result<Reply, IggyError>> {
+        let Some((key, route)) = watched else {
+            return Some(send.await);
+        };
+        tokio::select! {
+            result = send => Some(result),
+            () = self.watch_route(&key, route, lineage, deadline) => None,
+        }
+    }
+
+    /// Returns once a replica other than the primary of `route` answers a
+    /// newer position of the history of `key`, which the route cache then
+    /// holds. Asks every [`ROUTE_PROGRESS_INTERVAL`] and never returns while
+    /// the route holds.
+    async fn watch_route(
+        &self,
+        key: &PartitionKey,
+        route: PartitionEpochRouteResponse,
+        lineage: u64,
+        deadline: Instant,
+    ) {
+        loop {
+            sleep(ROUTE_PROGRESS_INTERVAL).await;
+            // Boxed, so the future of every write does not carry a lookup
+            // that only a late reply starts.
+            if Box::pin(self.route_moved(key, route, lineage, deadline)).await {
+                return;
+            }
+        }
+    }
+
+    /// Whether the first replica other than the primary of `route` that
+    /// answers a lookup of `key`, the metadata primary first, names a newer
+    /// position of its history and the route cache takes it.
+    async fn route_moved(
+        &self,
+        key: &PartitionKey,
+        route: PartitionEpochRouteResponse,
+        lineage: u64,
+        deadline: Instant,
+    ) -> bool {
+        let Ok(body) = GetPartitionRouteRequest::try_from(key).map(|request| request.to_bytes())
+        else {
+            return false;
+        };
+        let fence = self.session.fence();
+        let mut replicas = self.links.ready_replicas();
+        replicas.retain(|replica| *replica != route.primary_replica);
+        if let Some(first) = self.links.metadata_primary() {
+            let start = replicas.partition_point(|id| *id < first);
+            replicas.rotate_left(start);
+        }
+        let answer_by = deadline.min(Instant::now() + ROUTE_PROGRESS_INTERVAL);
+        for replica in replicas {
+            let Ok(link) = self.links.link(Target::Replica(replica)) else {
+                continue;
+            };
+            let answer = self
+                .read(
+                    &link,
+                    GET_PARTITION_EPOCH_ROUTE_CODE,
+                    body.clone(),
+                    lineage,
+                    answer_by,
+                )
+                .await
+                .and_then(|answer| {
+                    PartitionEpochRouteResponse::decode_from(&answer)
+                        .map_err(|_| IggyError::InvalidFormat)
+                });
+            let Ok(answer) = answer else {
+                continue;
+            };
+            if answer.incarnation != route.incarnation || position(&answer) <= position(&route) {
+                return false;
+            }
+            let mut routes = self.routes();
+            return self.session.fence() == fence
+                && routes.merge_lookup(key, answer, fence, None).is_some();
+        }
+        false
     }
 
     /// The result of the reply to an attempt that started in `lineage`. `Break` ends the
@@ -2135,6 +2266,12 @@ fn patched_username(options: &WireOptions) -> Option<&str> {
 
 const fn is_sign_in(code: u32) -> bool {
     matches!(code, LOGIN_REGISTER_CODE | LOGIN_REGISTER_WITH_PAT_CODE)
+}
+
+/// Where `route` stands in its history: routes of one history order by
+/// configuration epoch, then by view.
+const fn position(route: &PartitionEpochRouteResponse) -> (u64, u32) {
+    (route.configuration_epoch, route.view)
 }
 
 /// Whether a context without an incarnation takes the route incarnation in
