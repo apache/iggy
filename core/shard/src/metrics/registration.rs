@@ -188,7 +188,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_transfer_refusals",
-            "partition state transfers refused by the serving peer",
+            "transient peer refusals and local rejections of stale partition transfer offers",
             self.partition_transfer_refusals_total.clone(),
         );
         registry.register(
@@ -198,7 +198,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_retention_removals",
-            "successful local segment removals by partition retention",
+            "logical segment removals by partition retention, including failed file cleanup",
             self.partition_retention_removals.clone(),
         );
         registry.register(

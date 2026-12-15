@@ -123,15 +123,12 @@ fn removing_a_poll_window_retracts_its_gauges_and_keeps_shard_totals() {
 }
 
 #[test]
-fn given_receiver_pressure_when_scraping_should_distinguish_local_work_from_peer_refusals() {
+fn given_receiver_pressure_when_scraping_should_distinguish_deferrals_from_transfer_refusals() {
     let metrics = ShardMetrics::for_shard();
     metrics.record_transfer_slot_deferral();
     metrics.record_retention_removal();
     metrics.record_pump_tick_duration(consensus::TICK_INTERVAL);
-    let mut registry = Registry::default();
-    metrics.register(&mut registry);
-    let mut buffer = String::new();
-    prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+    let buffer = metrics.scrape();
     for expected in [
         "partition_transfer_slot_deferrals_total 1",
         "partition_transfer_refusals_total 0",

@@ -88,7 +88,7 @@ impl ShardMetrics {
         self.partitions_reconcile_repairs_total.get()
     }
 
-    /// Bumped every time a serving peer refuses a partition state transfer.
+    /// Counts transient peer refusals and stale offers rejected locally.
     ///
     /// Transient refusals re-arm on a flat interval and charge no failure
     /// count -- deliberately, since the alternative routes through a 1024x
