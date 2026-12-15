@@ -2566,14 +2566,24 @@ fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     probation: bool,
 ) -> bool {
     let consensus = partition.consensus();
-    let now = consensus.message_bus().monotonic_now();
     partition_history_ready(partition, probe)
         && partition.repair().is_none()
         && consensus.commit_min() >= probe.commit
         && consensus.commit_min() == consensus.commit_max()
-        && partition.catch_up.steady_for(now, STABLE_INTERVAL)
-        && (!probation || partition.catch_up.under_traffic_for(now, STABLE_INTERVAL))
+        && partition_kept_up(partition, probation)
         && !partition.history_is_busy()
+}
+
+/// Whether this replica of `partition` kept up with its commit point for
+/// `STABLE_INTERVAL`, and on a node on primary `probation` also applied
+/// commits throughout it.
+fn partition_kept_up<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probation: bool,
+) -> bool {
+    let now = partition.consensus().message_bus().monotonic_now();
+    partition.catch_up.steady_for(now, STABLE_INTERVAL)
+        && (!probation || partition.catch_up.under_traffic_for(now, STABLE_INTERVAL))
 }
 
 fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(

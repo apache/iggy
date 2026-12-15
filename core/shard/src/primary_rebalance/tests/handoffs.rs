@@ -580,6 +580,67 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_th
     assert!(!entries[0].acks_fenced());
 }
 
+/// A backup declines the handoff of a partition that a rebalance probe would
+/// find not ready: one it did not keep up with lately, and on primary
+/// probation one that saw no traffic.
+#[compio::test]
+async fn given_a_partition_this_node_did_not_keep_up_with_when_a_primary_heartbeats_should_reply_with_the_leaving_flag()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    for (case, declines) in [
+        ("kept up", false),
+        ("repaired lately", true),
+        ("idle on probation", true),
+        ("traffic on probation", false),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, SOURCE_VIEW);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let now = shard.bus.monotonic_now();
+        match case {
+            "kept up" => {}
+            "repaired lately" => {
+                partition.catch_up.observe(
+                    now.checked_sub(STABLE_INTERVAL / 2).unwrap(),
+                    0,
+                    0,
+                    true,
+                );
+            }
+            "idle on probation" => shard.note_primary_lost(namespace, SOURCE_VIEW),
+            "traffic on probation" => {
+                shard.note_primary_lost(namespace, SOURCE_VIEW);
+                apply_traffic_until_now(partition);
+            }
+            _ => unreachable!(),
+        }
+        let entry = CommitEntry::new(
+            namespace.inner(),
+            partition.consensus().partition_incarnation(),
+            SOURCE_VIEW,
+            0,
+            1,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let entries = &replies.peers[&SOURCE];
+        assert_eq!(entries.len(), 1, "{case}");
+        assert_eq!(entries[0].leaving(), declines, "{case}");
+    }
+}
+
 /// The in-sync mask of a quiet group still names a node that went away after
 /// the last heartbeat of the group. A handoff to it would wait for the status
 /// timeout of its view change.

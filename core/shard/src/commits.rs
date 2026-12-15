@@ -182,7 +182,7 @@ where
                 &self.reply_outbox,
                 consensus,
                 &header,
-                self.refuses_handoffs(),
+                self.refuses_handoff_of(partition),
             );
         }
         match outcome {

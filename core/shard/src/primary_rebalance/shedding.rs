@@ -18,11 +18,12 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
-use super::{HANDOFF_NODES, PrimaryHandoff};
+use super::{HANDOFF_NODES, PrimaryHandoff, partition_kept_up};
 use crate::IggyShard;
 use consensus::PartitionsHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::IggyPartition;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -138,5 +139,12 @@ where
     /// overloaded.
     pub(crate) fn refuses_handoffs(&self) -> bool {
         !self.may_lead_partitions()
+    }
+
+    /// Whether this node turns down the handoff of `partition`: it refuses
+    /// every handoff, or it did not keep up with the partition as the target
+    /// of a rebalance move must.
+    pub(crate) fn refuses_handoff_of(&self, partition: &IggyPartition<B, SB>) -> bool {
+        self.refuses_handoffs() || !partition_kept_up(partition, self.primary_probation())
     }
 }
