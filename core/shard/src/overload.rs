@@ -33,7 +33,7 @@ use message_bus::MessageBus;
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-/// When an [`OverloadDetector`] enters and leaves the overloaded state,
+/// When an `OverloadDetector` enters and leaves the overloaded state,
 /// `[cluster.overload]` of the server config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverloadThresholds {
