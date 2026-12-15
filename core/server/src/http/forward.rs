@@ -469,12 +469,17 @@ pub(in crate::http) fn build_forward_state(
 ) -> Result<ForwardState, ServerError> {
     let peers = PeerResolver::default();
     // `bootstrap()` installs the process-level provider before any shard
-    // thread exists; both `ClientConfig` builders below panic without one, so
-    // fail the boot instead. A unit test building this state installs it
-    // itself, as http/tls.rs does.
+    // thread exists. The client config below is built on it, so fail the
+    // boot without one. A unit test building this state installs it itself,
+    // as http/tls.rs does.
     let provider = CryptoProvider::get_default().ok_or_else(|| ServerError::HttpForwardClient {
         reason: "no process-level rustls CryptoProvider installed".to_string(),
     })?;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ServerError::HttpForwardClient {
+            reason: format!("TLS protocol versions: {error}"),
+        })?;
     let (tls, scheme) = if tls.enabled {
         let credentials =
             load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(|source| {
@@ -491,7 +496,7 @@ pub(in crate::http) fn build_forward_state(
             }
         })?;
         let algorithms = provider.signature_verification_algorithms;
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { pinned, algorithms }))
             .with_no_client_auth();
@@ -502,7 +507,7 @@ pub(in crate::http) fn build_forward_state(
         // boot on CA-less hosts (minimal container images), although this
         // client never dials https. Empty roots skip that load and keep an
         // accidental https dial fail-closed.
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         (Arc::new(config), "http")
