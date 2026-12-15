@@ -431,7 +431,7 @@ func TestEncryptorPollTimeoutCoversDecryption(t *testing.T) {
 			[]iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)})
 		transport.polled = transport.sent
 		options := iggcon.WaitPollOptions(time.Second)
-		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { time.Sleep(options.RequestTimeout()) }}
+		encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1), before: func() { time.Sleep(options.RequestTimeout() + time.Second) }}
 
 		_, err := poll(&IggyClient{Client: transport, encryptor: encryptor}, options)
 		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
