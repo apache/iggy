@@ -530,13 +530,6 @@ where
         if consensus.is_normal() && !consensus.is_transferring() {
             consensus.advance_commit_max(header.commit_op);
         }
-        if let Some(partition) = probed_partition {
-            planes.1.0.note_primary_probe_answer(
-                IggyNamespace::from_raw(header.group),
-                partition,
-                progress.map(|prefix| prefix.held_op),
-            );
-        }
         let reply = Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>())
             .transmute_header(|_, reply: &mut PrepareProgressHeader| {
                 *reply = header;
@@ -551,10 +544,21 @@ where
             });
         // A lost reply is not sent again here: the primary keeps its
         // checkpoint and sends the probe again with the same nonce.
-        let _: Option<()> = consensus
+        let sent = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
             .await
-            .ok();
+            .is_ok();
+        // The primary replays only past a held prefix that reached it.
+        if let Some(partition) = probed_partition {
+            let held_op = progress
+                .filter(|_| sent && partition.consensus().view() == header.view)
+                .map(|prefix| prefix.held_op);
+            planes.1.0.note_primary_probe_answer(
+                IggyNamespace::from_raw(header.group),
+                partition,
+                held_op,
+            );
+        }
     }
 
     async fn on_storage_view(&self, header: &PrepareProgressHeader)

@@ -17,7 +17,9 @@
 
 use super::*;
 use iggy_binary_protocol::PrepareProgressHeader;
+use message_bus::SendError;
 use partitions::PRIMARY_FLOW_ANSWER_TICKS;
+use std::cell::Cell;
 
 /// Long enough that no sweep arms before a test drives the debounce down.
 const DEBOUNCE_TICKS: u32 = 1_000;
@@ -34,10 +36,23 @@ fn gap_stopped_backup(
     namespace: IggyNamespace,
     commit_max: u64,
 ) -> (CompletionTestShard, SentFrames) {
+    gap_stopped_backup_on(namespace, commit_max, Rc::default())
+}
+
+/// [`gap_stopped_backup`] on a bus that refuses every replica frame while
+/// `refusing` is set.
+fn gap_stopped_backup_on(
+    namespace: IggyNamespace,
+    commit_max: u64,
+    refusing: Rc<Cell<bool>>,
+) -> (CompletionTestShard, SentFrames) {
     let bus = Rc::new(IggyMessageBus::new(0));
     let sent = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&sent);
     bus.set_replica_forward_fn(Box::new(move |peer, _, frame| {
+        if refusing.get() {
+            return Err(SendError::ReplicaNotConnected(peer));
+        }
         captured.borrow_mut().push((peer, frame));
         Ok(())
     }));
@@ -394,6 +409,28 @@ async fn given_a_backup_that_answered_the_probe_of_its_primary_when_its_gap_stop
 
     assert!(
         armed_at >= answered_at + PRIMARY_FLOW_ANSWER_TICKS,
+        "armed at tick {armed_at}, answered at tick {answered_at}"
+    );
+}
+
+/// An answer that never left told the primary nothing to replay, so the
+/// backup repairs the gap itself, even after an earlier answer that left.
+#[compio::test]
+async fn given_a_probe_answer_the_bus_refused_when_its_gap_stops_should_arm_repair_at_once() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let refusing = Rc::new(Cell::new(false));
+    let (owner, sent) = gap_stopped_backup_on(namespace, 5, Rc::clone(&refusing));
+    answer_primary_probe(&owner, namespace).await;
+    refusing.set(true);
+    answer_primary_probe(&owner, namespace).await;
+    refusing.set(false);
+    let answered_at = owner.ticks();
+
+    let (armed_at, _) =
+        tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
+
+    assert!(
+        armed_at < answered_at + PRIMARY_FLOW_ANSWER_TICKS,
         "armed at tick {armed_at}, answered at tick {answered_at}"
     );
 }
