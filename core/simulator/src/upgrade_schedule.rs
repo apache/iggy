@@ -60,6 +60,7 @@ use crate::{Simulator, setup_reply_is_transient};
 
 mod client_liveness;
 mod evidence;
+mod network_faults;
 mod transfer;
 mod trim;
 
@@ -1093,6 +1094,8 @@ struct Cluster {
     /// The voter a shell client's connection is bound to.
     connected: Option<u8>,
     offset_kinds: Vec<u8>,
+    /// Whether a shell run reads with auto-commit while a node is down.
+    auto_commit_reads: bool,
     /// Set when the client bound a new session after it joined the group, and
     /// cleared once it joined the group again.
     group_rejoin_due: bool,
@@ -1401,6 +1404,7 @@ impl Cluster {
             topology,
             connected: (topology == Topology::Shell).then_some(0),
             offset_kinds: RAW_OFFSET_KINDS.to_vec(),
+            auto_commit_reads: true,
             group_rejoin_due: false,
             next_request_id: 0,
             payloads: 0,
@@ -1674,7 +1678,7 @@ impl Cluster {
         for namespace in namespaces.clone() {
             self.send_producer_batch(namespace).map_err(stalled)?;
         }
-        if self.topology == Topology::Shell {
+        if self.topology == Topology::Shell && self.auto_commit_reads {
             for namespace in namespaces {
                 self.auto_commit_read(namespace).map_err(stalled)?;
             }
