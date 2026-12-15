@@ -312,6 +312,9 @@ pub struct PrimaryRebalance {
     /// view they leave. A round can drop its pending moves while a granted
     /// transfer still runs, and the view change it causes is no loss.
     granted: Vec<(IggyNamespace, u32, Instant)>,
+    /// The `primary_lost_at_micros` stamp of this node's own latest loss
+    /// that the coordinator judged.
+    own_loss_judged: u64,
 }
 
 /// Whether the metadata primary hears a node of its group in its current view.
@@ -433,6 +436,8 @@ struct TargetBackoff {
     wait: Duration,
     /// The latest failed move to the target or loss of a primary on it.
     setback_at: Option<Instant>,
+    /// The node handed its primaries off on purpose and may not lead yet.
+    shed: bool,
 }
 
 impl TargetBackoff {
@@ -491,6 +496,16 @@ struct Peer {
 }
 
 impl Peer {
+    /// Whether the peer `node` of `peers`, by member index, answered a probe
+    /// within `PROBE_TIMEOUT`.
+    fn live(peers: &[Self], members: &ReplicaSet, node: u8, now: Instant) -> bool {
+        members
+            .member(node)
+            .and_then(|member| peers.get(usize::from(member)))
+            .and_then(|peer| peer.live_at)
+            .is_some_and(|live| now.saturating_duration_since(live) <= PROBE_TIMEOUT)
+    }
+
     fn forget_unsent(&mut self, nonce: u128) {
         if self.nonce == Some(nonce) {
             self.nonce = None;
@@ -838,6 +853,7 @@ impl Default for PrimaryRebalance {
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
             granted: Vec::new(),
+            own_loss_judged: 0,
         }
     }
 }

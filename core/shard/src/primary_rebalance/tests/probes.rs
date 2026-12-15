@@ -339,7 +339,7 @@ async fn given_a_move_inside_a_subset_group_when_the_target_holds_should_reset_i
         state.backoffs[usize::from(TARGET)] = TargetBackoff {
             until: Some(moved_at),
             wait: MOVE_HOLD_INTERVAL,
-            setback_at: None,
+            ..TargetBackoff::default()
         };
     }
 
@@ -392,7 +392,7 @@ async fn given_a_backed_off_target_when_its_probe_move_is_lost_or_held_should_do
             state.backoffs[usize::from(TARGET)] = TargetBackoff {
                 until: Some(moved_at),
                 wait: MOVE_HOLD_INTERVAL,
-                setback_at: None,
+                ..TargetBackoff::default()
             };
         }
 

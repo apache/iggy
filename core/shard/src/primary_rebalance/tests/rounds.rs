@@ -262,7 +262,7 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
         until: Some(shard.bus.monotonic_now()),
         wait: MOVE_HOLD_INTERVAL,
-        setback_at: None,
+        ..TargetBackoff::default()
     };
 
     tick_with_ready_peers(&shard, planned_at).await;

@@ -16,6 +16,7 @@
 // under the License.
 
 use super::rounds::coordinator_with_primaries_on_source;
+use super::shedding::set_overloaded;
 use super::*;
 
 const PARTITIONS: usize = 3;
@@ -171,6 +172,101 @@ async fn given_a_node_that_lost_a_primary_when_it_answers_not_ready_should_not_h
     answer(&shard, SOURCE, recovered_at, true);
     tick_at(&shard, recovered_at).await;
     assert!(!backoff_of(&shard, SOURCE).blocks(recovered_at));
+}
+
+/// A node that sheds its load gets its primaries back one at a time once it
+/// recovers, unless it went silent meanwhile and returns like one that
+/// restarted.
+#[compio::test]
+async fn given_a_node_that_shed_its_primaries_when_it_answers_ready_again_should_get_one_move_at_a_time()
+ {
+    for silent in [false, true] {
+        let (shard, _inbox) = coordinator_with_live_peers();
+        let lost_at = shard.bus.monotonic_now();
+        report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+        let shedding_at = lost_at + PROBE_INTERVAL;
+        answer(&shard, SOURCE, shedding_at, false);
+        tick_at(&shard, shedding_at).await;
+        assert_eq!(
+            backoff_of(&shard, SOURCE).wait,
+            Duration::ZERO,
+            "silent={silent}"
+        );
+        if silent {
+            tick_at(&shard, shedding_at + PROBE_TIMEOUT + PROBE_INTERVAL).await;
+        }
+
+        let recovered_at = lost_at + MOVE_HOLD_INTERVAL;
+        answer(&shard, SOURCE, recovered_at, true);
+        tick_at(&shard, recovered_at).await;
+
+        let backoff = backoff_of(&shard, SOURCE);
+        assert!(!backoff.blocks(recovered_at), "silent={silent}");
+        let expected = if silent {
+            Duration::ZERO
+        } else {
+            MOVE_HOLD_INTERVAL
+        };
+        assert_eq!(backoff.wait, expected, "silent={silent}");
+    }
+}
+
+/// The shards of this node can see a view change after a peer reported it,
+/// so the coordinator judges its own node by the loss that they note.
+#[compio::test]
+async fn given_this_node_lost_a_primary_when_its_shard_notes_it_after_a_peer_report_should_move_it_nothing_for_the_watch()
+ {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let created_revision = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace,
+            created_revision,
+            configuration_epoch: 0,
+            view: VIEW_OF_NODE_0,
+        }]);
+    let reported_at = shard.bus.monotonic_now();
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0 + 1);
+    tick_at(&shard, reported_at).await;
+    assert!(!backoff_of(&shard, 0).blocks(reported_at));
+
+    shard.note_primary_lost(namespace, VIEW_OF_NODE_0 + 1);
+    let judged_at = reported_at + PROBE_INTERVAL;
+    tick_at(&shard, judged_at).await;
+
+    let backoff = backoff_of(&shard, 0);
+    assert!(backoff.blocks(judged_at));
+    assert!(!backoff.blocks(judged_at + MOVE_WATCH_INTERVAL));
+    assert_eq!(backoff.wait, MOVE_HOLD_INTERVAL);
+}
+
+/// A loss while this node is overloaded is explained by the overload. Once it
+/// recovers it gets one move at a time.
+#[compio::test]
+async fn given_this_node_overloaded_when_it_recovers_should_get_one_move_at_a_time() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let overloaded_at = shard.bus.monotonic_now();
+    set_overloaded(&shard, true);
+    shard.note_primary_lost(IggyNamespace::new(1, 1, 0), VIEW_OF_NODE_0);
+    tick_at(&shard, overloaded_at).await;
+    assert_eq!(backoff_of(&shard, 0).wait, Duration::ZERO);
+
+    set_overloaded(&shard, false);
+    let recovered_at = overloaded_at + PROBE_INTERVAL;
+    tick_at(&shard, recovered_at).await;
+
+    let backoff = backoff_of(&shard, 0);
+    assert!(!backoff.blocks(recovered_at));
+    assert_eq!(backoff.wait, MOVE_HOLD_INTERVAL);
 }
 
 /// A node that was down or cut off returns like one that restarted.

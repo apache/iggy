@@ -19,7 +19,7 @@ use super::handoffs::{answer_heartbeats, insert_led_partition};
 use super::*;
 
 /// Mark the pump of this shard overloaded, or recovered.
-fn set_overloaded(shard: &TestShard, overloaded: bool) {
+pub(super) fn set_overloaded(shard: &TestShard, overloaded: bool) {
     let _: i64 = shard.senders[usize::from(shard.id)]
         .placement()
         .pump_overloaded
