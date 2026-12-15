@@ -1149,7 +1149,9 @@ impl LinksShared {
 
     /// Rebuilds the slots from the roster that `via` carried. A removed
     /// replica or a moved endpoint retires its link, so the requests that
-    /// hold it finish first. A one-node roster uses the configured endpoint only until the client has seen a cluster. After a shrink it keeps the advertised endpoint.
+    /// hold it finish first. A one-node roster uses the endpoint that reached
+    /// the node only until the client has seen a cluster. After a shrink it
+    /// keeps the advertised endpoint.
     async fn apply_roster(
         self: &Arc<Self>,
         roster: &ClusterMetadata,
@@ -1174,20 +1176,31 @@ impl LinksShared {
             }
         }
         // A single node advertises its own view of its address, such as a
-        // bind address or a container name. Only the configured endpoint is
-        // known to reach it.
-        let clustered = {
+        // bind address or a container name. Only the endpoint that the client
+        // reached it at is known to reach it, and of several configured
+        // endpoints that can be any one.
+        let (clustered, reached) = {
             let table = self.table();
-            table.clustered
+            let clustered = table.clustered
                 || roster.nodes.len() > 1
                 || (!table.slots.is_empty()
-                    && wanted.keys().any(|id| !table.slots.contains_key(id)))
+                    && wanted.keys().any(|id| !table.slots.contains_key(id)));
+            let reached = table
+                .bootstrap
+                .as_ref()
+                .map(|bootstrap| &bootstrap.endpoint)
+                .or_else(|| {
+                    let id = wanted.keys().next()?;
+                    table.slots.get(id).map(|slot| &slot.endpoint)
+                })
+                .cloned();
+            (clustered, reached)
         };
         if !clustered
             && wanted.len() == 1
             && let Some(endpoint) = wanted.values_mut().next()
         {
-            endpoint.clone_from(&self.configured_endpoint);
+            *endpoint = reached.unwrap_or_else(|| self.configured_endpoint.clone());
         }
         let primary = roster
             .nodes
