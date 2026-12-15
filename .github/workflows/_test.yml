@@ -41,9 +41,13 @@ jobs:
     strategy:
       fail-fast: ${{ inputs.fail-fast }}
       matrix: ${{ fromJSON(inputs.matrix) }}
-    # Select runner based on build target
+    # Select runner based on build target. The ASF Infra runner takes only
+    # the tasks proven on it, see pre-merge.yml.
     runs-on: ${{
       matrix.task == 'build-macos' && 'macos-15' ||
+      !(github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) &&
+      contains(fromJSON('["sdk-cpp/lint", "sdk-csharp/build", "sdk-csharp/lint", "sdk-csharp/test", "sdk-go/build", "sdk-go/test", "sdk-node/build", "sdk-node/lint", "sdk-node/test", "sdk-python/lint", "ci-workflows/validate"]'), format('{0}/{1}', matrix.component, matrix.task)) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') ||
       'ubuntu-26.04'
       }}
     timeout-minutes: 60
@@ -183,13 +187,13 @@ jobs:
 
       # Helm chart testing
       - name: Setup Helm test tools
-        if: matrix.component == 'helm' && (matrix.task == 'validate' || matrix.task == 'smoke')
+        if: matrix.component == 'helm' || matrix.component == 'helm-release'
         uses: ./.github/actions/utils/setup-helm-tools
         with:
           install-kind: ${{ matrix.task == 'smoke' }}
           install-helm-docs: ${{ matrix.task == 'validate' }}
           install-yamllint: ${{ matrix.task == 'validate' }}
-          install-helmfmt: ${{ matrix.task == 'validate' }}
+          install-helmfmt: ${{ matrix.component == 'helm' && matrix.task == 'validate' }}
 
       - name: Restore Helm smoke runtime binaries
         id: helm-runtime
@@ -216,6 +220,10 @@ jobs:
         if: matrix.component == 'helm' && matrix.task == 'validate'
         run: scripts/ci/test-helm.sh validate
 
+      - name: Test Helm release packages
+        if: matrix.component == 'helm-release' && matrix.task == 'validate'
+        run: python3 scripts/ci/test-helm-release.py
+
       - name: Smoke test Helm chart runtime
         if: matrix.component == 'helm' && matrix.task == 'smoke'
         run: scripts/ci/test-helm.sh smoke --cleanup
@@ -236,6 +244,7 @@ jobs:
           done
           echo "All workflows are valid YAML"
           python3 scripts/ci/test-runtime-artifacts.py
+          python3 scripts/ci/test-apt-install.py
 
       # Upload reports
       - name: Upload reports

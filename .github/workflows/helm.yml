@@ -1,0 +1,214 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Helm charts
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - "server-[0-9]*.[0-9]*.[0-9]*"
+      - "!server-*-*"
+      - "kafka-gateway-[0-9]*.[0-9]*.[0-9]*"
+      - "!kafka-gateway-*-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stage an unsigned chart from the selected ref for server-X.Y.Z or kafka-gateway-X.Y.Z"
+        required: true
+        type: string
+      ui_version:
+        description: "Optional stable apache/iggy-web-ui X.Y.Z tag for server-X.Y.Z when core/web_ui is not at a stable version"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    outputs:
+      chart_count:
+        description: Number of stable charts packaged
+        value: ${{ jobs.package.outputs.chart_count }}
+    inputs:
+      commit:
+        type: string
+        required: true
+      components:
+        type: string
+        required: true
+      ui_version:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helm-iggy-${{ inputs.commit || inputs.tag || github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  package:
+    outputs:
+      chart_count: ${{ steps.charts.outputs.chart_count }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    if: github.repository == 'apache/iggy' && github.event.deleted != true
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+          fetch-depth: ${{ inputs.commit && '0' || '1' }}
+
+      - name: Select charts
+        id: charts
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.tag }}
+          COMPONENTS: ${{ inputs.components }}
+          PUBLISHED: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          semver='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          if [[ -n "$PUBLISHED" ]]; then
+            tags=$(git tag --points-at HEAD)
+            targets=""
+            while IFS= read -r tag; do
+              [[ "$tag" =~ ^(server|kafka-gateway)-${semver}$ ]] || continue
+              if [[ ",${COMPONENTS//[[:space:]]/}," == *",rust-${BASH_REMATCH[1]},"* ]]; then
+                targets="${targets:+$targets }$tag"
+              fi
+            done <<< "$tags"
+            read -ra selected <<< "$targets"
+            echo "chart_count=${#selected[@]}" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]]; then
+            echo "edge=true" >> "$GITHUB_OUTPUT"
+            targets="edge"
+          else
+            targets=${REQUESTED:-$GITHUB_REF_NAME}
+            if [[ ! "$targets" =~ ^(server|kafka-gateway)-${semver}$ ]]; then
+              echo "::error::Expected a stable tag of the form server-X.Y.Z or kafka-gateway-X.Y.Z."
+              exit 1
+            fi
+            if [[ "$GITHUB_EVENT_NAME" == push && "$targets" == server-* ]]; then
+              ui=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
+              if [[ ! "$ui" =~ ^${semver}$ ]]; then
+                echo "::warning::Run Helm charts on this tag with the stable ui_version from the release vote."
+                targets=""
+              fi
+            fi
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Check the server chart Web UI image
+        if: contains(steps.charts.outputs.targets, 'server-')
+        env:
+          UI_VERSION: ${{ inputs.ui_version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UI_VERSION" ]]; then
+            UI_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
+          fi
+          if [[ ! "$UI_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+            echo "::error::Set ui_version to a stable Dioxus Web UI release after 0.5.0."
+            exit 1
+          fi
+          docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+
+      - name: Set up Helm
+        if: steps.charts.outputs.targets != ''
+        uses: ./.github/actions/utils/setup-helm-tools
+        with:
+          install-helm-docs: "true"
+
+      - name: Package charts
+        if: steps.charts.outputs.targets != ''
+        env:
+          TARGETS: ${{ steps.charts.outputs.targets }}
+          UI_VERSION: ${{ inputs.ui_version }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/helm-python" "PyYAML==6.0.3"
+          export PYTHONPATH="$RUNNER_TEMP/helm-python"
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          if [[ "$TARGETS" == edge ]]; then
+            python3 scripts/ci/package-helm.py dist/helm --edge "$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          else
+            read -ra target_list <<< "$TARGETS"
+            for tag in "${target_list[@]}"; do
+              extra=()
+              if [[ "$tag" == server-* && -n "$UI_VERSION" ]]; then
+                extra=(--ui-version "$UI_VERSION")
+              fi
+              python3 scripts/ci/package-helm.py "dist/helm/$tag" --tag "$tag" "${extra[@]}"
+            done
+          fi
+
+      - name: Save packages for testing and release review
+        if: steps.charts.outputs.targets != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: helm-charts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/helm/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check Nightlies access
+        id: nightlies
+        if: steps.charts.outputs.edge == 'true'
+        uses: actions/github-script@v9
+        env:
+          CONFIGURED: >-
+            ${{ secrets.NIGHTLIES_RSYNC_PATH != '' && secrets.NIGHTLIES_RSYNC_HOST != '' &&
+                secrets.NIGHTLIES_RSYNC_PORT != '' && secrets.NIGHTLIES_RSYNC_USER != '' &&
+                secrets.NIGHTLIES_RSYNC_KEY != '' && secrets.NIGHTLIES_RSYNC_KNOWN_HOSTS != '' }}
+        with:
+          script: |
+            if (process.env.CONFIGURED !== 'true') {
+              core.warning('Nightlies access is incomplete. The edge charts are available as workflow artifacts only.')
+              return
+            }
+            const { data } = await github.rest.repos.getBranch({ ...context.repo, branch: 'master' })
+            if (data.commit.sha !== context.sha) {
+              core.notice('A newer merge is on master. Keep its edge index.')
+              return
+            }
+            core.setOutput('enabled', 'true')
+
+      - name: Publish the developer index to ASF Nightlies
+        if: steps.nightlies.outputs.enabled == 'true'
+        env:
+          REMOTE_PATH: ${{ secrets.NIGHTLIES_RSYNC_PATH }}
+          REMOTE_HOST: ${{ secrets.NIGHTLIES_RSYNC_HOST }}
+          REMOTE_PORT: ${{ secrets.NIGHTLIES_RSYNC_PORT }}
+          REMOTE_USER: ${{ secrets.NIGHTLIES_RSYNC_USER }}
+          REMOTE_KEY: ${{ secrets.NIGHTLIES_RSYNC_KEY }}
+          KNOWN_HOSTS: ${{ secrets.NIGHTLIES_RSYNC_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$REMOTE_KEY" > "$work/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$work/known_hosts"
+          unset REMOTE_KEY KNOWN_HOSTS
+          [[ "$REMOTE_PORT" =~ ^[0-9]+$ ]]
+          rsync -rtz --mkpath --delay-updates --delete-delay \
+            -e "ssh -F /dev/null -p $REMOTE_PORT -i $work/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$work/known_hosts" \
+            -- dist/helm/ "$REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/iggy/helm-chart/iggy/"

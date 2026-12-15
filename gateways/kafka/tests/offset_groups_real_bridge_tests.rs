@@ -139,6 +139,8 @@ async fn state_with_groups(
 async fn state_through(server: &TestServer, relay: &PausingRelay) -> GatewayState {
     let mut config = server.test_config();
     config.address.clone_from(&relay.address);
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let groups = GroupCoordinatorConfig {
         min_session_timeout: Duration::from_secs(1),
         deletion_hold: Duration::from_millis(500),
