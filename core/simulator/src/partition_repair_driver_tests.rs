@@ -437,8 +437,11 @@ fn given_a_resident_prefix_when_a_later_op_is_missing_should_repair_and_drain() 
         1,
         "a later hole must still open peer repair"
     );
-    assert_eq!(requests[0].from_op, commit_min + 1);
-    assert_eq!(requests[0].to_op, OPS as u64);
+    assert_eq!(
+        (requests[0].from_op, requests[0].to_op),
+        (OPS as u64, OPS as u64),
+        "the resident prefix waits for the commit walk, not for a peer"
+    );
 
     let prepare = tests::retained_prepare(&sim, 0, namespace, OPS as u64);
     let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
@@ -492,8 +495,11 @@ fn given_a_resident_committed_window_when_an_adopted_suffix_is_missing_should_fe
         1,
         "adopted headers do not supply the missing body"
     );
-    assert_eq!(requests[0].from_op, commit_min + 1);
-    assert_eq!(requests[0].to_op, OPS as u64);
+    assert_eq!(
+        (requests[0].from_op, requests[0].to_op),
+        (OPS as u64, OPS as u64),
+        "the resident window waits for the commit walk, not for a peer"
+    );
 
     let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
     futures::executor::block_on(partition.apply_repaired_prepare(missing));

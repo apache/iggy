@@ -922,6 +922,40 @@ where
         Some(op)
     }
 
+    /// Whether a repair request may leave out the ops that this replica holds.
+    /// A donor serves a window from its bottom up, and a normal replica with a
+    /// proven view log drops a repaired frame that it holds. A parked view log
+    /// with a blank head takes the header of such a frame, so it keeps them.
+    #[must_use]
+    pub fn repair_skips_held_ops(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.is_normal()
+            && !consensus.view_log_unproven()
+            && consensus
+                .with_pending_view_log(|pending| {
+                    pending
+                        .headers
+                        .first()
+                        .is_some_and(|head| dvc_header_kind(head) == DvcHeaderKind::Valid)
+                })
+                .unwrap_or(true)
+    }
+
+    /// The last op of a repair request that starts at `from_op` and may reach
+    /// `to_op`: the end of the run of missing ops there, when
+    /// [`Self::repair_skips_held_ops`].
+    #[must_use]
+    pub fn repair_request_to_op(&self, from_op: u64, to_op: u64) -> u64 {
+        let journal = &self.log.journal().inner;
+        if from_op >= to_op || !self.repair_skips_held_ops() || journal.holds_op(from_op) {
+            return to_op;
+        }
+        journal
+            .held_from(from_op + 1)
+            .filter(|&held| held <= to_op)
+            .map_or(to_op, |held| held - 1)
+    }
+
     /// Whether the prepares of this backup still arrive in order: no op
     /// arrived past a missing one, neither held in the journal nor dropped by
     /// the gap check, so the missing op may still be on its way.

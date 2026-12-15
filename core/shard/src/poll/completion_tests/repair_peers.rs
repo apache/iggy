@@ -25,6 +25,7 @@ const DEBOUNCE_TICKS: u32 = 1_000;
 /// The peer, end and window of the repair round of
 /// [`requests_after_a_repair_round`].
 const ROUND_PEER: u8 = 1;
+const ROUND_NONCE: u128 = 0xf200;
 const ROUND_CHUNK_LAST: u64 = 4;
 const ROUND_TO_OP: u64 = 12;
 
@@ -359,17 +360,19 @@ async fn answer_primary_probe(owner: &CompletionTestShard, namespace: IggyNamesp
     owner.on_prepare_progress(&probe).await;
 }
 
-/// Tick until the backup sends a `RequestPrepares`, and return the tick.
+/// Tick until the backup sends a `RequestPrepares`, and return the tick and
+/// the requests.
 async fn tick_until_prepares_requested(
     owner: &CompletionTestShard,
     sent: &SentFrames,
     ticks_max: u64,
-) -> u64 {
+) -> (u64, Vec<(u8, u64, u64)>) {
     let mut scratch = Vec::new();
     for _ in 0..ticks_max {
         assert!(owner.tick_partitions(&mut scratch).await.is_none());
-        if !drain_prepare_requests(sent).is_empty() {
-            return owner.ticks();
+        let requests = drain_prepare_requests(sent);
+        if !requests.is_empty() {
+            return (owner.ticks(), requests);
         }
     }
     panic!("the backup never asked for prepares in {ticks_max} ticks");
@@ -386,7 +389,7 @@ async fn given_a_backup_that_answered_the_probe_of_its_primary_when_its_gap_stop
     answer_primary_probe(&owner, namespace).await;
     let answered_at = owner.ticks();
 
-    let armed_at =
+    let (armed_at, _) =
         tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
 
     assert!(
@@ -400,11 +403,11 @@ async fn given_an_open_repair_when_the_backup_answers_the_probe_of_its_primary_s
  {
     let namespace = IggyNamespace::new(0, 0, 0);
     let (owner, sent) = gap_stopped_backup(namespace, 5);
-    let _: u64 = tick_until_prepares_requested(&owner, &sent, 64).await;
+    let _: (u64, _) = tick_until_prepares_requested(&owner, &sent, 64).await;
     answer_primary_probe(&owner, namespace).await;
     let answered_at = owner.ticks();
 
-    let asked_at =
+    let (asked_at, _) =
         tick_until_prepares_requested(&owner, &sent, 2 * PRIMARY_FLOW_ANSWER_TICKS).await;
 
     assert!(
@@ -413,11 +416,12 @@ async fn given_an_open_repair_when_the_backup_answers_the_probe_of_its_primary_s
     );
 }
 
-/// A repair round ends while the backup still lacks ops, and the
-/// `RequestPrepares` that the round sends next.
-async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)> {
-    const NONCE: u128 = 0xf200;
-    let namespace = IggyNamespace::new(0, 0, 0);
+/// A backup that asked `ROUND_PEER` for ops 1 to `ROUND_TO_OP` and holds the
+/// ops of `held`.
+async fn backup_in_a_repair_round(
+    namespace: IggyNamespace,
+    held: impl IntoIterator<Item = u64>,
+) -> (CompletionTestShard, SentFrames) {
     let (owner, sent) = gap_stopped_backup(namespace, ROUND_TO_OP);
     {
         let partitions = owner.plane.partitions();
@@ -425,7 +429,7 @@ async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)
             .get_mut_by_ns(&namespace)
             .expect("the fixture registers the partition");
         partition.set_repair(Some(RepairSession {
-            nonce: NONCE,
+            nonce: ROUND_NONCE,
             view: partition.consensus().view(),
             from_op: 1,
             commit_to_op: ROUND_TO_OP,
@@ -436,16 +440,40 @@ async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)
             floor_pulled_from: 0,
             requested_from: Some(1),
         }));
-        for op in 1..=ROUND_CHUNK_LAST {
-            partition
-                .log
-                .journal()
-                .inner
-                .append(control_prepare(namespace, op).into_frozen())
-                .await
-                .expect("journal append");
-        }
+        journal_control_prepares(partition, namespace, held).await;
     }
+    (owner, sent)
+}
+
+async fn journal_control_prepares(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    namespace: IggyNamespace,
+    ops: impl IntoIterator<Item = u64>,
+) {
+    for op in ops {
+        partition
+            .log
+            .journal()
+            .inner
+            .append(control_prepare(namespace, op).into_frozen())
+            .await
+            .expect("journal append");
+    }
+}
+
+/// A repair round ends while the backup still lacks ops, and the
+/// `RequestPrepares` that the round sends next. The backup holds the ops of
+/// the round and those of `held_past_the_round`.
+async fn requests_after_a_repair_round(
+    answer_probe: bool,
+    held_past_the_round: &[u64],
+) -> Vec<(u8, u64, u64)> {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = backup_in_a_repair_round(
+        namespace,
+        (1..=ROUND_CHUNK_LAST).chain(held_past_the_round.iter().copied()),
+    )
+    .await;
     if answer_probe {
         answer_primary_probe(&owner, namespace).await;
     }
@@ -456,7 +484,7 @@ async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)
             header.group = namespace.inner();
             header.cluster = 1;
             header.replica = ROUND_PEER;
-            header.nonce = NONCE;
+            header.nonce = ROUND_NONCE;
             header.op = ROUND_CHUNK_LAST;
             header.seal();
         });
@@ -470,13 +498,61 @@ async fn requests_after_a_repair_round(answer_probe: bool) -> Vec<(u8, u64, u64)
 async fn given_a_backup_that_answered_the_probe_of_its_primary_when_a_repair_round_ends_should_leave_the_next_chunk_to_the_primary()
  {
     assert_eq!(
-        Box::pin(requests_after_a_repair_round(false)).await,
+        Box::pin(requests_after_a_repair_round(false, &[])).await,
         vec![(ROUND_PEER, ROUND_CHUNK_LAST + 1, ROUND_TO_OP)]
     );
     assert_eq!(
-        Box::pin(requests_after_a_repair_round(true)).await,
+        Box::pin(requests_after_a_repair_round(true, &[])).await,
         Vec::new()
     );
+}
+
+/// A donor serves a window from its bottom up, so the next chunk ends below
+/// the ops that the backup holds past the round.
+#[compio::test]
+async fn given_held_ops_past_the_next_hole_when_a_repair_round_ends_should_ask_only_for_that_hole()
+{
+    assert_eq!(
+        Box::pin(requests_after_a_repair_round(
+            false,
+            &[ROUND_CHUNK_LAST + 3, ROUND_CHUNK_LAST + 4]
+        ))
+        .await,
+        vec![(ROUND_PEER, ROUND_CHUNK_LAST + 1, ROUND_CHUNK_LAST + 2)]
+    );
+}
+
+#[compio::test]
+async fn given_held_ops_past_a_hole_when_a_stalled_repair_asks_again_should_ask_only_for_the_hole()
+{
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = backup_in_a_repair_round(namespace, [3, 4]).await;
+
+    let (_, requests) = tick_until_prepares_requested(&owner, &sent, 64).await;
+
+    assert_eq!(requests, vec![(ROUND_PEER, 1, 2)]);
+}
+
+/// The commit walk owns the held run above the commit point, so a repair
+/// that arms asks for the hole past it and ends below the ops held past the
+/// hole.
+#[compio::test]
+async fn given_held_ops_around_a_hole_when_repair_arms_should_ask_only_for_the_hole() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (owner, sent) = gap_stopped_backup(namespace, ROUND_TO_OP);
+    let partitions = owner.plane.partitions();
+    let partition = partitions
+        .get_mut_by_ns(&namespace)
+        .expect("the fixture registers the partition");
+    journal_control_prepares(partition, namespace, [1, 2, 3, 6, 7]).await;
+
+    assert!(
+        owner
+            .maybe_request_partition_repair(partition, ROUND_PEER)
+            .await
+    );
+
+    assert_eq!(drain_prepare_requests(&sent), vec![(ROUND_PEER, 4, 5)]);
 }
 
 /// The incarnation fence runs before the heartbeat names a primary, so a

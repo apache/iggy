@@ -327,9 +327,14 @@ where
     {
         let consensus = partition.consensus();
         let nonce = iggy_common::random_id::get_uuid();
-        let from_op = consensus
-            .view_log_repair_op()
-            .unwrap_or_else(|| consensus.commit_min() + 1);
+        // A held run above `commit_min` waits only for the commit walk.
+        let from_op = consensus.view_log_repair_op().unwrap_or_else(|| {
+            if partition.repair_skips_held_ops() {
+                partition.held_through() + 1
+            } else {
+                consensus.commit_min() + 1
+            }
+        });
         // Spent here for the same reason the ceiling is: the four edge-triggered
         // sites never touch it, so a short edge-armed repair would leave the
         // count saturated and hand the next real gap an arm on its first tick.
@@ -364,7 +369,7 @@ where
                 target: peer,
                 nonce,
                 from_op,
-                to_op: fetch_to_op,
+                to_op: partition.repair_request_to_op(from_op, fetch_to_op),
                 namespace: partition.consensus().group(),
                 partition_incarnation: partition.created_revision(),
                 held_below_hole: partition.note_proof_walk_request(),

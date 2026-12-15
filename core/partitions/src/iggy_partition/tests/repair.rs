@@ -1034,3 +1034,59 @@ async fn given_a_request_answered_late_should_wait_twice_as_long_before_asking_a
         RETRY_TICKS << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
     );
 }
+
+/// A donor serves a window from its bottom up, so a request ends below the
+/// first op held past its start.
+#[compio::test]
+async fn given_held_ops_past_a_hole_when_asking_for_repair_should_end_the_request_below_them() {
+    let partition = test_partition();
+    let first = journal_sealed(&partition, 1, 0, 1).await;
+    let fourth = journal_sealed(&partition, 4, first.checksum, 4).await;
+    journal_sealed(&partition, 5, fourth.checksum, 5).await;
+
+    assert_eq!(partition.repair_request_to_op(2, 8), 3);
+    assert_eq!(
+        partition.repair_request_to_op(6, 8),
+        8,
+        "nothing is held past op 6"
+    );
+    assert_eq!(
+        partition.repair_request_to_op(4, 8),
+        8,
+        "a request that starts at a held op"
+    );
+}
+
+/// A blank head of a parked view log takes the header of a repaired frame
+/// that the replica holds, so the request keeps the held ops.
+#[compio::test]
+async fn given_a_parked_view_log_with_a_blank_head_when_asking_for_repair_should_keep_the_held_ops()
+{
+    const HEAD: u64 = 3;
+    let (partition, _) = recording_partition_at(1, 3);
+    partition
+        .log
+        .journal()
+        .inner
+        .append(sealed_prepare(2, 0, 2).into_frozen())
+        .await
+        .expect("journal append");
+    let start = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
+        iggy_binary_protocol::StartViewHeader,
+    >())
+    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
+        header.command = Command::StartView;
+        header.cluster = TEST_CLUSTER;
+        header.group = partition.namespace().inner();
+        header.op = HEAD;
+        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
+    });
+    partition.consensus().handle_start_view(
+        PlaneKind::Partitions,
+        start.header(),
+        bytemuck::bytes_of(&consensus::dvc_blank(HEAD)),
+    );
+    assert!(partition.consensus().view_log_is_pending());
+
+    assert_eq!(partition.repair_request_to_op(1, HEAD), HEAD);
+}

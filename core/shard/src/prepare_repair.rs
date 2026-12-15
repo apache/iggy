@@ -1312,7 +1312,7 @@ where
                         target: peer,
                         nonce,
                         from_op,
-                        to_op,
+                        to_op: partition.repair_request_to_op(from_op, to_op),
                         namespace: header.group,
                         partition_incarnation: partition.created_revision(),
                         held_below_hole: partition.note_proof_walk_request(),

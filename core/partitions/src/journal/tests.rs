@@ -1401,6 +1401,24 @@ async fn interleaved_journal() -> PartitionJournal<PartitionJournalMemStorage> {
 }
 
 #[compio::test]
+async fn given_ops_past_a_gap_in_both_logs_when_looking_up_the_next_held_op_should_find_the_lowest()
+{
+    let journal = journal_with(&[
+        build_message_prepare(1, 0, 1, 8),
+        build_command_prepare(4),
+        build_message_prepare(6, 1, 1, 8),
+        build_command_prepare(7),
+    ])
+    .await;
+
+    assert_eq!(journal.held_from(1), Some(1));
+    assert_eq!(journal.held_from(2), Some(4), "a command past the gap");
+    assert_eq!(journal.held_from(5), Some(6), "an entry past the gap");
+    assert_eq!(journal.held_from(7), Some(7));
+    assert_eq!(journal.held_from(8), None);
+}
+
+#[compio::test]
 async fn given_commands_between_entries_when_looking_up_by_op_should_answer_from_both_logs() {
     let journal = interleaved_journal().await;
 

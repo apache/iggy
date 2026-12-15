@@ -1071,6 +1071,7 @@ where
             let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            let to_op = partition.repair_request_to_op(from_op, to_op);
             tracing::info!(
                 target: "shard",
                 shard = self.id,
