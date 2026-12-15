@@ -340,10 +340,6 @@ pub struct SentReport {
     pub configuration_epoch: u64,
     /// The in-sync nodes of the last status, 0 after a retraction.
     pub in_sync_nodes: u32,
-    /// A hash of the counters of the last status. The counters themselves
-    /// would cost 24 B more per partition. A change that keeps the hash, at
-    /// odds of 2^-64 per check, waits for the next change.
-    pub counters: u64,
     /// The shard tick that last checked the counters.
     pub checked_at: u64,
     /// A placement report went out.

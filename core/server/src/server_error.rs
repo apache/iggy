@@ -170,6 +170,10 @@ pub enum ServerError {
     /// sync.
     #[error(transparent)]
     Iggy(Box<iggy_common::IggyError>),
+    /// The shared memory link for clients on this host cannot start.
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Ipc(#[from] crate::boot::ipc::error::IpcBootError),
     /// Boot cannot open the key of an encrypted stream with the server keys of
     /// this node, and metadata catch-up cannot fix it: the node runs alone, takes
     /// no stream keys, or the stream holds no wrapped key.
@@ -1243,6 +1247,8 @@ pub(crate) enum RefusalReason {
     Offsets(IggyError),
     #[error("the initialized tiered partition has neither remote.chain nor a local log")]
     MissingChain,
+    #[error("the missing remote.chain cannot be rebuilt: {0}")]
+    ChainRebuild(String),
     /// A remote segment differs from what the filesystem store holds.
     #[error(transparent)]
     RemoteSegment(partitions::inspection::RemoteMismatch),

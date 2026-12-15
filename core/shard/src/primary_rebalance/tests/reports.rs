@@ -712,11 +712,22 @@ async fn given_a_metadata_probe_when_a_node_answers_should_report_its_tiered_sto
     }
 }
 
-/// The metadata primary never probes itself, so no reply refreshes its own
-/// reports, and its shards report a quiet partition only once.
+#[test]
+fn given_no_shard_confirmation_when_replying_to_probes_should_expire_the_mask() {
+    let outbox = PartitionStatusOutbox::default();
+    let report = own_status(1, 0, 0b111);
+    let at = Instant::now();
+    outbox.record_at(&[report], at);
+    assert_eq!(outbox.next_batch_at(1, at).0, [report]);
+    let later = at + PROBE_TIMEOUT;
+    assert_eq!(outbox.next_batch_at(1, later).0[0].in_sync_nodes, 0);
+    outbox.record_at(&[report], later);
+    assert_eq!(outbox.next_batch_at(1, later).0, [report]);
+}
+
 #[compio::test]
-async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wait_should_keep_it_in_sync()
- {
+async fn given_a_stalled_partition_shard_when_the_metadata_primary_scans_should_expire_its_report()
+{
     let (shard, _inbox) = owner();
     let streams = shard.plane.metadata().mux_stm.streams();
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -754,12 +765,8 @@ async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wa
         shard.tick_primary_rebalance().await;
     }
     assert_eq!(
-        shard.primary_rebalance.borrow().partition_replication(),
-        PartitionReplication::default()
-    );
-    assert_eq!(
         streams.partition_status(namespace).unwrap().in_sync_nodes,
-        0b111
+        0
     );
 }
 

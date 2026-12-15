@@ -9,6 +9,7 @@
     "storage-engine",
     "durability",
     "networking",
+    "shared-memory-link",
     "security",
     "external-authentication",
     "monitoring",

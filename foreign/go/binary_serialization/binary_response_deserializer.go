@@ -965,6 +965,8 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = string(iggcon.Quic)
 	case 4:
 		transport = string(iggcon.WebSocket)
+	case 5:
+		transport = iggcon.TransportIpc
 	}
 
 	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))

@@ -56,6 +56,7 @@ pub mod client_factory;
 pub mod command_line;
 pub mod cpu_name;
 pub mod finish_condition;
+pub mod ipc_link;
 pub mod rate_limiter;
 pub mod readiness;
 pub mod warmup;
@@ -231,12 +232,14 @@ pub fn options_from_args(args: &IggyBenchArgs) -> BenchmarkOptions {
         BenchmarkTransportCommand::Tcp(tcp) => BenchmarkTcpOptions {
             nodelay: tcp.nodelay,
             tls: tcp.tls,
+            ipc: tcp.ipc,
         },
         BenchmarkTransportCommand::Http(_)
         | BenchmarkTransportCommand::Quic(_)
         | BenchmarkTransportCommand::WebSocket(_) => BenchmarkTcpOptions {
             nodelay: false,
             tls: false,
+            ipc: false,
         },
     };
     BenchmarkOptions {
@@ -570,6 +573,7 @@ mod tests {
         "reuse_streams",
         "nodelay",
         "tls",
+        "ipc",
     ];
 
     /// Args that don't change a result: addresses, certificates, credentials, output and labels.
@@ -816,6 +820,7 @@ mod tests {
             "tcp",
             "--nodelay",
             "--tls",
+            "--ipc",
         ])
         .unwrap();
 
@@ -843,6 +848,7 @@ mod tests {
                 tcp: BenchmarkTcpOptions {
                     nodelay: true,
                     tls: true,
+                    ipc: true,
                 },
             }
         );

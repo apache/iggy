@@ -20,6 +20,7 @@ package tcp
 import (
 	"context"
 	"errors"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -119,8 +120,19 @@ type frameReservation struct {
 	slotReleased bool
 }
 
+// framePools reuses the bytes of the frames that operations own. Pool k holds
+// bytes of capacity 2^k and serves the frames of a length in (2^(k-1), 2^k],
+// so a frame holds less than twice the bytes that the registry counts for it.
+// One shared pool would hand the megabytes of a batch to the next small
+// frame, which a retained operation or a parked poll then keeps.
+var framePools = make([]sync.Pool, frameSizeClass(maxPooledBufSize)+1)
+
+// frameSizeClass is the index of the pool that serves a frame of size bytes.
+func frameSizeClass(size int) int { return bits.Len(uint(max(size, 1) - 1)) }
+
 type operationFrame struct {
 	data        []byte
+	pooled      *[]byte // pooled is the pool entry that holds data, nil for a frame that owns plain bytes
 	refs        atomic.Int32
 	reservation *frameReservation
 	// uncancellable keeps the link from cancelling the request when its
@@ -137,10 +149,41 @@ func newOperationFrame(data []byte, reservation *frameReservation) *operationFra
 
 func (f *operationFrame) acquire() *operationFrame { f.refs.Add(1); return f }
 
+// copyFrame returns a frame that owns a copy of data. The copy takes pooled
+// bytes and hands them back when its last holder releases the frame. A frame
+// past maxPooledBufSize owns plain bytes.
+func copyFrame(data []byte) *operationFrame {
+	if len(data) > maxPooledBufSize {
+		return newOperationFrame(append([]byte(nil), data...), nil)
+	}
+	class := frameSizeClass(len(data))
+	pooled, _ := framePools[class].Get().(*[]byte)
+	if pooled == nil {
+		// New bytes take the ceiling of their class. Bytes of the length of
+		// this frame would fall short of the next longer frame of the class,
+		// which would then allocate again.
+		ceiling := make([]byte, 0, 1<<class)
+		pooled = &ceiling
+	}
+	*pooled = append((*pooled)[:0], data...)
+	frame := newOperationFrame(*pooled, nil)
+	frame.pooled = pooled
+	return frame
+}
+
+// recycle hands pooled bytes back once no holder is left.
+func (f *operationFrame) recycle() {
+	if f.pooled != nil {
+		framePools[frameSizeClass(cap(*f.pooled))].Put(f.pooled)
+		f.pooled = nil
+	}
+}
+
 func (f *operationFrame) release() {
 	if f.refs.Add(-1) != 0 {
 		return
 	}
+	f.recycle()
 	f.data = nil
 	if reservation := f.reservation; reservation != nil {
 		owner := reservation.owner
@@ -437,8 +480,9 @@ func (r *operationRegistry) releaseSlotLocked(reservation *frameReservation) {
 	delete(r.reservations, reservation)
 }
 
-func (t *laneTicket) freeze(code command.Code, query []byte, frame []byte) *pendingOperation {
-	operation := &pendingOperation{id: vsr.StampedRequestID(frame), code: code, query: append([]byte(nil), query...), key: t.key, fence: t.fence, frame: newOperationFrame(frame, t.reservation)}
+func (t *laneTicket) freeze(code command.Code, query []byte, frame *operationFrame) *pendingOperation {
+	frame.reservation = t.reservation
+	operation := &pendingOperation{id: vsr.StampedRequestID(frame.data), code: code, query: query, key: t.key, fence: t.fence, frame: frame}
 	t.operation = operation
 	if t.fetch != nil {
 		t.fetch.id = operation.id
@@ -586,6 +630,7 @@ func (t *laneTicket) prove(outcome error) {
 // and callers use release(), so the last reference returns bytes exactly once.
 func (f *operationFrame) releaseRegistryLocked(r *operationRegistry) {
 	if f.refs.Add(-1) == 0 {
+		f.recycle()
 		f.data = nil
 		r.releaseSlotLocked(f.reservation)
 		r.bytes -= f.reservation.size
