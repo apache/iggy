@@ -205,6 +205,13 @@ impl ShardMetrics {
     /// Test-only read, mirroring the siblings.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
+    pub fn retirement_debts_paid_value(&self) -> u64 {
+        self.retirement_debts_paid_total.get()
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
     pub fn partitions_under_replicated_value(&self) -> i64 {
         self.partitions_under_replicated.get()
     }

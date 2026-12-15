@@ -1419,6 +1419,35 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
         tracker.retirement_debts.paid.get(&namespace),
         Some(&(created_revision, DEBT_OP))
     );
+    assert_eq!(shard.metrics().retirement_debts_paid_value(), 1);
+}
+
+#[test]
+fn given_a_payment_that_outlived_its_sweep_when_a_later_sweep_finds_it_paid_should_count_it_once() {
+    const DEBT: (u64, u64) = (3, 9);
+    const NEXT_DEBT: (u64, u64) = (3, 12);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut debts = RetirementDebts::default();
+    debts.unpaid.insert(namespace, DEBT);
+    debts.submitted.insert(namespace, DEBT);
+
+    assert!(settle_debt(
+        &mut debts,
+        namespace,
+        DEBT,
+        DebtSettlement::Paid
+    ));
+    assert_eq!(debts.paid.get(&namespace), Some(&DEBT));
+    assert!(
+        !settle_debt(&mut debts, namespace, DEBT, DebtSettlement::Paid),
+        "a settled debt counts once"
+    );
+    debts.unpaid.insert(namespace, NEXT_DEBT);
+    assert!(
+        !settle_debt(&mut debts, namespace, NEXT_DEBT, DebtSettlement::Paid),
+        "a debt this node sent no payment for was paid elsewhere"
+    );
+    assert_eq!(debts.paid.get(&namespace), Some(&NEXT_DEBT));
 }
 
 #[test]

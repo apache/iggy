@@ -52,8 +52,8 @@ use shard::Receiver;
 use tracing::{debug, info, trace, warn};
 
 use crate::consumer_group::lease::{
-    ConsumerGroupLiveness, MemberSet, RetirementGroups, RetirementNamespaces, RetirementProgress,
-    RetirementReport, StoredPartition, Withheld, encode_retirement_progress,
+    ConsumerGroupLiveness, MemberSet, RetirementDebts, RetirementGroups, RetirementNamespaces,
+    RetirementProgress, RetirementReport, StoredPartition, Withheld, encode_retirement_progress,
 };
 use crate::shell::{ShellBus, ShellShard};
 
@@ -210,7 +210,8 @@ async fn pay_retirement_debts<B, MJ, S, SB>(
     }
     let mut running = futures::stream::iter(batch.iter().map(
         |&(namespace, created_revision, debt_op)| async move {
-            let settled = pay_retirement_debt(shard, namespace, created_revision, debt_op).await;
+            let settled =
+                pay_retirement_debt(shard, liveness, namespace, created_revision, debt_op).await;
             (namespace, created_revision, debt_op, settled)
         },
     ))
@@ -222,17 +223,39 @@ async fn pay_retirement_debts<B, MJ, S, SB>(
         let Some(settled) = settled else {
             continue;
         };
-        let mut tracker = liveness.borrow_mut();
-        let debts = &mut tracker.retirement_debts;
-        if debts.unpaid.get(&namespace) == Some(&(created_revision, debt_op)) {
-            let _: Option<(u64, u64)> = debts.unpaid.remove(&namespace);
-            if settled == DebtSettlement::Paid {
-                let _: Option<(u64, u64)> =
-                    debts.paid.insert(namespace, (created_revision, debt_op));
-            } else {
-                let _: Option<(u64, u64)> = debts.paid.remove(&namespace);
-            }
+        let paid_here = settle_debt(
+            &mut liveness.borrow_mut().retirement_debts,
+            namespace,
+            (created_revision, debt_op),
+            settled,
+        );
+        if paid_here {
+            shard.metrics().record_retirement_debt_paid();
         }
+    }
+}
+
+/// Records the settlement of `debt`, as `(created_revision, debt_op)`, and
+/// whether it settled a payment this node submitted. A payment that commits
+/// after the sweep that sent it stopped waiting is found paid by a later
+/// sweep.
+fn settle_debt(
+    debts: &mut RetirementDebts,
+    namespace: IggyNamespace,
+    debt: (u64, u64),
+    settled: DebtSettlement,
+) -> bool {
+    if debts.unpaid.get(&namespace) != Some(&debt) {
+        return false;
+    }
+    let _: Option<(u64, u64)> = debts.unpaid.remove(&namespace);
+    let submitted = debts.submitted.remove(&namespace);
+    if settled == DebtSettlement::Paid {
+        let _: Option<(u64, u64)> = debts.paid.insert(namespace, debt);
+        submitted == Some(debt)
+    } else {
+        let _: Option<(u64, u64)> = debts.paid.remove(&namespace);
+        false
     }
 }
 
@@ -286,6 +309,7 @@ fn absorb_retirement_debts(
 /// op above its commit point.
 async fn pay_retirement_debt<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    liveness: &RefCell<ConsumerGroupLiveness>,
     namespace: IggyNamespace,
     created_revision: u64,
     debt_op: u64,
@@ -362,21 +386,32 @@ where
         let request =
             retire_sessions_frame(consensus.cluster(), namespace, debt_op, applied, &body);
         let ticket = shard.partition_submit(namespace, request).ok()?;
+        if index == last {
+            let _: Option<(u64, u64)> = liveness
+                .borrow_mut()
+                .retirement_debts
+                .submitted
+                .insert(namespace, (created_revision, debt_op));
+        }
         let reply = shard.await_partition_submit(ticket).await?;
         if !reply_committed(&reply) {
+            if index == last {
+                let _: Option<(u64, u64)> = liveness
+                    .borrow_mut()
+                    .retirement_debts
+                    .submitted
+                    .remove(&namespace);
+            }
             return None;
         }
     }
-    let paid = matches!(
+    matches!(
         read().await,
         Some(shard::PartitionReadReply::RetirementDebt(
             RetirementDebtStatus::Paid
         ))
-    );
-    if paid {
-        shard.metrics().record_retirement_debt_paid();
-    }
-    paid.then_some(DebtSettlement::Paid)
+    )
+    .then_some(DebtSettlement::Paid)
 }
 
 /// The identities a payment of `debt_op` retires: the sessions of `slice`
