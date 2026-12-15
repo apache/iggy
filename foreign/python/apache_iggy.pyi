@@ -646,7 +646,7 @@ class ClusterActivationStatus:
         Available history capacity in bytes.
         """
     @property
-    def blocker(self) -> typing.Optional[ClusterActivationBlocker]:
+    def blocker(self) -> ClusterActivationBlocker | None:
         r"""
         Outstanding participant blocker, if any.
         """
@@ -726,7 +726,7 @@ class ClusterGroupMovement:
         Target configuration epoch, or 0 before the move starts.
         """
     @property
-    def primary_node(self) -> typing.Optional[builtins.int]:
+    def primary_node(self) -> builtins.int | None:
         r"""
         Target node slot that leads first, or `None` before the move starts.
         """
@@ -746,7 +746,7 @@ class ClusterGroupMovement:
         Target witnesses required for the next step.
         """
     @property
-    def store_blocker(self) -> typing.Optional[ClusterStoreBlocker]:
+    def store_blocker(self) -> ClusterStoreBlocker | None:
         r"""
         Store check blocker holding the move back, if any.
         """
@@ -809,12 +809,12 @@ class ClusterGroupProgress:
         Whether the report is past the metadata primary's stale cutoff.
         """
     @property
-    def movement(self) -> typing.Optional[ClusterGroupMovement]:
+    def movement(self) -> ClusterGroupMovement | None:
         r"""
         Group movement state, if any.
         """
     @property
-    def activation(self) -> typing.Optional[ClusterGroupActivation]:
+    def activation(self) -> ClusterGroupActivation | None:
         r"""
         Release activation barrier progress, if the group is in the activation inventory.
         """
@@ -832,12 +832,12 @@ class ClusterIdentity:
         Configured `cluster.name` of the answering node.
         """
     @property
-    def geo_origin(self) -> typing.Optional[builtins.str]:
+    def geo_origin(self) -> builtins.str | None:
         r"""
         Configured `geo.origin` of the answering node, or `None` when unset.
         """
     @property
-    def cluster_uid(self) -> typing.Optional[builtins.str]:
+    def cluster_uid(self) -> builtins.str | None:
         r"""
         Cluster uid as 32 lowercase hex characters, or `None` before op 1 commits.
         """
@@ -860,7 +860,7 @@ class ClusterMember:
         Network addresses of the node.
         """
     @property
-    def rack(self) -> typing.Optional[builtins.str]:
+    def rack(self) -> builtins.str | None:
         r"""
         Rack name of the node, or `None`.
         """
@@ -924,7 +924,7 @@ class ClusterMembers:
         Observation metadata for this read.
         """
     @property
-    def active_operation(self) -> typing.Optional[builtins.int]:
+    def active_operation(self) -> builtins.int | None:
         r"""
         Active cluster operation id, if any.
         """
@@ -934,7 +934,7 @@ class ClusterMembers:
         Members on this page, in node id order.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Cursor for the next page, or `None` on the last page.
         """
@@ -1124,7 +1124,7 @@ class ClusterNodeEndpoint:
         websocket: builtins.int = 0,
         replica: builtins.int = 0,
     ) -> ClusterNodeEndpoint: ...
-    def replica_endpoint(self) -> typing.Optional[builtins.str]:
+    def replica_endpoint(self) -> builtins.str | None:
         r"""
         Canonical `ip:replica` socket address, or `None` if `ip` is not a literal IP or `replica` is 0.
         """
@@ -1362,17 +1362,17 @@ class ClusterOperation:
         Observation metadata for this read.
         """
     @property
-    def placement(self) -> typing.Optional[ClusterPlacementStatus]:
+    def placement(self) -> ClusterPlacementStatus | None:
         r"""
         Placement status for evacuation, redistribution, replacement, or maintenance operations.
         """
     @property
-    def metadata(self) -> typing.Optional[ClusterMetadataTransition]:
+    def metadata(self) -> ClusterMetadataTransition | None:
         r"""
         Metadata voter transition status for metadata membership operations.
         """
     @property
-    def activation(self) -> typing.Optional[ClusterActivationStatus]:
+    def activation(self) -> ClusterActivationStatus | None:
         r"""
         Release activation progress for release activation operations.
         """
@@ -1382,7 +1382,7 @@ class ClusterOperation:
         One page of partition group progress in ascending namespace order.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Cursor for the next page of groups, or `None` on the last page.
         """
@@ -1561,12 +1561,12 @@ class ClusterPlacementStatus:
         Metadata op of the last progress step.
         """
     @property
-    def blocked_group(self) -> typing.Optional[builtins.int]:
+    def blocked_group(self) -> builtins.int | None:
         r"""
         Namespace of the blocked group, if any.
         """
     @property
-    def blocked_node(self) -> typing.Optional[builtins.int]:
+    def blocked_node(self) -> builtins.int | None:
         r"""
         Node slot named by the blocker, if any.
         """
@@ -1581,7 +1581,7 @@ class ClusterPlacementStatus:
         Whether cancelling still stops unstarted work.
         """
     @property
-    def stop(self) -> typing.Optional[ClusterNodeStop]:
+    def stop(self) -> ClusterNodeStop | None:
         r"""
         Stop verdict for the node, if available.
         """
@@ -1886,7 +1886,7 @@ class ConsumerGroupsPage:
         The items of the page, in the order of the query.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
@@ -4798,7 +4798,7 @@ class MemberObservation:
         Whether the node is ready to take partition primaries.
         """
     @property
-    def answer_age(self) -> typing.Optional[builtins.int]:
+    def answer_age(self) -> builtins.int | None:
         r"""
         Microseconds since the node last answered, or `None` without an answer.
         """
@@ -4937,7 +4937,7 @@ class MetadataChangeRecord:
         Prepare timestamp of `op` in microseconds.
         """
     @property
-    def actor_user_id(self) -> typing.Optional[builtins.int]:
+    def actor_user_id(self) -> builtins.int | None:
         r"""
         The acting user, `None` for server actions.
         """
@@ -5024,9 +5024,9 @@ class MetadataChangeStart:
 
         __match_args__ = ("page_token",)
         @property
-        def page_token(self) -> typing.Optional[MetadataCurrentPageToken]: ...
+        def page_token(self) -> MetadataCurrentPageToken | None: ...
         def __new__(
-            cls, page_token: typing.Optional[MetadataCurrentPageToken] = None
+            cls, page_token: MetadataCurrentPageToken | None = None
         ) -> MetadataChangeStart.Current: ...
 
     ...
@@ -5068,7 +5068,7 @@ class MetadataChanges:
     objects on every access.
     """
     @property
-    def log_id(self) -> typing.Optional[builtins.int]:
+    def log_id(self) -> builtins.int | None:
         r"""
         This node's log id, or `None` before it applied op 1.
         """
@@ -5166,7 +5166,7 @@ class MetadataConsumerGroupDeleted:
     @property
     def consumer_groups_count(self) -> builtins.int: ...
     @property
-    def requested_op(self) -> typing.Optional[builtins.int]:
+    def requested_op(self) -> builtins.int | None:
         r"""
         The operation of the delete request when the delete completed later.
         """
@@ -5372,7 +5372,7 @@ class MetadataPartitionHandedOver:
     @property
     def partition_id(self) -> builtins.int: ...
     @property
-    def member_id(self) -> typing.Optional[builtins.int]:
+    def member_id(self) -> builtins.int | None:
         r"""
         The new owner, `None` when the last member left.
         """
@@ -5402,7 +5402,7 @@ class MetadataPartitionsChanged:
         The deleted partition ids, ascending, empty on create.
         """
     @property
-    def requested_op(self) -> typing.Optional[builtins.int]:
+    def requested_op(self) -> builtins.int | None:
         r"""
         The operation of the delete request when the delete completed later.
         """
@@ -5548,7 +5548,7 @@ class MetadataStreamDeleted:
     @property
     def name(self) -> builtins.str: ...
     @property
-    def requested_op(self) -> typing.Optional[builtins.int]:
+    def requested_op(self) -> builtins.int | None:
         r"""
         The operation of the delete request when the delete completed later.
         """
@@ -5567,7 +5567,7 @@ class MetadataTokenChange:
     @property
     def name(self) -> builtins.str: ...
     @property
-    def expiry(self) -> typing.Optional[builtins.int]:
+    def expiry(self) -> builtins.int | None:
         r"""
         Expiry in microseconds, `None` for a token that never expires.
         """
@@ -5658,7 +5658,7 @@ class MetadataTopicDeleted:
     @property
     def name(self) -> builtins.str: ...
     @property
-    def requested_op(self) -> typing.Optional[builtins.int]:
+    def requested_op(self) -> builtins.int | None:
         r"""
         The operation of the delete request when the delete completed later.
         """
@@ -6357,7 +6357,7 @@ class PartitionsPage:
         The items of the page, in the order of the query.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
@@ -6377,7 +6377,7 @@ class PendingOperationError(IggyError):
     @property
     def kind(self) -> builtins.str: ...
     @property
-    def partition_id(self) -> typing.Optional[builtins.int]: ...
+    def partition_id(self) -> builtins.int | None: ...
 
 @typing.final
 class PendingOperationsConfig:
@@ -6439,7 +6439,7 @@ class PersonalAccessTokenInfo:
         The unique name of the token.
         """
     @property
-    def expiry(self) -> typing.Optional[builtins.int]:
+    def expiry(self) -> builtins.int | None:
         r"""
         Expiry in microseconds since the Unix epoch, `None` for a token that never expires.
         """
@@ -6592,7 +6592,7 @@ class ProducerSendError(IggyError):
     `__cause__` is the `IggyError` that ended the send.
     """
     @property
-    def operation_id(self) -> typing.Optional[builtins.int]:
+    def operation_id(self) -> builtins.int | None:
         r"""
         The retained operation to resolve or abandon, when the send is uncertain or blocked.
         """
@@ -6793,12 +6793,12 @@ class ReadError(IggyError):
     it and retries by itself. `code` is the code of `error`.
     """
     @property
-    def partition_id(self) -> typing.Optional[builtins.int]:
+    def partition_id(self) -> builtins.int | None:
         r"""
         The partition of the error, or `None` for an error of the whole reader.
         """
     @property
-    def offset(self) -> typing.Optional[builtins.int]: ...
+    def offset(self) -> builtins.int | None: ...
     @property
     def is_lasting_refusal(self) -> builtins.bool:
         r"""
@@ -6807,7 +6807,7 @@ class ReadError(IggyError):
         of the partition reads it again.
         """
     @property
-    def lost(self) -> typing.Optional[tuple[builtins.int, builtins.int]]:
+    def lost(self) -> tuple[builtins.int, builtins.int] | None:
         r"""
         For messages that a lost read committed and that the reader could not read again: their
         first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
@@ -7235,7 +7235,7 @@ class Stream:
         projections. Same shape as `options`.
         """
     @property
-    def encryption_key_source(self) -> typing.Optional[builtins.str]:
+    def encryption_key_source(self) -> builtins.str | None:
         r"""
         Who chose the key the stream's data is stored under: `"stream"` for a
         key the client sent, `"server"` for a key the server generated, or
@@ -7243,7 +7243,7 @@ class Stream:
         source.
         """
     @property
-    def encryption_key_fingerprint(self) -> typing.Optional[builtins.str]:
+    def encryption_key_fingerprint(self) -> builtins.str | None:
         r"""
         Fingerprint of the stream's key, 16 lowercase hex characters. `None`
         for a plaintext stream. Compare it with `encryption_key_fingerprint()`
@@ -7256,7 +7256,7 @@ class Stream:
         a key rotation, empty for a plaintext stream.
         """
     @property
-    def shadow_origin(self) -> typing.Optional[builtins.str]:
+    def shadow_origin(self) -> builtins.str | None:
         r"""
         The geo origin whose topics this shadow stream serves, such as
         `"dc-a"`. `None` for any stream that is not a shadow stream.
@@ -7304,7 +7304,7 @@ class StreamDetails:
         projections. Same shape as `options`.
         """
     @property
-    def encryption_key_source(self) -> typing.Optional[builtins.str]:
+    def encryption_key_source(self) -> builtins.str | None:
         r"""
         Who chose the key the stream's data is stored under: `"stream"` for a
         key the client sent, `"server"` for a key the server generated, or
@@ -7312,7 +7312,7 @@ class StreamDetails:
         source.
         """
     @property
-    def encryption_key_fingerprint(self) -> typing.Optional[builtins.str]:
+    def encryption_key_fingerprint(self) -> builtins.str | None:
         r"""
         Fingerprint of the stream's key, 16 lowercase hex characters. `None`
         for a plaintext stream. Compare it with `encryption_key_fingerprint()`
@@ -7325,7 +7325,7 @@ class StreamDetails:
         a key rotation, empty for a plaintext stream.
         """
     @property
-    def shadow_origin(self) -> typing.Optional[builtins.str]:
+    def shadow_origin(self) -> builtins.str | None:
         r"""
         The geo origin whose topics this shadow stream serves, such as
         `"dc-a"`. `None` for any stream that is not a shadow stream.
@@ -7466,7 +7466,7 @@ class StreamsPage:
         The items of the page, in the order of the query.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
@@ -7698,7 +7698,7 @@ class Topic:
         What the topic is, normal or geo, fixed at creation.
         """
     @property
-    def geo_mode(self) -> typing.Optional[GeoMode]:
+    def geo_mode(self) -> GeoMode | None:
         r"""
         How a geo topic writes its messages, fixed at creation. `None` on a
         normal topic.
@@ -7743,14 +7743,14 @@ class Topic:
         setting.
         """
     @property
-    def read_cache_size(self) -> typing.Optional[builtins.int]:
+    def read_cache_size(self) -> builtins.int | None:
         r"""
         Memory in bytes each node keeps for what the topic's reads fetch from
         the object store, or `None` when the topic leaves it to each node's
         server setting. Zero keeps nothing they fetch.
         """
     @property
-    def read_ahead(self) -> typing.Optional[builtins.int]:
+    def read_ahead(self) -> builtins.int | None:
         r"""
         Most bytes readahead fetches in front of a sequential reader of the
         topic, or `None` when the topic leaves it to each node's server
@@ -7829,7 +7829,7 @@ class TopicDetails:
         What the topic is, normal or geo, fixed at creation.
         """
     @property
-    def geo_mode(self) -> typing.Optional[GeoMode]:
+    def geo_mode(self) -> GeoMode | None:
         r"""
         How a geo topic writes its messages, fixed at creation. `None` on a
         normal topic.
@@ -7874,14 +7874,14 @@ class TopicDetails:
         setting.
         """
     @property
-    def read_cache_size(self) -> typing.Optional[builtins.int]:
+    def read_cache_size(self) -> builtins.int | None:
         r"""
         Memory in bytes each node keeps for what the topic's reads fetch from
         the object store, or `None` when the topic leaves it to each node's
         server setting. Zero keeps nothing they fetch.
         """
     @property
-    def read_ahead(self) -> typing.Optional[builtins.int]:
+    def read_ahead(self) -> builtins.int | None:
         r"""
         Most bytes readahead fetches in front of a sequential reader of the
         topic, or `None` when the topic leaves it to each node's server
@@ -8151,7 +8151,7 @@ class TopicsPage:
         The items of the page, in the order of the query.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
@@ -8347,7 +8347,7 @@ class UsersPage:
         The items of the page, in the order of the query.
         """
     @property
-    def next(self) -> typing.Optional[builtins.str]:
+    def next(self) -> builtins.str | None:
         r"""
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
