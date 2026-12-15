@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::dispatch::authz::authorize_attached;
 use crate::dispatch::failure::{ClientOrigin, FrameChannel, send_non_replicated_result};
+use crate::dispatch::reads::authorize_and_hold_read;
 use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::MetadataHandle;
@@ -51,6 +51,7 @@ pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     request: Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
+    watermark: u64,
 ) where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -59,7 +60,7 @@ pub(in crate::dispatch) async fn serve_import_partition<B, MJ, S, SB>(
     SB: SuperblockStore + 'static,
 {
     let header = *request.header();
-    let result = import_partition(shard, request, user_id, attachment)
+    let result = import_partition(shard, request, user_id, attachment, watermark)
         .await
         .map(|response| response.to_bytes())
         .map_err(|error| error.as_code());
@@ -126,6 +127,7 @@ async fn import_partition<B, MJ, S, SB>(
     request: Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
+    watermark: u64,
 ) -> Result<ImportPartitionResponse, IggyError>
 where
     B: ShellBus,
@@ -134,21 +136,19 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    authorize_attached(attachment, shard.bus.realtime_micros(), || {
-        (user_id == Some(DEFAULT_ROOT_USER_ID))
-            .then_some(())
-            .ok_or(IggyError::Unauthorized)
-    })?;
-    let body = size_of::<RoutedRequestHeader>()..request.header().size as usize;
-    let frame = Bytes::from_owner(request.into_frozen().slice(body));
-    let import =
-        ImportPartitionRequest::decode_bytes(&frame).map_err(|_| IggyError::InvalidCommand)?;
-    let namespace = IggyNamespace::try_new(
-        import.stream_id as usize,
-        import.topic_id as usize,
-        import.partition_id as usize,
+    authorize_and_hold_read(
+        shard,
+        attachment,
+        iggy_binary_protocol::codes::IMPORT_PARTITION_CODE,
+        watermark,
+        || {
+            (user_id == Some(DEFAULT_ROOT_USER_ID))
+                .then_some(())
+                .ok_or(IggyError::Unauthorized)
+        },
     )
-    .ok_or(IggyError::InvalidIdentifier)?;
+    .await?;
+    let (import, namespace) = decode_import(request)?;
     if let Some(response) = shard
         .plane
         .metadata()
@@ -232,6 +232,22 @@ where
     }
 }
 
+fn decode_import(
+    request: Message<RoutedRequestHeader>,
+) -> Result<(ImportPartitionRequest, IggyNamespace), IggyError> {
+    let body = size_of::<RoutedRequestHeader>()..request.header().size as usize;
+    let frame = Bytes::from_owner(request.into_frozen().slice(body));
+    let import =
+        ImportPartitionRequest::decode_bytes(&frame).map_err(|_| IggyError::InvalidCommand)?;
+    let namespace = IggyNamespace::try_new(
+        import.stream_id as usize,
+        import.topic_id as usize,
+        import.partition_id as usize,
+    )
+    .ok_or(IggyError::InvalidIdentifier)?;
+    Ok((import, namespace))
+}
+
 fn import_admission(
     state: &StreamsInner,
     import: &ImportPartitionRequest,
@@ -251,25 +267,21 @@ fn import_admission(
     if let Some(refusal) = refusal {
         return Err(refusal);
     }
-    let topic = state
-        .items
-        .get(namespace.stream_id())
-        .and_then(|stream| stream.topics.get(namespace.topic_id()))
-        .filter(|topic| {
-            of_topic
-                || topic
-                    .partitions
-                    .iter()
-                    .any(|partition| partition.id == namespace.partition_id())
-        })
-        .ok_or(IggyError::ClusterRequestMismatch)?;
-    if writes && !state.partition_runtime(topic).migration_import {
-        return Err(IggyError::ClusterRequestMismatch);
-    }
     if of_topic {
+        let topic = state
+            .items
+            .get(namespace.stream_id())
+            .and_then(|stream| stream.topics.get(namespace.topic_id()))
+            .ok_or(IggyError::ClusterRequestMismatch)?;
         return Ok(Some(ImportPartitionResponse::GroupCounter {
             next_consumer_group_id: topic.next_consumer_group_id,
         }));
+    }
+    let partition = state
+        .committed_partition(namespace)
+        .ok_or(IggyError::ClusterRequestMismatch)?;
+    if writes && !state.imported_partition(partition) {
+        return Err(IggyError::ClusterRequestMismatch);
     }
     let WireImportPartitionStep::Fence { next_offset } = import.step else {
         return Ok(None);
@@ -286,11 +298,6 @@ fn import_admission(
     if record.phase != ImportPhase::Prepared {
         return Err(IggyError::ClusterOperationFinished);
     }
-    let partition = topic
-        .partitions
-        .iter()
-        .find(|partition| partition.id == namespace.partition_id())
-        .ok_or(IggyError::ClusterRequestMismatch)?;
     let key = ActivationGroupKey {
         namespace: namespace.inner(),
         incarnation: partition.created_revision,

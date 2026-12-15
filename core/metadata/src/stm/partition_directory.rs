@@ -74,6 +74,7 @@ struct Changes {
     removals: u64,
     by_seq: BTreeMap<u64, u64>,
     by_namespace: HashMap<u64, u64>,
+    awaiting_view: HashMap<u64, (u64, u64, u32)>,
 }
 
 impl Changes {
@@ -86,6 +87,7 @@ impl Changes {
     }
 
     fn forget(&mut self, namespace: u64) {
+        let _removed = self.awaiting_view.remove(&namespace);
         self.removals += 1;
         if let Some(seq) = self.by_namespace.remove(&namespace) {
             let _: Option<u64> = self.by_seq.remove(&seq);
@@ -140,6 +142,17 @@ impl PartitionDirectory {
         let mut changes = self.changes();
         let mut accepted = Vec::new();
         for report in reports {
+            if let Some(required) = changes.awaiting_view.get(&report.namespace) {
+                if (
+                    report.created_revision,
+                    report.configuration_epoch,
+                    report.view,
+                ) < *required
+                {
+                    continue;
+                }
+                let _removed = changes.awaiting_view.remove(&report.namespace);
+            }
             let known = entries.get(&report.namespace);
             let replace = known.is_none_or(|known| {
                 (
@@ -186,6 +199,39 @@ impl PartitionDirectory {
         drop(changes);
         drop(entries);
         accepted
+    }
+
+    pub(crate) fn require_view(
+        &self,
+        namespace: u64,
+        created_revision: u64,
+        epoch: u64,
+        view: u32,
+    ) {
+        let mut entries = self.lock();
+        let required = (created_revision, epoch, view);
+        let mut changes = self.changes();
+        if let Some(known) = entries.get_mut(&namespace) {
+            let held = &known.report;
+            if (held.created_revision, held.configuration_epoch, held.view) >= required {
+                return;
+            }
+            known.stale = true;
+            changes.mark(namespace);
+        }
+        let minimum = changes.awaiting_view.entry(namespace).or_insert(required);
+        *minimum = (*minimum).max(required);
+        drop(changes);
+        drop(entries);
+    }
+
+    pub(crate) fn stop_changes_after(&self, after: u64, limit: usize) -> Vec<(u64, u64)> {
+        self.changes()
+            .by_seq
+            .range((Bound::Excluded(after), Bound::Unbounded))
+            .take(limit)
+            .map(|(&seq, &namespace)| (seq, namespace))
+            .collect()
     }
 
     /// The newest change, 0 before the first.

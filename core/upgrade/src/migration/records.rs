@@ -78,6 +78,8 @@ const OFFSETS_DOMAIN: &[u8] = b"iggy.migration.offsets.v1";
 const FINAL_DOMAIN: &[u8] = b"iggy.migration.final.v1";
 const OPTION_ENTRY_MIN_SIZE: usize = 2 * (1 + 4) + 1;
 const MESSAGE_MIN_SIZE: usize = 8 + 16 + 8 + 8 + 4 + 4;
+const FRAME_PREFIX_BYTES: usize = 1 + 2 + 4;
+const CHUNK_PREFIX_BYTES: usize = FRAME_PREFIX_BYTES + 32 + 12 + 8 + 8 + 8 + 32 + 32 + 4;
 const OFFSET_ENTRY_SIZE: usize = 4 + 8;
 const FINAL_PARTITION_MIN_SIZE: usize = 12 + 1 + 8 + 32 + 32;
 
@@ -907,7 +909,7 @@ impl Catalog {
         }
     }
 
-    fn encode(&self, encoder: &mut Encoder) {
+    pub(super) fn encode_streams(&self, encoder: &mut Encoder) {
         encoder.count(self.streams.len());
         for stream in &self.streams {
             encoder.u32(stream.id.0);
@@ -919,6 +921,10 @@ impl Catalog {
                 topic.encode(encoder);
             }
         }
+    }
+
+    fn encode(&self, encoder: &mut Encoder) {
+        self.encode_streams(encoder);
         encoder.count(self.users.len());
         for user in &self.users {
             encoder.u32(user.source_id.0);
@@ -1216,17 +1222,17 @@ impl MessageChunk {
             return Err(RecordError::Empty { field: "chunk" });
         };
         let interval = OffsetInterval::new(first.offset, last.offset)?;
-        let content = content_digest(&messages);
-        let chunk = Self {
+        let mut chunk = Self {
             manifest,
             key,
             interval,
             ordinal,
             previous,
-            content,
+            content: Digest([0; 32]),
             messages,
         };
         chunk.validate_layout()?;
+        chunk.content = content_digest(&chunk.messages);
         Ok(chunk)
     }
 
@@ -1282,13 +1288,21 @@ impl MessageChunk {
                 ordinal: self.ordinal,
             });
         }
+        let mut length = CHUNK_PREFIX_BYTES;
         for message in &self.messages {
+            length = length
+                .saturating_add(MESSAGE_MIN_SIZE)
+                .saturating_add(message.payload.len())
+                .saturating_add(message.user_headers.len());
             check_length("payload", message.payload.len(), MAX_PAYLOAD_BYTES)?;
             check_length(
                 "user headers",
                 message.user_headers.len(),
                 MAX_USER_HEADERS_BYTES,
             )?;
+        }
+        if length > MAX_RECORD_BYTES {
+            return Err(RecordError::RecordTooLong { length });
         }
         Ok(())
     }

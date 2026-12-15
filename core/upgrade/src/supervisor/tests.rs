@@ -424,7 +424,14 @@ async fn given_a_held_lease_when_starting_should_refuse_before_running_the_ident
         Duration::from_secs(2),
         Duration::from_millis(10),
     );
-    let refused = executor.start(NodeSlot(1), &selected).await;
+    let refused = executor
+        .start(
+            NodeSlot(1),
+            &selected,
+            Digest::of(b"launch"),
+            DiskIncarnation(1),
+        )
+        .await;
     assert!(
         matches!(
             refused,
@@ -504,4 +511,78 @@ fn given_a_silent_probe_when_the_deadline_expires_should_kill_and_reap_the_child
         ),
         "{result:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_fresh_flag_when_configuring_the_supervisor_should_refuse_the_launch() {
+    let root = TempDir::new().unwrap();
+    for flag in ["-f", "--fresh"] {
+        let mut settings = launch(root.path(), 1);
+        settings.arguments.push(flag.into());
+        assert!(Supervisor::new([settings]).is_err(), "{flag}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_two_config_paths_when_observing_the_process_should_refuse_the_substitution() {
+    let root = TempDir::new().unwrap();
+    let mut desired = launch(root.path(), 1);
+    let mut actual = desired.clone();
+    for (settings, name) in [(&mut desired, "expected"), (&mut actual, "running")] {
+        let path = root.path().join(name);
+        fs::write(&path, "same contents").unwrap();
+        let _old = settings
+            .environment
+            .insert("IGGY_CONFIG_PATH".into(), path.display().to_string());
+        settings.configuration = Some(path);
+    }
+    let mut supervisor = Supervisor::new([actual]).unwrap();
+    let running = supervisor
+        .start(
+            NodeSlot(1),
+            Path::new(SLEEP),
+            digest_file(Path::new(SLEEP)).unwrap(),
+        )
+        .unwrap();
+    let observed = observed_configuration(&desired, running.pid).unwrap();
+    let _report = supervisor.stop(&running, Duration::from_secs(10)).unwrap();
+    assert_eq!(observed, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_changed_launch_arguments_or_a_missing_disk_when_starting_should_refuse_before_spawn() {
+    let root = TempDir::new().unwrap();
+    let mut settings = launch(root.path(), 1);
+    let configuration = Supervisor::launch_digest(&settings).unwrap();
+    settings.arguments.push("changed".into());
+    let reported = serde_json::to_string(&reported_candidate()).unwrap();
+    let selected = identify(&script(root.path(), "selected", &reported, ""));
+    let supervisor = Supervisor::new([settings]).unwrap();
+    let start = |expected| {
+        supervisor.start_process(
+            NodeSlot(1),
+            &selected.path,
+            selected.digest,
+            Some(PlannedLaunch {
+                identity: &selected.release,
+                timeout: Duration::from_secs(3),
+                configuration: expected,
+                disk: DiskIncarnation(40),
+            }),
+        )
+    };
+    assert!(matches!(
+        start(configuration),
+        Err(SupervisorError::ConfigurationChanged(NodeSlot(1)))
+    ));
+    let current = supervisor.configuration_digest(NodeSlot(1)).unwrap();
+    assert!(matches!(
+        start(current),
+        Err(SupervisorError::DiskIdentity(
+            SelectionError::MissingIdentity(_)
+        ))
+    ));
 }

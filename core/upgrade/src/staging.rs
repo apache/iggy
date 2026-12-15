@@ -32,7 +32,6 @@ pub const MANIFEST_SUFFIX: &str = ".manifest";
 const STAGING_SUFFIX: &str = ".staging";
 const PLAN_SUFFIX: &str = ".staging-plan";
 const PROGRESS_SUFFIX: &str = ".staging-progress";
-const TEMPORARY_SUFFIX: &str = ".tmp";
 const COPY_BUFFER_BYTES: usize = 1 << 20;
 const PROGRESS_SYNC_FILES: usize = 128;
 const BLOCK_BYTES: u64 = 4096;
@@ -268,6 +267,12 @@ struct Copied {
     digest: Digest,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CopyPlan<I = Inventory> {
+    inventory: I,
+    directory: (u64, u64),
+}
+
 struct Paths {
     staging: PathBuf,
     plan: PathBuf,
@@ -292,19 +297,14 @@ pub fn stage(
 ) -> Result<StagedTree, StagingError> {
     let source = fs::canonicalize(&request.source).map_err(io_at(&request.source))?;
     let generation = resolve_generation(&request.generation)?;
-    if generation.starts_with(&source) || source.starts_with(&generation) {
-        return Err(StagingError::OverlappingRoots {
-            source_root: source,
-            generation,
-        });
-    }
+    let paths = Paths::checked(&source, &generation)?;
     let inventory = scan(&source)?;
-    let paths = Paths::of(&generation);
     if generation.exists() {
         return published(&generation, &paths.manifest, &inventory);
     }
     let parent = parent_of(&generation);
-    if paths.manifest.exists() && paths.staging.exists() {
+    if paths.manifest.exists() {
+        check_plan(&paths.plan, &paths.staging, &inventory)?;
         let (manifest, digest) = read_manifest(&paths.manifest)?;
         if !describes(&manifest, &inventory) {
             return Err(StagingError::StaleManifest(paths.manifest));
@@ -331,7 +331,13 @@ pub fn stage(
         earlier
     } else {
         fs::create_dir(&paths.staging).map_err(allocation(&paths.staging))?;
-        write_record(&paths.plan, &inventory)?;
+        write_record(
+            &paths.plan,
+            &CopyPlan {
+                inventory: &inventory,
+                directory: directory_identity(&paths.staging)?,
+            },
+        )?;
         BTreeMap::new()
     };
     let resumed = copied.len();
@@ -341,6 +347,7 @@ pub fn stage(
         Placement::CrossVolume
     };
     let entries = copy_entries(&source, &paths, &inventory, &mut copied, &mut progress)?;
+    check_links(&paths.staging, &entries)?;
     apply_owner(&paths.staging, inventory.source.owner)?;
     fs::set_permissions(
         &paths.staging,
@@ -455,7 +462,7 @@ pub fn verify_tree(root: &Path, manifest: &Manifest) -> Result<(), StagingError>
             }
         }
     }
-    Ok(())
+    check_links(root, &manifest.entries)
 }
 
 /// A rehearsal always starts over. Its disposable copy needs no recovery log or durability barrier.
@@ -496,6 +503,7 @@ pub(crate) fn rehearsal_copy(
                 .map_err(io_at(&path))?;
         }
     }
+    check_links(target, &manifest.entries)?;
     apply_owner(target, manifest.source.owner)?;
     fs::set_permissions(target, fs::Permissions::from_mode(manifest.source.mode))
         .map_err(io_at(target))
@@ -536,20 +544,42 @@ pub fn tree_bytes(root: &Path) -> Result<u64, StagingError> {
 /// Returns the failure to remove a file.
 pub fn discard(generation: &Path) -> Result<(), StagingError> {
     let paths = Paths::of(generation);
-    for directory in [generation, paths.staging.as_path()] {
-        if directory.exists() {
-            fs::remove_dir_all(directory).map_err(io_at(directory))?;
-        }
+    if paths.staging.exists() {
+        let _owned = read_plan(&paths.plan, &paths.staging)?;
+        fs::remove_dir_all(&paths.staging).map_err(io_at(&paths.staging))?;
+        finish_publication(&paths, parent_of(generation))?;
     }
-    for file in [&paths.plan, &paths.progress, &paths.manifest] {
-        if file.exists() {
-            fs::remove_file(file).map_err(io_at(file))?;
-        }
+    if generation.exists() {
+        let _owned = verify_generation(generation)?;
+        fs::remove_dir_all(generation).map_err(io_at(generation))?;
+        fs::remove_file(&paths.manifest).map_err(io_at(&paths.manifest))?;
     }
     sync_directory(parent_of(generation))
 }
 
 impl Paths {
+    fn checked(source: &Path, generation: &Path) -> Result<Self, StagingError> {
+        let paths = Self::of(generation);
+        for path in [
+            generation,
+            &paths.staging,
+            &paths.plan,
+            &paths.progress,
+            &paths.manifest,
+        ] {
+            if path.starts_with(source) || source.starts_with(path) {
+                return Err(StagingError::OverlappingRoots {
+                    source_root: source.to_owned(),
+                    generation: path.to_owned(),
+                });
+            }
+            if path.is_symlink() || (path.is_file() && entry_metadata(path)?.nlink() > 1) {
+                return Err(StagingError::GenerationExists(path.to_owned()));
+            }
+        }
+        Ok(paths)
+    }
+
     fn of(generation: &Path) -> Self {
         Self {
             staging: sibling(generation, ".", STAGING_SUFFIX),
@@ -577,7 +607,10 @@ fn published(
     verify_tree(&inventory.source.path, &read)?;
     verify_tree(generation, &read)?;
     let paths = Paths::of(generation);
-    finish_publication(&paths, parent_of(generation))?;
+    if paths.plan.exists() {
+        check_plan(&paths.plan, generation, inventory)?;
+        finish_publication(&paths, parent_of(generation))?;
+    }
     Ok(StagedTree {
         generation: generation.to_path_buf(),
         manifest_path: manifest.to_path_buf(),
@@ -587,29 +620,43 @@ fn published(
     })
 }
 
-/// What an earlier attempt copied, each copy verified again, or `None` when
-/// no usable attempt exists. Leftovers of an attempt whose plan never became
-/// durable are removed.
+fn directory_identity(path: &Path) -> Result<(u64, u64), StagingError> {
+    let directory = entry_metadata(path)?;
+    if !directory.is_dir() {
+        return Err(StagingError::GenerationExists(path.to_owned()));
+    }
+    Ok((directory.dev(), directory.ino()))
+}
+
+fn read_plan(path: &Path, directory: &Path) -> Result<CopyPlan, StagingError> {
+    let bytes = fs::read(path).map_err(io_at(path))?;
+    let plan: CopyPlan = serde_json::from_slice(&record_bytes(path, &bytes)?)?;
+    if plan.directory != directory_identity(directory)? {
+        return Err(StagingError::GenerationExists(directory.to_owned()));
+    }
+    Ok(plan)
+}
+
+fn check_plan(path: &Path, directory: &Path, inventory: &Inventory) -> Result<(), StagingError> {
+    if read_plan(path, directory)?.inventory != *inventory {
+        return Err(StagingError::StaleManifest(path.to_owned()));
+    }
+    Ok(())
+}
+
 fn load_progress(
     paths: &Paths,
     inventory: &Inventory,
 ) -> Result<Option<BTreeMap<String, Digest>>, StagingError> {
-    if paths.staging.exists() && !paths.plan.exists() {
-        fs::remove_dir_all(&paths.staging).map_err(io_at(&paths.staging))?;
-    }
-    if !paths.staging.exists() {
-        for stale in [&paths.plan, &paths.progress] {
-            if stale.exists() {
-                fs::remove_file(stale).map_err(io_at(stale))?;
+    if !paths.staging.try_exists().map_err(io_at(&paths.staging))? {
+        for path in [&paths.plan, &paths.progress] {
+            if path.try_exists().map_err(io_at(path))? {
+                return Err(StagingError::GenerationExists(path.clone()));
             }
         }
         return Ok(None);
     }
-    let bytes = fs::read(&paths.plan).map_err(io_at(&paths.plan))?;
-    let planned: Inventory = serde_json::from_slice(&record_bytes(&paths.plan, &bytes)?)?;
-    if planned != *inventory {
-        return Err(StagingError::StaleManifest(paths.plan.clone()));
-    }
+    check_plan(&paths.plan, &paths.staging, inventory)?;
     let records = match fs::read(&paths.progress) {
         Ok(records) => records,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -641,6 +688,33 @@ fn load_progress(
         // A copy whose bytes no longer match is copied again.
         if digest_of(&path).is_ok_and(|digest| digest == record.digest) {
             let _: Option<Digest> = copied.insert(record.path, record.digest);
+        }
+    }
+    for entry in &inventory.entries {
+        let path = paths.staging.join(&entry.path);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_at(&path)(error)),
+        };
+        match &entry.kind {
+            ScannedKind::Directory if metadata.is_dir() => {}
+            ScannedKind::Symlink { target }
+                if metadata.is_symlink()
+                    && fs::read_link(&path).map_err(io_at(&path))? == *target => {}
+            ScannedKind::File { .. } if metadata.is_file() => {
+                if !copied.contains_key(&entry.path) {
+                    fs::remove_file(&path).map_err(io_at(&path))?;
+                }
+            }
+            ScannedKind::HardLink { .. } if metadata.is_file() => {
+                // Relink to the new inode if a torn copy has to be replaced.
+                fs::remove_file(&path).map_err(io_at(&path))?;
+            }
+            ScannedKind::Directory
+            | ScannedKind::File { .. }
+            | ScannedKind::HardLink { .. }
+            | ScannedKind::Symlink { .. } => return Err(StagingError::GenerationExists(path)),
         }
     }
     Ok(Some(copied))
@@ -702,6 +776,7 @@ fn copy_entries(
         .open(&paths.progress)
         .map_err(io_at(&paths.progress))?;
     let mut entries = Vec::with_capacity(inventory.entries.len());
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     for scanned in &inventory.entries {
         let from = source.join(&scanned.path);
         let to = paths.staging.join(&scanned.path);
@@ -716,7 +791,7 @@ fn copy_entries(
                 let digest = if let Some(digest) = copied.get(&scanned.path) {
                     *digest
                 } else {
-                    let digest = copy_file(&from, &to, scanned)?;
+                    let digest = copy_file(&from, &to, scanned, &mut buffer)?;
                     let record = encode_frame(&serde_json::to_vec(&Copied {
                         path: scanned.path.clone(),
                         digest,
@@ -778,18 +853,21 @@ fn copy_entries(
 }
 
 /// Copy one file, synchronize it, and prove its source did not change meanwhile.
-fn copy_file(from: &Path, to: &Path, scanned: &ScannedEntry) -> Result<Digest, StagingError> {
+fn copy_file(
+    from: &Path,
+    to: &Path,
+    scanned: &ScannedEntry,
+    buffer: &mut [u8],
+) -> Result<Digest, StagingError> {
     let mut input = File::open(from).map_err(io_at(from))?;
     let mut output = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(to)
         .map_err(allocation(to))?;
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     loop {
-        let read = input.read(&mut buffer).map_err(io_at(from))?;
+        let read = input.read(buffer).map_err(io_at(from))?;
         let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
             break;
         };
@@ -848,7 +926,7 @@ fn publish(paths: &Paths, generation: &Path, parent: &Path) -> Result<(), Stagin
 }
 
 fn finish_publication(paths: &Paths, parent: &Path) -> Result<(), StagingError> {
-    for record in [&paths.plan, &paths.progress] {
+    for record in [&paths.progress, &paths.plan] {
         if record.exists() {
             fs::remove_file(record).map_err(io_at(record))?;
         }
@@ -887,20 +965,16 @@ fn record_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, StagingError> {
 
 /// Atomically publish one JSON record in independently checksummed frames.
 fn write_framed(path: &Path, payload: &[u8]) -> Result<(), StagingError> {
-    let temporary = sibling(path, "", TEMPORARY_SUFFIX);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .map_err(allocation(&temporary))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent_of(path)).map_err(allocation(path))?;
     for part in payload.chunks(MAX_FRAME_BYTES) {
         let frame =
             encode_frame(part).map_err(|_| StagingError::ManifestTooLarge(path.to_owned()))?;
-        file.write_all(&frame).map_err(allocation(&temporary))?;
+        file.write_all(&frame).map_err(allocation(path))?;
     }
-    file.sync_all().map_err(allocation(&temporary))?;
-    fs::rename(&temporary, path).map_err(io_at(path))?;
+    file.as_file().sync_all().map_err(allocation(path))?;
+    let _published = file
+        .persist_noclobber(path)
+        .map_err(|error| io_at(path)(error.error))?;
     sync_directory(parent_of(path))
 }
 
@@ -1031,13 +1105,7 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
             )
         } else if found.file_type().is_symlink() {
             let target = fs::read_link(&path).map_err(io_at(&path))?;
-            if target.is_absolute()
-                || !fs::canonicalize(&path)
-                    .map_err(io_at(&path))?
-                    .starts_with(root)
-            {
-                return Err(StagingError::SymlinkOutside { path, target });
-            }
+            check_link(root, &path, &target)?;
             ScannedKind::Symlink { target }
         } else {
             return Err(StagingError::UnsupportedEntry(path));
@@ -1059,6 +1127,35 @@ fn scan(root: &Path) -> Result<Inventory, StagingError> {
         },
         entries,
     })
+}
+
+fn check_links(root: &Path, entries: &[ManifestEntry]) -> Result<(), StagingError> {
+    let root = fs::canonicalize(root).map_err(io_at(root))?;
+    for entry in entries {
+        if let EntryKind::Symlink { target } = &entry.kind {
+            check_link(&root, &root.join(&entry.path), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_link(root: &Path, path: &Path, target: &Path) -> Result<(), StagingError> {
+    let outside = || StagingError::SymlinkOutside {
+        path: path.to_owned(),
+        target: target.to_owned(),
+    };
+    if target.is_absolute() {
+        return Err(outside());
+    }
+    // A link may leave the tree and reenter by the original directory name.
+    let mut resolved = parent_of(path).to_owned();
+    for component in target.components() {
+        resolved = fs::canonicalize(resolved.join(component)).map_err(io_at(path))?;
+        if !resolved.starts_with(root) {
+            return Err(outside());
+        }
+    }
+    Ok(())
 }
 
 /// Every path below `root`, relative and `/` separated, in sorted order so a

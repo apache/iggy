@@ -371,19 +371,14 @@ where
         self.workerless_offset_files.clear();
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
-        let commit = prepares
-            .iter()
-            .filter(|message| message.header().op != checkpoint)
-            .fold(checkpoint, |commit, message| {
-                commit.max(message.header().commit.min(head))
-            });
         if self.materialization_missing {
-            self.unreplayed_commit = commit;
+            self.unreplayed_commit = persistence.prepare_commit(&prepares);
             self.persistence = Some(persistence);
             self.report_wal_backlog_to_reserve();
             self.consensus.resume_adopted_view();
             return Ok(());
         }
+        let commit = persistence.replay_commit(&prepares, self.consensus.replica_count());
         self.replay_recovered_prepares(persistence, prepares, checkpoint, head, commit)
             .await
     }
@@ -437,7 +432,7 @@ where
         prepares: Vec<Message<PrepareHeader>>,
         checkpoint: u64,
         head: u64,
-        mut commit: u64,
+        commit: u64,
     ) -> Result<(), IggyError> {
         for message in prepares {
             let header = *message.header();
@@ -462,9 +457,6 @@ where
         }
         self.forget_whole_end();
         if head > 0 {
-            if self.consensus.replica_count() == 1 {
-                commit = head;
-            }
             self.consensus.sequencer().set_sequence(head);
             if let Some(checksum) = persistence.checksum(head) {
                 self.consensus.set_last_prepare_checksum(checksum);

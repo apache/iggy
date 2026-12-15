@@ -75,11 +75,11 @@ password_file = "{}"
     )
     .expect("migration settings");
     expect_bootstrap_collision(path, &source_path, &config).await;
-    migrate::execute(&source_path, Action::Start(config))
+    let _completed = migrate::execute(&source_path, Action::Start(config))
         .await
         .expect("transfer");
     assert!(migrate::execute(&source_path, Action::Abort).await.is_err());
-    migrate::execute(&source_path, Action::Resume)
+    let _completed = migrate::execute(&source_path, Action::Resume)
         .await
         .expect("already complete");
     let operation = target_client
@@ -107,7 +107,7 @@ password_file = "{}"
         source.node_mut(slot).expect_exit();
     }
     for _ in 0..2 {
-        migrate::execute(&source_path, Action::Retire)
+        let _retired = migrate::execute(&source_path, Action::Retire)
             .await
             .expect("retire once");
     }

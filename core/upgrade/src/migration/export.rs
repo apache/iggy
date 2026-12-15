@@ -28,7 +28,7 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use iggy::prelude::{
     ClusterClient, Consumer, ConsumerGroupClient, DEFAULT_ROOT_USER_ID, Identifier, IggyClient,
     IggyError, IggyMessage, MessageClient, PollOptions, PollingStrategy, ResourceOptions,
-    StreamClient, TopicClient, UserClient, UserStatus,
+    StreamClient, SystemClient, TopicClient, UserClient, UserStatus,
 };
 use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
 use iggy_binary_protocol::requests::cluster::{
@@ -42,7 +42,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// The most messages one poll of a partition reads.
 pub const PAGE_MESSAGES: u32 = 1_000;
@@ -305,58 +305,70 @@ impl<'c> ClusterLink<'c> {
             step,
         }
         .to_bytes();
+        let budget = PARTITION_REQUEST_PAUSE * PARTITION_REQUEST_ROUNDS;
+        let deadline = Instant::now() + budget;
+        let attempt = if rounds == 1 {
+            PARTITION_REQUEST_PAUSE
+        } else {
+            budget / u32::try_from(self.replicas.len().max(1)).unwrap_or(u32::MAX)
+        };
+        let previous = self
+            .leaders
+            .lock()
+            .ok()
+            .and_then(|leaders| leaders.get(&key).copied());
+        let mut start = previous
+            .and_then(|id| self.replicas.iter().position(|&replica| id == replica))
+            .unwrap_or(0);
         let mut last = IggyError::NotPrimary;
         for round in 0..rounds {
             if round > 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining <= PARTITION_REQUEST_PAUSE {
+                    break;
+                }
                 sleep(PARTITION_REQUEST_PAUSE).await;
             }
-            let previous = self
-                .leaders
-                .lock()
-                .ok()
-                .and_then(|leaders| leaders.get(&key).copied());
-            for replica in previous.into_iter().chain(
-                self.replicas
-                    .iter()
-                    .copied()
-                    .filter(|replica| Some(*replica) != previous),
-            ) {
-                match self
-                    .client
-                    .send_binary_request_to_replica(IMPORT_PARTITION_CODE, payload.clone(), replica)
+            for _ in 0..self.replicas.len() {
+                let replica = self.replicas[start];
+                start = (start + 1) % self.replicas.len();
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(last.into());
+                }
+                let call = self.client.send_binary_request_to_replica_once(
+                    IMPORT_PARTITION_CODE,
+                    payload.clone(),
+                    replica,
+                );
+                match timeout_at(deadline.min(now + attempt), call)
                     .await
+                    .unwrap_or(Err(IggyError::TransientNotCommitted))
                 {
                     Ok(reply) => {
                         let response = ImportPartitionResponse::decode_from(&reply)
                             .map_err(|_| TransferError::UnexpectedReply { key })?;
-                        if previous != Some(replica)
-                            && let Ok(mut leaders) = self.leaders.lock()
-                        {
+                        if let Ok(mut leaders) = self.leaders.lock() {
                             let _old = leaders.insert(key, replica);
                         }
                         return Ok(response);
                     }
-                    Err(IggyError::NotPrimary) => last = IggyError::NotPrimary,
-                    Err(
-                        error
-                        @ (IggyError::TransientNotAccepted | IggyError::TransientNotCommitted),
-                    ) => {
-                        // Only the leader reports admission and commit progress.
-                        if previous != Some(replica)
-                            && let Ok(mut leaders) = self.leaders.lock()
-                        {
-                            let _old = leaders.insert(key, replica);
-                        }
-                        last = error;
-                        break;
-                    }
-                    // A partition leader can still be applying the operation observed on the metadata primary.
                     Err(error)
                         if retries(&error)
                             || (fence && matches!(error, IggyError::ClusterOperationActive)) =>
                     {
-                        last = error;
-                        break;
+                        if previous == Some(replica)
+                            && let Ok(mut leaders) = self.leaders.lock()
+                            && leaders.get(&key) == Some(&replica)
+                        {
+                            let _old = leaders.remove(&key);
+                        }
+                        if error != IggyError::NotPrimary {
+                            // A refusal may also mean an unreachable link. Move
+                            // to the next replica after the pause.
+                            last = error;
+                            break;
+                        }
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -559,15 +571,10 @@ pub async fn export_manifest(
                 RetainedRange::NeverWritten
             } else {
                 let first = link.poll(key, PollingStrategy::first(), 1).await?;
-                match first.first() {
-                    Some(message) => RetainedRange::Messages(OffsetInterval::new(
-                        message.offset,
-                        MessageOffset(next_offset - 1),
-                    )?),
-                    None => RetainedRange::Emptied {
-                        next_offset: MessageOffset(next_offset),
-                    },
-                }
+                retained_at(
+                    first.first().map(|message| message.offset),
+                    MessageOffset(next_offset),
+                )?
             };
             Ok::<_, TransferError>(PartitionDescriptor { key, retained })
         })
@@ -575,6 +582,19 @@ pub async fn export_manifest(
         .try_collect()
         .await?;
     Ok(Manifest::new(identity, catalog, partitions)?)
+}
+
+fn retained_at(
+    first: Option<MessageOffset>,
+    end: MessageOffset,
+) -> Result<RetainedRange, RecordError> {
+    match first {
+        Some(offset) if offset != end => Ok(RetainedRange::Messages(OffsetInterval::new(
+            offset,
+            MessageOffset(end.0.saturating_sub(1)),
+        )?)),
+        _ => Ok(RetainedRange::Emptied { next_offset: end }),
+    }
 }
 
 /// The offsets record of `key` under `manifest`, empty tables included.
@@ -624,12 +644,18 @@ pub async fn read_catalog(
     side: CatalogSide<'_>,
 ) -> Result<Catalog, TransferError> {
     let client = link.client;
+    if client.get_me().await?.user_id != Some(DEFAULT_ROOT_USER_ID) {
+        return Err(IggyError::Unauthorized.into());
+    }
     let mut streams = client.get_streams().await?;
     streams.sort_unstable_by_key(|stream| stream.id);
     let mut catalog = Catalog::default();
     for stream in streams {
         let stream_id = Identifier::numeric(stream.id)?;
         let mut topics = client.get_topics(&stream_id).await?;
+        if topics.len() != stream.topics_count as usize {
+            return Err(TransferError::ManifestMismatch);
+        }
         topics.sort_unstable_by_key(|topic| topic.id);
         let mut entries = Vec::with_capacity(topics.len());
         for topic in topics {
@@ -863,4 +889,19 @@ const fn retries(error: &IggyError) -> bool {
             | IggyError::ShardCommunicationError
             | IggyError::ClusterOperationNotFound
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_first_append_after_sampling_the_end_when_exporting_should_defer_it_until_catch_up() {
+        let end = MessageOffset(42);
+        assert_eq!(
+            retained_at(Some(end), end),
+            Ok(RetainedRange::Emptied { next_offset: end })
+        );
+        assert!(retained_at(Some(MessageOffset(43)), end).is_err());
+    }
 }

@@ -569,3 +569,54 @@ fn resolved(step: WireImportStep) -> ManageClusterResolvedRequest {
 fn assigned_partitions(resolved: &ManageClusterResolvedRequest) -> Vec<CreatedPartitionAssignment> {
     import_topic(resolved).map_or_else(Vec::new, |topic| topic.partitions.clone())
 }
+
+#[test]
+fn given_an_exhausted_imported_counter_when_creating_a_group_should_leave_the_catalog_unchanged() {
+    let mut state = importing_state();
+    install(&mut state, &stream_step(1, "orders")).expect("stream");
+    install(&mut state, &topic_step(1, 0, "eu", 1)).expect("topic");
+    install(
+        &mut state,
+        &groups_step(1, 0, &[], MAX_IMPORT_GROUP_COUNTER),
+    )
+    .expect("counter");
+    let reply = StateHandler::apply(
+        &CreateConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(0),
+            name: name("later"),
+        },
+        &mut state,
+        IggyTimestamp::from(9_000),
+    );
+    assert_eq!(
+        reply.code,
+        u32::from(CreateConsumerGroupResult::TooManyConsumerGroups)
+    );
+    let topic = &state.items.get(1).expect("stream").topics[0];
+    assert!(topic.consumer_groups.is_empty());
+    assert_eq!(topic.next_consumer_group_id, MAX_IMPORT_GROUP_COUNTER);
+}
+
+#[test]
+fn given_a_catalog_retry_when_options_change_should_refuse_both_kinds_of_entry() {
+    let mut state = importing_state();
+    let mut stream = stream_step(0, "orders");
+    let mut topic = topic_step(0, 0, "eu", 1);
+    install(&mut state, &stream).expect("stream");
+    install(&mut state, &topic).expect("topic");
+    if let WireImportStep::Stream(entry) = &mut stream {
+        let options = StreamCreateOptions {
+            raw: BTreeMap::from([("custom".to_owned(), "value".to_owned())]),
+            ..StreamCreateOptions::default()
+        };
+        entry.options = options.to_wire().expect("stream options");
+    }
+    if let WireImportStep::Topic(entry) = &mut topic {
+        let mut options = profile_options();
+        options.message_expiry = Some(iggy_common::IggyExpiry::from(60_000));
+        entry.derived_options = options.to_wire().expect("topic options");
+    }
+    assert_eq!(install(&mut state, &stream), Err(ImportRefusal::Occupied));
+    assert_eq!(install(&mut state, &topic), Err(ImportRefusal::Occupied));
+}

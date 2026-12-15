@@ -887,8 +887,7 @@ impl History {
         }
     }
 
-    /// Send one record and drop the request before its reply, so the client
-    /// cannot tell whether it was appended.
+    /// Try to abandon the send, retaining any confirmation that wins the race.
     async fn send_without_reply(&mut self, client: &IggyClient, build: &ChainBuild) {
         let entry = VOTERS - 1;
         let payload = format!("chain boot {} reply dropped", self.boot);
@@ -909,12 +908,30 @@ impl History {
             client.send_messages(&stream, &topic, &partitioning, &mut messages),
         )
         .await;
-        let reason = match sent {
-            Ok(Ok(_)) => "the reply arrived before the client dropped it".to_owned(),
-            Ok(Err(error)) => format!("the send failed with {error}"),
-            Err(_) => "the client dropped the request before its reply".to_owned(),
-        };
-        self.ledger.abandon(id, reason);
+        match sent {
+            Ok(Ok(response)) => {
+                let [confirmation] = response.confirmations.as_slice() else {
+                    panic!(
+                        "expected one confirmation, got {:?}",
+                        response.confirmations
+                    );
+                };
+                assert_eq!(confirmation.partition_id, PARTITION_ID);
+                self.ledger.acknowledge(
+                    id,
+                    AcknowledgementClass::from(DURABILITY),
+                    Some(confirmation.base_offset),
+                );
+            }
+            Ok(Err(
+                error @ (IggyError::TransientNotCommitted | IggyError::OperationUncertain(_)),
+            )) => self.ledger.abandon(id, error.to_string()),
+            Ok(Err(error)) => self.ledger.refuse(id, error.to_string()),
+            Err(_) => self.ledger.abandon(
+                id,
+                "the client dropped the request before its reply".to_owned(),
+            ),
+        }
     }
 
     async fn clients(&self) -> Vec<IggyClient> {

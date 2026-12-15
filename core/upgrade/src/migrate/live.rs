@@ -35,7 +35,10 @@ use iggy::prelude::{
     ClusterOperationSelector, ClusterRequestId, ClusterUid, DecideMigration, Identifier,
     IggyClient, IggyClientBuilder, IggyError, IggyExpiry, MaxTopicSize, MigrationAttestation,
     MigrationDecision, MigrationDigest, MigrationOpening, OpenImport, PageQuery, PrepareImport,
-    SealMigration, StreamClient, TopicClient, TopicResolvedOptions, UserClient,
+    SealMigration, StreamClient, SystemClient, TopicClient, TopicResolvedOptions, UserClient,
+};
+use iggy_binary_protocol::requests::cluster::import_catalog::{
+    MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS, MAX_IMPORTED_USERS,
 };
 use iggy_binary_protocol::responses::cluster::MigrationAttestationResponse;
 use iggy_common::defaults::{
@@ -139,6 +142,8 @@ impl World for Deployments<'_> {
                 })
                 .await?;
                 let sealed = phase(client, operation_id, plan, Phase::Sealed).await?;
+                let exported = self.manifest(plan)?;
+                check_partition_count(exported.totals.partitions, sealed.groups_total)?;
                 if sealed.groups_total != sealed.groups_sealed
                     || sealed.receipts_present != sealed.receipts_total
                     || sealed.manifest.is_zero()
@@ -180,12 +185,13 @@ impl Deployments<'_> {
         let transfer = &plan.plan;
         let operation_id = plan.target_operation()?;
         let evidence = plan.grant_digest()?;
-        let record = self.final_manifest(plan)?;
+        let manifest = self.manifest(plan)?;
+        let record = self.final_manifest(plan, &manifest)?;
         let opening = MigrationOpening {
             migration_id: transfer.id,
             generation: plan.generation.0,
             source_cluster: ClusterUid::from(transfer.source.uid.0),
-            manifest: self.manifest(plan)?.digest.0.into(),
+            manifest: manifest.digest.0.into(),
             operation_id,
             target_root: plan.root()?,
             fence_root: record.fence_root()?,
@@ -263,6 +269,16 @@ impl Deployments<'_> {
     async fn close(&mut self, plan: &Plan, request: ClusterRequestId) -> Result<Outcome> {
         let transfer = &plan.plan;
         let manifest = self.manifest(plan)?;
+        for stream in &manifest.catalog.streams {
+            for topic in &stream.topics {
+                if topic.consumer_groups.len() > MAX_IMPORTED_CONSUMER_GROUPS {
+                    return Err(MigrationError::UnsupportedTopic {
+                        stream: stream.id.0,
+                        topic: topic.id.0,
+                    });
+                }
+            }
+        }
         let client = self.target_client(plan).await?;
         let id = submit(client, request, async |expected_revision| {
             client
@@ -333,7 +349,7 @@ impl Deployments<'_> {
                 root: record.root,
             });
         }
-        let record = self.final_manifest(plan)?;
+        let record = self.final_manifest(plan, &manifest)?;
         if effect == Effect::Prepare {
             // Prepare closes the import to new writes. Verify the destination after every fence is durable.
             let target_root = MigrationDigest::from(record.root.0);
@@ -485,7 +501,7 @@ impl Deployments<'_> {
             .join(format!("g{}.{kind}", plan.generation.0))
     }
 
-    fn final_manifest(&self, plan: &Plan) -> Result<FinalManifest> {
+    fn final_manifest(&self, plan: &Plan, manifest: &Manifest) -> Result<FinalManifest> {
         let record = FinalManifest::decode(&fs::read(self.file(plan, "final"))?)?;
         let matches = plan.outcomes().any(|outcome| {
             matches!(outcome, Outcome::Finished { manifest: digest, root }
@@ -496,7 +512,7 @@ impl Deployments<'_> {
                 "final manifest digest or root differs from the journal",
             ));
         }
-        record.validate(&self.manifest(plan)?)?;
+        record.validate(manifest)?;
         Ok(record)
     }
 
@@ -874,7 +890,8 @@ impl Settings {
     pub(super) fn mapping(&self) -> Result<UserMapping> {
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
-        self.users
+        let mapping = self
+            .users
             .iter()
             .map(|(name, user)| {
                 if user.id == DEFAULT_ROOT_USER_ID || !ids.insert(user.id) {
@@ -907,8 +924,27 @@ impl Settings {
                     },
                 ))
             })
-            .collect()
+            .collect::<Result<UserMapping>>()?;
+        for (index, id) in ids.into_iter().enumerate() {
+            // Each batch validates every slot before installing any of its users.
+            let installed = 1 + index - index % MAX_IMPORTED_USERS;
+            if (id as usize).saturating_sub(installed) > MAX_IMPORT_SLOT_GAP {
+                return Err(MigrationError::InvalidProfile(
+                    "target user ids leave too many vacant slots",
+                ));
+            }
+        }
+        Ok(mapping)
     }
+}
+
+const fn check_partition_count(exported: u64, sealed: u64) -> Result<()> {
+    if exported != sealed {
+        return Err(MigrationError::Changed(
+            "the export does not cover every sealed partition",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -999,10 +1035,11 @@ async fn check_topics(client: &IggyClient) -> Result<()> {
                 .ok_or(MigrationError::Changed(
                     "topic disappeared while reading the source inventory",
                 ))?;
-            if details
-                .partitions
-                .iter()
-                .any(|partition| partition.members.len() != 3)
+            if details.partitions.len() != topic.partitions_count as usize
+                || details
+                    .partitions
+                    .iter()
+                    .any(|partition| partition.members.len() != 3)
             {
                 return Err(MigrationError::UnsupportedTopic {
                     stream: stream.id,
@@ -1066,6 +1103,11 @@ pub(super) fn check_retirement_uid(transfer: &Plan, actual: Option<ClusterUid>) 
 
 async fn connect(deployment: &Deployment) -> Result<(IggyClient, Inventory)> {
     let (client, identity, members) = primary(deployment).await?;
+    if client.get_me().await?.user_id != Some(DEFAULT_ROOT_USER_ID) {
+        return Err(MigrationError::InvalidProfile(
+            "migration requires the root account for a complete inventory",
+        ));
+    }
     let uid = ClusterLifetime(
         identity
             .cluster_uid
@@ -1212,4 +1254,17 @@ async fn phase(
     })
     .await
     .map_err(|_| MigrationError::Pending)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_filtered_manifest_when_sealing_should_refuse_an_incomplete_export() {
+        assert!(check_partition_count(0, 1).is_err());
+        assert!(check_partition_count(2, 1).is_err());
+        assert!(check_partition_count(1, 1).is_ok());
+        assert!(check_partition_count(0, 0).is_ok());
+    }
 }

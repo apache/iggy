@@ -17,6 +17,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -997,6 +999,29 @@ async fn audit_stopped_three_voter_cluster() {
 #[serial_test::parallel]
 #[ignore = "requires source and destination server builds"]
 async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires the wire 17 edge.5 and edge.6 server builds"]
+async fn given_wire_17_voters_on_edge_5_when_restarting_on_edge_6_should_reopen_all_three_disks() {
+    for (side, expected, maximum) in [
+        ("OLD", "0.10.1-edge.5", 0x3005),
+        ("NEW", "0.10.1-edge.6", 0x3006),
+    ] {
+        let build = ServerBuild::from_env(side);
+        let version = Command::new(&build.executable)
+            .arg("--build-identity")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        let identity: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
+        assert_eq!(identity["server"], expected);
+        assert_eq!(identity["replica_wire_revision"], 17);
+        assert_eq!(identity["protocol_maximum"], maximum);
+    }
     restart_three_voter_cluster(true).await;
 }
 

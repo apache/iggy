@@ -149,7 +149,7 @@ fn advance_to(shard: &PlacementShard, tick: u64) {
 fn receive(
     inbox: &Receiver<ShardFrame>,
 ) -> (Vec<PartitionPlacementView>, Vec<PartitionStatusEntry>) {
-    let ShardFrame::Lifecycle(LifecycleFrame::PartitionPlacementViews(reports, statuses)) =
+    let ShardFrame::Lifecycle(LifecycleFrame::PartitionPlacementViews(reports, statuses, _)) =
         inbox.try_recv().expect("placement report queued")
     else {
         panic!("expected partition placement observations");
@@ -189,7 +189,7 @@ async fn given_a_quiet_backup_when_ticks_advance_should_report_its_view_once() {
 }
 
 #[compio::test]
-async fn given_a_quiet_acting_primary_when_it_becomes_eligible_should_report_once() {
+async fn given_a_quiet_acting_primary_when_eligible_should_reconfirm_its_mask() {
     let (shard, inbox) = owner(1);
     let namespace = insert(&shard, 0, 7, 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
@@ -209,7 +209,9 @@ async fn given_a_quiet_acting_primary_when_it_becomes_eligible_should_report_onc
         statuses[0].in_sync_nodes, 0,
         "a primary is in sync with itself"
     );
-    assert_quiet_until(&shard, &inbox, 4 * interval());
+    advance_to(&shard, 2 * interval() + 1);
+    publish(&shard);
+    assert_eq!(receive(&inbox).1, statuses);
 }
 
 #[compio::test]
@@ -240,7 +242,7 @@ async fn given_an_idle_primary_when_a_peer_never_replied_should_report_only_itse
         [(3, 0b001)],
         "the same nodes in sync"
     );
-    assert_quiet_until(&shard, &inbox, interval());
+    assert_quiet_until(&shard, &inbox, interval() - 1);
 
     let partition = partitions.get_by_ns(&namespace).unwrap();
     let frame = Message::<GenericHeader>::new(size_of::<GenericHeader>()).into_frozen();
@@ -253,7 +255,9 @@ async fn given_an_idle_primary_when_a_peer_never_replied_should_report_only_itse
     );
     publish(&shard);
     assert!(inbox.is_empty());
-    assert_quiet_until(&shard, &inbox, 3 * interval());
+    advance_to(&shard, interval());
+    publish(&shard);
+    assert_eq!(receive(&inbox).1[0].in_sync_nodes, 1);
 }
 
 #[compio::test]
@@ -283,8 +287,8 @@ async fn given_moving_counters_when_ticking_should_report_them_at_most_once_per_
 }
 
 #[compio::test]
-async fn given_unchanged_counters_when_intervals_pass_should_report_only_after_retention_moves_them()
- {
+async fn given_unchanged_counters_when_intervals_pass_should_refresh_the_mask_and_report_retention()
+{
     const SIZE_BYTES: u64 = 4096;
     const RETAINED_BYTES: u64 = 1024;
     let (shard, inbox) = owner(1);
@@ -294,12 +298,14 @@ async fn given_unchanged_counters_when_intervals_pass_should_report_only_after_r
     publish(&shard);
     let (_, statuses) = receive(&inbox);
     let reported = statuses[0];
-    assert_quiet_until(&shard, &inbox, 3 * interval());
+    advance_to(&shard, 3 * interval());
+    publish(&shard);
+    assert_eq!(receive(&inbox).1, statuses);
 
     // Retention removes bytes and commits nothing.
     partition.stats.decrement_size_bytes(RETAINED_BYTES);
     let mut statuses = Vec::new();
-    for tick in 3 * interval() + 1..=6 * interval() {
+    for tick in 3 * interval() + 1..=4 * interval() {
         advance_to(&shard, tick);
         publish(&shard);
         if !inbox.is_empty() {

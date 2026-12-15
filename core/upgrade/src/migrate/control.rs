@@ -358,7 +358,11 @@ pub fn opened_operation(source: &Path) -> Result<u64> {
 /// # Errors
 /// Returns the first journal, deployment or migration failure.
 pub fn ensure_available(deployment: &Deployment) -> Result<()> {
-    check_available(&deployment.journal, None)
+    check_available(&deployment.journal, None)?;
+    if pending(deployment)? {
+        return Err(MigrationError::Reserved);
+    }
+    Ok(())
 }
 
 /// Check whether a voter can restart on its original disk during a transfer.
@@ -366,6 +370,10 @@ pub fn ensure_available(deployment: &Deployment) -> Result<()> {
 /// # Errors
 /// Refuses a broken reservation or a voter outside the frozen inventory.
 pub fn ensure_voter_start(deployment: &Deployment, slot: NodeSlot) -> Result<()> {
+    let pointer = deployment.journal.join(POINTER);
+    if pending(deployment)? && !pointer.try_exists()? {
+        return Err(MigrationError::Reserved);
+    }
     check_available(&deployment.journal, Some((deployment, slot)))
 }
 
@@ -467,7 +475,7 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
 ///
 /// # Errors
 /// Returns the first journal, deployment or migration failure.
-pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
+pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     let source = Deployment::load(source_path)?;
     let source_lock = lock(&source)?;
     let (mut journal, _) = Journal::open(&source.journal.join(DIRECTORY))?;
@@ -481,27 +489,25 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
         target_client: None,
     };
     if matches!(action, Action::Abort | Action::Resume) {
-        let Some(plan) = journal.state().open_plan() else {
-            return if matches!(action, Action::Resume) && journal.state().latest_plan().is_some() {
-                Ok(())
+        if journal.state().open_plan().is_none() {
+            return if matches!(action, Action::Resume) {
+                terminal(&journal)
             } else {
                 Err(MigrationError::Missing)
             };
-        };
-        let abort = matches!(action, Action::Abort) || plan.cancel_requested;
-        let certify = plan
-            .outcomes()
-            .any(|outcome| matches!(outcome, MigrationOutcome::Granted(_)))
-            && !plan
-                .outcomes()
-                .any(|outcome| matches!(outcome, MigrationOutcome::Certified(_)));
-        if abort || certify {
+        }
+        if matches!(action, Action::Resume) && finish_released(&mut journal, source_input)? {
+            return Ok(Terminal::Completed);
+        }
+        let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+        let abort = matches!(action, Action::Abort) || plan.cancel_requested || plan.not_started();
+        if abort || plan.needs_certificate() {
             if plan.plan.source_input != source_input {
                 return Err(MigrationError::InputChanged(source_path.to_owned()));
             }
             drive(&mut journal, &mut world, abort).await?;
             if abort {
-                return Ok(());
+                return terminal(&journal);
             }
         }
     }
@@ -556,7 +562,7 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
             ));
         }
         if matches!(action, Action::Retire) && !start_retirement(&mut journal)? {
-            return Ok(());
+            return terminal(&journal);
         }
     }
     world.destination = Some(Destination {
@@ -564,7 +570,31 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<()> {
         settings: &settings,
         lock: target_lock,
     });
-    drive(&mut journal, &mut world, false).await
+    drive(&mut journal, &mut world, false).await?;
+    terminal(&journal)
+}
+
+fn finish_released(journal: &mut Journal, source_input: Digest) -> Result<bool> {
+    let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+    if plan.verified().is_none() || plan.plan.source_input != source_input {
+        return Ok(false);
+    }
+    let destination = DeploymentJournal::inspect(&plan.plan.target_journal)?;
+    if !release_recorded(journal.directory(), plan, &destination)? {
+        return Ok(false);
+    }
+    let _sequence = journal.append(JournalEntry::PlanCompleted {
+        generation: plan.generation,
+    })?;
+    Ok(true)
+}
+
+fn terminal(journal: &Journal) -> Result<Terminal> {
+    journal
+        .state()
+        .latest_plan()
+        .and_then(|plan| plan.terminal)
+        .ok_or(MigrationError::Pending)
 }
 
 fn start_retirement(journal: &mut Journal) -> Result<bool> {
@@ -825,15 +855,18 @@ pub(super) fn release_target(
     plan: &Plan,
     deployment: &mut DeploymentJournal,
 ) -> Result<()> {
+    if plan.verified().is_none() {
+        return Err(MigrationError::Missing);
+    }
+    if release_recorded(directory, plan, deployment.state())? {
+        return Ok(());
+    }
     check_guard(
         directory,
         plan,
         deployment.directory(),
         plan.plan.target.uid,
     )?;
-    if plan.verified().is_none() {
-        return Err(MigrationError::Missing);
-    }
     let digest = deployment
         .state()
         .migration_guard
@@ -842,6 +875,22 @@ pub(super) fn release_target(
         let _record = deployment.append(JournalEntry::MigrationReleased(digest))?;
     }
     Ok(())
+}
+
+fn release_recorded(
+    directory: &Path,
+    plan: &Plan,
+    state: &JournalState<RollingPlan>,
+) -> Result<bool> {
+    let guard = Guard {
+        journal: directory.to_owned(),
+        generation: plan.generation,
+        uid: plan.plan.target.uid,
+        id: plan.plan.id,
+    };
+    let digest = Digest::of(&serde_json::to_vec(&guard)?);
+    Ok(state.migration_release == Some(digest)
+        || state.previous_migration_releases.contains(&digest))
 }
 
 pub(super) fn check_guard(
@@ -893,12 +942,7 @@ pub(super) async fn drive(
         {
             return Err(MigrationRefusal.into());
         }
-        if (abort
-            || plan
-                .outcomes()
-                .any(|outcome| matches!(outcome, MigrationOutcome::NotStarted)))
-            && !plan.cancel_requested
-        {
+        if (abort || plan.not_started()) && !plan.cancel_requested {
             let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
             continue;
         }
@@ -947,6 +991,8 @@ pub(super) async fn drive(
                     error @ MigrationError::Client(
                         IggyError::InvalidCommand
                         | IggyError::InvalidReplicationFactor
+                        | IggyError::ClusterMigrationProducerState
+                        | IggyError::ClusterMigrationUnsupportedProfile
                         | IggyError::ClusterOperationFinished,
                     ),
                 ) if intent.effect == MigrationEffect::Capture => {
@@ -969,6 +1015,19 @@ pub(super) async fn drive(
 }
 
 impl Plan {
+    fn not_started(&self) -> bool {
+        self.outcomes()
+            .any(|outcome| matches!(outcome, MigrationOutcome::NotStarted))
+    }
+
+    fn needs_certificate(&self) -> bool {
+        self.outcomes()
+            .any(|outcome| matches!(outcome, MigrationOutcome::Granted(_)))
+            && !self
+                .outcomes()
+                .any(|outcome| matches!(outcome, MigrationOutcome::Certified(_)))
+    }
+
     pub(super) fn outcomes(&self) -> impl Iterator<Item = &MigrationOutcome> {
         self.migration
             .iter()

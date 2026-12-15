@@ -16,21 +16,22 @@
 // under the License.
 
 use crate::ids::{Digest, MessageOffset};
-use crate::journal::{encode_frame, scan_frames};
+use crate::journal::{
+    FRAME_HEADER_BYTES, LENGTH_BYTES, MAX_FRAME_BYTES, encode_frame, scan_frames,
+};
 use crate::migration::PARALLEL_PARTITIONS;
 use crate::migration::export::{
-    CatalogSide, ClusterLink, PAGE_MESSAGES, PartitionExport, Readback, TransferError, UserMapping,
+    CatalogSide, ClusterLink, PartitionExport, Readback, TransferError, UserMapping,
     export_manifest, export_offsets, logical_root, read_catalog, readback,
 };
 use crate::migration::records::{
     ChunkChain, ChunkMessage, ChunkVerdict, FinalManifest, FinalPartition, FinalTotals,
     GroupOffset, Manifest, MessageChunk, OffsetInterval, OffsetsRecord, OptionEntry,
     PartitionDescriptor, PartitionId, PartitionKey, RecordError, RetainedRange, StreamId, TopicId,
-    UserEntry, genesis,
+    UserEntry,
 };
 use crate::migration::roots::{RootBuilder, extend_root};
 use futures_util::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
-use iggy::prelude::PollingStrategy;
 use iggy_binary_protocol::codes::MANAGE_CLUSTER_CODE;
 use iggy_binary_protocol::requests::cluster::import_catalog::MAX_IMPORTED_USERS;
 use iggy_binary_protocol::requests::cluster::import_partition::MAX_IMPORT_REQUEST_MESSAGES;
@@ -48,7 +49,7 @@ use iggy_binary_protocol::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The most message bytes one import request carries.
@@ -287,10 +288,14 @@ impl<'l, 'c> Importer<'l, 'c> {
                 .await?;
             }
         }
+        let passwords = mapping
+            .values()
+            .map(|user| (user.id, user.password.as_str()))
+            .collect::<BTreeMap<_, _>>();
         for users in catalog.users.chunks(MAX_IMPORTED_USERS) {
             let users = users
                 .iter()
-                .map(|user| imported_user(user, mapping))
+                .map(|user| imported_user(user, &passwords))
                 .collect::<Result<Vec<_>, TransferError>>()?;
             self.install(WireImportStep::Users(WireImportUsers { users }))
                 .await?;
@@ -318,7 +323,7 @@ impl<'l, 'c> Importer<'l, 'c> {
             Err(RecordError::ConflictingDuplicate { .. })
                 if chunk.ordinal.saturating_add(1) < chain.next_ordinal() =>
             {
-                return self.verify_older_chunk(chain, chunk).await;
+                return self.verify_older_chunk(chunk).await;
             }
             Err(error) => return Err(error.into()),
         }
@@ -326,46 +331,25 @@ impl<'l, 'c> Importer<'l, 'c> {
         entry.message_root = None;
         entry.extend(chunk)?;
         Self::append_chunk(self.link, chunk).await?;
-        self.persist(entry).await?;
+        self.persist(vec![entry]).await?;
         Ok(ChunkVerdict::Appended)
     }
 
     async fn verify_older_chunk(
         &self,
-        chain: &ChunkChain,
         chunk: &MessageChunk,
     ) -> Result<ChunkVerdict, TransferError> {
-        let conflict = || RecordError::ConflictingDuplicate {
-            key: chunk.key,
-            ordinal: chunk.ordinal,
-        };
-        let start = self
-            .manifest
-            .descriptor(chunk.key)?
-            .retained
-            .chain_start()?;
-        if chunk.interval.next()? >= chain.next_offset()
-            || chunk.interval.first.0 < start.0.saturating_add(chunk.ordinal)
-            || (chunk.ordinal == 0
-                && (chunk.previous != genesis(chunk.manifest, chunk.key)
-                    || chunk.interval.first != start))
-        {
-            return Err(conflict().into());
-        }
-        // Compaction keeps only the tip. Compare older resends against committed target reads.
-        let mut remaining = chunk.messages.as_slice();
-        while let Some(first) = remaining.first() {
-            let count = PAGE_MESSAGES.min(u32::try_from(remaining.len()).unwrap_or(u32::MAX));
-            let held = self
-                .link
-                .poll(chunk.key, PollingStrategy::offset(first.offset.0), count)
-                .await?;
-            if held.is_empty() || !remaining.starts_with(&held) {
-                return Err(conflict().into());
-            }
-            remaining = &remaining[held.len()..];
-        }
-        Ok(ChunkVerdict::Duplicate)
+        let path = self.progress_path.clone();
+        let (manifest, key, ordinal, digest) =
+            (chunk.manifest, chunk.key, chunk.ordinal, chunk.digest());
+        tokio::task::spawn_blocking(move || {
+            verify_saved_chunk(&path, manifest, key, ordinal, digest)
+        })
+        .await
+        .map_err(|error| TransferError::Progress {
+            path: self.progress_path.clone(),
+            source: std::io::Error::other(error),
+        })?
     }
 
     pub(crate) async fn copy_prefix(
@@ -430,14 +414,26 @@ impl<'l, 'c> Importer<'l, 'c> {
                     Ok::<_, TransferError>((range, update))
                 });
             }
-            let Some((range, entry)) = active.try_next().await? else {
+            let Some(ready) = active
+                .by_ref()
+                .ready_chunks(PARALLEL_PARTITIONS)
+                .next()
+                .await
+            else {
                 return Ok(());
             };
-            if entry.next_offset < range.retained.next_offset()?.0 {
-                queue.push_back(range);
+            let mut entries = Vec::with_capacity(ready.len());
+            for result in ready {
+                let (range, entry) = result?;
+                if entry.next_offset < range.retained.next_offset()?.0 {
+                    queue.push_back(range);
+                }
+                if entry.chunks > 0 {
+                    entries.push(entry);
+                }
             }
-            if entry.chunks > 0 {
-                self.persist(entry).await?;
+            if !entries.is_empty() {
+                self.persist(entries).await?;
             }
         }
     }
@@ -472,18 +468,32 @@ impl<'l, 'c> Importer<'l, 'c> {
         Ok(())
     }
 
-    async fn persist(&mut self, entry: ProgressEntry) -> Result<(), TransferError> {
+    async fn persist(&mut self, entries: Vec<ProgressEntry>) -> Result<(), TransferError> {
         let path = self.progress_path.clone();
-        tokio::task::spawn_blocking(move || write_progress(&path, &[entry]))
-            .await
-            .map_err(|error| TransferError::Progress {
-                path: self.progress_path.clone(),
-                source: std::io::Error::other(error),
-            })??;
-        entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)
+        let committed = tokio::task::spawn_blocking(move || {
+            write_progress(&path, &entries)?;
+            Ok::<_, TransferError>(entries)
+        })
+        .await
+        .map_err(|error| TransferError::Progress {
+            path: self.progress_path.clone(),
+            source: std::io::Error::other(error),
+        })??;
+        for entry in committed {
+            entry.apply(self.manifest.digest, &mut self.chains, &self.progress_path)?;
+        }
+        Ok(())
     }
 
     async fn compact(&self) -> Result<(), TransferError> {
+        // Explicit chunks can be resent by ordinal. Keep their digest proofs on disk.
+        if self
+            .chains
+            .values()
+            .any(|chain| chain.message_root.is_none())
+        {
+            return Ok(());
+        }
         let path = self.progress_path.clone();
         let entries = snapshots(self.manifest.digest, &self.chains);
         tokio::task::spawn_blocking(move || replace_progress(&path, &entries))
@@ -696,8 +706,10 @@ impl<'l, 'c> Importer<'l, 'c> {
         messages: &[ChunkMessage],
     ) -> Result<(), TransferError> {
         let mut start = 0;
+        let mut limit = messages.len();
         while let Some(first) = messages.get(start) {
-            let request = messages[start..]
+            let end = (start + limit).min(messages.len());
+            let request = messages[start..end]
                 .iter()
                 .map(WireImportedMessage::from)
                 .collect();
@@ -719,7 +731,8 @@ impl<'l, 'c> Importer<'l, 'c> {
                     offset: first.offset.0,
                 });
             }
-            start += messages[start..].partition_point(|message| message.offset.0 < next_offset);
+            limit = messages[start..end].partition_point(|message| message.offset.0 < next_offset);
+            start += limit;
         }
         Ok(())
     }
@@ -821,11 +834,14 @@ fn catalog_request_id(catalog: &WireImportCatalog) -> u128 {
     u128::from_le_bytes(request_id) | 1
 }
 
-fn imported_user(user: &UserEntry, mapping: &UserMapping) -> Result<WireImportUser, TransferError> {
-    let password = mapping
-        .values()
-        .find(|target| target.id == user.target_id.0)
-        .map(|target| target.password.clone())
+fn imported_user(
+    user: &UserEntry,
+    passwords: &BTreeMap<u32, &str>,
+) -> Result<WireImportUser, TransferError> {
+    let password = passwords
+        .get(&user.target_id.0)
+        .copied()
+        .map(str::to_owned)
         .ok_or(TransferError::MissingPassword {
             id: user.target_id.0,
         })?;
@@ -909,36 +925,56 @@ fn live_range(
     })
 }
 
+fn verify_saved_chunk(
+    path: &Path,
+    manifest: Digest,
+    key: PartitionKey,
+    ordinal: u64,
+    digest: Digest,
+) -> Result<ChunkVerdict, TransferError> {
+    let mut found = false;
+    let _progress = visit_progress(path, |entry| {
+        if entry.manifest == manifest
+            && entry.stream == key.stream.0
+            && entry.topic == key.topic.0
+            && entry.partition == key.partition.0
+            && entry.ordinal == ordinal
+            && entry.chunks == 1
+        {
+            found = entry.chunk == digest;
+        }
+        Ok(())
+    })?;
+    if !found {
+        return Err(RecordError::ConflictingDuplicate { key, ordinal }.into());
+    }
+    Ok(ChunkVerdict::Duplicate)
+}
+
 fn read_progress(
     path: &Path,
     manifest: Digest,
     chains: &mut BTreeMap<PartitionKey, ChunkChain>,
 ) -> Result<(), TransferError> {
-    let failed = |source| TransferError::Progress {
-        path: path.to_owned(),
-        source,
-    };
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(failed(error)),
-    };
-    let frames = scan_frames(&bytes);
-    if frames.damaged.is_some() {
-        return Err(TransferError::CorruptProgress {
-            path: path.to_owned(),
-        });
-    }
-    let count = frames.payloads.len();
-    for payload in frames.payloads {
-        let entry: ProgressEntry =
-            serde_json::from_slice(payload).map_err(|source| TransferError::ProgressFormat {
+    let mut count = 0;
+    let (valid_bytes, torn) = visit_progress(path, |entry| {
+        entry.apply(manifest, chains, path)?;
+        count += 1;
+        Ok(())
+    })?;
+    if chains.values().any(|chain| chain.message_root.is_none()) {
+        if torn {
+            let truncate = || -> std::io::Result<()> {
+                let file = File::options().write(true).open(path)?;
+                file.set_len(valid_bytes)?;
+                file.sync_data()
+            };
+            truncate().map_err(|source| TransferError::Progress {
                 path: path.to_owned(),
                 source,
             })?;
-        entry.apply(manifest, chains, path)?;
-    }
-    if frames.valid_bytes < bytes.len()
+        }
+    } else if torn
         || count
             > chains
                 .values()
@@ -948,6 +984,61 @@ fn read_progress(
         replace_progress(path, &snapshots(manifest, chains))?;
     }
     Ok(())
+}
+
+fn visit_progress(
+    path: &Path,
+    mut visit: impl FnMut(ProgressEntry) -> Result<(), TransferError>,
+) -> Result<(u64, bool), TransferError> {
+    let failed = |source| TransferError::Progress {
+        path: path.to_owned(),
+        source,
+    };
+    let corrupt = || TransferError::CorruptProgress {
+        path: path.to_owned(),
+    };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut reader = BufReader::new(file);
+    let mut frame = Vec::new();
+    let mut valid = 0;
+    loop {
+        frame.clear();
+        let header = reader
+            .by_ref()
+            .take(FRAME_HEADER_BYTES as u64)
+            .read_to_end(&mut frame)
+            .map_err(failed)?;
+        if header < FRAME_HEADER_BYTES {
+            return Ok((valid, header != 0));
+        }
+        let length = u32::from_le_bytes(frame[..LENGTH_BYTES].try_into().map_err(|_| corrupt())?);
+        if length as usize > MAX_FRAME_BYTES {
+            return Err(corrupt());
+        }
+        let _bytes = reader
+            .by_ref()
+            .take(u64::from(length))
+            .read_to_end(&mut frame)
+            .map_err(failed)?;
+        let scan = scan_frames(&frame);
+        if scan.damaged.is_some() {
+            return Err(corrupt());
+        }
+        let Some(payload) = scan.payloads.first() else {
+            return Ok((valid, true));
+        };
+        let entry =
+            serde_json::from_slice(payload).map_err(|source| TransferError::ProgressFormat {
+                path: path.to_owned(),
+                source,
+            })?;
+        visit(entry)?;
+        valid += frame.len() as u64;
+    }
 }
 
 fn snapshots(manifest: Digest, chains: &BTreeMap<PartitionKey, ChunkChain>) -> Vec<ProgressEntry> {

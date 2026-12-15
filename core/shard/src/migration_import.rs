@@ -21,6 +21,7 @@ use crate::{
     IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame, bus_timeout, channel,
 };
 use consensus::{MetadataHandle, PartitionsHandle};
+use futures::FutureExt;
 use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
 use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
@@ -100,7 +101,7 @@ struct Proposed {
     progress: u64,
     /// How many messages or offsets the prepare carries.
     count: u32,
-    reply: consensus::Receiver<Message<ReplyHeader>>,
+    reply: Option<consensus::Receiver<Message<ReplyHeader>>>,
 }
 
 /// How a step ended on the owner before its commits.
@@ -185,15 +186,33 @@ where
             if !partition.consensus().is_primary() {
                 return Started::Done(MigrationImportReply::Rejected(IggyError::NotPrimary));
             }
-            if matches!(step, MigrationImportStep::ReadOffsets) {
-                return Started::Done(MigrationImportReply::Offsets(partition.stored_offsets()));
-            }
-            if matches!(step, MigrationImportStep::ReadEnd) {
-                let next_offset = partition.import_fence().map_or_else(
-                    || partition.offset_frontier(),
-                    |fence| partition.offset_frontier().max(fence.target.next_offset),
-                );
-                return Started::Done(MigrationImportReply::End { next_offset });
+            if matches!(
+                step,
+                MigrationImportStep::ReadOffsets | MigrationImportStep::ReadEnd
+            ) {
+                if !partition.state_machines_current()
+                    || partition.consensus().needs_superblock_persist()
+                    || partition.consensus().is_learner()
+                    || partition.requires_state_transfer()
+                    || partition.read_history_is_changing()
+                    || partition.sealed_source()
+                {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::TransientNotAccepted,
+                    ));
+                }
+                if partition.history_deleted() {
+                    return Started::Done(MigrationImportReply::Rejected(
+                        IggyError::HistoryUnavailable,
+                    ));
+                }
+                return Started::Done(if matches!(step, MigrationImportStep::ReadOffsets) {
+                    MigrationImportReply::Offsets(partition.stored_offsets())
+                } else {
+                    MigrationImportReply::End {
+                        next_offset: partition.migration_end_offset(),
+                    }
+                });
             }
             if let MigrationImportStep::Fence {
                 operation_id,
@@ -215,12 +234,10 @@ where
                         IggyError::ClusterRequestMismatch,
                     ));
                 }
-                let request = partition.import_fence_request(target, operation_id);
-                if let Some(request) = request {
-                    self.plane
-                        .partitions()
-                        .on_request_with_reply(request, None)
-                        .await;
+                if let Some(request) = partition.import_fence_request(target, operation_id)
+                    && let Err(error) = self.admit_import_request(request).await
+                {
+                    return Started::Done(MigrationImportReply::Rejected(error));
                 }
                 return Started::Done(MigrationImportReply::Rejected(
                     IggyError::TransientNotAccepted,
@@ -337,7 +354,7 @@ where
                     .get(start - 1)
                     .map_or(next_offset, |last| last.offset + 1),
                 count,
-                reply,
+                reply: Some(reply),
             });
         }
         if proposed.is_empty() {
@@ -348,6 +365,25 @@ where
         Started::Proposed {
             offsets: false,
             proposed,
+        }
+    }
+
+    // Refusals arrive during admission on this same pump. Waiting for a
+    // pending prepare here would block the pump that commits it.
+    async fn admit_import_request(
+        &self,
+        request: Message<iggy_binary_protocol::RoutedRequestHeader>,
+    ) -> Result<Option<consensus::Receiver<Message<ReplyHeader>>>, IggyError> {
+        let (sender, mut reply) = consensus::oneshot_channel();
+        self.plane
+            .partitions()
+            .on_request_with_reply(request, Some(sender))
+            .await;
+        match (&mut reply).now_or_never() {
+            None => Ok(Some(reply)),
+            Some(Ok(message)) if message.header().status == 0 => Ok(None),
+            Some(Ok(message)) => Err(IggyError::from_code(message.header().status)),
+            Some(Err(_)) => Err(IggyError::TransientNotAccepted),
         }
     }
 
@@ -386,11 +422,13 @@ where
                     Err(_) => break,
                 }
             };
-            let (sender, reply) = consensus::oneshot_channel();
-            self.plane
-                .partitions()
-                .on_request_with_reply(request, Some(sender))
-                .await;
+            let reply = match self.admit_import_request(request).await {
+                Ok(reply) => reply,
+                Err(error) if proposed.is_empty() => {
+                    return Started::Done(MigrationImportReply::Rejected(error));
+                }
+                Err(_) => break,
+            };
             proposed.push(Proposed {
                 progress: proposed.len() as u64 + 1,
                 count: 1,
@@ -421,12 +459,14 @@ async fn committed(offsets: bool, proposed: Vec<Proposed>) -> MigrationImportRep
     let mut progress = None;
     let mut count = 0u32;
     for prepare in proposed {
-        let status = prepare
-            .reply
-            .await
-            .map_or(IggyError::TransientNotAccepted.as_code(), |reply| {
-                reply.header().status
-            });
+        let status = match prepare.reply {
+            Some(reply) => reply
+                .await
+                .map_or(IggyError::TransientNotAccepted.as_code(), |reply| {
+                    reply.header().status
+                }),
+            None => 0,
+        };
         if status != 0 {
             if progress.is_none() {
                 return MigrationImportReply::Rejected(IggyError::from_code(status));

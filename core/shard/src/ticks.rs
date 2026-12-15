@@ -21,11 +21,11 @@ use super::{
     PARTITION_REPAIR_ARMS_PER_TICK_MAX, PARTITION_SLEEP_CHECKS_PER_TICK,
     PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
     PARTITION_WALKS_PER_TICK_MAX, STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE, ShardFrame, coordinator,
-    counters_hash, dispatch_partition_wire_actions_batched, drive_group_gap_debounce,
-    gap_repair_peer, group_is_gap_stopped, group_is_walk_stalled, metrics,
-    next_stalled_repair_peer, partition_gap_probe, partition_repair_retry_due,
-    refresh_partition_dvc_suffix, rotate_sweep_to_cursor, spent_repair_ring_transfer_peer,
-    split_local_actions, status_entry, superblock_wedged,
+    dispatch_partition_wire_actions_batched, drive_group_gap_debounce, gap_repair_peer,
+    group_is_gap_stopped, group_is_walk_stalled, metrics, next_stalled_repair_peer,
+    partition_gap_probe, partition_repair_retry_due, refresh_partition_dvc_suffix,
+    rotate_sweep_to_cursor, spent_repair_ring_transfer_peer, split_local_actions, status_entry,
+    superblock_wedged,
 };
 use crate::next_repair_peer;
 use crate::prepare_repair::PreparesRequest;
@@ -384,7 +384,7 @@ where
         }
         if !(views.is_empty() && statuses.is_empty())
             && let Err(error) = sender.try_send(ShardFrame::lifecycle(
-                LifecycleFrame::PartitionPlacementViews(views, statuses),
+                LifecycleFrame::PartitionPlacementViews(views, statuses, self.bus.monotonic_now()),
             ))
         {
             self.metrics.record_frame_drop(
@@ -412,7 +412,7 @@ where
         if report.queued {
             return;
         }
-        let (view, status, next) = self.next_report(namespace, partition, report);
+        let (view, status, _) = self.next_report(namespace, partition, report);
         if view.is_some() || status.is_some() {
             sent.set(SentReport {
                 queued: true,
@@ -421,17 +421,14 @@ where
             self.partition_reports_queued
                 .borrow_mut()
                 .push_back(namespace);
-        } else if next != report {
-            // The counters are the same, so they wait another interval.
-            sent.set(next);
         }
     }
 
     /// What `namespace` reports to shard 0 after `sent`, with what shard 0
     /// then holds:
     /// - its view, once it serves one it has not reported,
-    /// - a status while it acts as primary, once its view or in-sync nodes
-    ///   move, or once its counters move, checked once per report interval,
+    /// - a fresh status every interval while it acts as primary and whenever
+    ///   its view or in-sync nodes change,
     /// - a retraction, a status with no node in sync, once it stops acting as
     ///   primary.
     fn next_report(
@@ -503,8 +500,7 @@ where
                     in_sync_nodes,
                 );
                 next.checked_at = now;
-                next.counters = counters_hash(&status);
-                (moved || next.counters != sent.counters).then_some(status)
+                Some(status)
             },
         );
         if let Some(status) = &status {

@@ -87,8 +87,8 @@ where
         let mut recv_messages = 0;
         let mut recv_batches = 0;
 
-        let is_producer = self.send_finish_condition.total() > 0;
-        let is_consumer = self.poll_finish_condition.total() > 0;
+        let is_producer = self.produces();
+        let is_consumer = self.consumes();
 
         let require_reply =
             is_producer && is_consumer && self.consumer_config.consumer_group_id.is_none();
@@ -162,6 +162,11 @@ where
                 }
             }
 
+            // Like the pacing below, the checks run after the reply, out of the latency.
+            if !require_reply || !awaiting_reply {
+                self.ensure_uses_ipc().await?;
+            }
+
             // Wait after the reply so pacing does not enter the latency measurement.
             if uncharged_bytes > 0
                 && (!require_reply || !awaiting_reply)
@@ -175,7 +180,30 @@ where
         Ok(self.report(&records, recv_messages, recv_batches))
     }
 
-    /// Starts both clients and runs the warmup. Returns the state of the measured phase: the
+    fn produces(&self) -> bool {
+        self.send_finish_condition.total() > 0
+    }
+
+    fn consumes(&self) -> bool {
+        self.poll_finish_condition.total() > 0
+    }
+
+    async fn ensure_uses_ipc(&self) -> Result<(), IggyError> {
+        let actor_id = self.producer_config.producer_id;
+        if self.produces() {
+            self.producer
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        if self.consumes() {
+            self.consumer
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the active clients and runs the warmup. Returns the state of the measured phase: the
     /// batch generator, the limiter and the batch polled after the warmup end.
     async fn set_up(
         &mut self,
@@ -196,8 +224,24 @@ where
             stream_id = self.producer_config.stream_id,
             rate_limit = self.limit_bytes_per_second,
         );
-        self.producer.setup().await?;
-        self.consumer.setup().await?;
+        if self.produces() {
+            self.producer.setup().await?;
+        }
+        if self.consumes() {
+            self.consumer.setup().await?;
+        }
+        // Both clients sign in before the first wait, so they move to the link at the same time.
+        let actor_id = self.producer_config.producer_id;
+        if self.produces() {
+            self.producer
+                .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
+        if self.consumes() {
+            self.consumer
+                .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                .await?;
+        }
         let mut batch_generator = BenchmarkBatchGenerator::new(
             self.producer_config.message_size,
             self.producer_config.messages_per_batch,
@@ -230,13 +274,16 @@ where
         // is a step rather than a burst far above the rate being measured.
         while !warmup.is_over() {
             let mut user_data_bytes = 0;
-            if let Some(batch) = self.producer.produce_batch(batch_generator).await? {
+            if self.produces()
+                && let Some(batch) = self.producer.produce_batch(batch_generator).await?
+            {
                 user_data_bytes += batch.user_data_bytes;
             }
-            if let Some(batch) = self
-                .consumer
-                .consume_batch_until(sleep_until(warmup.end()))
-                .await?
+            if self.consumes()
+                && let Some(batch) = self
+                    .consumer
+                    .consume_batch_until(sleep_until(warmup.end()))
+                    .await?
             {
                 if measures_late_batch && warmup.is_over() {
                     late_batch = Some(batch);
@@ -527,13 +574,17 @@ where
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use clap::Parser;
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeProducer};
+    use crate::actors::fakes::{
+        FALLBACK_BATCH, FakeConsumer, FakeFallbackClient, FakeLateConsumer, FakeProducer,
+        FakeTcpClient,
+    };
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -541,6 +592,7 @@ mod tests {
     // Sends and polls each get half of the total, and each fake batch carries 32 bytes.
     const ONE_BATCH_EACH: &str = "64B";
     const TWO_BATCHES_EACH: &str = "128B";
+    const FIVE_BATCHES_EACH: &str = "320B";
     const NO_WARMUP: &str = "0s";
     const LONG_WARMUP: &str = "1s";
     const STREAM_ID: &str = "bench-stream-1";
@@ -594,7 +646,7 @@ mod tests {
             let args = bench_args(ONE_BATCH_EACH, LONG_WARMUP);
             let warmup = BenchmarkWarmup::start(args.warmup_time());
             let consumer = FakeLateConsumer::new(warmup.end());
-            let actor = producing_consumer_with(&args, consumer, warmup);
+            let actor = producing_consumer_with(&args, FakeProducer, consumer, warmup);
 
             timeout(
                 args.warmup_time().get_duration() + TIMER_RESOLUTION,
@@ -603,6 +655,77 @@ mod tests {
             .await
             .expect("a batch received at the warmup end must count toward the poll total")
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_idle_role_on_tcp_when_warming_up_and_measuring_should_use_only_the_active_role()
+     {
+        let args = bench_args(ONE_BATCH_EACH, "10ms");
+        let warmup = || BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: false,
+        };
+        let mut polling = producing_consumer_with(&args, FakeTcpClient, consumer, warmup());
+        polling.send_finish_condition = BenchmarkFinishCondition::new_empty();
+        polling.run().await.expect("only the consumer has work");
+
+        let mut sending = producing_consumer_with(&args, FakeProducer, FakeTcpClient, warmup());
+        sending.poll_finish_condition = BenchmarkFinishCondition::new_empty();
+        sending.run().await.expect("only the producer has work");
+    }
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_batch() {
+        let args = bench_args(ONE_BATCH_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: true,
+        };
+
+        let producer_on_tcp = producing_consumer_with(&args, FakeTcpClient, consumer, warmup);
+        let consumer_on_tcp = producing_consumer_with(&args, FakeProducer, FakeTcpClient, warmup);
+
+        for run in [producer_on_tcp.run().await, consumer_on_tcp.run().await] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let args = bench_args(FIVE_BATCHES_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: false,
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let leaving_producer = FakeFallbackClient {
+            batches: Arc::clone(&sent),
+        };
+        let leaving_consumer = FakeFallbackClient {
+            batches: Arc::clone(&polled),
+        };
+
+        let producer_leaves = producing_consumer_with(&args, leaving_producer, consumer, warmup);
+        let consumer_leaves =
+            producing_consumer_with(&args, FakeProducer, leaving_consumer, warmup);
+
+        for (run, batches) in [
+            (producer_leaves.run().await, sent),
+            (consumer_leaves.run().await, polled),
+        ] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
+            assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
         }
     }
 
@@ -629,16 +752,22 @@ mod tests {
             resets: Arc::default(),
             blocked: true,
         };
-        producing_consumer_with(args, consumer, BenchmarkWarmup::start(args.warmup_time()))
+        producing_consumer_with(
+            args,
+            FakeProducer,
+            consumer,
+            BenchmarkWarmup::start(args.warmup_time()),
+        )
     }
 
-    fn producing_consumer_with<C: BenchmarkConsumerClient>(
+    fn producing_consumer_with<P: BenchmarkProducerClient, C: BenchmarkConsumerClient>(
         args: &IggyBenchArgs,
+        producer: P,
         consumer: C,
         warmup: BenchmarkWarmup,
-    ) -> BenchmarkProducingConsumer<FakeProducer, C> {
+    ) -> BenchmarkProducingConsumer<P, C> {
         BenchmarkProducingConsumer {
-            producer: FakeProducer,
+            producer,
             consumer,
             benchmark_kind: args.kind(),
             send_finish_condition: BenchmarkFinishCondition::new(

@@ -31,8 +31,8 @@
 use crate::ids::{Digest, MessageOffset};
 use crate::migration::canonical::Encoder;
 use crate::migration::records::{
-    Catalog, ChunkMessage, ConsumerOffset, GroupOffset, OffsetInterval, OptionEntry, PartitionKey,
-    RecordError, RetainedRange,
+    Catalog, ChunkMessage, ConsumerOffset, GroupOffset, OffsetInterval, PartitionKey, RecordError,
+    RetainedRange,
 };
 
 const ROOT_DOMAIN: &[u8] = b"iggy.migration.root.v1";
@@ -169,9 +169,10 @@ impl RootBuilder {
         if self.open.is_some() {
             return Err(RootError::OutOfOrder { read: "partition" });
         }
-        if self.partitions.next() != Some(key) {
+        if self.partitions.as_slice().first() != Some(&key) {
             return Err(RootError::UnexpectedPartition { key });
         }
+        let _expected = self.partitions.next();
         let mut encoder = Encoder::new();
         encoder.u8(PARTITION_TAG);
         encode_key(&mut encoder, key);
@@ -297,27 +298,7 @@ pub(super) fn extend_root(previous: Digest, message: &ChunkMessage) -> Digest {
 /// The catalog as a client of the target reads it: users by their target
 /// id, never by the id they had on the source.
 fn encode_catalog(encoder: &mut Encoder, catalog: &Catalog) {
-    encoder.count(catalog.streams.len());
-    for stream in &catalog.streams {
-        encoder.u32(stream.id.0);
-        encoder.name(&stream.name);
-        encoder.u64(stream.created_at_us);
-        encode_options(encoder, &stream.options);
-        encoder.count(stream.topics.len());
-        for topic in &stream.topics {
-            encoder.u32(topic.id.0);
-            encoder.name(&topic.name);
-            encoder.u64(topic.created_at_us);
-            encode_options(encoder, &topic.options);
-            encoder.u32(topic.partitions_count);
-            encoder.count(topic.consumer_groups.len());
-            for group in &topic.consumer_groups {
-                encoder.u32(group.id.0);
-                encoder.name(&group.name);
-            }
-            encoder.u64(topic.next_consumer_group_id);
-        }
-    }
+    catalog.encode_streams(encoder);
     encoder.count(catalog.users.len());
     for user in &catalog.users {
         encoder.u32(user.target_id.0);
@@ -326,17 +307,6 @@ fn encode_catalog(encoder: &mut Encoder, catalog: &Catalog) {
         encoder.option(user.permissions.as_ref(), |encoder, permissions| {
             encoder.blob(permissions);
         });
-    }
-}
-
-fn encode_options(encoder: &mut Encoder, options: &[OptionEntry]) {
-    encoder.count(options.len());
-    for option in options {
-        encoder.u8(option.key.kind);
-        encoder.blob(&option.key.bytes);
-        encoder.u8(option.value.kind);
-        encoder.blob(&option.value.bytes);
-        encoder.bool(option.explicit);
     }
 }
 

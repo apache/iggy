@@ -64,7 +64,7 @@ use iggy_binary_protocol::codes::{
     ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE,
     FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE,
     GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
-    GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
     GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
     IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
@@ -264,6 +264,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
             | CANCEL_DEFERRED_REQUEST_CODE
             | GET_CONSUMER_OFFSET_CODE
             | GET_SNAPSHOT_FILE_CODE
+            | GET_IPC_KEY_CODE
     ) && lookup_command(code).is_some()
 }
 
@@ -400,7 +401,7 @@ where
 /// state machine, and a park is exactly the case where both moved under it.
 /// The session can also end during the park, so both passes check the
 /// connection's attachment first.
-async fn authorize_and_hold_read<B, MJ, S, SB>(
+pub(super) async fn authorize_and_hold_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     attachment: Option<&SessionAttachment>,
     code: u32,
@@ -482,6 +483,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     match code {
         CANCEL_DEFERRED_REQUEST_CODE => {}
         PING_CODE => answer_ping(shard, origin, &request).await,
+        GET_IPC_KEY_CODE => serve_ipc_key(shard, read, attachment, watermark).await,
         GET_ME_CODE => serve_get_me(shard, sessions, read, attachment, watermark).await,
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
             serve_personal_access_tokens(shard, sessions, read, attachment, watermark).await;
@@ -510,7 +512,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             serve_attest_migration(shard, read, attachment, watermark).await;
         }
         IMPORT_PARTITION_CODE => {
-            serve_import_partition(shard, origin, request, user_id, attachment).await;
+            serve_import_partition(shard, origin, request, user_id, attachment, watermark).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
             serve_cluster_read(
@@ -566,6 +568,47 @@ async fn answer_ping<B, MJ, S, SB>(
         reply.into_generic().into_frozen(),
         FrameChannel::Reply,
         "ping_reply",
+    )
+    .await;
+}
+
+/// Serve the key of the shared memory link of this server, empty when the
+/// link is off.
+async fn serve_ipc_key<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        ..
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // No permissioner rule: the server moves only a TCP connection
+    // that it holds, so the key gives a client nothing more.
+    if let Err(error) = authorize_and_hold_read(shard, attachment, code, watermark, || Ok(())).await
+    {
+        send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        return;
+    }
+    let key = shard
+        .bus
+        .ipc_key()
+        .map_or_else(String::new, |key| format!("{key}:{:032x}", origin.id));
+    send_non_replicated_bytes(
+        shard,
+        request,
+        origin,
+        Bytes::from(key),
+        FrameChannel::Reply,
+        "ipc_key",
     )
     .await;
 }
@@ -1804,8 +1847,8 @@ mod tests {
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
         GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-        GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE,
-        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+        GET_IPC_KEY_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE,
+        POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_common::IggyDuration;
     use metadata::AppliedFrontier;
@@ -1969,6 +2012,7 @@ mod tests {
             CANCEL_DEFERRED_REQUEST_CODE,
             GET_CONSUMER_OFFSET_CODE,
             GET_SNAPSHOT_FILE_CODE,
+            GET_IPC_KEY_CODE,
         ] {
             assert!(
                 !read_needs_metadata_frontier(code),

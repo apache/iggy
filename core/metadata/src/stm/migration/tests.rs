@@ -23,6 +23,7 @@ use crate::stm::authz::GatedApply;
 use crate::stm::cluster::tests::{
     apply_at, assert_refused, client, learner_fixture, reply, report, resolved_request,
 };
+use crate::stm::consumer_group::ConsumerGroup;
 use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataSnapshot,
     Snapshot,
@@ -1141,4 +1142,22 @@ fn given_frozen_groups_before_producer_reports_when_restoring_should_default_to_
     let mut inconsistent = group;
     inconsistent.producer_slots = 1 << 31;
     assert!(!inconsistent.is_valid());
+}
+
+#[test]
+fn given_too_many_groups_on_a_topic_when_beginning_export_should_keep_the_catalog_open() {
+    let (mut inner, op) = activated();
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0];
+    for id in 0..=u64::try_from(MAX_IMPORTED_CONSUMER_GROUPS).expect("limit") {
+        let _previous = topic.consumer_groups.insert(
+            id,
+            Box::new(ConsumerGroup::new(id, format!("group-{id}").into())),
+        );
+    }
+    let request = resolved_request(1, inner.cluster.revision, begin_action(1));
+    assert_refused(
+        &apply_at(&mut inner, &request, client(op)),
+        ManageClusterResult::MigrationUnsupportedProfile,
+    );
+    assert!(inner.cluster.migration.is_empty());
 }

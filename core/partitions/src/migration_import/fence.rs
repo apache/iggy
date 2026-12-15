@@ -24,13 +24,12 @@ use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
-use iggy_common::IggyError;
+use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::send_messages::decode_prepare_batch_trusted;
 use server_common::sharding::METADATA_GROUP;
-use std::sync::atomic::Ordering;
 
 /// Command kind that ends the import writes of a partition and names the
 /// offset its log continues at.
@@ -266,17 +265,15 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
         if end != 0 && target.next_offset != end {
             return Some("migration import fence differs from the imported log");
         }
-        if end == 0
-            && (self
-                .consumer_offsets
-                .borrow()
-                .values()
-                .any(|entry| entry.offset.load(Ordering::Relaxed) >= target.next_offset)
-                || self
-                    .consumer_group_offsets
-                    .borrow()
-                    .values()
-                    .any(|entry| entry.offset.load(Ordering::Relaxed) >= target.next_offset))
+        if [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup]
+            .into_iter()
+            .any(|kind| {
+                self.durable_consumer_offsets.with_entries(kind, |entries| {
+                    entries
+                        .values()
+                        .any(|entry| entry.committed_offset >= target.next_offset)
+                })
+            })
         {
             return Some("migration import fence does not cover the stored offsets");
         }
@@ -302,6 +299,9 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// The offset the first client batch after the fence takes when the log
     /// ends below where the source ended, so it continues above the gap.
     pub(crate) fn import_fence_resumes_at(&self, next_offset: u64) -> Option<u64> {
+        if !self.migration_import {
+            return None;
+        }
         self.import_fence()
             .map(|fenced| fenced.target.next_offset)
             .filter(|&resumes_at| resumes_at > next_offset)

@@ -33,7 +33,7 @@ commons-lang3 = "3.22.0"
 hash4j = "0.31.0"
 
 # HTTP Client
-httpclient5 = "5.6.5"
+httpclient5 = "5.6.6"
 
 # Logging
 slf4j = "2.0.20"
@@ -45,7 +45,7 @@ assertj = "3.27.7"
 testcontainers = "2.0.5"
 
 # Netty
-netty = "4.2.21.Final"
+netty = "4.2.22.Final"
 
 # Spotbugs
 spotbugs = "4.10.5"

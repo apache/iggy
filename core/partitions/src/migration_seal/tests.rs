@@ -17,10 +17,11 @@
 
 use super::*;
 use crate::iggy_partition::tests::{
-    build_segment_record, checksumless_send_request, test_partition_with_pipeline,
-    test_partition_with_replicas,
+    build_segment_record, checksumless_send_request, poll_read_result,
+    test_partition_with_pipeline, test_partition_with_replicas,
 };
 use crate::state_machine::tests::{commit_all, head, refusal};
+use crate::{Partition, PollingConsumer};
 use consensus::LocalPipeline;
 use iggy_common::IggyError;
 use message_bus::IggyMessageBus;
@@ -392,4 +393,28 @@ async fn given_no_space_for_a_seal_when_aborting_should_acknowledge_without_enla
     );
     assert_eq!(partition.state_machines.snapshot_size(), before);
     assert!(partition.migration_seal().is_none());
+}
+
+#[compio::test]
+async fn given_a_pending_or_applied_seal_when_a_poll_finishes_should_refuse_automatic_progress() {
+    let mut partition = sealable_partition(3);
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let first = poll_read_result(&partition, consumer, true, Some(0));
+    let second = poll_read_result(&partition, consumer, true, Some(0));
+    let target = partition_target(&partition);
+    let request = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .expect("seal");
+    Box::pin(partition.on_request(request, None)).await;
+    assert!(matches!(
+        partition.complete_poll(first),
+        Err(IggyError::ClusterOperationActive)
+    ));
+    commit_all(&mut partition).await;
+    assert!(partition.migration_seal().is_some());
+    assert!(matches!(
+        partition.complete_poll(second),
+        Err(IggyError::ClusterOperationActive)
+    ));
+    assert_eq!(partition.get_consumer_offset(consumer), None);
 }

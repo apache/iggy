@@ -36,6 +36,19 @@ pub struct AttestMigrationRequest {
 impl AttestMigrationRequest {
     /// Encoded size in bytes.
     pub const SIZE: usize = 8 + MIGRATION_DIGEST_SIZE;
+
+    /// Require both the export operation and a fresh challenge.
+    ///
+    /// # Errors
+    /// Returns a validation error if either field is zero.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.operation_id == 0 || self.challenge == [0; MIGRATION_DIGEST_SIZE] {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "attest migration request needs an operation and a challenge",
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl WireEncode for AttestMigrationRequest {
@@ -60,11 +73,7 @@ impl WireDecode for AttestMigrationRequest {
                 "attest migration request has trailing bytes",
             )));
         }
-        if request.operation_id == 0 || request.challenge == [0; MIGRATION_DIGEST_SIZE] {
-            return Err(WireError::Validation(Cow::Borrowed(
-                "attest migration request needs an operation and a challenge",
-            )));
-        }
+        request.validate()?;
         Ok((request, Self::SIZE))
     }
 }
