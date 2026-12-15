@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
+mod client_liveness;
 mod controller;
 mod evidence;
 mod journal_store;
@@ -970,6 +971,8 @@ struct Counts {
     recovery_entries_cut: usize,
     auto_commits: usize,
     owner_installations: usize,
+    session_changes: usize,
+    group_rejoins: usize,
 }
 
 /// One acknowledged send: what it carried and where its receipt put it.
@@ -1030,6 +1033,9 @@ struct Cluster {
     /// The voter a shell client's connection is bound to.
     connected: Option<u8>,
     offset_kinds: Vec<u8>,
+    /// Set when the client bound a new session after it joined the group, and
+    /// cleared once it joined the group again.
+    group_rejoin_due: bool,
     next_request_id: u128,
     payloads: usize,
     snapshot_floors: Vec<u64>,
@@ -1341,7 +1347,10 @@ impl Cluster {
         let client = SimClient::new(CLIENT);
         match topology {
             Topology::Checkpointing => sim.register_client_with_primary(&client),
-            Topology::Shell | Topology::ClusterShell => sim.shell_login(&client),
+            Topology::Shell | Topology::ClusterShell => {
+                sim.shell_login(&client);
+                sim.start_client_heartbeats(&client, client_liveness::HEARTBEAT_STEPS);
+            }
         }
         Self {
             sim,
@@ -1356,6 +1365,7 @@ impl Cluster {
             topology,
             connected: (topology != Topology::Checkpointing).then_some(0),
             offset_kinds: RAW_OFFSET_KINDS.to_vec(),
+            group_rejoin_due: false,
             next_request_id: 0,
             payloads: 0,
             snapshot_floors: vec![0; usize::from(NODES)],
@@ -2015,6 +2025,9 @@ impl Cluster {
                 .and_then(|receipts| receipts.last())
                 .map_or(0, |receipt| receipt.offset)
         });
+        if kind == KIND_CONSUMER_GROUP && self.group_rejoin_due {
+            self.rejoin_group()?;
+        }
         let consumer = match (kind, self.ledger.group_id) {
             (KIND_CONSUMER, _) | (_, None) => CONSUMER_ID,
             (_, Some(group_id)) => u32::try_from(group_id).expect("a group id fits the wire"),
@@ -2028,6 +2041,16 @@ impl Cluster {
                 .store_consumer_offset(namespace, kind, consumer, offset, AckLevel::Quorum);
         self.sim.discover_partition_contexts(&self.client);
         let reply = self.submit(Some(namespace), &request, "offset store")?;
+        let not_owned = IggyError::ConsumerGroupPartitionNotOwned(0, 0).as_code();
+        if kind == KIND_CONSUMER_GROUP
+            && self.group_rejoin_due
+            && reply.header().status == not_owned
+        {
+            // The session changed while the store was in flight, and the new
+            // session owns no partition yet. Join again and store once more.
+            self.rejoin_group()?;
+            return self.store_offset(namespace, kind, Some(offset));
+        }
         if reply.header().status != 0 {
             return Err(Violation::Refused {
                 what: format!("store of kind {kind}"),
@@ -2389,9 +2412,11 @@ impl Cluster {
         let Some(session) = session else {
             return false;
         };
+        let previous = self.client.session_id();
         self.client.bind_session(session);
         self.connected = Some(target);
         self.trace(format!("connected to node {target} in session {session}"));
+        self.note_session_change(previous);
         true
     }
 
