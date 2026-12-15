@@ -269,8 +269,8 @@ jobs:
             const { execFileSync } = require('node:child_process');
             const componentsB64 = '${{ steps.cfg.outputs.components_b64 }}';
             const cfg = JSON.parse(Buffer.from(componentsB64, 'base64').toString('utf-8') || "{}");
-            const skipReleased = '${{ inputs.create_edge_docker_tag }}' === 'true' &&
-              '${{ inputs.skip_tag_creation }}' !== 'true';
+            const edgeDockerTag = '${{ inputs.create_edge_docker_tag }}' === 'true';
+            const skipReleased = edgeDockerTag && '${{ inputs.skip_tag_creation }}' !== 'true';
 
             const wants = [];
 
@@ -301,6 +301,15 @@ jobs:
             ('${{ inputs.publish_other }}').split(',').map(s => s.trim()).filter(Boolean).forEach(sdk => {
               if (sdk === 'swift') {
                 throw new Error('Run Publish in apache/iggy-swift-sdk to release Swift.');
+              }
+              if (sdk === 'php') {
+                const php = cfg['sdk-php'];
+                if (php?.registry !== 'packagist' || !php.tag_pattern) {
+                  throw new Error('The selected config lacks the sdk-php release definition. Use a commit with PHP publishing support.');
+                }
+                if (edgeDockerTag) {
+                  throw new Error('PHP releases require create_edge_docker_tag=false. Use dev-main for snapshots.');
+                }
               }
               if (['python','node','java','csharp','go','php'].includes(sdk)) {
                 wants.push(`sdk-${sdk}`);
