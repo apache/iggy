@@ -233,8 +233,7 @@ struct CopiedPartition {
     /// and that the copy still lacks, with the number of the pass that last
     /// failed each.
     failing: BTreeMap<(u64, u64), u64>,
-    /// The pass in flight and its number. Dropping the scope cancels it.
-    running: Option<(u64, TierScope)>,
+    running: Option<RunningPass>,
     /// A newer manifest came while a pass ran: run another once it ends.
     again: bool,
     /// Since when, in microseconds since the Unix epoch, each wanted
@@ -243,6 +242,16 @@ struct CopiedPartition {
     /// The segments that waited past [`COPY_STALL_BOUND`], which polls read
     /// from the peer's store.
     exposed: BTreeSet<(u64, u64)>,
+}
+
+/// The pass in flight on a partition.
+struct RunningPass {
+    id: u64,
+    /// Dropping it cancels the pass.
+    _scope: TierScope,
+    /// When the pass found no removal marker, as soon as it did, see
+    /// [`CopyPass::checked`].
+    checked: Rc<Cell<Option<u64>>>,
 }
 
 impl PeerCopies {
@@ -292,11 +301,13 @@ impl CopiedPartition {
         }
     }
 
-    /// Whether the last read of the removal marker is too old at `now` for
-    /// the partition to read the copy.
+    /// Whether the last read of the removal marker, by the pass in flight
+    /// too, is too old at `now` for the partition to read the copy.
     fn removal_lapsed(&self, now: u64) -> bool {
         let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap_or(u64::MAX);
+        let running = self.running.as_ref().and_then(|pass| pass.checked.get());
         self.removal_checked_at
+            .max(running)
             .is_none_or(|checked_at| now.saturating_sub(checked_at) >= bound)
     }
 
@@ -861,6 +872,7 @@ where
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
         let scope = TierScope::new();
+        let checked = Rc::new(Cell::new(None));
         let started = StartedCopy {
             namespace,
             created_revision: copy.created_revision,
@@ -874,6 +886,7 @@ where
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),
                 removal_checked_at: copy.removal_checked_at,
+                checked: Rc::clone(&checked),
                 now: now.as_micros(),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
@@ -887,7 +900,11 @@ where
             token: scope.token(),
         };
         copy.again = false;
-        copy.running = Some((pass_id, scope));
+        copy.running = Some(RunningPass {
+            id: pass_id,
+            _scope: scope,
+            checked,
+        });
         Some(started)
     }
 
@@ -951,7 +968,7 @@ where
                     && copy
                         .running
                         .as_ref()
-                        .is_some_and(|(pass, _)| *pass == finished.pass)
+                        .is_some_and(|pass| pass.id == finished.pass)
             }) else {
                 return;
             };

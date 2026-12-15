@@ -548,6 +548,7 @@ impl Pass {
             pending: self.pending,
             failing: self.failing,
             removal_checked_at: self.removal_checked_at,
+            checked: Rc::default(),
             now: self.now,
             grace: self.grace,
             segments_per_pass: self.budget,
@@ -1062,6 +1063,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         pending: Vec::new(),
         failing: BTreeMap::new(),
         removal_checked_at: None,
+        checked: Rc::default(),
         now: 10 * HOUR,
         grace: Duration::ZERO,
         segments_per_pass: 1,
@@ -1148,6 +1150,7 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check
         pending: Vec::new(),
         failing: BTreeMap::new(),
         removal_checked_at: Some(now - interval),
+        checked: Rc::default(),
         now,
         grace: Duration::ZERO,
         segments_per_pass: SEGMENTS_PER_PASS,
@@ -1189,7 +1192,11 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
     });
     copy.installed = Some(manifest(None, &[(0, 9)]));
     copy.removal_checked_at = Some(10 * HOUR);
-    copy.running = Some((1, scope));
+    copy.running = Some(RunningPass {
+        id: 1,
+        _scope: scope,
+        checked: Rc::default(),
+    });
     copies
         .partitions
         .borrow_mut()
@@ -1212,6 +1219,63 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
         Some(10 * HOUR),
         "until the last read of the removal marker lapses"
     );
+}
+
+/// The pass found no removal marker, and then its own copies wait past the
+/// bound of the check before it: the partition keeps reading its copy until
+/// the bound of the pass's own check.
+#[test]
+fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_the_bound_should_keep_reading_the_copy()
+ {
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+    let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap();
+    let now = 10 * HOUR;
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    let listed = manifest(None, &[(0, 9)]);
+    let held = HeldCopy {
+        version: 2,
+        manifest: listed.clone(),
+    };
+    let checked = Rc::new(Cell::new(None));
+    let mut copy = CopiedPartition::of(&target());
+    copy.held = Some(held.clone());
+    copy.installed = Some(listed.clone());
+    copy.removal_checked_at = Some(now - interval);
+    copy.running = Some(RunningPass {
+        id: 1,
+        _scope: TierScope::new(),
+        checked: Rc::clone(&checked),
+    });
+    let mut pass = Pass {
+        held: Some(held),
+        removal_checked_at: copy.removal_checked_at,
+        now,
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .copy_pass();
+    pass.checked = Rc::clone(&checked);
+    let scope = TierScope::new();
+    let token = scope.token();
+    let mut run = Box::pin(pass.run(&own, Some(unheld(Rc::clone(&peer))), &token));
+
+    assert!(
+        run.as_mut().now_or_never().is_none(),
+        "the copy of the new segment is in flight"
+    );
+    assert!(!copy.forget_lapsed(now - interval + bound));
+    assert_eq!(copy.installed, Some(listed));
+    assert!(
+        copy.forget_lapsed(now + bound),
+        "the check of the pass lapses"
+    );
+    let outcome = block_on(run);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.removal_checked_at, Some(now));
+    assert_eq!(outcome.copied_segments, 1);
 }
 
 #[test]
@@ -1965,6 +2029,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         pending: Vec::new(),
         failing: BTreeMap::new(),
         removal_checked_at: None,
+        checked: Rc::default(),
         now: 10 * HOUR,
         grace: Duration::ZERO,
         segments_per_pass: 1,

@@ -465,6 +465,10 @@ pub struct CopyPass {
     /// When a pass last found no removal marker of the copy that `held`
     /// describes, in microseconds since the Unix epoch.
     pub removal_checked_at: Option<u64>,
+    /// Set to `now` once this pass finds no removal marker, before it ends,
+    /// so copies that outlast [`super::REMOVAL_CHECK_BOUND`] do not stop the
+    /// partition from reading its copy.
+    pub checked: Rc<Cell<Option<u64>>>,
     /// In microseconds since the Unix epoch.
     pub now: u64,
     /// How long an object no listed segment names waits before it is
@@ -678,6 +682,7 @@ impl CopyPass {
         match own.holds_marker(&marker, token).await {
             Ok(false) => {
                 outcome.removal_checked_at = Some(self.now);
+                self.checked.set(Some(self.now));
                 true
             }
             Ok(true) => {
