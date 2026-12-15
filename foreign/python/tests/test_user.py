@@ -18,8 +18,8 @@
 import asyncio
 import urllib.error
 import urllib.request
-from datetime import timedelta
 from collections.abc import Callable
+from datetime import timedelta
 
 import pytest
 
@@ -54,6 +54,30 @@ from .utils import (
     wait_for_ping,
     wait_for_server,
 )
+
+
+def _transport_endpoint(transport: str) -> tuple[str, str, int, str]:
+    """Return (scheme, host, port, query) for a transport name, as conftest does."""
+    scheme, (host, port), query = {
+        "tcp": ("tcp", get_server_config(), ""),
+        "quic": ("quic", get_quic_server_config(), "?reconnection_max_retries=0"),
+        "http": ("http", get_http_server_config(), ""),
+        "websocket": ("ws", get_websocket_server_config(), ""),
+    }[transport]
+    return scheme, host, port, query
+
+
+async def _connect_on_transport(transport: str) -> IggyClient:
+    """Open a new client on the named transport, logged in as root."""
+    scheme, host, port, query = _transport_endpoint(transport)
+    if scheme != "quic":
+        wait_for_server(host, port)
+    client = IggyClient.from_connection_string(
+        f"iggy+{scheme}://iggy:iggy@{host}:{port}{query}"
+    )
+    await client.connect()
+    await wait_for_ping(client)
+    return client
 
 
 def _delete_personal_access_token(api: str, jwt: str, name: str) -> None:
@@ -333,23 +357,34 @@ class TestLoginIdentity:
 
     @pytest.mark.asyncio
     async def test_create_personal_access_token(
-        self, iggy_client: IggyClient, transport_client: IggyClient, unique_name
+        self,
+        iggy_client: IggyClient,
+        transport_client: IggyClient,
+        unique_name,
+        request: pytest.FixtureRequest,
     ):
-        """Test that the returned token logs in as the same user on every transport."""
+        """Test the returned token logs in as the same user on this transport."""
+        transport = request.node.callspec.params["transport_client"]
         name = unique_name(min_bytes=16, max_bytes=30)
-        personal_access_token = None
+        personal_access_token = await transport_client.create_personal_access_token(
+            name, IggyExpiry.NeverExpire()
+        )
         try:
-            personal_access_token = await iggy_client.create_personal_access_token(
-                name, IggyExpiry.NeverExpire()
-            )
-            identity = await transport_client.login_with_personal_access_token(
-                personal_access_token
-            )
-            user = await iggy_client.get_user("iggy")
-            assert user is not None
-            assert identity.user_id == user.id
-            assert identity.access_token is None
-            assert personal_access_token not in repr(identity)
+            client = await _connect_on_transport(transport)
+            try:
+                identity = await client.login_with_personal_access_token(
+                    personal_access_token
+                )
+                user = await iggy_client.get_user("iggy")
+                assert user is not None
+                assert identity.user_id == user.id
+                assert personal_access_token not in repr(identity)
+                if transport == "http":
+                    assert identity.access_token is not None
+                else:
+                    assert identity.access_token is None
+            finally:
+                await client.shutdown()
         finally:
             await iggy_client.delete_personal_access_token(name)
 
@@ -378,10 +413,10 @@ class TestLoginIdentity:
         """Test that every transport refuses a second token with the same name."""
         transport = request.node.callspec.params["transport_client"]
         name = unique_name(min_bytes=16, max_bytes=30)
+        await transport_client.create_personal_access_token(
+            name, IggyExpiry.NeverExpire()
+        )
         try:
-            await transport_client.create_personal_access_token(
-                name, IggyExpiry.NeverExpire()
-            )
             with pytest.raises(IggyError) as clash:
                 await transport_client.create_personal_access_token(
                     name, IggyExpiry.NeverExpire()
@@ -399,22 +434,26 @@ class TestLoginIdentity:
         """Test that a token created with a short finite expiry stops logging in."""
         name = unique_name(min_bytes=16, max_bytes=30)
         personal_access_token = await iggy_client.create_personal_access_token(
-            name, IggyExpiry.ExpireDuration(timedelta(seconds=2))
+            name, IggyExpiry.ExpireDuration(timedelta(seconds=5))
         )
-        host, port = get_server_config()
-        client = IggyClient(f"{host}:{port}")
-        await client.connect()
         try:
-            identity = await client.login_with_personal_access_token(
-                personal_access_token
-            )
-            assert identity.access_token is None
-            await asyncio.sleep(3)
-            with pytest.raises(RuntimeError):
-                await client.login_with_personal_access_token(personal_access_token)
+            client = await _connect_on_transport("tcp")
+            try:
+                identity = await client.login_with_personal_access_token(
+                    personal_access_token
+                )
+                assert identity.access_token is None
+                await asyncio.sleep(6)
+                with pytest.raises(IggyError) as expired:
+                    await client.login_with_personal_access_token(personal_access_token)
+                assert expired.value.code == 53
+            finally:
+                await client.shutdown()
         finally:
-            await client.shutdown()
-            await iggy_client.delete_personal_access_token(name)
+            # The server's expiry cleaner may already have removed the token.
+            names = [t.name for t in await iggy_client.get_personal_access_tokens()]
+            if name in names:
+                await iggy_client.delete_personal_access_token(name)
 
     @pytest.mark.parametrize(
         "token",
