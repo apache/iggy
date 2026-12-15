@@ -317,9 +317,9 @@ where
         {
             return Err(IggyError::TransientNotAccepted);
         }
-        // A payment starts only from an empty pipeline. A consumer committing
-        // on every read would otherwise keep a prepare queued at each pay read
-        // and hold the partition's sessions off until it drained its backlog.
+        // Automatic commits pass the session gate. A consumer committing on
+        // every read would otherwise keep queueing prepares ahead of the
+        // payment, and could fill the request queue it needs a place in.
         if self.owes_session_retirement() {
             return Err(IggyError::TransientNotAccepted);
         }

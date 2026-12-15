@@ -1376,7 +1376,10 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
             .get_by_ns(&namespace)
             .unwrap()
             .observe_retirement_debt(1),
-        RetirementDebtStatus::Unpaid(Some(vec![(STRANDED, STRANDED_SESSION)]))
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice {
+            sessions: vec![(STRANDED, STRANDED_SESSION)],
+            pending: Vec::new(),
+        }))
     );
     metadata.mux_stm.streams().record_retirement_debt(
         &[RetirementDebt {
@@ -1407,7 +1410,7 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
     );
     assert_eq!(
         partition.observe_retirement_debt(DEBT_OP + 1),
-        RetirementDebtStatus::Unpaid(Some(Vec::new())),
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice::default())),
         "the finalized session left the retry slice"
     );
     let tracker = tracker.borrow();
@@ -1415,6 +1418,50 @@ async fn given_a_recorded_debt_when_paying_should_retire_the_finalized_session_a
     assert_eq!(
         tracker.retirement_debts.paid.get(&namespace),
         Some(&(created_revision, DEBT_OP))
+    );
+}
+
+#[test]
+fn given_a_finalized_session_with_a_request_in_flight_when_paying_should_wait_for_its_commit() {
+    const DEBT_OP: u64 = 9;
+    const FINALIZED: u128 = CLIENT + 1;
+    const LIVE: u128 = CLIENT + 2;
+    const LIVE_SESSION: u64 = DEBT_OP + 1;
+    let session_epoch = |client_id: u128| (client_id == LIVE).then_some(LIVE_SESSION);
+    let slice = |pending: Vec<(u128, u64)>| RetirementSlice {
+        sessions: vec![(LIVE, 1), (FINALIZED, 1)],
+        pending,
+    };
+    let retired = |client_id: u128| SessionIdentity {
+        client_id,
+        session: 1,
+        metadata_watermark: DEBT_OP,
+    };
+
+    assert_eq!(
+        retired_identities(
+            slice(vec![(LIVE, LIVE_SESSION), (FINALIZED, 1)]),
+            DEBT_OP,
+            DEBT_OP,
+            session_epoch
+        ),
+        None,
+        "a request of a finalized session commits before the payment can forget it"
+    );
+    assert_eq!(
+        retired_identities(slice(vec![(LIVE, 1)]), DEBT_OP, DEBT_OP, session_epoch),
+        None,
+        "the old session of a client that signed in again is finalized"
+    );
+    assert_eq!(
+        retired_identities(
+            slice(vec![(LIVE, LIVE_SESSION)]),
+            DEBT_OP,
+            DEBT_OP,
+            session_epoch
+        ),
+        Some(vec![retired(FINALIZED), retired(LIVE)]),
+        "a request of a live session does not hold off the payment"
     );
 }
 

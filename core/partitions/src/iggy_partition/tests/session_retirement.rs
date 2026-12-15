@@ -33,7 +33,8 @@ use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
 use server_common::Message;
 
 use crate::{
-    BatchRetirement, PollingConsumer, RetirementDebtStatus, iggy_partition::PendingCheckpoint,
+    BatchRetirement, PollingConsumer, RetirementDebtStatus, RetirementSlice,
+    iggy_partition::PendingCheckpoint,
 };
 
 /// Pins the barrier count of a burst of ended sessions: the sweep sends the
@@ -504,7 +505,10 @@ async fn given_retirement_debt_when_session_requests_arrive_should_refuse_them_u
 
     assert_eq!(
         partition.observe_retirement_debt(DEBT_OP),
-        RetirementDebtStatus::Unpaid(Some(vec![(FINALIZED_CLIENT, 1)]))
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice {
+            sessions: vec![(FINALIZED_CLIENT, 1)],
+            pending: Vec::new(),
+        }))
     );
     // The first request is the committed one's retry, a cached hit.
     for request in [send(FINALIZED_CLIENT, 0), send(NEW_CLIENT, DEBT_OP)] {
@@ -567,6 +571,181 @@ async fn given_retirement_debt_when_session_requests_arrive_should_refuse_them_u
     )
     .unwrap();
     assert_eq!(wire.retirement_paid_through, DEBT_OP);
+}
+
+#[compio::test]
+async fn given_retirement_debt_when_writes_are_in_flight_should_pay_behind_them() {
+    const DEBT_OP: u64 = 40;
+    const FINALIZED_CLIENT: u128 = 1;
+    const LIVE_CLIENT: u128 = 2;
+    let (mut partition, _replies) = recording_partition_at(0, 3);
+    let namespace = partition.namespace();
+    partition
+        .on_request(session_send(namespace, FINALIZED_CLIENT, 1), None)
+        .await;
+    partition.consensus.advance_commit_max(1);
+    partition.commit_journal(&repair_config()).await;
+    partition
+        .on_request(session_send(namespace, LIVE_CLIENT, 1), None)
+        .await;
+    let poll = poll_read_result(&partition, PollingConsumer::Consumer(7, 0), true, Some(0));
+    let replication = partition.complete_poll(poll).unwrap().replication.unwrap();
+    partition.replicate_poll_completion(replication).await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 3);
+
+    assert_eq!(
+        partition.observe_retirement_debt(DEBT_OP),
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice {
+            sessions: vec![(FINALIZED_CLIENT, 1)],
+            pending: vec![(LIVE_CLIENT, 1)],
+        })),
+        "the automatic commit has no session to wait for"
+    );
+    let (sender, receiver) = consensus::oneshot_channel();
+    partition
+        .on_request(session_send(namespace, LIVE_CLIENT, 1), Some(sender))
+        .await;
+    assert_eq!(
+        receiver.await.unwrap().header().status,
+        IggyError::TransientNotAccepted.as_code(),
+        "the gate still refuses a live session"
+    );
+    partition
+        .on_request(
+            retirement_payment(namespace, &[(FINALIZED_CLIENT, 1)], DEBT_OP),
+            None,
+        )
+        .await;
+    assert_eq!(
+        partition.consensus.sequencer().current_sequence(),
+        4,
+        "the payment is admitted behind the writes in flight"
+    );
+    assert_eq!(
+        partition.observe_retirement_debt(DEBT_OP),
+        RetirementDebtStatus::Unpaid(None),
+        "a payment in flight is not offered again"
+    );
+
+    partition.consensus.advance_commit_max(4);
+    partition.commit_journal(&repair_config()).await;
+    assert!(partition.fatal.is_none(), "{:?}", partition.fatal);
+    assert_eq!(
+        partition.observe_retirement_debt(DEBT_OP),
+        RetirementDebtStatus::Paid
+    );
+    assert!(!partition.dedup.contains(FINALIZED_CLIENT));
+    assert!(
+        partition.dedup.contains(LIVE_CLIENT),
+        "the live write committed ahead of the payment keeps its receipt"
+    );
+}
+
+/// The slot of a client's old session fences its new session, so a request of
+/// the new session is never in flight beside a payment that retires the old one.
+#[compio::test]
+async fn given_a_client_that_signed_in_again_when_its_old_session_owes_retirement_should_write_after_the_payment()
+ {
+    const DEBT_OP: u64 = 40;
+    const CLIENT: u128 = 1;
+    const OLD_SESSION: u64 = 1;
+    const NEW_SESSION: u64 = 2;
+    let (mut partition, _replies) = recording_partition_at(0, 3);
+    let namespace = partition.namespace();
+    partition
+        .on_request(session_send(namespace, CLIENT, OLD_SESSION), None)
+        .await;
+    partition.consensus.advance_commit_max(1);
+    partition.commit_journal(&repair_config()).await;
+    let (sender, receiver) = consensus::oneshot_channel();
+    partition
+        .on_request(session_send(namespace, CLIENT, NEW_SESSION), Some(sender))
+        .await;
+    assert_eq!(
+        receiver.await.unwrap().header().status,
+        IggyError::Unauthenticated.as_code(),
+        "the old session's slot fences the new session"
+    );
+
+    assert_eq!(
+        partition.observe_retirement_debt(DEBT_OP),
+        RetirementDebtStatus::Unpaid(Some(RetirementSlice {
+            sessions: vec![(CLIENT, OLD_SESSION)],
+            pending: Vec::new(),
+        }))
+    );
+    partition
+        .on_request(
+            retirement_payment(namespace, &[(CLIENT, OLD_SESSION)], DEBT_OP),
+            None,
+        )
+        .await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 2);
+    partition.consensus.advance_commit_max(2);
+    partition.commit_journal(&repair_config()).await;
+    assert!(partition.fatal.is_none(), "{:?}", partition.fatal);
+    assert_eq!(
+        partition.observe_retirement_debt(DEBT_OP),
+        RetirementDebtStatus::Paid
+    );
+
+    partition
+        .on_request(
+            session_send(namespace, CLIENT, NEW_SESSION).transmute_header(
+                |header, next: &mut RoutedRequestHeader| {
+                    *next = header;
+                    next.metadata_watermark = DEBT_OP;
+                },
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        partition.consensus.sequencer().current_sequence(),
+        3,
+        "the payment freed the slot for the new session"
+    );
+}
+
+/// A one-message write of `client_id` under `session`.
+fn session_send(
+    namespace: IggyNamespace,
+    client_id: u128,
+    session: u64,
+) -> Message<RoutedRequestHeader> {
+    let mut send = checksumless_send_request(namespace, 1).transmute_header(
+        |header, next: &mut RoutedRequestHeader| {
+            *next = header;
+            next.client = client_id;
+            next.session = session;
+        },
+    );
+    send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(namespace, 0));
+    send
+}
+
+/// The payment of `debt_op` that retires `sessions`, as `(client_id, session)`.
+fn retirement_payment(
+    namespace: IggyNamespace,
+    sessions: &[(u128, u64)],
+    debt_op: u64,
+) -> Message<RoutedRequestHeader> {
+    retirement_request(
+        namespace,
+        &RetireSessionsRequest {
+            identities: sessions
+                .iter()
+                .map(|&(client_id, session)| SessionIdentity {
+                    client_id,
+                    session,
+                    metadata_watermark: debt_op,
+                })
+                .collect(),
+            paid_through: debt_op,
+            retired_through: 0,
+        },
+    )
 }
 
 #[test]
@@ -970,8 +1149,8 @@ async fn given_retirement_racing_offset_cleanup_when_replayed_from_older_checkpo
     assert_eq!(recovered.owner_retirement, Some(catalog));
 }
 
-/// A retirement debt is paid only from an empty pipeline, so an automatic
-/// commit waits for the payment like a session request does.
+/// Automatic commits pass the session gate, so a poll that would add one waits
+/// for the payment instead of queueing prepares ahead of it.
 #[test]
 fn given_retirement_debt_when_auto_commit_poll_completes_should_reject_without_progress() {
     const DEBT_OP: u64 = 40;

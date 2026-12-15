@@ -18,7 +18,7 @@
 use super::{
     BatchRetirement, CatchUp, IggyPartition, InstalledConsumerGroupOwner,
     InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure,
-    RetirementDebtStatus, checkpoint_policy::CheckpointPolicy,
+    RetirementDebtStatus, RetirementSlice, checkpoint_policy::CheckpointPolicy,
 };
 
 use crate::consumer_offset_capacity::{
@@ -318,9 +318,12 @@ where
         }
     }
 
-    /// Arms the session gate for `debt_op`. Only a normal primary with an
-    /// empty pipeline lists its retry slice: the gate then keeps every session
-    /// request out until the payment built from that list commits.
+    /// Arms the session gate for `debt_op`. Only a normal primary whose
+    /// pipeline holds every op above its commit point lists its retry slice
+    /// and the sessions of that pipeline. The gate keeps new session requests
+    /// out, so a payment built from those lists commits behind the requests
+    /// admitted before it, and automatic commits, which pass the gate, cannot
+    /// hold it off by never letting the pipeline drain.
     #[must_use]
     pub fn observe_retirement_debt(&self, debt_op: u64) -> RetirementDebtStatus {
         self.retirement_debt
@@ -329,18 +332,30 @@ where
             return RetirementDebtStatus::Paid;
         }
         let consensus = &self.consensus;
+        // An op above `commit_min` that left the pipeline before it applied
+        // would write a receipt neither list shows.
+        let unapplied_in_pipeline = consensus.pipeline_head_header().map_or_else(
+            || consensus.commit_min() == consensus.commit_max(),
+            |head| head.op == consensus.commit_min() + 1,
+        );
+        // A payment that outlived the wait of the sweep that sent it is still
+        // in flight, and a second one would only lengthen the pipeline.
         let can_pay = self.fatal.is_none()
             && !self.requires_state_transfer()
             && consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && consensus.commit_min() == consensus.commit_max()
-            && consensus.pipeline_is_empty();
+            && unapplied_in_pipeline
+            && !self.pipeline_holds_retirement(|retirement| retirement.paid_through >= debt_op);
         RetirementDebtStatus::Unpaid(can_pay.then(|| {
-            self.dedup
-                .active_sessions()
-                .map(|(client_id, _, session)| (client_id, session))
-                .collect()
+            RetirementSlice {
+                sessions: self
+                    .dedup
+                    .active_sessions()
+                    .map(|(client_id, _, session)| (client_id, session))
+                    .collect(),
+                pending: self.pipeline_sessions(),
+            }
         }))
     }
 
@@ -350,42 +365,68 @@ where
         self.retirement_debt.get() > self.retirement_paid_through
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "`prepare_head` and `prepare_tail` of `LocalPipeline` are the front and the back \
-                  of the same `prepare_queue`, so a queue with a head has a tail"
-    )]
     pub(super) fn pending_session_retirement(&self, client_id: u128, session: u64) -> bool {
-        let matches_identity = |body: &[u8]| {
-            RetireSessionsRequest::decode_from(body).is_ok_and(|request| {
-                request
-                    .identities
-                    .iter()
-                    .any(|identity| identity.client_id == client_id && identity.session == session)
-            })
+        self.pipeline_holds_retirement(|retirement| {
+            retirement
+                .identities
+                .iter()
+                .any(|identity| identity.client_id == client_id && identity.session == session)
+        })
+    }
+
+    /// Whether a session retirement in the pipeline `matches`. A prepare whose
+    /// body the journal does not hold counts as a match.
+    fn pipeline_holds_retirement(&self, matches: impl Fn(&RetireSessionsRequest) -> bool) -> bool {
+        let body_matches = |body: &[u8]| {
+            RetireSessionsRequest::decode_from(body).is_ok_and(|retirement| matches(&retirement))
         };
         self.consensus.with_pipeline(|pipeline| {
             pipeline.pending_requests().any(|entry| {
                 entry.message.header().operation == Operation::RetireSession
-                    && matches_identity(entry.message.body())
-            }) || pipeline.prepare_head().is_some_and(|head| {
-                let tail = pipeline.prepare_tail().expect("pipeline head implies tail");
-                (head.header.op..=tail.header.op).any(|op| {
-                    pipeline.message_by_op(op).is_some_and(|entry| {
-                        entry.header.operation == Operation::RetireSession
-                            && self
-                                .log
-                                .journal()
-                                .inner
-                                .repair_entry(op)
-                                .is_none_or(|prepare| {
-                                    matches_identity(
-                                        &prepare.as_slice()[iggy_binary_protocol::HEADER_SIZE..],
-                                    )
-                                })
+                    && body_matches(entry.message.body())
+            }) || pipeline
+                .prepare_head()
+                .zip(pipeline.prepare_tail())
+                .is_some_and(|(head, tail)| {
+                    (head.header.op..=tail.header.op).any(|op| {
+                        pipeline.message_by_op(op).is_some_and(|entry| {
+                            entry.header.operation == Operation::RetireSession
+                                && self
+                                    .log
+                                    .journal()
+                                    .inner
+                                    .repair_entry(op)
+                                    .is_none_or(|prepare| {
+                                        body_matches(
+                                            &prepare.as_slice()
+                                                [iggy_binary_protocol::HEADER_SIZE..],
+                                        )
+                                    })
+                        })
                     })
                 })
-            })
+        })
+    }
+
+    /// `(client_id, session)` of every request in the pipeline, prepares
+    /// first, the automatic commit client's left out.
+    fn pipeline_sessions(&self) -> Vec<(u128, u64)> {
+        self.consensus.with_pipeline(|pipeline| {
+            let prepares = pipeline
+                .prepare_head()
+                .zip(pipeline.prepare_tail())
+                .map(|(head, tail)| head.header.op..=tail.header.op);
+            prepares
+                .into_iter()
+                .flatten()
+                .filter_map(|op| pipeline.message_by_op(op))
+                .map(|entry| (entry.header.client, entry.header.session))
+                .chain(pipeline.pending_requests().map(|entry| {
+                    let header = entry.message.header();
+                    (header.client, header.session)
+                }))
+                .filter(|&(client_id, _)| !is_auto_commit_client(client_id))
+                .collect()
         })
     }
 

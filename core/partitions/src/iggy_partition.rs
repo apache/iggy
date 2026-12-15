@@ -1678,8 +1678,19 @@ pub enum BatchRetirement {
 pub enum RetirementDebtStatus {
     /// A committed payment covers the debt.
     Paid,
-    /// The retry slice as `(client_id, session)` when this replica can pay now.
-    Unpaid(Option<Vec<(u128, u64)>>),
+    /// The sessions a payment must consider, when this replica can pay now.
+    Unpaid(Option<RetirementSlice>),
+}
+
+/// The sessions a retirement debt payment considers, as `(client_id, session)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetirementSlice {
+    /// The sessions of the retry slice.
+    pub sessions: Vec<(u128, u64)>,
+    /// The sessions of the requests in this primary's pipeline, which commit
+    /// ahead of a payment admitted now. The automatic commit client is left
+    /// out, as it has no session to retire.
+    pub pending: Vec<(u128, u64)>,
 }
 
 /// What a replica deletes from the object store while it is the primary of
