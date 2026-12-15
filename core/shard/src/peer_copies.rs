@@ -997,12 +997,9 @@ where
             outcome.server_side_objects,
             outcome.server_side_bytes,
         );
-        if let Some(fallback) = outcome.fallback {
-            self.metrics.record_peer_copy_fallbacks(
-                origin,
-                fallback.label(),
-                outcome.streamed_objects,
-            );
+        for (fallback, objects) in &outcome.streamed {
+            self.metrics
+                .record_peer_copy_fallbacks(origin, fallback.label(), *objects);
         }
         let Some(refused) = outcome.refused else {
             return;

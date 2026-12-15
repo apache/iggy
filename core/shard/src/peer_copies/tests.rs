@@ -147,7 +147,9 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// This cluster's store, which records its puts, copies and deletes and
 /// refuses the puts of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
-/// when that is set, and reports the CRC32C that `copy_crc32c` says. With
+/// when that is set, and the copy to `denied_copy` as a store that refuses
+/// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
+/// says. With
 /// `copy_yields` set, each such copy lets other tasks run before it starts,
 /// and the copy to `slow_copy` lets them run several times.
 #[derive(Default)]
@@ -158,6 +160,7 @@ struct Bucket {
     deletes: RefCell<Vec<String>>,
     copies_from: RefCell<Option<Rc<MemoryStore>>>,
     copy_error: Cell<Option<fn() -> ObjectStoreError>>,
+    denied_copy: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
@@ -364,6 +367,9 @@ impl Bucket {
         self.copies.borrow_mut().push(to.to_owned());
         if let Some(error) = self.copy_error.get() {
             return Err(error());
+        }
+        if self.denied_copy.borrow().as_deref() == Some(to) {
+            return Err(ObjectStoreError::Auth("403 AccessDenied".to_owned()));
         }
         let Some(peer) = self.copies_from.borrow().clone() else {
             return Err(iggy_object_store::copies_unsupported());
@@ -1050,7 +1056,10 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         Some(CopyFallback::Unsupported),
         "a memory store copies nothing inside itself"
     );
-    assert_eq!(outcome.streamed_objects, 2);
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Unsupported, 2)])
+    );
     let stored = block_on(own.get(&copy_root().manifest_version_key(&PREFIX, 2), &token))
         .unwrap()
         .unwrap();
@@ -1221,8 +1230,8 @@ fn given_a_store_that_copies_inside_itself_when_copying_should_stream_nothing_th
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.copied_segments, 2);
     assert_eq!(outcome.server_side_objects, 4);
-    assert_eq!(outcome.streamed_objects, 0);
-    assert_eq!((outcome.refused, outcome.fallback), (None, None));
+    assert_eq!(outcome.streamed, BTreeMap::new());
+    assert_eq!(outcome.refused, None);
     assert!(
         objects(own.puts.borrow().iter()).is_empty(),
         "only the manifests pass through the node: {:?}",
@@ -1277,6 +1286,34 @@ fn given_several_missing_segments_when_copying_inside_the_store_should_copy_them
     assert_eq!(own.copies_in_flight.get(), 0);
     assert_eq!(outcome.copied_segments, 3);
     assert_eq!(outcome.server_side_objects, 6);
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
+/// Both logs are copied inside the store at once: the first is refused
+/// for the credentials, and the second reports no CRC32C before that
+/// refusal holds.
+#[test]
+fn given_copies_at_once_that_stream_for_different_reasons_when_counting_should_count_each_reason()
+{
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    own.copy_crc32c.set(Reported::Nothing);
+    *own.denied_copy.borrow_mut() = Some(key(&copy_root(), 0, 9, SegmentObject::Log));
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(wanted.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Denied, 1), (CopyFallback::NoChecksum, 1)])
+    );
     assert_eq!(own.manifest(), Some(wanted));
 }
 
@@ -1352,9 +1389,8 @@ fn given_a_store_that_refuses_a_copy_inside_it_when_copying_should_stream_every_
 
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.refused, Some(fallback));
-        assert_eq!(outcome.fallback, Some(fallback));
         assert_eq!(own.copies.borrow().len(), 1, "asked once");
-        assert_eq!(outcome.streamed_objects, 4);
+        assert_eq!(outcome.streamed, BTreeMap::from([(fallback, 4)]));
         assert_eq!(outcome.server_side_objects, 0);
         assert_eq!(own.manifest(), Some(wanted));
         assert_eq!(own.holds(0, 9, SegmentObject::Log), Some(log_bytes(0, 9)));
@@ -1373,7 +1409,7 @@ fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the
 
     assert!(failed.error.is_some());
     assert_eq!(failed.refused, None, "a retry may succeed");
-    assert_eq!(failed.streamed_objects, 0);
+    assert_eq!(failed.streamed, BTreeMap::new());
     assert_eq!(failed.failed, [(0, 9)]);
     let pending: Vec<&str> = failed
         .pending
@@ -1441,8 +1477,8 @@ fn given_a_copy_inside_the_store_without_a_crc32c_when_copying_should_stream_the
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.refused, Some(CopyFallback::NoChecksum));
     assert_eq!(
-        (outcome.server_side_objects, outcome.streamed_objects),
-        (1, 1),
+        (outcome.server_side_objects, outcome.streamed),
+        (1, BTreeMap::from([(CopyFallback::NoChecksum, 1)])),
         "the index needs no CRC32C, the log is streamed and checked"
     );
     assert_eq!(
@@ -1462,8 +1498,10 @@ fn given_a_store_that_copies_nothing_inside_itself_when_copying_should_stream_wi
     assert_eq!(outcome.error, None);
     assert!(own.copies.borrow().is_empty());
     assert_eq!(outcome.refused, None);
-    assert_eq!(outcome.fallback, Some(CopyFallback::Unsupported));
-    assert_eq!(outcome.streamed_objects, 2);
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Unsupported, 2)])
+    );
 }
 
 #[test]
@@ -1539,8 +1577,10 @@ fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the
         second_own.copies.borrow().is_empty(),
         "one request for both passes"
     );
-    assert_eq!(second.fallback, Some(CopyFallback::Denied));
-    assert_eq!(second.streamed_objects, 2);
+    assert_eq!(
+        second.streamed,
+        BTreeMap::from([(CopyFallback::Denied, 2)])
+    );
 }
 
 /// While one copy probes the store, the copies of other passes wait for
@@ -1673,8 +1713,10 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         "waited for the log of the probe: {:?}",
         second_own.copies.borrow()
     );
-    assert_eq!(second.fallback, Some(CopyFallback::NoChecksum));
-    assert_eq!(second.streamed_objects, 2);
+    assert_eq!(
+        second.streamed,
+        BTreeMap::from([(CopyFallback::NoChecksum, 2)])
+    );
     assert_eq!(second.error, None);
 }
 
@@ -1712,7 +1754,7 @@ fn given_a_peer_the_node_stops_serving_during_a_pass_when_copying_inside_the_sto
         "the log of the first segment and the second segment send nothing"
     );
     assert_eq!(outcome.refused, None, "not a refusal of the store");
-    assert_eq!(outcome.streamed_objects, 0);
+    assert_eq!(outcome.streamed, BTreeMap::new());
     assert_eq!(outcome.failed, [(0, 9), (10, 19)]);
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
 }
@@ -1758,7 +1800,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         "{outcome:?}"
     );
     assert_eq!(outcome.refused, None);
-    assert_eq!(outcome.streamed_objects, 0);
+    assert_eq!(outcome.streamed, BTreeMap::new());
     assert_eq!(outcome.failed, [(0, 9)]);
 }
 
@@ -1771,12 +1813,15 @@ fn given_a_streamed_put_that_fails_when_counting_the_fallbacks_should_count_only
     let outcome = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
 
     assert!(outcome.error.is_some());
-    assert_eq!(outcome.streamed_objects, 1, "the index alone was stored");
-    assert_eq!(outcome.fallback, Some(CopyFallback::Unsupported));
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Unsupported, 1)]),
+        "the index alone was stored"
+    );
 
     *own.refuse.borrow_mut() = Some(".index");
     let none = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
-    assert_eq!((none.streamed_objects, none.fallback), (0, None));
+    assert_eq!(none.streamed, BTreeMap::new());
 }
 
 #[test]

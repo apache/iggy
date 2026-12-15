@@ -170,7 +170,7 @@ pub type PeerAdmits = Rc<dyn Fn() -> Result<(), ObjectStoreError>>;
 
 /// Why a pass streams an object through this node rather than copy it
 /// inside the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CopyFallback {
     /// The two stores cannot copy between them: another provider, an
     /// endpoint that this cluster's does not reach, an object too large for
@@ -473,9 +473,8 @@ pub struct CopyPassOutcome {
     /// The objects that the store copied inside itself, and their bytes.
     pub server_side_objects: usize,
     pub server_side_bytes: u64,
-    /// The objects streamed through this node, and why.
-    pub streamed_objects: usize,
-    pub fallback: Option<CopyFallback>,
+    /// The objects streamed through this node, by why they were.
+    pub streamed: BTreeMap<CopyFallback, usize>,
     /// A refusal of a copy inside the store that this pass met first, and
     /// that holds for the passes of the peer from then on.
     pub refused: Option<CopyFallback>,
@@ -489,8 +488,9 @@ impl CopyPassOutcome {
         self.copied_bytes += copied.bytes;
         self.server_side_objects += copied.server_side_objects;
         self.server_side_bytes += copied.server_side_bytes;
-        self.streamed_objects += copied.streamed_objects;
-        self.fallback = copied.fallback.or(self.fallback);
+        for fallback in &copied.streamed {
+            *self.streamed.entry(*fallback).or_default() += 1;
+        }
         self.refused = self.refused.or(copied.refused);
     }
 
@@ -1052,8 +1052,7 @@ impl CopyPass {
         own.put(object.to, body, object.crc32c, token)
             .await
             .map_err(|error| format!("copying {} failed: {error}", object.from))?;
-        copied.streamed_objects += 1;
-        copied.fallback = Some(fallback);
+        copied.streamed.push(fallback);
         Ok(())
     }
 
@@ -1345,8 +1344,8 @@ struct CopiedSegment {
     bytes: u64,
     server_side_objects: usize,
     server_side_bytes: u64,
-    streamed_objects: usize,
-    fallback: Option<CopyFallback>,
+    /// Why each object it streamed was.
+    streamed: Vec<CopyFallback>,
     refused: Option<CopyFallback>,
     /// A copy of one of its objects was sent, so both of its keys may hold
     /// an object.
