@@ -19,15 +19,17 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-revision_8=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.3^{commit}')
-revision_10=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^')
-revision_12=$(git -C "$repo" rev-parse --verify 'v0.2.1-edge.4^{commit}')
-revision_13=$(git -C "$repo" rev-parse --verify ':/^feat[(]partitions[)]: stop a deposed primary from overwriting a manifest')
-revision_14=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]!: activate release levels after a coordinated restart')
-revision_15=$(git -C "$repo" rev-parse --verify ':/^feat[(]cluster[)]: support DNS names for replica traffic')
+
+# Pin server builds independently of SDK release tags and commit subject matches.
+revision_8=7a873b5f02129595b59425d7dbe366305b6f2cf2   # PR 5116
+revision_10=85a0c6cdc4158c7f223081757bf1eb69ec19d779  # PR 4404
+revision_12=0d9cce8920d2925d745ffe59d8aee3f0987db7b7  # PR 5181
+revision_13=e2c6cb2a1c7e64f6db5988f3a68459b56e17ada5  # PR 5296
+revision_14=d0a4133384f64ec927153c770a03d2d0b5e9566e  # PR 5301
+revision_15=9832a45bddd3c33a05fe774729686fe7b149134a  # PR 5330
+
 cache_key="$(
   {
-    printf '%s\n' "$revision_8" "$revision_10" "$revision_12" "$revision_13" "$revision_14" "$revision_15"
     rustc -vV
     cat "${BASH_SOURCE[0]}"
   } | sha256sum | cut -d' ' -f1

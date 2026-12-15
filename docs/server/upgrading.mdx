@@ -50,9 +50,11 @@ The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage mar
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
-Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation. Server 0.10.1-edge.3 uses revision 8, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5, 6 or 7 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
+Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation.
 
-Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
+You can reuse data directories from revision 4 onward if the new build can read their snapshots and storage markers. The supported markers are `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` and `IGGY-METADATA-SEGMENTS-1`. Older markers require fresh storage. Stop all replicas before the upgrade and restart them together.
+
+Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Revision 8 replicates the admission of nodes joining a running cluster. Revisions 8 and 9 write metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
 
 Revision 9 lets a geo topic add partitions.
 
@@ -62,7 +64,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 uses revision 12. It binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
 
@@ -71,6 +73,10 @@ A later build of server 0.10.1-edge.4 uses revision 13, which adds the `geo_link
 Later revision 13 builds write each partition manifest in the bucket with the cluster and view of the primary that stored it, under the magic `IGGYMAN2`. Older builds, including revision 12 and 0.10.1-edge.2, read only `IGGYMAN1` manifests. They take a manifest they cannot decode as a failed read: they log it at debug level, count it in `geo_peer_manifest_failures_total` with `request="get"`, and read it again at the next listing, without end. Their shadow partitions keep serving what they committed and take no new segment, so `geo_shadow_partitions_behind` and `geo_shadow_manifest_lag_seconds` grow. A later build still reads `IGGYMAN1` manifests. So with geo topics, upgrade the clusters that hold shadows of a peer before that peer, and the origins last. Once a cluster runs the new build, every manifest its primaries store is `IGGYMAN2`. When two clusters each hold origins that the other shadows, no order avoids a pause: the shadows on the cluster that is still on the old build stop advancing until it is upgraded too, then catch up at the next listing. An origin recovery that an older build runs from a bucket with `IGGYMAN2` manifests fails because the manifests do not decode.
 
 An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
+
+Builds with the [shared memory link](/docs/server/shared-memory-link) add the client transport `IPC`, which the binary protocol sends as the transport code `5`. The link is on by default, and a connection moves to it only when its client asks for the link. The client details show each connection on the link with that transport. An SDK that does not know the transport cannot show it, and such a .NET SDK fails with a `JsonException` on the HTTP client list. Before a client asks for the link, upgrade the SDKs that read client details. See [Client details](/docs/server/shared-memory-link#client-details). An [external authentication](/docs/server/external-authentication) service gets the transport `ipc` for a login on a connection that is on the link. If the service allows only a list of transports, add `ipc` to that list.
+
+With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its OS user cannot use them, the server does not start. For example, another user on the host created `/tmp/iceoryx2` first. To keep the link off, set `ipc.enabled = false` or `IGGY_IPC_ENABLED=false`. See [Requirements](/docs/server/shared-memory-link#requirements).
 
 ## Release compatibility
 
@@ -112,11 +118,11 @@ A marked copy can answer a view change that then aborts, and finish its transfer
 
 Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged `created.revision` in the partition directory, stop the node, copy that initialization record over it and restart the node. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. For a damaged `history.pending` in that directory, move it aside and rebuild the partition as for a damaged superblock. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
 
-Nothing in this release removes a voter. If one never returns, replace it in place before any other voter restarts: start a new machine with the same node ID and replica address, an empty data directory, root credentials and the cluster secret. Its empty disk counts as lost storage, so it rejoins like a node started with `--fresh`: the other voters answer it, and it refills by transfer.
+If a static voter loses its disk, stop replacements and preserve all remaining copies. Recover the verified original disk or restore a consistent backup. An empty disk can receive transferred data while the metadata binding still names the previous disk. Check [storage identity](/docs/server/storage-engine#storage-identity-and-revision) and run stopped preflight before restarting.
 
 If a second voter already restarted and waits for the lost one, restart the waiting voter with `--lost-voter <NODE_ID>`. Every other live voter retires that node only while its own replica link to it is down and the voters left still form a view-change quorum, and records it in `retired.nodes` in the data directory before it answers. Once all of them did, the waiting voter rejoins without it. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter).
 
-Retiring a voter gives up history. In a three-voter group the lost voter and the restarted voter may have been the only two to acknowledge an operation, and if the restarted disk rolled back, that operation is gone. Every voter then refuses the retired node until it restarts with an empty data directory, so its old disk can never bring back a history that conflicts with what the group committed since. Its log says that it was retired and asks for its data directory to be emptied.
+Retiring a voter gives up history. In a three-voter group the lost voter and the restarted voter may have been the only two to acknowledge an operation, and if the restarted disk rolled back, that operation is gone. Keep a retired node offline and preserve its disk separately. Its startup log may ask for an empty directory, but deleting the data cannot authorize a replacement disk for that slot.
 
 In a group of five or seven, never restart or replace a second voter while another one is down, and a crash counts as a restart. With five voters and one down, a restarted voter waits for the absent one, the three that remain are exactly the quorum, and losing one more stops writes until the absent voter returns. With seven voters and one down, a restarting voter leaves five, exactly the view-change quorum, so the next primary failure stops the group.
 
@@ -155,6 +161,14 @@ Revision 16 checks the disk bound at admission when a promoted node releases a s
 Finish membership changes, pause clients and stop all voters and learners together. Back up every data directory and any object-store roots at the same recovery point. Restart every replica with the same revision 16 build and its original disk. Check membership and test reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-16).
 
 To roll back, stop the entire cluster and restore the coordinated backup. This discards writes after the backup.
+
+## Upgrade from replica wire revision 16 to 17
+
+When a client creates a topic, revision 17 records the initial segment count in the replicated request. Shadow adoption and restoration omit the count and keep their previous frame sizes. The storage marker and snapshot formats are unchanged, so revision 16 can open the directory but cannot replay a new `CreateTopic` entry.
+
+Revisions 16 and 17 refuse each other's replica links. Finish membership changes, pause clients and stop all voters and learners. Back up the complete data directory of each replica and all object-store roots together. Tiered segments can exist only in the object store. Restart all replicas with the same revision 17 build and verify reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17).
+
+To roll back, stop all replicas and restore those copies together before you start revision 16. You lose writes after the backup.
 
 ## Check the cutover
 

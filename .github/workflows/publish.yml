@@ -39,7 +39,7 @@ on:
         type: string
         required: true
       publish_crates:
-        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common)"
+        description: "Rust crates to publish (comma-separated: rust-sdk, rust-cli, rust-binary-protocol, rust-common, rust-ipc)"
         type: string
         required: false
         default: ""
@@ -247,7 +247,7 @@ jobs:
 
             // Parse Rust crates
             ('${{ inputs.publish_crates }}').split(',').map(s => s.trim()).filter(Boolean).forEach(crate => {
-              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common'].includes(crate)) wants.push(crate);
+              if (['rust-sdk','rust-cli','rust-binary-protocol','rust-common','rust-ipc'].includes(crate)) wants.push(crate);
               else core.warning(`Unknown crate: ${crate}`);
             });
 
@@ -257,6 +257,12 @@ jobs:
               // this image. This workflow no longer selects the glibc build that the image needs.
               if (img === 'rust-connectors') {
                 throw new Error('rust-connectors moved to apache/iggy-connectors. Publish the image from that repository.');
+              }
+              // The latest server and web UI Dockerfiles build the Dioxus UI. A commit that still
+              // holds web/ embeds the Svelte build, which only its own Dockerfiles produce.
+              if (['rust-server', 'web-ui'].includes(img) && '${{ inputs.use_latest_ci }}' === 'true' &&
+                  require('node:fs').existsSync('web/package.json')) {
+                throw new Error(`${img}: this commit still has the Svelte web UI. Publish it with use_latest_ci off.`);
               }
               if (cfg[img]?.registry === 'dockerhub') wants.push(img);
               else core.warning(`Unknown Docker image: ${img}`);

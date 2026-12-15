@@ -53,6 +53,9 @@ pub const GET_ME_CODE: u32 = 20;
 pub const GET_CLIENT_CODE: u32 = 21;
 /// All clients. Empty body.
 pub const GET_CLIENTS_CODE: u32 = 22;
+/// Empty request. The UTF-8 reply is `<server key>:<connection id in hex>`,
+/// or empty when the shared memory link is off.
+pub const GET_IPC_KEY_CODE: u32 = 23;
 
 // -- Users --
 /// One user, by numeric id or by name.
@@ -218,6 +221,7 @@ mod tests {
         GET_ME_CODE,
         GET_CLIENT_CODE,
         GET_CLIENTS_CODE,
+        GET_IPC_KEY_CODE,
         GET_USER_CODE,
         GET_USERS_CODE,
         CREATE_USER_CODE,

@@ -18,8 +18,7 @@
 
 set -Eeuo pipefail
 
-# Builds the Dioxus web UI into core/web_ui/dist. iggy-server does not embed
-# this bundle yet, the switch-over from the Svelte app will make it do so.
+# Builds the Dioxus web UI into core/web_ui/dist, where iggy-server embeds it.
 # Needs dx on PATH, see scripts/ci/install-dx.sh.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,3 +50,9 @@ rm -rf "${TARGET_DIR}/dx/iggy-web-ui" "${CRATE_DIR}/dist"
 
 rustup target add wasm32-unknown-unknown
 dx bundle --platform web --release --out-dir dist
+
+# The server and the nginx image send these to browsers that accept gzip.
+for compressed in dist/public/assets/*.br; do
+    asset="${compressed%.br}"
+    gzip -9 -n -c "${asset}" > "${asset}.gz"
+done

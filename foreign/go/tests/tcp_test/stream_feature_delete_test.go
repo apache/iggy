@@ -36,7 +36,7 @@ var _ = ginkgo.Describe("DELETE STREAM:", func() {
 			err := client.DeleteStream(context.Background(), streamIdentifier)
 
 			itShouldNotReturnError(err)
-			itShouldSuccessfullyDeleteStream(streamId, client)
+			itShouldNotFindStream(streamIdentifier, client)
 		})
 
 		ginkgo.Context("and tries to delete non-existing stream", func() {

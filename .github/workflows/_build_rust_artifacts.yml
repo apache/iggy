@@ -103,13 +103,25 @@ jobs:
       - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
 
+      # With use_latest_ci, this file can run on a commit from before the
+      # switch-over. Such a commit can hold both UIs, but its server embeds
+      # the Svelte build, so web/ decides which UI to build.
+      - name: Build Web UI
+        if: hashFiles('web/package.json') == ''
+        env:
+          # Makes dx take the tools install-dx.sh pinned from PATH.
+          NO_DOWNLOADS: "1"
+        run: ./scripts/ci/install-dx.sh && ./scripts/build-web-ui.sh
+
       - name: Setup Node.js
+        if: hashFiles('web/package.json') != ''
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Build Web UI static files
+      - name: Build Svelte Web UI static files
+        if: hashFiles('web/package.json') != ''
         run: npm --prefix web ci && npm --prefix web run build:static
 
       - name: Build binaries

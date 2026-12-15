@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"runtime"
+	"runtime/debug"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -461,6 +463,122 @@ func TestExchange_SessionEvictionLeavesASentWriteUncertainUntilTheResetDropsIt(t
 			})
 		}
 	}
+}
+
+// overwriteRequestBuffers writes over the buffers that the request pool hands
+// out next, as the requests after a call do.
+func overwriteRequestBuffers() {
+	taken := make([]*[]byte, 8)
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		buffer := (*taken[index])[:cap(*taken[index])]
+		for offset := range buffer {
+			buffer[offset] = 0xFF
+		}
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+}
+
+// A retained send owns its frame and its route query. The request buffer of
+// the call goes back to its pool, and the replay must not read it.
+func TestSendMessages_RetainedReplayOutlivesItsRequestBuffer(t *testing.T) {
+	client, serverConn := newOfflinePipeClient(t)
+	var resolving atomic.Bool
+	server := servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		switch {
+		case read.operation() != vsr.OperationSendMessages:
+			return nil
+		case resolving.Load():
+			return committedReply(read, 0)
+		default:
+			// 57 leaves the send uncertain, until its caller stops waiting.
+			return statusReplyFrame(read.operation(), uint32(ierror.TransientNotCommittedCode), nil)
+		}
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err = client.SendMessages(ctx, stream, topic, iggcon.PartitionId(0), []iggcon.IggyMessage{message})
+
+	var uncertain ierror.OperationUncertain
+	require.ErrorAs(t, err, &uncertain)
+	overwriteRequestBuffers()
+	client.operations.mu.Lock()
+	retained := client.operations.retained[uncertain.OperationID]
+	client.operations.mu.Unlock()
+	require.NotNil(t, retained)
+	key := newTopicKey(stream, topic)
+	require.Equal(t, binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0), retained.query,
+		"the retained operation names the partition that the send went to")
+
+	resolving.Store(true)
+	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelResolve()
+	require.NoError(t, client.ResolveOperation(resolveCtx, uncertain.OperationID))
+
+	sends := requestsFor(server.recorded(), vsr.OperationSendMessages)
+	require.Greater(t, len(sends), 1)
+	require.Equal(t, sends[0], sends[len(sends)-1], "the replay is the frame that the server first read")
+}
+
+// largestPooledRequestBuf is the most capacity among the buffers that the
+// request pool hands out next.
+func largestPooledRequestBuf() int {
+	taken := make([]*[]byte, 8)
+	largest := 0
+	for index := range taken {
+		taken[index] = acquireRequestBuf()
+		largest = max(largest, cap(*taken[index]))
+	}
+	for _, buffer := range taken {
+		releaseRequestBuf(buffer)
+	}
+	return largest
+}
+
+// TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled pins the growth of
+// the request buffer. A batch that fits the ceiling of the pool grows the
+// buffer that a shorter batch left, and the pool takes the grown buffer back.
+func TestSendMessages_ALongerBatchKeepsTheRequestBufferPooled(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop entries at random")
+	}
+	// One P and no collection, so an acquire takes the buffer that the
+	// release before it put back. The two collections empty the pool first.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.GC()
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	client, serverConn := newOfflinePipeClient(t)
+	servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		if read.operation() != vsr.OperationSendMessages {
+			return nil
+		}
+		return committedReply(read, 0)
+	})
+	stream, topic := numericIdentifier(t, 1), numericIdentifier(t, 2)
+	payload := make([]byte, 204)
+	send := func(count int) {
+		messages := make([]iggcon.IggyMessage, count)
+		for index := range messages {
+			messages[index].Payload = payload
+		}
+		_, err := client.SendMessages(context.Background(), stream, topic, iggcon.PartitionId(0), messages)
+		require.NoError(t, err)
+	}
+
+	send(13500)
+	left := largestPooledRequestBuf()
+	require.Greater(t, left+left/4, maxPooledBufSize, "a quarter over the buffer of the shorter batch passes the ceiling")
+
+	send(16384)
+
+	assert.Greater(t, largestPooledRequestBuf(), left, "the pool holds the buffer that the longer batch grew")
 }
 
 func TestExchange_LostLinkKeepsTheSessionAndTheSentWrite(t *testing.T) {

@@ -703,6 +703,15 @@ pub enum ListClientsReply {
     /// The number of connected clients only, for the readers that need no
     /// client details.
     Count(Sender<usize>),
+    /// Ask the owning shard for the TCP peer of an IPC upgrade.
+    BoundTcpAddress {
+        /// The transport id returned with the key.
+        connection_id: u128,
+        /// The VSR id of the client.
+        client_id: u128,
+        /// Gets the address only if the connection is still bound to this client.
+        reply: Sender<Option<std::net::SocketAddr>>,
+    },
 }
 
 /// Best-effort client list plus whether every shard answered.
@@ -1529,6 +1538,13 @@ pub enum LifecycleFrame {
         /// The slot of the socket in the connection cap of the node.
         permit: ConnectionPermit,
     },
+    /// Shard 0 hands the shard a frame about shared memory clients: the
+    /// setup of a client whose handshake shard 0 accepted, or the node of
+    /// a client process that is dead. Shard 0 refuses the client of a
+    /// dropped setup, so that client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again on its next sweep.
+    #[cfg(target_os = "linux")]
+    Ipc(message_bus::installer::ipc::IpcFrame),
     /// A non-owning shard forwards a replica send to the owning shard's
     /// local bus; the owning shard then takes the fast path.
     ForwardReplicaSend {

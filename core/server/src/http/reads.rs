@@ -1030,6 +1030,9 @@ pub(in crate::http) mod tests {
                         .unwrap(),
                     ListClientsReply::Count(reply) => reply.try_send(1).unwrap(),
                     ListClientsReply::Sessions(_) => panic!("{route} must not gather sessions"),
+                    ListClientsReply::BoundTcpAddress { .. } => {
+                        panic!("{route} must not look up a TCP address")
+                    }
                 }
 
                 assert_eq!(
@@ -1842,6 +1845,7 @@ pub(in crate::http) mod tests {
                     consensus_group_id,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             },
         );
         GetTopicResponse::decode_from(&reply).unwrap().topic.id as usize

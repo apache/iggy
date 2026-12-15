@@ -46,6 +46,13 @@ components:
     version_file: "core/common/Cargo.toml"
     version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
 
+  rust-ipc:
+    tag_pattern: "^ipc-([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)$"
+    registry: crates
+    package: iggy_ipc
+    version_file: "core/ipc/Cargo.toml"
+    version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
+
   # ── DockerHub images ───────────────────────────────────────────────────────
   # Post-merge refreshes each image's :edge tag only when its row in
   # .github/config/edge-image-variants.json selects it. Every dockerhub
@@ -91,10 +98,10 @@ components:
     tag_pattern: "^web-ui-([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)$"
     registry: dockerhub
     image: apache/iggy-web-ui
-    dockerfile: web/Dockerfile
+    dockerfile: core/web_ui/Dockerfile
     platforms: ["linux/amd64", "linux/arm64"]
-    version_file: "web/package.json"
-    version_regex: '"version"\s*:\s*"([^"]+)"'
+    version_file: "core/web_ui/Cargo.toml"
+    version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
 
   # ── Other SDKs ─────────────────────────────────────────────────────────────
   sdk-python:

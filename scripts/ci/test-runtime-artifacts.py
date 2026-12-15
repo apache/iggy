@@ -491,6 +491,22 @@ class RuntimeSelection(unittest.TestCase):
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
 
+    def test_helm_task_count_includes_validation_and_smoke(self):
+        result, _ = self.detect(["helm/charts/iggy/values.yaml"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(", 2 tasks to run", result.stdout)
+
+    def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
+        for extra in ([], ["core/server/src/main.rs"]):
+            with self.subTest(extra=extra):
+                outputs = self.select(["helm/charts/iggy/values.yaml", *extra])
+                self.assertEqual(outputs["runtime"], "true" if extra else "false")
+                (smoke,) = json.loads(outputs["helm_smoke_matrix"])["include"]
+                self.assertEqual(smoke, {"component": "helm", "task": "smoke", "prebuilt": bool(extra)})
+                other = self.tasks(outputs["other_matrix"])
+                self.assertIn(("helm", "validate"), other)
+                self.assertNotIn(("helm", "smoke"), other)
+
     def test_stack_middle_layer_runs_rust_lint_only(self):
         files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
         result, outputs = self.detect(files, pull_request=self.stack_layer(2, 3, "layer-1"))
@@ -742,6 +758,7 @@ class PublishSelection(unittest.TestCase):
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
+            "rust-ipc": "ipc-0.9.0-edge.1",
             "rust-sdk": "iggy-0.9.0-edge.1",
             "rust-cli": "cli-0.9.0-edge.1",
             "sdk-python": "python-sdk-0.9.0rc1",
@@ -815,7 +832,7 @@ const console = { log() {} };
     def test_partial_release_keeps_only_unreleased_crates_and_sdks(self):
         self.release("rust-sdk", "sdk-python")
         outputs = self.outputs()
-        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-cli"})
+        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-ipc", "rust-cli"})
         self.assertEqual({target["key"] for target in json.loads(outputs["targets"])["include"]},
                          (set(self.tags) - {"rust-sdk", "sdk-python"}) | {"rust-server"})
 
@@ -958,10 +975,10 @@ else:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
         script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
         cases = [
-            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
-            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
-            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
-            (["rust"], ["rust-bdd"], ["rust"]),
+            (["rust", "node"], [], ["rust", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "node-e2e"]),
+            (["rust"], ["rust"], ["kafka"]),
+            (["rust"], ["node"], ["rust"]),
             (["node", "java"], ["node", "node-e2e", "java"], []),
         ]
         for gates, uploaded, expected in cases:
@@ -1011,12 +1028,12 @@ else:
         report = self.root / "codecov.json"
         report.write_text("coverage")
         bundle = self.root / "bundle"
-        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust", "1", "true",
                      f"{report},{self.root / 'missing.lcov'}", env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing.lcov is missing", result.stdout)
         self.assertEqual((bundle / "manifest").read_text(),
-                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+                         f"flag=rust\ntree={self.tree}\nparts=1\ncomplete=false\n")
         self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
 
     def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):

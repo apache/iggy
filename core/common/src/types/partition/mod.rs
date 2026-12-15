@@ -21,6 +21,16 @@ use serde::{Deserialize, Serialize};
 
 pub use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 
+/// Segments a committed partition reports before any of its storage exists.
+///
+/// The owning shard materializes a partition asynchronously after the commit,
+/// but every materialization lands on one empty segment at offset 0. Metadata
+/// writes and every read path therefore report this count for such a partition:
+/// a bare zero would read as "no storage" to a client polling right after
+/// `create_topic`, and the committed create reply must carry the same count an
+/// immediate read does.
+pub const MATERIALIZED_SEGMENTS_FLOOR: u32 = 1;
+
 /// `Partition` represents the information about a partition.
 /// It consists of the following fields:
 /// - `id`: unique identifier of the partition.

@@ -100,7 +100,7 @@ cargo test -p <crate>                                      # step 4
 # Run things
 cargo run --bin iggy-server -- --with-default-root-credentials
 cargo run --bin iggy -- <subcommand>
-./scripts/run-bdd-tests.sh
+./scripts/run-conformance-tests.sh <sdk>
 ./scripts/run-benches.sh
 ```
 
@@ -125,16 +125,17 @@ iggy/
 │   ├── simulator/        Deterministic simulator
 │   ├── consensus/        Raft (Miri-checked unsafe iobuf)
 │   ├── journal/          WAL / journal
+│   ├── ipc/              Shared memory link (iceoryx2)
 │   ├── message_bus/      In-process bus
 │   ├── shard/            Shard runtime
 │   ├── harness_derive/   #[iggy_harness] proc macro
+│   ├── web_ui/           Web UI (Dioxus, WASM, embedded by the server)
 │   └── metadata, partitions, server_common, configs_derive, clock, tools
 ├── foreign/              Java / .NET / Python / Go / C++ / Node.js / Swift SDKs
-├── bdd/                  Cross-language BDD (Gherkin)
+├── conformance/          Cross-SDK conformance corpus and agents
 ├── docs/                 Docs pages (MDX) of iggy.apache.org/docs
 ├── examples/             Per-SDK runnable examples
 ├── helm/                 Helm charts
-├── web/                  Web UI
 └── scripts/              CI + release + dev scripts
 ```
 
@@ -147,7 +148,7 @@ iggy/
 | Rust client SDK       | `core/sdk/src/`                          |
 | Connectors            | apache/iggy-connectors (separate repo)   |
 | Integration tests     | `core/integration/tests/`                |
-| Cross-SDK BDD         | `bdd/`                                   |
+| Cross-SDK conformance | `conformance/`                           |
 | Benchmark suite       | `core/bench/`                            |
 | Host tuning guides    | `docs/server/linux-tuning.mdx`           |
 | Kafka gateway         | `gateways/kafka/`                        |
@@ -204,7 +205,7 @@ for target preparation and client-specific agent tools. Run
 | Miri                                          | CI `miri` (`binary_protocol` + `consensus`) |
 | `taplo`, `markdownlint-cli`, `shellcheck`     | pre-commit + CI                             |
 | `typos`                                       | pre-commit                                  |
-| `cargo about` + `license-checker-rseidelsohn` | `scripts/ci/third-party-licenses.sh`        |
+| `cargo about`                                 | `scripts/ci/third-party-licenses.sh`        |
 | HawkEye / `license-headers.sh`                | pre-commit + CI                             |
 | `uv`, `ruff`                                  | pre-commit (Python)                         |
 | `golangci-lint`                               | pre-push (Go)                               |
@@ -228,9 +229,10 @@ for target preparation and client-specific agent tools. Run
   `ServerHandle::stop_dependents` and `TestBinaryError::FixtureSetup`.
   In core, only the `connectors_harness/` suite compiles the attribute
   and a fixture, so do not remove these items as unused.
-- **Cross-SDK BDD:** `bdd/`. Gherkin features against every SDK. Driver: `scripts/run-bdd-tests.sh`.
+- **Cross-SDK conformance:** `conformance/tests/` holds the YAML corpus and
+  `conformance/agents/` one agent per SDK. Driver: `scripts/run-conformance-tests.sh <sdk>`.
 
-BDD test naming: `given_X_when_Y_should_Z` (3-part). Promote to 4-part `given_X_when_Y_then_Z_should_W` only with a distinct "then" intermediate. Be consistent inside a file.
+BDD-style test naming: `given_X_when_Y_should_Z` (3-part). Promote to 4-part `given_X_when_Y_then_Z_should_W` only with a distinct "then" intermediate. Be consistent inside a file.
 
 Filter a single integration test by path. Build the binaries the harness launches first: it runs
 whatever is already in `target/`, so a stale one fails as though the change under test broke it.

@@ -108,8 +108,8 @@ runs:
     - name: Download runtime binaries
       uses: ./.github/actions/utils/download-runtime
 
-    # The Go agent runs the session scenarios that the Go BDD suite ran with the race
-    # detector. A race stops the agent, so the run fails.
+    # The Go agent runs with the race detector. A race stops the agent, so the
+    # run fails.
     - name: Run the conformance corpus
       shell: bash
       env:
