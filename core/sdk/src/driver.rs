@@ -822,6 +822,7 @@ impl OperationDriver {
         let bound = self.session.epoch().bound;
         close_if_detached(&hop.link, &outcome.result, bound);
         if outcome.committed && call.uncertain {
+            self.confirm_route(call, hop);
             return ControlFlow::Break(match outcome.result {
                 Ok(body) => self.signed_in(call, hop, body).await,
                 Err(error) => Err(Next::Committed(error)),
@@ -1172,6 +1173,7 @@ impl OperationDriver {
         let error = match result {
             Ok(body) => {
                 self.refused_sections(call, &body);
+                self.confirm_route(call, hop);
                 return self.signed_in(call, hop, body).await;
             }
             Err(error) => error,
@@ -1315,6 +1317,14 @@ impl OperationDriver {
             let _: bool = self.discover(call.deadline, Some(&hop.link)).await;
         } else {
             let _: bool = self.read_roster(&hop.link, call.deadline).await;
+        }
+    }
+
+    /// Keeps the route that chose `hop` usable after its primary answered
+    /// `call`.
+    fn confirm_route(&self, call: &Call, hop: &Hop) {
+        if let (Some(partition), Some(route)) = (&call.partition, &hop.route) {
+            self.routes().confirm(&partition.key, route);
         }
     }
 

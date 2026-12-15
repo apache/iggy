@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The routes of one client. A route has no age limit. It goes stale after
-//! a refusal or a failure, and a stale route keeps its epoch and view as the
-//! lowest that its next lookup accepts. So a lookup never goes back to an
-//! older primary of the same partition history. A move starts a new epoch
-//! whose views can be lower than those of the sealed source, so routes of one
-//! history order by epoch, then by view.
+//! The routes of one client. A route that neither a lookup nor a reply of its
+//! primary confirmed for [`ROUTE_IDLE_MAX`] needs a lookup again, which starts
+//! at the metadata primary. A route goes stale after a refusal or a failure,
+//! and a stale route keeps its epoch and view as the lowest that its next
+//! lookup accepts. So a lookup never goes back to an older primary of the same
+//! partition history. A move starts a new epoch whose views can be lower than
+//! those of the sealed source, so routes of one history order by epoch, then
+//! by view.
 
 use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
@@ -28,12 +30,20 @@ use iggy_common::partition_route::{CachedRoute, RefusalKey, RouteKey, RouteRefus
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{IdKind, Identifier, IggyError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use super::PartitionTarget;
 
 /// The most routes that one client keeps. A new route beyond it evicts the
 /// oldest lookup.
 pub const MAX_CACHED_ROUTES: usize = 4096;
+
+/// How long a route serves without a lookup or a reply of its primary. A
+/// primary can hand its partitions off meanwhile, and a node too slow to keep
+/// them can take seconds to refuse a request. So the lookup of an idle route
+/// asks the metadata primary first, not the primary of the route.
+pub const ROUTE_IDLE_MAX: Duration = Duration::from_secs(5);
 
 /// A partition as its caller spelled it. A stream or topic named by number
 /// and the same one named by name are two keys.
@@ -78,6 +88,8 @@ struct Entry {
     ask_first: Option<u8>,
     /// Orders the entries for eviction.
     lookup: u64,
+    /// The last lookup of the route or reply of its primary.
+    confirmed_at: Instant,
 }
 
 impl Entry {
@@ -131,8 +143,9 @@ impl RouteCache {
             .map(|entry| entry.cached.route.partitions_count)
     }
 
-    /// The route of `key`, unless it is stale, from another session, or
-    /// older than the metadata `watermark` that the session saw.
+    /// The route of `key`, unless it is stale, idle for longer than
+    /// [`ROUTE_IDLE_MAX`], from another session, or older than the metadata
+    /// `watermark` that the session saw.
     ///
     /// The watermark is global: one metadata write of the session costs every
     /// cached route one more lookup at its next use, even for topics that the
@@ -150,8 +163,24 @@ impl RouteCache {
         watermark: u64,
     ) -> Option<PartitionEpochRouteResponse> {
         self.entry(key)
-            .filter(|entry| entry.is_usable(fence, watermark))
+            .filter(|entry| {
+                entry.is_usable(fence, watermark) && entry.confirmed_at.elapsed() <= ROUTE_IDLE_MAX
+            })
             .map(|entry| entry.cached.route)
+    }
+
+    /// Keeps the route of `key` usable after the primary of `route` answered
+    /// a request. A route that a lookup replaced since stays as it is.
+    pub(crate) fn confirm(&mut self, key: &PartitionKey, route: &PartitionEpochRouteResponse) {
+        if let Some(entry) = self
+            .streams
+            .get_mut(&key.stream_id)
+            .and_then(|topics| topics.get_mut(&key.topic_id))
+            .and_then(|routes| routes.get_mut(&key.partition_id))
+            .filter(|entry| same_primary(&entry.cached.route, route))
+        {
+            entry.confirmed_at = Instant::now();
+        }
     }
 
     /// The first replica to ask and the current session’s refusal token. A new refusal supersedes the token, so a lookup already in flight cannot clear it.
@@ -219,6 +248,7 @@ impl RouteCache {
                     stale: refused.is_some(),
                     ask_first: refused.map(|_| route.primary_replica),
                     lookup: self.lookups,
+                    confirmed_at: Instant::now(),
                 },
             );
         if let Some(replaced) = replaced {
@@ -396,6 +426,17 @@ impl RouteCache {
         self.topic(&key.stream_id, &key.topic_id)?
             .get(&key.partition_id)
     }
+}
+
+/// Whether `left` and `right` name one primary of one partition history.
+const fn same_primary(
+    left: &PartitionEpochRouteResponse,
+    right: &PartitionEpochRouteResponse,
+) -> bool {
+    left.incarnation == right.incarnation
+        && left.configuration_epoch == right.configuration_epoch
+        && left.view == right.view
+        && left.primary_replica == right.primary_replica
 }
 
 #[cfg(test)]
@@ -785,6 +826,34 @@ mod tests {
 
         cache.invalidate(&route, PARTITION_ID);
         assert_eq!(cache.lookup_hint(&named, FENCE).0, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_idle_route_when_reading_it_should_need_a_lookup_unless_its_primary_answered()
+    {
+        let (mut cache, route) = cached(5, 2);
+        let partition = key(PARTITION_ID);
+        tokio::time::advance(ROUTE_IDLE_MAX).await;
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
+
+        cache.confirm(&partition, &route);
+        tokio::time::advance(ROUTE_IDLE_MAX).await;
+        assert_eq!(
+            cache.usable(&partition, FENCE, METADATA_OP),
+            Some(route),
+            "the reply of its primary keeps the route"
+        );
+        cache.confirm(&partition, &answer(INCARNATION, METADATA_OP, 4, 1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), None);
+        assert_eq!(
+            cache.lookup_hint(&partition, FENCE),
+            (None, None),
+            "the lookup starts at the metadata primary"
+        );
+
+        assert_eq!(cache.merge(&partition, route, FENCE), Some(route));
+        assert_eq!(cache.usable(&partition, FENCE, METADATA_OP), Some(route));
     }
 
     #[test]

@@ -50,6 +50,45 @@ async fn given_a_metadata_commit_above_a_cached_route_when_sending_should_look_u
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_route_idle_past_its_limit_when_its_primary_moved_should_look_it_up_at_the_metadata_primary_first()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    assert_ne!(metadata_primary, PRIMARY);
+    f.send_messages().await.unwrap();
+    *f.cluster.route.lock().unwrap() = Some(MOVED);
+    sleep(route_cache::ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+
+    f.send_messages().await.unwrap();
+
+    assert_eq!(
+        endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
+        [endpoint(metadata_primary), endpoint(metadata_primary)]
+    );
+    assert_eq!(
+        endpoints(&f.sends()),
+        [endpoint(PRIMARY), endpoint(MOVED.primary_replica)],
+        "the old primary gets no send after the move"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_route_whose_primary_keeps_answering_when_sending_past_the_idle_limit_should_not_look_it_up_again()
+ {
+    const SENDS: usize = 4;
+    let f = Fixture::new().await;
+    let between_sends = route_cache::ROUTE_IDLE_MAX / 2 + Duration::from_millis(1);
+
+    for _ in 0..SENDS {
+        f.send_messages().await.unwrap();
+        sleep(between_sends).await;
+    }
+
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+    assert_eq!(endpoints(&f.sends()), vec![endpoint(PRIMARY); SENDS]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_many_cached_routes_when_an_unrelated_metadata_write_commits_should_look_up_each_route_once_more()
  {
     const TOPICS: u32 = 4;
