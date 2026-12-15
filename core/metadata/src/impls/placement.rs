@@ -411,7 +411,7 @@ impl PlacementState {
         };
         // A copy in a rack the partition already uses does not survive that
         // rack's loss, so each follower goes to an unused rack while one holds
-        // a ready node.
+        // a reachable node.
         let rack = |node: u8| racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
@@ -425,15 +425,9 @@ impl PlacementState {
                 .min_by_key(|&(_, &node)| {
                     let (primaries, replicas) = load(node);
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
-                    let offline = !ready(node) && self.followers & node_mask(&[node]) == 0;
-                    (
-                        offline,
-                        !ready(node),
-                        shares_rack,
-                        replicas,
-                        primaries,
-                        node,
-                    )
+                    let can_lead = ready(node);
+                    let offline = !can_lead && self.followers & node_mask(&[node]) == 0;
+                    (offline, shares_rack, !can_lead, replicas, primaries, node)
                 })
                 .ok_or(IggyError::TransientNotAccepted)?;
             let _: u8 = candidates.swap_remove(index);

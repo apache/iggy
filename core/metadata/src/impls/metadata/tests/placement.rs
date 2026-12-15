@@ -236,6 +236,7 @@ fn given_a_live_receiver_without_capacity_when_planning_should_require_its_relea
         )
         .unwrap();
     assert_eq!(snapshot.available, 0b0001);
+    assert_eq!(snapshot.reachable, 0b0011);
     assert_eq!(snapshot.unreachable, 0b0100);
 }
 

@@ -877,6 +877,18 @@ fn given_nodes_in_racks_when_placing_should_spread_each_partition_over_racks() {
 }
 
 #[test]
+fn given_a_full_receiver_in_an_unused_rack_when_placing_should_prefer_it_over_a_shared_rack() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(vec![Some(0), Some(0), Some(1)], Vec::new());
+    let select =
+        |placement: &PlacementState| placement.select(&mut PlacementCounts::new(3), 0, Some(2));
+    placement.observe_replicas(0, &[true, true, false], node_mask(&[2]));
+    assert_eq!(select(&placement), Ok((vec![0, 2], 0)));
+    placement.observe_replicas(0, &[true, true, false], 0);
+    assert_eq!(select(&placement), Ok((vec![0, 1], 0)));
+}
+
+#[test]
 fn given_replication_factor_when_placing_many_partitions_should_spread_primaries_and_copies() {
     const NODES: u8 = 5;
     let placement = PlacementState::default();

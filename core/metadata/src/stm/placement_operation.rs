@@ -1112,6 +1112,7 @@ mod tests {
         let planned = |inner: &StreamsInner, unreachable: &[u8]| {
             let context = PlacementContext {
                 available: node_mask(&[0, 1, 3]),
+                reachable: node_mask(&[0, 1, 2, 3]) & !node_mask(unreachable),
                 unreachable: node_mask(unreachable),
                 racks: Vec::new(),
                 primaries: [0; CLUSTER_NODE_SLOTS as usize],
@@ -1200,6 +1201,7 @@ mod tests {
         reply(&apply_at(&mut leaving, &promotion, client(21)));
         let context = PlacementContext {
             available: 15,
+            reachable: 15,
             unreachable: 0,
             racks: Vec::new(),
             primaries: [0; CLUSTER_NODE_SLOTS as usize],

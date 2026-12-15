@@ -2558,11 +2558,12 @@ fn stop_assessment(sim: &Simulator, operation: u64) -> Option<(WireNodeStop, Wir
             .voter_evidence(view, now, PROBE_TIMEOUT)
             .is_some()
             || matches!(observation.role, GroupRole::Learner { .. });
-        (
-            observation.node,
-            observation.reachability,
-            observation.ready && fresh,
-        )
+        let reachability = if observation.reachability == PeerReachability::Reachable && !fresh {
+            PeerReachability::Unknown
+        } else {
+            observation.reachability
+        };
+        (observation.node, reachability, observation.ready)
     });
     let context = metadata.placement_context(peers, shard.partition_report_cutoff())?;
     metadata.mux_stm.streams().read(|inner| {

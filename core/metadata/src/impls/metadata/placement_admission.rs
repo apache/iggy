@@ -379,13 +379,19 @@ where
     ) -> Option<PlacementContext> {
         let consensus = self.consensus.as_ref()?;
         let mut available = 0;
+        let mut reachable = 0;
         let mut unreachable = 0;
         for (node, reachability, ready) in peers {
             let bit = 1_u32.checked_shl(u32::from(node)).unwrap_or(0);
             match reachability {
-                WireReachability::Reachable if ready => available |= bit,
+                WireReachability::Reachable => {
+                    reachable |= bit;
+                    if ready {
+                        available |= bit;
+                    }
+                }
                 WireReachability::Unreachable => unreachable |= bit,
-                WireReachability::Reachable | WireReachability::Unknown => {}
+                WireReachability::Unknown => {}
             }
         }
         let streams = self.mux_stm.streams();
@@ -398,6 +404,7 @@ where
             }
             Some(PlacementContext {
                 available,
+                reachable,
                 unreachable,
                 racks: placement.placement_racks(inner),
                 primaries,
