@@ -339,6 +339,7 @@ async fn given_a_move_inside_a_subset_group_when_the_target_holds_should_reset_i
         state.backoffs[usize::from(TARGET)] = TargetBackoff {
             until: Some(moved_at),
             wait: MOVE_HOLD_INTERVAL,
+            setback_at: None,
         };
     }
 
@@ -391,6 +392,7 @@ async fn given_a_backed_off_target_when_its_probe_move_is_lost_or_held_should_do
             state.backoffs[usize::from(TARGET)] = TargetBackoff {
                 until: Some(moved_at),
                 wait: MOVE_HOLD_INTERVAL,
+                setback_at: None,
             };
         }
 
@@ -463,6 +465,152 @@ async fn given_a_moved_primary_when_its_target_stops_answering_as_ready_should_b
     let state = shard.primary_rebalance.borrow();
     assert!(state.moves.is_empty());
     assert_eq!(state.backoffs[usize::from(TARGET)].wait, MOVE_HOLD_INTERVAL);
+}
+
+/// A move granted before the latest loss of its target says nothing about the
+/// target since, however long it held.
+#[compio::test]
+async fn given_a_held_move_when_its_target_lost_a_primary_after_the_grant_should_keep_the_backoff()
+{
+    let target_view = PARTITION_VIEW + 1;
+    for lost_after_grant in [false, true] {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        let metadata = shard.plane.metadata();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let streams = metadata.mux_stm.streams();
+        streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+        let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+        let observe = |view| {
+            metadata.observe_partition_views(&[PartitionPlacementView {
+                namespace,
+                created_revision,
+                configuration_epoch: 0,
+                view,
+            }]);
+        };
+        observe(PARTITION_VIEW);
+        let granted_at = shard.bus.monotonic_now();
+        let lost_at = if lost_after_grant {
+            granted_at + PROBE_INTERVAL
+        } else {
+            granted_at.checked_sub(PROBE_INTERVAL).unwrap()
+        };
+        {
+            let mut state = shard.primary_rebalance.borrow_mut();
+            let pending = state.pending.values_mut().next().unwrap();
+            pending.plan.created_revision = created_revision;
+            pending.since = granted_at;
+            state.backoffs[usize::from(TARGET)].record_loss(lost_at);
+        }
+        observe(target_view);
+        let watched_at = granted_at + PROBE_INTERVAL * 2;
+        tick_with_ready_peers(&shard, watched_at).await;
+        assert_eq!(shard.primary_rebalance.borrow().moves.len(), 1);
+
+        tick_with_ready_peers(&shard, watched_at + MOVE_WATCH_INTERVAL).await;
+
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.moves.is_empty(), "the watch ended");
+        let expected = if lost_after_grant {
+            MOVE_HOLD_INTERVAL
+        } else {
+            Duration::ZERO
+        };
+        assert_eq!(
+            state.backoffs[usize::from(TARGET)].wait,
+            expected,
+            "lost_after_grant={lost_after_grant}"
+        );
+    }
+}
+
+/// A move planned before its target failed a move or lost a primary waits
+/// for the target probe. A ready answer must not grant it.
+#[compio::test]
+async fn given_a_target_backed_off_after_its_probe_when_it_answers_ready_should_not_grant() {
+    let (shard, inbox) = owner();
+    let reply = arm(&shard, MovePhase::Probe);
+    let now = shard.bus.monotonic_now();
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)].record_loss(now);
+
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+
+    assert!(inbox.try_recv().is_err());
+    assert!(shard.bus.sent.borrow().is_empty(), "no grant left");
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert!(state.granted.is_empty());
+}
+
+/// A failed move backs off from its target, so the moves to it that wait for
+/// a capture or a target probe end with it.
+#[compio::test]
+async fn given_a_failed_move_when_other_moves_to_its_target_wait_should_drop_those_not_granted() {
+    let target_view = PARTITION_VIEW + 1;
+    let (shard, _inbox) = owner();
+    arm(&shard, MovePhase::Transfer);
+    let metadata = shard.plane.metadata();
+    let streams = metadata.mux_stm.streams();
+    let moved = IggyNamespace::new(1, 1, 0);
+    let waiting = [IggyNamespace::new(1, 1, 1), IggyNamespace::new(1, 1, 2)];
+    streams.seed_namespace(waiting[1], waiting[1].inner(), PARTITION_VIEW);
+    let views: Vec<_> = [moved, waiting[0], waiting[1]]
+        .iter()
+        .map(|namespace| PartitionPlacementView {
+            namespace: *namespace,
+            created_revision: streams.created_revision_for_namespace(*namespace).unwrap(),
+            configuration_epoch: 0,
+            view: PARTITION_VIEW,
+        })
+        .collect();
+    metadata.observe_partition_views(&views);
+    let moved_at = shard.bus.monotonic_now();
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let first = state.pending.values_mut().next().unwrap();
+        first.plan.created_revision = views[0].created_revision;
+        first.since = moved_at;
+        let template = (first.plan, first.probe);
+        for (view, phase) in views[1..]
+            .iter()
+            .zip([MovePhase::Probe, MovePhase::Transfer])
+        {
+            state.pending.insert(
+                view.namespace,
+                PendingMove {
+                    plan: PartitionPrimaryTransfer {
+                        namespace: view.namespace,
+                        created_revision: view.created_revision,
+                        ..template.0
+                    },
+                    probe: template.1,
+                    phase,
+                    since: moved_at,
+                },
+            );
+        }
+    }
+    metadata.observe_partition_views(&[PartitionPlacementView {
+        view: target_view,
+        ..views[0]
+    }]);
+    tick_with_ready_peers(&shard, moved_at).await;
+    assert_eq!(shard.primary_rebalance.borrow().moves.len(), 1);
+
+    metadata.observe_partition_views(&[PartitionPlacementView {
+        view: target_view + 1,
+        ..views[0]
+    }]);
+    tick_with_ready_peers(&shard, moved_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.backoffs[usize::from(TARGET)].blocks(moved_at + PROBE_INTERVAL));
+    assert_eq!(
+        state.pending.keys().copied().collect::<Vec<_>>(),
+        vec![waiting[1]],
+        "only the granted move stays"
+    );
 }
 
 /// A move the coordinator makes again is its own decision, not a failure of

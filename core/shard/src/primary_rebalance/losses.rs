@@ -207,8 +207,9 @@ where
             backoffs,
             granted,
             ..
-        } = state;
+        } = &mut *state;
         granted.retain(|&(_, _, at)| now.duration_since(at) <= TRANSFER_TIMEOUT + PROBE_TIMEOUT);
+        let mut held_back = Vec::new();
         lost_primaries.retain(|lost| {
             // This node knows which of its handoffs it asked for.
             let answer = if Some(lost.node) == own {
@@ -225,6 +226,7 @@ where
             };
             if ready && let Some(backoff) = backoffs.get_mut(usize::from(lost.node)) {
                 backoff.record_loss(now);
+                held_back.push(lost.node);
                 tracing::info!(
                     target: "shard",
                     node = lost.node,
@@ -235,5 +237,8 @@ where
             }
             false
         });
+        for node in held_back {
+            state.cancel_moves_to(node);
+        }
     }
 }

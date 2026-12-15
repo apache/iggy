@@ -220,6 +220,7 @@ async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_part
         earlier.namespace,
         MovedPrimary {
             plan: earlier,
+            granted_at: planned_at,
             since: planned_at,
         },
     );
@@ -261,6 +262,7 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
         until: Some(shard.bus.monotonic_now()),
         wait: MOVE_HOLD_INTERVAL,
+        setback_at: None,
     };
 
     tick_with_ready_peers(&shard, planned_at).await;

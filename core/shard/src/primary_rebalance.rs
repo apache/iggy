@@ -423,6 +423,7 @@ pub enum PrimaryHandoff {
 
 struct MovedPrimary {
     plan: PartitionPrimaryTransfer,
+    granted_at: Instant,
     since: Instant,
 }
 
@@ -430,6 +431,8 @@ struct MovedPrimary {
 struct TargetBackoff {
     until: Option<Instant>,
     wait: Duration,
+    /// The latest failed move to the target or loss of a primary on it.
+    setback_at: Option<Instant>,
 }
 
 impl TargetBackoff {
@@ -440,6 +443,7 @@ impl TargetBackoff {
     /// Moves watched together often fail together, for example when the target
     /// restarts, so a failure inside a running wait counts once.
     fn record_failure(&mut self, now: Instant) {
+        self.setback_at = Some(now);
         if self.blocks(now) {
             return;
         }
@@ -450,9 +454,17 @@ impl TargetBackoff {
     /// A node that lost a primary that no move planned sits out the whole
     /// watch, then gets one move at a time, as after a failed move.
     fn record_loss(&mut self, now: Instant) {
+        self.setback_at = Some(now);
         let until = now + MOVE_WATCH_INTERVAL;
         self.until = Some(self.until.map_or(until, |current| current.max(until)));
         self.wait = self.wait.max(MOVE_HOLD_INTERVAL);
+    }
+
+    /// Whether a move granted at `granted_at` that its target held for the
+    /// whole watch clears the backoff. One granted before the latest setback
+    /// says nothing about the target since.
+    fn cleared_by(self, granted_at: Instant) -> bool {
+        self.setback_at.is_none_or(|setback| granted_at > setback)
     }
 }
 
@@ -651,6 +663,14 @@ impl PrimaryRebalance {
             peer.status_cursor = unsent.status_cursor;
             peer.changes_sent = unsent.changes_sent;
         }
+    }
+
+    /// Drop the planned moves to `node` that are not granted yet, once it
+    /// failed a move or lost a primary. A granted move cannot be called back.
+    fn cancel_moves_to(&mut self, node: u8) {
+        self.pending.retain(|_, pending| {
+            pending.plan.target != node || pending.phase == MovePhase::Transfer
+        });
     }
 
     /// A grant the bus refused never reached the source, so no view change can
@@ -1402,6 +1422,7 @@ where
                     pending.plan.namespace,
                     MovedPrimary {
                         plan: pending.plan,
+                        granted_at: pending.since,
                         since: now,
                     },
                 );
@@ -1418,6 +1439,7 @@ where
         let metadata = self.plane.metadata();
         if now >= state.next_watch {
             state.next_watch = now + PROBE_INTERVAL;
+            let mut failed = Vec::new();
             let PrimaryRebalance {
                 moves,
                 backoffs,
@@ -1444,14 +1466,20 @@ where
                     || !eligible.get(usize::from(target)).copied().unwrap_or(false)
                 {
                     backoff.record_failure(now);
+                    failed.push(target);
                     return false;
                 }
                 if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
-                    *backoff = TargetBackoff::default();
+                    if backoff.cleared_by(moved.granted_at) {
+                        *backoff = TargetBackoff::default();
+                    }
                     return false;
                 }
                 true
             });
+            for target in failed {
+                state.cancel_moves_to(target);
+            }
         }
     }
 
@@ -1942,7 +1970,14 @@ where
             {
                 return;
             }
-            if header.ready == 0 {
+            // The target may have failed a move or lost a primary since the
+            // round planned this move.
+            if header.ready == 0
+                || state
+                    .backoffs
+                    .get(usize::from(header.replica))
+                    .is_some_and(|backoff| backoff.blocks(now))
+            {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             }

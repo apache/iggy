@@ -108,6 +108,52 @@ async fn given_a_node_that_lost_a_primary_no_move_planned_when_it_answers_ready_
     assert!(!backoff_of(&shard, 0).blocks(answered_at));
 }
 
+/// The moves to a node that the verdict holds back and that wait for a
+/// capture or a target probe end with the verdict.
+#[compio::test]
+async fn given_moves_to_a_node_when_its_lost_primary_holds_it_back_should_drop_those_not_granted() {
+    let (shard, _inbox) = coordinator_with_live_peers();
+    let lost_at = shard.bus.monotonic_now();
+    let answered_at = lost_at + PROBE_INTERVAL;
+    let granted = IggyNamespace::new(1, 1, 2);
+    {
+        let streams = shard.plane.metadata().mux_stm.streams();
+        let probe = probe_header(shard.plane.metadata().consensus.as_ref().unwrap(), NONCE);
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for (partition, phase) in [(1, MovePhase::Capture), (2, MovePhase::Transfer)] {
+            let namespace = IggyNamespace::new(1, 1, partition);
+            state.pending.insert(
+                namespace,
+                PendingMove {
+                    plan: PartitionPrimaryTransfer {
+                        namespace,
+                        created_revision: streams
+                            .created_revision_for_namespace(namespace)
+                            .unwrap(),
+                        configuration_epoch: 0,
+                        view: PARTITION_VIEW,
+                        target: SOURCE,
+                    },
+                    probe,
+                    phase,
+                    since: answered_at,
+                },
+            );
+        }
+    }
+    report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+    answer(&shard, SOURCE, answered_at, true);
+    tick_at(&shard, answered_at).await;
+
+    assert!(backoff_of(&shard, SOURCE).blocks(answered_at));
+    let state = shard.primary_rebalance.borrow();
+    assert_eq!(
+        state.pending.keys().copied().collect::<Vec<_>>(),
+        vec![granted]
+    );
+}
+
 /// A node that sheds its load or leaves hands its primaries off on purpose
 /// and answers as not ready meanwhile.
 #[compio::test]
@@ -197,11 +243,14 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                     .push((namespace, PARTITION_VIEW, now));
             }
             "watched move" => {
-                shard
-                    .primary_rebalance
-                    .borrow_mut()
-                    .moves
-                    .insert(namespace, MovedPrimary { plan, since: now });
+                shard.primary_rebalance.borrow_mut().moves.insert(
+                    namespace,
+                    MovedPrimary {
+                        plan,
+                        granted_at: now,
+                        since: now,
+                    },
+                );
             }
             "same primary" => report.1 = PARTITION_VIEW + u32::from(REPLICAS),
             "new configuration" => report.0 = 1,
