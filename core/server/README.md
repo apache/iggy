@@ -1627,7 +1627,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers check replica wire revision 17 when connecting to peers. Upgrading from revision 16 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 17.
+This checkout accepts client protocols 0.12.3 through 0.12.6 at login. Servers check replica wire revision 17 when connecting to peers. Upgrading from revision 16 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 17.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 

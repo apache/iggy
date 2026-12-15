@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode, StorageEntry};
+use crate::durable_storage::{
+    DiskStorage, DurableFile, DurableStorage, OpenMode, StorageEntry, normalized,
+};
 use compio::fs::File;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -23,7 +25,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 /// A [`DurableStorage`] over one data directory that reads the disk and never
@@ -178,6 +180,19 @@ impl ReadOnlyStorage {
         })
     }
 
+    /// Return the disk file behind a name that WAL recovery republishes.
+    ///
+    /// # Errors
+    /// Fails if the name escapes the inspected root or has no disk contents.
+    pub fn backing_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let key = self.key(path)?;
+        match self.find(&key)? {
+            Found::File(inode) => inode.borrow().origin.clone().ok_or_else(|| not_found(&key)),
+            Found::DiskFile => Ok(key),
+            Found::Absent | Found::Directory => Err(not_found(&key)),
+        }
+    }
+
     /// Confirm that the overlay still serves the verified prefix of a disk file.
     /// An install rollback may expose the bytes of a different path by hard link.
     ///
@@ -242,9 +257,10 @@ impl ReadOnlyStorage {
     /// as recovery that republishes a name it already has.
     #[must_use]
     pub fn planned_changes(&self) -> Vec<PlannedChange> {
-        let changes = self.overlay.borrow().changes.clone();
-        changes
-            .into_iter()
+        self.overlay
+            .borrow()
+            .changes
+            .iter()
             .filter(|change| {
                 change
                     .paths()
@@ -252,6 +268,7 @@ impl ReadOnlyStorage {
                     .flatten()
                     .any(|path| self.differs(path))
             })
+            .cloned()
             .collect()
     }
 
@@ -845,28 +862,6 @@ async fn matching_prefix(retained: &Path, verified: &Path, bytes: u64) -> io::Re
         offset += count as u64;
     }
     Ok(true)
-}
-
-/// `path` made absolute, with `.` and `..` resolved without touching the disk.
-fn normalized(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _: bool = normalized.pop();
-            }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component.as_os_str());
-            }
-        }
-    }
-    Ok(normalized)
 }
 
 fn outside(path: &Path) -> io::Error {

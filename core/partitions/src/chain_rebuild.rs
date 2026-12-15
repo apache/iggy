@@ -623,12 +623,10 @@ impl<E: TierExecutor + 'static> StoreViewReader for ExecutorStoreViewReader<E> {
     }
 }
 
-/// Read what `request` asks for in one go: the listing and the HEADs of
-/// [`read_listing`], then one read of the manifest.
+/// List segments, check each required object and read the manifest once.
 ///
 /// # Errors
-/// As [`read_listing`] and [`read_manifest`].
-#[cfg(test)]
+/// Returns a store error when the listing or manifest read fails.
 pub async fn read_store_view<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,

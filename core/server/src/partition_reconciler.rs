@@ -1071,7 +1071,14 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
 
 /// An empty inventory is authoritative only after the first verified metadata scan.
 fn partitions_awaiting_load(ctx: &ReconcilerCtx) -> Option<usize> {
-    let count = ctx.shard.plane.partitions().awaiting_load_count();
+    let partitions = ctx.shard.plane.partitions();
+    // A refused copy leaves the loader queue but still owes the deployment a mount.
+    let refused = partitions
+        .tombstoned_namespaces()
+        .into_iter()
+        .filter(|namespace| committed_target(ctx, *namespace).is_some())
+        .count();
+    let count = partitions.awaiting_load_count() + refused;
     (count > 0 || ctx.synced_revision.get().is_some()).then_some(count)
 }
 

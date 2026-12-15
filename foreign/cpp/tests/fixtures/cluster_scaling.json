@@ -820,6 +820,7 @@
       "activation_cancellation_closed": 15055,
       "activation_level_mismatch": 15054,
       "admission_refused": 15007,
+      "attestation_mismatch": 15060,
       "configuration_epoch_exhausted": 15012,
       "epoch_routes_required": 98,
       "history_full": 15005,

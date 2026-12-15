@@ -47,6 +47,7 @@ use crate::wire::{request_body, rewrite_request_body};
 use configs::cluster::ClusterConfig;
 use configs::geo::check_origin;
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, DeletePartitionsRequest,
@@ -618,14 +619,25 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let manage = ManageClusterRequest::decode_from(request_body(request))
-        .map_err(|_| IggyError::InvalidCommand)?;
-    if manage.request_id == 0 {
+    let body = request_body(request);
+    let (request_id, _, kind) =
+        ManageClusterRequest::decode_header(body).map_err(|_| IggyError::InvalidCommand)?;
+    if request_id == 0 {
         return Err(IggyError::InvalidCommand);
     }
-    if manage.action.is_migration() {
+    if matches!(
+        kind,
+        WireClusterActionKind::BeginMigration
+            | WireClusterActionKind::SealMigration
+            | WireClusterActionKind::DecideMigration
+            | WireClusterActionKind::BeginImport
+            | WireClusterActionKind::PrepareImport
+            | WireClusterActionKind::OpenImport
+            | WireClusterActionKind::ImportCatalog
+    ) {
         return Err(IggyError::FeatureUnavailable);
     }
+    let manage = ManageClusterRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
     if matches!(manage.action, WireClusterAction::ActivateRelease { .. }) {
         let users = shard.plane.metadata().mux_stm.users();
         if !user_id.is_some_and(|user_id| {

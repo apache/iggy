@@ -59,7 +59,6 @@ pub struct PlacementContext {
     pub(crate) metadata_primary: Option<u8>,
     pub(crate) revisions: (u64, u64),
     /// Only the coordinator of the current metadata view can certify copies.
-    pub(crate) reports_current: bool,
     pub(crate) report_cutoff: Option<Instant>,
 }
 
@@ -325,12 +324,14 @@ fn assess_stop(
             return assessment(blocked(reason, Some(movement.namespace), Some(node)));
         }
     }
-    let blocker = inner
-        .placement_index
-        .layouts(static_roster)
-        .any(|members| members & node_bit != 0)
-        .then(|| groups_blocker(inner, node, static_roster, planned, context))
-        .flatten();
+    let blocker = (inner
+        .copies_per_node(static_roster)
+        .get(usize::from(node))
+        .copied()
+        .unwrap_or_default()
+        > 0)
+    .then(|| groups_blocker(inner, node, static_roster, planned, context))
+    .flatten();
     StopAssessment { primaries, blocker }
 }
 
@@ -362,7 +363,7 @@ fn groups_blocker(
         removals,
         available: context.available,
         racks: context.racks.clone(),
-        reports_current: context.reports_current,
+        reports_current: context.report_cutoff.is_some(),
     };
     let scans = &inner.placement_index.feasibility.stops;
     let mut scans = scans
@@ -409,15 +410,11 @@ impl StopScan {
         if self.after.is_none() {
             self.checked = directory.last_change();
         } else if self.checked != directory.last_change() {
-            let (changes, checked) = directory.changed_after(self.checked, budget / 2, |_| true);
-            for change in changes {
+            for (seq, namespace) in directory.stop_changes_after(self.checked, budget / 2) {
                 budget -= 1;
-                let namespace = change.namespace;
-                if self.after.is_none_or(|after| namespace > after) {
-                    continue;
-                }
-                if let Some(partition) =
-                    inner.committed_partition(IggyNamespace::from_raw(namespace))
+                if self.after.is_some_and(|after| namespace <= after)
+                    && let Some(partition) =
+                        inner.committed_partition(IggyNamespace::from_raw(namespace))
                 {
                     let members = partition
                         .members
@@ -428,8 +425,8 @@ impl StopScan {
                         return StopVerdict::Blocked(blocker);
                     }
                 }
+                self.checked = seq;
             }
-            self.checked = checked;
         }
         for (namespace, members) in inner.placement_groups_after(self.key.static_roster, self.after)
         {
@@ -464,13 +461,13 @@ impl StopScan {
             .directory()
             .stop_report(namespace)
             .filter(|held| {
-                context.reports_current
-                    && !held.stale
+                !held.stale
+                    && held.report.view >= partition.view_floor()
                     && held.report.created_revision == partition.created_revision
                     && held.report.configuration_epoch == partition.configuration_epoch
                     && context
                         .report_cutoff
-                        .is_none_or(|cutoff| held.received_at >= cutoff)
+                        .is_some_and(|cutoff| held.received_at >= cutoff)
             });
         if let Some(held) = progress {
             self.oldest = Some(
@@ -666,7 +663,10 @@ fn status_plan(
         && let Some(entry) = entries.get(&subject)
         && entry.operation_id == record.operation_id
         && entry.revisions == revisions
-        && entry.context == *context
+        && entry.context.available == context.available
+        && entry.context.racks == context.racks
+        && entry.context.primaries == context.primaries
+        && entry.context.metadata_primary == context.metadata_primary
     {
         return PlacementPlan::Blocked(entry.blocker);
     }

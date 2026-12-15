@@ -659,7 +659,16 @@ impl SlotExecutor for FakeWorld {
         &mut self,
         slot: NodeSlot,
         selected: &SelectedExecutable,
+        configuration: Digest,
+        disk: DiskIncarnation,
     ) -> Result<ProcessIdentity, ExecutorError> {
+        assert_eq!(configuration, FAKE_CONFIGURATION);
+        if self.state().nodes[&slot].disk != disk {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::WrongDisk,
+                detail: "wrong disk".into(),
+            });
+        }
         let fault = self.enter(Call::Start);
         match fault {
             Some(Fault::CrashBefore) => self.crash().await,
@@ -700,6 +709,32 @@ impl SlotExecutor for FakeWorld {
             )),
             Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(process),
         }
+    }
+
+    async fn verify_started(
+        &self,
+        process: &ProcessIdentity,
+        disk: DiskIncarnation,
+    ) -> Result<(), ExecutorError> {
+        let state = self.state();
+        if state.nodes[&process.slot].disk != disk {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::WrongDisk,
+                detail: "wrong disk".into(),
+            });
+        }
+        if !state
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Started(slot, _) if *slot == process.slot))
+        {
+            return Err(ExecutorError::Refused {
+                kind: ExecutorRefusal::IdentityMismatch,
+                detail: "no lease".into(),
+            });
+        }
+        drop(state);
+        Ok(())
     }
 
     async fn release_of(

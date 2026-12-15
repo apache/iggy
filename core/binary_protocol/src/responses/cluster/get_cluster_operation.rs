@@ -831,6 +831,28 @@ impl WireEncode for WireMigrationStatus {
     }
 }
 
+impl WireMigrationStatus {
+    fn decode_for_kind(
+        buf: &[u8],
+        kind: WireClusterOperationKind,
+    ) -> Result<(Option<Self>, usize), WireError> {
+        if !kind.is_migration() {
+            return Ok((None, 0));
+        }
+        let (migration, size) = Self::decode(buf)?;
+        let import = matches!(
+            migration.phase,
+            WireMigrationPhase::Closed | WireMigrationPhase::Prepared | WireMigrationPhase::Opened
+        );
+        if import != (kind == WireClusterOperationKind::MigrationImport) {
+            return Err(WireError::Validation(Cow::Borrowed(
+                "migration phase belongs to another operation kind",
+            )));
+        }
+        Ok((Some(migration), size))
+    }
+}
+
 impl WireDecode for WireMigrationStatus {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let mut position = MIGRATION_HEAD_SIZE;
@@ -1082,14 +1104,9 @@ impl ClusterOperationResponse {
         } else {
             None
         };
-        let migration = if kind.is_migration() {
-            let (migration, size) =
-                WireMigrationStatus::decode(buf.get(position..).unwrap_or_default())?;
-            position += size;
-            Some(migration)
-        } else {
-            None
-        };
+        let (migration, migration_size) =
+            WireMigrationStatus::decode_for_kind(buf.get(position..).unwrap_or_default(), kind)?;
+        position += migration_size;
         let (groups, consumed) =
             PageResponse::decode_with(buf.get(position..).unwrap_or_default(), |bytes| {
                 let (progress, size) =
@@ -1405,6 +1422,16 @@ mod tests {
         for length in 0..encoded.len() {
             assert!(ClusterOperationResponse::decode(&encoded[..length]).is_err());
         }
+    }
+
+    #[test]
+    fn given_a_phase_from_the_other_migration_kind_when_decoding_should_reject_it() {
+        let mut status = export();
+        status.kind = WireClusterOperationKind::MigrationImport;
+        assert!(ClusterOperationResponse::decode_from(&status.to_bytes()).is_err());
+        status.kind = WireClusterOperationKind::MigrationExport;
+        status.migration.as_mut().unwrap().phase = WireMigrationPhase::Opened;
+        assert!(ClusterOperationResponse::decode_from(&status.to_bytes()).is_err());
     }
 
     #[test]

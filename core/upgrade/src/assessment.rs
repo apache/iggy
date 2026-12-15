@@ -20,9 +20,11 @@ use crate::ids::{
 };
 use crate::matrix::{DeploymentProfile, Route, RouteSearch, StepMode, SupportMatrix};
 use crate::release::ReleaseKey;
+use iggy_binary_protocol::namespace::METADATA_GROUP;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{BufWriter, Write};
 
 /// The role a slot holds in the metadata group.
 #[derive(
@@ -82,6 +84,8 @@ pub struct SlotObservation {
 pub struct GroupEvidence {
     /// The group, the metadata group included.
     pub namespace: GroupNamespace,
+    /// Metadata creation revision of this copy, or zero for the metadata group.
+    pub created_revision: u64,
     /// The voters of the committed configuration.
     pub voters: BTreeSet<NodeSlot>,
     /// Voters whose copy is loaded, trusted and in sync this round.
@@ -125,8 +129,8 @@ pub struct DeploymentObservation {
     pub lifetime: ClusterLifetime,
     /// Every slot, voters and learners.
     pub slots: Vec<SlotObservation>,
-    /// The group roster from committed metadata, independent of the sampled reports.
-    pub committed_groups: BTreeSet<GroupNamespace>,
+    /// The creation revision of every committed group, independent of the sampled reports.
+    pub committed_groups: BTreeMap<GroupNamespace, u64>,
     /// Evidence for every committed group, including metadata. Omitting a group blocks execution.
     pub groups: Vec<GroupEvidence>,
     /// Membership, placement or activation work still running.
@@ -358,6 +362,9 @@ pub enum AssessmentError {
     /// Each group must have a single set of observed voters.
     #[error("duplicate {0}")]
     DuplicateGroup(GroupNamespace),
+    /// Each physical volume must supply one combined capacity record.
+    #[error("duplicate capacity record for {0}")]
+    DuplicateVolume(String),
     /// The canonical input encoding failed.
     #[error("cannot encode the assessment inputs: {0}")]
     Encoding(#[from] serde_json::Error),
@@ -366,7 +373,7 @@ pub enum AssessmentError {
 /// Assess `request` against `observation` under `control` without changing anything.
 ///
 /// # Errors
-/// Returns [`AssessmentError`] for duplicate slots or groups, or if digest encoding fails.
+/// Returns [`AssessmentError`] for duplicate slots, groups or volumes, or if digest encoding fails.
 pub fn assess(
     matrix: &SupportMatrix,
     request: &AssessmentRequest,
@@ -379,6 +386,13 @@ pub fn assess(
     for slot in &observation.slots {
         if let Some(release) = slot.release.as_ref() {
             let _: bool = releases.insert(release);
+        } else if slot.health == SlotHealth::Unreachable {
+            blockers.push(Blocker {
+                kind: BlockerKind::UnhealthySlot,
+                owner: BlockerOwner::Operator,
+                subject: slot.slot.to_string(),
+                next_action: NextAction::RestoreHealth,
+            });
         } else {
             blockers.push(Blocker {
                 kind: BlockerKind::UnknownBuild,
@@ -451,25 +465,22 @@ pub fn assess(
 /// When the least disruptive routes recover worse, the operator chooses.
 fn preferred_route(routes: &RouteSearch) -> Preference {
     let cost = |route: &Route| (route.worst_interruption(), route.weakest_rollback());
-    let Some(best) = routes
+    let Some(minimum) = routes
         .feasible
         .iter()
-        .filter(|candidate| {
-            routes.feasible.iter().all(|other| {
-                let (interruption, rollback) = cost(candidate);
-                let (other_interruption, other_rollback) = cost(other);
-                interruption <= other_interruption && rollback <= other_rollback
-            })
-        })
-        .min_by_key(|route| route.steps.len())
+        .map(cost)
+        .reduce(|left, right| (left.0.min(right.0), left.1.min(right.1)))
     else {
-        return if routes.feasible.is_empty() {
-            Preference::None
-        } else {
-            Preference::Tradeoff
-        };
+        return Preference::None;
     };
-    Preference::Route(best.clone())
+    routes
+        .feasible
+        .iter()
+        .filter(|route| cost(route) == minimum)
+        .min_by_key(|route| route.steps.len())
+        .map_or(Preference::Tradeoff, |route| {
+            Preference::Route(route.clone())
+        })
 }
 
 fn evidence_blockers(
@@ -478,6 +489,12 @@ fn evidence_blockers(
     blockers: &mut Vec<Blocker>,
 ) {
     let known: BTreeSet<_> = observation.slots.iter().map(|slot| slot.slot).collect();
+    let voters: BTreeSet<_> = observation
+        .slots
+        .iter()
+        .filter(|slot| slot.role == SlotRole::Voter)
+        .map(|slot| slot.slot)
+        .collect();
     let reported: BTreeSet<_> = observation
         .groups
         .iter()
@@ -489,11 +506,19 @@ fn evidence_blockers(
         subject,
         next_action: NextAction::ObserveAgain,
     };
-    if observation.committed_groups.is_empty() {
-        blockers.push(incomplete("committed group roster".into()));
+    let metadata = GroupNamespace(METADATA_GROUP);
+    if !observation.committed_groups.contains_key(&metadata) {
+        blockers.push(incomplete(metadata.to_string()));
     }
-    for missing in observation.committed_groups.symmetric_difference(&reported) {
-        blockers.push(incomplete(missing.to_string()));
+    for namespace in observation.committed_groups.keys() {
+        if !reported.contains(namespace) {
+            blockers.push(incomplete(namespace.to_string()));
+        }
+    }
+    for slot in &observation.slots {
+        if slot.disk.0 == 0 {
+            blockers.push(incomplete(format!("disk for {}", slot.slot)));
+        }
     }
     let stopped = modes.contains(&StepMode::CoordinatedRestart)
         || modes.contains(&StepMode::OfflineConversion);
@@ -508,7 +533,10 @@ fn evidence_blockers(
         }
     }
     for group in &observation.groups {
-        if group.voters.is_empty() {
+        if observation.committed_groups.get(&group.namespace) != Some(&group.created_revision) {
+            blockers.push(incomplete(group.namespace.to_string()));
+        }
+        if group.voters.is_empty() || (group.namespace == metadata && group.voters != voters) {
             blockers.push(incomplete(format!("voters of {}", group.namespace)));
         }
         for slot in group
@@ -518,10 +546,7 @@ fn evidence_blockers(
         {
             blockers.push(incomplete(format!("{} on {slot}", group.namespace)));
         }
-        if stopped
-            && !modes.contains(&StepMode::Rolling)
-            && !group.voters.is_subset(&group.eligible)
-        {
+        if !modes.contains(&StepMode::Rolling) && !group.voters.is_subset(&group.eligible) {
             blockers.push(Blocker {
                 kind: BlockerKind::GroupDegraded,
                 owner: BlockerOwner::Cluster,
@@ -560,7 +585,13 @@ fn deployment_blockers(
                 subject: slot.slot.to_string(),
                 next_action: NextAction::AwaitRecovery,
             }),
-            SlotHealth::Unreachable | SlotHealth::Unknown => blockers.push(Blocker {
+            SlotHealth::Unknown => blockers.push(Blocker {
+                kind: BlockerKind::IncompleteObservation,
+                owner: BlockerOwner::Operator,
+                subject: slot.slot.to_string(),
+                next_action: NextAction::ObserveAgain,
+            }),
+            SlotHealth::Unreachable => blockers.push(Blocker {
                 kind: BlockerKind::UnhealthySlot,
                 owner: BlockerOwner::Operator,
                 subject: slot.slot.to_string(),
@@ -582,6 +613,7 @@ fn deployment_blockers(
     let stops_everything = modes.contains(&StepMode::CoordinatedRestart)
         || modes.contains(&StepMode::OfflineConversion);
     if stops_everything
+        && !observation.slots.iter().any(|slot| slot.disk.0 == 0)
         && !observation.recovery_point.as_ref().is_some_and(|point| {
             let all_slots = point.disks.len() == observation.slots.len();
             point.lifetime == observation.lifetime
@@ -608,7 +640,11 @@ fn deployment_blockers(
         });
     }
     for volume in &observation.volumes {
-        if volume.required.saturating_add(volume.reserve) > volume.available {
+        if volume
+            .required
+            .checked_add(volume.reserve)
+            .is_none_or(|peak| peak > volume.available)
+        {
             blockers.push(Blocker {
                 kind: BlockerKind::InsufficientCapacity,
                 owner: BlockerOwner::Operator,
@@ -621,24 +657,19 @@ fn deployment_blockers(
 
 /// Slots on one build line must run one executable. Each slot's own configuration is pinned in the assessment digest.
 fn artifact_drift(observation: &DeploymentObservation, blockers: &mut Vec<Blocker>) {
-    let mut executables: BTreeMap<&ReleaseKey, BTreeSet<Digest>> = BTreeMap::new();
-    for slot in &observation.slots {
-        if let Some(release) = &slot.release {
-            let _: bool = executables
-                .entry(release)
-                .or_default()
-                .insert(slot.executable);
-        }
-    }
-    for (release, digests) in executables {
-        if digests.len() > 1 {
-            blockers.push(Blocker {
-                kind: BlockerKind::ArtifactDrift,
-                owner: BlockerOwner::Operator,
-                subject: release.to_string(),
-                next_action: NextAction::UnifySource,
-            });
-        }
+    if let Some(first) = observation.slots.first()
+        && let Some(release) = &first.release
+        && observation
+            .slots
+            .iter()
+            .any(|slot| slot.executable != first.executable)
+    {
+        blockers.push(Blocker {
+            kind: BlockerKind::ArtifactDrift,
+            owner: BlockerOwner::Operator,
+            subject: release.to_string(),
+            next_action: NextAction::UnifySource,
+        });
     }
 }
 
@@ -723,8 +754,8 @@ struct DigestInputs<'inputs> {
     matrix: &'inputs SupportMatrix,
     lifetime: ClusterLifetime,
     slots: Vec<DigestSlot<'inputs>>,
-    committed_groups: &'inputs BTreeSet<GroupNamespace>,
-    groups: Vec<(GroupNamespace, &'inputs BTreeSet<NodeSlot>)>,
+    committed_groups: &'inputs BTreeMap<GroupNamespace, u64>,
+    groups: Vec<(GroupNamespace, u64, &'inputs BTreeSet<NodeSlot>)>,
     recovery_point: Option<&'inputs RecoveryPoint>,
     control: &'inputs ControlProof,
 }
@@ -763,17 +794,23 @@ fn input_digest(
         })
         .collect();
     slots.sort_by_key(|slot| slot.slot);
-    let mut groups: Vec<(GroupNamespace, &BTreeSet<NodeSlot>)> = observation
+    let mut groups: Vec<(GroupNamespace, u64, &BTreeSet<NodeSlot>)> = observation
         .groups
         .iter()
-        .map(|group| (group.namespace, &group.voters))
+        .map(|group| (group.namespace, group.created_revision, &group.voters))
         .collect();
-    groups.sort_by_key(|(namespace, _)| *namespace);
+    groups.sort_by_key(|(namespace, ..)| *namespace);
     if let Some(pair) = slots.windows(2).find(|pair| pair[0].slot == pair[1].slot) {
         return Err(AssessmentError::DuplicateSlot(pair[0].slot));
     }
     if let Some(pair) = groups.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(AssessmentError::DuplicateGroup(pair[0].0));
+    }
+    let mut volumes = BTreeSet::new();
+    for volume in &observation.volumes {
+        if !volumes.insert(&volume.volume) {
+            return Err(AssessmentError::DuplicateVolume(volume.volume.clone()));
+        }
     }
     let inputs = DigestInputs {
         request,
@@ -786,7 +823,12 @@ fn input_digest(
         control,
     };
     // Every field is a sorted collection or a fixed struct, so the encoding is canonical.
-    Ok(Digest::of(&serde_json::to_vec(&inputs)?))
+    let mut hasher = blake3::Hasher::new();
+    let mut writer = BufWriter::new(&mut hasher);
+    serde_json::to_writer(&mut writer, &inputs)?;
+    writer.flush().map_err(serde_json::Error::io)?;
+    drop(writer);
+    Ok(Digest(*hasher.finalize().as_bytes()))
 }
 
 struct RouteText<'route>(&'route Route);
