@@ -32,6 +32,7 @@ use iggy_common::{
     IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind, TransportProtocol,
     UndecodedRecord, validate_api_url,
 };
+use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder};
 use reqwest_retry::{
@@ -176,7 +177,7 @@ impl HttpTransport for HttpClient {
     ) -> Result<Response, IggyError> {
         let url = self.get_url(path)?;
         self.fail_if_not_authenticated(path).await?;
-        self.execute(Method::POST, url, true, |request| request.json(payload))
+        self.execute_with_json_body(Method::POST, url, payload)
             .await
     }
 
@@ -188,8 +189,7 @@ impl HttpTransport for HttpClient {
     ) -> Result<Response, IggyError> {
         let url = self.get_url(path)?;
         self.fail_if_not_authenticated(path).await?;
-        self.execute(Method::PUT, url, true, |request| request.json(payload))
-            .await
+        self.execute_with_json_body(Method::PUT, url, payload).await
     }
 
     /// Invoke HTTP DELETE request to the Iggy API.
@@ -642,6 +642,24 @@ impl HttpClient {
     {
         self.execute_with(method, url, may_commit, decorate, Self::handle_response)
             .await
+    }
+
+    /// [`Self::execute`] for a write with a JSON body, which is serialized once for all attempts.
+    async fn execute_with_json_body<T: Serialize + Sync + ?Sized>(
+        &self,
+        method: Method,
+        url: Url,
+        payload: &T,
+    ) -> Result<Response, IggyError> {
+        let body = serde_json::to_vec(payload)
+            .map(Bytes::from)
+            .map_err(|_| IggyError::InvalidHttpRequest)?;
+        self.execute(method, url, true, |request| {
+            request
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.clone())
+        })
+        .await
     }
 
     /// DELETE the session at `path`. Only the server's own unauthenticated refusal is
@@ -1152,6 +1170,37 @@ mod tests {
             );
             assert_eq!(server.requests().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_write_when_resent_should_serialize_its_payload_once() {
+        struct CountingPayload(AtomicU64);
+
+        impl Serialize for CountingPayload {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                serializer.serialize_str("payload")
+            }
+        }
+
+        let server = ScriptedServer::start(vec![
+            Reply::error(507, &IggyError::FreeSpaceReserveReached),
+            Reply::error(507, &IggyError::FreeSpaceReserveReached),
+            Reply::empty(201),
+        ])
+        .await;
+        let payload = CountingPayload(AtomicU64::new(0));
+
+        server.client().post("/streams", &payload).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.body == br#""payload""#)
+        );
+        assert_eq!(payload.0.into_inner(), 1);
     }
 
     /// A 503 refuses a write before the server takes it, so the refusal of its resend is
