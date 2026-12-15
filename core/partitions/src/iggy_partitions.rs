@@ -562,6 +562,12 @@ where
         );
     }
 
+    /// Drop the probe answers of backups that no primary probed for
+    /// [`crate::PRIMARY_FLOW_STALL_TICKS`].
+    pub fn expire_primary_flows(&self) {
+        self.primary_flows.expire(self.tick_clock.now());
+    }
+
     /// Whether a repair request of the backup `partition` of `namespace` now
     /// would fetch ops that the replication flow of its primary still
     /// brings: the primary probed it lately, and the backup may leave them to
