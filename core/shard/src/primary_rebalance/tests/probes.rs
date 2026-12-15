@@ -737,3 +737,34 @@ async fn given_an_unsent_grant_when_the_coordinator_ticks_should_plan_again_befo
         "the coordinator must plan again before the transfer timeout"
     );
 }
+
+/// A grant that never left holds no view change, so a loss of the view it
+/// named must count as unplanned at once.
+#[compio::test]
+async fn given_a_grant_that_cannot_leave_should_forget_it_and_its_move() {
+    for case in ["refused", "no source"] {
+        let (shard, inbox) = owner();
+        let mut reply = arm(&shard, MovePhase::Probe);
+        match case {
+            "refused" => shard.bus.disconnected.set(true),
+            "no source" => {
+                let unknown = IggyNamespace::new(9, 9, 0);
+                let mut state = shard.primary_rebalance.borrow_mut();
+                let mut pending = state.pending.pop_first().unwrap().1;
+                pending.plan.namespace = unknown;
+                pending.probe.namespace = unknown.inner();
+                state.pending.insert(unknown, pending);
+                reply.namespace = unknown.inner();
+            }
+            _ => unreachable!(),
+        }
+
+        shard.on_primary_rebalance(reply, Vec::new()).await;
+
+        assert!(inbox.try_recv().is_err(), "{case}");
+        assert!(shard.bus.sent.borrow().is_empty(), "{case}");
+        let state = shard.primary_rebalance.borrow();
+        assert!(state.pending.is_empty(), "{case}");
+        assert!(state.granted.is_empty(), "{case}");
+    }
+}

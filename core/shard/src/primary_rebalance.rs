@@ -675,8 +675,10 @@ impl PrimaryRebalance {
 
     /// A grant the bus refused never reached the source, so no view change can
     /// follow it. The move ends at once instead of holding its place until the
-    /// transfer timeout.
-    fn forget_unsent_grant(&mut self, namespace: IggyNamespace, nonce: u128) {
+    /// transfer timeout, and a loss of the view it named counts again.
+    fn forget_unsent_grant(&mut self, grant: (IggyNamespace, u32, Instant), nonce: u128) {
+        self.granted.retain(|granted| *granted != grant);
+        let (namespace, ..) = grant;
         if self.pending.get(&namespace).is_some_and(|pending| {
             pending.phase == MovePhase::Transfer && pending.probe.nonce == nonce
         }) {
@@ -1981,6 +1983,12 @@ where
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             }
+            let Some(source) = state.pending.get(&namespace).and_then(|pending| {
+                self.partition_primary_node(header.namespace, pending.plan.view)
+            }) else {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            };
             let Some(pending) = state.pending.get_mut(&namespace) else {
                 return;
             };
@@ -1988,22 +1996,16 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
-            let (source, probe, view) = (
-                self.partition_primary_node(pending.probe.namespace, pending.plan.view),
-                pending.probe,
-                pending.plan.view,
-            );
-            state.granted.push((namespace, view, now));
-            (source, probe)
+            let grant = (namespace, pending.plan.view, now);
+            let probe = pending.probe;
+            state.granted.push(grant);
+            (source, probe, grant)
         };
-        let Some(source) = outgoing.0 else {
-            return;
-        };
-        if !self.send_rebalance(source, outgoing.1, &[]).await {
-            self.primary_rebalance.borrow_mut().forget_unsent_grant(
-                IggyNamespace::from_raw(outgoing.1.namespace),
-                outgoing.1.nonce,
-            );
+        let (source, probe, grant) = outgoing;
+        if !self.send_rebalance(source, probe, &[]).await {
+            self.primary_rebalance
+                .borrow_mut()
+                .forget_unsent_grant(grant, probe.nonce);
         }
     }
 
