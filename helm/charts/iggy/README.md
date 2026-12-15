@@ -2,7 +2,7 @@
 
 Run the Apache Iggy server and optional Web UI on Kubernetes
 
-![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.0](https://img.shields.io/badge/AppVersion-0.10.0-informational?style=flat-square)
+![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.1-edge.4](https://img.shields.io/badge/AppVersion-0.10.1--edge.4-informational?style=flat-square)
 
 ## Prerequisites
 
@@ -38,30 +38,30 @@ server runtime.
 
 ## Quick Start
 
-Add the official repository once. If you already use it, run `helm repo update` to refresh the local index.
+**Before the first stable release, run the examples from the root of an [Apache Iggy checkout](https://github.com/apache/iggy).**
+
+**For a published release**, pull the server chart into an empty working directory. Add `--version X.Y.Z` to select a specific release.
 
 ```bash
-helm repo add apache-iggy https://downloads.apache.org/iggy/helm-chart
+helm pull iggy --repo https://downloads.apache.org/iggy/helm-chart --untar --untardir helm/charts
 ```
 
-For a disposable installation, run the following command. The defaults use temporary storage and the credentials `iggy` and `changeit`.
+From either directory, install the server and Web UI in a disposable namespace. The defaults use temporary storage and the credentials `iggy` and `changeit`.
 
 ```bash
-helm install iggy apache-iggy/iggy --wait
+helm install iggy ./helm/charts/iggy --wait
 ```
 
 ## Installation
 
-Helm selects the newest stable release by default. To choose a version, run `helm search repo apache-iggy/iggy --versions`. Add `--version X.Y.Z` to the install, upgrade or pull command. Replace `X.Y.Z` with the version you chose.
-
-See [Artifact Hub](https://artifacthub.io/packages/helm/apache-iggy/iggy) for the available versions and values. The same repository contains the [Kafka gateway](https://artifacthub.io/packages/helm/apache-iggy/iggy-kafka-gateway) and [connectors](https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors) charts.
+This chart defaults to `apache/iggy:0.10.1-edge.4`. Use `helm show values ./helm/charts/iggy` to inspect the settings before installing. Choose one installation per namespace for the following examples.
 
 ### With Persistence
 
 Before the first start, create a Secret named `iggy-credentials` with the keys `username` and `password` in the release namespace.
 
 ```bash
-helm install iggy apache-iggy/iggy --set server.persistence.enabled=true,server.persistence.size=50Gi,server.users.root.existingSecret.name=iggy-credentials --wait
+helm install iggy ./helm/charts/iggy --set server.persistence.enabled=true,server.persistence.size=50Gi,server.users.root.existingSecret.name=iggy-credentials --wait
 ```
 
 With persistence on, the chart uses the `Recreate` strategy. A rolling update
@@ -74,7 +74,7 @@ first upgrade. On Helm 4, run that one upgrade with
 ### With Custom Values File
 
 ```bash
-helm install iggy apache-iggy/iggy -f custom-values.yaml
+helm install iggy ./helm/charts/iggy -f custom-values.yaml
 ```
 
 If Prometheus Operator is installed and you want monitoring, set
@@ -83,13 +83,13 @@ command line with `--set server.serviceMonitor.enabled=true`.
 
 ### Low Latency on a Dedicated Node
 
-Download the chart with `helm pull apache-iggy/iggy --untar --untardir helm/charts` in an empty directory. Create the [credentials Secret](#with-persistence) before the first start.
+Create the [credentials Secret](#with-persistence) before the first start.
 
 ```bash
 helm install iggy ./helm/charts/iggy -f helm/charts/iggy/examples/low-latency.yaml --set server.users.root.existingSecret.name=iggy-credentials --wait
 ```
 
-The example requests and limits the server to 4 CPUs and 4 GiB of memory. It pins four shards, enables persistence and disables the separate Web UI. Exclusive CPUs require the static CPU Manager policy on the node. Adjust the top-level `resources` and `server.env` to match the workload and the CPUs available to the Pod.
+The example requests and limits the server to 4 CPUs and 4 GiB of memory. It uses a 50 GiB volume and disables the separate Web UI. Size the volume for your write rate and retention. Use the static CPU Manager policy with `full-pcpus-only=true`. With two threads per core, `numa:auto` pins two shards on two physical cores and leaves the other siblings available to background threads. Check the CPU assignments in the server log.
 
 The chart defaults to `MIMALLOC_ALLOW_THP=0` for the server. Set it explicitly in `server.env` to override the default. The [Helm tuning guide](https://iggy.apache.org/docs/server/helm#tune-a-server-for-low-latency) covers node placement, CPU-specific images and latency measurements.
 
@@ -132,11 +132,7 @@ that volume instead.
 
 The default Deployment uses one release and one persistent volume per replica. Choose it for clusters that need to add or remove members. For a new cluster with a fixed roster, use [one StatefulSet](#fixed-statefulset). The chart passes `--replica-id` and sets the `IGGY_CLUSTER_*` variables from `server.cluster`.
 
-Download the chart and its example files into an empty working directory. Use the same chart directory for each replica.
-
-```bash
-helm pull apache-iggy/iggy --untar --untardir helm/charts
-```
+Use the [same chart directory](#quick-start) and server image for each replica.
 
 Create the [shared Secret](#secrets) in the release namespace first. The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation, adding and removing members, and coordinated upgrades.
 
@@ -147,7 +143,7 @@ a Pod outside the roster. Neither operation changes membership.
 
 ### Fixed StatefulSet
 
-Use Kubernetes 1.32 or newer with IPv4 Pod networking. Create the shared Secret in the `antithesis` namespace. If you override the server image, make sure that it supports replica DNS and HTTP `/ready`.
+Use Kubernetes 1.32 or newer with IPv4 Pod networking. Create the shared Secret in the `antithesis` namespace. The server image must support replica DNS and HTTP `/ready`.
 
 ```bash
 chart=./helm/charts/iggy
@@ -408,6 +404,16 @@ its own release.
 
 ## Upgrades
 
+### Moving from source chart 0.9.0 to a stable package
+
+Stable chart versions follow the server version. The server and Web UI default to `IfNotPresent` instead of `Always`, and the Web UI uses a stable tag instead of `edge`. Review your image overrides before upgrading.
+
+The new `MIMALLOC_ALLOW_THP=0` default changes the Pod template even with a pinned image. Back up your data first. A Deployment replaces its Pod, which deletes the default `emptyDir` data and causes downtime with `Recreate`. A StatefulSet uses `OnDelete`, so existing Pods keep their settings until you replace them. Follow the [cluster upgrade guide](https://iggy.apache.org/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-17) for incompatible server versions.
+
+Allow time for recovery before the startup probe restarts the server. Set `server.startupProbeFailureThreshold` for Deployments or `server.statefulSet.startupProbeFailureThreshold` for StatefulSets. Both default to 30 attempts at 10-second intervals. A joining Deployment adds two attempts per seed.
+
+### Check environment variables
+
 Remove duplicate names from `server.env` before upgrading. Rendering also
 fails if an entry overrides generated root credentials, Secret-backed
 settings, the cluster name, enabled flag, roster or active join settings.
@@ -614,7 +620,7 @@ no matches for kind "ServiceMonitor" in version "monitoring.coreos.com/v1"
 Either install Prometheus Operator or disable ServiceMonitor:
 
 ```bash
-helm install iggy apache-iggy/iggy --set server.serviceMonitor.enabled=false
+helm install iggy ./helm/charts/iggy --set server.serviceMonitor.enabled=false
 ```
 
 ### Server not accessible from other pods
@@ -759,7 +765,7 @@ pre-commit install
 | podSecurityContext | object | `{"seccompProfile":{"type":"Unconfined"}}` | Pod security context (server uses io_uring, requires unconfined seccomp) |
 | resources | object | `{}` | Resource limits and requests for server |
 | securityContext | object | `{"capabilities":{"add":["IPC_LOCK"]}}` | Container security context (server requires IPC_LOCK for io_uring) |
-| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"join":{"enabled":false,"endpoint":"","existingSecret":{"key":"secret","name":""},"operationId":"","seeds":[]},"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"}],"extraArgs":[],"extraVolumeMounts":[],"extraVolumes":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"initContainers":[],"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":"","subPath":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"tcpReplica":9090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"statefulSet":{"clusterDomain":"cluster.local","enabled":false,"startupProbeFailureThreshold":30,"stopped":false,"terminationGracePeriodSeconds":60,"voters":3},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
+| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"join":{"enabled":false,"endpoint":"","existingSecret":{"key":"secret","name":""},"operationId":"","seeds":[]},"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"}],"extraArgs":[],"extraVolumeMounts":[],"extraVolumes":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"initContainers":[],"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":"","subPath":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"tcpReplica":9090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"startupProbeFailureThreshold":30,"statefulSet":{"clusterDomain":"cluster.local","enabled":false,"startupProbeFailureThreshold":30,"stopped":false,"terminationGracePeriodSeconds":60,"voters":3},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
 | server.advertisedAddress | string | `""` | Client-facing address published in cluster metadata. Declaring `IGGY_NODE_ADVERTISED_ADDRESS` in `server.env` instead also works, but setting both is refused at render time. Empty falls back to the in-cluster Service DNS name. Ignored in cluster mode, where the address comes from the node's roster entry, so setting both is refused there too. |
 | server.affinity | object | `{}` | Affinity rules for server pods |
 | server.cluster.auth | object | `{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""}` | Replica-to-replica authentication on the consensus port. When enabled every peer must complete an authenticated handshake or be rejected, and a shared secret becomes mandatory. Enabling it on a running cluster is a coordinated-restart change, not a rolling one. |
@@ -833,6 +839,7 @@ pre-commit install
 | server.serviceMonitor.namespace | string | `""` | Namespace to deploy the ServiceMonitor |
 | server.serviceMonitor.path | string | `"/metrics"` | Path to scrape metrics from |
 | server.serviceMonitor.scrapeTimeout | string | `"10s"` | Timeout for scrape metrics request |
+| server.startupProbeFailureThreshold | int | `30` | Deployment startup attempts at 10-second intervals. Joining adds two attempts per seed. |
 | server.statefulSet.clusterDomain | string | `"cluster.local"` | Kubernetes DNS suffix used in every voter hostname. Fixed at install. |
 | server.statefulSet.enabled | bool | `false` | Run a new, fixed cluster in one release. Requires Kubernetes 1.32+, cluster auth and persistence. |
 | server.statefulSet.startupProbeFailureThreshold | int | `30` | Startup attempts at 10-second intervals. Allow enough time for local recovery. |

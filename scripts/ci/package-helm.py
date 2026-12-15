@@ -92,10 +92,24 @@ def package(component, output, edge=None, tag=None, ui_version=None):
         if component == "server":
             if edge:
                 ui = "edge"
+                source = replace_expected(
+                    source,
+                    "configVersion: auto",
+                    "configVersion: flat",
+                    1,
+                    "encryption config layout",
+                )
             else:
                 ui = ui_version if ui_version is not None else version("core/web_ui")
-                if not re.fullmatch(RELEASE, ui):
-                    raise ValueError(f"The Web UI version {ui} must be stable")
+                if not re.fullmatch(RELEASE, ui) or tuple(map(int, ui.split("."))) <= (
+                    0,
+                    5,
+                    0,
+                ):
+                    raise ValueError(
+                        f"Web UI {ui} is not a stable Dioxus release. "
+                        "Set ui_version to a published stable version after 0.5.0."
+                    )
             source = replace_expected(
                 source, 'tag: "edge"', f'tag: "{ui}"', 1, "UI default tag"
             )
@@ -106,16 +120,6 @@ def package(component, output, edge=None, tag=None, ui_version=None):
                     "pullPolicy: IfNotPresent",
                     2,
                     "server and UI pullPolicy",
-                )
-                example = chart / "examples/cluster-dns.yaml"
-                example.write_text(
-                    replace_expected(
-                        example.read_text(),
-                        "    tag: edge\n",
-                        '    tag: ""\n',
-                        1,
-                        "cluster-dns.yaml server image tag",
-                    )
                 )
                 for example in (chart / "examples").glob("*.yaml"):
                     values = yaml.safe_load(example.read_text())
@@ -211,6 +215,8 @@ def main():
     if any(args.output.iterdir()):
         parser.error("Use an empty package directory")
     if args.tag is not None:
+        if not re.fullmatch(r"[0-9]+", os.environ.get("SOURCE_DATE_EPOCH", "")):
+            parser.error("Set SOURCE_DATE_EPOCH to the release commit time in seconds")
         component = args.tag.rsplit("-", 1)[0]
         if component not in CHARTS:
             parser.error("Expected server-X.Y.Z or kafka-gateway-X.Y.Z")

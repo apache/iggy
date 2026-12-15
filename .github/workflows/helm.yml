@@ -37,6 +37,10 @@ on:
         type: string
         default: ""
   workflow_call:
+    outputs:
+      chart_count:
+        description: Number of stable charts packaged
+        value: ${{ jobs.package.outputs.chart_count }}
     inputs:
       commit:
         type: string
@@ -59,6 +63,8 @@ concurrency:
 
 jobs:
   package:
+    outputs:
+      chart_count: ${{ steps.charts.outputs.chart_count }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     if: github.repository == 'apache/iggy' && github.event.deleted != true
@@ -88,12 +94,17 @@ jobs:
                 targets="${targets:+$targets }$tag"
               fi
             done <<< "$tags"
+            read -ra selected <<< "$targets"
+            echo "chart_count=${#selected[@]}" >> "$GITHUB_OUTPUT"
           elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]]; then
             echo "edge=true" >> "$GITHUB_OUTPUT"
             targets="edge"
           else
             targets=${REQUESTED:-$GITHUB_REF_NAME}
-            [[ "$targets" =~ ^(server|kafka-gateway)-${semver}$ ]] || exit 1
+            if [[ ! "$targets" =~ ^(server|kafka-gateway)-${semver}$ ]]; then
+              echo "::error::Expected a stable tag of the form server-X.Y.Z or kafka-gateway-X.Y.Z."
+              exit 1
+            fi
             if [[ "$GITHUB_EVENT_NAME" == push && "$targets" == server-* ]]; then
               ui=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
               if [[ ! "$ui" =~ ^${semver}$ ]]; then
@@ -103,6 +114,21 @@ jobs:
             fi
           fi
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Check the server chart Web UI image
+        if: contains(steps.charts.outputs.targets, 'server-')
+        env:
+          UI_VERSION: ${{ inputs.ui_version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UI_VERSION" ]]; then
+            UI_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
+          fi
+          if [[ ! "$UI_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+            echo "::error::Set ui_version to a stable Dioxus Web UI release after 0.5.0."
+            exit 1
+          fi
+          docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
 
       - name: Set up Helm
         if: steps.charts.outputs.targets != ''
@@ -151,7 +177,7 @@ jobs:
           CONFIGURED: >-
             ${{ secrets.NIGHTLIES_RSYNC_PATH != '' && secrets.NIGHTLIES_RSYNC_HOST != '' &&
                 secrets.NIGHTLIES_RSYNC_PORT != '' && secrets.NIGHTLIES_RSYNC_USER != '' &&
-                secrets.NIGHTLIES_RSYNC_KEY != '' }}
+                secrets.NIGHTLIES_RSYNC_KEY != '' && secrets.NIGHTLIES_RSYNC_KNOWN_HOSTS != '' }}
         with:
           script: |
             if (process.env.CONFIGURED !== 'true') {
@@ -167,13 +193,22 @@ jobs:
 
       - name: Publish the developer index to ASF Nightlies
         if: steps.nightlies.outputs.enabled == 'true'
-        uses: burnett01/rsync-deployments@b8733f9f81fe2d9c29b756e57cd373429be7bae2 # 9.0.4
-        with:
-          switches: -rtz --mkpath --delay-updates --delete-delay
-          path: dist/helm/
-          strict_hostkeys_checking: "true"
-          remote_path: ${{ secrets.NIGHTLIES_RSYNC_PATH }}/iggy/helm-chart/iggy/
-          remote_host: ${{ secrets.NIGHTLIES_RSYNC_HOST }}
-          remote_port: ${{ secrets.NIGHTLIES_RSYNC_PORT }}
-          remote_user: ${{ secrets.NIGHTLIES_RSYNC_USER }}
-          remote_key: ${{ secrets.NIGHTLIES_RSYNC_KEY }}
+        env:
+          REMOTE_PATH: ${{ secrets.NIGHTLIES_RSYNC_PATH }}
+          REMOTE_HOST: ${{ secrets.NIGHTLIES_RSYNC_HOST }}
+          REMOTE_PORT: ${{ secrets.NIGHTLIES_RSYNC_PORT }}
+          REMOTE_USER: ${{ secrets.NIGHTLIES_RSYNC_USER }}
+          REMOTE_KEY: ${{ secrets.NIGHTLIES_RSYNC_KEY }}
+          KNOWN_HOSTS: ${{ secrets.NIGHTLIES_RSYNC_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$REMOTE_KEY" > "$work/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$work/known_hosts"
+          unset REMOTE_KEY KNOWN_HOSTS
+          [[ "$REMOTE_PORT" =~ ^[0-9]+$ ]]
+          rsync -rtz --mkpath --delay-updates --delete-delay \
+            -e "ssh -F /dev/null -p $REMOTE_PORT -i $work/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$work/known_hosts" \
+            -- dist/helm/ "$REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/iggy/helm-chart/iggy/"

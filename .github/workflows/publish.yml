@@ -168,17 +168,20 @@ jobs:
         env:
           REVISION: ${{ steps.resolve.outputs.commit }}
           UI_VERSION: ${{ inputs.ui_version }}
+          COMPONENTS: ${{ inputs.publish_dockerhub }}
         run: |
           set -euo pipefail
           stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           server=$(git show "$REVISION:core/server/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
           if [[ "$server" =~ $stable ]]; then
-            if [[ -z "$UI_VERSION" ]]; then
-              UI_VERSION=$(git show "$REVISION:core/web_ui/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
-            fi
-            if [[ ! "$UI_VERSION" =~ $stable ]]; then
-              echo "::error::Set ui_version to the stable Web UI version used for the approved server chart."
+            manifest=$(git show "$REVISION:core/web_ui/Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+            UI_VERSION=${UI_VERSION:-$manifest}
+            if [[ ! "$UI_VERSION" =~ $stable || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
+              echo "::error::Set ui_version to the approved stable Dioxus Web UI release after 0.5.0."
               exit 1
+            fi
+            if [[ ",${COMPONENTS//[[:space:]]/}," != *,web-ui,* || "$UI_VERSION" != "$manifest" ]]; then
+              docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
             fi
           fi
 
@@ -1574,7 +1577,7 @@ jobs:
               if [ "${{ needs.helm-charts.result }}" != "skipped" ]; then
                 echo "### Helm Charts"
                 case "${{ needs.helm-charts.result }}" in
-                  success)   echo "✅ **Release Helm charts packaged as workflow artifacts**" ;;
+                  success)   echo "Stable Helm charts packaged as workflow artifacts: ${{ needs.helm-charts.outputs.chart_count }}" ;;
                   failure)   echo "❌ **Helm chart packaging failed - check logs for details**" ;;
                   cancelled) echo "🚫 **Helm chart packaging was cancelled**" ;;
                 esac

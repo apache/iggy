@@ -2,7 +2,7 @@
 
 Run the Apache Iggy Kafka gateway with one or more brokers
 
-![Version: 0.1.0](https://img.shields.io/badge/Version-0.1.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.2.1-edge.1](https://img.shields.io/badge/AppVersion-0.2.1--edge.1-informational?style=flat-square)
+![Version: 0.1.0](https://img.shields.io/badge/Version-0.1.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.2.1-edge.3](https://img.shields.io/badge/AppVersion-0.2.1--edge.3-informational?style=flat-square)
 
 The chart runs the gateways as a StatefulSet. Each gateway is a Kafka broker with node ID `ordinal + 1`. A headless Service gives each broker a DNS name. The chart lists the brokers in `IGGY_KAFKA_BROKERS`. Multiple gateways share consumer groups through the coordinator log in Iggy. When a gateway stops, the others take over its groups.
 
@@ -10,26 +10,28 @@ The chart runs the gateways as a StatefulSet. Each gateway is a Kafka broker wit
 
 * Kubernetes 1.27+ (`unhealthyPodEvictionPolicy` of the PodDisruptionBudget)
 * Helm 3.2.0+
-* An Iggy server or cluster that the pods reach over TCP. The [iggy chart](https://artifacthub.io/packages/helm/apache-iggy/iggy) runs one.
+* An Iggy server or cluster that the Pods can reach over TCP. See the [server chart](https://iggy.apache.org/docs/server/helm).
 * With more than one gateway, an Iggy user with the `manage_servers` permission, or the gateways do
   not start. The root user has it.
 * Prometheus Operator CRDs if `serviceMonitor.enabled=true`
 
 ## Quick Start
 
-Add the official repository once. If you already use it, run `helm repo update` to refresh the local index.
+**Before the first stable release, run the example from the root of an [Apache Iggy checkout](https://github.com/apache/iggy).**
+
+**For a published release**, pull the Kafka gateway chart into an empty working directory. Add `--version X.Y.Z` to select a specific release.
 
 ```bash
-helm repo add apache-iggy https://downloads.apache.org/iggy/helm-chart
+helm pull iggy-kafka-gateway --repo https://downloads.apache.org/iggy/helm-chart --untar --untardir helm/charts
 ```
 
-Create a Secret named `kafka-credentials` with the keys `username` and `password` in the `default` namespace. The example runs the gateway and the `iggy` Service in that namespace.
+Create a Secret named `kafka-credentials` with the keys `username` and `password` in the `default` namespace. The example uses the `iggy` Service in that namespace. The default three brokers require an Iggy user with `manage_servers`.
+
+From either directory, install the gateway. This chart defaults to `apache/iggy-kafka-gateway:0.2.1-edge.3`.
 
 ```bash
-helm install kafka apache-iggy/iggy-kafka-gateway -n default --set-string iggy.address=iggy.default.svc.cluster.local:8090,iggy.existingSecret.name=kafka-credentials --wait
+helm install kafka ./helm/charts/iggy-kafka-gateway -n default --set-string iggy.address=iggy.default.svc.cluster.local:8090,iggy.existingSecret.name=kafka-credentials --wait
 ```
-
-The chart follows the gateway version. Helm installs the newest stable chart by default. To pin a release, choose a version from [Artifact Hub](https://artifacthub.io/packages/helm/apache-iggy/iggy-kafka-gateway). Add `--version X.Y.Z` to the install or upgrade command with the version you chose.
 
 Kafka clients in the cluster bootstrap from `kafka-iggy-kafka-gateway.default.svc.cluster.local:9093`. They connect to each broker by its Pod name under the headless Service.
 
@@ -111,7 +113,7 @@ scripts/ci/test-helm.sh validate
 | kafka.clusterDomain | string | `"cluster.local"` | Cluster domain of the per-pod DNS names that each gateway advertises to Kafka clients |
 | kafka.port | int | `9093` | Port of the Kafka listener, in the container and on the Services |
 | kafka.sasl.enabled | bool | `false` | Run SASL/PLAIN on the Kafka listener (SASL_PLAINTEXT). Clients sign in with Iggy users. Off, any pod that reaches the listener can create and delete topics as `iggy.username`. Turn it on, and give the bridge a user without root rights where you can. |
-| kafka.topicPartitions | int | `nil` | Partitions of a topic created without a count, by auto-creation or by a `CreateTopics` that sends -1 (`num.partitions`). At most 1000. Unset, the gateway uses 1. Needs a gateway newer than 0.2.1-edge.2, so set `image.tag`: an older gateway does not start with it set |
+| kafka.topicPartitions | int | `nil` | Partitions of a topic created without a count, by auto-creation or by a `CreateTopics` that sends -1 (`num.partitions`). At most 1000. Unset, the gateway uses 1. Older images through 0.2.1-edge.2 reject this setting. |
 | livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/live","port":"http"},"periodSeconds":10,"timeoutSeconds":3}` | Liveness probe on /live. It fails only when the process stops answering, not while Iggy is unreachable: a restart does not bring Iggy back. |
 | nameOverride | string | `""` | Override the chart name |
 | nodeSelector | object | `{}` | Node selector of the gateway pods |

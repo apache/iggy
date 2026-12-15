@@ -15,12 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Use the static CPU Manager policy with full-pcpus-only on a dedicated node.
+# With two threads per core, four CPUs give two shards and two spare siblings.
 server:
   persistence:
     enabled: true
+    # Size this volume for the write rate, retention period and recovery overhead.
+    size: 50Gi
   env:
     - name: IGGY_SHARDING_CPU_ALLOCATION
-      value: "4"
+      value: "numa:auto"
     - name: IGGY_SHARDING_PIN_CORES
       value: "true"
 

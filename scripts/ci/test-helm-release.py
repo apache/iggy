@@ -17,10 +17,12 @@
 
 import hashlib
 import os
+import runpy
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from contextlib import contextmanager
 from functools import partial
@@ -28,6 +30,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import copy, copytree
 from threading import Thread
+from unittest.mock import patch
 
 import yaml
 
@@ -54,6 +57,7 @@ class ChartRelease(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        (self.root / "repo").mkdir()
         self.env = {**os.environ, "SOURCE_DATE_EPOCH": "1720000000"}
         for name in ("CACHE", "CONFIG", "DATA"):
             self.env[f"HELM_{name}_HOME"] = str(self.root / name)
@@ -61,7 +65,7 @@ class ChartRelease(unittest.TestCase):
             copy(name, self.root)
         copytree("helm/charts", self.root / "helm/charts")
         self.manifest("core/server", "0.12.0")
-        self.manifest("core/web_ui", "0.5.0")
+        self.manifest("core/web_ui", "0.6.0")
         self.manifest("gateways/kafka", "0.3.0")
 
     def manifest(self, directory, version):
@@ -78,6 +82,20 @@ class ChartRelease(unittest.TestCase):
         self.command(sys.executable, PACKAGE, output, "--tag", tag)
         (archive,) = (self.root / output).glob("*.tgz")
         return archive
+
+    def test_checkout_images_match_component_versions(self):
+        for chart, component in (
+            ("iggy", "core/server"),
+            ("iggy-kafka-gateway", "gateways/kafka"),
+        ):
+            with self.subTest(chart=chart):
+                manifest = tomllib.loads((Path(component) / "Cargo.toml").read_text())
+                directory = Path("helm/charts") / chart
+                metadata = yaml.safe_load((directory / "Chart.yaml").read_text())
+                self.assertEqual(metadata["appVersion"], manifest["package"]["version"])
+                values = yaml.safe_load((directory / "values.yaml").read_text())
+                image = (values["server"] if chart == "iggy" else values)["image"]
+                self.assertFalse(image["tag"])
 
     def test_release_workflow_selects_only_stable_components(self):
         workflows = Path(".github/workflows")
@@ -122,7 +140,58 @@ class ChartRelease(unittest.TestCase):
             "kafka-gateway-0.3.0-edge.1",
         ):
             self.env["REQUESTED"] = invalid
-            self.command("bash", "-c", select, failure=True)
+            self.assertIn(
+                b"::error::", self.command("bash", "-c", select, failure=True)
+            )
+
+        self.env.update(PUBLISHED="true", COMPONENTS="rust-server, rust-kafka-gateway")
+        self.stub("git", 'printf "%s\\n" "$TAGS"')
+        for tags, count in (
+            ("server-0.12.0-rc.1", 0),
+            ("server-0.12.0\nkafka-gateway-0.3.0", 2),
+        ):
+            self.env["TAGS"] = tags
+            output.write_text("")
+            self.command("bash", "-c", select)
+            self.assertIn(f"chart_count={count}\n", output.read_text())
+
+    def stub(self, name, script):
+        executable = self.root / name
+        executable.write_text("#!/bin/bash\nset -eu\n" + script + "\n")
+        executable.chmod(0o700)
+        self.env["PATH"] = f"{self.root}{os.pathsep}{self.env['PATH']}"
+
+    def test_ui_image_check(self):
+        self.stub("git", 'cat "${2#*:}"')
+        self.stub(
+            "docker",
+            'echo "$*" >> inspected\n[[ "$*" == "buildx imagetools inspect apache/iggy-web-ui:0.6.0" ]]',
+        )
+        self.env.update(REVISION="HEAD", COMPONENTS="rust-server")
+        for workflow, job in (("helm", "package"), ("publish", "validate")):
+            config = yaml.safe_load(
+                Path(f".github/workflows/{workflow}.yml").read_text()
+            )
+            steps = config["jobs"][job]["steps"]
+            check = next(
+                step["run"]
+                for step in steps
+                if "Check the server chart Web UI" in step.get("name", "")
+            )
+            for ui in ("", "0.5.0", "0.5.1-edge.1", "0.6.0", "0.6.1"):
+                with self.subTest(workflow=workflow, ui=ui):
+                    self.env["UI_VERSION"] = ui
+                    self.command("bash", "-c", check, failure=ui not in ("", "0.6.0"))
+            if workflow == "publish":
+                self.env.update(COMPONENTS="rust-server, web-ui", UI_VERSION="0.6.0")
+                self.command("bash", "-c", check)
+                self.env["UI_VERSION"] = "0.6.1"
+                self.command("bash", "-c", check, failure=True)
+        inspected = (self.root / "inspected").read_text().splitlines()
+        self.assertEqual(
+            [line.rsplit(":", 1)[-1] for line in inspected],
+            ["0.6.0", "0.6.0", "0.6.1"] * 2 + ["0.6.1"],
+        )
 
     def test_edge(self):
         self.manifest("core/server", "0.12.0-edge.3")
@@ -150,6 +219,8 @@ class ChartRelease(unittest.TestCase):
                 self.assertTrue(metadata["icon"].startswith("https://"))
                 self.assertTrue(metadata["maintainers"])
                 with tarfile.open(archive) as package:
+                    for filename in ("README.md.gotmpl", ".yamllint.yml"):
+                        self.assertNotIn(f"{name}/{filename}", package.getnames())
                     self.assertNotIn(
                         b"Gradle Wrapper", package.extractfile(f"{name}/LICENSE").read()
                     )
@@ -161,6 +232,58 @@ class ChartRelease(unittest.TestCase):
                         self.assertGreater(
                             package.getmember(f"{name}/{member}").size, 0
                         )
+
+        (server,) = directory.glob("iggy-0.*.tgz")
+        rendered = self.command(
+            "helm",
+            "template",
+            "iggy",
+            server,
+            "--set",
+            "server.encryption.enabled=true,server.encryption.existingSecret.name=data-key",
+        )
+        self.assertIn(b"IGGY_ENCRYPTION_ENABLED", rendered)
+
+    def test_release_requires_timestamp(self):
+        del self.env["SOURCE_DATE_EPOCH"]
+        self.command(
+            sys.executable, PACKAGE, "invalid", "--tag", "server-0.12.0", failure=True
+        )
+
+    def test_deployment_startup_budget(self):
+        render = [
+            "helm",
+            "template",
+            "iggy",
+            "helm/charts/iggy",
+            "--set",
+            "ui.enabled=false",
+        ]
+        for value in ("0", "-1", "1.5", "2147483648"):
+            self.command(
+                *render,
+                "--set",
+                f"server.startupProbeFailureThreshold={value}",
+                failure=True,
+            )
+        examples = "helm/charts/iggy/examples"
+        join = [
+            "-f",
+            f"{examples}/cluster-dns.yaml",
+            "-f",
+            f"{examples}/cluster-join.yaml",
+        ]
+        for extra, expected in (([], 90), (join, 96)):
+            output = self.command(
+                *render, "--set", "server.startupProbeFailureThreshold=90", *extra
+            )
+            deployment = next(
+                doc
+                for doc in yaml.safe_load_all(output)
+                if doc and doc["kind"] == "Deployment"
+            )
+            container = deployment["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["startupProbe"]["failureThreshold"], expected)
 
     def test_stable_and_cpu_specific_image_override(self):
         archive = self.package("server-0.12.0")
@@ -217,6 +340,16 @@ class ChartRelease(unittest.TestCase):
             self.command(sys.executable, PACKAGE, "invalid", "--tag", tag, failure=True)
         self.manifest("core/web_ui", "0.5.1-edge.1")
         self.command(
+            sys.executable,
+            PACKAGE,
+            "invalid",
+            "--tag",
+            "server-0.12.0",
+            "--ui-version",
+            "0.5.0",
+            failure=True,
+        )
+        self.command(
             sys.executable, PACKAGE, "invalid", "--tag", "server-0.12.0", failure=True
         )
         self.command(
@@ -237,11 +370,11 @@ class ChartRelease(unittest.TestCase):
             "--tag",
             "server-0.12.0",
             "--ui-version",
-            "0.5.0",
+            "0.5.1",
         )
         (pinned,) = (self.root / "pinned-ui").glob("*.tgz")
         values = yaml.safe_load(self.command("helm", "show", "values", pinned))
-        self.assertEqual(values["ui"]["image"]["tag"], "0.5.0")
+        self.assertEqual(values["ui"]["image"]["tag"], "0.5.1")
         self.assertEqual(values["ui"]["image"]["pullPolicy"], "IfNotPresent")
         self.assertEqual(values["server"]["image"]["pullPolicy"], "IfNotPresent")
 
@@ -295,6 +428,13 @@ class ChartRelease(unittest.TestCase):
                     [expected],
                 )
                 if "helm/charts/iggy/examples/low-latency.yaml" in args:
+                    placement = {
+                        entry["name"]: entry.get("value") for entry in container["env"]
+                    }
+                    self.assertEqual(
+                        placement["IGGY_SHARDING_CPU_ALLOCATION"], "numa:auto"
+                    )
+                    self.assertEqual(placement["IGGY_SHARDING_PIN_CORES"], "true")
                     self.assertEqual(
                         container["resources"]["requests"],
                         {"cpu": "4", "memory": "4Gi"},
@@ -304,12 +444,13 @@ class ChartRelease(unittest.TestCase):
                         container["resources"]["limits"],
                     )
 
-    def test_signed_index(self):
+    def signing_keys(self, *options):
         home = self.root / "gnupg"
         home.mkdir(mode=0o700)
         self.env["GNUPGHOME"] = str(home)
         self.command(
             "gpg",
+            *options,
             "--batch",
             "--passphrase",
             "",
@@ -321,6 +462,179 @@ class ChartRelease(unittest.TestCase):
         )
         keys = self.root / "KEYS"
         keys.write_bytes(self.command("gpg", "--armor", "--export"))
+        return keys
+
+    def test_expired_key_cannot_sign_a_new_release(self):
+        then = ["--faked-system-time", "20240101T000000"]
+        keys = self.signing_keys(*then)
+        archive = self.package("server-0.12.0")
+        self.command("gpg", *then, "--armor", "--detach-sign", archive)
+        repo = self.root / "repo"
+        self.command(sys.executable, STAGE, repo, archive, "--keys", keys, failure=True)
+        self.assertEqual(list(repo.iterdir()), [])
+
+    def test_interrupted_index_swap_rolls_back_new_files(self):
+        repo = self.root / "repo"
+        index = repo / "index.yaml"
+        index.write_text("original")
+        install = runpy.run_path(str(STAGE))["install"]
+        archive = self.root / "iggy-0.12.0.tgz"
+        archive.write_bytes(b"chart")
+        generated = self.root / "index.yaml"
+        generated.write_text("updated")
+        with patch.object(Path, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                install(repo, [archive], generated)
+        self.assertEqual(index.read_text(), "original")
+        self.assertFalse((repo / archive.name).exists())
+        install(repo, [archive], generated)
+        self.assertEqual(index.read_text(), "updated")
+        self.assertEqual((repo / archive.name).read_bytes(), b"chart")
+
+    def test_verify_only_and_index_integrity(self):
+        repo = self.root / "repo"
+        keys = self.signing_keys()
+        stage = [sys.executable, STAGE, repo, "--keys", keys]
+        server = self.package("server-0.12.0")
+        self.command("gpg", "--armor", "--detach-sign", server)
+        self.command(
+            sys.executable, STAGE, "typo", server, "--keys", keys, failure=True
+        )
+        self.assertFalse((self.root / "typo").exists())
+        self.command(*stage, "--verify-only", failure=True)
+        self.command(*stage, server)
+        index = repo / "index.yaml"
+        original = index.read_bytes()
+        self.command(*stage, "--verify-only")
+        self.assertEqual(index.read_bytes(), original)
+        initial = index.stat()
+        repo_id = "706620f9-5b58-4074-8049-d39c14538422"
+        self.command(*stage, "--repository-id", repo_id)
+        self.assertEqual(
+            yaml.safe_load((repo / "artifacthub-repo.yml").read_text()),
+            {"repositoryID": repo_id},
+        )
+        self.assertEqual(index.read_bytes(), original)
+        self.command(*stage, server)
+        self.assertTrue(os.path.samestat(initial, index.stat()))
+        self.assertEqual(
+            yaml.safe_load(index.read_text())["entries"],
+            yaml.safe_load(original)["entries"],
+        )
+        for extra in ("missing.tgz.asc", "missing.tgz.sha512", ".staging-helm"):
+            path = repo / extra
+            path.touch()
+            self.command(*stage, "--verify-only", failure=True)
+            self.command(*stage, server, failure=True)
+            path.unlink()
+        for changes in (
+            {"deprecated": True},
+            {"description": "changed"},
+            {"annotations": {"artifacthub.io/prerelease": "true"}},
+        ):
+            document = yaml.safe_load(original)
+            document["entries"]["iggy"][0].update(changes)
+            index.write_text(yaml.safe_dump(document))
+            self.command(*stage, "--verify-only", failure=True)
+            self.command(*stage, server, failure=True)
+
+    def test_revocation_blocks_only_new_charts(self):
+        repo = self.root / "repo"
+        keys = self.signing_keys()
+        stage = [sys.executable, STAGE, repo, "--keys", keys]
+        server = self.package("server-0.12.0", "server")
+        gateway = self.package("kafka-gateway-0.3.0", "gateway")
+        for archive in (server, gateway):
+            self.command("gpg", "--armor", "--detach-sign", archive)
+        self.command(*stage, server)
+        (revocation,) = (self.root / "gnupg/openpgp-revocs.d").glob("*.rev")
+        certificate = self.root / "revocation.asc"
+        certificate.write_text(
+            revocation.read_text().replace(":-----BEGIN", "-----BEGIN")
+        )
+        self.command("gpg", "--batch", "--import", certificate)
+        keys.write_bytes(self.command("gpg", "--armor", "--export"))
+        self.command(*stage, gateway, failure=True)
+        self.assertFalse((repo / gateway.name).exists())
+        self.command(*stage, "--verify-only")
+        self.command(*stage, "--retire", server.name)
+
+    def test_retired_chart(self):
+        repo = self.root / "repo"
+        stage = [sys.executable, STAGE, repo, "--keys", self.signing_keys()]
+        server = self.package("server-0.12.0", "server")
+        gateway = self.package("kafka-gateway-0.3.0", "gateway")
+        for archive in (server, gateway):
+            self.command("gpg", "--armor", "--detach-sign", archive)
+        self.command(*stage, server)
+        index = repo / "index.yaml"
+        original = index.read_bytes()
+        retire = ["--retire", server.name]
+        self.command(*stage, "--retire", gateway.name, failure=True)
+        self.command(*stage, server, *retire, failure=True)
+        self.command(*stage, *retire, *retire, failure=True)
+        current = repo / server.name
+        current.write_bytes(b"changed")
+        self.command(*stage, *retire, failure=True)
+        self.assertEqual(index.read_bytes(), original)
+        copy(server, current)
+
+        self.command(*stage, *retire)
+        expected = yaml.safe_load(original)["entries"]["iggy"][0]
+        url = f"https://archive.apache.org/dist/iggy/helm-chart/{server.name}"
+        expected["urls"] = [url]
+        self.assertEqual(
+            yaml.safe_load(index.read_text())["entries"]["iggy"], [expected]
+        )
+        for suffix in ("", ".asc", ".sha512"):
+            Path(f"{current}{suffix}").unlink()
+        self.command(*stage, gateway)
+        valid = index.read_bytes()
+        entries = yaml.safe_load(valid)["entries"]
+        self.assertEqual(entries["iggy"], [expected])
+        self.assertEqual(entries["iggy-kafka-gateway"][0]["urls"], [gateway.name])
+        self.command(*stage, server, failure=True)
+        self.assertFalse(current.exists())
+        self.assertEqual(index.read_bytes(), valid)
+
+        for changes in (
+            {"urls": [server.name]},
+            {"urls": [url.replace(server.name, gateway.name)]},
+            {"urls": [url.replace("archive.apache.org", "example.org")]},
+            {"urls": [url, server.name]},
+            {"digest": "broken"},
+            {"name": "iggy-connectors"},
+            {"appVersion": "edge"},
+            None,
+        ):
+            with self.subTest(changes=changes):
+                document = yaml.safe_load(valid)
+                items = document["entries"]["iggy"]
+                if changes:
+                    items[0].update(changes)
+                else:
+                    items.append(items[0].copy())
+                index.write_text(yaml.safe_dump(document))
+                self.command(*stage, gateway, failure=True)
+
+        index.write_bytes(valid)
+        self.manifest("gateways/kafka", "0.3.1")
+        latest = self.package("kafka-gateway-0.3.1", "latest")
+        self.command("gpg", "--armor", "--detach-sign", latest)
+        self.command(*stage, latest, "--retire", gateway.name)
+        entries = yaml.safe_load(index.read_text())["entries"]
+        newest, older = entries["iggy-kafka-gateway"]
+        self.assertEqual(newest["urls"], [latest.name])
+        self.assertEqual(older["urls"], [url.replace(server.name, gateway.name)])
+        self.assertEqual(entries["iggy"], [expected])
+        with serve(repo) as address:
+            self.command("helm", "pull", "--repo", address, "iggy-kafka-gateway")
+            self.assertEqual(
+                (self.root / latest.name).read_bytes(), latest.read_bytes()
+            )
+
+    def test_signed_index(self):
+        keys = self.signing_keys()
         repo = self.root / "repo"
         stage = [sys.executable, STAGE, repo, "--keys", keys]
         server = self.package("server-0.12.0", "server")

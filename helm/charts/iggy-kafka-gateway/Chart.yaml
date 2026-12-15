@@ -21,8 +21,7 @@ name: iggy-kafka-gateway
 description: Run the Apache Iggy Kafka gateway with one or more brokers
 type: application
 version: 0.1.0
-# First gateway build with /ready, which the probes ask.
-appVersion: "0.2.1-edge.1"
+appVersion: "0.2.1-edge.3"
 kubeVersion: ">=1.27.0-0"
 home: https://iggy.apache.org/
 icon: https://raw.githubusercontent.com/apache/iggy/master/assets/logo/SVG/iggy-apache-sygnet-color-lightbg.svg

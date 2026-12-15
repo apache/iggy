@@ -28,26 +28,28 @@ The chart runs the gateways as a StatefulSet. Each gateway is a Kafka broker wit
 
 * Kubernetes 1.27+ (`unhealthyPodEvictionPolicy` of the PodDisruptionBudget)
 * Helm 3.2.0+
-* An Iggy server or cluster that the pods reach over TCP. The [iggy chart](https://artifacthub.io/packages/helm/apache-iggy/iggy) runs one.
+* An Iggy server or cluster that the Pods can reach over TCP. See the [server chart](https://iggy.apache.org/docs/server/helm).
 * With more than one gateway, an Iggy user with the `manage_servers` permission, or the gateways do
   not start. The root user has it.
 * Prometheus Operator CRDs if `serviceMonitor.enabled=true`
 
 ## Quick Start
 
-Add the official repository once. If you already use it, run `helm repo update` to refresh the local index.
+**Before the first stable release, run the example from the root of an [Apache Iggy checkout](https://github.com/apache/iggy).**
+
+**For a published release**, pull the Kafka gateway chart into an empty working directory. Add `--version X.Y.Z` to select a specific release.
 
 ```bash
-helm repo add apache-iggy https://downloads.apache.org/iggy/helm-chart
+helm pull iggy-kafka-gateway --repo https://downloads.apache.org/iggy/helm-chart --untar --untardir helm/charts
 ```
 
-Create a Secret named `kafka-credentials` with the keys `username` and `password` in the `default` namespace. The example runs the gateway and the `iggy` Service in that namespace.
+Create a Secret named `kafka-credentials` with the keys `username` and `password` in the `default` namespace. The example uses the `iggy` Service in that namespace. The default three brokers require an Iggy user with `manage_servers`.
+
+From either directory, install the gateway. This chart defaults to `apache/iggy-kafka-gateway:{{ .AppVersion }}`.
 
 ```bash
-helm install kafka apache-iggy/iggy-kafka-gateway -n default --set-string iggy.address=iggy.default.svc.cluster.local:8090,iggy.existingSecret.name=kafka-credentials --wait
+helm install kafka ./helm/charts/iggy-kafka-gateway -n default --set-string iggy.address=iggy.default.svc.cluster.local:8090,iggy.existingSecret.name=kafka-credentials --wait
 ```
-
-The chart follows the gateway version. Helm installs the newest stable chart by default. To pin a release, choose a version from [Artifact Hub](https://artifacthub.io/packages/helm/apache-iggy/iggy-kafka-gateway). Add `--version X.Y.Z` to the install or upgrade command with the version you chose.
 
 Kafka clients in the cluster bootstrap from `kafka-iggy-kafka-gateway.default.svc.cluster.local:9093`. They connect to each broker by its Pod name under the headless Service.
 

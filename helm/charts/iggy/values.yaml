@@ -27,6 +27,8 @@ server:
   enabled: true
   # -- Deployment only. Set to 0 to stop this member or 1 to run it.
   replicaCount: 1
+  # -- Deployment startup attempts at 10-second intervals. Joining adds two attempts per seed.
+  startupProbeFailureThreshold: 30
   statefulSet:
     # -- Run a new, fixed cluster in one release. Requires Kubernetes 1.32+, cluster auth and persistence.
     enabled: false
