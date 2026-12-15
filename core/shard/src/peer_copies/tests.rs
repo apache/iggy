@@ -1360,6 +1360,49 @@ fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_que
     );
 }
 
+/// The `.index` of the last segment is still copying when the version fails,
+/// and its `.log` must not follow: the node may report its store writes
+/// settled once the copies in flight end.
+#[test]
+fn given_a_version_that_fails_while_copies_are_in_flight_when_copying_should_start_no_other_object()
+{
+    let peer = peer_with(&[(0, 9), (10, 19), (20, 29)]);
+    let probe = answered_probe(&peer);
+    let own = server_side_bucket(&peer);
+    own.copy_yields.set(true);
+    *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 20, 29, SegmentObject::Index));
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19), (20, 29)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("storing the copy manifest failed")),
+        "{outcome:?}"
+    );
+    let copies = own.copies.borrow();
+    assert!(copies.contains(&key(&copy_root(), 20, 29, SegmentObject::Index)));
+    assert!(
+        !copies.contains(&key(&copy_root(), 20, 29, SegmentObject::Log)),
+        "{copies:?}"
+    );
+    assert_eq!(outcome.failed, [], "the stop cut the copy short");
+    let pending: BTreeSet<&str> = outcome
+        .pending
+        .iter()
+        .map(|pending| pending.key.as_str())
+        .collect();
+    for object in SegmentObject::ALL {
+        assert!(pending.contains(key(&copy_root(), 20, 29, object).as_str()));
+    }
+}
+
 /// The pass asks once and streams the rest, and the shard remembers the
 /// refusal for the passes after it.
 #[test]

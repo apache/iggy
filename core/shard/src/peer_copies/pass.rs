@@ -823,7 +823,8 @@ impl CopyPass {
     /// first and those that failed before last. Each is listed once its
     /// objects are stored, in one version with the copies that ended while
     /// the version before was stored. A segment whose copy fails leaves the
-    /// others to go on.
+    /// others to go on. Once a version cannot be stored, no copy starts
+    /// another object, and the pass waits for the copies in flight.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
@@ -869,12 +870,14 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
+        let halted = Cell::new(false);
+        let halted = &halted;
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
             .map(|segment| async move {
                 let mut copied = CopiedSegment::default();
                 let result = self
-                    .copy_segment(own, peer, segment, &mut copied, token)
+                    .copy_segment(own, peer, segment, &mut copied, halted, token)
                     .await;
                 (segment, copied, result)
             })
@@ -894,11 +897,14 @@ impl CopyPass {
                 match result {
                     Ok(()) => stored.push(segment),
                     Err(error) => {
-                        outcome.failed.push(bounds(segment));
                         if copied.sent {
                             self.queue_objects(segment, outcome);
                         }
-                        let _: &mut String = first_error.get_or_insert(error);
+                        // A copy that the stop cut short did not fail.
+                        if stopped.is_none() {
+                            outcome.failed.push(bounds(segment));
+                            let _: &mut String = first_error.get_or_insert(error);
+                        }
                     }
                 }
             }
@@ -909,6 +915,7 @@ impl CopyPass {
                 && let Err(error) = self.list_copied(own, &stored, outcome, token).await
             {
                 stopped = Some(error);
+                halted.set(true);
             }
             if stopped.is_some() {
                 // A write that failed may have stored the version, or another
@@ -955,13 +962,14 @@ impl CopyPass {
     }
 
     /// Copy the `.index` and then the `.log` of `segment`, counting what it
-    /// did in `copied`.
+    /// did in `copied`, and copy no further object once `halted` is set.
     async fn copy_segment(
         &self,
         own: &dyn PeerCopyStore,
         peer: &Rc<dyn RemoteObjects>,
         segment: &ManifestSegment,
         copied: &mut CopiedSegment,
+        halted: &Cell<bool>,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
@@ -978,6 +986,9 @@ impl CopyPass {
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
         for (segment_object, size, crc32c) in objects {
+            if halted.get() {
+                return Err("the pass stopped".to_owned());
+            }
             let from = self.peer_key(segment, segment_object);
             let to = self.copy_key(&self.wanted, segment, segment_object);
             let copied_key = CopiedKey {
