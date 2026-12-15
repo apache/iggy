@@ -1928,6 +1928,7 @@ async fn recover_loaded_log(
     let recovered = recover_partition_segments(
         partitions_config,
         namespace,
+        partition_metadata.created_revision,
         runtime_options,
         &load.partition_stats,
         segment_checkpoint,
@@ -2290,6 +2291,7 @@ fn restore_partition_offsets(
 async fn recover_partition_segments(
     partitions_config: &PartitionsConfig,
     namespace: IggyNamespace,
+    created_revision: u64,
     runtime_options: TopicRuntimeOptions,
     stats: &PartitionStats,
     checkpoint: Option<SegmentPosition>,
@@ -2313,6 +2315,7 @@ async fn recover_partition_segments(
         load_tiered_segments(
             partitions_config,
             namespace,
+            created_revision,
             segment_size,
             persisted,
             stats,

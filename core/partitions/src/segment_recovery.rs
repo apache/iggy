@@ -33,8 +33,8 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::{
-    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, chain_path, read_chain,
-    truncate_chain,
+    Chain, ChainError, ChainRecord, ObjectPrefix, SegmentRecord, chain_path, object_prefix,
+    read_chain, truncate_chain,
 };
 use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
 use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
@@ -56,9 +56,11 @@ use tracing::{debug, error, info, warn};
 
 mod file_scanner;
 mod index_anchor;
+mod trimmed;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
 use index_anchor::{find_provable_index_anchor, index_is_consistent};
+use trimmed::{sweep_trimmed_local_segments, verify_trimmed_front, verify_trimmed_prefix};
 
 const LOG_EXTENSION: &str = "log";
 const INDEX_EXTENSION: &str = "index";
@@ -458,6 +460,25 @@ pub enum PartitionRecoveryRefusal {
         /// The trim point the chain records.
         trim_point: u64,
     },
+    /// A local file begins in the retired range but recovery cannot prove
+    /// that the trim point covers the whole file.
+    #[error("local segment {start_offset} is not fully covered by trim point {trim_point}")]
+    LocalSegmentNotCoveredByTrimPoint {
+        /// The file's start offset.
+        start_offset: u64,
+        /// The durable trim point.
+        trim_point: u64,
+    },
+    /// Only retired local files remain, but the chain still names live data.
+    #[error(
+        "no live segment found for chain record at {start_offset} above trim point {trim_point}"
+    )]
+    MissingUntrimmedSegment {
+        /// The first live segment named by the chain.
+        start_offset: u64,
+        /// The durable trim point.
+        trim_point: u64,
+    },
     /// The chain file of a tiered partition is gone, and the offsets from
     /// `from` to `to` below the local front are accounted for neither on
     /// disk nor in the store.
@@ -827,6 +848,8 @@ pub async fn load_persisted_segments_with_checkpoint(
 /// [`RecoveredLog::stems_without_log`]: an eviction keeps exactly those
 /// files, so they are the only local trace of a front that left the disk.
 /// With no `.log` at all, every one of them stays.
+/// Recovery uses the trim point only after checking the chain against
+/// `namespace` and `created_revision`.
 ///
 /// # Errors
 ///
@@ -834,6 +857,7 @@ pub async fn load_persisted_segments_with_checkpoint(
 pub async fn load_tiered_segments(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
+    created_revision: u64,
     segment_size: IggyByteSize,
     durable_segments: bool,
     stats: &PartitionStats,
@@ -846,7 +870,7 @@ pub async fn load_tiered_segments(
         durable_segments,
         stats,
         checkpoint,
-        SegmentFiles::TieredLogs,
+        SegmentFiles::TieredLogs { created_revision },
     )
     .await
 }
@@ -953,7 +977,7 @@ enum SegmentFiles {
     Logs,
     /// Messages of a partition whose evicted segments leave their `.index`
     /// and `.anchor` behind.
-    TieredLogs,
+    TieredLogs { created_revision: u64 },
     /// Whole batches or placed ones, one shape per segment.
     EitherShape,
 }
@@ -981,8 +1005,17 @@ async fn load_segments(
     // Read before the sweep, which must keep the `.index` and `.anchor` of
     // every segment whose `.log` left the disk.
     let mut chain = read_partition_chain(identity).await?;
+    let trim_point = chain.as_ref().and_then(Chain::trim_point);
+    let tiered_logs = matches!(files, SegmentFiles::TieredLogs { .. });
+    if let (SegmentFiles::TieredLogs { created_revision }, Some(chain)) = (files, chain.as_ref())
+        && chain.prefix != object_prefix(namespace, created_revision)
+    {
+        return Err(identity.refusal(PartitionRecoveryRefusal::ForeignChain {
+            recorded: chain.prefix,
+        }));
+    }
     let remote = chain.as_ref().map_or_default(remote_segments);
-    let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
+    let keep_front_stems = tiered_logs && chain.is_none();
     // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
     // orphan `.index` files, never a `.log`, so the log stems it already
     // collects ARE the post-sweep start-offset set. Note the error policy is
@@ -993,12 +1026,6 @@ async fn load_segments(
         stems_without_log,
     } = sweep_scratch_files_and_collect_offsets(&partition_path, &remote, keep_front_stems).await?;
     start_offsets.sort_unstable();
-    let tiered = tiered_prefix(identity, &remote, &start_offsets, checkpoint)?;
-    if let Some(checkpoint) = checkpoint {
-        start_offsets.retain(|offset| {
-            *offset < checkpoint.next_offset || *offset == checkpoint.start_offset
-        });
-    }
 
     let max_size = segment_size;
     let mut scratch = ScanScratch::default();
@@ -1011,17 +1038,32 @@ async fn load_segments(
         max_size,
     };
 
+    let first_live = match (tiered_logs, chain.as_ref(), trim_point) {
+        (true, Some(chain), Some(trim_point)) => {
+            verify_trimmed_prefix(&load, chain, trim_point, &start_offsets, &mut scratch).await?
+        }
+        _ => 0,
+    };
+    let (trimmed, local_starts) = start_offsets.split_at(first_live);
+    let tiered = tiered_prefix(identity, &remote, local_starts, checkpoint)?;
+
     // Pass A: derive every segment's bounds without touching an existing
     // byte (the only write is each rebuilt index staged to a fresh
     // `.staging` scratch file). Nothing moves until the WHOLE chain is
     // accepted, so a refusal raised by a later segment (or by the chain
     // guard) leaves the earlier segments' files byte-identical for the
     // caller's quarantine to keep.
-    let mut planned = Vec::with_capacity(tiered.len() + start_offsets.len());
+    let mut planned = Vec::with_capacity(tiered.len() + local_starts.len());
     for record in &tiered {
         planned.push(PlannedSegment::tiered(config, namespace, record, max_size));
     }
-    for start_offset in start_offsets {
+    for &start_offset in local_starts {
+        if let Some(checkpoint) = checkpoint
+            && start_offset >= checkpoint.next_offset
+            && start_offset != checkpoint.start_offset
+        {
+            continue;
+        }
         let previous_end = planned.last().map(|previous| previous.segment.end_offset);
         planned.push(plan_local_segment(&load, start_offset, previous_end, &mut scratch).await?);
     }
@@ -1030,18 +1072,14 @@ async fn load_segments(
         last.segment.sealed = false;
     }
 
-    // Local on purpose: metadata at boot can trail the last truncation this
-    // replica enforced, so comparing with it would refuse healthy replicas.
-    if let (Some(trim_point), Some(first)) =
-        (chain.as_ref().and_then(Chain::trim_point), planned.first())
-        && first.segment.start_offset > trim_point.saturating_add(1)
-    {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
-                first_start: first.segment.start_offset,
-                trim_point,
-            }),
-        );
+    if let (Some(chain), Some(trim_point)) = (chain.as_ref(), trim_point) {
+        verify_trimmed_front(
+            identity,
+            chain,
+            trim_point,
+            planned.first(),
+            !trimmed.is_empty(),
+        )?;
     }
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
@@ -1067,6 +1105,7 @@ async fn load_segments(
     for plan in planned {
         recovered.push(open_planned_segment(identity, checkpoint, stats, plan).await?);
     }
+    sweep_trimmed_local_segments(&load, trimmed).await;
 
     Ok(RecoveredLog {
         segments: recovered,

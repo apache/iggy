@@ -525,6 +525,7 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
     let recovered = crate::segment_recovery::load_tiered_segments(
         &config,
         IggyNamespace::new(1, 1, 0),
+        PREFIX.created_revision,
         config.segment_size,
         false,
         &PartitionStats::default(),

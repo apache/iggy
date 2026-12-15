@@ -55,6 +55,219 @@ fn fixture() -> Fixture {
     fixture_at(&STARTS)
 }
 
+#[compio::test]
+async fn given_trimmed_local_files_when_recovering_should_load_only_the_live_tail() {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(0)),
+            ChainRecord::TrimPoint(2),
+        ])
+        .await;
+    let recovered = fixture.recover_tiered().await.unwrap();
+    assert_eq!(
+        layout(&recovered),
+        [
+            (3, 5, SegmentLocation::Local),
+            (6, 8, SegmentLocation::Local)
+        ]
+    );
+    assert!(!Path::new(&fixture.messages_path(0)).exists());
+    assert!(!Path::new(&fixture.index_path(0)).exists());
+}
+
+#[compio::test]
+async fn given_a_partial_trim_unlink_when_recovering_should_load_the_checkpointed_tail() {
+    for checkpointed in [false, true] {
+        let fixture = fixture();
+        fixture
+            .write_chain(&[
+                ChainRecord::Sealed(fixture.record(0)),
+                ChainRecord::Sealed(fixture.record(1)),
+                ChainRecord::TrimPoint(5),
+            ])
+            .await;
+        fixture.unlink_log(3);
+        fs::write(fixture.anchor_path(3), []).unwrap();
+        fs::remove_file(fixture.index_path(0)).unwrap();
+        let checkpoint = checkpointed.then_some(SegmentPosition {
+            start_offset: 6,
+            length: fixture.logs[2].len() as u64,
+            next_offset: 9,
+            first_timestamp: FIXTURE_TIMESTAMP,
+        });
+        let recovered = load_tiered_segments(
+            &fixture.config,
+            IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+            PREFIX.created_revision,
+            IggyByteSize::from(SEGMENT_MAX_SIZE),
+            false,
+            &PartitionStats::default(),
+            checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(layout(&recovered), [(6, 8, SegmentLocation::Local)]);
+        assert!(!Path::new(&fixture.messages_path(0)).exists());
+        assert!(!Path::new(&fixture.index_path(3)).exists());
+        assert!(!Path::new(&fixture.anchor_path(3)).exists());
+        assert!(!Path::new(&format!("{}{STAGING_SUFFIX}", fixture.index_path(0))).exists());
+    }
+}
+
+#[compio::test]
+async fn given_a_gap_above_the_trim_point_when_recovering_should_refuse_without_unlinking() {
+    let fixture = fixture();
+    fixture.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    fixture.unlink_log(3);
+    assert!(matches!(
+        fixture.tiered_refusal().await,
+        PartitionRecoveryRefusal::FrontAboveTrimPoint {
+            first_start: 6,
+            trim_point: 2
+        }
+    ));
+    assert!(Path::new(&fixture.messages_path(0)).exists());
+}
+
+#[compio::test]
+async fn given_a_segment_overlapping_the_trim_point_when_recovering_should_leave_it_in_place() {
+    let fixture = fixture();
+    fixture.write_chain(&[ChainRecord::TrimPoint(1)]).await;
+
+    assert!(matches!(
+        fixture.tiered_refusal().await,
+        PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
+            start_offset: 0,
+            trim_point: 1
+        }
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+}
+
+#[compio::test]
+async fn given_a_foreign_trim_record_when_recovering_should_refuse_before_unlinking() {
+    let fixture = fixture();
+    let foreign = ObjectPrefix {
+        created_revision: PREFIX.created_revision + 1,
+        ..PREFIX
+    };
+    fixture
+        .write_chain_for(&foreign, &[ChainRecord::TrimPoint(2)])
+        .await;
+    let anchor = fixture.anchor_path(0);
+    fs::write(&anchor, []).unwrap();
+
+    assert!(matches!(
+        fixture.tiered_refusal().await,
+        PartitionRecoveryRefusal::ForeignChain { recorded } if recorded == foreign
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    assert!(Path::new(&fixture.index_path(0)).exists());
+    assert!(Path::new(&anchor).exists());
+}
+
+#[compio::test]
+async fn given_a_live_chain_record_for_a_trimmed_file_when_recovering_should_refuse() {
+    for remote in [false, true] {
+        let fixture = fixture();
+        let conflicting = SegmentRecord {
+            end_offset: 4,
+            ..fixture.record(0)
+        };
+        let record = if remote {
+            ChainRecord::Remote(conflicting)
+        } else {
+            ChainRecord::Sealed(conflicting)
+        };
+        fixture
+            .write_chain(&[record, ChainRecord::TrimPoint(2)])
+            .await;
+
+        assert!(matches!(
+            fixture.tiered_refusal().await,
+            PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint {
+                start_offset: 0,
+                trim_point: 2
+            }
+        ));
+        assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+        assert!(Path::new(&fixture.index_path(0)).exists());
+    }
+}
+
+#[compio::test]
+async fn given_an_interior_live_gap_after_trim_when_recovering_should_refuse_without_unlinking() {
+    let fixture = fixture_at(&[0, 3, 9]);
+    fixture.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+
+    assert!(matches!(
+        fixture.tiered_refusal().await,
+        PartitionRecoveryRefusal::Hole {
+            previous_start: 3,
+            previous_end: 5,
+            next_start: 9,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+}
+
+#[compio::test]
+async fn given_only_trimmed_files_when_recovering_should_require_any_live_segment_named_by_the_chain()
+ {
+    for has_live_record in [false, true] {
+        let fixture = fixture();
+        fixture.unlink_log(3);
+        fixture.unlink_log(6);
+        let mut records = vec![ChainRecord::TrimPoint(2)];
+        if has_live_record {
+            records.push(ChainRecord::Sealed(fixture.record(1)));
+        }
+        fixture.write_chain(&records).await;
+
+        if has_live_record {
+            assert!(matches!(
+                fixture.tiered_refusal().await,
+                PartitionRecoveryRefusal::MissingUntrimmedSegment {
+                    start_offset: 3,
+                    trim_point: 2
+                }
+            ));
+            assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+        } else {
+            let recovered = fixture.recover_tiered().await.unwrap();
+            assert!(recovered.segments.is_empty());
+            assert!(!Path::new(&fixture.messages_path(0)).exists());
+        }
+    }
+}
+
+#[compio::test]
+async fn given_trimmed_residue_before_a_remote_segment_when_recovering_should_keep_the_remote_prefix()
+ {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::TrimPoint(2),
+            ChainRecord::Remote(fixture.record(1)),
+        ])
+        .await;
+    fixture.unlink_log(3);
+
+    let recovered = fixture.recover_tiered().await.unwrap();
+
+    assert_eq!(
+        layout(&recovered),
+        [
+            (3, 5, SegmentLocation::Remote),
+            (6, 8, SegmentLocation::Local)
+        ]
+    );
+    assert!(!Path::new(&fixture.messages_path(0)).exists());
+    assert!(Path::new(&fixture.index_path(3)).exists());
+}
+
 fn fixture_at(starts: &[u64]) -> Fixture {
     let root = tempdir().unwrap();
     let config = test_config(&root);
@@ -99,7 +312,11 @@ impl Fixture {
     }
 
     async fn write_chain(&self, records: &[ChainRecord]) {
-        create_chain(&self.directory, &PREFIX).await.unwrap();
+        self.write_chain_for(&PREFIX, records).await;
+    }
+
+    async fn write_chain_for(&self, prefix: &ObjectPrefix, records: &[ChainRecord]) {
+        create_chain(&self.directory, prefix).await.unwrap();
         let path = chain_path(&self.directory);
         for (index, record) in records.iter().enumerate() {
             append_record(&path, (HEADER_SIZE + index * RECORD_SIZE) as u64, record)
@@ -144,6 +361,7 @@ impl Fixture {
         load_tiered_segments(
             &self.config,
             IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+            PREFIX.created_revision,
             IggyByteSize::from(SEGMENT_MAX_SIZE),
             false,
             &PartitionStats::default(),
@@ -154,6 +372,14 @@ impl Fixture {
 
     fn anchor_path(&self, start_offset: u64) -> String {
         anchor_path(&self.directory, start_offset)
+    }
+
+    async fn tiered_refusal(&self) -> PartitionRecoveryRefusal {
+        match self.recover_tiered().await {
+            Err(PartitionRecoveryError::Refused { reason, .. }) => reason,
+            Err(error) => panic!("expected a refusal, got {error}"),
+            Ok(_) => panic!("expected a refusal, the chain was accepted"),
+        }
     }
 
     async fn refusal(&self, checkpoint: Option<SegmentPosition>) -> PartitionRecoveryRefusal {
