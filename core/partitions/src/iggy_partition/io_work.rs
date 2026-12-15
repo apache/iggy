@@ -263,6 +263,30 @@ where
         true
     }
 
+    /// Only the pump can cancel the receiver. Keep its lease until even
+    /// detached reads and writes have stopped using the partition files.
+    pub fn cancel_retired_transfer(&mut self) {
+        if !self.io_active.is_retiring() {
+            return;
+        }
+        self.transfer_rearm = None;
+        if self.io_active.has_work() {
+            if let Some(session) = self.transfer_mut() {
+                session.scan = None;
+                session.spill = None;
+                session.seed = None;
+            }
+            return;
+        }
+        self.transfer = None;
+        if matches!(
+            self.transition,
+            Some(PendingPartitionTransition::Install(_))
+        ) {
+            self.transition = None;
+        }
+    }
+
     /// Whether a deferred primary transfer still waits for its drain.
     #[must_use]
     pub const fn primary_transfer_pending(&self) -> bool {

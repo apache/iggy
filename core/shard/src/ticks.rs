@@ -132,6 +132,11 @@ where
             self.metrics.set_wal_reload_budget(bytes_max);
         }
         let levels = partitions.gauge_sums();
+        if let Some(sender) = self.senders.get(usize::from(self.id)) {
+            sender
+                .placement()
+                .set_failover_pending(levels.failover_pending != 0);
+        }
         partitions.set_recovering_partitions(levels.recovery_backlog);
         self.metrics
             .set_partitions_storage_recovering(levels.storage_recovering);
@@ -313,7 +318,6 @@ where
             votes,
             held_by_sweep: 0,
             held_by_inflight: 0,
-            failover_pending: false,
             walks: 0,
             walk_cursor: None,
             fatal: None,
@@ -365,11 +369,6 @@ where
                 partition_io_wait_depth = self.partition_io.wait_depth(),
                 "held partition heartbeat votes"
             );
-        }
-        if let Some(sender) = self.senders.get(usize::from(self.id)) {
-            sender
-                .placement()
-                .set_failover_pending(sweep.failover_pending);
         }
         for kind in ConsumerKind::ALL {
             self.metrics
@@ -829,10 +828,11 @@ where
     async fn tick_partition_group(&self, namespace: IggyNamespace, sweep: &mut GroupSweep) {
         let partitions = self.plane.partitions();
         let Some(partition) = partitions.get_by_ns(&namespace) else {
-            if sweep.fatal.is_none() {
-                sweep.fatal = partitions
-                    .get_io_owner(&namespace)
-                    .and_then(|owner| owner.fatal().cloned());
+            if let Some(owner) = partitions.get_io_owner(&namespace) {
+                owner.cancel_retired_transfer();
+                if sweep.fatal.is_none() {
+                    sweep.fatal = owner.fatal().cloned();
+                }
             }
             return;
         };
@@ -995,10 +995,6 @@ where
                 sweep.held_by_sweep += 1;
             }
         }
-        sweep.failover_pending |= waiting
-            || voted
-            || consensus.view_change_in_flight()
-            || partition.primary_transfer_pending();
         partition.ensure_materialization_recovery();
         // The tick emits view-scoped sends (heartbeats, view-change
         // retransmits), so it persists first like every dispatch site;
@@ -1828,7 +1824,6 @@ struct GroupSweep {
     votes: HeartbeatBudget,
     held_by_sweep: usize,
     held_by_inflight: usize,
-    failover_pending: bool,
     /// Commit walks this sweep has run, against
     /// `PARTITION_WALKS_PER_TICK_MAX`.
     walks: usize,

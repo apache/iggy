@@ -92,6 +92,32 @@ async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_rese
 }
 
 #[compio::test]
+async fn given_a_tombstoned_receiver_when_deletion_stalls_should_release_capacity_for_its_source() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [retiring, waiting] = [3, 4].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&owner, &bus, directory.path(), retiring).await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(partitions.recovery_at_capacity(1));
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 1);
+    partitions.tombstone(retiring);
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert_eq!(partitions.transfers_inflight(), 0);
+    assert!(!partitions.recovery_at_capacity(1));
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
+    arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+    assert!(
+        partitions
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_some()
+    );
+}
+
+#[compio::test]
 async fn given_missing_voters_when_a_source_is_busy_should_park_and_wake_in_order() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
@@ -798,6 +824,33 @@ async fn given_two_backups_when_heartbeat_votes_are_due_should_start_apart_and_f
         assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
         assert!(!sender.placement().failover_pending());
     }
+}
+
+#[compio::test]
+async fn given_a_sleeping_voter_when_the_next_sweep_skips_it_should_still_hold_off_moves() {
+    const HEARTBEAT_TICKS: u64 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let ns = IggyNamespace::new(0, 0, 0);
+    let slot = partitions.insert(ns, quiet_backup(&bus, ns, HEARTBEAT_TICKS));
+    for _ in 0..HEARTBEAT_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    assert!(
+        partitions
+            .peek_by_ns(&ns)
+            .unwrap()
+            .consensus()
+            .votes_to_leave_view()
+    );
+    assert!(sender.placement().failover_pending());
+    assert!(partitions.sleeper(*slot, owner.ticks() + 1).is_some());
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(sender.placement().failover_pending());
+    partitions.remove(&ns).unwrap();
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert!(!sender.placement().failover_pending());
 }
 
 #[compio::test]

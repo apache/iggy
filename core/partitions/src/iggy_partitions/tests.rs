@@ -1494,6 +1494,35 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
     assert_eq!(partitions.gauge_sums(), GaugeShare::default());
 }
 
+#[compio::test]
+async fn given_a_tombstoned_copy_when_settling_should_keep_only_its_resource_charges() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partitions = shard_with_ring_budget(usize::MAX, &[namespace]);
+    grow_ring(&partitions, namespace, RING_OPS).await;
+    partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .begin_storage_recovery();
+    partitions.settle(&namespace, None);
+    let before = partitions.gauge_sums();
+    assert_eq!(before.storage_recovering, 1);
+    assert_eq!(before.recovery_backlog, 1);
+    assert!(before.repair_ring_bytes > 0);
+    partitions.tombstone(namespace);
+    partitions.settle(&namespace, None);
+    assert_eq!(
+        partitions.gauge_sums(),
+        GaugeShare {
+            storage_recovering: 0,
+            recovery_backlog: 0,
+            ..before
+        }
+    );
+    drop(partitions.remove(&namespace));
+    assert_eq!(partitions.gauge_sums(), GaugeShare::default());
+}
+
 /// The marker is the only sign of a refused partition that a node which
 /// boots and exits 0 leaves, so the refusal itself has to write it.
 #[test]

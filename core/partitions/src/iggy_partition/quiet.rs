@@ -86,10 +86,17 @@ where
         let (repair_ring_entries, repair_ring_bytes) = self.repair_ring_occupancy();
         let (poll_window_offsets, poll_window_bytes) = self.log.journal().inner.window_occupancy();
         let (stored_segments_missing, stored_segments_diverged) = self.stored_segment_findings();
+        let live = !self.io_active.is_retiring();
         let recovering = self.consensus.is_storage_recovering();
         GaugeShare {
-            storage_recovering: usize::from(recovering),
-            recovery_backlog: usize::from(recovering || self.materialization_missing),
+            storage_recovering: usize::from(live && recovering),
+            recovery_backlog: usize::from(live && (recovering || self.materialization_missing)),
+            failover_pending: usize::from(
+                live && (self.consensus.votes_to_leave_view()
+                    || self.consensus.view_change_in_flight()
+                    || self.primary_transfer_pending()
+                    || self.consensus.heartbeat_timed_out()),
+            ),
             wal_disk_bytes,
             wal_retained_bytes,
             wal_reload_bytes,
