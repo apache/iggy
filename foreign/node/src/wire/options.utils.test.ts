@@ -148,4 +148,26 @@ describe('deserializePrefixedOptions', () => {
     assert.throws(cut, DeserializeError);
     assert.throws(cut, /overruns the payload/);
   });
+
+  it('reports the needed byte count, not the end offset, at a nonzero pos', () => {
+    // `cause.lookup` is the number of bytes the read needs at `pos`, the way
+    // every sibling decoder reports it. Reporting the absolute end offset
+    // instead makes it exceed `buffer_size` and misstate the shortfall.
+    const pos = 34;
+    const declared = 10;
+    const prefixSize = 4;
+    const buffer = Buffer.alloc(pos + prefixSize + 5);
+    buffer.writeUInt32LE(declared, pos);
+
+    try {
+      deserializePrefixedOptions(buffer, pos);
+      assert.fail('expected a DeserializeError');
+    } catch (error) {
+      assert.ok(error instanceof DeserializeError);
+      const cause = error.cause as Record<string, unknown>;
+      assert.equal(cause.position, pos);
+      assert.equal(cause.buffer_size, buffer.length);
+      assert.equal(cause.lookup, prefixSize + declared);
+    }
+  });
 });

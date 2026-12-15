@@ -174,7 +174,7 @@ The client constructor accepts a few options:
 - **Errors**: the package exports `ResponseError`, `DeserializeError`, `ProtocolFrameError`, and `VsrEvictionError` for precise error handling.
   For example, `client.client.list()` returns `[]` for an empty list and rejects with `DeserializeError` if the reply ends partway through a client record.
 
-> Unreleased: `client.stream.get()` and `client.topic.get()` reject with `DeserializeError` the same way when the reply ends partway through a stream or topic record. `0.11.0` throws `RangeError` instead.
+> Unreleased: `client.stream.get()` and `client.topic.get()` reject with `DeserializeError` the same way when the reply ends partway through a stream or topic record. On `0.11.0` a reply cut in the fixed part or the name throws `RangeError`, and one cut inside an options block throws a plain `Error`, so catching `RangeError` alone misses it.
 
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 

@@ -313,7 +313,7 @@ export const deserializePrefixedOptions = (
     throw new DeserializeError(
       `Options block overruns the payload: ${length} bytes declared at ${pos}, ` +
       `${p.length - pos - OPTIONS_LENGTH_PREFIX_SIZE} available`,
-      { cause: { position: pos, buffer_size: p.length, lookup: end } });
+      { cause: { position: pos, buffer_size: p.length, lookup: end - pos } });
   const options = deserializeOptions(p, pos + OPTIONS_LENGTH_PREFIX_SIZE, end);
   return { bytesRead: OPTIONS_LENGTH_PREFIX_SIZE + length, options };
 };
