@@ -55,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
+mod activation_faults;
 mod client_liveness;
 mod controller;
 mod evidence;
