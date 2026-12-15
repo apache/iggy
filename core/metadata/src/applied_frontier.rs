@@ -192,8 +192,9 @@ impl AppliedFrontier {
         before & !STORE_MUTATIONS_FENCED == 0
     }
 
-    /// [`Self::fence_store_mutations`], for the tests of the shards that
-    /// admit the mutations.
+    /// Fence or unfence the store writes of this node as its store duties
+    /// do, for the tests of the shards that admit the mutations. True when
+    /// no store mutation was in flight before the call.
     #[cfg(any(test, feature = "simulator"))]
     pub fn fence_store_mutations_for_tests(&self, fenced: bool) -> bool {
         self.fence_store_mutations(fenced)
