@@ -882,15 +882,19 @@ fn shard_with_ring_budget(
 
 #[test]
 fn given_shards_sharing_one_receive_slot_when_a_session_ends_should_admit_the_other_shard() {
-    let slots = Arc::new(AtomicUsize::new(1));
-    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(Arc::clone(&slots));
+    let slots = TransferSlots::new(1);
+    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots.clone());
     let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
     let session = first.try_transfer_slot(4).unwrap();
     assert!(second.try_transfer_slot(4).is_none());
     assert_eq!(first.transfers_inflight(), 1);
     drop(session);
     assert_eq!(first.transfers_inflight(), 0);
+    first.set_recovering_partitions(2);
+    assert!(first.recovery_at_capacity(4));
     assert!(second.try_transfer_slot(4).is_some());
+    first.set_recovering_partitions(0);
+    assert!(!first.recovery_at_capacity(4));
 }
 
 #[compio::test]

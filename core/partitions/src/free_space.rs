@@ -249,6 +249,25 @@ pub struct TransferSlot {
     pub(crate) node_permit: Option<Rc<NodeTransferSlot>>,
 }
 
+/// The memory limit is fixed at boot. Placement needs it even when a
+/// transfer has returned its permit between retries.
+#[derive(Clone, Debug)]
+pub struct TransferSlots {
+    pub(crate) capacity: usize,
+    pub(crate) available: Arc<AtomicUsize>,
+}
+
+impl TransferSlots {
+    /// Share the node's receive capacity across its partition shards.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            available: Arc::new(AtomicUsize::new(capacity)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct NodeTransferSlot(Arc<AtomicUsize>);
 

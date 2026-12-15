@@ -57,6 +57,9 @@ pub(super) struct PlacementState {
     visible: Option<VisibleCounts>,
     reservations: AHashMap<(u64, u128), PlacementCounts>,
     eligible: Option<(u32, Vec<bool>)>,
+    /// Reachable nodes that declined new primaries. They can still hold a
+    /// follower or answer a probe to give up a healthy primary.
+    followers: u32,
     /// A readiness coordinator has reported. A metadata plane without one has
     /// no evidence to wait for and counts every node as ready.
     readiness_reported: bool,
@@ -208,9 +211,11 @@ impl PlacementState {
         )
     }
 
-    pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool]) {
+    pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool], followers: u32) {
         self.readiness_reported = true;
         self.eligible = (!eligible.is_empty()).then(|| (view, eligible.to_vec()));
+        self.followers = followers;
+        self.last_scan = None;
     }
 
     pub(super) fn observe(&mut self, streams: &Streams, reports: &[PartitionPlacementView]) {
@@ -289,7 +294,8 @@ impl PlacementState {
         inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
     ) -> Option<PartitionPrimaryTransfer> {
         let replica_count = usize::from(replicas);
-        let available = eligible.iter().filter(|&&available| available).count();
+        let available = eligible.iter().filter(|&&available| available).count()
+            + self.followers.count_ones() as usize;
         if available < 2 || available <= replica_count / 2 {
             return None;
         }
@@ -419,7 +425,15 @@ impl PlacementState {
                 .min_by_key(|&(_, &node)| {
                     let (primaries, replicas) = load(node);
                     let shares_rack = rack(node).is_some_and(|rack| used_racks.contains(&rack));
-                    (!ready(node), shares_rack, replicas, primaries, node)
+                    let offline = !ready(node) && self.followers & node_mask(&[node]) == 0;
+                    (
+                        offline,
+                        !ready(node),
+                        shares_rack,
+                        replicas,
+                        primaries,
+                        node,
+                    )
                 })
                 .ok_or(IggyError::TransientNotAccepted)?;
             let _: u8 = candidates.swap_remove(index);
@@ -611,17 +625,18 @@ impl PlacementState {
         }
         let (_, classes) = self.classes.as_ref()?;
         let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
+        let live = |node: u8| ready(node) || self.followers & node_mask(&[node]) != 0;
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
         let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
-                if !ready(source) {
+                if !live(source) {
                     return None;
                 }
-                let ready_members = members.nodes().iter().filter(|node| ready(**node)).count();
-                if ready_members < quorum_view_change(members.len()) {
+                let voters = members.nodes().iter().filter(|node| live(**node)).count();
+                if voters < quorum_view_change(members.len()) {
                     return None;
                 }
                 let target = members

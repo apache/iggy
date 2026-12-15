@@ -923,7 +923,7 @@ fn given_factor_outside_the_cluster_when_placing_should_refuse() {
 #[test]
 fn given_a_down_node_when_placing_should_use_it_only_when_too_few_are_up() {
     let mut placement = PlacementState::default();
-    placement.observe_replicas(0, &[true, false, true]);
+    placement.observe_replicas(0, &[true, false, true], 0);
     for _ in 0..4 {
         let mut counts = PlacementCounts::new(3);
         assert_eq!(
@@ -939,6 +939,24 @@ fn given_a_down_node_when_placing_should_use_it_only_when_too_few_are_up() {
             "a down node never leads"
         );
     }
+}
+
+#[test]
+fn given_a_full_receiver_and_an_offline_node_when_placing_two_copies_should_use_the_reachable_follower()
+ {
+    let mut placement = PlacementState::default();
+    let mut counts = PlacementCounts::new(3);
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[1]));
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![1, 2], 1)),
+        "only node 2 can lead, but node 1 can acknowledge writes"
+    );
+    placement.observe_replicas(0, &[false, false, true], node_mask(&[0]));
+    assert_eq!(
+        placement.select(&mut counts, 0, Some(2)),
+        Ok((vec![0, 2], 1))
+    );
 }
 
 #[test]
@@ -1049,7 +1067,7 @@ fn given_the_busiest_node_has_no_lighter_member_when_rebalancing_should_move_ano
 fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever_the_gap() {
     let first = IggyNamespace::new(0, 0, 0);
     let second = IggyNamespace::new(0, 0, 1);
-    let rebalance = |maintained: bool| {
+    let rebalance = |maintained: bool, eligible: &[bool], followers: u32| {
         let mut inner = learner_fixture();
         if maintained {
             let request = resolved_request(
@@ -1068,16 +1086,32 @@ fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever
             view,
         });
         placement.observe(&streams, &views);
+        placement.observe_replicas(0, eligible, followers);
         let draining = placement.committed_counts(&streams, 3).draining;
         let transfer =
-            placement.primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES);
+            placement.primary_rebalance_candidate(&streams, 3, eligible, None, &NO_MOVES);
         (
             draining,
             transfer.map(|transfer| (transfer.namespace, transfer.target)),
         )
     };
-    assert_eq!(rebalance(false), (0, None), "a gap of one moves nothing");
-    assert_eq!(rebalance(true), (0b001, Some((first, 2))));
+    assert_eq!(
+        rebalance(false, &[true; 3], 0),
+        (0, None),
+        "a gap of one moves nothing"
+    );
+    assert_eq!(rebalance(true, &[true; 3], 0), (0b001, Some((first, 2))));
+    assert_eq!(
+        rebalance(true, &[false, true, true], node_mask(&[0])),
+        (0b001, Some((first, 2))),
+        "a full receiver can still hand off its primary"
+    );
+    assert_eq!(
+        rebalance(true, &[true, true, false], node_mask(&[2])),
+        (0b001, Some((first, 1))),
+        "a full receiver cannot take the primary"
+    );
+    assert_eq!(rebalance(true, &[false, true, true], 0), (0b001, None));
 }
 
 #[test]
@@ -1091,7 +1125,11 @@ fn given_sparse_voters_after_removal_when_creating_a_partition_should_use_only_t
     });
     let streams = Streams::from(inner);
     let mut placement = PlacementState::default();
-    placement.observe_replicas(3, &[false, true, true, false, false, false, false, false]);
+    placement.observe_replicas(
+        3,
+        &[false, true, true, false, false, false, false, false],
+        0,
+    );
     let mut counts = placement.committed_counts(&streams, 3);
     assert_eq!(
         placement.select(&mut counts, 3, Some(3)),
@@ -1140,7 +1178,7 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
         Ok((vec![0, 1], 0)),
         "without a coordinator every node counts as ready"
     );
-    placement.observe_replicas(1, &[false, true, true]);
+    placement.observe_replicas(1, &[false, true, true], 0);
     assert_eq!(
         placement.select(&mut counts(), 1, None),
         Ok((Vec::new(), 1))
@@ -1152,18 +1190,18 @@ fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_
             "evidence from an older view must not place factor {factor:?}"
         );
     }
-    placement.observe_replicas(2, &[false; 3]);
+    placement.observe_replicas(2, &[false; 3], 0);
     assert_eq!(
         placement.select(&mut counts(), 2, None),
         Err(IggyError::TransientNotAccepted)
     );
-    placement.observe_replicas(2, &[]);
+    placement.observe_replicas(2, &[], 0);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(1)),
         Err(IggyError::TransientNotAccepted),
         "cleared evidence must not presume every node ready"
     );
-    placement.observe_replicas(2, &[true, false, true]);
+    placement.observe_replicas(2, &[true, false, true], 0);
     assert_eq!(
         placement.select(&mut counts(), 2, Some(2)),
         Ok((vec![0, 2], 0))

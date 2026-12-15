@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::free_space::TransferLease;
+use crate::free_space::{TransferLease, TransferSlots};
 use crate::iggy_partition::ReliefFlush;
 use crate::poll_plan::{PollPlan, PollReadResult};
 use crate::primary_flow::PrimaryFlows;
@@ -51,7 +51,7 @@ use std::ops::RangeInclusive;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::Waker;
 use tracing::{error, info, warn};
 
@@ -195,7 +195,7 @@ where
     transfer_sources: RefCell<BTreeMap<u8, TransferSource>>,
     recovering_partitions: Cell<usize>,
     transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
-    transfer_slots: Option<Arc<AtomicUsize>>,
+    transfer_slots: Option<TransferSlots>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::try_insert`] installs it.
     tick_clock: TickClock,
@@ -522,7 +522,7 @@ where
     /// Makes every transfer slot of this shard also take one of `slots`, the
     /// free transfer slots that the shards of the node share.
     #[must_use]
-    pub fn with_transfer_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
+    pub fn with_transfer_slots(mut self, slots: TransferSlots) -> Self {
         self.transfer_slots = Some(slots);
         self
     }
@@ -554,7 +554,7 @@ where
         TransferSlot::try_acquire(
             &self.transfers_inflight,
             self.transfer_space.as_ref(),
-            self.transfer_slots.as_ref(),
+            self.transfer_slots.as_ref().map(|slots| &slots.available),
             cap,
         )
     }
@@ -674,11 +674,15 @@ where
     /// A snapshot for placement only. Recovery must still be able to take slots.
     #[must_use]
     pub fn recovery_at_capacity(&self, cap: usize) -> bool {
+        let capacity = self
+            .transfer_slots
+            .as_ref()
+            .map_or(cap, |slots| cap.min(slots.capacity));
         self.transfer_slots_full(cap)
             || self.transfer_space.as_ref().map_or_else(
                 || self.recovering_partitions.get(),
                 |node| node.recovering_partitions(),
-            ) >= cap
+            ) >= capacity
     }
 
     /// Only `try_transfer_slot` reserves capacity.
@@ -692,7 +696,7 @@ where
             || self
                 .transfer_slots
                 .as_ref()
-                .is_some_and(|free| free.load(Ordering::Relaxed) == 0)
+                .is_some_and(|slots| slots.available.load(Ordering::Relaxed) == 0)
     }
 
     /// A transfer slot on this shard's count, with no limit and no node

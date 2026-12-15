@@ -124,13 +124,11 @@ where
         {
             return;
         }
-        let available = self
+        let peers = self
             .peer_observations()
-            .iter()
-            .filter(|peer| peer.ready && peer.reachability == PeerReachability::Reachable)
-            .filter_map(|peer| 1_u32.checked_shl(u32::from(peer.node)))
-            .fold(0, |mask, bit| mask | bit);
-        let Some(context) = metadata.placement_context(available, self.partition_report_cutoff())
+            .into_iter()
+            .map(|peer| (peer.node, peer.reachability, peer.ready));
+        let Some(context) = metadata.placement_context(peers, self.partition_report_cutoff())
         else {
             return;
         };

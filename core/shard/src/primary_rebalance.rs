@@ -39,6 +39,7 @@ use consensus::{
     Consensus, GroupRole, HeartbeatSchedule, Learner, MetadataHandle, PartitionsHandle,
     QUORUM_REPLICATION_MAX, ReplicaSet, Status, VsrConsensus,
 };
+pub use iggy_binary_protocol::primitives::cluster::WireReachability as PeerReachability;
 use iggy_binary_protocol::primitives::partition_status::{
     PartitionStatusEntry, encode_status_entries,
 };
@@ -384,17 +385,6 @@ pub struct PrimaryRebalance {
     own_loss_judged: u64,
 }
 
-/// Whether the metadata primary hears a node of its group in its current view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeerReachability {
-    /// The node answered a probe within [`PROBE_TIMEOUT`].
-    Reachable,
-    /// A probe went unanswered past [`PROBE_TIMEOUT`], or never left.
-    Unreachable,
-    /// No probe of this view settled yet.
-    Unknown,
-}
-
 /// What shard 0 of the metadata primary observes of one node of the metadata
 /// group. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,9 +399,8 @@ pub struct PeerObservation {
     pub answered_at: Option<Instant>,
     /// The metadata view in which the primary made the observation.
     pub metadata_view: u32,
-    /// Whether the node answered ready within [`PROBE_TIMEOUT`]: its metadata
-    /// consensus settled, its storage is verified and it is not leaving. For
-    /// this node itself, whether placement may use it.
+    /// Whether the node accepts a new primary. A reachable node can decline
+    /// while recovering copies or leaving the cluster.
     pub ready: bool,
     /// The node's role in the metadata group: a voter with its member index,
     /// or a learner.
@@ -1227,7 +1216,7 @@ where
             if self.id == 0 {
                 self.credit_held_probe(consensus);
             }
-            metadata.observe_replica_readiness(&[]);
+            metadata.observe_replica_readiness(&[], 0);
             metadata.observe_tiered_storage_readiness(false);
             if self.id == 0 {
                 metadata
@@ -1334,13 +1323,14 @@ where
             state.stable_tick = self.ticks();
             state.keep_granted_moves();
         }
-        if changed || readiness_known != state.readiness_known {
+        if changed || readiness_known != state.readiness_known || live_nodes != state.live_nodes {
             state.readiness_known = readiness_known;
-            metadata.observe_replica_readiness(if readiness_known {
-                &state.eligible
+            if readiness_known {
+                let followers = live_nodes & !node_mask(&state.eligible);
+                metadata.observe_replica_readiness(&state.eligible, followers);
             } else {
-                &[]
-            });
+                metadata.observe_replica_readiness(&[], 0);
+            }
         }
         // Published every tick because this node's own flag can change
         // without any peer's report changing.

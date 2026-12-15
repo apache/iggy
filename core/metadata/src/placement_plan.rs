@@ -52,6 +52,9 @@ const STOP_GROUPS_PER_READ: usize = 4096;
 pub struct PlacementContext {
     /// Bit `n` for each node that answers and is ready.
     pub available: u32,
+    /// Only a timed-out probe permits waiving a release. A negative readiness
+    /// reply or missing evidence in a new view does not.
+    pub(crate) unreachable: u32,
     /// The rack of each node, by node id.
     pub racks: Vec<Option<u32>>,
     /// Partitions each node leads, by node id.
@@ -196,7 +199,7 @@ pub fn plan_slice(
     if let Some(node) = record
         .kind
         .leaving_node()
-        .filter(|node| context.available & node_mask(&[*node]) == 0)
+        .filter(|node| context.unreachable & node_mask(&[*node]) != 0)
         && let Some(move_id) = inner
             .cluster
             .moves

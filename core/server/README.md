@@ -194,27 +194,28 @@ Cluster membership, quorum and replica addressing live under `[cluster]`.
 New partition primaries are spread across the configured replicas using each
 partition's last observed primary, or its committed initial view before an
 observation arrives. Concurrent creates count pending assignments too. Once
-readiness probes identify responsive replicas, new primaries are assigned only
-to those replicas. Before readiness is known, all configured replicas remain
-eligible. After the responsive replica set
+readiness probes identify eligible replicas, the coordinator assigns new
+primaries only to those replicas. After the eligible replica set
 has been stable for five seconds, the metadata primary balances existing primary
 counts, with up to 512 moves in flight. For each move it confirms the source's
 committed frontier and the target's applied history, then grants the move to
 the source primary. The
 source finishes its accepted writes before it requests a persisted consensus
 view change.
-A node declines voluntary primary placement when its receiving slots are
-full or the number of partitions in storage recovery reaches the transfer
-cap. The target checks capacity again on the partition probe. Elections can
-still proceed.
-Every replica still stores every partition.
+The coordinator avoids assigning primaries to a node when its receive slots
+are full or its recovery backlog reaches the smaller of the node's receive
+capacity and the transfer limit. A move target checks capacity again on the
+partition probe. The node can still serve as a follower or give up a primary.
+Elections remain available.
 Balancing primary counts does not balance bytes, throughput or CPU load. A hot
 partition still has one ordering primary.
 
 On the first stop signal, a node of a cluster hands off the partitions it leads
 before it shuts down. Without the handoff, each of them waits for a heartbeat
-timeout before it elects a new primary. Each shard spreads them over the members
-that are in sync and reachable, and the node takes no primaries while it leaves.
+timeout before it elects a new primary. Each shard uses the partition's
+heartbeat replies to choose an in-sync, reachable member. These shutdown
+handoffs can target a node with full receive slots. The node that is leaving
+takes no primaries.
 The shutdown waits for every shard to finish, at most
 `sharding.shutdown_primary_handoff_timeout` (15 s by default). `"0 s"` skips
 the handoff, and so do `"disabled"`, `"none"` and `"unlimited"`, which also read
