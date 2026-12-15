@@ -189,7 +189,7 @@ where
             || !self.no_ack.is_empty()
             || self.maintenance.flush_through.is_some()
             || self.maintenance.checkpoint.is_some()
-            || self.maintenance.retention.is_some()
+            || self.retention_lane_pending()
             || self.maintenance.eviction.is_some()
             || self.maintenance.tiering.is_some()
             || self
@@ -789,9 +789,7 @@ where
                 return Ok(crate::PartitionIoStep::Pending);
             }
         }
-        if let Some(through) = self.maintenance.retention
-            && self.retention_is_ready(through)
-        {
+        if self.retention_lane_ready() {
             return self.io_plan(crate::PartitionIoContinuation::Retention);
         }
         if let Some(through) = self.maintenance.eviction
@@ -1049,10 +1047,9 @@ where
                 *phase = QuarantinePhase::Done(outcome.map(Some));
                 Ok(())
             }
-            crate::PartitionIoContinuation::Retention => self
-                .accept_segment_removal(&result)
-                .map(|_| ())
-                .ok_or(IggyError::CannotDeleteFile),
+            crate::PartitionIoContinuation::Retention => {
+                self.accept_segment_removal(result).map(|_| ())
+            }
             crate::PartitionIoContinuation::Eviction => {
                 self.accept_segment_eviction(result).map(|_| ())
             }

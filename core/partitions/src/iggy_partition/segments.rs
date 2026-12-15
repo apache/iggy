@@ -20,11 +20,12 @@ use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
-    leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    LocalEnvelope, PendingSegmentRemoval, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS,
+    SegmentRemoval, leading_expired_end, leading_oversized_end, peek_operation, retention_end,
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::io::{PartitionIoJob, PartitionIoResult, RetentionIoJob, RetentionIoResult};
 use crate::segment::{Segment, SegmentLocation};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
@@ -35,10 +36,14 @@ use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 use consensus::Consensus;
+
+// Pace persistent unlink failures on the shard's existing 10 ms tick.
+const RETENTION_RETRY_TICKS: u64 = 100;
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -533,10 +538,8 @@ where
         let expired = leading_expired_end(self.log.segments(), now, message_expiry);
         let oversized =
             max_bytes.and_then(|max_bytes| leading_oversized_end(self.log.segments(), max_bytes));
-        let Some(up_to) = expired.into_iter().chain(oversized).max() else {
-            return SegmentRemoval::default();
-        };
-        self.remove_sealed_segments_up_to(up_to).await
+        self.remove_segments_for_retention(expired.into_iter().chain(oversized).max())
+            .await
     }
 
     /// What the retention policy of a tiered topic removes from this
@@ -672,7 +675,7 @@ where
     ) -> SegmentRemoval {
         match self.local_retention_end(now, envelope) {
             Some(through) => self.remove_sealed_segments_up_to(through).await,
-            None => SegmentRemoval::default(),
+            None => self.remove_segments_for_retention(None).await,
         }
     }
 
@@ -705,28 +708,7 @@ where
         through
     }
 
-    /// Remove the oldest sealed segments whose `end_offset <= up_to_offset`,
-    /// never the active segment and never past the consumer barrier (the
-    /// minimum committed consumer/group offset), unless the segment is only a
-    /// local copy of the long-term log. Unlinks the messages and index files
-    /// and decrements partition stats, all but the messages and bytes of a
-    /// local copy. Idempotent: an offset below the oldest sealed segment
-    /// removes nothing.
-    ///
-    /// NOT exhaustive: at most `SEGMENT_REMOVAL_BUDGET_PER_PASS` segments go
-    /// per call, so a caller enforcing a retention decision has to re-issue it
-    /// until the layout converges rather than assume one call finished the job.
-    /// Both callers already do: the segment cleaner re-stages on
-    /// [`SegmentRemoval::budget_spent`] and again on its
-    /// `data_maintenance.messages.interval` tick, and the partition reconciler
-    /// re-stages a committed delete watermark on every pass while the first
-    /// local segment still starts below it.
-    ///
-    /// Mounted or busy partitions retain the watermark for the I/O lane and
-    /// return an empty result. Only an idle partition without a dispatcher removes
-    /// files inline and returns their counts.
-    /// Whether retention would become effective if the active segment were
-    /// sealed now. Empty active segments are deliberately left alone.
+    /// Whether a segment roll is still queued or journaled.
     #[must_use]
     pub fn roll_segment_pending(&self) -> bool {
         let journal_pending = self.log.journal().inner.with_entries(|entries| {
@@ -769,10 +751,14 @@ where
         expires
     }
 
-    /// Remove the sealed segments that end at or below `up_to_offset`, capped
-    /// per call. A partition that places batches stops at its long-term
-    /// floor, and one with an I/O dispatcher or busy history only stages
-    /// the removal for the I/O lane. Returns what the call removed.
+    /// Retire sealed segments through `up_to_offset` without passing the
+    /// consumer barrier, except for local copies of the long-term log. A
+    /// partition that places batches also stops at its long-term floor.
+    ///
+    /// A dispatched or busy partition stages work and returns no counts.
+    /// Otherwise this finishes up to `SEGMENT_REMOVAL_BUDGET_PER_PASS`
+    /// cleanups inline, including a previously retired segment's retry.
+    /// Counts change only after the unlinks and directory sync succeed.
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {
@@ -791,36 +777,79 @@ where
         } else {
             up_to_offset
         };
-        self.maintenance.retention = Some(
-            self.maintenance
-                .retention
-                .map_or(up_to_offset, |previous| previous.max(up_to_offset)),
-        );
-        if self.has_io_dispatcher() || self.history_is_busy() {
-            self.notify_io();
+        self.remove_segments_for_retention(Some(up_to_offset)).await
+    }
+
+    async fn remove_segments_for_retention(&mut self, through: Option<u64>) -> SegmentRemoval {
+        if self.fatal.is_some() || (through.is_none() && self.maintenance.removing.is_none()) {
             return SegmentRemoval::default();
         }
+        if let Some(through) = through {
+            self.maintenance.retention = self.maintenance.retention.max(Some(through));
+        }
+        if self.has_io_dispatcher() || self.history_is_busy() {
+            if self.retention_lane_pending() {
+                self.notify_io();
+            }
+            return SegmentRemoval::default();
+        }
+        // Without a dispatcher, the caller paces the passes. Retry even if
+        // the live prefix no longer has anything this pass would retire.
         let mut removal = SegmentRemoval::default();
         for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
-            if !self.retention_is_ready(up_to_offset) {
+            if self.maintenance.removing.is_none()
+                && !through.is_some_and(|through| self.retention_is_ready(through))
+            {
                 break;
             }
             let Some(job) = self.capture_segment_removal() else {
                 break;
             };
-            let result = job.execute().await;
-            if let Some(messages) = self.accept_segment_removal(&result) {
-                removal.segments += 1;
-                removal.messages += messages;
-            }
+            let Ok(Some(messages)) = self.accept_segment_removal(job.execute().await) else {
+                break;
+            };
+            removal.segments += 1;
+            removal.messages += messages;
         }
-        removal.budget_spent = self.retention_is_ready(up_to_offset);
+        removal.budget_spent = self.maintenance.removing.is_none()
+            && through.is_some_and(|through| self.retention_is_ready(through));
         self.maintenance.retention = None;
         self.maintenance.release_if_idle();
         removal
     }
 
-    pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
+    /// An existing cleanup owns the lane's retention turn until it completes.
+    pub(super) fn retention_lane_pending(&self) -> bool {
+        self.retention_retry_deadline().map_or_else(
+            || self.maintenance.retention.is_some(),
+            |deadline| !self.is_shutting_down() && self.consensus.tick_clock().now() >= deadline,
+        )
+    }
+
+    pub(super) fn retention_retry_deadline(&self) -> Option<u64> {
+        self.maintenance
+            .removing
+            .as_ref()
+            .map(|removal| removal.retry_at)
+    }
+
+    pub(crate) fn pending_retention_start(&self) -> Option<u64> {
+        self.maintenance
+            .removing
+            .as_ref()
+            .map(|removal| removal.segment.start_offset)
+    }
+
+    pub(super) fn retention_lane_ready(&mut self) -> bool {
+        self.retention_lane_pending()
+            && (self.maintenance.removing.is_some()
+                || self
+                    .maintenance
+                    .retention
+                    .is_some_and(|through| self.retention_is_ready(through)))
+    }
+
+    fn retention_is_ready(&mut self, through: u64) -> bool {
         if self.migration_seal().is_some() || self.log.segments().len() < 2 {
             self.maintenance.retention = None;
             return false;
@@ -852,7 +881,18 @@ where
         true
     }
 
-    pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+    pub(super) fn capture_segment_removal(&mut self) -> Option<PartitionIoJob<SB>> {
+        if let Some(removal) = &self.maintenance.removing {
+            debug_assert!(
+                removal.trim.is_none(),
+                "a cleanup retry never appends a trim"
+            );
+            return Some(PartitionIoJob::Retention(Box::new(RetentionIoJob {
+                namespace: self.namespace(),
+                paths: Arc::clone(&removal.paths),
+                trim: None,
+            })));
+        }
         if self.migration_seal().is_some() {
             self.maintenance.retention = None;
             return None;
@@ -891,37 +931,62 @@ where
         let trim = self
             .segment_chain
             .as_ref()
-            .and_then(|chain| chain.trim(trim_point))
-            .map(Box::new);
-        self.maintenance.removal_trim = trim.as_ref().map(|_| trim_point);
-        self.maintenance.removing = Some(segment);
+            .and_then(|chain| chain.trim(trim_point));
+        let paths = Arc::new([messages, indexes, anchor]);
+        self.maintenance.removing = Some(PendingSegmentRemoval {
+            segment,
+            paths: Arc::clone(&paths),
+            trim: trim.as_ref().map(|_| trim_point),
+            retry_at: 0,
+        });
         self.clear_state_transfer_offer_cache();
-        Some(crate::PartitionIoJob::RemoveSegment {
+        Some(PartitionIoJob::Retention(Box::new(RetentionIoJob {
             namespace: self.namespace(),
-            paths: [messages, indexes, anchor],
-            // TODO: Retain failed retention unlinks for retry and sync the
-            // partition directory before reporting cleanup complete.
-            strict: false,
+            paths,
             trim,
-        })
+        })))
     }
 
     pub(super) fn accept_segment_removal(
         &mut self,
-        result: &crate::PartitionIoResult,
-    ) -> Option<u64> {
-        let trim_point = self.maintenance.removal_trim.take();
-        if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(()))) {
-            return None;
+        result: PartitionIoResult,
+    ) -> Result<Option<u64>, IggyError> {
+        let PartitionIoResult::Retention(result) = result else {
+            return Err(IggyError::CannotDeleteFile);
+        };
+        if matches!(result, RetentionIoResult::TrimFailed) {
+            // The live front is already retired but boot cannot trust the
+            // trim. This is not a retryable unlink of an already trimmed file.
+            self.fence_flush_failure();
+            return Err(IggyError::CannotWriteToFile);
         }
-        let segment = self.maintenance.removing.take()?;
-        if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
+        let removal = self
+            .maintenance
+            .removing
+            .as_mut()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        if let (Some(trim_point), Some(chain)) = (removal.trim.take(), self.segment_chain.as_mut())
+        {
             let _: Vec<u64> =
                 chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
         }
+        if matches!(result, RetentionIoResult::CleanupPending) {
+            removal.retry_at = self
+                .consensus
+                .tick_clock()
+                .now()
+                .saturating_add(RETENTION_RETRY_TICKS);
+            return Ok(None);
+        }
+        let segment = self
+            .maintenance
+            .removing
+            .take()
+            .ok_or(IggyError::CannotDeleteFile)?
+            .segment;
         if self.holds_a_local_copy(&segment) {
             self.evict_local_copy(&segment);
-            return Some(0);
+            return Ok(Some(0));
         }
         let (messages, shortfall) = settle_cleaned_segment(&self.stats, &segment);
         shortfall.report(
@@ -933,7 +998,16 @@ where
             segment.end_offset,
             IggyTimestamp::now(),
         );
-        Some(messages)
+        Ok(Some(messages))
+    }
+
+    /// A destructive install must unlink these before any of its files can
+    /// reuse the names. Its own publication replaces the old stats and chain.
+    pub(crate) fn take_retention_paths(&mut self) -> Option<[Option<String>; 3]> {
+        self.maintenance
+            .removing
+            .take()
+            .map(|removal| Arc::unwrap_or_clone(removal.paths))
     }
 
     /// Whether `segment` is only a local copy of messages the long-term log

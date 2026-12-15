@@ -32,6 +32,7 @@
 //!
 //! A live repair, transfer, view change, held vote or pending I/O keeps
 //! the partition awake. A missing copy can wait for its source asleep.
+//! Failed retention cleanup can sleep until its retry deadline.
 
 use super::IggyPartition;
 use crate::GaugeShare;
@@ -63,13 +64,16 @@ where
         {
             return None;
         }
-        let deadline = self.consensus.next_timer_deadline()?;
+        let mut deadline = self.consensus.next_timer_deadline()?;
         if let Some(rearm) = self.transfer_rearm
             && rearm.retry_at > self.consensus.tick_clock().now()
         {
-            return Some(deadline.min(rearm.retry_at));
+            deadline = deadline.min(rearm.retry_at);
         }
-        Some(deadline)
+        Some(
+            self.retention_retry_deadline()
+                .map_or(deadline, |retry| deadline.min(retry)),
+        )
     }
 
     /// The levels this partition adds to the shard gauges that count
@@ -148,7 +152,7 @@ where
     fn storage_is_idle(&self) -> bool {
         self.io_active.is_idle()
             && !self.has_lane_work()
-            && self.maintenance.is_idle()
+            && self.maintenance.is_idle_except_retention()
             && self.superblock_running.get().is_none()
             && self.superblock_write_failures.get() == 0
             && self.persistence.as_ref().is_none_or(|persistence| {

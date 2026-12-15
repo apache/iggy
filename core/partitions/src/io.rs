@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,23 @@ pub struct MaterializationIoResult {
     pub(crate) digest: Option<Box<crate::segment_chain::SegmentDigest>>,
 }
 
+/// One attempt to finish a logically retired segment's local cleanup.
+pub struct RetentionIoJob {
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) paths: Arc<[Option<String>; 3]>,
+    pub(crate) trim: Option<crate::segment_chain::ChainAppend>,
+}
+
+/// The trim and the cleanup have separate durability boundaries.
+pub enum RetentionIoResult {
+    /// The trim could not be made durable. No unlink was attempted.
+    TrimFailed,
+    /// The trim, if any, is durable, but an unlink or directory sync failed.
+    CleanupPending,
+    /// The trim, unlinks and directory syncs are complete.
+    Cleaned,
+}
+
 /// File work that an owner captured for the partition's I/O lane. It runs
 /// without the partition, see [`Self::execute`].
 pub enum PartitionIoJob<SB = PingPongSuperblock> {
@@ -151,17 +169,15 @@ pub enum PartitionIoJob<SB = PingPongSuperblock> {
     SegmentDirectory(String),
     /// Sync the index file of this writer.
     IndexSync(Rc<IggyIndexWriter>),
-    /// Unlink the files of a segment that left the log.
+    /// Strictly unlink the files of a segment replaced by an install.
     RemoveSegment {
         /// The partition the segment belongs to, for the log lines.
         namespace: IggyNamespace,
         /// The segment's files, `None` for one it does not have.
         paths: [Option<String>; 3],
-        /// Whether a failed unlink fails the job. Otherwise it is only logged.
-        strict: bool,
-        /// The trim point that must be durable before anything is unlinked.
-        trim: Option<Box<crate::segment_chain::ChainAppend>>,
     },
+    /// Append a trim if needed, then unlink and sync a retired segment's files.
+    Retention(Box<RetentionIoJob>),
     /// Evict one sealed segment, see [`crate::segment_chain::EvictionJob`].
     EvictSegment(Box<crate::segment_chain::EvictionJob>),
     /// One step of tiering, see [`crate::segment_chain::TieringJob`].
@@ -241,6 +257,8 @@ pub enum PartitionIoResult {
     },
     /// The outcome of [`PartitionIoJob::RemoveSegment`].
     SegmentRemoved(Result<(), IggyError>),
+    /// The outcome of [`PartitionIoJob::Retention`].
+    Retention(RetentionIoResult),
     /// The outcome of [`PartitionIoJob::EvictSegment`].
     SegmentEvicted(crate::segment_chain::EvictionResult),
     /// The outcome of [`PartitionIoJob::Tiering`].
@@ -935,6 +953,7 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
             | Self::OffsetDirectories(_)
             | Self::SegmentDirectory(_)
             | Self::RemoveSegment { .. }
+            | Self::Retention(_)
             | Self::EvictSegment(_)
             | Self::Tiering(_)
             | Self::EmptySegment(_)
@@ -968,34 +987,10 @@ impl<SB: SuperblockStore> PartitionIoJob<SB> {
                 let outcome = writer.fsync().await;
                 PartitionIoResult::IndexSync { writer, outcome }
             }
-            Self::RemoveSegment {
-                namespace,
-                paths,
-                strict,
-                trim,
-            } => {
-                // Boxed so the rarely taken append does not grow every job's future.
-                if let Some(trim) = &trim
-                    && let Err(error) = Box::pin(trim.execute()).await
-                {
-                    warn!(namespace_raw = namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
-                    return PartitionIoResult::SegmentRemoved(Err(IggyError::CannotWriteToFile));
-                }
-                let mut outcome = Ok(());
-                for path in paths.into_iter().flatten() {
-                    match compio::fs::remove_file(&path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
-                            if strict {
-                                outcome = Err(IggyError::CannotDeleteFile);
-                            }
-                        }
-                    }
-                }
-                PartitionIoResult::SegmentRemoved(outcome)
+            Self::RemoveSegment { namespace, paths } => {
+                PartitionIoResult::SegmentRemoved(unlink_segment_files(namespace, &paths).await)
             }
+            Self::Retention(job) => PartitionIoResult::Retention(Box::pin(job.execute()).await),
             Self::EvictSegment(job) => {
                 PartitionIoResult::SegmentEvicted(Box::pin(job.execute()).await)
             }
@@ -1125,6 +1120,57 @@ async fn remove_if_present(path: &str) -> std::io::Result<()> {
     match compio::fs::remove_file(path).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         outcome => outcome,
+    }
+}
+
+async fn unlink_segment_files(
+    namespace: IggyNamespace,
+    paths: &[Option<String>; 3],
+) -> Result<(), IggyError> {
+    let mut outcome = Ok(());
+    for path in paths.iter().flatten() {
+        if let Err(error) = remove_if_present(path).await {
+            warn!(namespace_raw = namespace.inner(), %path, %error, "failed to unlink segment file during cleanup");
+            outcome = Err(IggyError::CannotDeleteFile);
+        }
+    }
+    outcome
+}
+
+impl RetentionIoJob {
+    async fn execute(self) -> RetentionIoResult {
+        if let Some(trim) = self.trim
+            && let Err(error) = trim.execute().await
+        {
+            warn!(namespace_raw = self.namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
+            return RetentionIoResult::TrimFailed;
+        }
+        if unlink_segment_files(self.namespace, &self.paths)
+            .await
+            .is_err()
+        {
+            return RetentionIoResult::CleanupPending;
+        }
+        let directories = self.paths.each_ref().map(|path| {
+            path.as_deref().map(|path| {
+                Path::new(path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            })
+        });
+        // Even NotFound needs the barrier: a prior attempt may have unlinked
+        // the file and failed to make that directory change durable.
+        for (index, directory) in directories.iter().enumerate() {
+            if let Some(directory) = directory
+                && !directories[..index].contains(&Some(*directory))
+                && let Err(error) = DiskStorage.sync_directory(directory).await
+            {
+                warn!(namespace_raw = self.namespace.inner(), path = %directory.display(), %error, "failed to sync directory after retention unlinks");
+                return RetentionIoResult::CleanupPending;
+            }
+        }
+        RetentionIoResult::Cleaned
     }
 }
 

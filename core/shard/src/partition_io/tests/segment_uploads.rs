@@ -215,6 +215,63 @@ pub(super) async fn sealed_owner(directory: &Path) -> IoTestShard {
     owner
 }
 
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_without_a_new_request()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let log = path.join("00000000000000000000.log");
+    let index = path.join("00000000000000000000.index");
+    let owner = tiered_owner(path).await;
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        let partitions = owner.plane.partitions();
+        let stats = partitions.get_by_ns(&namespace()).unwrap().stats.clone();
+        let initial_segments = stats.segments_count_inconsistent();
+        let initial_messages = stats.messages_count_inconsistent();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+
+        owner.request_truncate_partition(namespace(), 0);
+        until(&owner, |owner| {
+            let partition = partitions.get_by_ns(&namespace()).unwrap();
+            partition.log.segments()[0].start_offset == 1 && owner.partition_io.outstanding() == 0
+        })
+        .await;
+        let chain_before_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain_before_retry.trim_point(), Some(0));
+        assert_eq!(
+            partitions
+                .get_by_ns(&namespace())
+                .unwrap()
+                .chain_trim_point(),
+            Some(0)
+        );
+        assert!(!log.exists());
+        assert!(index.is_dir());
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments);
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages);
+
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        until(&owner, |_| {
+            !index.exists() && stats.segments_count_inconsistent() == initial_segments - 1
+        })
+        .await;
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
+        let chain_after_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain_after_retry, chain_before_retry);
+    })
+    .await;
+}
+
 pub(super) fn floor(owner: &IoTestShard) -> Option<u64> {
     owner
         .plane

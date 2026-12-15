@@ -702,6 +702,80 @@ async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_i
     assert_eq!(Box::pin(recovered_bounds(&config)).await, [(0, 4)]);
 }
 
+#[cfg(unix)]
+async fn retire_with_blocked_anchor(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) -> String {
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    let anchor = crate::segment_anchor::anchor_path(&directory, 0);
+    std::fs::create_dir(&anchor).unwrap();
+    let initial_segments = receiver.stats.segments_count_inconsistent();
+    Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(receiver, config)).await;
+    assert_eq!(receiver.log.segments()[0].start_offset, 40);
+    assert_eq!(
+        receiver.stats.segments_count_inconsistent(),
+        initial_segments
+    );
+    anchor
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_pending_retention_when_install_reuses_the_start_should_remove_only_the_old_files() {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (_origin_root, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    let anchor = Box::pin(retire_with_blocked_anchor(&mut receiver, &config)).await;
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    std::fs::remove_dir(&anchor).unwrap();
+    std::fs::write(&anchor, b"old anchor").unwrap();
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert!(!Path::new(&anchor).exists());
+    assert_eq!(
+        segment_file_bytes(Path::new(&directory)),
+        offered_segment_bytes(&offer)
+    );
+
+    let clock = receiver.consensus.tick_clock();
+    while clock.now() < 100 {
+        clock.advance();
+    }
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    assert_eq!(
+        segment_file_bytes(Path::new(&directory)),
+        offered_segment_bytes(&offer)
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_pending_retention_when_an_install_does_not_reuse_the_start_should_not_fail_on_the_obsolete_anchor()
+ {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 40);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    let anchor = Box::pin(retire_with_blocked_anchor(&mut receiver, &config)).await;
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert!(receiver.fatal().is_none());
+    assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
+    assert!(Path::new(&anchor).is_dir());
+}
+
 /// What a linked log on disk whose batches are `batches` offers, with the
 /// directory that holds the segments it names.
 async fn offer_of(
