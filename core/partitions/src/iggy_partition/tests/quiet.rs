@@ -140,7 +140,7 @@ async fn given_a_quiet_backup_when_one_state_gives_a_tick_work_should_stay_awake
         }),
         ("primary transfer", |partition| {
             partition.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-                request: primary_transfer_grant(partition),
+                request: Box::new(primary_transfer_grant(partition)),
                 pipeline_until: std::time::Instant::now(),
                 drain: None,
             });

@@ -246,7 +246,7 @@ where
         let pipeline_until =
             self.consensus.message_bus().monotonic_now() + PRIMARY_TRANSFER_PIPELINE_WAIT;
         self.transition = Some(PendingPartitionTransition::PrimaryTransfer {
-            request,
+            request: Box::new(request),
             pipeline_until,
             drain: None,
         });
@@ -629,7 +629,7 @@ where
             if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) =
                 self.transition.take()
             {
-                return Ok(crate::PartitionIoStep::PrimaryTransfer(request));
+                return Ok(crate::PartitionIoStep::PrimaryTransfer(*request));
             }
             let next = self
                 .deferred_views
