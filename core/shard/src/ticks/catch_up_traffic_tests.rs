@@ -21,7 +21,7 @@ use partitions::{REPAIR_RETRY_BACKOFF_SHIFT_MAX, REPAIR_RETRY_TICKS};
 #[test]
 fn given_silent_retries_to_a_peer_that_is_up_should_double_the_wait_up_to_the_cap() {
     let waits: Vec<u32> = (0..=REPAIR_RETRY_BACKOFF_SHIFT_MAX)
-        .map(|shift| backed_off_retry_ticks(REPAIR_RETRY_TICKS, shift, true))
+        .map(|shift| backed_off_retry_ticks(REPAIR_RETRY_TICKS, shift, 0, true))
         .collect();
 
     assert_eq!(
@@ -39,7 +39,7 @@ fn given_silent_retries_to_a_peer_that_is_up_should_double_the_wait_up_to_the_ca
 fn given_silent_retries_to_a_peer_that_is_down_should_keep_the_base_wait() {
     for shift in 0..=REPAIR_RETRY_BACKOFF_SHIFT_MAX {
         assert_eq!(
-            backed_off_retry_ticks(REPAIR_RETRY_TICKS, shift, false),
+            backed_off_retry_ticks(REPAIR_RETRY_TICKS, shift, 0, false),
             REPAIR_RETRY_TICKS
         );
     }
@@ -47,6 +47,33 @@ fn given_silent_retries_to_a_peer_that_is_down_should_keep_the_base_wait() {
 
 #[test]
 fn given_a_huge_wait_when_backing_off_should_saturate() {
-    assert_eq!(backed_off_retry_ticks(u32::MAX / 2, 3, true), u32::MAX);
-    assert_eq!(backed_off_retry_ticks(1, 40, true), u32::MAX);
+    assert_eq!(backed_off_retry_ticks(u32::MAX / 2, 3, 0, true), u32::MAX);
+    assert_eq!(backed_off_retry_ticks(1, 40, 0, true), u32::MAX);
+}
+
+#[test]
+fn given_answers_that_arrived_late_from_a_peer_that_is_up_should_wait_at_least_as_long() {
+    let answer_wait = 5 * REPAIR_RETRY_TICKS;
+
+    assert_eq!(
+        backed_off_retry_ticks(REPAIR_RETRY_TICKS, 0, answer_wait, true),
+        answer_wait
+    );
+    assert_eq!(
+        backed_off_retry_ticks(
+            REPAIR_RETRY_TICKS,
+            REPAIR_RETRY_BACKOFF_SHIFT_MAX,
+            answer_wait,
+            true
+        ),
+        8 * REPAIR_RETRY_TICKS
+    );
+}
+
+#[test]
+fn given_answers_that_arrived_late_when_the_peer_is_down_should_keep_the_base_wait() {
+    assert_eq!(
+        backed_off_retry_ticks(REPAIR_RETRY_TICKS, 0, 5 * REPAIR_RETRY_TICKS, false),
+        REPAIR_RETRY_TICKS
+    );
 }

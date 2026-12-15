@@ -1579,8 +1579,7 @@ where
 {
     let proof_op = partition.consensus().view_log_repair_op();
     let fetch_ready = partition.repair_fetch_ready();
-    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks)
-        .max(partition.repair_answer_wait_ticks(repair_retry_ticks));
+    let retry_ticks = repair_retry_ticks_after_silence(partition, repair_retry_ticks);
     partition.age_repair_request();
     let mut silent_retry = false;
     let retry_due = partition.repair_mut().is_some_and(|session| {
@@ -1651,7 +1650,8 @@ where
 
 /// The stall retry interval of the open repair session of `partition`,
 /// doubled for each retry in a row that brought nothing from a peer that
-/// served before and is still connected.
+/// served before and is still connected, and at least the answer wait of
+/// [`IggyPartition::repair_answer_wait_ticks`] while that peer is up.
 fn repair_retry_ticks_after_silence<B, SB>(
     partition: &IggyPartition<B, SB>,
     retry_ticks: u32,
@@ -1666,19 +1666,34 @@ where
             .message_bus()
             .replica_is_up(consensus.member_node(session.peer))
     });
-    backed_off_retry_ticks(retry_ticks, partition.repair_retry_backoff_shift(), peer_up)
+    backed_off_retry_ticks(
+        retry_ticks,
+        partition.repair_retry_backoff_shift(),
+        partition.repair_answer_wait_ticks(retry_ticks),
+        peer_up,
+    )
 }
 
-/// `retry_ticks` doubled `shift` times while frames reach the peer. A peer
-/// that is down keeps the base interval, so its session rotates away as fast
-/// as before.
-const fn backed_off_retry_ticks(retry_ticks: u32, shift: u32, peer_up: bool) -> u32 {
+/// `retry_ticks` doubled `shift` times, and at least `answer_wait`, while
+/// frames reach the peer. A peer that is down keeps the base interval, so its
+/// session rotates away as fast as before.
+const fn backed_off_retry_ticks(
+    retry_ticks: u32,
+    shift: u32,
+    answer_wait: u32,
+    peer_up: bool,
+) -> u32 {
     if !peer_up {
         return retry_ticks;
     }
-    match 1_u32.checked_shl(shift) {
+    let backed_off = match 1_u32.checked_shl(shift) {
         Some(factor) => retry_ticks.saturating_mul(factor),
         None => u32::MAX,
+    };
+    if backed_off > answer_wait {
+        backed_off
+    } else {
+        answer_wait
     }
 }
 
