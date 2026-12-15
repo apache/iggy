@@ -20,6 +20,7 @@
 package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.exception.IggyException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.message.Message;
@@ -110,5 +111,21 @@ public abstract class ConsumerOffsetsClientBaseTest extends IntegrationTest {
         assertThatThrownBy(() ->
                         consumerOffsetsClient.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
                 .isInstanceOf(IggyServerException.class);
+    }
+
+    @Test
+    void shouldRefuseToDeleteConsumerOffsetWithoutPartition() {
+        // given
+        client.messages()
+                .sendMessages(STREAM_NAME, TOPIC_NAME, Partitioning.partitionId(0L), List.of(Message.of("test")));
+        var consumer = new Consumer(Consumer.Kind.Consumer, ConsumerId.of(1227L));
+        consumerOffsetsClient.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer, BigInteger.ZERO);
+
+        // when / then
+        assertThatThrownBy(() ->
+                        consumerOffsetsClient.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.empty(), consumer))
+                .isInstanceOf(IggyException.class);
+        assertThat(consumerOffsetsClient.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), consumer))
+                .isPresent();
     }
 }

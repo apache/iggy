@@ -153,10 +153,10 @@ class ExternalGroupHttpTest {
     }
 
     @Test
-    void shouldDeleteTheOffsetOfPartitionZeroWhenNoPartitionIsNamed() {
+    void shouldLeaveThePartitionOutOfADeleteThatNamesNone() {
         client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.empty(), Consumer.of(7L));
 
-        assertThat(queries.get(0)).contains("partition_id=0").contains("consumer_kind=consumer");
+        assertThat(queries.get(0)).contains("consumer_kind=consumer").doesNotContain("partition_id");
     }
 
     @Test

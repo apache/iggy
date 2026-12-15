@@ -86,8 +86,9 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         var request = httpClient.prepareDeleteRequest(
                 path(streamId, topicId) + "/" + PathSegment.encode(consumer.id().toString(), "Consumer id"),
                 new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
-                new BasicNameValuePair(
-                        "partition_id", partitionId.map(Object::toString).orElse("0")));
+                partitionId
+                        .map(id -> new BasicNameValuePair("partition_id", id.toString()))
+                        .orElse(null));
         httpClient.execute(request);
     }
 
