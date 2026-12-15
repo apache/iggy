@@ -692,6 +692,33 @@ async fn given_transient_failures_when_copying_inside_the_store_should_retry_and
     assert_eq!(store.provider().calls.get(), 3);
 }
 
+#[compio::test]
+async fn given_transient_failures_when_composing_should_retry_and_never_retry_a_mismatch() {
+    let provider = TestStore::default();
+    provider
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
+    let store = tier_store(provider);
+
+    store.compose(&[], "c/d", 1, 0).await.unwrap();
+
+    assert_eq!(store.provider().calls.get(), 2);
+    store
+        .provider()
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::ChecksumMismatch {
+            key: "c/d".to_owned(),
+        });
+    let mismatched = store.compose(&[], "c/d", 1, 0).await.unwrap_err();
+    assert!(
+        matches!(mismatched, ObjectStoreError::ChecksumMismatch { .. }),
+        "{mismatched:?}"
+    );
+    assert_eq!(store.provider().calls.get(), 3);
+}
+
 /// A geo peer can retire, or fail its identity check, while a copy of its
 /// object waits for a retry. The retry must not reach the peer's bucket.
 #[compio::test]

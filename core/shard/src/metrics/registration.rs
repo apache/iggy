@@ -832,8 +832,23 @@ impl ShardMetrics {
         );
         registry.register(
             "geo_peer_copied_bytes",
-            "Bytes of the .log and .index objects of the geo peer that the copies here stored",
+            "Bytes of the .log and .index objects that the copies here read from the geo peer's store",
             self.geo_peer_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_segments",
+            "Merged segments of the geo peer whose .log the copies here joined from their own objects inside the store",
+            self.geo_peer_composed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_composed_bytes",
+            "Bytes of the .log objects that the copies here joined from their own objects",
+            self.geo_peer_composed_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_compose_fallbacks",
+            "Merged segments of the geo peer that the copies here copied from the peer's store although they held segments it was merged of, by reason",
+            self.geo_peer_compose_fallbacks_total.clone(),
         );
         registry.register(
             "geo_peer_copy_failures",

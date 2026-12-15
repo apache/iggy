@@ -68,9 +68,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobClass,
-    TierJobRequest, TierScope, TierScopeToken,
+    ComposeSource, CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST,
+    ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor,
+    TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -82,8 +82,8 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits, PeerCopyStore,
-    PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
+    ComposeFallback, CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits,
+    PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -363,9 +363,11 @@ struct StartedCopy {
     token: TierScopeToken,
 }
 
-/// [`PeerCopyStore`] over the tier service of this node's own store. Its
-/// requests run in [`TierJobClass::PeerCopy`], except the streamed puts,
-/// whose bytes pass through the node as an upload's do.
+/// [`PeerCopyStore`] over the tier service of this node's own store.
+///
+/// Its requests run in [`TierJobClass::PeerCopy`], the composes included,
+/// except the streamed puts, whose bytes pass through the node as an
+/// upload's do.
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -538,6 +540,26 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {
             ObjectStore::copy_from_admitted(&*store, &source, &from, &to, size, &*admits).await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
+        }
+        .boxed_local()
+    }
+
+    fn compose<'a>(
+        &'a self,
+        sources: &'a [ComposeSource],
+        to: &'a str,
+        len: u64,
+        crc32c: u32,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
+        let (sources, to) = (sources.to_vec(), to.to_owned());
+        let job = self.executor.submit(request, move |store| async move {
+            ObjectStore::compose(&*store, &sources, &to, len, crc32c).await
         });
         async move {
             job.await
@@ -989,14 +1011,24 @@ where
         }
     }
 
-    /// Count what a pass of a copy of `origin` copied inside the store and
-    /// what it streamed, and remember a refusal that it met.
+    /// Count what a pass of a copy of `origin` copied inside the store,
+    /// what it joined from the copy and what it streamed, and remember a
+    /// refusal that it met.
     fn record_server_side_copies(&self, origin: &str, outcome: &CopyPassOutcome) {
         self.metrics.record_peer_server_side_copies(
             origin,
             outcome.server_side_objects,
             outcome.server_side_bytes,
         );
+        self.metrics.record_peer_composed(
+            origin,
+            outcome.composed_segments,
+            outcome.composed_bytes,
+        );
+        for fallback in &outcome.compose_fallbacks {
+            self.metrics
+                .record_peer_compose_fallback(origin, fallback.label());
+        }
         if let Some(fallback) = outcome.fallback {
             self.metrics.record_peer_copy_fallbacks(
                 origin,

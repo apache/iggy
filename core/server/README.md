@@ -1117,8 +1117,12 @@ the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
 peer gives them. Empty, the default, copies every topic. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
-segments and bytes its copies stored (`geo_peer_copied_segments_total`,
-`geo_peer_copied_bytes_total`), the passes that stopped early
+segments its copies stored and the bytes they read from the peer's store
+(`geo_peer_copied_segments_total`, `geo_peer_copied_bytes_total`), the merged
+segments built inside this cluster's store from the copies of their sources
+(`geo_peer_composed_segments_total`, `geo_peer_composed_bytes_total`) and
+those copied from the peer instead (`geo_peer_compose_fallbacks_total`), the
+passes that stopped early
 (`geo_peer_copy_failures_total`), the segments served from the peer because
 their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
 objects it deleted

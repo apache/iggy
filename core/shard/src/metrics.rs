@@ -850,8 +850,19 @@ pub struct ShardMetrics {
     /// Per geo peer, the segments that the copies here stored in the
     /// node's own store.
     geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
-    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    /// Per geo peer, the bytes of their `.log` and `.index` objects that
+    /// the copies read from the peer's store, inside the store or through
+    /// the node.
     geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the merged segments whose `.log` the copies here
+    /// joined from their own objects inside the store.
+    geo_peer_composed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those `.log` objects.
+    geo_peer_composed_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the merged segments that the copies here
+    /// copied from the peer's store, although they listed segments it was
+    /// merged of.
+    geo_peer_compose_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
     /// Per geo peer, the copy passes that stopped early.
     geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that waited too long for their copy and
@@ -1098,6 +1109,9 @@ impl ShardMetrics {
             geo_peer_positions_adopted_total: Family::default(),
             geo_peer_copied_segments_total: Family::default(),
             geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_composed_segments_total: Family::default(),
+            geo_peer_composed_bytes_total: Family::default(),
+            geo_peer_compose_fallbacks_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
             geo_peer_copy_exposed_segments_total: Family::default(),
             geo_peer_server_side_copies_total: Family::default(),

@@ -36,15 +36,17 @@ use futures::executor::block_on;
 use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
-    CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
-    MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
-    PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
-    TierScope, TierScopeToken,
+    ComposeSource, CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey,
+    ManifestSegment, MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest,
+    PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
 use super::pass::ProbeAnswer;
 use super::*;
+
+mod compose;
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 7,
@@ -149,7 +151,9 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and reports the CRC32C that `copy_crc32c` says. With
 /// `copy_yields` set, each such copy lets other tasks run before it starts,
-/// and the copy to `slow_copy` lets them run several times.
+/// and the copy to `slow_copy` lets them run several times. It joins objects
+/// inside itself only with `joins` set, and fails each join with
+/// `join_error` when that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -164,6 +168,10 @@ struct Bucket {
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
+    joins: Cell<bool>,
+    join_error: Cell<Option<fn() -> ObjectStoreError>>,
+    /// The keys that each join asked for, the sources and then the target.
+    composes: RefCell<Vec<Vec<String>>>,
 }
 
 impl Bucket {
@@ -338,6 +346,44 @@ impl PeerCopyStore for Bucket {
             let copied = self.copy_inside(source, from, to, admits).await;
             self.copies_in_flight.set(in_flight - 1);
             copied
+        }
+        .boxed_local()
+    }
+
+    fn compose<'a>(
+        &'a self,
+        sources: &'a [ComposeSource],
+        to: &'a str,
+        len: u64,
+        crc32c: u32,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        async move {
+            let mut keys: Vec<String> = sources.iter().map(|source| source.key.clone()).collect();
+            keys.push(to.to_owned());
+            self.composes.borrow_mut().push(keys);
+            if let Some(error) = self.join_error.get() {
+                return Err(error());
+            }
+            if !self.joins.get() {
+                return Err(iggy_object_store::compose_unsupported());
+            }
+            let mut joined = Vec::new();
+            for source in sources {
+                let range = ObjectStore::get_range(&*self.store, &source.key, 0..u64::MAX).await?;
+                joined.extend_from_slice(&range.bytes);
+            }
+            if joined.len() as u64 != len || crc32c::crc32c(&joined) != crc32c {
+                return Err(ObjectStoreError::ChecksumMismatch { key: to.to_owned() });
+            }
+            ObjectStore::put(
+                &*self.store,
+                to,
+                PutBody::from_bytes(joined),
+                &PutOptions::default(),
+            )
+            .await
+            .map(drop)
         }
         .boxed_local()
     }

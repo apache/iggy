@@ -34,9 +34,9 @@ use bytes::Bytes;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::{Stream, StreamExt};
 use iggy_object_store::{
-    CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
-    ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
-    PutOptions, PutOutcome, SweptUploads, validate_metadata,
+    ComposeSource, CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout,
+    ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody,
+    PutMode, PutOptions, PutOutcome, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
@@ -853,6 +853,38 @@ where
                     .copy_from_admitted(source, from, to, size, &admitted),
             )
             .await
+        })
+        .await
+    }
+
+    /// A compose copies `len` bytes inside the store before it answers, so
+    /// an attempt waits as long as a copy of them does. A mismatch comes
+    /// from the sources, which a retry joins again as they are.
+    async fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+    ) -> Result<(), ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
+        let timeout = self
+            .policy
+            .request_timeout
+            .saturating_add(Duration::from_secs(len.div_ceil(COPY_MIN_BYTES_PER_SECOND)));
+        let mismatched = Cell::new(false);
+        self.retried_unbounded_while("COMPOSE", to, &mismatched, || async {
+            let composed = self
+                .bounded_by(
+                    "COMPOSE",
+                    timeout,
+                    self.provider.compose(sources, to, len, crc32c),
+                )
+                .await;
+            if let Err(ObjectStoreError::ChecksumMismatch { .. }) = composed {
+                mismatched.set(true);
+            }
+            composed
         })
         .await
     }

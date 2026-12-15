@@ -479,6 +479,38 @@ impl ShardMetrics {
             .inc_by(bytes);
     }
 
+    /// The merged segments of the geo peer `origin` whose `.log` one copy
+    /// pass joined from the copy inside the store, and their bytes.
+    pub fn record_peer_composed(&self, origin: &str, segments: usize, bytes: u64) {
+        if segments == 0 {
+            return;
+        }
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        let _: u64 = self
+            .geo_peer_composed_segments_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
+        let _: u64 = self
+            .geo_peer_composed_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+    }
+
+    /// A merged segment of the geo peer `origin` that a copy pass copied
+    /// from the peer's store for `reason`, although the copy listed segments
+    /// it was merged of.
+    pub fn record_peer_compose_fallback(&self, origin: &str, reason: &'static str) {
+        let _: u64 = self
+            .geo_peer_compose_fallbacks_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc();
+    }
+
     /// The objects of the geo peer `origin` that one copy pass streamed
     /// through the node for `reason`.
     pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {

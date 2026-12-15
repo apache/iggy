@@ -631,19 +631,51 @@ them. A GCS rewrite that takes several calls resumes a retry with the token of i
 call. Each copy request, a retry included, is sent only while the node runs jobs on the peer's
 store: once the peer retires or fails its identity check, the copies inside the store stop.
 
+##### Merged segments
+
+A peer merges its small long-term segments into larger ones, and the `.log` of a merged segment
+holds the `.log` files of its sources back to back. When the copy holds every source, the node
+builds the merged `.log` inside this cluster's store from the copies of the sources, and copies
+only the merged `.index` from the peer's bucket, so the merged bytes do not cross between the
+regions again:
+
+- `gcs`: one `objects.compose` request, for a merge of at most 32 sources.
+- `s3`: a multipart upload whose parts are copies of the sources (`UploadPartCopy`), completed
+  with the CRC32C of the whole object. S3 takes a part below 5 MiB only as the last one, so a
+  merge of sources below 5 MiB is copied from the peer's bucket instead.
+- `fs`: always copied from the peer's bucket.
+
+The node finds the sources by their offsets: two or more segments of the copy that follow each
+other from the first offset of the merged segment to its last. Their sizes and CRC32Cs must add up
+to the size and the CRC32C that the peer's manifest lists for the merged segment, and the store
+checks the built object again: one whose size or CRC32C differs is deleted and the merged
+segment is copied from the peer's bucket. The sources stay in the copy until the shadow partition
+committed the manifest that replaces them, and one copy manifest version lists the merged segment
+in their place. Their objects are deleted an hour later, as any trimmed segment's.
+
+A build that the store refuses, a source the copy lacks, or sources that do not add up make the
+node copy the merged segment from the peer's bucket, as any new segment, and count it in
+`geo_peer_compose_fallbacks_total` by reason: `unsupported`, `sources` or `check`. A build that
+fails for a moment, such as a throttled request, fails its segment for the pass, which tries it
+again later. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_total` count the
+merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only the bytes
+read from the peer's bucket.
+
 ##### How fast the copy keeps up
 
 The copies of a shard run as jobs of a class of their own, at most `[tiered_storage.jobs]
-peer_copies` requests at once (8 by default): the copies inside the store, the reads of the peer's
-objects that they need, and the reads and writes of the copy manifests. A copy inside the store
+peer_copies` requests at once (8 by default): the copies inside the store, the builds of merged
+segments, the reads of the peer's objects that they need, and the reads and writes of the copy
+manifests. A copy inside the store
 holds no byte of the node and keeps its slot until the store answers, so these jobs never wait
 behind the node's own segment uploads, and the node's own uploads, merges and sweeps never wait
 behind them. A copy that streams through the node takes a slot of `jobs.uploads` for its put, as
 an upload does.
 
 A copy inside the store between two regions takes as long as the provider takes to move the
-object, and a peer that merges its long-term segments brings a burst of merged segments to copy
-every few minutes. While `geo_peer_copy_behind_segments` stays above zero for long, or
+object, and a peer that merges its long-term segments brings a burst of merged segments every few
+minutes, which a store that cannot build them, see [Merged segments](#merged-segments), copies
+from the peer's bucket. While `geo_peer_copy_behind_segments` stays above zero for long, or
 `geo_peer_copy_exposed_segments_total` grows, raise `peer_copies`. Each slot is one request in
 flight to this cluster's store, or to the peer's for the reads.
 
@@ -653,7 +685,9 @@ What it costs:
   `keep_copy_topics`, only the listed topics are stored twice and cross between the regions for
   the copy, and the topics left out cost what a peer without `keep_copy` costs.
 - Every new segment crosses between the regions once, when the manifest that lists it is read,
-  whether a consumer reads it or not. Polls then read this cluster's bucket. A copy inside the
+  whether a consumer reads it or not. Polls then read this cluster's bucket. A merged segment
+  built inside this cluster's store from the copies of its sources sends only its `.index`
+  across, see [Merged segments](#merged-segments). A copy inside the
   store moves the bytes between the buckets without the node, and the provider bills its transfer
   between regions as it does for a read.
 - A new segment reaches the shadow topic later by the time of its copy: one copy inside the store,
