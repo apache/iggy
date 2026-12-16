@@ -568,16 +568,20 @@ impl GcsStore {
             .await?;
         if !response.status().is_success() {
             let (status, error) = read_failure(response).await;
-            return Err(if not_implemented(status, &error) {
-                ObjectStoreError::Unsupported(format!("composes: {}", detail(status, &error)))
-            } else {
-                match self.failure(status, &error, &Subject::Object(subject)) {
-                    ObjectStoreError::NotFound { .. } => ObjectStoreError::NotFound {
-                        key: missing_source(sources, &error)
-                            .unwrap_or_else(|| format!("a source of {subject}")),
-                    },
-                    failure => failure,
+            if not_implemented(status, &error) {
+                return Err(ObjectStoreError::Unsupported(format!(
+                    "composes: {}",
+                    detail(status, &error)
+                )));
+            }
+            let failure = self.failure(status, &error, &Subject::Object(subject));
+            return Err(if matches!(failure, ObjectStoreError::NotFound { .. }) {
+                ObjectStoreError::NotFound {
+                    key: missing_source(sources, &error)
+                        .unwrap_or_else(|| format!("a source of {subject}")),
                 }
+            } else {
+                failure
             });
         }
         let composed = json::parse_object(&response.bytes().await.map_err(transport)?)?;
