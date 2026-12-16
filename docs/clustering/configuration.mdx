@@ -59,7 +59,7 @@ See [Multi-leader partitions](/docs/clustering/multi-leader) for primary placeme
 
 A node whose CPU is starved, for example by a CPU quota or a noisy neighbour, keeps its heartbeats inside the timeout, so its backups never replace it. Every request to a partition it leads then waits for it. Each shard therefore measures how late the 10ms consensus ticks of its message pump run. While any shard of a node is overloaded:
 
-- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since. Each handoff refuses new requests for its partition while the writes it accepted commit, for half a second at most, and the next primary commits the rest.
+- The node hands off the partition primaries it leads to in-sync replicas, at the pace of a failover, and repeats the pass every 5 seconds for partitions an election gave it since. Each handoff refuses new requests for its partition until it ends. It waits half a second at most for accepted writes that are not committed yet, and the next primary commits the rest. It first applies every write it knows is committed and finishes the disk writes it started, which can take longer.
 - It refuses new partition primaries: from the rebalancer, from the handoff of a node that leaves and as the first primary of a new partition.
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
@@ -82,7 +82,7 @@ A node whose network is slow while its CPU keeps up runs its ticks on time, so t
 
 A node can also lose its partition primaries in a view change it did not ask for, for example when its backups stop hearing its heartbeats while it still answers the metadata primary. Such a node is on probation for 4 minutes:
 
-- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one at a time, and waits from 30 seconds, doubling up to 4 minutes, each time the node loses a moved primary. A move that holds for 4 minutes ends the waits. The waits do not apply to a node that hands its primaries off because it is overloaded or leaves, since it answers as not ready, or to a node that was down or cut off when it lost them.
+- The rebalancer moves no primary to the node for 4 minutes after its next answer, if that answer says it is ready. Then it moves one at a time, and waits from 30 seconds, doubling up to 4 minutes, each time the node loses a moved primary. A move that holds for 4 minutes ends the waits. A node that hands its primaries off because it is overloaded answers as not ready. Once it is ready again, primaries move back to it one at a time without the first 4 minutes. The waits do not apply to a node that was down or cut off when it lost its primaries.
 - The node itself accepts a primary only for a partition whose commits it applied for the last 5 seconds without a gap of more than 1 second. A partition without traffic proves nothing about how the node copes under load, so the node takes no idle partition until 4 minutes after it saw the loss. A restart ends this probation.
 
 The `partition_primaries_lost_total` counter counts the primaries each shard lost this way.
