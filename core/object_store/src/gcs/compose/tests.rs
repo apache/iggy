@@ -189,17 +189,36 @@ fn given_more_sources_than_one_compose_takes_when_composing_should_refuse() {
     }
 }
 
+/// Another primary can have published the merged object meanwhile, so the
+/// error must not say that it is missing.
 #[test]
-fn given_a_source_that_is_gone_when_composing_should_find_nothing() {
-    let fake = Recorder::start(|_| error_answer(404, "notFound"));
-    let store = store(&fake.endpoint);
+fn given_a_source_that_is_gone_when_composing_should_name_it() {
+    let names_it: fn(&Recorded) -> Answer = |_| {
+        let gone = &sources(2)[1].key;
+        let message = format!("Object dc-b/{gone} (generation: 0) not found.");
+        let body = serde_json::json!({
+            "error": { "message": message, "errors": [{ "reason": "notFound" }] },
+        });
+        (404, Vec::new(), body.to_string().into_bytes())
+    };
+    let cases = [
+        (names_it, sources(2)[1].key.clone()),
+        (
+            |_| error_answer(404, "notFound"),
+            format!("a source of {TO}"),
+        ),
+    ];
+    for (answer, named) in cases {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
 
-    let refused = run(join(&store, &sources(2)));
+        let refused = run(join(&store, &sources(2)));
 
-    assert!(
-        matches!(refused, Err(ObjectStoreError::NotFound { .. })),
-        "{refused:?}"
-    );
+        assert!(
+            matches!(refused, Err(ObjectStoreError::NotFound { ref key }) if *key == named),
+            "{refused:?}"
+        );
+    }
 }
 
 /// The copy pass then takes the bytes from the peer, where a transient error

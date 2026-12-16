@@ -547,7 +547,7 @@ impl GcsStore {
     /// Composes `sources`, each pinned to its generation when it names one,
     /// into the object under `destination`, with `mode` as its condition. An
     /// answer about another object says nothing about this one. An error
-    /// names `subject`.
+    /// names `subject`, but for a missing source, which it names itself.
     async fn compose_into(
         &self,
         destination: &str,
@@ -571,7 +571,13 @@ impl GcsStore {
             return Err(if not_implemented(status, &error) {
                 ObjectStoreError::Unsupported(format!("composes: {}", detail(status, &error)))
             } else {
-                self.failure(status, &error, &Subject::Object(subject))
+                match self.failure(status, &error, &Subject::Object(subject)) {
+                    ObjectStoreError::NotFound { .. } => ObjectStoreError::NotFound {
+                        key: missing_source(sources, &error)
+                            .unwrap_or_else(|| format!("a source of {subject}")),
+                    },
+                    failure => failure,
+                }
             });
         }
         let composed = json::parse_object(&response.bytes().await.map_err(transport)?)?;
@@ -1331,6 +1337,17 @@ fn names_a_digest_mismatch(message: &str) -> bool {
         .iter()
         .any(|word| message.contains(word));
     digest && differs
+}
+
+/// The source of a compose that the message of a 404 names. The longest
+/// match, since one key can hold another.
+fn missing_source(sources: &[(String, Option<u64>)], error: &ErrorBody) -> Option<String> {
+    sources
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| error.message.contains(name.as_str()))
+        .max_by_key(|name| name.len())
+        .cloned()
 }
 
 /// Whether the store refused a call that it does not implement.
