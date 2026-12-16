@@ -850,18 +850,12 @@ impl CopyPass {
             outcome.error = Some(error);
             return;
         }
-        let merges = outcome
-            .held
-            .as_ref()
-            .map_or_else(Merges::default, |copy| self.merges(&copy.manifest));
         if let Err(error) = self.drop_unwanted(own, outcome, token).await {
             outcome.error = Some(error);
             return;
         }
         if let Some(peer) = peer
-            && let Err(error) = self
-                .copy_missing(own, &*peer, &merges, outcome, token)
-                .await
+            && let Err(error) = self.copy_missing(own, &*peer, outcome, token).await
         {
             outcome.error = Some(error);
         }
@@ -1094,31 +1088,6 @@ impl CopyPass {
         Ok(())
     }
 
-    /// The lacking wanted segments that the peer merged of segments that
-    /// `held` lists.
-    fn merges(&self, held: &PartitionManifest) -> Merges {
-        let mut merges = Merges::default();
-        // Keyed by the first offset alone, a merged segment and its first
-        // source share their keys.
-        if !held.segments_keyed_by_both_offsets || !self.wanted.segments_keyed_by_both_offsets {
-            return merges;
-        }
-        for segment in lacking(&self.wanted.segments, &held.segments) {
-            match merged_from(&held.segments, segment) {
-                MergedFrom::Nothing => {}
-                MergedFrom::Sources(sources) => {
-                    let _: Option<Vec<ManifestSegment>> =
-                        merges.joinable.insert(bounds(segment), sources.to_vec());
-                }
-                MergedFrom::Not(fallback) => {
-                    let _: Option<ComposeFallback> =
-                        merges.unjoinable.insert(bounds(segment), fallback);
-                }
-            }
-        }
-        merges
-    }
-
     /// Whether the committed peer manifest retired `segment`: it lists
     /// offsets past it and not the segment.
     fn retires(&self, segment: &ManifestSegment) -> bool {
@@ -1201,7 +1170,6 @@ impl CopyPass {
         &self,
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
-        merges: &Merges,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -1226,9 +1194,9 @@ impl CopyPass {
         };
         let mut copies: FuturesUnordered<_> = attempts
             .iter()
-            .map(|segment| async move {
-                let (copied, result) = self.copy_attempt(reach, merges, segment).await;
-                (segment, copied, result)
+            .map(|attempt| async move {
+                let (copied, result) = self.copy_attempt(reach, attempt).await;
+                (&attempt.segment, copied, result)
             })
             .collect();
         let mut first_error = None;
@@ -1289,7 +1257,7 @@ impl CopyPass {
 
     /// The wanted segments that the pass tries to copy, none of which `held`
     /// lists: the oldest first, and those that failed before last.
-    fn attempts(&self, held: &PartitionManifest) -> Vec<ManifestSegment> {
+    fn attempts(&self, held: &PartitionManifest) -> Vec<Attempt> {
         if !held.segments.is_empty()
             && held.segments_keyed_by_both_offsets != self.wanted.segments_keyed_by_both_offsets
         {
@@ -1312,7 +1280,10 @@ impl CopyPass {
             .filter(|segment| !self.failing.contains_key(&bounds(segment)))
             .chain(retried.into_iter().map(|(_, segment)| segment))
             .take(self.segments_per_pass)
-            .copied()
+            .map(|segment| Attempt {
+                segment: *segment,
+                merged_from: MergedFrom::of(&held.segments, segment),
+            })
             .collect()
     }
 
@@ -1362,20 +1333,24 @@ impl CopyPass {
             .all(|listed| self.retires(listed) && self.merged_into(held, listed) == Some(segment))
     }
 
-    /// Copy `segment`, and join its `.log` from the copy where `merges`
-    /// joins it.
+    /// Copy the segment of `attempt`, and join its `.log` from the copy
+    /// where that lists its sources.
     async fn copy_attempt(
         &self,
         reach: Reach<'_>,
-        merges: &Merges,
-        segment: &ManifestSegment,
+        attempt: &Attempt,
     ) -> (CopiedSegment, Result<(), String>) {
         let mut copied = CopiedSegment::default();
-        let result = if let Some(sources) = merges.joinable.get(&bounds(segment)) {
-            self.copy_merged(reach, segment, sources, &mut copied).await
-        } else {
-            copied.compose_fallback = merges.unjoinable.get(&bounds(segment)).copied();
-            self.copy_segment(reach, segment, true, &mut copied).await
+        let segment = &attempt.segment;
+        let result = match &attempt.merged_from {
+            MergedFrom::Nothing => self.copy_segment(reach, segment, true, &mut copied).await,
+            MergedFrom::Sources(sources) => {
+                self.copy_merged(reach, segment, sources, &mut copied).await
+            }
+            MergedFrom::Not(fallback) => {
+                copied.compose_fallback = Some(*fallback);
+                self.copy_segment(reach, segment, true, &mut copied).await
+            }
         };
         (copied, result)
     }
@@ -1979,66 +1954,62 @@ fn covers(manifest: &PartitionManifest, offset: u64) -> bool {
     manifest.floor.max(manifest.trim_point) >= Some(offset)
 }
 
-/// The lacking wanted segments of a pass that the peer merged of segments
-/// the copy lists, by first and last offset.
-#[derive(Debug, Default)]
-struct Merges {
-    /// Those whose `.log` is joined from the copies of these sources, in
-    /// offset order.
-    joinable: BTreeMap<(u64, u64), Vec<ManifestSegment>>,
-    /// Those that cover listed segments they cannot be joined from, and why.
-    unjoinable: BTreeMap<(u64, u64), ComposeFallback>,
+/// A wanted segment that a pass copies.
+struct Attempt {
+    segment: ManifestSegment,
+    merged_from: MergedFrom,
 }
 
-/// What `held` lists of the segments that a merged segment covers.
-#[derive(Debug, PartialEq, Eq)]
-enum MergedFrom<'a> {
+/// What the copy lists of the segments that a merged segment covers.
+enum MergedFrom {
     /// No listed segment lies within its offsets.
     Nothing,
     /// The listed segments that it is made of.
-    Sources(&'a [ManifestSegment]),
+    Sources(Vec<ManifestSegment>),
     /// Listed segments lie within its offsets, but it is not made of them
     /// alone.
     Not(ComposeFallback),
 }
 
-/// What `held`, in offset order, lists of `merged`: its sources are two or
-/// more segments that follow each other offset by offset from its first
-/// offset to its last, whose sizes and CRC32Cs add up to its own, since a
-/// merge writes the `.log` of its sources back to back.
-fn merged_from<'a>(held: &'a [ManifestSegment], merged: &ManifestSegment) -> MergedFrom<'a> {
-    let from = held.partition_point(|listed| listed.start_offset < merged.start_offset);
-    let within = held[from..]
-        .iter()
-        .take_while(|listed| listed.end_offset <= merged.end_offset)
-        .count();
-    let inside = &held[from..from + within];
-    let (Some(first_source), Some(last_source)) = (inside.first(), inside.last()) else {
-        return MergedFrom::Nothing;
-    };
-    let follow = inside
-        .windows(2)
-        .all(|pair| pair[0].end_offset.checked_add(1) == Some(pair[1].start_offset));
-    if inside.len() < 2
-        || first_source.start_offset != merged.start_offset
-        || last_source.end_offset != merged.end_offset
-        || !follow
-    {
-        return MergedFrom::Not(ComposeFallback::Sources);
-    }
-    let joined = inside
-        .iter()
-        .try_fold((0_u64, None::<u32>), |(size, crc32c), source| {
-            let length = usize::try_from(source.size).ok()?;
-            let crc32c = crc32c.map_or(source.crc32c, |crc32c| {
-                crc32c::crc32c_combine(crc32c, source.crc32c, length)
+impl MergedFrom {
+    /// What `held`, in offset order, lists of `merged`: its sources are two or
+    /// more segments that follow each other offset by offset from its first
+    /// offset to its last, whose sizes and CRC32Cs add up to its own, since a
+    /// merge writes the `.log` of its sources back to back.
+    fn of(held: &[ManifestSegment], merged: &ManifestSegment) -> Self {
+        let from = held.partition_point(|listed| listed.start_offset < merged.start_offset);
+        let within = held[from..]
+            .iter()
+            .take_while(|listed| listed.end_offset <= merged.end_offset)
+            .count();
+        let inside = &held[from..from + within];
+        let (Some(first_source), Some(last_source)) = (inside.first(), inside.last()) else {
+            return Self::Nothing;
+        };
+        let follow = inside
+            .windows(2)
+            .all(|pair| pair[0].end_offset.checked_add(1) == Some(pair[1].start_offset));
+        if inside.len() < 2
+            || first_source.start_offset != merged.start_offset
+            || last_source.end_offset != merged.end_offset
+            || !follow
+        {
+            return Self::Not(ComposeFallback::Sources);
+        }
+        let joined = inside
+            .iter()
+            .try_fold((0_u64, None::<u32>), |(size, crc32c), source| {
+                let length = usize::try_from(source.size).ok()?;
+                let crc32c = crc32c.map_or(source.crc32c, |crc32c| {
+                    crc32c::crc32c_combine(crc32c, source.crc32c, length)
+                });
+                Some((size.checked_add(source.size)?, Some(crc32c)))
             });
-            Some((size.checked_add(source.size)?, Some(crc32c)))
-        });
-    if joined != Some((merged.size, Some(merged.crc32c))) {
-        return MergedFrom::Not(ComposeFallback::Check);
+        if joined != Some((merged.size, Some(merged.crc32c))) {
+            return Self::Not(ComposeFallback::Check);
+        }
+        Self::Sources(inside.to_vec())
     }
-    MergedFrom::Sources(inside)
 }
 
 /// The segments of `listed`, in offset order, that share an offset with

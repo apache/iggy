@@ -486,3 +486,38 @@ fn given_retired_segments_next_to_a_merged_one_when_the_peer_is_not_read_should_
     );
     assert_eq!(queued(&outcome), keys_of(&[(20, 29), (40, 49)]));
 }
+
+/// The second merged segment of the peer holds bytes of its own, so no
+/// join makes it.
+#[test]
+fn given_more_merged_segments_than_a_pass_copies_when_passing_should_keep_the_sources_of_the_rest_and_count_why_later()
+ {
+    let segments = [(0, 9), (10, 19), (20, 29), (30, 39), (20, 39)];
+    let (peer, merged) = peer_with_merge(&segments, &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &segments[..4]);
+    let wanted = listing(vec![merged, segment(20, 39)]);
+
+    let one = Pass {
+        budget: 1,
+        ..Pass::after(&first, wanted.clone(), 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!((one.composed_segments, one.copied_segments), (1, 1));
+    assert_eq!(one.compose_fallbacks, [], "the other one was not tried");
+    assert_eq!(
+        own.manifest(),
+        Some(listing(vec![merged, segment(20, 29), segment(30, 39)]))
+    );
+
+    let two = Pass {
+        budget: 1,
+        ..Pass::after(&one, wanted.clone(), 10 * HOUR + 2)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(two.error, None);
+    assert_eq!(two.compose_fallbacks, [ComposeFallback::Check]);
+    assert_eq!(own.manifest(), Some(wanted));
+}
