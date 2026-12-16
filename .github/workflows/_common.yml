@@ -190,8 +190,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # ubuntu-slim ships Node LTS but no tool cache, so setup-node
-      # would download Node on every run.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Show Node.js version
         run: |
           node --version
