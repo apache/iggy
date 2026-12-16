@@ -1223,8 +1223,9 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let index_key = self.peer_key(segment, SegmentObject::Index);
+        // Under the halt, so a read that still queues then is not sent.
         let index_size = halt
-            .or_wait(peer.size(&index_key, token))
+            .or_wait(peer.size(&index_key, &halt.token()))
             .await
             .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
         let objects = [
@@ -1623,9 +1624,14 @@ impl Halt {
         self.0.is_cancelled()
     }
 
+    /// The scope of jobs that the halt cancels.
+    fn token(&self) -> TierScopeToken {
+        self.0.token()
+    }
+
     /// A gate that also asks `admits`.
     fn gate(&self, admits: Option<&PeerAdmits>) -> JobGate {
-        let halt = self.0.token();
+        let halt = self.token();
         let admits = admits.map(Rc::clone);
         let started = Rc::new(Cell::new(false));
         let starts = Rc::clone(&started);
@@ -1648,8 +1654,7 @@ impl Halt {
         &self,
         wait: impl Future<Output = Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
-        self.0
-            .token()
+        self.token()
             .run_until_cancelled(wait)
             .await
             .unwrap_or_else(|_| Err(halted()))
@@ -1662,7 +1667,7 @@ impl Halt {
         gate: &JobGate,
         job: LocalBoxFuture<'_, Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
-        match future::select(self.0.token().cancelled(), job).await {
+        match future::select(self.token().cancelled(), job).await {
             Either::Left(((), job)) if gate.started.get() => job.await,
             Either::Left(_) => Err(halted()),
             Either::Right((output, _)) => output,

@@ -157,8 +157,9 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy to `slow_copy` lets them run several times. The
-/// copy and the put to `queued` wait for their slot for good. Each read
-/// fails while `unreadable` is set, and gets no answer while `hung` is.
+/// copy and the put to `queued` wait for their slot for good, and the copy
+/// to `endless` starts and never ends. Each read fails while `unreadable` is
+/// set, and gets no answer while `hung` is.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -173,6 +174,7 @@ struct Bucket {
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
+    endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
     /// The bodies of the puts that wait for their slot, which a queue keeps
     /// when nobody waits for the put any more.
@@ -407,6 +409,9 @@ impl Bucket {
         };
         assert_eq!(*source, peer_source());
         admits()?;
+        if self.endless.borrow().as_deref() == Some(to) {
+            return future::pending().await;
+        }
         for _ in 0..yields {
             yield_once().await;
         }
