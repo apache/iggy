@@ -429,22 +429,30 @@ class TestLoginIdentity:
 
     @pytest.mark.asyncio
     async def test_finite_expiry_personal_access_token_expires(
-        self, iggy_client: IggyClient, unique_name
+        self,
+        iggy_client: IggyClient,
+        transport_client: IggyClient,
+        unique_name,
+        request: pytest.FixtureRequest,
     ):
         """Test that a token created with a short finite expiry stops logging in."""
+        transport = request.node.callspec.params["transport_client"]
         name = unique_name(min_bytes=16, max_bytes=30)
         # Connect before starting the five-second lifetime, so a slow connection
         # cannot consume it before the first login.
-        client = await _connect_on_transport("tcp")
+        client = await _connect_on_transport(transport)
         try:
             await client.ping()
-            personal_access_token = await iggy_client.create_personal_access_token(
+            personal_access_token = await transport_client.create_personal_access_token(
                 name, IggyExpiry.ExpireDuration(timedelta(seconds=5))
             )
             identity = await client.login_with_personal_access_token(
                 personal_access_token
             )
-            assert identity.access_token is None
+            if transport == "http":
+                assert identity.access_token is not None
+            else:
+                assert identity.access_token is None
             await asyncio.sleep(6)
             with pytest.raises(IggyError) as expired:
                 await client.login_with_personal_access_token(personal_access_token)
