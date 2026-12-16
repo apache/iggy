@@ -473,9 +473,15 @@ impl UploadPacing {
     }
 
     /// Take the lag a timed pass measured for a partition. Returns the change
-    /// to report, if this lag crossed the alarm line either way.
-    pub fn observe_lag(&mut self, namespace: IggyNamespace, lag: Duration) -> Option<LagChange> {
-        if lag >= self.lag_alarm() {
+    /// to report, if this lag crossed `alarm`, the [`Self::lag_alarm`] of the
+    /// pass, either way.
+    pub fn observe_lag(
+        &mut self,
+        namespace: IggyNamespace,
+        lag: Duration,
+        alarm: Duration,
+    ) -> Option<LagChange> {
+        if lag >= alarm {
             self.lagging.insert(namespace).then_some(LagChange::Raised)
         } else {
             self.lagging
@@ -872,13 +878,13 @@ mod tests {
         let start = Instant::now();
         let mut pacing = UploadPacing::new(start);
         pacing.upload_failed(namespace(), 7, false, start);
-        pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM);
+        pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM, pacing.lag_alarm());
 
         pacing.retain(&[other()], start);
 
         assert!(pacing.admit(namespace(), 7, 1, start));
         assert_eq!(
-            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM),
+            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM, pacing.lag_alarm()),
             Some(LagChange::Raised)
         );
     }
@@ -896,9 +902,12 @@ mod tests {
         let wave = Duration::from_secs(16 * 1024 * MIB / UPLOAD_RATE_MIN);
         assert!(wave > UPLOAD_LAG_ALARM);
 
-        assert_eq!(pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM), None);
         assert_eq!(
-            pacing.observe_lag(namespace(), wave),
+            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM, pacing.lag_alarm()),
+            None
+        );
+        assert_eq!(
+            pacing.observe_lag(namespace(), wave, pacing.lag_alarm()),
             Some(LagChange::Raised)
         );
     }
@@ -908,16 +917,25 @@ mod tests {
         let mut pacing = UploadPacing::new(Instant::now());
         let under = UPLOAD_LAG_ALARM.saturating_sub(Duration::from_secs(1));
 
-        assert_eq!(pacing.observe_lag(namespace(), under), None);
         assert_eq!(
-            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM),
+            pacing.observe_lag(namespace(), under, pacing.lag_alarm()),
+            None
+        );
+        assert_eq!(
+            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM, pacing.lag_alarm()),
             Some(LagChange::Raised)
         );
-        assert_eq!(pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM * 2), None);
         assert_eq!(
-            pacing.observe_lag(namespace(), under),
+            pacing.observe_lag(namespace(), UPLOAD_LAG_ALARM * 2, pacing.lag_alarm()),
+            None
+        );
+        assert_eq!(
+            pacing.observe_lag(namespace(), under, pacing.lag_alarm()),
             Some(LagChange::Recovered)
         );
-        assert_eq!(pacing.observe_lag(namespace(), Duration::ZERO), None);
+        assert_eq!(
+            pacing.observe_lag(namespace(), Duration::ZERO, pacing.lag_alarm()),
+            None
+        );
     }
 }

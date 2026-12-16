@@ -115,6 +115,7 @@ where
         let namespaces: Vec<_> = passes.iter().map(|(namespace, ..)| *namespace).collect();
         let mut pacing = self.upload_pacing.borrow_mut();
         pacing.retain(&namespaces, self.bus.monotonic_now());
+        let alarm = pacing.lag_alarm();
         let mut oldest = Duration::ZERO;
         let mut ordered = Vec::with_capacity(passes.len());
         for &pass in passes {
@@ -125,12 +126,12 @@ where
             };
             let lag = partition.upload_lag(now).unwrap_or_default();
             oldest = oldest.max(lag);
-            match pacing.observe_lag(namespace, lag) {
+            match pacing.observe_lag(namespace, lag, alarm) {
                 Some(LagChange::Raised) => tracing::warn!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     lag_secs = lag.as_secs(),
-                    alarm_secs = pacing.lag_alarm().as_secs(),
+                    alarm_secs = alarm.as_secs(),
                     "segment uploads are behind"
                 ),
                 Some(LagChange::Recovered) => tracing::info!(
