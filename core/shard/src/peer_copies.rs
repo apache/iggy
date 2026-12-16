@@ -871,8 +871,8 @@ where
     }
 
     /// The pass to start on `copy` at `now`, if one may start: none runs,
-    /// and the node may write to its store. With a pass running, the next
-    /// one starts once it ends.
+    /// and the node may write to its store and does not stop. With a pass
+    /// running, the next one starts once it ends.
     fn start_peer_copy(
         &self,
         namespace: IggyNamespace,
@@ -881,6 +881,10 @@ where
     ) -> Option<StartedCopy> {
         if copy.running.is_some() {
             copy.again = true;
+            return None;
+        }
+        // The exit of the process would cut its requests.
+        if self.shutting_down.get() {
             return None;
         }
         let store = self.peer_copy_store()?;

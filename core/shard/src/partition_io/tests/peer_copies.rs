@@ -28,8 +28,8 @@ use crate::tier_service::{TierService, TierServiceConfig};
 use bytes::Bytes;
 use iggy_object_store::{
     KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectStore,
-    PartitionManifest, PutBody, PutOptions, ReadOnlyStore, SEGMENT_HASH_LEN, SegmentKey,
-    SegmentObject, StoreIdentity,
+    PartitionManifest, PutBody, PutOptions, ReadOnlyStore, RecordingStore, SEGMENT_HASH_LEN,
+    SegmentKey, SegmentObject, StoreIdentity,
 };
 
 const ORIGIN: &str = "dc-a";
@@ -129,7 +129,7 @@ async fn put_segments(store: &MemoryStore, layout: &KeyLayout, listed: &Partitio
 /// A shard whose partition [`namespace`] follows the peer and keeps a copy
 /// in `own`. The peer lists two segments, and the read of the `.log` of the
 /// second never answers.
-async fn copier(own: MemoryStore) -> IoTestShard {
+async fn copier<S: ObjectStore + 'static>(own: S) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     {
@@ -184,41 +184,44 @@ async fn copier(own: MemoryStore) -> IoTestShard {
     owner
 }
 
-/// Whether polls read the first segment and not the second from the copy,
-/// while the copy of the second waits for the peer.
-async fn serves_the_first_segment_while_the_second_copies(owner: &IoTestShard) {
+/// Commit the peer's manifest while the pump runs, and return what shard 0
+/// hands out then for the copy of the partition.
+async fn follow_the_peer(owner: &IoTestShard) -> Vec<PeerCopyTarget> {
     let created_revision = owner
         .plane
         .partitions()
         .get_by_ns(&namespace())
         .unwrap()
         .created_revision();
+    owner.send_peer_manifests_listed(
+        0,
+        ORIGIN.to_owned(),
+        IggyTimestamp::now(),
+        vec![ListedPeerManifest {
+            namespace: namespace(),
+            created_revision,
+            key: peer_root().manifest_key(&PEER_PREFIX),
+            etag: "e1".to_owned(),
+        }],
+    );
+    until(owner, |owner| {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition.committed_peer_manifest().is_some()
+    })
+    .await;
+    vec![PeerCopyTarget {
+        namespace: namespace(),
+        created_revision,
+        origin: ORIGIN.to_owned(),
+    }]
+}
+
+/// Whether polls read the first segment and not the second from the copy,
+/// while the copy of the second waits for the peer.
+async fn serves_the_first_segment_while_the_second_copies(owner: &IoTestShard) {
     pumped(owner, async {
-        owner.send_peer_manifests_listed(
-            0,
-            ORIGIN.to_owned(),
-            IggyTimestamp::now(),
-            vec![ListedPeerManifest {
-                namespace: namespace(),
-                created_revision,
-                key: peer_root().manifest_key(&PEER_PREFIX),
-                etag: "e1".to_owned(),
-            }],
-        );
-        until(owner, |owner| {
-            let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
-            partition.committed_peer_manifest().is_some()
-        })
-        .await;
-        owner.send_peer_copy_pass(
-            0,
-            IggyTimestamp::now(),
-            vec![PeerCopyTarget {
-                namespace: namespace(),
-                created_revision,
-                origin: ORIGIN.to_owned(),
-            }],
-        );
+        let targets = follow_the_peer(owner).await;
+        owner.send_peer_copy_pass(0, IggyTimestamp::now(), targets);
         until(owner, |owner| {
             let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
             partition.peer_copy().is_some_and(|copy| copy.holds(0, 9))
@@ -252,4 +255,25 @@ async fn given_a_copy_that_an_earlier_primary_stored_when_a_new_segment_hangs_sh
     let owner = copier(own).await;
 
     serves_the_first_segment_while_the_second_copies(&owner).await;
+}
+
+#[compio::test]
+async fn given_a_node_that_stops_when_a_copy_is_due_should_start_no_pass() {
+    for stops in [true, false] {
+        let own = RecordingStore::new(MemoryStore::new());
+        let calls = own.calls();
+        let owner = copier(own).await;
+        let targets = pumped(&owner, follow_the_peer(&owner)).await;
+        assert!(
+            owner.shutting_down.replace(stops),
+            "the pump ended, as at a stop"
+        );
+
+        owner.on_peer_copy_pass(IggyTimestamp::now(), targets);
+        for _ in 0..10 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(calls.all().is_empty(), stops);
+    }
 }
