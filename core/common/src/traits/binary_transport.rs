@@ -51,7 +51,7 @@ tokio::task_local! {
 /// The caller sign-in shared by every request of one public operation.
 /// The owner is stable across session recovery and distinguishes nested clients.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BinaryOperationLineage {
     owner: u128,
     lineage: u64,

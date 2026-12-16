@@ -24,8 +24,9 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind, SendTransforms,
-    binary_operation_deadline, with_binary_deadline,
+    BinaryOperationLineage, Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind,
+    SendTransforms, binary_operation_deadline, binary_operation_lineage, with_binary_deadline,
+    with_binary_lineage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -63,7 +64,7 @@ pub enum PartitionSendError {
 
 type CountLookup = Shared<BoxFuture<'static, Result<u32, IggyError>>>;
 
-/// The partition count lookups in flight, one per topic. The batches that a worker targets
+/// The partition count lookups in flight, one per topic and sign-in. The batches that a worker targets
 /// together share them, so a cold cache costs one lookup per topic.
 #[derive(Default)]
 pub(super) struct CountLookups(Mutex<HashMap<CountKey, CountLookup>>);
@@ -74,6 +75,8 @@ struct CountKey {
     topic: Identifier,
     /// Whether the lookup passes over the counts of cached routes.
     fresh: bool,
+    /// The sign-in that the lookup belongs to. It fails once another one replaces that.
+    lineage: Option<BinaryOperationLineage>,
 }
 
 impl PartitionBatch {
@@ -279,6 +282,7 @@ impl ProducerCore {
             stream: stream.clone(),
             topic: topic.clone(),
             fresh,
+            lineage: binary_operation_lineage(),
         };
         let lookup = self
             .count_lookups
@@ -320,7 +324,7 @@ impl CountLookups {
 }
 
 fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup {
-    async move {
+    with_binary_lineage(key.lineage, async move {
         let deadline = binary_operation_deadline();
         with_binary_deadline(deadline, async {
             let client = timeout_at(deadline, client.read())
@@ -331,7 +335,7 @@ fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup
                 .await
         })
         .await
-    }
+    })
     .boxed()
     .shared()
 }

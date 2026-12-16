@@ -641,6 +641,56 @@ async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_sho
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_count_lookup_in_flight_when_a_caller_signs_in_again_should_look_up_for_the_new_session()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        (0..2).map(|_| Answer::Body(topic_body(1))),
+    );
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
+    cluster.hold(GET_TOPIC_CODE);
+    let (failures, failed) = flume::unbounded();
+    let producer = background_builder(plain.core.client.clone())
+        .partitioning(Partitioning::balanced())
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    producer.send(vec![message(b"old")]).await.unwrap();
+    eventually("the first lookup arrives", || {
+        cluster.count(GET_TOPIC_CODE) == 1
+    })
+    .await;
+    plain
+        .core
+        .client
+        .read()
+        .await
+        .login_user("iggy", "iggy")
+        .await
+        .unwrap();
+
+    producer.send(vec![message(b"new")]).await.unwrap();
+    eventually("the new session looks up for itself", || {
+        cluster.count(GET_TOPIC_CODE) == 2
+    })
+    .await;
+    cluster.release(GET_TOPIC_CODE);
+    producer.shutdown().await;
+
+    let failed: Vec<_> = failed.drain().collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(*failed[0].cause, IggyError::Unauthenticated);
+    assert_eq!(failed[0].messages[0].payload, Bytes::from_static(b"old"));
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_count_lookup_in_flight_when_a_route_tells_the_count_should_target_without_it() {
     let (cluster, plain) = connected_producer().await;
     cluster
