@@ -19,20 +19,22 @@
 //! after their receipts, view changes while barriers are open, and a voter
 //! that rejoins after the level is published. A watch reads every running
 //! replica after each step of the simulator and fails the run when
-//! activation state moves backwards.
+//! activation state moves backwards. Once the level is published, every
+//! participant must still hold the durable barrier of its group.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use consensus::MetadataHandle;
+use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{
     ActivationBarrier, ActivationGroup, ActivationGroupKey, ActivationOperation, ActivationPhase,
     ActivationState, SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL,
 };
-use server_common::sharding::IggyNamespace;
+use partitions::release_activation::DurableReleaseActivationBarrier;
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 use super::{
     Cluster, Fault, NODES, Patience, SETTLE_STEPS, live_partition_primary, metadata_primary,
@@ -318,6 +320,17 @@ impl Cluster {
                 self.describe()
             );
         }
+        // A receipt reports a durable barrier, so every participant must
+        // still hold that barrier once it recovered and caught up.
+        let durable = step_until(&mut self.sim, SETTLE_STEPS, |sim| {
+            barrier_mismatches(sim).is_empty()
+        });
+        assert!(
+            durable,
+            "partitions without the published barrier: {:?}, {}",
+            barrier_mismatches(&self.sim),
+            self.describe()
+        );
         assert!(
             watch.borrow().observations > 0,
             "the watch never ran: {}",
@@ -350,6 +363,8 @@ struct Seen {
     level: u32,
     phase: u8,
     crossed: BTreeMap<ActivationGroupKey, u32>,
+    /// The groups whose barrier the replica showed.
+    barriers: BTreeSet<ActivationGroupKey>,
 }
 
 impl ActivationWatch {
@@ -413,6 +428,12 @@ impl ActivationWatch {
                 .iter()
                 .map(|(key, group)| (*key, group.crossed_slots))
                 .collect(),
+            barriers: operation
+                .groups
+                .iter()
+                .filter(|(_, group)| group.barrier.is_some())
+                .map(|(key, _)| *key)
+                .collect(),
         }))
     }
 
@@ -463,7 +484,8 @@ impl ActivationWatch {
     }
 }
 
-/// A running replica never lowers its level, its phase or a receipt bit.
+/// A running replica never lowers its level, its phase or a receipt bit,
+/// and never loses a barrier.
 fn check_progress(node: u8, previous: &Seen, seen: &Seen) -> Result<(), String> {
     if seen.level < previous.level {
         return Err(format!(
@@ -484,6 +506,9 @@ fn check_progress(node: u8, previous: &Seen, seen: &Seen) -> Result<(), String> 
                 "node {node} lost a receipt of group {key:?}: {before:#b} became {now:#b}"
             ));
         }
+    }
+    if let Some(key) = previous.barriers.difference(&seen.barriers).next() {
+        return Err(format!("node {node} lost the barrier of group {key:?}"));
     }
     Ok(())
 }
@@ -555,4 +580,52 @@ fn open_partition_barrier(sim: &Simulator, namespaces: &[IggyNamespace]) -> Opti
         })
     })
     .flatten()
+}
+
+/// The participants whose partition does not hold the durable barrier that
+/// the published activation recorded for its group: the same generation,
+/// barrier op and checksum.
+fn barrier_mismatches(sim: &Simulator) -> Vec<String> {
+    with_latest(sim, |operation| {
+        operation
+            .groups
+            .iter()
+            .filter(|(key, _)| key.namespace != METADATA_GROUP)
+            .flat_map(|(key, group)| {
+                let namespace = IggyNamespace::from_raw(key.namespace);
+                group.participants.iter().filter_map(move |member| {
+                    let durable = durable_barrier(sim, member.slot, namespace);
+                    let held = durable
+                        .zip(group.barrier)
+                        .is_some_and(|(durable, published)| {
+                            durable.barrier.generation == operation.generation
+                                && durable.op == published.op
+                                && durable.checksum == published.checksum
+                        });
+                    (!held).then(|| {
+                        format!(
+                            "node {} {namespace:?} holds {durable:?}, activation {} published {:?}",
+                            member.slot, operation.generation, group.barrier
+                        )
+                    })
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_else(|| vec!["no activation".to_owned()])
+}
+
+/// The barrier that partition `namespace` on `node` holds once a durable
+/// checkpoint covers it.
+fn durable_barrier(
+    sim: &Simulator,
+    node: u8,
+    namespace: IggyNamespace,
+) -> Option<DurableReleaseActivationBarrier> {
+    sim.replicas[usize::from(node)]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)?
+        .durable_release_activation_barrier()
 }

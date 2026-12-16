@@ -19,10 +19,13 @@
 //! network, and four targeted faults around one planned stop.
 
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::primitives::cluster::WireNodeStopKind;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
+use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
 use iggy_binary_protocol::responses::messages::PollMessagesResponse;
 use iggy_binary_protocol::{
-    Command, Operation, RoutedRequestHeader, WireEncode, WirePollingStrategy, result_code,
+    Command, Operation, RoutedRequestHeader, WireDecode, WireEncode, WirePollingStrategy,
+    result_code, result_section_len,
 };
 use iggy_common::ConsumerKind;
 use message_bus::MessageBus;
@@ -106,8 +109,13 @@ fn given_a_restarted_voter_cut_off_from_one_peer_when_rolling_should_hold_the_ne
         cluster.describe()
     );
 
-    // Stopping the peer would leave one voting member, so the server must
-    // not call that stop safe.
+    // An open window leaves its node out of every other stop assessment, so
+    // the first window closes before the peer is assessed. Then only the cut
+    // link keeps the restarted voter out, and a stop of the peer would leave
+    // one voting member.
+    cluster
+        .close_window(window)
+        .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster.patience = Patience::Refusal;
     let next = cluster
         .open_window(peer)
@@ -119,20 +127,21 @@ fn given_a_restarted_voter_cut_off_from_one_peer_when_rolling_should_hold_the_ne
         cluster.describe()
     );
     assert_eq!(cluster.counts.planned_stops, 1, "{}", cluster.describe());
-    cluster
-        .close_window(next)
-        .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster.patience = Patience::Settle;
 
+    // The same window of the peer passes once the link heals.
     cut(&mut cluster.sim, restarted, peer, false);
     cluster.trace(format!("node {restarted} reaches node {peer} again"));
     cluster
         .await_rejoined(restarted)
         .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster
-        .close_window(window)
+        .await_safe_stop(peer, next)
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    cluster.roll_the_rest(restarted);
+    cluster
+        .finish_planned_stop(peer, next)
+        .unwrap_or_else(|violation| cluster.fail(&violation));
+    cluster.roll_the_rest(&[restarted, peer]);
 }
 
 #[test]
@@ -176,7 +185,7 @@ fn given_a_one_way_partition_when_assessing_a_stop_should_refuse_until_it_heals(
     cluster
         .finish_planned_stop(target, window)
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    cluster.roll_the_rest(target);
+    cluster.roll_the_rest(&[target]);
 }
 
 #[test]
@@ -236,6 +245,12 @@ fn given_a_clogged_client_path_when_opening_a_window_should_open_it_once() {
         .submit(None, &request, "window request after the clog")
         .unwrap_or_else(|violation| cluster.fail(&violation));
     assert_eq!(result_code(reply.body()), Some(0), "{}", cluster.describe());
+    assert_eq!(
+        replied_operation(reply.body()),
+        Some(windows[0]),
+        "the reply must name the window that the first copy opened: {}",
+        cluster.describe()
+    );
     cluster
         .await_safe_stop(node, windows[0])
         .unwrap_or_else(|violation| cluster.fail(&violation));
@@ -290,7 +305,7 @@ fn given_a_clogged_replica_path_during_a_stop_assessment_when_it_clears_should_f
             .finish_planned_stop(target, window)
             .unwrap_or_else(|violation| cluster.fail(&violation));
     }
-    cluster.roll_the_rest(target);
+    cluster.roll_the_rest(&[target]);
 }
 
 #[test]
@@ -339,25 +354,28 @@ fn given_a_lost_auto_commit_reply_when_polling_again_should_start_after_the_stor
     let reply = cluster
         .submit(Some(namespace), &fresh, "fresh auto-commit read")
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    let delivered: Vec<u64> = PollMessagesResponse::decode(reply.body())
-        .map(|response| {
+    let delivered: Vec<u64> =
+        PollMessagesResponse::decode(reply.body()).map_or_default(|response| {
             response
                 .messages
                 .filter_map(Result::ok)
                 .map(|message| message.offset)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     assert_eq!(
         delivered,
         [next],
         "a fresh read must start after the stored offset: {}",
         cluster.describe()
     );
-    assert_eq!(
+    // The reply can leave before the offset store reaches a quorum.
+    let fresh_stored = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        own_offset(sim, primary, namespace) == Some(next)
+    });
+    assert!(
+        fresh_stored,
+        "the fresh read must store offset {next}: {:?}, {}",
         own_offset(&cluster.sim, primary, namespace),
-        Some(next),
-        "{}",
         cluster.describe()
     );
 }
@@ -415,6 +433,9 @@ fn lost_window_reply(seed: u64, change_primary: bool) {
         "the window must commit without its reply: {}",
         cluster.describe()
     );
+    let opened = maintain_windows(&cluster.sim, node);
+    assert_eq!(opened.len(), 1, "{}", cluster.describe());
+    let original = opened[0];
     for _ in 0..REPLY_STEPS {
         cluster.sim.step();
     }
@@ -446,8 +467,18 @@ fn lost_window_reply(seed: u64, change_primary: bool) {
         "the resend must read the committed outcome: {}",
         cluster.describe()
     );
-    let windows = maintain_windows(&cluster.sim, node);
-    assert_eq!(windows.len(), 1, "{}", cluster.describe());
+    assert_eq!(
+        replied_operation(reply.body()),
+        Some(original),
+        "the resend must name the window that the lost reply opened: {}",
+        cluster.describe()
+    );
+    assert_eq!(
+        maintain_windows(&cluster.sim, node),
+        [original],
+        "{}",
+        cluster.describe()
+    );
     if change_primary {
         cluster.sim.replica_restart(primary);
         cluster
@@ -455,10 +486,10 @@ fn lost_window_reply(seed: u64, change_primary: bool) {
             .unwrap_or_else(|violation| cluster.fail(&violation));
     }
     cluster
-        .await_safe_stop(node, windows[0])
+        .await_safe_stop(node, original)
         .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster
-        .finish_planned_stop(node, windows[0])
+        .finish_planned_stop(node, original)
         .unwrap_or_else(|violation| cluster.fail(&violation));
 }
 
@@ -486,25 +517,31 @@ impl Cluster {
         self.check_every_node()
     }
 
-    /// Check the ledger, then roll every voter except `done` with all guards.
-    fn roll_the_rest(&mut self, done: u8) {
+    /// Check the ledger, then roll every voter outside `done` with all guards.
+    fn roll_the_rest(&mut self, done: &[u8]) {
         self.replay_receipts()
             .unwrap_or_else(|violation| self.fail(&violation));
         self.check_every_node()
             .unwrap_or_else(|violation| self.fail(&violation));
-        let rest: Vec<u8> = (0..NODES).filter(|node| *node != done).collect();
+        let rest: Vec<u8> = (0..NODES).filter(|node| !done.contains(node)).collect();
         self.roll(&rest, Guards::ALL)
             .unwrap_or_else(|violation| self.fail(&violation));
         assert_eq!(self.counts.planned_stops, 3, "{}", self.describe());
     }
 }
 
-/// Whether a wait for a safe stop of `node` ended without a safe verdict.
+/// Whether a wait for a safe stop of `node` ended on an assessment of `node`
+/// that calls its stop unsafe.
 fn refused_stop(result: &Result<(), Violation>, node: u8) -> bool {
     matches!(
         result,
-        Err(Violation::StopNeverSafe { node: refused, assessment })
-            if *refused == node && assessment.as_ref().is_none_or(|(stop, _)| !stop.safe)
+        Err(Violation::StopNeverSafe {
+            node: refused,
+            assessment: Some((stop, _)),
+        }) if *refused == node
+            && stop.kind == WireNodeStopKind::Assessed
+            && stop.node == node
+            && !stop.safe
     )
 }
 
@@ -616,4 +653,12 @@ fn newest_send(cluster: &Cluster, namespace: IggyNamespace) -> u64 {
         .last()
         .expect("an acknowledged send")
         .offset
+}
+
+/// The operation that a successful `ManageCluster` reply names.
+fn replied_operation(body: &[u8]) -> Option<u64> {
+    let payload = body.get(result_section_len(body)?..)?;
+    ManageClusterResponse::decode_from(payload)
+        .ok()
+        .map(|response| response.operation_id)
 }
