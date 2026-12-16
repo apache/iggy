@@ -18,10 +18,11 @@
 //! Composes: objects of the store joined into one inside the provider,
 //! through an upload in parts that the provider copies from them.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use iggy_object_store::{
-    ComposeSource, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions,
+    ComposeSource, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions, StoredPart,
     compose_unsupported,
 };
 use message_bus::MessageBus;
@@ -87,13 +88,17 @@ where
             .await?;
         let since_begin = self.bus.monotonic_micros().saturating_sub(begun_at);
         let left = timeout.saturating_sub(Duration::from_micros(since_begin));
-        let composed = self
+        let failed = RefCell::new(None);
+        let ended = self
             .bounded_by(
                 "COMPOSE",
                 left,
-                self.copies_and_completion(&upload, compose),
+                self.copies_and_completion(&upload, compose, &failed),
             )
             .await;
+        // A part copy that failed decides, also when another one then ran
+        // out of time.
+        let composed = failed.take().map_or(ended, Err);
         if composed.is_ok() {
             self.release(&upload).await;
         } else {
@@ -103,15 +108,32 @@ where
         composed
     }
 
+    /// The first part copy that fails goes to `failed`. No other is sent
+    /// after it, and those already sent run to their end: the store copies a
+    /// part on when its request is dropped, and can keep it past the abort.
     async fn copies_and_completion(
         &self,
         upload: &PartsUpload,
         compose: &Compose<'_>,
+        failed: &RefCell<Option<ObjectStoreError>>,
     ) -> Result<(), ObjectStoreError> {
         let copies = (1..)
             .zip(&compose.parts)
-            .map(|(number, sources)| self.provider.copy_part(upload, number, sources));
-        let parts = self.side_by_side(copies).await?;
+            .map(|(number, sources)| async move {
+                if failed.borrow().is_some() {
+                    return Ok(None);
+                }
+                let copied = self.provider.copy_part(upload, number, sources).await;
+                copied.map(Some).or_else(|error| {
+                    let _: &mut ObjectStoreError = failed.borrow_mut().get_or_insert(error);
+                    Ok(None)
+                })
+            });
+        let stored: Vec<Option<StoredPart>> = self.side_by_side(copies).await?;
+        if let Some(error) = failed.take() {
+            return Err(error);
+        }
+        let parts: Vec<StoredPart> = stored.into_iter().flatten().collect();
         self.provider
             .complete_parts(upload, &parts, &compose.options, compose.len)
             .await

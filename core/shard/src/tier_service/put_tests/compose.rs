@@ -210,6 +210,83 @@ fn given_part_copies_that_never_answer_when_composing_should_abort_each_upload_b
 }
 
 #[test]
+fn given_a_part_copy_that_fails_beside_others_when_composing_should_await_them_and_send_no_more() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 5);
+    let slowest = Duration::from_millis(300);
+    store.provider().part_scripts.borrow_mut().extend([
+        Script {
+            answer_after: Duration::from_millis(100),
+            ..Script::of(Outcome::Refuse(denied))
+        },
+        Script::commit_after(slowest),
+        Script::commit_after(Duration::from_millis(200)),
+    ]);
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(refused, Err(ObjectStoreError::Auth(_))),
+        "{refused:?}"
+    );
+    assert_eq!(requests(store.provider()), [1, 3, 0, 1, 0]);
+    assert_eq!(bus.now(), slowest);
+    bus.run_for(slowest);
+    assert_eq!(
+        store.provider().orphaned_parts.get(),
+        0,
+        "no part lands after the abort"
+    );
+    assert_eq!(store.parts_in_flight(), 0);
+}
+
+/// The copies that would run beside the first one have their slots when it
+/// fails, and are not sent yet.
+#[test]
+fn given_a_part_copy_that_fails_at_once_when_composing_should_not_send_those_beside_it() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 3);
+    store
+        .provider()
+        .part_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(denied)));
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(refused, Err(ObjectStoreError::Auth(_))),
+        "{refused:?}"
+    );
+    assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
+/// A timeout is transient, so it would hide that no retry can end this
+/// failure.
+#[test]
+fn given_a_failed_part_copy_beside_one_that_never_answers_when_composing_should_return_the_failure()
+{
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    store.provider().part_scripts.borrow_mut().extend([
+        Script {
+            answer_after: FAST,
+            ..Script::of(Outcome::Refuse(denied))
+        },
+        Script::of(Outcome::Hang),
+    ]);
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(refused, Err(ObjectStoreError::Auth(_))),
+        "{refused:?}"
+    );
+    assert_eq!(bus.now(), ATTEMPT);
+    assert_eq!(requests(store.provider()), [1, 2, 0, 1, 0]);
+}
+
+#[test]
 fn given_one_copy_job_and_one_part_slot_when_composing_should_send_one_part_copy_at_a_time() {
     let bus = VirtualBus::default();
     let provider = parts_provider(&bus);
