@@ -16,9 +16,9 @@
 // under the License.
 
 use super::{
-    BatchRetirement, CatchUp, IggyPartition, InstalledConsumerGroupOwner,
-    InstalledPartitionHistory, LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure,
-    RetirementDebtStatus, RetirementSlice, checkpoint_policy::CheckpointPolicy,
+    BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
+    LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure, RetirementDebtStatus,
+    RetirementSlice, checkpoint_policy::CheckpointPolicy,
 };
 
 use crate::consumer_offset_capacity::{
@@ -140,7 +140,7 @@ where
             repair: None,
             gap_ticks: Cell::new(0),
             gap_journal_head: Cell::new(None),
-            catch_up: CatchUp::default(),
+            catch_up: Box::default(),
             primary_tenure: PrimaryTenure::default(),
             prepare_gap_drops: Cell::new(0),
             prepare_gap_skipped_op: Cell::new(0),
