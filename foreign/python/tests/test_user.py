@@ -456,7 +456,10 @@ class TestLoginIdentity:
             await asyncio.sleep(6)
             with pytest.raises(IggyError) as expired:
                 await client.login_with_personal_access_token(personal_access_token)
-            assert expired.value.code == 53
+            # HTTP maps an expired token's 401 to Unauthenticated (40), so the
+            # binary transports' InvalidToken (53) does not apply there.
+            expected_code = 40 if transport == "http" else 53
+            assert expired.value.code == expected_code
         finally:
             await client.shutdown()
             # The server's expiry cleaner may remove the token first, which makes
