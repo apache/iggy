@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::http::scripted_server::{Reply, ScriptedServer};
-use iggy_common::SendMessagesResponse;
+use iggy_common::{SendMessagesResponse, calculate_32};
 use std::collections::HashSet;
 
 fn partitioned_producer(
@@ -651,6 +651,54 @@ async fn given_a_count_lookup_in_flight_when_a_route_tells_the_count_should_targ
         }
     );
     drop(unanswered);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_grew_while_idle_when_writing_one_key_should_pick_the_same_partition_for_each_write()
+ {
+    const OLD_COUNT: u32 = 2;
+    const NEW_COUNT: u32 = 3;
+    let key = (0..100)
+        .map(|id| format!("key-{id}"))
+        .find(|key| {
+            let hash = calculate_32(key.as_bytes());
+            hash % OLD_COUNT != hash % NEW_COUNT
+        })
+        .unwrap();
+    let (cluster, producer) = connected_producer().await;
+    let grow = |partitions_count| {
+        let mut route = cluster.route.lock().unwrap();
+        route.as_mut().unwrap().partitions_count = partitions_count;
+        drop(route);
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            [Answer::Body(topic_body(partitions_count))],
+        );
+    };
+    let write = || {
+        let partitioning = Arc::new(Partitioning::messages_key_str(&key).unwrap());
+        producer.send_with_partitioning(vec![message(b"new")], Some(partitioning))
+    };
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, (0..3).map(confirmation));
+    grow(OLD_COUNT);
+    write().await.unwrap();
+    grow(NEW_COUNT);
+    tokio::time::sleep(OPERATION_TIMEOUT).await;
+
+    write().await.unwrap();
+    write().await.unwrap();
+
+    let hash = calculate_32(key.as_bytes());
+    let sent: Vec<_> = cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent_partition(&sent.body))
+        .collect();
+    assert_eq!(
+        sent,
+        [OLD_COUNT, NEW_COUNT, NEW_COUNT].map(|count| WirePartitioning::PartitionId(hash % count))
+    );
 }
 
 /// More refusals than one operation deadline retries.
