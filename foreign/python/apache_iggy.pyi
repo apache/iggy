@@ -3282,6 +3282,7 @@ class IggyClient:
             An awaitable that resolves to the raw token as `str`.
 
         Raises:
+            `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
             `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
                 create on its own, so the final answer can be code 51. The token may exist with its value lost.
                 Later create and delete calls raise `lane_blocked` until the operation is resolved or abandoned.
