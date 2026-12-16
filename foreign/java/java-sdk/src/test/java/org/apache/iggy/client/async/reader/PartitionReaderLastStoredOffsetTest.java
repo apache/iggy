@@ -24,20 +24,30 @@ import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.message.AutoCommit;
+import org.apache.iggy.message.Checkpoint;
+import org.apache.iggy.message.CommitAfter;
+import org.apache.iggy.message.CommitEvery;
+import org.apache.iggy.message.CommitPolicy;
+import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
+import static org.apache.iggy.client.async.reader.FakeTransport.undecodable;
+import static org.apache.iggy.client.async.reader.PartitionReaderCancelTest.TRANSIENT_REFUSAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderStoredOffsetTest.await;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.ON_READ;
+import static org.apache.iggy.client.async.reader.PartitionReaderTest.loseTheSecondRead;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.next;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -242,6 +252,320 @@ class PartitionReaderLastStoredOffsetTest {
 
         assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(3));
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+    }
+
+    @Test
+    void shouldReportNothingStoredAfterTheCloseUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        transport.nextRead().answer(section(1, 0, 1, 2));
+        next(reader);
+
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.sent).isEmpty();
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
+    }
+
+    @Test
+    void shouldKeepTheStoredOffsetWhenACommitIsAtOrBelowTheLastOneUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            PolledMessages batch = next(reader);
+            commit(reader, batch.checkpointAt(2).orElseThrow());
+
+            commit(reader, batch.checkpointAt(1).orElseThrow());
+            commit(reader, batch.checkpointAt(2).orElseThrow());
+
+            assertThat(transport.sent).containsExactly(new Store(1, 2));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldReportTheLastStoreOfACommitAndTheCloseFlushUnderAuto() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED), 1L);
+        transport.nextRead().answer(section(1, 0, 1, 2));
+        PolledMessages batch = next(reader);
+        reader.mark(batch.checkpointAt(0).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        commit(reader, batch.checkpointAt(2).orElseThrow());
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    @Test
+    void shouldReportTheStoreOfTheLastBatchThatTheCloseCountsUnderAutoAfterProcessing() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, auto(CommitEvery.messages(1000), CommitAfter.PROCESSING), 1L);
+        transport.nextRead().answer(section(1, 0, 1, 2));
+        next(reader);
+        assertThat(reader.lastStoredOffset(1L)).isEmpty();
+
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.stores).containsExactly(new Store(1, 2));
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+    }
+
+    @Test
+    void shouldReportEachAutomaticStoreAtDeliveryUnderAuto() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, auto(CommitEvery.batch(), CommitAfter.DELIVERY), 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1));
+            next(reader);
+
+            await(() -> reader.lastStoredOffset(1L).isPresent());
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+            assertThat(transport.stores).containsExactly(new Store(1, 1));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** A cancel by the caller does not stop a store on the wire, so its offset counts once the server takes it. */
+    @Test
+    void shouldReportTheStoreOfACommitThatItsCallerCancelledUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1));
+            Checkpoint checkpoint = next(reader).checkpointAt(1).orElseThrow();
+            CompletableFuture<Void> reply = new CompletableFuture<>();
+            transport.storeReply = reply;
+            CompletableFuture<Void> committed = reader.commit(checkpoint);
+            await(() -> transport.sent.size() == 1);
+
+            committed.cancel(false);
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+            reply.complete(null);
+
+            await(() -> reader.lastStoredOffset(1L).isPresent());
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+            transport.storeReply = CompletableFuture.completedFuture(null);
+            commit(reader, checkpoint);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldReportTheNextCommitAfterACommitWithAnUnknownOutcomeUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1));
+            PolledMessages batch = next(reader);
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+            assertThatThrownBy(() -> commit(reader, batch.checkpointAt(0).orElseThrow()))
+                    .hasCauseInstanceOf(IggyOperationException.class);
+            assertThat(reader.lastStoredOffset(1L))
+                    .as("the outcome of the store is unknown")
+                    .isEmpty();
+
+            commit(reader, batch.checkpointAt(1).orElseThrow());
+
+            assertThat(transport.sent).containsExactly(new Store(1, 0), new Store(1, 1));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The abandon of a store with an unknown outcome fails, so the client keeps the later store of it unsent. */
+    @Test
+    void shouldReportNothingWhileAStoreWithAnUnknownOutcomeBlocksTheNextCommitUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 0, 1));
+            PolledMessages batch = next(reader);
+            transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
+            transport.abandonReply = CompletableFuture.failedFuture(new IllegalStateException("abandon failed"));
+            assertThatThrownBy(() -> commit(reader, batch.checkpointAt(0).orElseThrow()))
+                    .hasCauseInstanceOf(IggyOperationException.class);
+
+            assertThatThrownBy(() -> commit(reader, batch.checkpointAt(1).orElseThrow()))
+                    .cause()
+                    .isInstanceOfSatisfying(
+                            IggyOperationException.class,
+                            blocked ->
+                                    assertThat(blocked.getErrorCode()).isEqualTo(IggyErrorCode.PARTITION_LANE_BLOCKED));
+
+            assertThat(transport.stores).isEmpty();
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+        } finally {
+            transport.abandonReply = CompletableFuture.completedFuture(null);
+            reader.closeAsync().exceptionally(error -> null).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepTheStoredOffsetWhenTheStoreOfASeekIsRefusedUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            readAndHandOver(transport, reader, 0, 1, 2, 3, 4);
+            transport.storeFailures.add(invalidCommand());
+
+            assertThatThrownBy(() -> reader.seek(1L, PollingStrategy.offset(BigInteger.valueOf(3)))
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyServerException.class);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepTheStoredOffsetWhenTheDeleteOfASeekToOffsetZeroIsRefusedUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            readAndHandOver(transport, reader, 0, 1, 2, 3, 4);
+            transport.deleteFailures.add(invalidCommand());
+
+            assertThatThrownBy(() -> reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO))
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyServerException.class);
+
+            assertThat(transport.offsets).containsEntry(1L, 4L);
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldReportTheSameReadAgainAfterASeekDeletedTheStoredOffsetUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            readAndHandOver(transport, reader, 0, 1, 2);
+            reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+
+            readAndHandOver(transport, reader, 0, 1, 2);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+            assertThat(transport.offsets).containsEntry(1L, 2L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** A refused read stores nothing, so the offset stays at the delivered batch until the read goes again. */
+    @Test
+    void shouldKeepTheStoredOffsetWhenTheServerRefusesAReadUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        readAndHandOver(transport, reader, 0, 1);
+        CompletableFuture<PolledMessages> pending = reader.next();
+        transport.nextRead().answer(TRANSIENT_REFUSAL);
+
+        transport.nextRead();
+        assertThat(pending).isNotDone();
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    /**
+     * The server can have stored past the delivered offset 1 with a read whose reply was lost, so the close stores 1
+     * again, and that store counts.
+     */
+    @Test
+    void shouldReportTheDeliveredOffsetThatTheCloseStoresAgainAfterALostReadUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        loseTheSecondRead(transport, reader);
+        transport.offsets.put(1L, 5L);
+
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.stores).containsExactly(new Store(1, 1));
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    /** A seek waits for the committing read in flight, then its store moves the offset over what that read stored. */
+    @Test
+    void shouldReportTheStoreOfASeekOverACommittingReadWhoseBatchItDropsUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            readAndHandOver(transport, reader, 0, 1);
+            reader.next();
+            Read inFlight = transport.nextRead();
+            CompletableFuture<Void> sought = reader.seek(1L, PollingStrategy.offset(BigInteger.valueOf(20)));
+            assertThat(sought).isNotDone();
+
+            inFlight.answer(section(1, 2, 3));
+            sought.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.stores).containsExactly(new Store(1, 19));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(19));
+            assertMatchesTheServer(transport, reader, 1L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The server stored the message that does not decode with its read, so the close moves the offset back. */
+    @Test
+    void shouldReportWhatTheServerHoldsAfterACommittingReadThatDoesNotDecodeUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        readAndHandOver(transport, reader, 0, 1);
+        CompletableFuture<PolledMessages> failed = reader.next();
+        transport.nextRead().answer(undecodable(1, FakeTransport.CONTEXT, 2));
+        assertThatThrownBy(() -> failed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(ReadException.class);
+        assertMatchesTheServer(transport, reader, 1L);
+
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+        assertMatchesTheServer(transport, reader, 1L);
+    }
+
+    private static PollOptions auto(CommitEvery every, CommitAfter after) {
+        return MANUAL.withCommit(CommitPolicy.auto(new AutoCommit(Optional.empty(), Optional.of(every), after)));
+    }
+
+    private static void commit(PartitionReader reader, Checkpoint checkpoint) throws Exception {
+        reader.commit(checkpoint).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static IggyServerException invalidCommand() {
+        return IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]);
+    }
+
+    /** Answers the next read of partition 1 with {@code offsets} and hands that batch over. */
+    private static void readAndHandOver(FakeTransport transport, PartitionReader reader, long... offsets)
+            throws Exception {
+        CompletableFuture<PolledMessages> polled = reader.next();
+        transport.nextRead().answer(section(1, offsets));
+        polled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(offsets[offsets.length - 1]));
+    }
+
+    private static void assertMatchesTheServer(FakeTransport transport, PartitionReader reader, long partition) {
+        assertThat(reader.lastStoredOffset(partition))
+                .as("the offset that the server holds")
+                .isEqualTo(Optional.ofNullable(transport.offsets.get(partition)).map(BigInteger::valueOf));
     }
 
     /**
