@@ -378,7 +378,7 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 | `deferred_poll_max_pending` | `1024` | Maximum parked requests per shard. |
 | `deferred_poll_max_pending_per_session` | `64` | Maximum parked requests per session, or HTTP user without a binary session. |
 | `deferred_poll_max_read_bytes` | `"16 MiB"` | Read budget cap. A first message larger than the reply budget can return alone. |
-| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. |
+| `deferred_poll_max_inflight_bytes` | `"64 MiB"` | Combined deferred-read reservations per shard, at most 1 GiB. A read reserves three times the bytes its poll can return: `max_bytes`, or its message count at the mean message size of the partition when that is less. Reads past it wait, and `deferred_poll_read_waits_total` counts them. Raise it when consumers of tiered or shadow topics fall behind while that counter grows. |
 | `partition_io_capacity` | `16` | Active partition file jobs and results awaiting acceptance per shard, from 1 through 256. |
 | `partition_io_bytes_max` | Derived | Admission ceiling for retained file-job allocations. Omission selects the largest legal job charge, slightly above 4 GiB per shard. |
 | `shutdown_drain_timeout` | `"10 s"` | Per-shard bus drain budget on shutdown. Slow-fsync hosts may need more. |

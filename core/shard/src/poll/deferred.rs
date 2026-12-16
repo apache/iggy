@@ -532,6 +532,8 @@ struct Waiter {
     /// When a full read budget first refused this waiter. It keeps the
     /// waiter's place in the read queue until one of its reads starts.
     refused_at: Option<u64>,
+    /// The budget that its last refused read asked for.
+    refused_bytes: usize,
     /// At most what a read from the start through `last_visibility` selects.
     selected: Selection,
 }
@@ -1053,9 +1055,10 @@ impl DeferredPolls {
     /// loop drops it instead of stalling the queue.
     fn head_read_fits(&self, state: &State) -> bool {
         state.read_queue.first().is_some_and(|(_, id)| {
-            state.waiters.get(id).is_none_or(|waiter| {
-                self.has_read_room(self.read_bytes(waiter.request.options.max_bytes))
-            })
+            state
+                .waiters
+                .get(id)
+                .is_none_or(|waiter| self.has_read_room(waiter.refused_bytes))
         })
     }
 
@@ -1090,9 +1093,11 @@ impl DeferredPolls {
         let _: Option<Waiter> = self.state.borrow_mut().waiters.insert(id, waiter);
     }
 
-    /// Parks a waiter whose read found no room at `place` in the read queue.
-    fn queue_read(&self, id: u64, mut waiter: Waiter, place: (u64, u64)) {
+    /// Parks a waiter whose read of `bytes` found no room at `place` in the
+    /// read queue.
+    fn queue_read(&self, id: u64, mut waiter: Waiter, place: (u64, u64), bytes: usize) {
         waiter.refused_at = Some(place.0);
+        waiter.refused_bytes = bytes;
         let mut state = self.state.borrow_mut();
         let _: bool = state.read_queue.insert(place);
         let _: Option<Waiter> = state.waiters.insert(id, waiter);
@@ -1428,6 +1433,7 @@ where
                     running: false,
                     terminal: false,
                     refused_at: None,
+                    refused_bytes: 0,
                     selected: Selection::default(),
                 },
             );
@@ -1630,11 +1636,10 @@ where
             refused_at.unwrap_or_else(|| self.bus.monotonic_micros()),
             id,
         );
-        let read_bytes = self
-            .deferred_polls
-            .read_bytes(waiter.request.options.max_bytes);
+        let read_bytes = self.read_reservation(&waiter);
         if refused_at.is_some() && !self.deferred_polls.read_turn(place, read_bytes) {
-            self.deferred_polls.queue_read(id, waiter, place);
+            self.deferred_polls
+                .queue_read(id, waiter, place, read_bytes);
             return;
         }
         let max_selected_bytes = reply_byte_limit(
@@ -1663,7 +1668,11 @@ where
         };
         let plan = plan.with_deadline(self.bus.monotonic_now() + crate::COLD_POLL_BUDGET);
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
-            self.deferred_polls.queue_read(id, waiter, place);
+            if refused_at.is_none() {
+                let _: u64 = self.metrics.deferred_polls.read_waits.inc();
+            }
+            self.deferred_polls
+                .queue_read(id, waiter, place, read_bytes);
             return;
         };
         let max_bytes = walk_bytes(reservation.bytes);
@@ -1686,6 +1695,27 @@ where
             drop(cold);
             completion.complete(result);
         });
+    }
+
+    /// The budget that a disk read of `waiter` reserves. A poll that any
+    /// message completes reserves what its count selects at the partition's
+    /// mean message size, when that is less than its `max_bytes`. Larger
+    /// messages then only shorten its reply. A poll with a larger `min_count`
+    /// could not finish on a reply cut so short.
+    fn read_reservation(&self, waiter: &Waiter) -> usize {
+        let options = &waiter.request.options;
+        let expected = (options.min_count <= 1)
+            .then(|| {
+                self.plane
+                    .partitions()
+                    .with_partition(&waiter.namespace, |partition| {
+                        partition.expected_poll_bytes(waiter.request.args.count)
+                    })
+            })
+            .flatten()
+            .flatten();
+        self.deferred_polls
+            .read_bytes(expected.map_or(options.max_bytes, |bytes| bytes.min(options.max_bytes)))
     }
 
     pub(super) async fn on_deferred_poll_completed(&self, id: u64, result: PollReadResult) {

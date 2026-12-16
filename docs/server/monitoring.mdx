@@ -39,6 +39,13 @@ Each shard also exports its own lower-level metrics, labelled `shard="<id>"`. Th
 curl -s -H "Authorization: Bearer <token>" http://localhost:3000/metrics | grep '^# HELP'
 ```
 
+Two series show whether deferred reads, such as the fetches of the SDK readers, wait for room in `sharding.deferred_poll_max_inflight_bytes`:
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
+| `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
+
 With tiered storage or geo peers, the `remote_read_*` series show the cache of what each shard read from object stores:
 
 | Metric | Type | What it counts |

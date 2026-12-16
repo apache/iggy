@@ -496,6 +496,7 @@ impl TierStoreCounters {
 pub(crate) struct DeferredPollMetrics {
     pub pending: Gauge,
     pub inflight_bytes: Gauge,
+    pub read_waits: Counter,
     pub rejected: Counter,
     pub failed: Counter,
     pub cancelled: Counter,
@@ -517,6 +518,11 @@ impl DeferredPollMetrics {
             "deferred_poll_inflight_bytes",
             "reserved bytes for running or queued deferred reads",
             self.inflight_bytes.clone(),
+        );
+        registry.register(
+            "deferred_poll_read_waits",
+            "deferred reads that waited for room in the bytes of running deferred reads",
+            self.read_waits.clone(),
         );
         registry.register(
             "deferred_poll_rejected",

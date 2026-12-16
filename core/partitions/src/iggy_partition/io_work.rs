@@ -1606,12 +1606,23 @@ where
     /// batch headers, or `None` while the partition has committed nothing.
     ///
     /// Both counters are relaxed loads that retention also decrements, so this
-    /// is a hint and nothing reads it as a bound. Its one consumer sizes the
-    /// first read of a disk poll, where being wrong costs an extra read.
+    /// is a hint. It sizes the reads of a disk poll and what they reserve,
+    /// where being wrong costs an extra read or a shorter reply.
     pub(super) fn mean_encoded_message_size(&self) -> Option<u32> {
         let messages = self.stats.messages_count_inconsistent();
         let bytes = self.stats.size_bytes_inconsistent();
         (messages > 0).then(|| u32::try_from(bytes / messages).unwrap_or(u32::MAX))
+    }
+
+    /// The bytes that a poll for `count` messages is expected to read, at
+    /// least the widest batch observed, as a read takes whole batches. `None`
+    /// while the partition has committed nothing.
+    #[must_use]
+    pub fn expected_poll_bytes(&self, count: u32) -> Option<u32> {
+        let bytes = u64::from(self.mean_encoded_message_size()?)
+            .saturating_mul(u64::from(count))
+            .max(self.widest_committed_batch());
+        Some(u32::try_from(bytes).unwrap_or(u32::MAX))
     }
 
     /// Widest observed committed batch, for the disk walk's chunk floor.
