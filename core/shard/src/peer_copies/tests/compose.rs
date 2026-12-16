@@ -665,6 +665,34 @@ fn given_a_join_that_queues_when_its_pass_is_cancelled_should_count_the_others()
     }
 }
 
+/// The joins end while the version that lists the first one is still stored,
+/// and the pass ends before it.
+#[test]
+fn given_a_version_that_waits_when_its_pass_is_cancelled_should_count_every_join() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        let (version, _) = own.current().unwrap();
+        *own.queued.borrow_mut() = Some(copy_root().manifest_version_key(&PREFIX, version + 1));
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        assert_eq!(own.current().map(|(stored, _)| stored), Some(version));
+        let (composed, fallbacks) = if joins {
+            (3, vec![])
+        } else {
+            (0, vec![ComposeFallback::Unsupported; 3])
+        };
+        assert_eq!(outcome.composed_segments, composed);
+        assert_eq!(outcome.compose_fallbacks, fallbacks);
+    }
+}
+
 /// The node stops serving the peer once the `.index` is copied.
 #[test]
 fn given_a_peer_the_node_stops_serving_when_a_merged_segment_joins_should_join_and_list_it() {
