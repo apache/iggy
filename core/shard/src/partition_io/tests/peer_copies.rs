@@ -490,3 +490,45 @@ async fn given_a_version_and_the_end_of_its_pass_in_the_inbox_when_taking_them_s
         assert!(holds_both());
     }
 }
+
+/// The shard takes the frame of the version, or only the result because the
+/// inbox refused that frame, after the writes stopped.
+#[compio::test]
+async fn given_a_version_in_the_inbox_when_the_node_loses_its_writes_should_read_the_copy_from_the_next_frame()
+ {
+    for takes_version in [true, false] {
+        let own = MemoryStore::new();
+        let held = manifest(2);
+        put_segments(&own, &copy_root(), &held).await;
+        let version = copy_root().manifest_version_key(&PEER_PREFIX, 4);
+        put(&own, &version, held.encode()).await;
+        let owner = copier(own).await;
+        let targets = pumped(&owner, follow_the_peer(&owner)).await;
+        assert!(owner.shutting_down.replace(false), "the pump ended");
+        owner.on_peer_copy_pass(IggyTimestamp::now(), targets);
+        let mut version = None;
+        let end = loop {
+            match owner.inbox.try_recv() {
+                Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyStored(stored))) => {
+                    version = Some(stored);
+                }
+                Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(end))) => break *end,
+                Ok(_) => {}
+                Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+            }
+        };
+
+        owner.set_peer_copy_writes(false);
+        if takes_version {
+            owner.on_peer_copy_stored(&version.expect("the pass told of the version"));
+        } else {
+            owner.on_peer_copy_finished(end);
+        }
+
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        let holds_both = partition
+            .peer_copy()
+            .is_some_and(|copy| copy.holds(0, 9) && copy.holds(10, 19));
+        assert!(holds_both, "takes version: {takes_version}");
+    }
+}

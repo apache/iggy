@@ -1033,8 +1033,9 @@ where
     }
 
     /// Hand the partition the reads of the version of its copy manifest that
-    /// the pass of `stored` read or stored, unless that pass is not the one
-    /// in flight any more, or its result follows in the inbox and does it.
+    /// the pass of `stored` read or stored, unless another pass is in flight,
+    /// or its result follows in the inbox and does it. Also when the shard
+    /// ended the pass with its writes, which happens outside the pump.
     pub(crate) fn on_peer_copy_stored(&self, stored: &StoredPeerCopy) {
         let now = IggyTimestamp::from(self.bus.realtime_micros());
         let mut copies = self.peer_copies.partitions.borrow_mut();
@@ -1043,7 +1044,7 @@ where
                 && copy
                     .running
                     .as_ref()
-                    .is_some_and(|running| running.id == stored.pass)
+                    .is_none_or(|running| running.id == stored.pass)
         }) else {
             return;
         };
@@ -1106,6 +1107,13 @@ where
                 );
             }
             if !in_flight {
+                // The partition may not read yet what the pass stored before
+                // the node lost its writes.
+                if copy.running.is_none() {
+                    let now = IggyTimestamp::from(self.bus.realtime_micros());
+                    let _: Option<StartedCopy> =
+                        self.next_peer_copy(finished.namespace, copy, now, false);
+                }
                 return;
             }
             if let Some(error) = &outcome.error {
