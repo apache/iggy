@@ -46,8 +46,7 @@ async fn arm_missing_voter(
 }
 
 #[compio::test]
-async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_reserved_group_then_yield()
- {
+async fn given_a_remote_refusal_when_capacity_returns_should_yield_only_during_backoff() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner(&bus, None);
     owner.set_repair_retry_ticks(1);
@@ -57,7 +56,7 @@ async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_rese
     for namespace in [reserved, waiting] {
         arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
     }
-    for expected in [reserved, reserved, waiting] {
+    for expected in [reserved, reserved, reserved, waiting] {
         let nonce = partitions
             .peek_by_ns(&reserved)
             .unwrap()
@@ -74,8 +73,10 @@ async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_rese
         let slots: Vec<_> = (0..cap)
             .map(|_| partitions.try_transfer_slot(cap).unwrap())
             .collect();
-        for _ in 0..2 {
-            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        if expected == reserved {
+            for _ in 0..2 {
+                assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            }
         }
         drop(slots);
         assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
@@ -89,6 +90,71 @@ async fn given_a_remote_refusal_when_capacity_returns_should_prioritize_the_rese
             "expected {expected:?}"
         );
     }
+}
+
+#[compio::test]
+async fn given_more_waiters_than_reservation_ticks_when_the_source_frees_a_slot_should_claim_it() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let (source, _source_sender) = one_transfer_slot_owner(&bus);
+    owner.set_repair_retry_ticks(1);
+    source.set_repair_retry_ticks(1);
+    let directory = tempfile::tempdir().unwrap();
+    let groups = crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE as usize + 2;
+    let voters: Vec<_> = (1..=groups)
+        .map(|id| IggyNamespace::new(0, 0, id))
+        .collect();
+    for &namespace in &voters {
+        arm_missing_voter(&owner, &bus, directory.path(), namespace).await;
+    }
+    let release = groups * 5;
+    for tick in 0..release + groups * 2 {
+        if tick < release {
+            serve_partition_offer(&source, IggyNamespace::new(0, 0, 0).inner(), false);
+        } else {
+            source.state_transfer_offers.borrow_mut().clear();
+        }
+        source.expire_idle_state_transfer_offers();
+        if let Some((namespace, nonce)) = voters.iter().find_map(|&ns| {
+            let partition = owner.plane.partitions().peek_by_ns(&ns)?;
+            Some((ns, partition.transfer()?.nonce))
+        }) {
+            if source.admit_partition_transfer(namespace.inner()) {
+                assert!(tick >= release);
+                return;
+            }
+            owner
+                .on_message(transient_transfer_refusal(
+                    namespace,
+                    (REPAIR_PRIMARY, nonce),
+                ))
+                .await;
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    panic!("no waiter claimed the free transfer slot");
+}
+
+#[compio::test]
+async fn given_a_fenced_receiver_when_the_pump_runs_should_release_its_source() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [retiring, waiting] = [3, 4].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&owner, &bus, directory.path(), retiring).await;
+    partitions.fence(retiring, 0);
+    assert_eq!(partitions.transfers_inflight(), 1);
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert_eq!(partitions.transfers_inflight(), 0);
+    arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+    assert!(
+        partitions
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_some()
+    );
 }
 
 #[compio::test]

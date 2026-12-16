@@ -252,7 +252,7 @@ where
     /// Separate from [`Self::record_transfer_failure`] on purpose: a transient
     /// refusal must not touch the exponential backoff (the flat retry interval
     /// is the point), but a partition refused for hours still has to be
-    /// visible. The count also limits how often a refused pull jumps the queue.
+    /// visible.
     /// Reset by [`Self::note_transfer_installed`] alongside the failure count.
     pub const fn record_transfer_refusal(&mut self) -> u32 {
         self.transfer_refusals = self.transfer_refusals.saturating_add(1);

@@ -1380,9 +1380,6 @@ where
         B: MessageBus + 'static,
         T: ShardsTable,
     {
-        // A refusal can reserve the next slot remotely. Bound the number
-        // of turns a group can claim ahead of local waiters.
-        const PRIORITY_RETRIES: u32 = 2;
         // A transient refusal keeps a flat interval, even on a slow offer build.
         let after_ticks = self.repair_retry_ticks.get();
         let refusals = partition.record_transfer_refusal();
@@ -1408,10 +1405,7 @@ where
         }
         self.schedule_partition_transfer_rearm(partition, peer, 0, after_ticks, rotate)
             .await;
-        if !rotate
-            && refusals <= PRIORITY_RETRIES
-            && let Some(rearm) = &mut partition.transfer_rearm
-        {
+        if !rotate && let Some(rearm) = &mut partition.transfer_rearm {
             rearm.priority = true;
         }
     }

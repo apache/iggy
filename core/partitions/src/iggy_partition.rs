@@ -576,7 +576,7 @@ where
     /// [`Self::note_transfer_installed`]; drives the re-arm backoff.
     transfer_failures: u32,
     /// CONSECUTIVE transient refusals (a peer that cannot serve right now).
-    /// Drives log escalation and queue priority, never the backoff. See
+    /// Drives log escalation, never the backoff. See
     /// [`Self::record_transfer_refusal`].
     transfer_refusals: u32,
     /// The last transfer arm found this node unable to read its object store,

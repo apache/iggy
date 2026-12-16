@@ -238,24 +238,27 @@ struct TransferWaiter {
     retry_at: u64,
 }
 
-impl TransferWaiter {
-    const fn key(self, namespace: IggyNamespace) -> (bool, u64, IggyNamespace) {
-        (!self.priority, self.retry_at, namespace)
-    }
-}
-
 /// A serving shard may admit only one group. Hold excess requests here
 /// instead of cycling through the remote admission queue. The weak lease
 /// follows the receiver through installation without pinning its resources.
 #[derive(Default)]
 struct TransferSource {
     active: Weak<TransferLease>,
-    ready: BTreeSet<(bool, u64, IggyNamespace)>,
+    waiting: BTreeSet<(u64, IggyNamespace)>,
+    reserved: Option<(u64, IggyNamespace)>,
 }
 
 impl TransferSource {
-    fn next(&self) -> Option<IggyNamespace> {
-        self.ready.first().map(|&(_, _, namespace)| namespace)
+    fn next(&self, now: u64) -> Option<IggyNamespace> {
+        self.reserved
+            .filter(|&(retry_at, _)| retry_at <= now)
+            .or_else(|| {
+                self.waiting
+                    .first()
+                    .copied()
+                    .filter(|&(retry_at, _)| retry_at <= now)
+            })
+            .map(|(_, namespace)| namespace)
     }
 }
 
@@ -575,7 +578,10 @@ where
     ) -> Option<TransferSlot> {
         let mut sources = self.transfer_sources.borrow_mut();
         let source = sources.entry(node).or_default();
-        if source.active.strong_count() != 0 || source.next().is_some_and(|next| next != namespace)
+        if source.active.strong_count() != 0
+            || source
+                .next(self.tick_clock.now())
+                .is_some_and(|next| next != namespace)
         {
             return None;
         }
@@ -592,7 +598,7 @@ where
         }
         for source in self.transfer_sources.borrow().values() {
             if source.active.strong_count() == 0
-                && let Some(namespace) = source.next()
+                && let Some(namespace) = source.next(self.tick_clock.now())
             {
                 self.wake_namespace(namespace);
             }
@@ -606,18 +612,22 @@ where
         }
         let mut sources = self.transfer_sources.borrow_mut();
         if let Some(old) = previous {
-            let _: bool = sources
-                .entry(old.node)
-                .or_default()
-                .ready
-                .remove(&old.key(slot.namespace));
+            let source = sources.entry(old.node).or_default();
+            let key = (old.retry_at, slot.namespace);
+            let _: bool = source.waiting.remove(&key);
+            if source.reserved == Some(key) {
+                source.reserved = None;
+            }
         }
         if let Some(waiter) = next {
-            let _: bool = sources
-                .entry(waiter.node)
-                .or_default()
-                .ready
-                .insert(waiter.key(slot.namespace));
+            let source = sources.entry(waiter.node).or_default();
+            let key = (waiter.retry_at, slot.namespace);
+            let _: bool = source.waiting.insert(key);
+            // Keep one group retrying before the donor's reservation expires.
+            // Other groups can use this source during its backoff.
+            if waiter.priority && source.reserved.is_none() {
+                source.reserved = Some(key);
+            }
         }
     }
 
@@ -2006,9 +2016,8 @@ where
         let partition = slot.partition();
         let ready = partition
             .transfer_rearm
-            .filter(|pending| {
+            .filter(|_| {
                 partition.requires_state_transfer()
-                    && pending.retry_at <= self.tick_clock.now()
                     && partition.fatal().is_none()
                     && !self.is_tombstoned(namespace)
                     && partition.transfer().is_none()
@@ -2140,15 +2149,19 @@ where
         self.tombstoned.borrow().keys().copied().collect()
     }
 
-    /// Mark a namespace as tombstoned. Callable from any task on the
-    /// shard's runtime (reconciler sets the fence synchronously before
-    /// awaiting disk delete).
-    pub fn tombstone(&self, namespace: IggyNamespace) {
+    fn retire_io(&self, namespace: IggyNamespace) {
         let _: bool = self.changed_tombstones.borrow_mut().insert(namespace);
         self.stop_awaiting_load(&namespace);
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
         }
+    }
+
+    /// Mark a namespace as tombstoned. Callable from any task on the
+    /// shard's runtime (reconciler sets the fence synchronously before
+    /// awaiting disk delete).
+    pub fn tombstone(&self, namespace: IggyNamespace) {
+        self.retire_io(namespace);
         let _: Option<crate::PartitionIncarnation> = self
             .loopback_ready
             .partitions
@@ -2174,8 +2187,7 @@ where
     /// A partition that recovery could not read goes through
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
-        let _: bool = self.changed_tombstones.borrow_mut().insert(namespace);
-        self.stop_awaiting_load(&namespace);
+        self.retire_io(namespace);
         let mut tombstones = self.tombstoned.borrow_mut();
         let fence = tombstones.entry(namespace).or_default();
         if fence.is_none_or(|fence| fence.revision != created_revision) {
