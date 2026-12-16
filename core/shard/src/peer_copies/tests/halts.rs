@@ -243,6 +243,31 @@ fn given_a_copy_of_another_crc32c_that_ends_after_a_version_failed_should_delete
     assert!(outcome.pending.iter().any(|pending| pending.key == late));
 }
 
+/// The second segment ends its `.index` while the version that lists the
+/// first one waits.
+#[test]
+fn given_a_version_that_waits_when_a_copy_ends_its_index_should_copy_its_log_meanwhile() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let index = key(&copy_root(), 10, 19, SegmentObject::Index);
+    let log = key(&copy_root(), 10, 19, SegmentObject::Log);
+    *own.slow_copy.borrow_mut() = Some(index);
+    *own.queued.borrow_mut() = Some(copy_root().manifest_version_key(&PREFIX, 2));
+    let pass = Pass {
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local());
+
+    assert!(outcome.is_none(), "the version waits");
+    assert_eq!(own.current().map(|(version, _)| version), Some(1));
+    assert!(own.copies.borrow().contains(&log), "{:?}", own.copies);
+}
+
 /// The only upload slot frees after the pass halted.
 #[compio::test]
 async fn given_a_put_that_queued_when_its_gate_closes_before_it_starts_should_store_nothing() {

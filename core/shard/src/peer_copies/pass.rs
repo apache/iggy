@@ -67,6 +67,7 @@ use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
+use std::mem;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -625,6 +626,25 @@ impl PassClock<'_> {
     }
 }
 
+/// The output of `work`, with the outputs of `copies` that come before it
+/// added to `ended`.
+async fn while_copying<W: Future + Unpin, C: Future>(
+    mut work: W,
+    copies: &mut FuturesUnordered<C>,
+    ended: &mut Vec<C::Output>,
+) -> W::Output {
+    while !copies.is_empty() {
+        match future::select(work, copies.next()).await {
+            Either::Left((output, _)) => return output,
+            Either::Right((next, waits)) => {
+                ended.extend(next);
+                work = waits;
+            }
+        }
+    }
+    work.await
+}
+
 fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
@@ -1086,13 +1106,19 @@ impl CopyPass {
         // Set once a version could not be stored. The copies in flight still
         // end, and their keys wait in the queue as that version's do.
         let mut stopped = None;
-        while let Some(first) = copies.next().await {
-            let mut ended = vec![first];
+        let mut ended = Vec::new();
+        loop {
+            if ended.is_empty() {
+                let Some(first) = copies.next().await else {
+                    break;
+                };
+                ended.push(first);
+            }
             while let Some(Some(next)) = copies.next().now_or_never() {
                 ended.push(next);
             }
             let mut stored = Vec::new();
-            for (segment, copied, result) in ended {
+            for (segment, copied, result) in mem::take(&mut ended) {
                 outcome.count(&copied);
                 match result {
                     Ok(()) => stored.push(segment),
@@ -1111,11 +1137,14 @@ impl CopyPass {
             if stored.is_empty() {
                 continue;
             }
-            if stopped.is_none()
-                && let Err(error) = self.list_copied(own, &stored, outcome, token).await
-            {
-                stopped = Some(error);
-                halt.set();
+            if stopped.is_none() {
+                // The copies go on meanwhile: one that only a poll moves
+                // holds its slots until then.
+                let listed = pin!(self.list_copied(own, &stored, outcome, token));
+                if let Err(error) = while_copying(listed, &mut copies, &mut ended).await {
+                    stopped = Some(error);
+                    halt.set();
+                }
             }
             if stopped.is_some() {
                 // A write that failed may have stored the version, or another

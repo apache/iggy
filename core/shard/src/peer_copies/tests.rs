@@ -289,6 +289,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if self.queues(key) {
+                return future::pending().await;
+            }
             if self
                 .refuse
                 .borrow()
