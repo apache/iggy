@@ -1521,7 +1521,6 @@ async fn load_partition(
     // recovered message timestamp here, or an NTP rewind across a restart could
     // regress persisted `base_timestamp`.
 
-    let segment_checkpoint = recovered_persistence.0.segment_checkpoint();
     let history_published = !first_initialization
         && recovered_persistence.0.recovered_frontier()
         && (!unbuilt_learner || recovered_persistence.0.head() != 0);
@@ -1554,7 +1553,7 @@ async fn load_partition(
         partitions_config,
         &partition_dir,
         recovered_state.as_ref(),
-        segment_checkpoint,
+        &recovered_persistence.0,
         history_published,
     )
     .await?;
@@ -1571,7 +1570,7 @@ async fn load_partition(
         partition
             .reanchor_to_offset_frontier(partitions_config)
             .await
-            .map_err(|error| ServerError::Iggy(Box::new(error)))?;
+            .map_err(reanchor_load_error)?;
     }
     // Only now does the ceiling see the replayed data and the re-anchored reservation. An offset
     // whose store the replay does not restore would otherwise stay clamped below its data.
@@ -1588,6 +1587,14 @@ async fn load_partition(
     }
     partition.fence_restarted_copy(prior_life);
     Ok(partition)
+}
+
+fn reanchor_load_error(error: PartitionRecoveryError) -> ServerError {
+    if let PartitionRecoveryError::Iggy(error) = error {
+        ServerError::Iggy(Box::new(error))
+    } else {
+        ServerError::PartitionRecovery(error)
+    }
 }
 
 async fn restore_loaded_checkpoint(
@@ -1916,7 +1923,7 @@ async fn recover_loaded_log(
     partitions_config: &PartitionsConfig,
     partition_dir: &str,
     recovered_state: Option<&VsrState>,
-    segment_checkpoint: Option<SegmentPosition>,
+    persistence: &PartitionPersistence,
     history_published: bool,
 ) -> Result<Option<LostChain>, ServerError> {
     let PartitionLoad {
@@ -1925,6 +1932,7 @@ async fn recover_loaded_log(
         topic_runtime: runtime_options,
         ..
     } = *load;
+    let segment_checkpoint = persistence.segment_checkpoint();
     let recovered = recover_partition_segments(
         partitions_config,
         namespace,
@@ -1961,7 +1969,14 @@ async fn recover_loaded_log(
     .await?;
 
     partition.created_at = partition_metadata.created_at;
-    restore_partition_offsets(partition, recovered_state, segment_checkpoint);
+    // A reserved checkpoint still tells the disk loader where to start the
+    // WAL, but it cannot establish a committed message offset.
+    let committed_checkpoint = if persistence.recovered_checkpoint_is_reserved() {
+        None
+    } else {
+        segment_checkpoint
+    };
+    restore_partition_offsets(partition, recovered_state, committed_checkpoint);
 
     recover_consumer_offsets(partition, partitions_config, namespace).await?;
     if !partition.log.has_segments() {
@@ -2221,7 +2236,7 @@ fn chain_lost(partition_dir: &str, namespace: IggyNamespace, refusal: ChainLost)
 fn restore_partition_offsets(
     partition: &mut IggyPartition<Rc<IggyMessageBus>>,
     recovered_state: Option<&VsrState>,
-    segment_checkpoint: Option<SegmentPosition>,
+    committed_checkpoint: Option<SegmentPosition>,
 ) {
     let sized_end = partition
         .log
@@ -2252,7 +2267,7 @@ fn restore_partition_offsets(
         .map(|start| start.min(durable_frontier))
         .filter(|&start| sized_end.is_none() && start > 0);
     let checkpoint_end =
-        segment_checkpoint.and_then(|checkpoint| checkpoint.next_offset.checked_sub(1));
+        committed_checkpoint.and_then(|checkpoint| checkpoint.next_offset.checked_sub(1));
     let current_offset = sized_end
         .or_else(|| empty_frontier.map(|start| start - 1))
         .max(checkpoint_end);

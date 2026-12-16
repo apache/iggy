@@ -19,6 +19,8 @@
 
 use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, reboot};
 use super::floor_eviction::advance_over;
+use super::linked_gap_files::{checkpoint, commit_held_through};
+use super::peer_log::polled;
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
@@ -32,6 +34,7 @@ use crate::{RemoteObjects, SegmentLocation};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
+use iggy_common::PollingStrategy;
 use iggy_object_store::{
     MemoryStore, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions,
     SegmentKey, SegmentObject,
@@ -718,6 +721,196 @@ async fn given_a_chain_with_a_trim_point_when_installed_should_keep_it() {
     assert_eq!(rebooted.chain_trim_point(), Some(first_end));
 }
 
+async fn commit_for_offer(
+    donor: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+    operation: Operation,
+) -> Message<PrepareHeader> {
+    let op = donor.consensus.sequencer().current_sequence() + 1;
+    let request = if operation == Operation::SendMessages {
+        history_send_request(donor, op, 0)
+    } else {
+        assert_eq!(operation, Operation::RollSegment);
+        partition_control_request(donor, operation, &[], op)
+    };
+    Box::pin(donor.on_request(request, None)).await;
+    let prepare = retained_prepare(donor, op);
+    Box::pin(commit_held_through(donor, config, op)).await;
+    Box::pin(donor.flush_committed_messages(config))
+        .await
+        .unwrap();
+    Box::pin(settle_partition_io(donor, config)).await;
+    prepare
+}
+
+async fn install_and_extend_transferred_seal(root: &Path) -> ! {
+    use Operation::{RollSegment, SendMessages};
+
+    let (config, mut donor) = Box::pin(replica_with_prepare_history(&root.join("donor"), 0)).await;
+    donor.open_segment_chain(PREFIX).await.unwrap();
+    for messages in [6, 3] {
+        for _ in 0..messages {
+            Box::pin(commit_for_offer(&mut donor, &config, SendMessages)).await;
+        }
+        Box::pin(commit_for_offer(&mut donor, &config, RollSegment)).await;
+    }
+    Box::pin(checkpoint(&mut donor, &config)).await;
+    Box::pin(donor.remove_sealed_segments_up_to(5)).await;
+    Box::pin(settle_partition_io(&mut donor, &config)).await;
+    let seal = donor.sealed_segment_record(6).unwrap();
+    assert_eq!(seal.end_offset, 8);
+    assert_eq!(
+        file_len(Path::new(&config.get_messages_path(1, 1, 0, 9))),
+        0
+    );
+
+    let offer = Box::pin(donor.state_transfer_offer(&config)).await.unwrap();
+    assert_eq!(offered(&offer), [6]);
+    assert_eq!(
+        offered_chain(&offer).records,
+        [ChainRecord::TrimPoint(5), ChainRecord::Sealed(seal)]
+    );
+
+    let (recv_config, mut receiver) =
+        Box::pin(replica_with_prepare_history(&root.join("receiver"), 1)).await;
+    let source = &offer.segments[0];
+    let mut bytes = std::fs::read(&source.log_path).unwrap();
+    bytes.truncate(usize::try_from(source.entry.len).unwrap());
+    let staged = receiver
+        .spill_transfer_segment(&source.entry, bytes, None)
+        .await
+        .unwrap();
+    Box::pin(receiver.install_state_transfer_with_chain(
+        &recv_config,
+        offer.commit_op,
+        vec![staged],
+        &offer.offsets.1,
+        offer.chain.as_ref().map(|chain| chain.1.as_slice()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        receiver.log.active_segment().start_offset,
+        9,
+        "install must recreate the empty tail instead of reopening the seal"
+    );
+    assert!(receiver.log.segments()[0].sealed);
+    let log = |offset| recv_config.get_messages_path(1, 1, 0, offset);
+    assert_eq!(file_len(Path::new(&log(9))), 0);
+    let cursor = receiver
+        .persistence
+        .as_ref()
+        .unwrap()
+        .segment_checkpoint()
+        .unwrap();
+    assert_eq!(
+        (cursor.start_offset, cursor.length, cursor.next_offset),
+        (9, 0, 9)
+    );
+
+    for _ in 9..=11 {
+        let prepare = Box::pin(commit_for_offer(&mut donor, &config, SendMessages)).await;
+        let op = prepare.header().op;
+        Box::pin(receiver.on_replicate(prepare)).await;
+        Box::pin(commit_held_through(&mut receiver, &recv_config, op)).await;
+        let wal = receiver.persistence.as_ref().unwrap();
+        assert_eq!(wal.segment_reference(op).unwrap().start_offset, 9);
+    }
+    Box::pin(checkpoint(&mut receiver, &recv_config)).await;
+    assert_eq!(
+        file_len(Path::new(&log(6))),
+        seal.size,
+        "resuming the log must not extend the sealed file"
+    );
+    // Reopen in the parent without an orderly writer shutdown.
+    std::process::exit(0);
+}
+
+#[compio::test]
+async fn given_a_transferred_seal_when_resuming_should_keep_its_boundary() {
+    const CHILD_ROOT: &str = "IGGY_TEST_TRANSFERRED_SEAL_ROOT";
+    const TEST: &str = concat!(
+        module_path!(),
+        "::given_a_transferred_seal_when_resuming_should_keep_its_boundary"
+    );
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        Box::pin(install_and_extend_transferred_seal(Path::new(&root))).await;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
+        .env(CHILD_ROOT, root.path())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "writer exited with {}:\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.path().join("donor").to_string_lossy().into_owned();
+    let expected: Vec<u8> = [6, 9]
+        .into_iter()
+        .flat_map(|start| std::fs::read(config.get_messages_path(1, 1, 0, start)).unwrap())
+        .collect();
+    config.path_layout.streams_root = root.path().join("receiver").to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (wal, _) = PartitionPersistence::open(
+        &Path::new(&directory).join("prepares-0"),
+        namespace.inner(),
+        0,
+    )
+    .await
+    .unwrap();
+    let cursor = wal.segment_checkpoint().unwrap();
+    assert_eq!((cursor.start_offset, cursor.next_offset), (9, 12));
+    let recovered = crate::load_tiered_segments(
+        &config,
+        namespace,
+        0,
+        config.segment_size,
+        true,
+        &PartitionStats::default(),
+        Some(cursor),
+    )
+    .await
+    .unwrap();
+    let bounds: Vec<_> = recovered
+        .segments
+        .iter()
+        .map(|held| {
+            let segment = &held.segment;
+            (segment.start_offset, segment.end_offset, segment.sealed)
+        })
+        .collect();
+    assert_eq!(bounds, [(6, 8, true), (9, 11, false)]);
+
+    let (mut receiver, _) = recording_partition_at(1, 3);
+    receiver.set_partition_dir(directory.clone());
+    receiver.log.retire_front().unwrap();
+    Box::pin(crate::partition_storage::hydrate_partition_log(
+        &mut receiver,
+        &directory,
+        1,
+        1,
+        0,
+        recovered,
+    ))
+    .await
+    .unwrap();
+    receiver.offset.store(11, Ordering::Release);
+    receiver.dirty_offset.store(11, Ordering::Relaxed);
+    receiver.set_offset_space_used(true);
+    assert_eq!(
+        Box::pin(polled(&mut receiver, PollingStrategy::offset(6), 6)).await,
+        (Some(11), 6, expected)
+    );
+}
+
 #[compio::test]
 async fn given_a_chain_the_receiver_cannot_take_when_installing_should_refuse_it() {
     let (_origin_directory, mut origin) = Box::pin(tiered_origin()).await;
@@ -777,6 +970,20 @@ async fn given_a_chain_the_receiver_cannot_take_when_installing_should_refuse_it
         PartitionInstallError::SegmentSetHole {
             previous_end: 3,
             next_start: 6,
+        }
+    ));
+
+    let mut stale_seal = chain.clone();
+    let mut seal = *chain.records[0].segment().unwrap();
+    seal.start_offset = 6;
+    seal.end_offset = 7;
+    stale_seal.records.push(ChainRecord::Sealed(seal));
+    assert!(matches!(
+        Box::pin(refusal(&offer, stale_seal.encode())).await,
+        PartitionInstallError::SealedSegmentMismatch {
+            start_offset: 6,
+            staged_end: 6,
+            sealed_end: 7,
         }
     ));
 

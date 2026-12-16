@@ -586,12 +586,7 @@ pub async fn read_chain(partition_dir: &str) -> Result<Option<Chain>, ChainError
 /// # Errors
 /// Any I/O failure, after which the torn bytes may remain.
 pub async fn truncate_chain(partition_dir: &str, valid_len: u64) -> io::Result<()> {
-    let path = chain_path(partition_dir);
-    let file = compio::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {path}"))?;
+    let file = open_chain_for_write(&chain_path(partition_dir)).await?;
     file.set_len(valid_len).await?;
     file.sync_all().await
 }
@@ -604,13 +599,23 @@ pub async fn truncate_chain(partition_dir: &str, valid_len: u64) -> io::Result<(
 /// # Errors
 /// Any I/O failure, after which the record may be torn in place.
 pub async fn append_record(path: &str, at: u64, record: &ChainRecord) -> io::Result<()> {
-    let mut file = compio::fs::OpenOptions::new()
+    let mut file = open_chain_for_write(path).await?;
+    file.write_all_at(record.encode(), at).await.0?;
+    file.sync_all().await
+}
+
+async fn open_chain_for_write(path: &str) -> io::Result<compio::fs::File> {
+    compio::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .await
-        .note_descriptor_exhaustion(|| format!("opening {path}"))?;
-    file.write_all_at(record.encode(), at).await.0?;
-    file.sync_all().await
+        .note_descriptor_exhaustion(|| format!("opening {path}"))
+}
+
+/// A complete record recovered from disk may have only reached the page
+/// cache. Seal its durability before a write elsewhere depends on it.
+pub(crate) async fn sync_chain_file(path: &str) -> io::Result<()> {
+    open_chain_for_write(path).await?.sync_all().await
 }
 
 /// The hashes of the first `size` bytes of the segment file at `log_path`,
@@ -772,6 +777,10 @@ impl LiveChain {
         self.trim_point
     }
 
+    pub(crate) fn sealed_record(&self, start_offset: u64) -> Option<&SegmentRecord> {
+        self.sealed.get(&start_offset)
+    }
+
     /// The segments whose latest record is remote, in offset order.
     pub(crate) fn remote_segments(&self) -> Vec<SegmentRecord> {
         let mut remote = self.remote.iter().peekable();
@@ -824,6 +833,14 @@ impl ChainAppend {
     pub(crate) async fn execute(&self) -> io::Result<()> {
         append_record(&self.path, self.at, &self.record).await
     }
+}
+
+pub(crate) enum EmptyFrontTrim {
+    /// The chain has no trim and no history contradicting the move.
+    Untracked,
+    /// The chain already covers the new start, but may not have been synced.
+    Covered,
+    Append(ChainAppend),
 }
 
 /// The prefix of the partition `namespace` names in the incarnation that
@@ -1288,6 +1305,41 @@ impl SegmentChain {
         self.trim_point
             .is_none_or(|trim_point| trim_point < end_offset)
             .then(|| self.append(ChainRecord::TrimPoint(end_offset)))
+    }
+
+    /// Extend a trim over a reservation gap, but not over live history that
+    /// was absent from the recovered local log (e.g. past the WAL cursor).
+    pub(crate) fn prepare_empty_front_trim(
+        &self,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<EmptyFrontTrim> {
+        if !self.sealed.is_empty()
+            || !self.advances.is_empty()
+            || tiered_floor.is_some_and(|floor| self.trim_point.is_none_or(|trim| floor > trim))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "live segment or tiered floor remains beyond the trim",
+            ));
+        }
+        let Some(trim_point) = self.trim_point else {
+            return Ok(EmptyFrontTrim::Untracked);
+        };
+        if old_start > trim_point.saturating_add(1) || new_start <= trim_point {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty re-anchor would cross an unverified or retired offset range",
+            ));
+        }
+        Ok(self
+            .trim(new_start - 1)
+            .map_or(EmptyFrontTrim::Covered, EmptyFrontTrim::Append))
+    }
+
+    pub(crate) async fn sync_file(&self) -> io::Result<()> {
+        sync_chain_file(&self.path).await
     }
 
     /// Whether the segment from `start_offset` to `end_offset` may leave the

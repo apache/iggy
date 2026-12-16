@@ -408,7 +408,19 @@ where
             segment.max_size.as_bytes_u64(),
             self.effective_segment_max_age(),
         );
-        persistence.enable_segment_storage_of(initial, max_size, max_age, self.segment_bodies());
+        // Before WAL replay, only the restored reservation can move the append
+        // point past the committed frontier. A newly enabled WAL must remember it.
+        let initial_reserved = length == 0
+            && initial.start_offset == self.mint_frontier()
+            && initial.start_offset == self.durable_offset_reserved.get()
+            && initial.start_offset > self.offset_frontier();
+        persistence.enable_segment_storage_at(
+            initial,
+            max_size,
+            max_age,
+            self.segment_bodies(),
+            initial_reserved,
+        );
         if persistence.start() {
             self.consensus
                 .message_bus()

@@ -743,6 +743,186 @@ async fn staged_segments<B: MessageBus>(
 }
 
 #[compio::test]
+async fn given_a_linked_gap_after_an_empty_tiered_checkpoint_when_reopening_should_replay_the_new_segment()
+ {
+    Box::pin(replay_gap_after_empty_tiered_checkpoint(true)).await;
+}
+
+#[compio::test]
+async fn given_an_empty_tiered_checkpoint_without_a_private_link_when_reopening_should_replay_the_gap()
+ {
+    Box::pin(replay_gap_after_empty_tiered_checkpoint(false)).await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the offer, disk writes, WAL reopen, and readback are one recovery scenario"
+)]
+async fn replay_gap_after_empty_tiered_checkpoint(keep_private_link: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (origin_config, mut origin) = Box::pin(tiered_linked_primary(
+        &root.path().join("origin"),
+        store.clone(),
+    ))
+    .await;
+    origin.log.journal().inner.set_repair_retention(true);
+    let first = origin_batch(0, 9);
+    Box::pin(commit_linked(&mut origin, &origin_config, &[first])).await;
+    Box::pin(origin.rotate_segment(&origin_config))
+        .await
+        .unwrap();
+    Box::pin(store_and_evict(&mut origin, &store, 1)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert!(offer.segments.is_empty());
+
+    let (config, mut receiver) = Box::pin(linked_backup(&root.path().join("receiver"))).await;
+    Box::pin(receiver.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        Vec::new(),
+        &offer.offsets.1,
+        offer.chain.as_ref().map(|chain| chain.1.as_slice()),
+    ))
+    .await
+    .unwrap();
+    let wal = Rc::clone(receiver.persistence.as_ref().unwrap());
+    let cursor = wal.segment_checkpoint().unwrap();
+    assert_eq!(
+        (cursor.start_offset, cursor.length, cursor.next_offset),
+        (9, 0, 9)
+    );
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (9, 9, LOCAL, false)]
+    );
+    let log9 = config.get_messages_path(1, 1, 0, 9);
+    let log20 = config.get_messages_path(1, 1, 0, 20);
+    assert_eq!(file_len(Path::new(&log9)), 0);
+
+    Box::pin(commit_linked(
+        &mut origin,
+        &origin_config,
+        &[origin_batch(20, 2)],
+    ))
+    .await;
+    let next = std::fs::read(origin_config.get_messages_path(1, 1, 0, 20)).unwrap();
+    let op = origin.consensus.commit_min();
+    Box::pin(receiver.on_replicate(retained_prepare(&origin, op))).await;
+    Box::pin(commit_held_through(&mut receiver, &config, op)).await;
+    assert!(
+        Box::pin(receiver.flush_committed_messages(&config))
+            .await
+            .unwrap()
+    );
+    wal.sync();
+    receiver.start_persistence();
+    wal.drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(wal.durable_op(), op);
+    assert_eq!(wal.checkpoint_op(), offer.commit_op);
+    assert_eq!(wal.segment_reference(op).unwrap().start_offset, 20);
+    assert!(!Path::new(&log9).exists());
+    assert_eq!(std::fs::read(&log20).unwrap(), next);
+    drop(wal);
+    drop(receiver);
+
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let wal_dir = directory.join("prepares-0");
+    let retained = std::fs::read_dir(&wal_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("segment-") && name.ends_with("-9.log")
+        })
+        .unwrap();
+    assert_eq!(file_len(&retained), 0);
+    // An install links the empty segment. A regular roll can publish the
+    // same boundary without a private inode because no body was appended.
+    if !keep_private_link {
+        std::fs::remove_file(retained).unwrap();
+    }
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (wal, prepares) = PartitionPersistence::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let reopened = wal.segment_checkpoint().unwrap();
+    assert_eq!(reopened, cursor);
+    let entry = prepares
+        .iter()
+        .find(|prepare| prepare.header().op == op)
+        .unwrap();
+    assert_eq!(&entry.as_slice()[size_of::<PrepareHeader>()..], next);
+    assert_eq!(std::fs::read(&log20).unwrap(), next);
+    assert_eq!(file_len(Path::new(&log9)), 0);
+
+    let (mut receiver, _) = recording_partition_at(1, 3);
+    let recovered = Box::pin(crate::load_tiered_segments(
+        &config,
+        namespace,
+        0,
+        receiver.effective_segment_size(),
+        true,
+        &PartitionStats::default(),
+        Some(reopened),
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("tiered boot after WAL open: {error:?}"));
+    receiver.set_linked(true);
+    receiver.set_partition_dir(directory.to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut receiver, &directory);
+    receiver
+        .restore_retry_checkpoint(wal.checkpoint_op())
+        .await
+        .unwrap();
+    receiver.log.retire_front().unwrap();
+    Box::pin(crate::partition_storage::hydrate_partition_log(
+        &mut receiver,
+        directory.to_str().unwrap(),
+        1,
+        1,
+        0,
+        recovered,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (9, 9, LOCAL, false)]
+    );
+    commit_to_last_segment(&mut receiver);
+    assert_eq!(receiver.offset_frontier(), 9);
+    Box::pin(receiver.open_persistence_with_recovered(
+        journal::partition_journal::PARTITION_WAL_BYTES_MAX,
+        std::time::Duration::ZERO,
+        Some((wal, prepares)),
+    ))
+    .await
+    .unwrap();
+    Box::pin(commit_held_through(&mut receiver, &config, op)).await;
+    assert!(
+        Box::pin(receiver.flush_committed_messages(&config))
+            .await
+            .unwrap()
+    );
+    receiver.set_remote_segments(Rc::new(RemoteSegments::new(store, layout())));
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (20, 21, LOCAL, true)]
+    );
+    assert!(std::fs::read(&log20).unwrap() == next);
+    let mut expected_poll = next;
+    iggy_binary_protocol::linked::clear_linked(&mut expected_poll).unwrap();
+    assert_eq!(
+        Box::pin(polled(&mut receiver, PollingStrategy::offset(20), 2)).await,
+        (Some(21), 2, expected_poll)
+    );
+    assert!(!Path::new(&log9).exists());
+}
+
+#[compio::test]
 async fn given_a_receiver_whose_wal_owns_its_segments_when_a_linked_log_with_gaps_is_installed_should_continue_and_boot_into_it()
  {
     let store = Rc::new(MemoryStore::new());

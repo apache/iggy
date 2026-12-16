@@ -213,7 +213,9 @@ where
                 self.plant_transferred_remote_segments(install.chain.as_ref());
                 install.phase = InstallPhase::OpenSegments(0);
             }
-            InstallPhase::OpenSegments(cursor) if cursor > 0 && cursor >= install.staged.len() => {
+            InstallPhase::OpenSegments(cursor)
+                if cursor == install.staged.len() && !install.plant_empty_tail =>
+            {
                 self.clear_install_journal(&mut install);
                 install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
             }
@@ -724,9 +726,9 @@ where
         install: &PendingInstall,
         cursor: usize,
     ) -> (crate::PartitionIoJob<SB>, InstallFilePhase) {
-        let job = if install.staged.is_empty() {
+        let job = if cursor == install.staged.len() {
             crate::PartitionIoJob::EmptySegment(
-                self.prepare_empty_segment(config, install.offsets_wire.next_offset),
+                self.prepare_empty_segment(config, install.next_offset),
             )
         } else {
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment {
@@ -736,7 +738,7 @@ where
                 persisted: self.durability().is_persisted(),
                 preallocate: self.effective_preallocate_segments(config),
                 bodies: self.persistence.is_some(),
-                active: cursor + 1 == install.staged.len(),
+                active: cursor + 1 == install.staged.len() && !install.plant_empty_tail,
             })
         };
         (job, InstallFilePhase::OpenSegment(cursor))
@@ -1289,6 +1291,7 @@ where
         // drops a stamp, so the next transfer after it seals pulls it whole.
         // The hasher of its spill extends with each append instead.
         if let Some(spilled) = self.spilled_hasher.borrow_mut().take()
+            && !install.plant_empty_tail
             && let Some(active) = install.staged.last()
             && spilled.start_offset == active.start_offset
             && spilled.size == active.size
@@ -1522,6 +1525,7 @@ where
         let chain = chain_bytes
             .map(|bytes| self.check_transferred_chain(bytes, first_local, first_local_gap_start))
             .transpose()?;
+        let plant_empty_tail = Self::check_transferred_seals(&staged, chain.as_ref(), next_offset)?;
         let planned_offsets = self.plan_transfer_offset_writes(&offsets_wire, next_offset)?;
         let retry_checkpoint = if self.persistence.is_some() {
             retry_checkpoint_bytes(
@@ -1541,6 +1545,7 @@ where
             partition_dir,
             staged,
             chain,
+            plant_empty_tail,
             offsets_wire,
             emptied_at: if planned_offsets.is_empty() {
                 emptied_at
@@ -1695,6 +1700,40 @@ where
             }
         }
         Ok(())
+    }
+
+    /// An offer skips the sender's empty active segment. If its last staged
+    /// log is sealed, keep it immutable and plant a fresh writer at the frontier.
+    fn check_transferred_seals(
+        staged: &[StagedSegmentMeta],
+        chain: Option<&TransferredChain>,
+        next_offset: u64,
+    ) -> Result<bool, PartitionInstallError> {
+        let Some(tail) = staged.last() else {
+            return Ok(true);
+        };
+        let Some(chain) = chain else {
+            return Ok(false);
+        };
+        for segment in staged {
+            if let Some(seal) = chain.live.sealed_record(segment.start_offset)
+                && seal.end_offset != segment.end_offset
+            {
+                return Err(PartitionInstallError::SealedSegmentMismatch {
+                    start_offset: segment.start_offset,
+                    staged_end: segment.end_offset,
+                    sealed_end: seal.end_offset,
+                });
+            }
+        }
+        let plant_empty_tail = chain.live.sealed_record(tail.start_offset).is_some();
+        if plant_empty_tail && tail.end_offset.checked_add(1) != Some(next_offset) {
+            return Err(PartitionInstallError::SegmentSetHole {
+                previous_end: tail.end_offset,
+                next_start: next_offset,
+            });
+        }
+        Ok(plant_empty_tail)
     }
 
     /// Decode the chain an offer carries and check that it describes this

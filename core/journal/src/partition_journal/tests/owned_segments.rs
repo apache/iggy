@@ -17,6 +17,8 @@
 
 use super::*;
 
+mod reserved_checkpoint;
+
 #[compio::test]
 async fn reducing_capacity_recovers_existing_history_and_backpressures_new_appends() {
     let directory = tempdir().unwrap();
@@ -179,6 +181,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
                 max_size: PARTITION_WAL_BLOCK_SIZE as u64,
                 max_age,
                 next_generation: 1,
+                reserved_generation: None,
                 // An either-shape layout keeps each cursor's shape.
                 tail: SegmentCursor {
                     placed: bodies != SegmentBodies::Whole,
@@ -255,6 +258,7 @@ fn given_an_aged_layout_when_encoding_a_frontier_should_place_the_sequence_and_a
             max_size: PARTITION_WAL_BLOCK_SIZE as u64,
             max_age: Some(11),
             next_generation: 3,
+            reserved_generation: None,
             tail: cursor(2, 22),
             checkpoint: cursor(1, 33),
         }),
@@ -423,6 +427,7 @@ fn segment_state(
         max_size: 1024 * 1024,
         max_age,
         next_generation: tail.generation.max(checkpoint.generation) + 1,
+        reserved_generation: None,
         tail,
         checkpoint,
     }

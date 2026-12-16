@@ -564,6 +564,174 @@ async fn given_a_short_live_log_after_trim_when_recovering_should_preserve_trimm
 }
 
 #[compio::test]
+async fn given_a_checkpoint_prefix_ends_too_late_when_recovering_should_preserve_trimmed_files() {
+    let fixture = fixture_at(&[0, 6]);
+    fixture.write_chain(&[ChainRecord::TrimPoint(5)]).await;
+    let checkpoint = SegmentPosition {
+        start_offset: 6,
+        length: fixture.logs[1].len() as u64,
+        next_offset: 7,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    assert!(matches!(
+        fixture.refuse_before_trim_cleanup(checkpoint).await,
+        PartitionRecoveryRefusal::CheckpointOffsetMismatch {
+            start_offset: 6,
+            end_offset: 8,
+            next_offset: 7,
+        }
+    ));
+}
+
+#[compio::test]
+async fn given_a_trimmed_checkpoint_prefix_has_the_wrong_end_when_recovering_should_keep_it() {
+    let fixture = fixture_at(&[0]);
+    fixture.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    let checkpoint = SegmentPosition {
+        start_offset: 0,
+        length: fixture.logs[0].len() as u64,
+        next_offset: 1,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    let reason = fixture.refuse_before_trim_cleanup(checkpoint).await;
+    assert!(matches!(
+        reason,
+        PartitionRecoveryRefusal::CheckpointOffsetMismatch { .. }
+    ));
+}
+
+#[compio::test]
+async fn given_a_partial_checkpoint_in_a_trimmed_file_when_recovering_should_verify_the_remainder()
+{
+    let prefix = encoded_batch(0, 1);
+    let log = [prefix.as_slice(), &encoded_batch(1, 2)].concat();
+    for trim_point in [1, 2] {
+        let fixture = fixture_at(&[0]);
+        fixture
+            .write_chain(&[ChainRecord::TrimPoint(trim_point)])
+            .await;
+        fs::write(fixture.messages_path(0), &log).unwrap();
+        let checkpoint = SegmentPosition {
+            start_offset: 0,
+            length: prefix.len() as u64,
+            next_offset: 1,
+            first_timestamp: FIXTURE_TIMESTAMP,
+        };
+        let result = fixture
+            .recover_tiered_with_checkpoint(Some(checkpoint))
+            .await;
+
+        if trim_point == 2 {
+            assert!(result.unwrap().segments.is_empty());
+            assert!(!Path::new(&fixture.messages_path(0)).exists());
+        } else {
+            assert!(matches!(
+                result,
+                Err(PartitionRecoveryError::Refused {
+                    reason: PartitionRecoveryRefusal::LocalSegmentNotCoveredByTrimPoint { .. },
+                    ..
+                })
+            ));
+            assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), log);
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_local_log_extends_past_its_seal_when_recovering_should_preserve_trimmed_files() {
+    let fixture = fixture_at(&[0, 6, 12]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(1)),
+            ChainRecord::TrimPoint(5),
+        ])
+        .await;
+    fs::write(fixture.messages_path(6), encoded_batch(6, 6)).unwrap();
+    let checkpoint = SegmentPosition {
+        start_offset: 12,
+        length: fixture.logs[2].len() as u64,
+        next_offset: 15,
+        first_timestamp: FIXTURE_TIMESTAMP,
+    };
+
+    assert!(matches!(
+        fixture.refuse_before_trim_cleanup(checkpoint).await,
+        PartitionRecoveryRefusal::UntrimmedSegmentTooLong {
+            start_offset: 6,
+            end_offset: 11,
+            expected_end: 8,
+        }
+    ));
+}
+
+#[compio::test]
+async fn given_only_a_remote_prefix_is_checkpointed_when_recovering_should_preserve_trimmed_files()
+{
+    let fixture = fixture_at(&[0, 3, 9]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Remote(fixture.record(1)),
+            ChainRecord::TrimPoint(2),
+        ])
+        .await;
+    fixture.unlink_log(3);
+    let checkpoint = SegmentPosition {
+        start_offset: 6,
+        next_offset: 6,
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        fixture.refuse_before_trim_cleanup(checkpoint).await,
+        PartitionRecoveryRefusal::TieredOutsidePrefix {
+            tiered_start: 3,
+            local_start: None,
+        }
+    ));
+    assert_eq!(fs::read(fixture.messages_path(9)).unwrap(), fixture.logs[2]);
+}
+
+#[compio::test]
+async fn given_a_local_empty_checkpoint_after_a_remote_prefix_when_recovering_should_keep_the_tail()
+{
+    let fixture = fixture_at(&[0, 3, 6, 9]);
+    fixture
+        .write_chain(&[
+            ChainRecord::Remote(fixture.record(1)),
+            ChainRecord::TrimPoint(2),
+        ])
+        .await;
+    fixture.unlink_log(3);
+    let checkpoint = SegmentPosition {
+        start_offset: 6,
+        next_offset: 6,
+        ..Default::default()
+    };
+
+    let recovered = fixture
+        .recover_tiered_with_checkpoint(Some(checkpoint))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        layout(&recovered),
+        [
+            (3, 5, SegmentLocation::Remote),
+            (6, 6, SegmentLocation::Local)
+        ]
+    );
+    let tail = &recovered.segments[1].segment;
+    assert!(!tail.sealed);
+    assert_eq!(tail.size, IggyByteSize::default());
+    assert_eq!(fs::read(fixture.messages_path(6)).unwrap(), fixture.logs[2]);
+    assert_eq!(fs::read(fixture.messages_path(9)).unwrap(), fixture.logs[3]);
+    assert!(!Path::new(&fixture.messages_path(0)).exists());
+    assert!(Path::new(&fixture.index_path(3)).exists());
+}
+
+#[compio::test]
 async fn given_a_seal_beyond_the_cursor_when_recovering_should_accept_the_checkpointed_prefix() {
     let prefix = encoded_batch(3, 1);
     for (length, next_offset) in [(0, 3), (prefix.len() as u64, 4)] {
@@ -676,6 +844,16 @@ fn fixture_at(starts: &[u64]) -> Fixture {
 }
 
 impl Fixture {
+    async fn refuse_before_trim_cleanup(
+        &self,
+        checkpoint: SegmentPosition,
+    ) -> PartitionRecoveryRefusal {
+        let reason = self.tiered_refusal_with_checkpoint(Some(checkpoint)).await;
+        assert_eq!(fs::read(self.messages_path(0)).unwrap(), self.logs[0]);
+        assert_eq!(fs::read(self.index_path(0)).unwrap(), index_entry(0, 0));
+        reason
+    }
+
     fn record(&self, slot: usize) -> SegmentRecord {
         let start_offset = self.start(slot);
         SegmentRecord {

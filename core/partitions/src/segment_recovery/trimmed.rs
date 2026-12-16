@@ -20,7 +20,7 @@
 use super::{
     ChainRecord, FileScanner, PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal,
     PlannedSegment, ScanScratch, SegmentLoad, file_len, fsync_dir, open_messages_file,
-    walk_chain_from_anchor,
+    verify_checkpoint_prefix, walk_chain_from_anchor,
 };
 use crate::{IggyIndex, segment::SegmentLocation};
 use compio::fs;
@@ -94,22 +94,18 @@ pub(super) fn verify_live_plan(
             .checkpoint
             .is_none_or(|checkpoint| checkpoint.start_offset != start_offset)
         {
-            require_plan_end(load, plan, record.end_offset)?;
+            verify_sealed_end(load, plan, record.end_offset)?;
         }
     }
     // Check the cursor separately: it can name checkpointed messages in an unsealed segment.
     if let Some(checkpoint) = load.checkpoint
         && checkpoint.length > 0
         && checkpoint.next_offset > trim_point.saturating_add(1)
+        && !planned
+            .binary_search_by_key(&checkpoint.start_offset, |plan| plan.segment.start_offset)
+            .is_ok_and(|index| planned[index].segment.location == SegmentLocation::Local)
     {
-        let start_offset = checkpoint.start_offset;
-        let plan = planned
-            .binary_search_by_key(&start_offset, |plan| plan.segment.start_offset)
-            .ok()
-            .map(|index| &planned[index])
-            .filter(|plan| plan.segment.location == SegmentLocation::Local)
-            .ok_or_else(|| missing_untrimmed(load, start_offset, trim_point))?;
-        require_plan_end(load, plan, checkpoint.next_offset - 1)?;
+        return Err(missing_untrimmed(load, checkpoint.start_offset, trim_point));
     }
     Ok(())
 }
@@ -126,16 +122,26 @@ fn missing_untrimmed(
         })
 }
 
-fn require_plan_end(
+fn verify_sealed_end(
     load: &SegmentLoad<'_>,
     plan: &PlannedSegment,
     expected_end: u64,
 ) -> Result<(), PartitionRecoveryError> {
-    if plan.segment.size == IggyByteSize::default() || plan.segment.end_offset < expected_end {
+    let end_offset = plan.segment.end_offset;
+    if plan.segment.size == IggyByteSize::default() || end_offset < expected_end {
         return Err(load
             .identity
             .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooShort {
                 start_offset: plan.segment.start_offset,
+                expected_end,
+            }));
+    }
+    if end_offset > expected_end {
+        return Err(load
+            .identity
+            .refusal(PartitionRecoveryRefusal::UntrimmedSegmentTooLong {
+                start_offset: plan.segment.start_offset,
+                end_offset,
                 expected_end,
             }));
     }
@@ -181,9 +187,11 @@ async fn verify_trimmed_local_segment(
             },
         )
     };
-    if load.checkpoint.is_some_and(|checkpoint| {
-        checkpoint.start_offset == start_offset
-            && (checkpoint.next_offset > trim_point.saturating_add(1) || checkpoint.length > size)
+    let checkpoint = load
+        .checkpoint
+        .filter(|cursor| cursor.start_offset == start_offset);
+    if checkpoint.is_some_and(|cursor| {
+        cursor.next_offset > trim_point.saturating_add(1) || cursor.length > size
     }) {
         return Err(refusal());
     }
@@ -192,13 +200,38 @@ async fn verify_trimmed_local_segment(
     }
     let messages = open_messages_file(identity, &messages_path).await?;
     let mut scanner = FileScanner::new(&messages, size, scratch);
+    let first = IggyIndex::new(start_offset, 0, 0);
+    let anchor = if let Some(cursor) = checkpoint.filter(|cursor| cursor.length > 0) {
+        let prefix = walk_chain_from_anchor(
+            identity,
+            &mut scanner,
+            &messages_path,
+            start_offset,
+            cursor.length,
+            first,
+        )
+        .await?;
+        verify_checkpoint_prefix(
+            identity,
+            cursor,
+            prefix
+                .start_timestamp
+                .map(|_| (prefix.position, prefix.end_offset)),
+        )?;
+        if cursor.length == size {
+            return Ok(());
+        }
+        IggyIndex::new(cursor.next_offset, prefix.end_timestamp, cursor.length)
+    } else {
+        first
+    };
     let walk = walk_chain_from_anchor(
         identity,
         &mut scanner,
         &messages_path,
         start_offset,
         size,
-        IggyIndex::new(start_offset, 0, 0),
+        anchor,
     )
     .await?;
     if walk.position == size && walk.end_offset <= trim_point {

@@ -119,6 +119,8 @@ pub(super) struct SegmentState {
     pub next_generation: u64,
     pub tail: SegmentCursor,
     pub checkpoint: SegmentCursor,
+    /// The segment planted at a reservation, which does not prove committed data.
+    pub reserved_generation: Option<u64>,
 }
 
 /// An open segment file and how much of it its reservation covers. Without a
@@ -207,6 +209,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_age: Option<u64>,
         bodies: SegmentBodies,
     ) -> io::Result<()> {
+        self.enable_segment_storage_at(initial, max_size, max_age, bodies, false)
+            .await
+    }
+
+    /// Enable segment storage, marking the initial cursor if the caller
+    /// planted an empty segment at a reserved append point.
+    ///
+    /// # Errors
+    /// As [`Self::enable_segment_storage_of`], and if a reserved cursor is not empty.
+    pub async fn enable_segment_storage_at(
+        &mut self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+        bodies: SegmentBodies,
+        initial_reserved: bool,
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
         if let Some(segments) = self.state.segment_storage {
             if segments.max_size != max_size {
@@ -225,7 +244,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
             return self.widen_segment_bodies().await;
         }
-        if !valid_segment_size(max_size) || !valid_segment_age(max_age) || !initial.valid() {
+        if !valid_segment_size(max_size)
+            || !valid_segment_age(max_age)
+            || !initial.valid()
+            || (initial_reserved && initial.length != 0)
+        {
             return Err(invalid("invalid initial segment boundary"));
         }
         let initial = initial.aged_by(max_age);
@@ -251,6 +274,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .ok_or_else(|| invalid("segment generation exhausted"))?,
             tail: cursor,
             checkpoint: cursor,
+            reserved_generation: initial_reserved.then_some(generation),
         };
         let state = JournalState {
             segment_references: true,
@@ -351,6 +375,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
+    /// Whether the checkpoint is still an empty append point at a reservation.
+    #[must_use]
+    pub const fn segment_checkpoint_is_reserved(&self) -> bool {
+        matches!(self.state.segment_storage, Some(segments)
+            if segments.checkpoint.position.length == 0
+                && matches!(segments.reserved_generation, Some(generation)
+                    if generation == segments.checkpoint.generation))
+    }
+
     /// Move the physical append point over a reserved offset gap.
     /// The complete preceding chain must already be durably checkpointed.
     ///
@@ -382,6 +415,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             },
             segments.tail.placed,
         )?;
+        segments.reserved_generation = Some(segments.checkpoint.generation);
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
@@ -482,6 +516,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .ok_or_else(|| invalid("segment generation exhausted"))?,
             tail: cursor,
             checkpoint: cursor,
+            reserved_generation: None,
         };
         let public = self
             .segment_directory()?
@@ -1012,10 +1047,72 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Renaming two links to the same inode leaves both names intact.
             self.remove_segment_name(&temporary).await?;
         }
+        self.restore_empty_checkpoint_before_gap(&parent, segments)
+            .await?;
         self.remove_unowned_segment_files(&parent, segments).await?;
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
+        Ok(())
+    }
+
+    /// A linked gap retires the empty local tail before the WAL checkpoints
+    /// the new segment. Restore the old name so the partition loader has a local
+    /// active segment from which to replay that gap.
+    async fn restore_empty_checkpoint_before_gap(
+        &self,
+        parent: &Path,
+        segments: SegmentState,
+    ) -> io::Result<()> {
+        let checkpoint = segments.checkpoint;
+        let start = checkpoint.position.start_offset;
+        if checkpoint.position.length != 0 || segments.tail.position.start_offset <= start {
+            return Ok(());
+        }
+        let first = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .find_map(|(&op, entry)| {
+                entry
+                    .reference
+                    .map(|reference| (op, reference, entry.after_gap))
+            });
+        let Some((op, reference, true)) = first else {
+            return Ok(());
+        };
+        if reference.start_offset <= start || reference.position != 0 {
+            return Ok(());
+        }
+        let marker = self
+            .recovered_prepares
+            .binary_search_by_key(&op, |prepare| prepare.header().op)
+            .ok()
+            .and_then(|index| prepare_linked_start(self.recovered_prepares[index].as_slice()));
+        if marker != Some(LinkedStart::AfterGap { gap_start: start }) {
+            return Ok(());
+        }
+        let public = parent.join(format!("{start:020}.log"));
+        if self.storage.exists(&public).await? {
+            return Ok(());
+        }
+        let retained = checkpoint.path(&self.directory);
+        match self.storage.open(&retained, OpenMode::Read).await {
+            Ok(file) => {
+                if file.length().await? == 0 {
+                    self.storage.hard_link(&retained, &public).await?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A normal roll can publish the empty cursor without ever
+                // writing a body to it or creating a private WAL link.
+                self.storage
+                    .open(&public, OpenMode::CreateOrOpen)
+                    .await?
+                    .sync()
+                    .await?;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
@@ -1334,6 +1431,9 @@ impl SegmentState {
             && valid_segment_age(self.max_age)
             && self.tail.generation < self.next_generation
             && self.checkpoint.generation < self.next_generation
+            && self
+                .reserved_generation
+                .is_none_or(|generation| generation < self.next_generation)
             && self.tail.position.valid()
             && self.checkpoint.position.valid()
             && self.tail.position.next_offset >= self.checkpoint.position.next_offset
@@ -1561,6 +1661,7 @@ impl SegmentState {
         }
         self.tail = self.allocate(position, placed)?;
         self.checkpoint = self.tail;
+        self.reserved_generation = None;
         Ok(())
     }
 
@@ -1648,6 +1749,7 @@ impl SegmentState {
         age: Option<&[u8]>,
         bodies: SegmentBodies,
         shapes: &[u8],
+        reserved_generation: Option<u64>,
     ) -> io::Result<Self> {
         let mut values = [0; SEGMENT_STATE_BYTES / size_of::<u64>()];
         for (value, field) in values
@@ -1698,6 +1800,7 @@ impl SegmentState {
             max_size,
             max_age,
             next_generation,
+            reserved_generation,
             tail: SegmentCursor {
                 generation: tail_generation,
                 position: SegmentPosition {
@@ -1770,10 +1873,13 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
 /// Whether the batch of a message prepare is marked to continue the log
 /// above a gap, see [`linked`].
 pub(super) fn starts_after_gap(prepare: &[u8]) -> bool {
+    prepare_linked_start(prepare).is_some_and(LinkedStart::is_after_gap)
+}
+
+fn prepare_linked_start(prepare: &[u8]) -> Option<LinkedStart> {
     prepare
         .get(size_of::<PrepareHeader>()..)
         .and_then(linked::linked_start)
-        .is_some_and(LinkedStart::is_after_gap)
 }
 
 /// Whether a message prepare carries a placed batch.

@@ -318,6 +318,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     incarnation: u64,
     instance: u64,
     recovered_frontier: bool,
+    recovered_checkpoint_is_reserved: bool,
     lease: Option<Arc<WriterLease>>,
     epoch: Cell<u64>,
     journal: RefCell<Option<Logs<S>>>,
@@ -617,6 +618,7 @@ enum Mutation<S: DurableStorage> {
     EnableSegments {
         epoch: u64,
         initial: SegmentPosition,
+        initial_reserved: bool,
         max_size: u64,
         max_age: Option<u64>,
         /// What the segments hold.
@@ -796,13 +798,13 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         let disk_bytes = logs.size_bytes();
         let retained_bytes = logs.retained_bytes();
         let reload_bytes = logs.reload_bytes();
-        let segment_checkpoint = journal.segment_checkpoint();
         let segment_references = journal.written_segment_references(0).collect();
         let persistence = Rc::new(Self {
             group,
             incarnation,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             recovered_frontier: journal.recovered_frontier(),
+            recovered_checkpoint_is_reserved: journal.segment_checkpoint_is_reserved(),
             lease,
             epoch: Cell::new(0),
             accepted_head: Cell::new(head),
@@ -824,7 +826,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             disk_bytes: Cell::new(disk_bytes),
             retained_bytes: Cell::new(retained_bytes),
             reload_bytes: Cell::new(reload_bytes),
-            segment_checkpoint: Cell::new(segment_checkpoint),
+            segment_checkpoint: Cell::new(journal.segment_checkpoint()),
             segment_references: RefCell::new(segment_references),
             holds_commands: Cell::new(holds_commands),
             command_storage: RefCell::new(command_storage),
@@ -961,6 +963,12 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get()
     }
 
+    /// Whether the checkpoint loaded at open was planted at a reserved offset.
+    #[must_use]
+    pub const fn recovered_checkpoint_is_reserved(&self) -> bool {
+        self.recovered_checkpoint_is_reserved
+    }
+
     /// Queue a reserved offset boundary after checkpointing the preceding chain.
     pub fn reanchor_segments(&self, next_offset: u64) {
         self.queue
@@ -979,27 +987,22 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         max_size: u64,
         max_age: Option<u64>,
     ) {
-        self.queue.borrow_mut().push_back(Mutation::EnableSegments {
-            epoch: self.epoch.get(),
-            initial,
-            max_size,
-            max_age,
-            bodies: SegmentBodies::Whole,
-        });
+        self.enable_segment_storage_at(initial, max_size, max_age, SegmentBodies::Whole, false);
     }
 
-    /// [`Self::enable_segment_storage`] for segments that hold what
-    /// `bodies` says.
-    pub fn enable_segment_storage_of(
+    /// Enable the body layout and record an initial reservation, if any.
+    pub(crate) fn enable_segment_storage_at(
         &self,
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
         bodies: SegmentBodies,
+        initial_reserved: bool,
     ) {
         self.queue.borrow_mut().push_back(Mutation::EnableSegments {
             epoch: self.epoch.get(),
             initial,
+            initial_reserved,
             max_size,
             max_age,
             bodies,
@@ -1809,13 +1812,14 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         match mutation {
             Mutation::EnableSegments {
                 initial,
+                initial_reserved,
                 max_size,
                 max_age,
                 bodies,
                 ..
             } => {
                 logs.data
-                    .enable_segment_storage_of(initial, max_size, max_age, bodies)
+                    .enable_segment_storage_at(initial, max_size, max_age, bodies, initial_reserved)
                     .await
             }
             Mutation::ReanchorSegments { next_offset, .. } => {

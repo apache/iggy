@@ -1599,6 +1599,15 @@ pub enum PartitionInstallError {
         /// The trim point of the chain.
         trim_point: u64,
     },
+    /// A staged segment does not end where the transferred chain seals it.
+    SealedSegmentMismatch {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The staged segment's last offset.
+        staged_end: u64,
+        /// The last offset in the transferred seal.
+        sealed_end: u64,
+    },
     /// A writer sync or backup preparation failure returns before the swap;
     /// the old in-memory partition remains in place and may be fenced.
     /// At/after the swap, disk holds a contiguous prefix of the new state
@@ -1706,6 +1715,14 @@ impl fmt::Display for PartitionInstallError {
                 f,
                 "transferred segments start at {first_start}, above the chain's trim point \
                  {trim_point}"
+            ),
+            Self::SealedSegmentMismatch {
+                start_offset,
+                staged_end,
+                sealed_end,
+            } => write!(
+                f,
+                "staged segment {start_offset} ends at {staged_end}, but its seal ends at {sealed_end}"
             ),
             Self::SwapIo { path, source } => write!(f, "swap io failed at {path}: {source}"),
             Self::SegmentOpen { path, source } => {
@@ -2050,6 +2067,8 @@ pub(crate) struct PendingInstall {
     staged: Vec<StagedSegmentMeta>,
     /// The sender's chain, which replaces this replica's.
     chain: Option<TransferredChain>,
+    /// The offer omits the empty tail after a sealed segment, or holds no local log at all.
+    plant_empty_tail: bool,
     offsets_wire: ConsumerOffsetsWire,
     /// The emptied-at op the installed table keeps, `0` for none.
     emptied_at: u64,

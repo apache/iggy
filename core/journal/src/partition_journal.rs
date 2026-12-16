@@ -79,8 +79,10 @@ const _: () = assert!(SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES <= PARTIT
 /// state, so every layout of one shape stays byte-identical. Zero in every
 /// frontier whose segments do not hold either shape.
 const SEGMENT_SHAPE_OFFSET: usize = SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES;
-const _: () =
-    assert!(SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES <= PARTITION_WAL_BLOCK_SIZE);
+/// The generation planted at a reservation, plus one to represent generation
+/// zero. A zero field (including in older slots) leaves the checkpoint unmarked.
+const RESERVED_SEGMENT_OFFSET: usize = SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES;
+const _: () = assert!(RESERVED_SEGMENT_OFFSET + size_of::<u64>() <= PARTITION_WAL_BLOCK_SIZE);
 /// Largest prepare frame a record holds, header included, in bytes.
 pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
@@ -2207,11 +2209,13 @@ impl JournalState {
                 );
             }
             if segments.bodies == SegmentBodies::Either {
-                segments.encode_shapes(
-                    &mut bytes[SEGMENT_SHAPE_OFFSET
-                        ..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES],
-                );
+                segments.encode_shapes(&mut bytes[SEGMENT_SHAPE_OFFSET..RESERVED_SEGMENT_OFFSET]);
             }
+            let reserved = segments
+                .reserved_generation
+                .map_or(0, |generation| generation + 1);
+            bytes[RESERVED_SEGMENT_OFFSET..RESERVED_SEGMENT_OFFSET + size_of::<u64>()]
+                .copy_from_slice(&reserved.to_le_bytes());
         }
         // Repeat the format tag inside the existing checksum range.
         bytes.copy_within(..8, SEALED_STATE_MAGIC_OFFSET);
@@ -2248,10 +2252,10 @@ impl JournalState {
             ..segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES];
         let segment_age =
             &bytes[SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES];
-        let shapes =
-            &bytes[SEGMENT_SHAPE_OFFSET..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES];
+        let shapes = &bytes[SEGMENT_SHAPE_OFFSET..RESERVED_SEGMENT_OFFSET];
+        let reserved_generation = read_u64(RESERVED_SEGMENT_OFFSET)?.checked_sub(1);
         let decode_segments = |age: Option<&[u8]>, bodies: SegmentBodies| {
-            SegmentState::decode(segment_state, age, bodies, shapes)
+            SegmentState::decode(segment_state, age, bodies, shapes, reserved_generation)
         };
         let state = Self {
             segment_references,
