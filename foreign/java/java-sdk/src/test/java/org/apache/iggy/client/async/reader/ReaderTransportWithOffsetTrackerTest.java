@@ -31,10 +31,8 @@ import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -110,79 +108,21 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(transport.offsets).containsEntry(1L, 11L);
     }
 
-    /** Only an offset above the recorded one comes from a cancelled read. A lower or missing one is of another writer. */
+    /** A read that the close cancelled can have stored, but neither the cancel nor a later lookup records it. */
     @Test
-    void shouldTakeOnlyAHigherStoredOffsetAfterACancelledRead() throws Exception {
+    void shouldKeepTheRecordedOffsetAfterACancelledReadAndALookup() throws Exception {
         PartitionContext context = FakeTransport.CONTEXT;
-        for (long partition = 1; partition <= 3; partition++) {
-            tracker.store(partition, BigInteger.valueOf(5), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        }
+        tracker.store(1L, BigInteger.valueOf(5), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         cancelReadFromZero();
         transport.offsets.put(1L, 8L);
-        transport.offsets.put(2L, 2L);
-        transport.offsets.remove(3L);
-        transport.offsets.put(4L, 3L);
-
-        recordUnknownOutcomes(Set.of(1L, 2L, 3L, 4L));
-
-        assertThat(transport.lookups).containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(8));
-        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.valueOf(5));
-        assertThat(tracker.getStoredOffset(3L)).contains(BigInteger.valueOf(5));
-        assertThat(tracker.getStoredOffset(4L)).contains(BigInteger.valueOf(3));
-    }
-
-    /**
-     * A write or lookup after the cancel shows what the server holds, so only a partition without one is looked up at
-     * the end. A partition left out, and one of no cancelled read, is never looked up for it.
-     */
-    @Test
-    void shouldLookUpOnlyTheCancelledReadsThatNoWriteOrLookupSettled() throws Exception {
-        PartitionContext context = FakeTransport.CONTEXT;
-        transport.offsets.put(2L, 4L);
-        cancelReadFromZero();
-        transport.offsets.put(3L, 6L);
-        transport.offsets.put(4L, 7L);
-        transport.offsets.put(5L, 9L);
-
-        tracker.store(1L, BigInteger.ONE, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.delete(2L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.storedOffset(3L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.storedOffset(5L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        recordUnknownOutcomes(Set.of(1L, 2L, 3L));
-
-        assertThat(transport.lookups).containsExactly(3L, 5L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.ONE);
-        assertThat(tracker.getStoredOffset(2L)).isEmpty();
-        assertThat(tracker.getStoredOffset(3L)).contains(BigInteger.valueOf(6));
-        assertThat(tracker.getStoredOffset(4L)).isEmpty();
-        assertThat(tracker.getStoredOffset(5L)).isEmpty();
-    }
-
-    /** The close goes on after a failed lookup, so the lookup fails nothing and records nothing. */
-    @Test
-    void shouldKeepTheRecordedOffsetWhenTheLookupAfterACancelledReadFails() throws Exception {
-        tracker.store(1L, BigInteger.TWO, FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        cancelReadFromZero();
-        transport.offsets.put(1L, 8L);
-        transport.lookupReply = CompletableFuture.failedFuture(
-                IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_COMMAND.getCode(), new byte[0]));
-
-        recordUnknownOutcomes(Set.of(1L));
-
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.TWO);
-    }
-
-    /** Without a cancelled read, a lookup records nothing: the stored offset can be of another writer. */
-    @Test
-    void shouldRecordNoLookupOfAPartitionWithoutACancelledRead() throws Exception {
-        transport.offsets.put(1L, 8L);
+        transport.offsets.put(2L, 3L);
 
         tracker.storedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        recordUnknownOutcomes(Set.of(1L));
+        tracker.storedOffset(2L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(transport.lookups).containsExactly(1L);
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
+        assertThat(transport.lookups).containsExactly(1L, 2L);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
+        assertThat(tracker.getStoredOffset(2L)).isEmpty();
     }
 
     @Test
@@ -238,25 +178,9 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.ONE);
     }
 
-    /** The recorded 99 is older than a delete by another session, and the lookup of the start found no offset. */
+    /** A write with an unknown outcome can have moved the offset either way, so the recorded 7 stays. */
     @Test
-    void shouldStartACommittingReadFromAnExplicitOffsetFromWhatALookupFound() throws Exception {
-        tracker.store(1L, BigInteger.valueOf(99), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        transport.offsets.remove(1L);
-        tracker.storedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        CompletableFuture<List<FetchedMessages>> read =
-                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
-        transport.nextRead().answer(section(1, 0, 1, 2, 3, 4));
-        tracker.trackRead(FROM_ZERO, read).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        assertThat(transport.offsets).containsEntry(1L, 4L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(4));
-    }
-
-    /** A write with an unknown outcome can have moved the offset back, so the lookup decides, also below 7. */
-    @Test
-    void shouldTakeWhatTheServerHoldsAfterAWriteWithAnUnknownOutcome() throws Exception {
+    void shouldKeepTheRecordedOffsetAfterAWriteWithAnUnknownOutcome() throws Exception {
         PartitionContext context = FakeTransport.CONTEXT;
         tracker.store(1L, BigInteger.valueOf(7), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         tracker.store(2L, BigInteger.valueOf(7), context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -268,74 +192,30 @@ class ReaderTransportWithOffsetTrackerTest {
                 .hasCauseInstanceOf(IggyOperationException.class);
         assertThatThrownBy(() -> tracker.delete(2L, context).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
+        tracker.storedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(7));
-
-        recordUnknownOutcomes(Set.of(1L, 2L));
-
-        assertThat(transport.lookups).containsExactlyInAnyOrder(1L, 2L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(3));
-        assertThat(tracker.getStoredOffset(2L)).isEmpty();
+        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.valueOf(7));
     }
 
-    /** A lost read can have stored, so it is looked up, unless a later read from the next offset showed its end. */
+    /** A lost read records nothing, and a later read from the next offset records its end. */
     @Test
-    void shouldLookUpWhatALostCommittingReadStored() throws Exception {
-        Map<Long, PollingStrategy> fromNext = Map.of(2L, PollingStrategy.next(), 3L, PollingStrategy.next());
+    void shouldRecordNothingForALostCommittingReadUntilALaterReadFromNext() {
         tracker.trackRead(FROM_ZERO, CompletableFuture.completedFuture(List.of(FakeTransport.lost(1, 42))))
                 .join();
         tracker.trackRead(
-                        fromNext,
+                        FROM_NEXT,
                         CompletableFuture.failedFuture(
                                 new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 43)))
                 .exceptionally(error -> null)
                 .join();
-        tracker.trackRead(fromNext, CompletableFuture.completedFuture(List.of(section(3, 10, 11))))
-                .join();
-        transport.offsets.put(1L, 9L);
-        transport.offsets.put(2L, 6L);
 
-        recordUnknownOutcomes(Set.of(1L, 2L, 3L));
-
-        assertThat(transport.lookups).containsExactlyInAnyOrder(1L, 2L);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(9));
-        assertThat(tracker.getStoredOffset(2L)).contains(BigInteger.valueOf(6));
-        assertThat(tracker.getStoredOffset(3L)).contains(BigInteger.valueOf(11));
-    }
-
-    @Test
-    void shouldLookNothingUpOnceTheCloseBudgetEnded() throws Exception {
-        cancelReadFromZero();
-
-        tracker.recordUnknownOutcomes(Set.of(1L), () -> false, System.nanoTime() + TIMEOUT.toNanos())
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        tracker.recordUnknownOutcomes(Set.of(1L), () -> true, System.nanoTime())
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        assertThat(transport.lookups).isEmpty();
-    }
-
-    /** The close does not wait past its budget for a lookup, and a later answer records nothing. */
-    @Test
-    void shouldRecordNoLookupThatAnswersAfterTheCloseBudget() throws Exception {
-        cancelReadFromZero();
-        CompletableFuture<Void> answer = new CompletableFuture<>();
-        transport.lookupReply = answer;
-        transport.offsets.put(1L, 8L);
-
-        tracker.recordUnknownOutcomes(
-                        Set.of(1L),
-                        () -> true,
-                        System.nanoTime() + Duration.ofMillis(50).toNanos())
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        answer.complete(null);
-
-        assertThat(transport.lookups).containsExactly(1L);
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
-    }
 
-    private void recordUnknownOutcomes(Set<Long> partitions) throws Exception {
-        tracker.recordUnknownOutcomes(partitions, () -> true, System.nanoTime() + TIMEOUT.toNanos())
-                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        tracker.trackRead(FROM_NEXT, CompletableFuture.completedFuture(List.of(section(1, 10, 11))))
+                .join();
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(11));
     }
 
     /** Cancels a committing read of partitions 1 to 4 that the tracker tracks, as the close does. */

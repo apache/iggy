@@ -402,10 +402,10 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * A {@link #commit}, an automatic store or the close updates the value, and a delete clears it. Under
      * {@code OnRead} a seek also moves it, and each read stores its end, so the value can be ahead of the batches the
-     * application received. The value is tracked locally, so the call sends no request. It does not follow stores by
-     * other readers, but a server lookup by this reader can pick one up. When the reader cannot tell whether a store
-     * happened, the value stays unchanged until a later store, read or lookup settles it. The close does that lookup
-     * within its time budget for each partition still assigned to it.
+     * application received. The value is tracked locally, so the call sends no request, and it does not follow stores by
+     * other readers. When the reader cannot tell whether a store happened, as after a read that the close cancelled, a
+     * read whose reply was lost or a write with an unknown outcome, the value stays unchanged until a later store or read
+     * of this reader succeeds. The close sends no lookup to settle it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transport.getStoredOffset(partitionId);
@@ -427,9 +427,8 @@ public final class PartitionReader implements AutoCloseable {
      * so does the end of the close budget, 10 s after the close started. Their refusal then stands, and each write of
      * the close that was not sent yet still goes once. The close sends its writes one at a time, each bounded by the
      * request timeout of the client. So during an outage, a close can take about one request timeout for each partition
-     * with a pending store. Then, within the close budget, it looks up each offset that a read or write left unknown for
-     * {@link #lastStoredOffset}. The leave and the stop of the reader still run. A later call completes when the close
-     * ends, and its cancel does not end the close.
+     * with a pending store. The leave and the stop of the reader still run. A later call completes when the close ends,
+     * and its cancel does not end the close.
      *
      * @return a future that fails with the first failed store
      */
@@ -562,9 +561,6 @@ public final class PartitionReader implements AutoCloseable {
                         .thenComposeAsync(ignored -> seekThenRewind(reading), loop)
                 : flushThen();
         stores.handle((ignored, error) -> error)
-                .thenCompose(error -> transport
-                        .recordUnknownOutcomes(partitionIds, untilCloseBudget, closeDeadline)
-                        .thenApply(ignored -> error))
                 .thenCompose(storeError ->
                         leaveGroup(transport).thenApply(leaveError -> storeError == null ? leaveError : storeError))
                 .whenComplete((error, ignored) -> {

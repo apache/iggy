@@ -123,9 +123,12 @@ class PartitionReaderLastStoredOffsetTest {
         }
     }
 
-    /** The server stored up to 5 with the read that the close cancelled, and the store of the close back to 2 failed. */
+    /**
+     * The server stored up to 5 with the read that the close cancelled, and the store of the close back to 2 failed.
+     * The reader cannot tell what the cancelled read stored, so the value stays at the end of the batch handed over.
+     */
     @Test
-    void shouldReportTheStoreOfAReadThatTheCloseCancelledWhenTheCloseStoresNothingUnderOnRead() throws Exception {
+    void shouldKeepTheHandedOverEndWhenTheCloseCancelsAReadAndItsStoreFailsUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
         PartitionReader reader = standalone(transport, ON_READ, 1L);
         try {
@@ -137,8 +140,8 @@ class PartitionReaderLastStoredOffsetTest {
                     .hasCauseInstanceOf(IggyServerException.class);
 
             assertThat(transport.sent).containsExactly(new Store(1, 2));
-            assertThat(transport.lookups).containsExactly(1L);
-            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+            assertThat(transport.lookups).isEmpty();
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
         } finally {
             reader.closeAsync().exceptionally(error -> null).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
@@ -164,11 +167,11 @@ class PartitionReaderLastStoredOffsetTest {
     }
 
     /**
-     * A seek to the next offset waited for the read that the close cancelled and wrote nothing, so the close looks up
-     * what that read stored.
+     * A seek to the next offset waited for the read that the close cancelled and wrote nothing. The close sends no
+     * lookup for what that read stored, so the value stays at the end of the batch handed over.
      */
     @Test
-    void shouldReportTheStoreOfACancelledReadThatASeekWithoutAWriteWaitedForUnderOnRead() throws Exception {
+    void shouldKeepTheHandedOverEndAfterACancelledReadThatASeekWithoutAWriteWaitedForUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
         PartitionReader reader = standalone(transport, ON_READ, 1L);
         try {
@@ -178,16 +181,19 @@ class PartitionReaderLastStoredOffsetTest {
 
             sought.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             assertThat(transport.sent).isEmpty();
-            assertThat(transport.lookups).containsExactly(1L);
-            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+            assertThat(transport.lookups).isEmpty();
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
     }
 
-    /** The store of the close back to 3 has an unknown outcome, and the server took it, so the read end 5 is gone. */
+    /**
+     * The store of the close back to 3 has an unknown outcome, and the server took it. The reader cannot tell, so the
+     * value stays at the read end 5.
+     */
     @Test
-    void shouldReportWhatTheServerHoldsAfterACloseStoreWithAnUnknownOutcomeUnderOnRead() throws Exception {
+    void shouldKeepTheReadEndAfterACloseStoreWithAnUnknownOutcomeUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false).groupedBy(partitions -> List.of(List.of(1L), List.of(2L)));
         transport.starts.put(2L, 4L);
         PartitionReader reader = standalone(transport, ON_READ, 1L, 2L);
@@ -207,8 +213,8 @@ class PartitionReaderLastStoredOffsetTest {
                     .hasCauseInstanceOf(IggyOperationException.class);
 
             assertThat(transport.offsets).containsEntry(2L, 3L);
-            assertThat(transport.lookups).containsExactly(2L);
-            assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(3));
+            assertThat(transport.lookups).isEmpty();
+            assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(5));
         } finally {
             reader.closeAsync().exceptionally(error -> null).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }

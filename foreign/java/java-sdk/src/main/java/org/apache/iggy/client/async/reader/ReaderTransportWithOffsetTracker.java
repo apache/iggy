@@ -21,8 +21,6 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
-import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
@@ -32,38 +30,26 @@ import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
 
 import java.math.BigInteger;
-import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
-
-import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
-import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
 
 /**
  * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
  * succeeds, before the future of the request completes. A committing read hands over the future of the transport
  * itself, so the reader records its end with {@link #trackRead} before it takes in the reply. Any thread reads the
  * offsets, so each is set before the future that reveals it completes. A cancelled or lost committing read and a write
- * with an unknown outcome leave the offset of their partitions unknown until a lookup.
+ * with an unknown outcome record nothing, as in the Rust SDK: the offset of their partitions stays as it was until a
+ * later write or read that succeeds. A lookup of the stored offset records nothing either.
  */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
     private final CommitPolicy commitPolicy;
     // Written under the lock of the tracker, read without it.
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
-    // Guarded by this. What a lookup found since the last record of the partition. The recorded offset can be of an
-    // earlier assignment or older than a store of another writer, so a read from an explicit offset starts from this.
-    private final Map<Long, Optional<BigInteger>> lookedUp = new HashMap<>();
-    // Guarded by this.
-    private final Map<Long, Unknown> unknown = new HashMap<>();
 
     ReaderTransportWithOffsetTracker(ReaderTransport transport, CommitPolicy commitPolicy) {
         this.transport = transport;
@@ -103,50 +89,16 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
      * offset back for a read, so a read from an explicit offset keeps a higher known offset. The reader takes in the
      * reply only through the returned future, so {@link #getStoredOffset} covers each batch it hands over and a later
      * seek records over it. A cancel of the returned future does not reach {@code sent}, so the reader cancels
-     * {@code sent} itself, and the transport sees the cancel. The server can store until it answers that cancel, and a
-     * lost read can have stored, so their partitions stay unknown until a lookup or a read from the next offset.
+     * {@code sent} itself, and the transport sees the cancel. A cancelled or lost read records nothing, also when the
+     * server stored before it answered the cancel.
      */
     CompletableFuture<List<FetchedMessages>> trackRead(
             Map<Long, PollingStrategy> targets, CompletableFuture<List<FetchedMessages>> sent) {
         return sent.whenComplete((sections, error) -> {
             if (error == null) {
                 recordRead(targets, sections);
-            } else if (sent.isCancelled() || lostRead(error)) {
-                markUnknown(targets.keySet());
             }
         });
-    }
-
-    /**
-     * Looks up the stored offset of each of {@code partitionIds} that a read or write left unknown, once the close ended
-     * its writes, and records what this reader stored there. A partition left out, as one that left the assignment, is
-     * not looked up, since another member stores it. Nothing is looked up unless {@code within} holds, and the lookups
-     * end at {@code deadlineNanos} of {@link System#nanoTime()}: an answer after that records nothing. A failed lookup
-     * records nothing, and the returned future never fails.
-     */
-    CompletableFuture<Void> recordUnknownOutcomes(
-            Collection<Long> partitionIds, BooleanSupplier within, long deadlineNanos) {
-        List<Long> pending;
-        synchronized (this) {
-            pending = partitionIds.stream().filter(unknown::containsKey).toList();
-        }
-        long timeoutNanos = deadlineNanos - System.nanoTime();
-        if (pending.isEmpty() || !within.getAsBoolean() || timeoutNanos <= 0) {
-            return CompletableFuture.completedFuture(null);
-        }
-        AtomicBoolean open = new AtomicBoolean(true);
-        return CompletableFuture.allOf(pending.stream()
-                        .map(id -> CompletableFuture.completedFuture(id)
-                                .thenCompose(transport::storedOffset)
-                                .thenAccept(stored -> learnWhile(open, id, stored))
-                                .exceptionally(error -> null))
-                        .toArray(CompletableFuture[]::new))
-                .completeOnTimeout(null, timeoutNanos, TimeUnit.NANOSECONDS)
-                .whenComplete((ignored, error) -> {
-                    synchronized (this) {
-                        open.set(false);
-                    }
-                });
     }
 
     @Override
@@ -196,16 +148,9 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return transport.metadataWatermark();
     }
 
-    /**
-     * Looks the stored offset up. A later read from an explicit offset starts from what it found. For a partition that
-     * a read or write left unknown, it also records what this reader stored there.
-     */
     @Override
     public CompletableFuture<Optional<ConsumerOffsetInfo>> storedOffset(long partition) {
-        return transport.storedOffset(partition).thenApply(stored -> {
-            learn(partition, stored);
-            return stored;
-        });
+        return transport.storedOffset(partition);
     }
 
     @Override
@@ -243,17 +188,12 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return transport.directory();
     }
 
-    private static boolean lostRead(Throwable error) {
-        return unwrap(error) instanceof IggyOperationException operation
-                && operation.getErrorCode() == IggyErrorCode.FETCH_PROGRESS_UNCERTAIN;
-    }
-
     private synchronized void recordRead(Map<Long, PollingStrategy> targets, List<FetchedMessages> sections) {
         for (FetchedMessages section : sections) {
             long partition = section.partitionId();
-            if (section.recoveryOperationId().isPresent()) {
-                unknown.putIfAbsent(partition, Unknown.READ);
-            } else if (section.status() == FetchedMessages.STATUS_OK && section.count() > 0) {
+            if (section.recoveryOperationId().isEmpty()
+                    && section.status() == FetchedMessages.STATUS_OK
+                    && section.count() > 0) {
                 BigInteger end = section.nextOffset().subtract(BigInteger.ONE);
                 PollingStrategy target = targets.get(partition);
                 if (target != null && target.kind() == PollingKind.Next) {
@@ -265,60 +205,19 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         }
     }
 
-    private synchronized void markUnknown(Collection<Long> partitions) {
-        partitions.forEach(partition -> unknown.putIfAbsent(partition, Unknown.READ));
-    }
-
     private synchronized void recordWrite(long partition, Optional<BigInteger> offset, Throwable error) {
         if (error == null) {
             record(partition, offset);
-        } else if (unknownOutcome(error)) {
-            unknown.put(partition, Unknown.WRITE);
         }
-    }
-
-    private synchronized void learnWhile(AtomicBoolean open, long partition, Optional<ConsumerOffsetInfo> stored) {
-        if (open.get()) {
-            learn(partition, stored);
-        }
-    }
-
-    /**
-     * After a write with an unknown outcome, the offset found is what the server holds, also if the write moved it
-     * back. After a cancelled or lost read only a higher offset counts: that read never moved the offset back, so a
-     * lower or missing one comes from another writer.
-     */
-    private synchronized void learn(long partition, Optional<ConsumerOffsetInfo> stored) {
-        Optional<BigInteger> offset = stored.map(ConsumerOffsetInfo::storedOffset);
-        Unknown cause = unknown.remove(partition);
-        if (cause == Unknown.WRITE) {
-            record(partition, offset);
-        } else if (cause == Unknown.READ) {
-            offset.ifPresent(value -> recordAtLeast(partition, value));
-        }
-        lookedUp.put(partition, offset);
     }
 
     // Guarded by this.
     private void record(long partition, Optional<BigInteger> offset) {
         offset.ifPresentOrElse(value -> storedOffsets.put(partition, value), () -> storedOffsets.remove(partition));
-        lookedUp.remove(partition);
-        unknown.remove(partition);
     }
 
     // Guarded by this. A committing read stores at least up to its end, and it never moves the stored offset back.
     private void recordAtLeast(long partition, BigInteger end) {
-        Optional<BigInteger> found = lookedUp.remove(partition);
-        Optional<BigInteger> known = found != null ? found : Optional.ofNullable(storedOffsets.get(partition));
-        storedOffsets.put(
-                partition, known.filter(offset -> offset.compareTo(end) > 0).orElse(end));
-    }
-
-    /** Why the stored offset of a partition stays unknown until a lookup. */
-    private enum Unknown {
-        // A cancelled or lost committing read, which can have stored, but never moved the offset back.
-        READ,
-        // A store or delete with an unknown outcome, which can have moved the offset either way.
-        WRITE
+        storedOffsets.merge(partition, end, BigInteger::max);
     }
 }

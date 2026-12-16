@@ -598,7 +598,7 @@ The partition keeps its position and what the close needs, and asks for its assi
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
 
 `lastStoredOffset(partitionId)` is the offset the reader last stored for a partition, by a commit, an automatic store, a seek or the close, and under `OnRead` the end of each batch handed over. It is empty before the first, and a delete of the stored offset empties it.
-A read that the close cancels or whose reply was lost, and a write with an unknown outcome, count once a later read or lookup shows them. The close looks them up within its budget, unless the partition left the assignment. A store by another member or session does not change it. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
+A read that the close cancels or whose reply was lost, and a write with an unknown outcome, leave it unchanged until a later store or read of the reader succeeds, as in the Rust SDK. The close sends no lookup for them. A store by another member or session does not change it. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
 
 The blocking client builds a blocking reader with `org.apache.iggy.client.blocking.reader.PartitionReader.build(client.reader(...))`, whose `next(Duration)` returns empty at its timeout and keeps the batch for the next call.
 
