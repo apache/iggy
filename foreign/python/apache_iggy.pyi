@@ -3164,45 +3164,28 @@ class IggyClient:
         self, name: builtins.str, expiry: IggyExpiry
     ) -> collections.abc.Awaitable[str]:
         r"""
-        Creates a personal access token for the authenticated user.
+        Create a personal access token for the signed-in user.
 
         The token is returned once, so store it when the call completes.
-        `IggyExpiry.ServerDefault()` and `IggyExpiry.NeverExpire()` create a
-        token that never expires.
+
+        Args:
+            name: Token name as `str`.
+            expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
 
         Returns:
             An awaitable that resolves to the raw token as `str`.
 
         Raises:
-            `ValueError`: If the expiry is invalid.
-            `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket.
-                The client may replay the same request on its own before it raises, so
-                the final answer can be code 51 from that replay even though the first
-                attempt was never answered.
-                The token may exist, and its value is lost. Until the operation is
-                resolved or abandoned, every later metadata call on this client raises
-                `lane_blocked` with the earlier operation's ID, including
-                `delete_personal_access_token`. Deleting over HTTP or from another
-                client does not clear it. To recover, call
-                `await client.resolve_operation(operation_id)`. A successful resolve
-                returns `None` and no token value, so resolve cannot recover the value.
-                After `None`, the name is taken. Code 51 from resolve means the same.
-                Delete that token only if nothing relies on an earlier token of the same
-                name, then create it again. To stop waiting, call
-                `await client.abandon_operation(operation_id)` first. This accepts the
-                unknown outcome. A token may remain. On TCP, QUIC, and WebSocket, code
-                51 from a plain create means the name already exists, not a blocked
-                lane. HTTP never raises this error.
-                A `lane_blocked` error on create means this create was never sent, so
-                retry it once the earlier operation settles. An uncertain outcome is
-                different, because the create may have run, so check the token list before retrying.
-            `RuntimeError`: If the client rejects the name, or the server refuses the request.
-                On TCP, QUIC, and WebSocket, an empty name or a name over 255 bytes
-                raises code 4 before anything is sent. On TCP, QUIC, and WebSocket,
-                a name from 1 to 255 bytes is accepted. On HTTP, a name outside 3 to
-                30 bytes is refused with code 300. On HTTP, a lost reply can also
-                return code 57 while the server has already created the token. Check
-                `get_personal_access_tokens()` for the name before calling create again.
+            `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+                create on its own, so the final answer can be code 51. The token may exist with its value lost.
+                Later create and delete calls raise `lane_blocked` until the operation is resolved or abandoned.
+                Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+                A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+                operation settles. HTTP never raises this error.
+            `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+                empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+                Code 51 means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+                created, so check `get_personal_access_tokens()` for the name before calling create again.
         """
     def get_user(
         self, user_id: builtins.str | builtins.int
