@@ -961,14 +961,14 @@ deferred_poll_max_pending = 1024
 deferred_poll_max_pending_per_session = 64
 # A deferred disk read reserves three times the max_bytes of its poll, and at
 # least three times 1 MiB, because one disk read can take a 1 MiB chunk
-# whatever its max_bytes. A poll that one message completes counts the bytes
-# that its count selects at the partition's mean message size instead of
-# max_bytes, when they are less, and reads again with the bytes of max_bytes
-# when its first batch is wider than that covers. It reserves no more than the
-# first value. The deferred reads of one shard reserve no more than the second
-# value together (at most 1 GiB). A read that finds no room waits for one,
-# behind the reads that found no room before it, and
-# deferred_poll_read_waits_total counts it.
+# whatever its max_bytes. A poll that one message completes and that does not
+# start at a timestamp counts the bytes that its count selects at the
+# partition's mean message size instead of max_bytes, when they are less, and
+# reads again with the bytes of max_bytes when its first batch is wider than
+# that covers. It reserves no more than the first value. The deferred reads of
+# one shard reserve no more than the second value together (at most 1 GiB). A
+# read that finds no room waits for one, behind the reads that found no room
+# before it, and deferred_poll_read_waits_total counts it.
 # Reads of an object store hold their reservation for its answer, so raise the
 # second value when that counter grows while consumers fall behind. A reply
 # carries no more than the first value, unless its first message alone is wider.
