@@ -74,6 +74,24 @@ public sealed class TransientHttpRetryHandlerTests
         Assert.Equal([SendBody], server.Bodies);
     }
 
+    [Fact]
+    public async Task given_a_pause_that_outlasts_the_budget_when_refused_should_return_the_refusal_at_once()
+    {
+        var server = new RecordingHandler(
+            (HttpStatusCode.InsufficientStorage, FreeSpaceReserveReached),
+            (HttpStatusCode.Created, null))
+        { RetryAfter = TimeSpan.FromSeconds(31) };
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+
+        using var response = await client.SendAsync(Send(), TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InsufficientStorage, response.StatusCode);
+        Assert.Equal(FreeSpaceReserveReached,
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal([SendBody], server.Bodies);
+    }
+
     private static HttpRequestMessage Send()
     {
         return new HttpRequestMessage(HttpMethod.Post, SendUri)
@@ -87,6 +105,8 @@ public sealed class TransientHttpRetryHandlerTests
     {
         internal List<string> Bodies { get; } = [];
 
+        internal TimeSpan RetryAfter { get; init; } = TimeSpan.Zero;
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Bodies.Add(await request.Content!.ReadAsStringAsync(ct));
@@ -95,7 +115,7 @@ public sealed class TransientHttpRetryHandlerTests
             if (body is not null)
             {
                 response.Content = new StringContent(body, Encoding.UTF8, "application/json");
-                response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
+                response.Headers.RetryAfter = new RetryConditionHeaderValue(RetryAfter);
             }
 
             return response;
