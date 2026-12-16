@@ -558,6 +558,50 @@ async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_sho
     assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 4);
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_count_lookup_in_flight_when_a_route_tells_the_count_should_target_without_it() {
+    let (cluster, plain) = connected_producer().await;
+    cluster
+        .route
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .partitions_count = 2;
+    cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Silence]);
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
+    let producer = background_producer(plain.core.client.clone());
+    let target = || {
+        producer.core.target_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(Partitioning::balanced())),
+        )
+    };
+    let mut unanswered = Box::pin(target());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut unanswered)
+            .await
+            .is_err(),
+        "no route tells the count yet"
+    );
+    write(&producer, b"caches the route").await.unwrap();
+
+    let routed = tokio::time::timeout(Duration::from_secs(1), target())
+        .await
+        .expect("the cached count needs no lookup");
+
+    assert_eq!(
+        routed.unwrap(),
+        SendTarget::Picked {
+            partition_id: 0,
+            partitions_count: 2
+        }
+    );
+    drop(unanswered);
+}
+
 /// More refusals than one operation deadline retries.
 const REFUSALS: usize = 120;
 
