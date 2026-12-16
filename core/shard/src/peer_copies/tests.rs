@@ -47,7 +47,7 @@ use iggy_object_store::{
 use message_bus::IggyMessageBus;
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
-use super::pass::ProbeAnswer;
+use super::pass::{FromPeer, ProbeAnswer};
 use super::*;
 use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS, TierService, TierServiceConfig};
 
@@ -2274,10 +2274,10 @@ fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the
 fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
     let probe = CopyProbe::default();
 
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("the first copy probes");
     };
-    let mut waiting = Box::pin(probe.ask(HOUR));
+    let mut waiting = Box::pin(probe.ask(HOUR, FromPeer::Both));
     assert!(
         waiting.as_mut().now_or_never().is_none(),
         "waits for the probe"
@@ -2292,10 +2292,10 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
     );
     drop(waiting);
 
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("nobody probes now");
     };
-    let mut waiting = Box::pin(probe.ask(HOUR));
+    let mut waiting = Box::pin(probe.ask(HOUR, FromPeer::Both));
     assert!(waiting.as_mut().now_or_never().is_none());
     assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
     drop(claim);
@@ -2311,12 +2311,12 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
 #[test]
 fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_only_the_next() {
     let probe = CopyProbe::default();
-    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("the first copy probes");
     };
-    let mut cancelled = Box::pin(probe.ask(HOUR));
-    let mut next = Box::pin(probe.ask(HOUR));
-    let mut last = Box::pin(probe.ask(HOUR));
+    let mut cancelled = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut next = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut last = Box::pin(probe.ask(HOUR, FromPeer::Both));
     for waiting in [&mut cancelled, &mut next] {
         assert!(waiting.as_mut().now_or_never().is_none());
     }
@@ -2342,7 +2342,10 @@ fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_on
     let Some(ProbeAnswer::Copy(Some(claim))) = last.as_mut().now_or_never() else {
         panic!("the probe goes on down the queue");
     };
-    let mut waiting = [Box::pin(probe.ask(HOUR)), Box::pin(probe.ask(HOUR))];
+    let mut waiting = [
+        Box::pin(probe.ask(HOUR, FromPeer::Both)),
+        Box::pin(probe.ask(HOUR, FromPeer::Both)),
+    ];
     for waiting in &mut waiting {
         assert!(waiting.as_mut().now_or_never().is_none());
     }

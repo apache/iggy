@@ -600,3 +600,107 @@ fn given_an_index_that_the_peer_cannot_give_when_passing_again_should_join_no_lo
     assert_eq!(copied.composed_segments, 1);
     assert_eq!(own.manifest(), Some(wanted));
 }
+
+/// Three merges of two segments each, whose copies a first pass made, the
+/// peer's store and the peer manifest that lists the merged segments.
+fn three_merges() -> (Rc<MemoryStore>, Bucket, CopyPassOutcome, PartitionManifest) {
+    let segments = [(0, 9), (10, 19), (20, 29), (30, 39), (40, 49), (50, 59)];
+    let peer = peer_with(&segments);
+    let merged = segments
+        .chunks(2)
+        .map(|sources| {
+            let (source_store, merged) = peer_with_merge(&[], sources);
+            for object in SegmentObject::ALL {
+                let key = key(&peer_root(), merged.start_offset, merged.end_offset, object);
+                let bytes = block_on(ObjectStore::get_range(&*source_store, &key, 0..u64::MAX))
+                    .unwrap()
+                    .bytes;
+                block_on(peer.put(&key, PutBody::from_bytes(bytes), &PutOptions::default()))
+                    .unwrap();
+            }
+            merged
+        })
+        .collect();
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &segments);
+    (peer, own, first, listing(merged))
+}
+
+/// A restarted node knows nothing of the store, and no `.log` is copied to
+/// show it.
+#[test]
+fn given_merged_segments_alone_when_one_index_was_copied_in_the_store_should_copy_the_others_at_once()
+ {
+    let (peer, own, first, wanted) = three_merges();
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    own.copy_yields.set(true);
+    let probe = Rc::default();
+
+    let outcome = Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::after(&first, wanted, 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        (outcome.composed_segments, outcome.server_side_objects),
+        (3, 3)
+    );
+    assert_eq!(own.most_copies_in_flight.get(), 2, "one probes alone");
+    assert!(
+        matches!(
+            block_on(probe.ask(10 * HOUR + 2, FromPeer::Both)),
+            ProbeAnswer::Copy(Some(_))
+        ),
+        "the first .log still shows whether the store reports a CRC32C"
+    );
+}
+
+#[test]
+fn given_a_store_that_refuses_copies_when_merged_segments_copy_their_indexes_should_ask_it_once() {
+    let (peer, own, first, wanted) = three_merges();
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    own.copy_yields.set(true);
+    own.copy_error.set(Some(|| {
+        ObjectStoreError::Auth("403 AccessDenied".to_owned())
+    }));
+
+    let outcome = Pass {
+        server_side: try_server_side(),
+        ..Pass::after(&first, wanted, 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.copies.borrow().len(), 1);
+    assert_eq!(outcome.composed_segments, 3);
+    assert_eq!(
+        outcome.streamed,
+        BTreeMap::from([(CopyFallback::Denied, 3)])
+    );
+}
+
+/// The `.log` of (0, 9) probes the store, and waits for its slot for good.
+#[test]
+fn given_a_log_that_still_probes_when_its_index_was_copied_should_not_hold_the_index_of_a_merged_segment()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (20, 29)], &[(10, 19), (20, 29)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(10, 19), (20, 29)]);
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    own.copy_yields.set(true);
+    *own.queued.borrow_mut() = Some(key(&copy_root(), 0, 9, SegmentObject::Log));
+    let pass = Pass {
+        server_side: try_server_side(),
+        ..Pass::after(&first, listing(vec![segment(0, 9), merged]), 10 * HOUR + 1)
+    }
+    .copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local());
+
+    assert!(outcome.is_none(), "the .log waits");
+    assert_eq!(own.manifest(), Some(listing(vec![merged])));
+}

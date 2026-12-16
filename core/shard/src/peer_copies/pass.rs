@@ -373,9 +373,14 @@ impl std::fmt::Debug for ServerSide {
 /// per partition. A refusal holds for every pass at once, until its time
 /// runs out. A probe that ends without an answer wakes only the next copy,
 /// which probes in its place.
+///
+/// Only the CRC32C of a `.log` settles the probe. An `.index` that is
+/// copied alone needs none, so it waits only until one object was copied.
 #[derive(Debug, Default)]
 pub struct CopyProbe {
     state: Cell<ProbeState>,
+    /// The store copied an object since it last refused one.
+    copied_one: Cell<bool>,
     waiting: RefCell<VecDeque<oneshot::Sender<()>>>,
 }
 
@@ -434,14 +439,18 @@ impl CopyProbe {
             until: now.saturating_add(micros(retry)),
             fallback,
         });
+        self.copied_one.set(false);
         self.wake_all();
         new
     }
 
-    /// Wait until the store is known to copy, to refuse, or until no other
-    /// copy probes it.
-    pub(super) async fn ask(&self, now: u64) -> ProbeAnswer<'_> {
+    /// Wait until the store is known to copy `objects`, to refuse, or until
+    /// no other copy probes it.
+    pub(super) async fn ask(&self, now: u64, objects: FromPeer) -> ProbeAnswer<'_> {
         loop {
+            if objects == FromPeer::Index && self.copied_one.get() {
+                return ProbeAnswer::Copy(None);
+            }
             match self.state.get() {
                 ProbeState::Copies => return ProbeAnswer::Copy(None),
                 ProbeState::Refused { until, fallback } if now < until => {
@@ -467,6 +476,14 @@ impl CopyProbe {
             self.state.set(ProbeState::Copies);
         }
         self.wake_all();
+    }
+
+    /// Record that the store copied an object that needs no CRC32C.
+    fn copied_unchecked(&self) {
+        let refused = matches!(self.state.get(), ProbeState::Refused { .. });
+        if !refused && !self.copied_one.replace(true) {
+            self.wake_all();
+        }
     }
 
     fn wake_all(&self) {
@@ -1476,20 +1493,21 @@ impl CopyPass {
             };
             // A copy that fails may have stored its object.
             copied.sent = true;
-            self.copy_object(reach, &copied_key, &mut claim, copied)
+            self.copy_object(reach, objects, &copied_key, &mut claim, copied)
                 .await?;
             copied.bytes += size;
         }
         Ok(())
     }
 
-    /// Copy one object, inside the store while it takes such copies, and
-    /// streamed through this node otherwise. `claim` holds the right to
+    /// Copy one object of `objects`, inside the store while it takes such
+    /// copies, and streamed through this node otherwise. `claim` holds the right to
     /// probe that an earlier object of the segment took, and keeps it until
     /// a copy with a CRC32C settles the probe.
     async fn copy_object<'s>(
         &'s self,
         reach: Reach<'_>,
+        objects: FromPeer,
         object: &CopiedKey<'_>,
         claim: &mut Option<ProbeClaim<'s>>,
         copied: &mut CopiedSegment,
@@ -1507,7 +1525,7 @@ impl CopyPass {
                 let answer = if claim.is_some() {
                     ProbeAnswer::Copy(None)
                 } else {
-                    halt.or_wait(side.probe.ask(self.now).map(Ok))
+                    halt.or_wait(side.probe.ask(self.now, objects).map(Ok))
                         .await
                         .map_err(failed)?
                 };
@@ -1522,6 +1540,8 @@ impl CopyPass {
                                 if object.crc32c.is_some() {
                                     side.probe.copies();
                                     *claim = None;
+                                } else {
+                                    side.probe.copied_unchecked();
                                 }
                                 copied.server_side_objects += 1;
                                 copied.server_side_bytes += object.size;
@@ -1935,7 +1955,7 @@ struct CopiedSegment {
 /// The objects of one segment that a pass copies from the peer, the
 /// `.index` first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FromPeer {
+pub(super) enum FromPeer {
     Both,
     Index,
     Log,
