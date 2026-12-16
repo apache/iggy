@@ -142,11 +142,13 @@ impl S3Store {
         from: &str,
         to: &str,
     ) -> ObjectStoreError {
-        match (status.as_u16(), error.code.as_str()) {
-            (501, _) | (_, "NotImplemented") => ObjectStoreError::Unsupported(format!(
+        if super::not_implemented(status, error) {
+            return ObjectStoreError::Unsupported(format!(
                 "server-side copies: {}",
                 super::detail(status, error)
-            )),
+            ));
+        }
+        match (status.as_u16(), error.code.as_str()) {
             (404, "NoSuchBucket") => {
                 ObjectStoreError::BucketNotFound(format!("{source_bucket} or {}", self.bucket))
             }

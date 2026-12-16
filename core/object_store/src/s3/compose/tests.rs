@@ -105,6 +105,10 @@ fn composes(request: &Recorded) -> Answer {
     (204, Vec::new(), Vec::new())
 }
 
+fn completes(request: &Recorded) -> bool {
+    request.method == "POST" && request.target.contains("uploadId=")
+}
+
 fn part_number(request: &Recorded) -> u32 {
     request
         .target
@@ -277,6 +281,36 @@ fn given_an_upload_that_is_gone_when_copying_a_part_should_be_transient() {
             matches!(error, ObjectStoreError::Unavailable(_)),
             "{error:?}"
         );
+    }
+}
+
+#[test]
+fn given_a_completion_that_the_store_does_not_implement_when_composing_should_be_unsupported() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |request| {
+            if completes(request) {
+                return (501, Vec::new(), Vec::new());
+            }
+            composes(request)
+        },
+        |request| {
+            if completes(request) {
+                return error_answer(200, "NotImplemented");
+            }
+            composes(request)
+        },
+    ];
+    for answer in answers {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let error = run(join(&store, &sources(&[5 * MIB, MIB]))).unwrap_err();
+
+        assert!(
+            matches!(error, ObjectStoreError::Unsupported(_)),
+            "{error:?}"
+        );
+        assert_eq!(fake.requests().len(), 4, "every part was copied");
     }
 }
 
