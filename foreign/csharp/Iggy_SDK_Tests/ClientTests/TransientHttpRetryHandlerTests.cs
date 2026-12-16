@@ -92,6 +92,24 @@ public sealed class TransientHttpRetryHandlerTests
         Assert.Equal([SendBody], server.Bodies);
     }
 
+    [Fact]
+    public async Task given_a_shared_deadline_when_the_pause_outlasts_it_should_return_the_refusal_at_once()
+    {
+        var server = new RecordingHandler(
+            (HttpStatusCode.InsufficientStorage, FreeSpaceReserveReached),
+            (HttpStatusCode.Created, null))
+        { RetryAfter = TimeSpan.FromSeconds(10) };
+        using var client = new HttpMessageInvoker(new TransientHttpRetryHandler(server));
+        var send = Send();
+        send.Options.Set(TransientHttpRetryHandler.Deadline, Environment.TickCount64 + 1000);
+
+        using var response = await client.SendAsync(send, TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.InsufficientStorage, response.StatusCode);
+        Assert.Equal([SendBody], server.Bodies);
+    }
+
     private static HttpRequestMessage Send()
     {
         return new HttpRequestMessage(HttpMethod.Post, SendUri)
