@@ -118,6 +118,39 @@ fn given_another_shard_with_votes_pending_when_the_heartbeat_wait_ends_should_bo
     assert_ne!(captures.len(), 0);
 }
 
+#[compio::test]
+async fn given_a_peer_declining_primaries_when_it_goes_offline_should_restart_the_failover_wait() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let lost = now + FAILOVER_WAIT_MAX;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for peer in &mut state.peers {
+            peer.heard = true;
+            peer.live_at = Some(now);
+        }
+        state.peers[usize::from(SOURCE)].ready_at = Some(now);
+    }
+    shard.bus.now.set(Some(now));
+    shard.tick_primary_rebalance().await;
+    for _ in 0..consensus.heartbeat_schedule().idle_timeout_ticks {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        assert!(!state.eligible[usize::from(TARGET)]);
+        let source = &mut state.peers[usize::from(SOURCE)];
+        source.live_at = Some(lost);
+        source.ready_at = Some(lost);
+    }
+    shard.bus.now.set(Some(lost));
+    shard.tick_primary_rebalance().await;
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert!(shard.failover_pending(&state, consensus, lost + STABLE_INTERVAL));
+}
+
 #[test]
 fn given_a_longer_busy_timeout_when_a_peer_is_lost_should_wait_for_the_backup_deadline() {
     let (shard, _inbox) = coordinator_with_primaries_on_source(12);

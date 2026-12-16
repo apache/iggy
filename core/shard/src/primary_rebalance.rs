@@ -1321,7 +1321,8 @@ where
         } else {
             u32::MAX
         };
-        if changed {
+        // A voter can decline new primaries long before it stops answering.
+        if changed || (state.readiness_known && state.live_nodes & !live_nodes != 0) {
             state.stable_since = now;
             state.stable_tick = self.ticks();
             state.keep_granted_moves();
