@@ -489,12 +489,8 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
             .send()
             .await
             .expect("the target answers");
-        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(
-            response,
-            &Method::GET,
-            RelayKind::Partition(PartitionEffect::Read),
-        )
-        .await
+        let AttemptOutcome::Relay(answer) =
+            classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
         else {
             panic!("a 403 is never retried")
         };
@@ -517,6 +513,42 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
             (StatusCode::FORBIDDEN, None),
         ]
     );
+    server.join().expect("HTTP server finished");
+}
+
+/// The primary already acknowledged a successful partition reply, and a
+/// committing poll may already have stored its offset, so its size is not
+/// refused: a reply that declares more than the body bound still streams,
+/// whatever the method. A metadata reply of that size is still refused.
+#[compio::test]
+async fn given_a_successful_partition_reply_above_the_body_bound_when_classifying_should_stream_it()
+{
+    install_default_crypto_provider();
+    let forward =
+        build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
+    let oversized = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![oversized.clone(), oversized]);
+    let mut statuses = Vec::new();
+    for kind in [
+        RelayKind::Partition(PartitionEffect::Write),
+        RelayKind::Metadata,
+    ] {
+        let response = forward
+            .client
+            .post(format!("http://{address}/messages/deferred"))
+            .expect("poll request")
+            .send()
+            .await
+            .expect("the target answers");
+        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(response, kind).await else {
+            panic!("a 200 is never retried")
+        };
+        statuses.push(answer.status());
+    }
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_GATEWAY]);
     server.join().expect("HTTP server finished");
 }
 
@@ -1073,7 +1105,7 @@ async fn forwarded_poll_streams_large_body_and_retains_admission() {
         Ok::<_, cyper::Error>(chunk.clone())
     }));
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(stream)),
+        Response::new(stream_partition_body(stream)),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1094,7 +1126,7 @@ async fn dropping_forwarded_poll_body_releases_admission() {
     let in_flight = Rc::new(Cell::new(0));
     let guard = ForwardGuard::admit(&in_flight).expect("forward admitted");
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(futures::stream::pending())),
+        Response::new(stream_partition_body(futures::stream::pending())),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1115,8 +1147,11 @@ async fn a_progressing_forwarded_poll_outlives_the_idle_timeout() {
         compio::time::sleep(CHUNK_DELAY).await;
         Ok::<_, cyper::Error>(Bytes::from_static(b"chunk"))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, IDLE_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        IDLE_TIMEOUT,
+    );
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("progressing body must not expire");
@@ -1134,8 +1169,11 @@ async fn an_unread_forwarded_poll_expires_and_releases_upstream() {
     let stream = futures::stream::unfold(held, |held| async move {
         Some((Ok::<_, cyper::Error>(Bytes::from_static(b"chunk")), held))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, BODY_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        BODY_TIMEOUT,
+    );
     compio::time::sleep(BODY_TIMEOUT * 3).await;
     assert_eq!(in_flight.get(), 0, "unread bodies must release admission");
     assert_eq!(Rc::strong_count(&upstream), 1, "upstream must be dropped");
@@ -1170,12 +1208,8 @@ async fn forwarded_poll_accepts_large_http_content_length() {
         .await
         .expect("poll response");
     assert_eq!(response.content_length(), Some(65 * 1024 * 1024));
-    let AttemptOutcome::Relay(response) = classify_forwarded_reply(
-        response,
-        &Method::GET,
-        RelayKind::Partition(PartitionEffect::Read),
-    )
-    .await
+    let AttemptOutcome::Relay(response) =
+        classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
     else {
         panic!("successful poll must not be retried")
     };
