@@ -573,6 +573,7 @@ impl PlacedReadPlan {
                 )
                 .await?;
             let mut unproven = wanted.first_entry(&index, segment.size);
+            drop(index);
             let mut position = unproven.map_or(0, |entry| entry.position);
             let mut len = LONG_TERM_READ_BYTES;
             while position < segment.size && !wanted.is_full() {
@@ -667,14 +668,12 @@ impl PlacedReadPlan {
                             return Ok(false);
                         }
                         let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
-                        let prepare = whole_prepare(&batch.header, batch.blob())?;
-                        wanted.take(
-                            LogBatch::Whole {
+                        if wanted.admit(&batch.header, bytes.len()) {
+                            taken.push(LogBatch::Whole {
                                 header: batch.header,
-                                prepare,
-                            },
-                            taken,
-                        );
+                                prepare: whole_prepare(&batch.header, batch.blob())?,
+                            });
+                        }
                         Ok(!wanted.is_full())
                     })
                     .await?;
