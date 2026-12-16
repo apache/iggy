@@ -110,7 +110,7 @@ impl Reply {
     }
 
     /// A server that never answers the request it read.
-    pub(super) fn stall() -> Self {
+    pub fn stall() -> Self {
         Self {
             stall: true,
             ..Self::hang_up()

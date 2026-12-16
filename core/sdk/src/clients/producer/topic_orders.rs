@@ -80,19 +80,27 @@ impl ProducerCore {
             let mut identities = Identities::new();
             let mut retry = 0_u32;
             loop {
-                let failure = self.identify(ask, &mut identities).await.err();
-                if let Some(error) = &failure
-                    && (*error == IggyError::Unauthenticated
-                        || timeout_at(deadline, sleep(write_retry_pause(retry)))
-                            .await
-                            .is_err())
-                {
-                    return Err(error.clone());
-                }
+                // A lookup over HTTP can outlast the deadline.
+                let failure = timeout_at(deadline, self.identify(ask, &mut identities))
+                    .await
+                    .unwrap_or(Err(IggyError::TransientNotAccepted))
+                    .err();
+                let gives_up = match &failure {
+                    None => false,
+                    Some(IggyError::Unauthenticated) => true,
+                    Some(_) => timeout_at(deadline, sleep(write_retry_pause(retry)))
+                        .await
+                        .is_err(),
+                };
                 ask = match self.topic_orders.claim(&name, &identities) {
                     Claim::Order(order) => return Ok(order),
                     Claim::Ask(names) => names,
                 };
+                if let Some(error) = failure
+                    && gives_up
+                {
+                    return Err(error);
+                }
                 retry = retry.saturating_add(1);
             }
         })

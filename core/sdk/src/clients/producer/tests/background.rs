@@ -353,6 +353,29 @@ async fn given_no_answer_about_another_name_when_its_batches_are_written_should_
     assert!(started.elapsed() < 2 * OPERATION_TIMEOUT);
 }
 
+/// The clock stands still until everything waits, so it goes straight to the deadline.
+#[tokio::test(start_paused = true)]
+async fn given_an_http_server_that_stalls_when_another_name_of_a_waiting_topic_comes_should_give_up_at_the_deadline()
+ {
+    let server = ScriptedServer::start(vec![Reply::stall()]).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let named = Arc::new(Identifier::named("topic").unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+    let _waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    let started = Instant::now();
+
+    let blocked = tokio::time::timeout(
+        2 * OPERATION_TIMEOUT,
+        producer.core.topic_order(&stream, &named),
+    )
+    .await
+    .expect("the lookup ends with the deadline of the send");
+
+    assert_eq!(blocked.unwrap_err(), IggyError::TransientNotAccepted);
+    assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_once() {
     let (cluster, plain) = connected_producer().await;
