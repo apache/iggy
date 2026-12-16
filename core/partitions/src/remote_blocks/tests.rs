@@ -1411,6 +1411,49 @@ async fn given_failed_readahead_when_another_read_cached_its_block_meanwhile_sho
     );
 }
 
+/// A read that first waits for every GET of readahead can have no time left
+/// for the block that one of them failed to bring.
+#[compio::test]
+async fn given_failed_readahead_when_another_readahead_fetch_still_runs_should_fetch_the_failed_block_at_once()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let (fail, fails) = oneshot::channel();
+    let (answer, answers) = oneshot::channel();
+    let remote = remote_with(
+        &store,
+        Rc::new(FailsOneBlock {
+            object: object(LONG),
+            fails: fails.shared(),
+            answers: answers.shared(),
+        }),
+        ReadCacheSettings {
+            read_ahead_fetch_bytes: BLOCK,
+            ..settings(CACHE_BYTES, READ_AHEAD)
+        },
+    );
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    let both = 2 * BLOCK..4 * BLOCK;
+    let mut read = Box::pin(read_of(&remote, &source, both.clone()));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+
+    fail.send(()).unwrap();
+    settle().await;
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    settle().await;
+
+    assert_eq!(store.asked().last(), Some(&(2 * BLOCK, 3 * BLOCK)));
+    answer.send(()).unwrap();
+    assert_eq!(read.await, Ok(expected(both)));
+}
+
 /// A block that a read waited for is read, so its next read is a return
 /// and not the first read of readahead.
 #[compio::test]

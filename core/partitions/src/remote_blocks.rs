@@ -46,9 +46,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::Shared;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
     AHEAD_SHARE, Admission, ByteCache, Lookup, ObjectPrefix, ObjectRange, SegmentKey, SegmentObject,
 };
@@ -1114,23 +1115,31 @@ impl RemoteBlocks {
         let mut waits = self.fetch_missing(&reading, object, key_of, missing, true);
         self.read_ahead(&reading, (object, key_of), last, window, next, poll_offset);
         // Every GET runs in a task of its own, so the order of the waits
-        // holds none back, and what readahead fails to bring is asked for
-        // before the waits without a bound.
-        let mut unanswered = Vec::new();
-        for joined in waits.ahead {
-            let first_fetched = joined.fetch.first;
-            let left = joined.until.saturating_duration_since(self.runtime.now());
-            let fetched = self.runtime.timeout(left, joined.fetch.blocks()).await;
-            // Readahead fails no read, which then fetches the blocks itself.
-            let fetched = fetched.and_then(Result::ok).unwrap_or_default();
-            for (slot, index) in joined.blocks {
+        // holds none back. What one GET of readahead fails to bring is asked
+        // for while the others still run.
+        let mut ahead: FuturesUnordered<_> = waits
+            .ahead
+            .into_iter()
+            .map(|joined| async move {
+                let first_fetched = joined.fetch.first;
+                let left = joined.until.saturating_duration_since(self.runtime.now());
+                let fetched = self.runtime.timeout(left, joined.fetch.blocks()).await;
+                // Readahead fails no read, which then fetches the blocks itself.
+                let fetched = fetched.and_then(Result::ok).unwrap_or_default();
+                (joined.blocks, first_fetched, fetched)
+            })
+            .collect();
+        while let Some((joined, first_fetched, fetched)) = ahead.next().await {
+            let mut unanswered = Vec::new();
+            for (slot, index) in joined {
                 match block_of(&fetched, first_fetched, index) {
                     Some(bytes) => found[slot] = Some(bytes),
                     None => unanswered.push((slot, index)),
                 }
             }
-        }
-        if !unanswered.is_empty() {
+            if unanswered.is_empty() {
+                continue;
+            }
             if reading.left_shard() {
                 return Err(DiskFault::Retryable);
             }
