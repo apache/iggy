@@ -789,6 +789,7 @@ async fn given_a_relay_from_an_account_its_op_created_when_the_hop_target_lags_s
     reply
         .try_send(PartitionReadReply::Poll {
             context: metadata.context(READER_CREATED_AT),
+            empty_permit: None,
             fragments: Vec::new().into(),
             current_offset: 0,
             encryptor: None,

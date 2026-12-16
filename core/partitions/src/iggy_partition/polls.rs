@@ -153,6 +153,7 @@ where
                 self.encryptor.clone()
             },
             fragments: result.fragments,
+            empty_permit: result.empty_permit,
             current_offset: result.commit_offset,
             replication,
         })
@@ -343,6 +344,9 @@ where
             return Err(IggyError::TransientNotAccepted);
         }
         let order = self.next_local_request_order()?;
+        if !self.reserve_request_floor(&request) {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if self.local_request_must_queue()
             || self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true)
         {
@@ -355,11 +359,16 @@ where
                 consensus::RequestEntry::with_auto_commit(request, context),
                 order,
             )
-            .map_err(|_| IggyError::TransientNotAccepted)?;
+            .map_err(|_| {
+                self.log.journal().inner.release_drained_floor();
+                IggyError::TransientNotAccepted
+            })?;
             Ok(None)
         } else {
-            self.reserve_consumer_offset(kind, consumer_id)
-                .map_err(|error| self.consumer_offset_capacity_error(error))?;
+            if let Err(error) = self.reserve_consumer_offset(kind, consumer_id) {
+                self.log.journal().inner.release_drained_floor();
+                return Err(self.consumer_offset_capacity_error(error));
+            }
             let prepare = self.pipeline_local_request(request, None, Some(order));
             Ok(Some(PollReplication {
                 prepare,

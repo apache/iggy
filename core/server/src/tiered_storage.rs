@@ -278,14 +278,15 @@ async fn probe_conditional_writes<S: ObjectStore>(
 /// What the `[tiered_storage]` settings of `config` say a shard keeps of what
 /// it reads.
 #[must_use]
-pub fn read_cache_settings(config: &TieredStorageConfig) -> ReadCacheSettings {
-    ReadCacheSettings {
+pub fn read_cache(config: &TieredStorageConfig) -> Rc<ReadCache> {
+    let settings = ReadCacheSettings {
         cache_bytes: usize::try_from(config.read_cache_size.as_bytes_u64()).unwrap_or(usize::MAX),
         block_bytes: config.read_cache_block_size.as_bytes_u64(),
         read_ahead: config.read_ahead.as_bytes_u64(),
         read_ahead_fetches: usize::try_from(config.jobs.speculative_fetches).unwrap_or(usize::MAX),
         read_ahead_fetch_bytes: config.jobs.speculative_fetch_bytes.as_bytes_u64(),
-    }
+    };
+    ReadCache::with_demand_limit(settings, config.jobs.demand_fetch_bytes.as_bytes_u64())
 }
 
 /// Give `shard` a tier service over the configured store, and run the store
@@ -387,7 +388,11 @@ where
         config.fresh_pending_bytes.as_bytes_u64(),
         config.fresh_partition_pending_bytes.as_bytes_u64(),
     );
-    let cache = ReadCache::new(read_cache_settings(config));
+    let cache = shard
+        .plane
+        .partitions()
+        .read_cache()
+        .unwrap_or_else(|| read_cache(config));
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)

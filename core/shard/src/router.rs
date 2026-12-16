@@ -2490,6 +2490,7 @@ mod tests {
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,
             size_of_messages_required_to_save: segment_size,
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size,
             preallocate_segments: false,

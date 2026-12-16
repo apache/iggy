@@ -172,10 +172,13 @@ where
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            poll_completion_capacity,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
-        let poll_completions =
-            poll::completion::PollCompletionLane::new(poll_completion_capacity, &metrics);
         let partition_io = partition_io::PartitionIoLane::new(
             match partition_io_limits {
                 Some(limits) => limits,
@@ -541,6 +544,11 @@ where
         let (_tx, inbox) = channel(1);
         let (_reply_tx, reply_inbox) = channel(1);
         let metrics = crate::metrics::ShardMetrics::for_shard();
+        let poll_completions = poll::completion::PollCompletionLane::new(
+            POLL_COMPLETION_CAPACITY,
+            &metrics,
+            partitions.config().disk_io,
+        );
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
         // Metadata admits a stream's wrap set with the keys its partitions open.
         let metadata = metadata.with_stream_key_context(partitions.key_context());
@@ -569,10 +577,7 @@ where
             inbox,
             reply_inbox,
             deferred_polls: poll::deferred::DeferredPolls::new(metrics.deferred_polls.clone()),
-            poll_completions: poll::completion::PollCompletionLane::new(
-                POLL_COMPLETION_CAPACITY,
-                &metrics,
-            ),
+            poll_completions,
             partition_io: partition_io::PartitionIoLane::new(
                 PartitionIoLimits::new(partition_io::DEFAULT_PARTITION_IO_CAPACITY, None)
                     .expect("simulator supports the production partition I/O limits"),

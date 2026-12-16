@@ -393,7 +393,8 @@ where
         if landed.is_none() && !taken.released.is_empty() {
             // Bodies that lie back to back in a segment take one read. Nothing
             // goes out before they land, so the frames keep op order.
-            let read = partitions::ReleasedRead::new(&partition.log, taken.released);
+            let read =
+                partitions::ReleasedRead::new(&partition.log, taken.released, partition.disk_io());
             let request = msg.clone();
             self.served_reads.start(&self.bus, read_key, async move {
                 LandedRead::Prepares {

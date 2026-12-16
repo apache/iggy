@@ -17,6 +17,7 @@
 
 use super::*;
 use bytes::Bytes;
+use server_common::disk_io::{BLOCK_SIZE, direct_test_supported};
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, calculate_batch_checksum,
 };
@@ -42,6 +43,7 @@ pub(super) fn test_config(tmp: &TempDir) -> PartitionsConfig {
         size_of_messages_required_to_save: IggyByteSize::from(
             iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
         ),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_MAX_SIZE),
         preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -184,6 +186,37 @@ fn encoded_batch_stamped(
 
 fn bytes_of(path: &str) -> Vec<u8> {
     fs::read(path).expect("read fixture file")
+}
+
+#[compio::test]
+async fn given_direct_io_and_a_torn_log_when_recovering_should_keep_valid_index_and_truncate_uncached()
+ {
+    let directory = tempdir().unwrap();
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    let mut config = test_config(&directory);
+    config.disk_io = DiskIo::Direct;
+    prepare_partition_dir(&config);
+    let mut log = encoded_batch_with_payload(0, 1, &Bytes::from(vec![7; BLOCK_SIZE]));
+    let mut index = index_entry(0, 0);
+    index.extend_from_slice(&index_entry(1, log.len() as u64));
+    log.extend_from_slice(&encoded_batch(1, 1));
+    let end = log.len() as u64;
+    log.extend_from_slice(&GARBAGE[..40]);
+    let (path, index_path) = write_segment(&config, 0, &log, &index);
+    let file = compio::fs::File::open(&path).await.unwrap();
+    file.sync_all().await.unwrap();
+    config.disk_io.drop_cached(&file).await.unwrap();
+
+    let recovered = recover_under_fsync(&config, true).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].segment.size.as_bytes_u64(), end);
+    assert_eq!(recovered[0].segment.end_offset, 1);
+    assert_eq!(fs::read(index_path).unwrap(), index);
+    let data = DataFile::open(&path, config.disk_io).await.unwrap();
+    assert_eq!(data.length().await.unwrap(), end);
+    assert_eq!(data.cached_pages().unwrap(), 0);
 }
 
 #[compio::test]
@@ -364,11 +397,12 @@ async fn given_exhausted_probe_budget_when_classifying_residue_should_refuse() {
     log.extend_from_slice(&GARBAGE);
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = compio::fs::File::open(&messages_path)
+    let file = DataFile::open(&messages_path, DiskIo::Buffered)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
+        disk_io: DiskIo::Buffered,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -425,11 +459,12 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
     let log = GARBAGE.to_vec();
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = compio::fs::File::open(&messages_path)
+    let file = DataFile::open(&messages_path, DiskIo::Buffered)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
+        disk_io: DiskIo::Buffered,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
