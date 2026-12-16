@@ -500,7 +500,9 @@ impl ProducerCore {
                 // sequence until a replay proves the commit. Only a replaced
                 // session drops the operation, and then the chunk goes out
                 // again with the same producer section.
-                Err(IggyError::OperationUncertain(op)) if !self.retries_ended() => {
+                Err(IggyError::OperationUncertain(op))
+                    if self.direct_config.is_none() && !self.retries_ended() =>
+                {
                     if self.resolve_uncertain(op).await.is_ok() {
                         chunk.written(count);
                         return Ok(no_confirmations());
@@ -1690,6 +1692,7 @@ mod tests {
     use crate::clients::producer_builder::IggyProducerBuilder;
     use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
     use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
+    use crate::clients::producer_idempotence::RESENDS;
     use crate::clients::producer_sharding::ShardMessage;
     use crate::driver::with_deadline;
     use crate::http::http_client::HttpClient;
@@ -2337,6 +2340,53 @@ mod tests {
             "{sent:?}"
         );
         assert_eq!(rest, [producer(id, 0, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_chunk_that_no_resend_answers_when_sending_idempotently_should_return_the_unknown_outcome()
+     {
+        let (cluster, plain) = connected_producer().await;
+        let producer_under_test =
+            idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            std::iter::repeat_with(|| Answer::Silence).take(1000),
+        );
+
+        let sent = tokio::time::timeout(
+            (u32::try_from(RESENDS).unwrap() + 2) * OPERATION_TIMEOUT,
+            producer_under_test.send(vec![message(b"1")]),
+        )
+        .await
+        .expect("a direct send ends with its last resend");
+
+        let Err(IggyError::ProducerSendFailed {
+            cause, uncertain, ..
+        }) = sent
+        else {
+            panic!("no answer proves the commit: {sent:?}");
+        };
+        let IggyError::OperationUncertain(op) = *cause else {
+            panic!("{cause:?}");
+        };
+        assert_eq!(uncertain, 1);
+        assert!(
+            producer_under_test
+                .core
+                .client
+                .read()
+                .await
+                .retains_operation(op)
+                .await,
+            "the caller can still resolve the last resend"
+        );
+        let sent = sent_producers(&cluster);
+        let id = sent[0].producer_id();
+        assert!(
+            sent.iter().all(|sent| *sent == producer(id, 0, 0)),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
