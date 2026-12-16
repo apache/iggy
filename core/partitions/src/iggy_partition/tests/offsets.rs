@@ -416,6 +416,7 @@ async fn given_a_deleted_group_when_reconciling_should_list_its_external_offset(
 async fn given_an_external_group_offset_when_finding_the_retention_barrier_should_ignore_it() {
     let (mut partition, _) = recording_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::ExternalGroup, 5, 0, AckLevel::NoAck),

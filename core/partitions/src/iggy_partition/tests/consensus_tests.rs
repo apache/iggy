@@ -305,6 +305,7 @@ fn send_request_for_client(
 async fn given_in_flight_send_when_storing_committed_offset_should_admit_independent_requests() {
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     partition
         .on_request(send_request_for_client(namespace, 1), None)
@@ -350,6 +351,7 @@ async fn given_unstaged_auto_commit_when_another_key_completes_should_admit_only
     install_test_owner(&mut partition, 7, 42).await;
     install_test_owner(&mut partition, 8, 42).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     let request = send_request_for_client(namespace, 1).transmute_header(
         |mut header, next: &mut RoutedRequestHeader| {

@@ -719,6 +719,43 @@ const KEEP_NOTHING: crate::LocalEnvelope = crate::LocalEnvelope {
     size: Some(0),
 };
 
+#[compio::test]
+async fn given_offset_zero_retained_remotely_when_its_local_copy_leaves_should_allow_consumer_stores()
+ {
+    let (_directory, mut partition, store, whole) = Box::pin(long_term_primary_of(&[false])).await;
+    let config = repair_config();
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let segment = Box::pin(store_segment_up_to(&mut partition, &store, 0)).await;
+    let publish = partition.publish_segment_request(&segment, 1).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, publish, false)).await;
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.stats.current_offset(), 0);
+    assert_eq!(partition.log.segments()[0].start_offset, 1);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        Box::pin(polls_of_whole_batches(&whole)).await
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+
+    let trim = partition.trim_segments_request(0, 2).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+    assert_eq!(partition.long_term_segments(), [segment]);
+    assert_eq!(
+        partition.long_term_trim_point(),
+        None,
+        "the last remote segment stays"
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+}
+
 /// Local retention removes only copies: a consumer that stopped below them
 /// reads them from the long-term log, so it holds none of them, and the
 /// partition keeps counting their messages and bytes until a trim of the

@@ -512,6 +512,7 @@ async fn queue_offset_mutations_then_arm_transfer(
     // One message makes offset 0 storable, and a delete on a replicated
     // partition needs a durable entry to remove.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.seed_recovered_consumer_offset(ConsumerKind::Consumer, deleted, 0, 0);
     partition
         .on_request(
@@ -819,6 +820,7 @@ async fn given_full_prepare_queue_when_poll_completes_should_queue_its_context_a
     // One visible message makes offset 0 valid. Its explicit store occupies
     // the only prepare slot while the request queue remains available.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let mut explicit = store_offset_request(
         client_id,
         1,
@@ -892,6 +894,7 @@ async fn given_full_prepare_and_request_queues_when_poll_completes_should_preser
     // Fill both admission paths: the first explicit store owns the prepare
     // slot, and the second waits in the only request slot.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(
@@ -1089,6 +1092,7 @@ async fn given_full_offset_table_when_storing_new_id_should_reject_before_replic
         Some(directory.path().to_string_lossy().into_owned());
     partition.set_consumer_offsets_max(1);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
 
     partition
         .on_request(
@@ -1133,6 +1137,7 @@ async fn given_full_offset_table_when_updating_existing_id_should_succeed() {
         Some(directory.path().to_string_lossy().into_owned());
     partition.set_consumer_offsets_max(1);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for request_id in 1..=2 {
         partition
             .on_request(
@@ -1169,6 +1174,7 @@ async fn given_solo_persisted_offset_when_wal_is_pending_should_withhold_reply()
             .into_owned(),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.open_persistence().await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     persistence.set_group_commit_delay(std::time::Duration::from_millis(1));

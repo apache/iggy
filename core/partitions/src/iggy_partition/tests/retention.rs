@@ -18,10 +18,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use iggy_common::{IggyByteSize, IggyDuration, IggyExpiry, IggyTimestamp};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyTimestamp};
 use message_bus::IggyMessageBus;
 use server_common::SegmentStorage;
 
+use super::eviction::{chain_records, reboot, tiered_partition_on_disk};
+use super::linked_append::origin_batch;
+use super::linked_gap_files::{commit_linked, linked_primary_on_disk};
+use super::{BATCHES_PER_SEGMENT, RECEIVER_OPS, journal_send_record, segment_records};
+use crate::segment_chain::ChainRecord;
 use crate::{
     IggyPartition, Segment, SegmentRemoval,
     iggy_partition::{
@@ -230,6 +235,200 @@ async fn given_writable_segment_files_when_retention_runs_should_unlink_and_acco
     assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
     assert!(!log_path.exists());
     assert!(!index_path.exists());
+}
+
+#[compio::test]
+async fn given_retention_cancelled_before_trim_when_retried_should_make_trim_durable_before_unlink()
+{
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
+    let first_end = partition.log.segments()[0].end_offset;
+    partition.io_notifier.borrow_mut().take();
+
+    {
+        let mut retention = std::pin::pin!(partition.remove_sealed_segments_up_to(first_end));
+        assert!(futures::poll!(retention.as_mut()).is_pending());
+    }
+    assert_eq!(partition.chain_trim_point(), None);
+    assert!(directory.join("00000000000000000000.log").exists());
+    assert_eq!(
+        partition.maintenance.removing.as_ref().unwrap().trim,
+        Some(first_end)
+    );
+
+    let removed = Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
+    assert_eq!((removed.segments, removed.messages), (1, first_end + 1));
+    assert_eq!(partition.chain_trim_point(), Some(first_end));
+    assert_eq!(
+        chain_records(&directory).await.last(),
+        Some(&ChainRecord::TrimPoint(first_end))
+    );
+    assert!(!directory.join("00000000000000000000.log").exists());
+    drop(partition);
+    let recovered = Box::pin(reboot(&config)).await;
+    assert_eq!(recovered.log.segments()[0].start_offset, first_end + 1);
+}
+
+#[compio::test]
+async fn given_durable_trim_without_acceptance_when_retention_retries_should_overwrite_the_same_record()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
+    let first_end = partition.log.segments()[0].end_offset;
+    partition.io_notifier.borrow_mut().take();
+    let crate::PartitionIoJob::Retention(job) = partition.capture_segment_removal().unwrap() else {
+        panic!("retention job");
+    };
+    job.trim.as_ref().unwrap().execute().await.unwrap();
+    drop(job);
+    let before = chain_records(&directory).await;
+    assert_eq!(before.last(), Some(&ChainRecord::TrimPoint(first_end)));
+    assert_eq!(partition.chain_trim_point(), None);
+
+    let removed = Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
+    assert_eq!(removed.segments, 1);
+    assert_eq!(chain_records(&directory).await, before);
+    assert_eq!(partition.chain_trim_point(), Some(first_end));
+    drop(partition);
+    assert_eq!(
+        Box::pin(reboot(&config)).await.log.segments()[0].start_offset,
+        first_end + 1
+    );
+}
+
+#[compio::test]
+async fn given_retention_cancelled_after_unlink_when_history_writes_resume_should_preserve_the_trim()
+ {
+    #[derive(Clone, Copy)]
+    enum FirstWrite {
+        Rotate,
+        FlushThenRotate,
+        Commit,
+    }
+    for first_write in [
+        FirstWrite::Rotate,
+        FirstWrite::FlushThenRotate,
+        FirstWrite::Commit,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+        let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
+        partition.io_notifier.borrow_mut().take();
+        let first_end = partition.log.segments()[0].end_offset;
+        assert_eq!(
+            partition
+                .remove_sealed_segments_up_to(first_end)
+                .await
+                .segments,
+            1
+        );
+        let second = partition.log.segments()[0].clone();
+        let log = directory.join(format!("{:020}.log", second.start_offset));
+        {
+            let job = partition.capture_segment_removal().unwrap();
+            let mut execution = Box::pin(job.execute());
+            compio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    // Even a completed job can be dropped without accepting its result.
+                    let finished = futures::poll!(&mut execution).is_ready();
+                    if !log.exists() || finished {
+                        break;
+                    }
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("cleanup must reach unlink before the timeout");
+            assert!(
+                !log.exists(),
+                "cancel after unlink, before accepting cleanup"
+            );
+        }
+        assert_eq!(partition.chain_trim_point(), Some(first_end));
+        assert_eq!(
+            chain_records(&directory).await.last(),
+            Some(&ChainRecord::TrimPoint(second.end_offset))
+        );
+
+        if matches!(first_write, FirstWrite::FlushThenRotate) {
+            assert!(
+                Box::pin(partition.flush_committed_messages(&config))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(partition.chain_trim_point(), Some(second.end_offset));
+        }
+        if matches!(first_write, FirstWrite::Commit) {
+            for (op, record) in (RECEIVER_OPS + 1..).zip(segment_records(BATCHES_PER_SEGMENT)) {
+                Box::pin(journal_send_record(&mut partition, op, &record)).await;
+                partition.consensus.advance_commit_max(op);
+                Box::pin(partition.commit_journal(&config)).await;
+                assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
+                assert_eq!(partition.consensus.commit_min(), op);
+            }
+            assert!(partition.log.active_segment().start_offset > second.end_offset + 1);
+        } else {
+            Box::pin(partition.rotate_segment(&config)).await.unwrap();
+        }
+        let records = chain_records(&directory).await;
+        assert!(records.contains(&ChainRecord::TrimPoint(second.end_offset)));
+        assert_eq!(partition.chain_trim_point(), Some(second.end_offset));
+        drop(partition);
+        assert_eq!(
+            Box::pin(reboot(&config)).await.log.segments()[0].start_offset,
+            second.end_offset + 1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse_its_consumer_offset()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(
+        &mut partition,
+        &config,
+        &[origin_batch(0, 1)],
+    ))
+    .await;
+    partition.io_notifier.borrow_mut().take();
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let index = std::path::PathBuf::from(config.get_partition_path(1, 1, 0))
+        .join("00000000000000000000.index");
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    assert_eq!(
+        partition.store_offset_range_error(ConsumerKind::Consumer, 0),
+        None
+    );
+
+    assert_eq!(
+        partition.remove_sealed_segments_up_to(0).await,
+        SegmentRemoval::default()
+    );
+    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(
+            partition.store_offset_range_error(kind, 0),
+            Some(IggyError::InvalidOffset(0))
+        );
+    }
+    assert_eq!(
+        partition.store_offset_range_error(ConsumerKind::ExternalGroup, 0),
+        None
+    );
+
+    std::fs::remove_dir(&index).unwrap();
+    assert_eq!(partition.remove_sealed_segments_up_to(0).await.messages, 1);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
+    assert_eq!(
+        partition.store_offset_range_error(ConsumerKind::Consumer, 0),
+        Some(IggyError::InvalidOffset(0))
+    );
 }
 
 #[test]

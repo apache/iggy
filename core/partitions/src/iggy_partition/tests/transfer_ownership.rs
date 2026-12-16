@@ -176,6 +176,7 @@ async fn given_barrier_above_the_offer_when_state_transfer_publishes_should_serv
         .await
         .unwrap();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let read = poll_read_result(
         &partition,
         PollingConsumer::ConsumerGroup(usize::try_from(GROUP_ID).unwrap(), 0),
@@ -434,6 +435,7 @@ async fn given_queued_requests_when_primary_transfer_drains_should_refuse_them_a
         crate::largest_legal_job_charge().unwrap(),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (client_id, consumer_id) in [(ADMITTED_CLIENT, 7), (QUEUED_CLIENT, 9)] {
         let store = store_offset_request(
             client_id,
@@ -615,6 +617,7 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
     let (mut partition, replies) = recording_partition_at(0, 3);
     set_offset_dirs_under(&mut partition, directory.path());
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_io_notifier(
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),

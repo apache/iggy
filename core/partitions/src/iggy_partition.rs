@@ -914,7 +914,7 @@ struct PendingPartitionMaintenance {
 struct PendingSegmentRemoval {
     segment: Segment,
     paths: Arc<[Option<String>; 3]>,
-    /// The trim point submitted with the first attempt, not with cleanup retries.
+    /// The trim point until its durable completion is accepted.
     trim: Option<u64>,
     retry_at: u64,
 }

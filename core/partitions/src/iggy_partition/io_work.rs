@@ -486,6 +486,14 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
+        if self.retention_trim_pending()
+            && !matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
+        {
+            return self.io_plan(crate::PartitionIoContinuation::Retention);
+        }
         let has_pending_wire_actions = self.pending_wire_actions.borrow().is_some();
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
