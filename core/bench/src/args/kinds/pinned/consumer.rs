@@ -19,7 +19,8 @@ use crate::args::{
     common::IggyBenchArgs, defaults::DEFAULT_NUMBER_OF_CONSUMERS, props::BenchmarkKindProps,
     transport::BenchmarkTransportCommand,
 };
-use clap::{CommandFactory, Parser, error::ErrorKind};
+use bench_report::options::BenchmarkOffsets;
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 use iggy::prelude::IggyByteSize;
 use std::num::NonZeroU32;
 
@@ -36,6 +37,52 @@ pub struct PinnedConsumerArgs {
     /// Number of consumers
     #[arg(long, short = 'c', default_value_t = DEFAULT_NUMBER_OF_CONSUMERS)]
     pub consumers: NonZeroU32,
+
+    /// First offset, or the inclusive lower bound for random polls. Defaults to zero.
+    #[arg(long)]
+    start_offset: Option<u64>,
+
+    /// How to read preloaded data with the low-level API. Defaults to sequential.
+    #[arg(long, value_enum)]
+    offset_pattern: Option<OffsetPattern>,
+
+    /// Random offset seed of the first consumer. Defaults to zero.
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OffsetPattern {
+    Sequential,
+    Random,
+}
+
+impl PinnedConsumerArgs {
+    pub fn offsets(&self) -> Option<BenchmarkOffsets> {
+        let start_offset = self.start_offset.unwrap_or_default();
+        match self.offset_pattern {
+            Some(OffsetPattern::Random) => Some(BenchmarkOffsets::Random {
+                start_offset,
+                seed: self.seed.unwrap_or_default(),
+            }),
+            None if self.start_offset.is_none() => None,
+            Some(OffsetPattern::Sequential) | None => {
+                Some(BenchmarkOffsets::Sequential { start_offset })
+            }
+        }
+    }
+
+    pub fn validate_offsets(&self, high_level_api: bool) -> Result<(), &'static str> {
+        if self.seed.is_some() && self.offset_pattern != Some(OffsetPattern::Random) {
+            return Err("--seed requires --offset-pattern random");
+        }
+        if high_level_api && self.offsets().is_some() {
+            return Err(
+                "--start-offset and --offset-pattern require the low-level API. Remove --high-level-api",
+            );
+        }
+        Ok(())
+    }
 }
 
 impl BenchmarkKindProps for PinnedConsumerArgs {

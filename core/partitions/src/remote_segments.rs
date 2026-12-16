@@ -59,7 +59,8 @@ use crate::read_runtime::{CompioRuntime, ReadRuntime};
 #[cfg(any(test, feature = "simulator"))]
 use crate::remote_blocks::RemoteReadMetrics;
 use crate::remote_blocks::{
-    OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, StoreSlot,
+    NextSegment, OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks,
+    StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
@@ -84,6 +85,8 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many segments one check of a stored front asks the store about at a
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
+
+type SegmentRead = Result<Frozen<4096>, DiskFault>;
 
 /// The reads of an [`ObjectStore`], behind a pointer, so a partition does not
 /// carry the provider's type.
@@ -523,30 +526,10 @@ impl RemoteSegments {
     }
 
     /// The reads through the shard's cache when it keeps what they fetch.
-    fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
+    pub(crate) fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
         self.blocks
             .as_ref()
             .filter(|blocks| blocks.cache().keeps_fetched())
-    }
-
-    /// Whether the cache holds all `len` bytes of the segment in `source`
-    /// from byte `position`, for the partition that reads them with
-    /// `settings`, so that a read of them asks the store nothing.
-    pub(crate) fn holds(
-        &self,
-        source: &RemoteRange,
-        position: u64,
-        len: usize,
-        settings: &PartitionReadSettings,
-    ) -> bool {
-        let start = source.range.start + position;
-        let end = start + len as u64;
-        end <= source.range.end
-            && self
-                .reading(source.key.prefix, settings)
-                .ok()
-                .flatten()
-                .is_some_and(|(blocks, _)| blocks.holds_segment(source, &(start..end)))
     }
 
     /// Drop what the cache holds of the `len` bytes of the segment in
@@ -837,7 +820,7 @@ impl RemoteSegments {
 
     /// The key of the `object` of the segment that `source` names, in the
     /// scheme its objects are keyed by.
-    fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
+    pub(crate) fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
         let SegmentKey {
             prefix,
             start_offset,
@@ -865,50 +848,66 @@ impl RemoteSegments {
     /// Exactly `len` bytes of `segment`, from byte `position` of the
     /// segment, for the partition that reads it with `settings` and a
     /// poll that reads `poll_offset` next when it knows that offset. `next`
-    /// is the segment the reader goes on to, if it is in the same store,
-    /// which readahead may run on into.
+    /// is the segment that readahead may continue into, including a local
+    /// segment after the last remote object.
     ///
     /// An error the store may not repeat is retryable. Anything else is not:
     /// a missing object, a refusal, or fewer bytes than the segment holds.
-    pub(crate) async fn read(
+    ///
+    /// Only a complete cache hit returns a ready reply on the left. The
+    /// right side starts no fetch until the poll admits a store wait.
+    pub(crate) fn read(
         &self,
         segment: &RemoteRange,
         position: u64,
         len: usize,
-        next: Option<&RemoteRange>,
+        next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
         settings: &PartitionReadSettings,
-    ) -> Result<Frozen<4096>, DiskFault> {
+    ) -> Either<future::Ready<SegmentRead>, impl Future<Output = SegmentRead>> {
         let start = segment.range.start + position;
         let end = start + len as u64;
-        if end > segment.range.end {
-            return Err(DiskFault::Tiered);
+        let cached = self.reading(segment.key.prefix, settings);
+        let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
+        if end <= segment.range.end
+            && let Ok(Some((blocks, reading))) = &cached
+            && let Some(bytes) =
+                blocks.cached_segment(reading, segment, &key_of, &(start..end), next, poll_offset)
+        {
+            return Either::Left(future::ready(Ok(bytes)));
         }
-        if let Some((blocks, reading)) = self.reading(segment.key.prefix, settings)? {
-            let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
-            return blocks
-                .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
-                .await;
-        }
-        let key = self.object_key(segment, segment.key.object);
-        let object = self
-            .objects
-            .get_range(&key, start..end)
-            .await
-            .map_err(|error| fault(&key, &error))?;
-        if object.bytes.len() != len {
-            error!(
-                target: "iggy.partitions.diag",
-                plane = "partitions",
-                key,
-                start,
-                asked = len,
-                returned = object.bytes.len(),
-                "remote poll: the object is shorter than its segment"
-            );
-            return Err(DiskFault::Tiered);
-        }
-        Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        Either::Right(async move {
+            if end > segment.range.end {
+                return Err(DiskFault::Tiered);
+            }
+            if let Some((blocks, reading)) = cached? {
+                return blocks
+                    .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
+                    .await;
+            }
+            if settings.left_shard() {
+                return Err(DiskFault::Retryable);
+            }
+            let key = key_of(segment);
+            let object = self
+                .objects
+                .get_range(&key, start..end)
+                .await
+                .map_err(|error| fault(&key, &error))?;
+            if object.bytes.len() != len {
+                error!(
+                    target: "iggy.partitions.diag",
+                    plane = "partitions",
+                    key,
+                    start,
+                    asked = len,
+                    returned = object.bytes.len(),
+                    "remote poll: the object is shorter than its segment"
+                );
+                return Err(DiskFault::Tiered);
+            }
+            Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        })
     }
 
     /// The leading run of `segments` whose `.log` and `.index` the store holds

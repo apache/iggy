@@ -192,8 +192,8 @@ struct Bucket {
     queued_bodies: RefCell<Vec<PutBody>>,
     /// The scopes of the jobs that wait for their slot.
     queued_scopes: RefCell<Vec<TierScopeToken>>,
-    /// The version whose key ends with this is stored, and the answer never
-    /// comes.
+    /// The store takes the request of the key that ends with this, and its
+    /// answer never comes.
     unanswered: Option<&'static str>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
@@ -286,6 +286,7 @@ impl PeerCopyStore for Bucket {
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
@@ -311,6 +312,8 @@ impl PeerCopyStore for Bucket {
             };
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
+            on_stored();
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
@@ -341,12 +344,7 @@ impl PeerCopyStore for Bucket {
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
             on_stored();
-            if self
-                .unanswered
-                .is_some_and(|unanswered| key.ends_with(unanswered))
-            {
-                return future::pending().await;
-            }
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
@@ -412,6 +410,7 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         _size: u64,
         admits: &'a PeerAdmits,
+        on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
@@ -421,6 +420,8 @@ impl PeerCopyStore for Bucket {
                 .set(self.most_copies_in_flight.get().max(in_flight));
             let copied = self.copy_inside(source, from, to, admits, token).await;
             self.copies_in_flight.set(self.copies_in_flight.get() - 1);
+            on_answer(copied.as_ref());
+            self.answered(to).await;
             copied
         }
         .boxed_local()
@@ -476,6 +477,16 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
+    /// The answer to the request of `key`.
+    async fn answered(&self, key: &str) {
+        if self
+            .unanswered
+            .is_some_and(|unanswered| key.ends_with(unanswered))
+        {
+            future::pending::<()>().await;
+        }
+    }
+
     /// Whether the job of `token` that writes `key` waits for its slot for
     /// good.
     fn queues(&self, key: &str, token: &TierScopeToken) -> bool {
@@ -1490,7 +1501,7 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_p
 }
 
 #[compio::test]
-async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
+async fn given_small_requests_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
 {
     let service = TierService::new(
         MemoryStore::new(),
@@ -1498,47 +1509,31 @@ async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_mark
         &TierServiceConfig::default(),
     );
     let others = TierScope::new();
-    for _ in 0..PEER_COPY_CONTROLS.jobs {
-        service
-            .submit(
-                TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
-                |_store| future::pending::<()>(),
-            )
-            .detach();
-    }
-    let own = ExecutorPeerCopyStore::new(service, own_root());
-    let scope = TierScope::new();
-    let token = scope.token();
-
-    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
-
-    assert!(matches!(read, Ok(Ok(None))), "{read:?}");
-}
-
-#[compio::test]
-async fn given_listings_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait() {
-    let service = TierService::new(
-        MemoryStore::new(),
-        Rc::new(IggyMessageBus::new(0)),
-        &TierServiceConfig::default(),
-    );
-    let others = TierScope::new();
-    for _ in 0..PEER_COPY_CONTROLS.jobs {
-        service
-            .submit(
-                TierJobRequest::new(TierJobClass::PeerCopyListing, others.token()),
-                |_store| future::pending::<()>(),
-            )
-            .detach();
+    for class in [
+        TierJobClass::PeerCopyVersion,
+        TierJobClass::PeerCopyListing,
+        TierJobClass::PeerCopyControl,
+    ] {
+        for _ in 0..PEER_COPY_CONTROLS.jobs {
+            service
+                .submit(TierJobRequest::new(class, others.token()), |_store| {
+                    future::pending::<()>()
+                })
+                .detach();
+        }
     }
     let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
     let scope = TierScope::new();
     let token = scope.token();
     let mut listing = own.list("copy/", &token);
+    let mut manifest = own.get("manifest", &token);
     assert!(listing.as_mut().now_or_never().is_none());
+    assert!(manifest.as_mut().now_or_never().is_none());
     assert_eq!(service.load(TierJobClass::PeerCopyListing).queued, 1);
+    assert_eq!(service.load(TierJobClass::PeerCopyControl).queued, 1);
 
-    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+    let marker = own.get_marker("marker", &token);
+    let read = compio::time::timeout(Duration::from_secs(10), marker).await;
 
     assert!(matches!(read, Ok(Ok(None))), "{read:?}");
 }

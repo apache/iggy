@@ -955,6 +955,7 @@ where
                     current_offset,
                     encryptor,
                     next_offset,
+                    ..
                 }) => target.read_section(
                     PartitionContext {
                         metadata_op: context.metadata_op.max(commit),

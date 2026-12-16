@@ -149,6 +149,7 @@ use metadata::{BoundSession, MetadataSubmitError};
 
 use partitions::{IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer};
 
+use server_common::disk_io::BytePermit;
 use server_common::sharding::{IggyNamespace, ShardId};
 
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -980,6 +981,8 @@ pub enum PartitionReadReply {
         context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
         /// The messages that the poll read, in offset order.
         fragments: PollFragments,
+        /// Reservation for a direct poll's head when no records carry it.
+        empty_permit: Option<Arc<BytePermit>>,
         /// The highest offset of the partition when the poll read it.
         current_offset: u64,
         /// The owning partition's encryptor, captured with the fragments.
@@ -2821,8 +2824,9 @@ where
     /// and in single-shard tests that bypass the coordinator.
     coordinator: Option<Rc<crate::coordinator::ShardZeroCoordinator>>,
 
-    /// Observability counters shared with the metrics registry.
-    metrics: crate::metrics::ShardMetrics,
+    /// Observability counters shared with the metrics registry. Boxed, as
+    /// building a shard moves it through futures by value.
+    metrics: Box<crate::metrics::ShardMetrics>,
 
     /// Late-bound `MetadataCommitTick` handler. `None` until reconciler
     /// wires it; pre-wire ticks drop with a metric bump.

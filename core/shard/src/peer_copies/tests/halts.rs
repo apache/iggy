@@ -306,6 +306,7 @@ async fn given_a_put_that_queued_when_its_gate_closes_before_it_starts_should_st
         PutBody::from_bytes("bytes"),
         None,
         &admits,
+        Box::new(|| ()),
         &token,
     );
 

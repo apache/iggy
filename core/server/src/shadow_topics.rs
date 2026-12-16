@@ -116,17 +116,18 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::{
     RetiredOrigin, ShadowReadCache, ShadowReadCacheKeys, ShadowRetention, ShadowStream,
     ShadowTopic, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
 };
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
-use partitions::{ExecutorTopicObjects, TopicObjects};
+use partitions::{ExecutorTopicObjects, IggyPartition, TopicObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::peer_links::{PeerLinks, accepts_successor};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::link_topics::{self, Incarnations, LinkListError, LinkListing};
 use crate::shell::{ShellBus, ShellShard};
@@ -467,6 +468,28 @@ pub fn peer_log_of(
             created_revision: shadow.created_revision,
         },
     ))
+}
+
+/// A shadow partition holds no peer messages on disk. Both boot and
+/// reconciliation must attach the peer log before publishing the mount.
+pub fn attach_peer_log(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    namespace: IggyNamespace,
+    peer_log: Option<(String, ObjectPrefix)>,
+) -> bool {
+    if let Some((origin, prefix)) = peer_log
+        && let Err(error) = partition.follow_peer_log(origin, prefix)
+    {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            %error,
+            "a partition of a shadow topic cannot follow its peer's log"
+        );
+        return false;
+    }
+    true
 }
 
 /// The peers of `shard` as the identity checks left them.

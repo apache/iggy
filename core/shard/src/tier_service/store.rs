@@ -379,6 +379,50 @@ where
         Ok(())
     }
 
+    /// [`Self::retried`] that asks `admits` before each attempt, and ends
+    /// with its error.
+    async fn retried_admitted<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        target: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+        call: F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        let refused = Cell::new(false);
+        self.retried_unbounded_while(operation, target, &refused, Some(admits), || async {
+            admits().inspect_err(|_| refused.set(true))?;
+            self.bounded(operation, call()).await
+        })
+        .await
+    }
+
+    /// [`ObjectStore::get_range`] that asks `admits` before each attempt.
+    pub(crate) async fn get_range_admitted(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        self.retried_admitted("GET", key, admits, || {
+            self.provider.get_range(key, range.clone())
+        })
+        .await
+    }
+
+    /// [`ObjectStore::head`] that asks `admits` before each attempt.
+    pub(crate) async fn head_admitted(
+        &self,
+        key: &str,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<ObjectMeta, ObjectStoreError> {
+        self.retried_admitted("HEAD", key, admits, || self.provider.head(key))
+            .await
+    }
+
     /// One attempt at `call`, which fails as a transport error when it gets
     /// no answer within the request timeout.
     async fn bounded<T>(

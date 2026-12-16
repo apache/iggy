@@ -60,6 +60,7 @@ use iggy_common::{
 use journal::local_gate::LocalGate;
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::{IggyMessageBus, MessageBus};
+use server_common::disk_io::BytePermit;
 use server_common::poll::{AutoCommitReservation, PollHistoryId};
 use server_common::{
     Message, iobuf::Frozen, send_messages::decode_prepare_batch_trusted, sharding::IggyNamespace,
@@ -276,7 +277,7 @@ where
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
     /// The partition's counters, which also move the topic, stream and node
-    /// totals. [`crate::IggyPartitions::insert`] publishes the offset counter
+    /// totals. [`crate::IggyPartitions::try_insert`] publishes the offset counter
     /// here.
     pub stats: Arc<PartitionStats>,
     /// Widest batch committed here, the floor for a disk poll's first read.
@@ -332,8 +333,9 @@ where
     /// it can tell in-order delivery from a stopped one.
     pub gap_journal_head: Cell<Option<u64>>,
     /// Whether this replica kept up with its commit point lately, which a
-    /// primary move reads before it picks this replica.
-    pub catch_up: CatchUp,
+    /// primary move reads before it picks this replica. Boxed, so that a
+    /// partition stays within one size class of the allocator.
+    pub catch_up: Box<CatchUp>,
     /// The views this replica led, so that the shard can tell a primary it
     /// handed off from one it lost.
     pub primary_tenure: PrimaryTenure,
@@ -676,6 +678,8 @@ pub struct PollCompletion {
     pub context: iggy_binary_protocol::primitives::partition_history::PartitionContext,
     /// Selected message bytes that the owner has authorized for the reply.
     pub fragments: PollFragments,
+    /// Reservation for the frame head when there is no fragment to retain it.
+    pub empty_permit: Option<Arc<BytePermit>>,
     /// Partition message frontier from planning, which may now lag new commits.
     pub current_offset: u64,
     /// Assigned prepare to replicate after releasing the reply. `None` can also

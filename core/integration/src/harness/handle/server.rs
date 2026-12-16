@@ -27,6 +27,7 @@ use crate::harness::traits::{IggyServerDependent, Restartable, TestBinary};
 use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
 use iggy_common::{IggyDuration, TransportProtocol};
 use rand::RngExt as _;
+use server_common::disk_io::DiskIo;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -182,6 +183,35 @@ impl ServerHandle {
         self.context
             .base_dir()
             .join(format!("server_{}_local_data", self.server_id))
+    }
+
+    pub(crate) fn segment_disk_io(path: &Path) -> io::Result<DiskIo> {
+        for root in path.ancestors().skip(1) {
+            if root.join(CONFIG_DUMP_PATH).try_exists()? {
+                return Self::disk_io(root);
+            }
+        }
+        Ok(DiskIo::Buffered)
+    }
+
+    /// Read the mode this node actually started with. Older server fixtures
+    /// have no mode in the dump and seed directories have no dump at all.
+    ///
+    /// # Errors
+    /// Returns an error when the config dump exists but cannot be read or parsed.
+    pub fn disk_io(data_path: &Path) -> io::Result<DiskIo> {
+        let dump = match fs::read_to_string(data_path.join(CONFIG_DUMP_PATH)) {
+            Ok(dump) => dump,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DiskIo::Buffered),
+            Err(error) => return Err(error),
+        };
+        let config: Value = toml::from_str(&dump).map_err(io::Error::other)?;
+        config
+            .get("partition")
+            .and_then(|partition| partition.get("disk_io"))
+            .map_or(Ok(DiskIo::Buffered), |mode| {
+                mode.clone().try_into().map_err(io::Error::other)
+            })
     }
 
     /// The `cluster.commit_busy_heartbeat_interval` the server runs with, read from

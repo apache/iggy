@@ -169,6 +169,9 @@ pub enum SettingsError {
     /// The name used for certificate verification is invalid.
     #[error("{0} is not a valid TLS server name")]
     InvalidDomain(String),
+    /// The crypto provider supports none of the default TLS versions.
+    #[error("cannot configure TLS: {0}")]
+    TlsConfig(rustls::Error),
     /// The credentials could not be encoded in a sign-in request.
     #[error("invalid credentials: {0}")]
     Credentials(IggyError),

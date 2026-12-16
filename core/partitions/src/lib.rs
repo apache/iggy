@@ -75,7 +75,8 @@ mod repair_memory;
 pub use persistence::FileSyncBarrier;
 pub(crate) use persistence::PersistenceDrain;
 pub use persistence::{
-    PartitionPersistence, PersistenceCompletion, PersistenceMetrics, PersistenceNotifier,
+    APPEND_BATCH_WAL_BYTES_MAX, PartitionPersistence, PersistenceCompletion, PersistenceMetrics,
+    PersistenceNotifier,
 };
 pub use repair_memory::{RepairMemoryBudget, RepairRingBudget, RepairRingShed, RepairRingUsage};
 mod index_files;
@@ -218,8 +219,8 @@ pub use io::{
     largest_legal_job_charge,
 };
 pub use journal::{
-    BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, ReleasedBodies,
-    ReleasedRead,
+    BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,
+    ReleasedBodies, ReleasedRead,
 };
 pub use primary_flow::{PRIMARY_FLOW_ANSWER_TICKS, PRIMARY_FLOW_STALL_TICKS};
 pub use view_fence::ViewWindowVerdict;
@@ -253,7 +254,9 @@ pub use partition_storage::{
     read_created_revision, read_revision_record, recover_consumer_offsets,
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
 };
-pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult};
+pub use poll_plan::{
+    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult, ReservedPollReply,
+};
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,

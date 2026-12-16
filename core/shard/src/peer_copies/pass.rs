@@ -125,15 +125,27 @@ pub trait PeerCopyStore {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
 
+    /// [`Self::get`] of the removal marker under `key`, which waits for no
+    /// other request of a copy.
+    fn get_marker<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
+        self.get(key, token)
+    }
+
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
     /// when that is given, if `admits` still says so when the put starts,
-    /// which can be long after it queued.
+    /// which can be long after it queued. Calls `on_stored` as
+    /// [`Self::create_then`] does.
     fn put<'a>(
         &'a self,
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>>;
 
@@ -185,7 +197,13 @@ pub trait PeerCopyStore {
     /// Copy the `size` bytes under `from` in the bucket of `source` to `to`,
     /// inside the store, asking `admits` before each request, a queued one
     /// and a retry included. See
-    /// [`iggy_object_store::ObjectStore::copy_from_admitted`].
+    /// [`iggy_object_store::ObjectStore::copy_from_admitted`]. Calls
+    /// `on_answer` with what the store said, before it answers, so a caller
+    /// that stops waiting in between does not lose it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what one copy needs, and a struct of it would live for this call alone"
+    )]
     fn copy<'a>(
         &'a self,
         source: &'a CopySource,
@@ -193,12 +211,9 @@ pub trait PeerCopyStore {
         to: &'a str,
         size: u64,
         admits: &'a PeerAdmits,
+        on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
-    ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
-        let _: (&CopySource, &str, &str, u64, &PeerAdmits, &TierScopeToken) =
-            (source, from, to, size, admits, token);
-        future::ready(Err(copies_unsupported())).boxed_local()
-    }
+    ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>>;
 
     /// Join the objects of this cluster's store under the keys of `sources`
     /// into one under `to`, inside the store, if `admits` still says so when
@@ -251,6 +266,9 @@ pub trait PeerReads {
 /// cluster's store reads the peer's bucket without a job of the peer's own
 /// tier service, so it asks this before each request it sends.
 pub type PeerAdmits = Rc<dyn Fn() -> Result<(), ObjectStoreError>>;
+
+/// Takes what the store answered to a copy inside it.
+pub type OnCopyAnswer = Box<dyn FnOnce(Result<&CopiedObject, &ObjectStoreError>)>;
 
 /// Why a pass streams an object through this node rather than copy it
 /// inside the store.
@@ -1142,7 +1160,9 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> Result<bool, ObjectStoreError> {
         let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        own.get(&marker, token).await.map(|object| object.is_some())
+        own.get_marker(&marker, token)
+            .await
+            .map(|object| object.is_some())
     }
 
     /// Read the removal marker every [`super::REMOVAL_CHECK_INTERVAL`],
@@ -1676,7 +1696,6 @@ impl CopyPass {
             *sent = true;
             self.copy_object(reach, objects, &copied_key, &mut claim)
                 .await?;
-            self.progress.counts.borrow_mut().bytes += size;
         }
         Ok(())
     }
@@ -1719,25 +1738,11 @@ impl CopyPass {
                         match self.copy_inside(reach, side, object).await? {
                             None => {
                                 if object.crc32c.is_some() {
-                                    side.probe.copies();
                                     *claim = None;
-                                } else {
-                                    side.probe.copied_unchecked();
                                 }
-                                let mut counts = self.progress.counts.borrow_mut();
-                                counts.server_side_objects += 1;
-                                counts.server_side_bytes += object.size;
                                 return Ok(());
                             }
                             Some(fallback) => {
-                                if side.probe.refuse(
-                                    fallback,
-                                    clock.now(),
-                                    super::SERVER_SIDE_COPY_RETRY,
-                                ) {
-                                    let mut counts = self.progress.counts.borrow_mut();
-                                    *counts.refused.entry(fallback).or_default() += 1;
-                                }
                                 *claim = None;
                                 fallback
                             }
@@ -1753,11 +1758,23 @@ impl CopyPass {
         // Weak, so a put that never starts does not keep the read slot.
         let body = streamed(Rc::downgrade(&reads), object.from.to_owned(), object.size);
         let gate = halt.gate(None);
-        let put = own.put(object.to, body, object.crc32c, &gate.admits, token);
-        halt.or_start(&gate, put).await.map_err(failed)?;
-        let mut counts = self.progress.counts.borrow_mut();
-        *counts.streamed.entry(fallback).or_default() += 1;
-        Ok(())
+        let on_stored = {
+            let (progress, size) = (Rc::clone(&self.progress), object.size);
+            Box::new(move || {
+                let mut counts = progress.counts.borrow_mut();
+                counts.bytes += size;
+                *counts.streamed.entry(fallback).or_default() += 1;
+            })
+        };
+        let put = own.put(
+            object.to,
+            body,
+            object.crc32c,
+            &gate.admits,
+            on_stored,
+            token,
+        );
+        halt.or_start(&gate, put).await.map_err(failed)
     }
 
     /// Copy one object inside the store. `Ok(None)` once it is stored and
@@ -1785,33 +1802,72 @@ impl CopyPass {
             object.to,
             object.size,
             &gate.admits,
+            self.notes_copy(side, object, clock, &refused),
             token,
         );
-        let copied = match halt.or_start(&gate, copy).await {
-            Ok(copied) => copied,
-            Err(error) => {
-                if refused.get().is_some() {
-                    return Ok(refused.get());
-                }
-                return CopyFallback::of(&error).map(Some).ok_or_else(|| {
-                    format!("copying {} inside the store failed: {error}", object.from)
-                });
-            }
-        };
-        let Some(expected) = object.crc32c else {
-            return Ok(None);
-        };
-        match copied.crc32c {
-            Some(stored) if stored == expected => Ok(None),
-            // The streamed put that follows replaces the copy.
-            None => Ok(Some(CopyFallback::NoChecksum)),
-            // Not deleted here: the delete could run after another primary
-            // listed the key. The key waits for `delete_due` instead.
-            Some(stored) => Err(format!(
-                "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not {expected:#010x}",
-                object.from
-            )),
+        let copied = halt.or_start(&gate, copy).await;
+        if refused.get().is_some() {
+            return Ok(refused.get());
         }
+        match copy_verdict(copied.as_ref(), object.crc32c) {
+            Some(Ok(())) => Ok(None),
+            // After a copy without a CRC32C, the streamed put that follows
+            // replaces it.
+            Some(Err(fallback)) => Ok(Some(fallback)),
+            // A copy that differs is not deleted here: the delete could run
+            // after another primary listed the key. The key waits for
+            // `delete_due` instead.
+            None => Err(match copied {
+                Ok(copied) => format!(
+                    "the copy of {} inside the store hashes to CRC32C {:#010x?}, not {:#010x?}",
+                    object.from, copied.crc32c, object.crc32c
+                ),
+                Err(error) => {
+                    format!("copying {} inside the store failed: {error}", object.from)
+                }
+            }),
+        }
+    }
+
+    /// Counts the copy of `object` inside the store, or its refusal, and
+    /// tells the probe of `side`, as the store answers. A copy that the gate
+    /// refused, as `refused` says, asked the store nothing.
+    fn notes_copy(
+        &self,
+        side: &ServerSide,
+        object: &CopiedKey<'_>,
+        clock: &PassClock,
+        refused: &Rc<Cell<Option<CopyFallback>>>,
+    ) -> OnCopyAnswer {
+        let (progress, probe) = (Rc::clone(&self.progress), Rc::clone(&side.probe));
+        let (clock, refused) = (clock.clone(), Rc::clone(refused));
+        let (bytes, crc32c) = (object.size, object.crc32c);
+        Box::new(move |copied| {
+            if refused.get().is_some() {
+                return;
+            }
+            match copy_verdict(copied, crc32c) {
+                Some(Ok(())) => {
+                    if crc32c.is_some() {
+                        probe.copies();
+                    } else {
+                        probe.copied_unchecked();
+                    }
+                    let mut counts = progress.counts.borrow_mut();
+                    counts.bytes += bytes;
+                    counts.server_side_objects += 1;
+                    counts.server_side_bytes += bytes;
+                }
+                Some(Err(fallback)) => {
+                    let is_new = probe.refuse(fallback, clock.now(), super::SERVER_SIDE_COPY_RETRY);
+                    if is_new {
+                        let mut counts = progress.counts.borrow_mut();
+                        *counts.refused.entry(fallback).or_default() += 1;
+                    }
+                }
+                None => {}
+            }
+        })
     }
 
     /// [`Self::store_listing`] of a version that lists no new segment.
@@ -1844,8 +1900,13 @@ impl CopyPass {
         let key = self
             .copy_root
             .manifest_version_key(&self.wanted.prefix, version);
-        let progress = Rc::clone(&self.progress);
-        let on_stored = Box::new(move || progress.counts.borrow_mut().segments += copied);
+        let on_stored = {
+            let (progress, listed) = (Rc::clone(&self.progress), next.clone());
+            Box::new(move || {
+                progress.counts.borrow_mut().segments += copied;
+                progress.note_stored(&listed);
+            })
+        };
         match own
             .create_then(&key, PutBody::from_bytes(next.encode()), on_stored, token)
             .await
@@ -1857,7 +1918,6 @@ impl CopyPass {
                         .manifest_version_key(&self.wanted.prefix, previous);
                     outcome.queue(older, self.now);
                 }
-                self.progress.note_stored(&next);
                 outcome.held = Some(HeldCopy {
                     version,
                     manifest: next,
@@ -2139,6 +2199,21 @@ impl Halt {
             Either::Left(_) => Err(halted()),
             Either::Right((output, _)) => output,
         }
+    }
+}
+
+/// What a copy inside the store came to, whose CRC32C must be `expected` when
+/// that is given: stored, refused for good with the fallback, or `None` for a
+/// failure that a retry can end.
+fn copy_verdict(
+    copied: Result<&CopiedObject, &ObjectStoreError>,
+    expected: Option<u32>,
+) -> Option<Result<(), CopyFallback>> {
+    match (copied, expected) {
+        (Err(error), _) => CopyFallback::of(error).map(Err),
+        (Ok(_), None) => Some(Ok(())),
+        (Ok(CopiedObject { crc32c: None }), Some(_)) => Some(Err(CopyFallback::NoChecksum)),
+        (Ok(CopiedObject { crc32c }), expected) => (*crc32c == expected).then_some(Ok(())),
     }
 }
 

@@ -18,6 +18,7 @@
 //! What a pass leaves behind for each way it can end early.
 
 use super::*;
+use crate::tier_service::test_store::TestStore;
 
 /// A removal may start and end while the store does not answer, and a
 /// version stored after that brings the copy back.
@@ -539,13 +540,16 @@ fn given_keys_queued_long_ago_that_the_loaded_manifest_lists_when_the_peer_trims
 }
 
 #[test]
-fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_its_segment() {
+fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_and_serve_its_segment()
+ {
     let peer = peer_with(&[(0, 9)]);
     let own = Bucket {
         unanswered: Some("manifest-00000000000000000002.bin"),
         ..Bucket::default()
     };
-    let pass = Pass::of(manifest(None, &[(0, 9)])).copy_pass();
+    let listed = manifest(None, &[(0, 9)]);
+    let pass = Pass::of(listed.clone()).copy_pass();
+    let progress = Rc::clone(&pass.progress);
     let scopes = PassScopes::default();
     let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
     assert!(run.as_mut().now_or_never().is_none());
@@ -553,8 +557,9 @@ fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_co
     scopes.cancel();
     let outcome = run.now_or_never().expect("the pass ends");
 
-    assert_eq!(own.manifest(), Some(manifest(None, &[(0, 9)])));
+    assert_eq!(own.manifest(), Some(listed.clone()));
     assert_eq!(outcome.copied_segments, 1);
+    assert_eq!(*progress.stored(), Some(listed));
 }
 
 /// Nobody polls the create after it was submitted, as when its pass ended.
@@ -630,4 +635,103 @@ fn given_a_second_refusal_after_the_first_lapsed_when_one_pass_meets_both_should
     let once_each = BTreeMap::from([(CopyFallback::Denied, 1), (CopyFallback::Unsupported, 1)]);
     assert_eq!(outcome.refused, once_each);
     assert_eq!(outcome.streamed, once_each);
+}
+
+/// The store stored the `.index`, or refused its copy, and the pass never
+/// read the answer.
+#[test]
+fn given_an_object_without_an_answer_when_its_pass_is_cancelled_should_count_what_the_store_said() {
+    let peer = peer_with(&[(0, 9)]);
+    let index_len = index_bytes(0).len() as u64;
+    let (unsupported, denied) = (CopyFallback::Unsupported, CopyFallback::Denied);
+    for (copies_inside, refuses, counted) in [
+        (false, false, (index_len, 0, vec![unsupported], vec![])),
+        (true, false, (index_len, 1, vec![], vec![])),
+        (true, true, (0, 0, vec![], vec![denied])),
+    ] {
+        let mut own = server_side_bucket(&peer);
+        own.unanswered = Some(".index");
+        if refuses {
+            own.copy_error.set(Some(|| {
+                ObjectStoreError::Auth("403 AccessDenied".to_owned())
+            }));
+        }
+        let mut pass = Pass::of(manifest(None, &[(0, 9)]));
+        let probe = answered_probe(&peer);
+        if copies_inside {
+            pass.server_side = server_side_with(&probe, admitted());
+        }
+        let pass = pass.copy_pass();
+        let now = pass.now;
+        let scopes = PassScopes::default();
+        let mut run = pass
+            .run(&own, Some(unheld(Rc::clone(&peer))), &scopes)
+            .boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        let reasons = |counts: &BTreeMap<CopyFallback, usize>| counts.keys().copied().collect();
+        assert_eq!(
+            (
+                outcome.copied_bytes,
+                outcome.server_side_objects,
+                reasons(&outcome.streamed),
+                reasons(&outcome.refused),
+            ),
+            counted
+        );
+        assert_eq!(probe.refusal(now), refuses.then_some(denied));
+    }
+}
+
+/// Nobody polls the requests after they were submitted.
+#[compio::test]
+async fn given_objects_that_the_store_took_when_nobody_reads_the_answers_should_still_tell_of_them()
+{
+    let service = TierService::new(
+        TestStore::default(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let admits = admitted();
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let source = peer_source();
+    let tells = |request| {
+        let told = Rc::clone(&told);
+        move || told.borrow_mut().push(request)
+    };
+    let wait = |requests: usize| {
+        let told = Rc::clone(&told);
+        let wait = async move {
+            while told.borrow().len() < requests {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        compio::time::timeout(Duration::from_secs(10), wait)
+    };
+
+    let put = own.put(
+        "from",
+        PutBody::from_bytes("bytes"),
+        None,
+        &admits,
+        Box::new(tells("put")),
+        &token,
+    );
+    wait(1).await.expect("the put tells");
+    let copied = tells("copy");
+    let on_answer: OnCopyAnswer = Box::new(move |answer| {
+        assert!(answer.is_ok());
+        copied();
+    });
+    let copy = own.copy(&source, "from", "to", 5, &admits, on_answer, &token);
+    wait(2).await.expect("the copy tells");
+
+    drop((put, copy));
+    assert_eq!(*told.borrow(), ["put", "copy"]);
 }

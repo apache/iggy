@@ -257,6 +257,7 @@ pub fn repair_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -540,6 +541,7 @@ fn poll_read_result<B: MessageBus>(
             peer_segments: None,
         },
         fragments,
+        empty_permit: None,
         commit_offset: partition.offsets().commit_offset,
         last_matching_offset,
         message_count: u32::from(last_matching_offset.is_some()),
@@ -1066,7 +1068,7 @@ async fn replica_with_prepare_history_in(
     // Boot loads the offset directories that partition creation made.
     set_offset_dirs_under(&mut partition, std::path::Path::new(&partition_dir));
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         namespace,
@@ -1948,15 +1950,15 @@ impl DurableStorage for FailingPathStorage {
         if mode == OpenMode::Read {
             self.check(path)?;
         }
-        DiskStorage.open(path, mode).await
+        DiskStorage::default().open(path, mode).await
     }
 
     async fn create_directories(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.sync_directory(path).await
+        DiskStorage::default().sync_directory(path).await
     }
 
     async fn rename(
@@ -1964,11 +1966,11 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_file(path).await
+        DiskStorage::default().remove_file(path).await
     }
 
     async fn hard_link(
@@ -1976,28 +1978,28 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
     }
 
     async fn exists_following_links(&self, path: &std::path::Path) -> std::io::Result<bool> {
         self.check(path)?;
-        DiskStorage.exists_following_links(path).await
+        DiskStorage::default().exists_following_links(path).await
     }
 
     async fn entries(&self, path: &std::path::Path) -> std::io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn regular_files(&self, path: &std::path::Path) -> std::io::Result<RegularFiles> {
-        DiskStorage.regular_files(path).await
+        DiskStorage::default().regular_files(path).await
     }
 
     async fn remove_tree(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -2171,6 +2173,7 @@ mod chain_transfer;
 mod checkpoint_policy;
 mod consensus_tests;
 mod consumer_group_ownership;
+mod direct_window;
 mod disk_poll;
 mod empty_offsets;
 mod eviction;

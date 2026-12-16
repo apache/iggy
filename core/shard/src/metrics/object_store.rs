@@ -170,6 +170,45 @@ impl ShardMetrics {
     /// What the read cache of the shard did since the last take, see
     /// [`partitions::ReadCache::take_metrics`].
     pub fn record_remote_reads(&self, reads: &partitions::RemoteReadMetrics) {
+        let _: u64 = self
+            .local_read_block_hits_total
+            .inc_by(reads.local_block_hits);
+        let _: u64 = self
+            .local_read_block_misses_total
+            .inc_by(reads.local_block_misses);
+        let _: u64 = self
+            .local_read_block_evictions_total
+            .inc_by(reads.local_block_evictions);
+        let _: u64 = self
+            .remote_read_block_evictions_total
+            .inc_by(reads.remote_block_evictions);
+        let _: u64 = self
+            .local_read_ahead_hits_total
+            .inc_by(reads.local_read_ahead_hits);
+        let _: u64 = self
+            .read_ahead_unread_evictions_total
+            .inc_by(reads.unread_ahead_evictions);
+        let _: u64 = self
+            .poll_cache_hit_bytes_total
+            .inc_by(reads.cache_hit_bytes);
+        let _: u64 = self
+            .poll_ahead_hit_bytes_total
+            .inc_by(reads.ahead_hit_bytes);
+        let _: u64 = self
+            .poll_device_read_bytes_total
+            .inc_by(reads.local_device_bytes);
+        let _: u64 = self
+            .poll_bypass_read_bytes_total
+            .inc_by(reads.local_bypass_bytes);
+        let _: i64 = self
+            .local_read_demand_bytes_in_flight
+            .set(i64::try_from(reads.local_demand_bytes_in_flight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .local_read_ahead_bytes_in_flight
+            .set(i64::try_from(reads.local_ahead_bytes_in_flight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .read_cache_block_bytes_in_flight
+            .set(i64::try_from(reads.block_bytes_in_flight).unwrap_or(i64::MAX));
         let _: u64 = self.remote_read_block_hits_total.inc_by(reads.block_hits);
         let _: u64 = self
             .remote_read_block_misses_total
