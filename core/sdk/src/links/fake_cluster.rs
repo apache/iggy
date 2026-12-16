@@ -574,7 +574,8 @@ impl FakeCluster {
         })
     }
 
-    fn roster(&self) -> Vec<u8> {
+    /// The body of the roster that the replicas send.
+    pub(crate) fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
             name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),

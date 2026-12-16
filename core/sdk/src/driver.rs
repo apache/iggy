@@ -1699,7 +1699,8 @@ impl OperationDriver {
                 Err(error) if is_namespace_miss(&error) => {
                     // A backup can miss metadata that another client just created.
                     // Only the metadata primary can make this miss terminal.
-                    if self.is_metadata_primary(&link, replica, deadline).await {
+                    let roster_by = lookup_deadline(deadline, voters - asked);
+                    if self.is_metadata_primary(&link, replica, roster_by).await {
                         return Err(error);
                     }
                 }
@@ -1797,20 +1798,27 @@ impl OperationDriver {
         }
     }
 
-    /// Reads the roster on a ready link other than the metadata primary,
-    /// after the link to the metadata primary went away.
+    /// Reads the roster on the ready links other than that of the metadata
+    /// primary, after that link went away, until one roster names a new one.
+    /// A silent replica holds up the next one for [`lookup_deadline`] only.
+    /// Returns whether a read succeeded.
     async fn find_metadata_primary(&self, deadline: Instant) -> bool {
-        let primary = self.links.metadata_primary();
-        let other = self
-            .links
-            .ready_replicas()
-            .into_iter()
-            .find(|replica| Some(*replica) != primary);
-        if let Some(link) = other.and_then(|replica| self.links.link(Target::Replica(replica)).ok())
-        {
-            return self.read_roster(&link, deadline).await;
+        let lost = self.links.metadata_primary();
+        let mut others = self.links.ready_replicas();
+        others.retain(|replica| Some(*replica) != lost);
+        let count = others.len();
+        let mut answered = false;
+        for (asked, replica) in others.into_iter().enumerate() {
+            let Ok(link) = self.links.link(Target::Replica(replica)) else {
+                continue;
+            };
+            let answer_by = lookup_deadline(deadline, count - asked);
+            answered |= self.read_roster(&link, answer_by).await;
+            if self.links.metadata_primary() != lost {
+                return true;
+            }
         }
-        false
+        answered
     }
 
     /// Reads the roster on `link`, so the next attempt finds the metadata
@@ -2364,7 +2372,7 @@ fn patched_username(options: &WireOptions) -> Option<&str> {
         .and_then(|entry| std::str::from_utf8(entry.value).ok())
 }
 
-/// When a route lookup gives up on a replica with `replicas` left to ask, this
+/// When a route or roster lookup gives up on a replica with `replicas` left to ask, this
 /// one included. Each gets an equal share of the time to `deadline`, at most
 /// [`ROUTE_PROGRESS_INTERVAL`], and the last one gets the rest.
 fn lookup_deadline(deadline: Instant, replicas: usize) -> Instant {

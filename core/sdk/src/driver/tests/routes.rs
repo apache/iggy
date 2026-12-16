@@ -488,3 +488,30 @@ async fn given_a_new_primary_not_yet_ready_when_it_confirms_the_same_epoch_shoul
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_roster_read_after_a_namespace_miss_when_looking_a_route_up_should_ask_the_next_replica()
+ {
+    let f = Fixture::new().await;
+    let metadata_primary = f.driver.links.metadata_primary().unwrap();
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [Answer::Refuse(f.missing_topic())],
+    );
+    f.cluster.script(
+        &endpoint(metadata_primary),
+        GET_CLUSTER_METADATA_CODE,
+        [Answer::Silence],
+    );
+    let started = Instant::now();
+
+    f.send_messages().await.unwrap();
+
+    assert!(
+        started.elapsed() <= ROUTE_PROGRESS_INTERVAL + Duration::from_millis(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
+}
