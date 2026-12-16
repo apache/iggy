@@ -508,3 +508,60 @@ fn given_keys_queued_long_ago_that_the_loaded_manifest_lists_when_the_peer_trims
     assert_eq!(later.error, None);
     assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
 }
+
+#[test]
+fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_its_segment() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = Bucket {
+        unanswered: Some("manifest-00000000000000000002.bin"),
+        ..Bucket::default()
+    };
+    let pass = Pass::of(manifest(None, &[(0, 9)])).copy_pass();
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none());
+
+    scopes.cancel();
+    let outcome = run.now_or_never().expect("the pass ends");
+
+    assert_eq!(own.manifest(), Some(manifest(None, &[(0, 9)])));
+    assert_eq!(outcome.copied_segments, 1);
+}
+
+/// Nobody polls the create after it was submitted, as when its pass ended.
+#[compio::test]
+async fn given_a_version_that_the_store_took_when_nobody_reads_the_answer_should_still_tell_of_it()
+{
+    let service = TierService::new(
+        MemoryStore::new(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let told = Rc::new(Cell::new(0));
+    let create = || {
+        let told = Rc::clone(&told);
+        let on_stored = Box::new(move || told.set(told.get() + 1));
+        own.create_then("version", PutBody::from_bytes("v"), on_stored, &token)
+    };
+
+    let unread = create();
+    let stored = async {
+        while told.get() == 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), stored)
+        .await
+        .expect("the job tells of the version");
+    drop(unread);
+
+    let taken = create().await;
+    assert!(
+        matches!(taken, Err(ObjectStoreError::PreconditionFailed { .. })),
+        "{taken:?}"
+    );
+    assert_eq!(told.get(), 1, "a version that is taken was not stored");
+}

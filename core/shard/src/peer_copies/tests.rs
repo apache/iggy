@@ -188,6 +188,9 @@ struct Bucket {
     queued_bodies: RefCell<Vec<PutBody>>,
     /// The scopes of the jobs that wait for their slot.
     queued_scopes: RefCell<Vec<TierScopeToken>>,
+    /// The version whose key ends with this is stored, and the answer never
+    /// comes.
+    unanswered: Option<&'static str>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
     slow_listing: RefCell<Option<oneshot::Receiver<()>>>,
@@ -299,10 +302,11 @@ impl PeerCopyStore for Bucket {
         .boxed_local()
     }
 
-    fn create<'a>(
+    fn create_then<'a>(
         &'a self,
         key: &'a str,
         body: PutBody,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
@@ -322,6 +326,13 @@ impl PeerCopyStore for Bucket {
             };
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
+            on_stored();
+            if self
+                .unanswered
+                .is_some_and(|unanswered| key.ends_with(unanswered))
+            {
+                return future::pending().await;
+            }
             Ok(())
         }
         .boxed_local()

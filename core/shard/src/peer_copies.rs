@@ -479,10 +479,11 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         .boxed_local()
     }
 
-    fn create<'a>(
+    fn create_then<'a>(
         &'a self,
         key: &'a str,
         body: PutBody,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let request = TierJobRequest::new(TierJobClass::PeerCopyVersion, token.clone())
@@ -495,7 +496,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         let job = self.executor.submit(request, move |store| async move {
             ObjectStore::put(&*store, &key, body, &options)
                 .await
-                .map(drop)
+                .map(|_stored| on_stored())
         });
         async move {
             job.await
