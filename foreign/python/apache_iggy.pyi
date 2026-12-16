@@ -3286,7 +3286,7 @@ class IggyClient:
             `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
                 create on its own, so the final answer can be code 51. The token may exist with its value lost.
                 Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
-                until the operation is resolved or abandoned.
+                until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
                 Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
                 A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
                 operation settles. HTTP never raises this error.
