@@ -121,14 +121,19 @@ jobs:
           UI_VERSION: ${{ inputs.ui_version }}
         run: |
           set -euo pipefail
-          if [[ -z "$UI_VERSION" ]]; then
-            UI_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
-          fi
+          manifest=$(python3 -c 'import tomllib; print(tomllib.load(open("core/web_ui/Cargo.toml", "rb"))["package"]["version"])')
+          UI_VERSION=${UI_VERSION:-$manifest}
           if [[ ! "$UI_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$UI_VERSION" =~ ^0\.([0-4]\.|5\.0$) ]]; then
             echo "::error::Set ui_version to a stable Dioxus Web UI release after 0.5.0."
             exit 1
           fi
-          docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+          # A Web UI at the manifest version ships from this revision, so its image only
+          # exists after Publish, which checks it before pushing any image.
+          if [[ "$UI_VERSION" == "$manifest" ]]; then
+            echo "::notice::Web UI $UI_VERSION comes from this revision. Release it in the same vote and publish web-ui with the server."
+          else
+            docker buildx imagetools inspect "apache/iggy-web-ui:$UI_VERSION" >/dev/null
+          fi
 
       - name: Set up Helm
         if: steps.charts.outputs.targets != ''

@@ -190,7 +190,7 @@ class ChartRelease(unittest.TestCase):
         inspected = (self.root / "inspected").read_text().splitlines()
         self.assertEqual(
             [line.rsplit(":", 1)[-1] for line in inspected],
-            ["0.6.0", "0.6.0", "0.6.1"] * 2 + ["0.6.1"],
+            ["0.6.1", "0.6.0", "0.6.0", "0.6.1", "0.6.1"],
         )
 
     def test_edge(self):
