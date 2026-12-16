@@ -1071,6 +1071,9 @@ impl CopyPass {
             .map_err(|error| format!("listing the copy failed: {error}"))?
             .into_iter()
             .collect();
+        // Before the pass changes the copy, so a key that leaves it then
+        // waits out the grace from that moment.
+        outcome.unqueue(|key| self.names(held, key));
         let named = self.keys_of(&held.manifest);
         for key in listed.iter().filter(|key| !named.contains(*key)) {
             outcome.queue(key.clone(), self.now);
@@ -1705,16 +1708,8 @@ impl CopyPass {
         let Some(held) = held.as_ref().filter(|_| !pending.is_empty()) else {
             return Ok(());
         };
-        let version_key = self
-            .copy_root
-            .manifest_version_key(&self.wanted.prefix, held.version);
         pending.retain(|pending| {
-            let named = pending.key == version_key
-                || self
-                    .segment_of(&pending.key)
-                    .is_some_and(|(start_offset, end_offset)| {
-                        lists(&held.manifest, start_offset, end_offset)
-                    });
+            let named = self.names(held, &pending.key);
             if named {
                 let _: bool = queued.remove(&pending.key);
             }
@@ -1744,6 +1739,18 @@ impl CopyPass {
         let due: HashSet<String> = due.into_iter().collect();
         outcome.unqueue(|key| due.contains(key));
         Ok(())
+    }
+
+    /// Whether `key` is that of the version of `held`, or of an object of a
+    /// segment that it lists.
+    fn names(&self, held: &HeldCopy, key: &str) -> bool {
+        self.segment_of(key).map_or_else(
+            || {
+                self.copy_root.parse_manifest_version_key(key)
+                    == Some((self.wanted.prefix, held.version))
+            },
+            |(start_offset, end_offset)| lists(&held.manifest, start_offset, end_offset),
+        )
     }
 
     /// Whether no primary stores and lists `key` again: it names no segment

@@ -739,6 +739,49 @@ fn given_a_join_that_waits_when_its_segment_is_listed_should_start_the_grace_of_
     }
 }
 
+/// The copies of the sources failed here at first, another primary listed
+/// them, and this one reads its version after the merge committed.
+#[test]
+fn given_sources_queued_long_ago_that_the_loaded_manifest_lists_when_a_merge_replaces_them_should_start_their_grace_again()
+ {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let wanted = listing(vec![merged]);
+    let sources = keys_of(&[(0, 9), (10, 19)]);
+    let started_at = 12 * HOUR;
+
+    let outcome = Pass {
+        pending: sources
+            .iter()
+            .map(|key| PendingDelete {
+                key: key.clone(),
+                since: 10 * HOUR,
+            })
+            .collect(),
+        now: started_at,
+        ..Pass::of(wanted.clone())
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.composed_segments, 1);
+    assert_eq!(own.manifest(), Some(wanted.clone()));
+    assert_eq!(outcome.deleted, 0, "polls planned before may read them");
+    assert_eq!(queued(&outcome), sources);
+    assert!(
+        outcome
+            .pending
+            .iter()
+            .all(|pending| pending.since == started_at)
+    );
+
+    let later = Pass::after(&outcome, wanted, started_at + HOUR).run(&own, Some(&peer));
+
+    assert_eq!(later.error, None);
+    assert_eq!(objects(own.deletes.borrow().iter()).len(), 4);
+}
+
 /// A store that joins one source per part. Once armed, it refuses the next
 /// version of a copy manifest while the first part copy is in flight, and
 /// that part copy ends only after the pass heard of it.
