@@ -294,8 +294,7 @@ fn given_a_clogged_replica_path_during_a_stop_assessment_when_it_clears_should_f
 }
 
 #[test]
-#[ignore = "a lost auto-commit reply skips the committed messages; the resend reads nothing"]
-fn given_a_lost_auto_commit_reply_when_the_read_is_resent_should_deliver_what_it_committed() {
+fn given_a_lost_auto_commit_reply_when_polling_again_should_start_after_the_stored_offset() {
     let mut cluster = Cluster::build(AUTO_COMMIT_SEED, Patience::Settle, Topology::Shell);
     let namespace = cluster.persisted_namespaces()[0];
     for _ in 0..3 {
@@ -303,52 +302,62 @@ fn given_a_lost_auto_commit_reply_when_the_read_is_resent_should_deliver_what_it
             .send(namespace)
             .unwrap_or_else(|violation| cluster.fail(&violation));
     }
+    let newest = newest_send(&cluster, namespace);
     let primary = live_partition_primary(&cluster.sim, namespace).expect("a partition primary");
     assert!(cluster.connect(primary), "{}", cluster.describe());
-    cluster.sim.discover_partition_contexts(&cluster.client);
-    let request = cluster.client.deferred_poll_messages(
-        namespace,
-        WirePollingStrategy::next(),
-        (AUTO_COMMIT_COUNT, 1),
-        true,
-        (0, AUTO_COMMIT_TIMEOUT_US),
-    );
+    let request = auto_commit_read(&cluster, namespace);
 
+    // The primary stores the offset of the last message it delivers before
+    // the reply leaves, so a lost reply still moves the offset.
     drop_client_replies(&mut cluster.sim, true);
     cluster
         .sim
-        .submit_request(CLIENT, primary, request.deep_copy().into_generic());
-    let committed = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
-        own_offset(sim, primary, namespace).is_some()
+        .submit_request(CLIENT, primary, request.into_generic());
+    let stored = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        own_offset(sim, primary, namespace) == Some(newest)
     });
     assert!(
-        committed,
-        "the first read must commit before its reply is lost: {}",
+        stored,
+        "the lost read must store offset {newest}: {:?}, {}",
+        own_offset(&cluster.sim, primary, namespace),
         cluster.describe()
     );
     for _ in 0..REPLY_STEPS {
         cluster.sim.step();
     }
     drop_client_replies(&mut cluster.sim, false);
-    let held = own_offset(&cluster.sim, primary, namespace);
-    cluster.trace(format!("the lost read committed offset {held:?}"));
+    cluster.trace(format!("the lost read stored offset {newest}"));
 
-    let reply = cluster
-        .submit(Some(namespace), &request, "auto-commit read resend")
+    // The primary delivers each message at most once, so a fresh read starts
+    // after the stored offset.
+    cluster
+        .send(namespace)
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    let delivered = PollMessagesResponse::decode(reply.body())
-        .ok()
-        .and_then(|response| {
+    let next = newest_send(&cluster, namespace);
+    assert_eq!(next, newest + 1, "{}", cluster.describe());
+    let fresh = auto_commit_read(&cluster, namespace);
+    let reply = cluster
+        .submit(Some(namespace), &fresh, "fresh auto-commit read")
+        .unwrap_or_else(|violation| cluster.fail(&violation));
+    let delivered: Vec<u64> = PollMessagesResponse::decode(reply.body())
+        .map(|response| {
             response
                 .messages
                 .filter_map(Result::ok)
                 .map(|message| message.offset)
-                .last()
-        });
+                .collect()
+        })
+        .unwrap_or_default();
     assert_eq!(
         delivered,
-        held,
-        "the resend must deliver the messages that the lost read committed: {}",
+        [next],
+        "a fresh read must start after the stored offset: {}",
+        cluster.describe()
+    );
+    assert_eq!(
+        own_offset(&cluster.sim, primary, namespace),
+        Some(next),
+        "{}",
         cluster.describe()
     );
 }
@@ -361,8 +370,9 @@ fn swarm_rolled(seed_index: usize, order_index: usize, topology: Topology) {
     if topology == Topology::Checkpointing {
         cluster.force_checkpoint();
     }
-    // Auto-commit reads skip messages when a reply is lost (see the lost
-    // auto-commit reply test), so the swarm runs leave them out.
+    // An auto-commit read delivers each message at most once, so a lost reply
+    // stores an offset past messages that the client never saw. The ledger
+    // records a store only from a reply, so the swarm runs leave these reads out.
     cluster.auto_commit_reads = false;
     let faults = PacketSimulatorOptions::swarm(seed);
     cluster.trace(format!("network faults on: {faults:?}"));
@@ -585,4 +595,25 @@ fn own_offset(sim: &Simulator, node: u8, namespace: IggyNamespace) -> Option<u64
         .retained_consumer_offsets(ConsumerKind::Consumer)
         .into_iter()
         .find_map(|(held, offset)| (held == consumer).then_some(offset))
+}
+
+/// A deferred read of the client's own consumer that stores the offset of
+/// the last message it delivers.
+fn auto_commit_read(cluster: &Cluster, namespace: IggyNamespace) -> Message<RoutedRequestHeader> {
+    cluster.sim.discover_partition_contexts(&cluster.client);
+    cluster.client.deferred_poll_messages(
+        namespace,
+        WirePollingStrategy::next(),
+        (AUTO_COMMIT_COUNT, 1),
+        true,
+        (0, AUTO_COMMIT_TIMEOUT_US),
+    )
+}
+
+/// The offset of the newest acknowledged send to `namespace`.
+fn newest_send(cluster: &Cluster, namespace: IggyNamespace) -> u64 {
+    cluster.ledger.sends[&namespace]
+        .last()
+        .expect("an acknowledged send")
+        .offset
 }

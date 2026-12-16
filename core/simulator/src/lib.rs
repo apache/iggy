@@ -423,6 +423,13 @@ pub struct Simulator {
     /// Clients that ping every voter on a fixed period, as an SDK pings each
     /// of its connections. See [`Self::start_client_heartbeats`].
     client_heartbeats: Vec<ClientHeartbeat>,
+    /// The shard that serves the connection of a client on a voter in shell
+    /// mode, chosen at its first frame. Production homes a socket on one shard,
+    /// so the login, the requests and the pings of a connection share the
+    /// session state of that shard. A stop of the voter ends the connection.
+    client_homes: HashMap<(u128, u8), usize>,
+    /// A check that runs after every step, see [`Self::observe_steps`].
+    step_observer: Option<StepObserver>,
     /// Dispatch-shell mode: inbound client packets go through the real
     /// `on_client_request` handler (see
     /// [`shard::IggyShard::deliver_client_request`]) instead of raw `dispatch`
@@ -449,6 +456,9 @@ pub struct Simulator {
     // The liveness fence directory survives replica restarts and is removed last.
     system_directory: Option<tempfile::TempDir>,
 }
+
+/// A check that runs after every step of a [`Simulator`].
+type StepObserver = Box<dyn FnMut(&Simulator)>;
 
 /// The `PING` of one client and the network tick of its next round.
 struct ClientHeartbeat {
@@ -690,6 +700,8 @@ impl Simulator {
             partition_sent_views: HashMap::new(),
             deferred_client_replies: Vec::new(),
             client_heartbeats: Vec::new(),
+            client_homes: HashMap::new(),
+            step_observer: None,
             seed,
             shell,
             cluster_mode,
@@ -1249,7 +1261,14 @@ impl Simulator {
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
         // Phase 0: Fire the pumps' consensus-tick timers.
         self.tick_consensus();
-        self.exchange_packets()
+        let client_replies = self.exchange_packets();
+
+        if let Some(mut observer) = self.step_observer.take() {
+            observer(self);
+            self.step_observer = Some(observer);
+        }
+
+        client_replies
     }
 
     /// Phases 1 to 3 of [`Self::step_with_senders`] without the consensus tick
@@ -1288,7 +1307,11 @@ impl Simulator {
                             // `resolve_partition_request_namespace` decodes them
                             // here. Replica-sourced consensus frames route raw.
                             ProcessId::Client(client_id) if self.shell => {
-                                replica.shards[entry]
+                                // The draw above still happens, so pinning a
+                                // connection leaves every other homing unchanged.
+                                let home =
+                                    *self.client_homes.entry((client_id, id)).or_insert(entry);
+                                replica.shards[home]
                                     .deliver_client_request(client_id, packet.message);
                             }
                             ProcessId::Client(_) => {
@@ -1384,6 +1407,17 @@ impl Simulator {
         self.network.tick();
 
         client_replies
+    }
+
+    /// Run `observer` after every step until [`Self::stop_observing_steps`], so
+    /// a check sees every state that a driver helper steps through.
+    pub fn observe_steps(&mut self, observer: impl FnMut(&Self) + 'static) {
+        self.step_observer = Some(Box::new(observer));
+    }
+
+    /// Stop the check of [`Self::observe_steps`].
+    pub fn stop_observing_steps(&mut self) {
+        self.step_observer = None;
     }
 
     /// Stamp a metadata snapshot watermark on one replica, standing in for a
@@ -1943,6 +1977,8 @@ impl Simulator {
         // Block all network links to/from this process.
         self.network
             .process_disable(ProcessId::Replica(replica_index));
+        self.client_homes
+            .retain(|(_, replica), _| *replica != replica_index);
         for outbox in &self.outboxes {
             outbox.set_replica_down(replica_index, true);
         }
