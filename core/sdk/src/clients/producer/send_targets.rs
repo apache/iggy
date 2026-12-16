@@ -243,7 +243,7 @@ impl ProducerCore {
             None
         } else {
             crate::clients::with_client!(self, client => {
-                Ok::<_, IggyError>(client.routed_partition_count(stream, topic).await)
+                client.routed_partition_count(stream, topic).await
             })?
         };
         let partitions_count = match routed {

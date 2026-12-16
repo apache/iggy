@@ -578,6 +578,37 @@ async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_n
     assert_eq!(target.unwrap(), SendTarget::Partition(3));
 }
 
+#[tokio::test]
+async fn given_an_http_client_when_a_server_picks_the_partition_should_not_look_for_its_count() {
+    let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
+    let http = IggyRwLock::new(ClientWrapper::Http(client));
+    let nested = IggyClient::create(
+        ClientWrapper::Http(HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap()),
+        None,
+        None,
+    );
+    for client in [http, IggyRwLock::new(ClientWrapper::Iggy(nested))] {
+        let producer = background_producer(client);
+        let (stream, topic) = (producer.stream(), producer.topic());
+        let partitioning = Partitioning::balanced();
+
+        let routed = producer
+            .core
+            .client
+            .read()
+            .await
+            .routed_partition_count(stream, topic)
+            .await;
+        let target = producer
+            .core
+            .target_partition(stream, topic, &[], Some(Arc::new(partitioning)))
+            .await;
+
+        assert_eq!(routed, Err(IggyError::FeatureUnavailable));
+        assert_eq!(target.unwrap(), SendTarget::Unknown);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_should_look_up_the_topic_once()
  {

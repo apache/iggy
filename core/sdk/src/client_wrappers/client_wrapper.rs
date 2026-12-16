@@ -258,13 +258,14 @@ impl ClientWrapper {
         }
     }
 
-    /// The partition count of the topic that its cached routes tell, without a request. HTTP
-    /// caches no routes.
+    /// The partition count of the topic that its cached routes tell, without a request. HTTP has
+    /// no routes, and its server picks the partition, so there it is
+    /// [`IggyError::FeatureUnavailable`].
     pub(crate) async fn routed_partition_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
-    ) -> Option<u32> {
+    ) -> Result<Option<u32>, IggyError> {
         match self {
             Self::Iggy(client) => {
                 Box::pin(
@@ -276,10 +277,10 @@ impl ClientWrapper {
                 )
                 .await
             }
-            Self::Http(_) => None,
-            Self::Tcp(client) => client.routed_partition_count(stream, topic),
-            Self::Quic(client) => client.routed_partition_count(stream, topic),
-            Self::WebSocket(client) => client.routed_partition_count(stream, topic),
+            Self::Http(_) => Err(IggyError::FeatureUnavailable),
+            Self::Tcp(client) => Ok(client.routed_partition_count(stream, topic)),
+            Self::Quic(client) => Ok(client.routed_partition_count(stream, topic)),
+            Self::WebSocket(client) => Ok(client.routed_partition_count(stream, topic)),
         }
     }
 
