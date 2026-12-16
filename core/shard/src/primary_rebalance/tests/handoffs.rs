@@ -333,7 +333,8 @@ fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass()
 /// View changes that a peer or a failover started load the same I/O lane, so
 /// they count against the limit of the pass.
 #[test]
-fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pass_until_one_ends() {
+fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pass_until_one_ends()
+ {
     let (shard, _inbox) = owner();
     let partitions = shard.plane.partitions();
     let led = IggyNamespace::new(1, 1, 0);
@@ -367,7 +368,8 @@ fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pas
 /// A view change whose target never answers outlives its status timeout. It
 /// then waits for its peers, not for the I/O lane, so it stops holding the pass.
 #[test]
-fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_start_the_pass() {
+fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_start_the_pass()
+ {
     let (shard, _inbox) = owner();
     let partitions = shard.plane.partitions();
     let led = IggyNamespace::new(1, 1, 0);
@@ -411,31 +413,114 @@ fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
     }
 }
 
-/// Each node of `nodes` answers a heartbeat of every partition on this shard
-/// with the reply `flags`, as a backup in normal status does.
+/// Every partition on this shard sends its next heartbeat, and each node of
+/// `nodes` answers it with the reply `flags`, as a backup in normal status
+/// does.
 pub(super) fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
-    let partitions = shard.plane.partitions();
+    static HEARTBEAT: AtomicU64 = AtomicU64::new(1);
+    let heartbeat = HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+    shard.note_heartbeats_sent(&heartbeats(shard, heartbeat));
     for &node in nodes {
-        let entries: Vec<_> = partitions
-            .namespaces()
-            .filter_map(|namespace| partitions.get_by_ns(namespace))
-            .map(IggyPartition::consensus)
-            .filter_map(|consensus| {
-                let mut entry = CommitReplyEntry::new(
+        reply_to_heartbeat(shard, node, heartbeat, flags);
+    }
+}
+
+/// The heartbeat numbered `heartbeat` of every partition on this shard.
+fn heartbeats(shard: &TestShard, heartbeat: u64) -> Vec<QueuedCommit> {
+    let partitions = shard.plane.partitions();
+    partitions
+        .namespaces()
+        .filter_map(|namespace| partitions.get_by_ns(namespace))
+        .map(|partition| {
+            let consensus = partition.consensus();
+            QueuedCommit {
+                entry: CommitEntry::new(
                     consensus.group(),
                     consensus.partition_incarnation(),
                     consensus.view(),
                     0,
-                    consensus.members().member(node)?,
-                    0,
-                );
-                entry.flags = flags;
-                Some(entry)
-            })
-            .collect();
-        let batch = encode_commit_reply_batch(CLUSTER, node, &entries).expect("reply batch");
-        shard.on_commit_reply(&batch);
-    }
+                    heartbeat,
+                    HeartbeatState::Eager,
+                    consensus.replica(),
+                    consensus.configuration_epoch(),
+                ),
+                member: 1,
+            }
+        })
+        .collect()
+}
+
+/// The reply of `node` to the heartbeat `heartbeat` of every partition on this
+/// shard arrives.
+fn reply_to_heartbeat(shard: &TestShard, node: u8, heartbeat: u64, flags: u8) {
+    let partitions = shard.plane.partitions();
+    let entries: Vec<_> = partitions
+        .namespaces()
+        .filter_map(|namespace| partitions.get_by_ns(namespace))
+        .map(IggyPartition::consensus)
+        .filter_map(|consensus| {
+            let mut entry = CommitReplyEntry::new(
+                consensus.group(),
+                consensus.partition_incarnation(),
+                consensus.view(),
+                heartbeat,
+                consensus.members().member(node)?,
+                0,
+            );
+            entry.flags = flags;
+            Some(entry)
+        })
+        .collect();
+    let batch = encode_commit_reply_batch(CLUSTER, node, &entries).expect("reply batch");
+    shard.on_commit_reply(&batch);
+}
+
+/// A reply says whether its sender took the partition when the heartbeat it
+/// answers arrived. One from before the pass says nothing about now, and an
+/// old one can arrive after a newer one.
+#[compio::test]
+async fn given_replies_to_old_heartbeats_when_handing_off_should_wait_for_one_to_a_heartbeat_of_the_pass()
+ {
+    const BEFORE_THE_PASS: u64 = 5;
+    const FIRST_OF_THE_PASS: u64 = 6;
+    const SECOND_OF_THE_PASS: u64 = 7;
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let send = async |heartbeat| {
+        shard.shard_ticks.set(shard.shard_ticks.get() + 1);
+        for queued in heartbeats(&shard, heartbeat) {
+            shard.commit_outbox.push(CLUSTER, 0, TARGET, queued);
+        }
+        shard.bus.disconnected.set(true);
+        shard.flush_commit_outbox().await;
+        shard.bus.disconnected.set(false);
+    };
+    let handed_off = || {
+        shard.tick_primary_handoff();
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        partition.primary_transfer_pending()
+    };
+    shard.bus.links_down.set(1 << SOURCE);
+
+    send(BEFORE_THE_PASS).await;
+    shard.begin_primary_handoff();
+    reply_to_heartbeat(&shard, TARGET, BEFORE_THE_PASS, 0);
+    assert!(!handed_off(), "the reply is from before the pass");
+
+    send(FIRST_OF_THE_PASS).await;
+    reply_to_heartbeat(&shard, TARGET, BEFORE_THE_PASS, 0);
+    assert!(!handed_off(), "the reply still is from before the pass");
+
+    send(SECOND_OF_THE_PASS).await;
+    let leaving = CommitReplyEntry::LEAVING;
+    reply_to_heartbeat(&shard, TARGET, SECOND_OF_THE_PASS, leaving);
+    reply_to_heartbeat(&shard, TARGET, FIRST_OF_THE_PASS, 0);
+    assert!(!handed_off(), "the target turned it down since");
+
+    reply_to_heartbeat(&shard, TARGET, SECOND_OF_THE_PASS + 1, 0);
+    assert!(handed_off());
 }
 
 /// The ticks a pass waits for a member in sync to answer a heartbeat of the
@@ -810,7 +895,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
         handed_off: vec![(namespace, now + GRANT_TIMEOUT)],
         given: Box::new([0; HANDOFF_NODES]),
         leaving: 0,
-        answered: BTreeMap::new(),
+        answers: HeartbeatAnswers::default(),
         began_at: 0,
     };
 
