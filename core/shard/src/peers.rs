@@ -401,7 +401,8 @@ where
 }
 
 /// Reads of a peer that one job serves on the read slot it holds, see
-/// [`PeerReads::hold`].
+/// [`PeerReads::hold`]. Ranged reads alone: the body of a put that streams
+/// asks for nothing else.
 struct HeldReads {
     origin: String,
     status: SharedPeerStatus,
