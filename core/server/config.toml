@@ -1861,7 +1861,10 @@ handshake_grace = "10 s"
 # alone. The uploads of sealed segments take one slot of 'uploads' less than
 # there are, at least one and at most 8, and leave 64 MiB of 'upload_bytes', so
 # manifests and other small puts do not wait behind them: keep 'uploads' at 2 or
-# more, and 'upload_bytes' above the segment size. A shard paces those uploads:
+# more, and 'upload_bytes' at least 64 MiB above the largest segment. That one
+# is larger than the segment size, by up to message_bus.max_message_size: a
+# segment ends with the whole batch that fills it. A larger segment still
+# uploads, but other puts may wait until it ends. A shard paces those uploads:
 # it reads sealed segments from the disk a quarter faster than its partitions
 # fill new ones, twice that for a partition with more than one segment waiting,
 # and at least 16 MiB/s in all. Polls that read from the store are demand
