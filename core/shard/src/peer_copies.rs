@@ -82,8 +82,8 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PassProgress, PassScopes,
-    PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
+    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, OnCopyAnswer, PassProgress,
+    PassScopes, PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
     ServerSideCopy,
 };
 
@@ -532,6 +532,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let request =
@@ -546,7 +547,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             admits()?;
             ObjectStore::put(&*store, &key, body, &options)
                 .await
-                .map(drop)
+                .map(|_stored| on_stored())
         });
         async move {
             job.await
@@ -629,13 +630,17 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         to: &'a str,
         size: u64,
         admits: &'a PeerAdmits,
+        on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
         let (source, from, to) = (source.clone(), from.to_owned(), to.to_owned());
         let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {
-            ObjectStore::copy_from_admitted(&*store, &source, &from, &to, size, &*admits).await
+            let copied =
+                ObjectStore::copy_from_admitted(&*store, &source, &from, &to, size, &*admits).await;
+            on_answer(copied.as_ref());
+            copied
         });
         async move {
             job.await

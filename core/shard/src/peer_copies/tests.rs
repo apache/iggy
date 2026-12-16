@@ -188,8 +188,8 @@ struct Bucket {
     queued_bodies: RefCell<Vec<PutBody>>,
     /// The scopes of the jobs that wait for their slot.
     queued_scopes: RefCell<Vec<TierScopeToken>>,
-    /// The version whose key ends with this is stored, and the answer never
-    /// comes.
+    /// The store takes the request of the key that ends with this, and its
+    /// answer never comes.
     unanswered: Option<&'static str>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
@@ -278,6 +278,7 @@ impl PeerCopyStore for Bucket {
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
@@ -303,6 +304,8 @@ impl PeerCopyStore for Bucket {
             };
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
+            on_stored();
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
@@ -333,12 +336,7 @@ impl PeerCopyStore for Bucket {
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
             on_stored();
-            if self
-                .unanswered
-                .is_some_and(|unanswered| key.ends_with(unanswered))
-            {
-                return future::pending().await;
-            }
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
@@ -404,6 +402,7 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         _size: u64,
         admits: &'a PeerAdmits,
+        on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
@@ -413,6 +412,8 @@ impl PeerCopyStore for Bucket {
                 .set(self.most_copies_in_flight.get().max(in_flight));
             let copied = self.copy_inside(source, from, to, admits, token).await;
             self.copies_in_flight.set(self.copies_in_flight.get() - 1);
+            on_answer(copied.as_ref());
+            self.answered(to).await;
             copied
         }
         .boxed_local()
@@ -420,6 +421,16 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
+    /// The answer to the request of `key`.
+    async fn answered(&self, key: &str) {
+        if self
+            .unanswered
+            .is_some_and(|unanswered| key.ends_with(unanswered))
+        {
+            future::pending::<()>().await;
+        }
+    }
+
     /// Whether the job of `token` that writes `key` waits for its slot for
     /// good.
     fn queues(&self, key: &str, token: &TierScopeToken) -> bool {
