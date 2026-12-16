@@ -69,15 +69,28 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
         {
             HttpResponseMessage response = await base.SendAsync(CloneRequest(request, bufferedContent),
                 cancellationToken);
-            if (!await IsRetryableAsync(request, response, cancellationToken)
-                || Environment.TickCount64 >= deadline)
+            if (!await IsRetryableAsync(request, response, cancellationToken))
             {
                 return response;
             }
 
             var delay = response.Headers.RetryAfter?.Delta ?? RetryInterval;
-            response.Dispose();
+            if (Environment.TickCount64 + (long)delay.TotalMilliseconds >= deadline)
+            {
+                return response;
+            }
+
+            // An unread body would hold its connection during the delay.
+            await response.Content.ReadAsByteArrayAsync(cancellationToken);
             await Task.Delay(delay, cancellationToken);
+
+            // The delay can end late, and no attempt starts past the deadline.
+            if (Environment.TickCount64 >= deadline)
+            {
+                return response;
+            }
+
+            response.Dispose();
         }
     }
 
