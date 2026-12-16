@@ -1165,7 +1165,7 @@ async fn direct_floor_keeps_the_replay_budget_until_the_replacement_checkpoint_i
     }
 }
 
-async fn check_replay_budget(replicas: u8, restart_before_replacement: bool) {
+async fn check_replay_budget(replicas: u8, restart_first: bool) {
     // Two three-block prepares do not fit. One plus a single-block prepare does.
     const LARGE: &[u8] = &[7; 2 * BLOCK_SIZE];
     let budget = Rc::new(RepairRingBudget::new(5 * BLOCK_SIZE));
@@ -1185,10 +1185,8 @@ async fn check_replay_budget(replicas: u8, restart_before_replacement: bool) {
     Box::pin(partition.open_persistence()).await.unwrap();
     let revision = partition.created_revision();
     let mount = |partition: &IggyPartition<RecordingBus>| {
-        partition
-            .log
-            .journal()
-            .inner
+        let journal = &partition.log.journal().inner;
+        journal
             .attach_ring_budget(Rc::clone(&budget), partition.namespace())
             .unwrap();
     };
@@ -1235,7 +1233,7 @@ async fn check_replay_budget(replicas: u8, restart_before_replacement: bool) {
         }
     }
     assert_eq!(persistence.checkpoint_op(), 1);
-    if !restart_before_replacement {
+    if !restart_first {
         if replicas > 1 {
             dispatch_io(&partition);
         }
@@ -1255,16 +1253,30 @@ async fn check_replay_budget(replicas: u8, restart_before_replacement: bool) {
     drop(persistence);
     drop(partition);
 
-    let restored = Box::pin(reboot(&config, revision, replicas)).await;
+    let mut restored = Box::pin(reboot(&config, revision, replicas)).await;
     mount(&restored);
     let journal = &restored.log.journal().inner;
     assert_eq!(journal.repair_header(2).unwrap().checksum, parent);
-    if restart_before_replacement {
-        assert!(journal.repair_entry(1).is_some());
-        assert!(other_journal.append(contender).await.is_err());
-    } else {
-        assert!(journal.repair_entry(1).is_none());
+    assert_eq!(journal.repair_entry(1).is_some(), restart_first);
+    if restart_first {
+        assert!(other_journal.append(contender.clone()).await.is_err());
+        if replicas == 1 {
+            Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+            other_journal.append(contender).await.unwrap();
+        }
     }
+}
+
+async fn replace_restored_checkpoint(
+    restored: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    restored.consensus.advance_commit_max(2);
+    Box::pin(restored.commit_journal(config)).await;
+    restored.persistence.as_ref().unwrap().request_checkpoint();
+    Box::pin(run_checkpoint(restored, config)).await;
+    assert_eq!(restored.persistence.as_ref().unwrap().checkpoint_op(), 2);
+    assert!(restored.log.journal().inner.repair_entry(1).is_none());
 }
 
 /// On the I/O lane, a commit that flushes ops below a started checkpoint

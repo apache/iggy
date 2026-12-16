@@ -122,6 +122,14 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             .ok_or(PartitionInstallError::RepairFloorFull)
     }
 
+    pub(crate) fn checkpoint_durable(&self, checkpoint_op: u64) {
+        // A single replica only puts the restored checkpoint in the repair ring.
+        if self.disk_io() == DiskIo::Direct && !self.repair_retention.get() && checkpoint_op > 0 {
+            self.forget_released_through(checkpoint_op - 1);
+        }
+        self.release_drained_floor();
+    }
+
     pub(crate) fn release_drained_floor(&self) {
         if self.disk_io() == DiskIo::Direct
             && let Some(charge) = self.ring_charge.borrow().as_ref()

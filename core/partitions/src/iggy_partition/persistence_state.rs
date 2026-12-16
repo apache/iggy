@@ -883,7 +883,7 @@ where
                 if checkpoint_op < through {
                     return Ok(None);
                 }
-                self.log.journal().inner.release_drained_floor();
+                self.log.journal().inner.checkpoint_durable(checkpoint_op);
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Reclaim(checkpoint_op));
                 Ok(Some(crate::PartitionIoStep::Progress))
             }
@@ -1067,7 +1067,10 @@ where
             .pending_retry_checkpoint
             .is_some_and(|through| persistence.checkpoint_op() >= through)
         {
-            self.log.journal().inner.release_drained_floor();
+            self.log
+                .journal()
+                .inner
+                .checkpoint_durable(persistence.checkpoint_op());
         }
         // The file lane must persist the superblock before WAL acks can advance.
         if self.superblock.is_some() && self.consensus.needs_superblock_persist() {
