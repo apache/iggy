@@ -434,21 +434,24 @@ where
         let from_op = consensus
             .view_log_repair_op()
             .unwrap_or_else(|| consensus.commit_min() + 1);
-        let retarget = partition
-            .repair_mut()
+        let Some(replaced) = partition
+            .repair()
+            .copied()
             .filter(|session| session.peer != primary)
-            .map(|session| {
-                session.peer = primary;
-                session.nonce = iggy_common::random_id::get_uuid();
-                session.from_op = from_op;
-                session.requested_from = Some(from_op);
-                session.idle_ticks = 0;
-                (session.nonce, session.fetch_to_op)
-            });
-        let Some((nonce, to_op)) = retarget else {
+        else {
             return;
         };
-        partition.note_repair_request();
+        let (nonce, to_op) = (iggy_common::random_id::get_uuid(), replaced.fetch_to_op);
+        // A session of its own: what the replaced peer served, and how long it
+        // took, says nothing about the primary.
+        partition.set_repair(Some(partitions::RepairSession {
+            peer: primary,
+            nonce,
+            from_op,
+            requested_from: Some(from_op),
+            idle_ticks: 0,
+            ..replaced
+        }));
         tracing::warn!(
             target: "shard",
             shard = self.id,

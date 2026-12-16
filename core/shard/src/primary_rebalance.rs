@@ -44,8 +44,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrimaryRebalanceHeader,
-    PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -248,12 +248,14 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod answers;
 mod grants;
 mod losses;
 mod shedding;
 #[cfg(test)]
 mod tests;
 
+use answers::HeartbeatAnswers;
 use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
@@ -412,11 +414,11 @@ pub enum PrimaryHandoff {
         /// Peers that hand a partition to this node, one bit per node. They
         /// leave too, so they get none.
         leaving: u32,
-        /// The nodes that answered a heartbeat of each led partition since the
-        /// pass began, one bit per node.
-        answered: BTreeMap<IggyNamespace, u32>,
-        /// The shard tick when the pass began.
-        began_at: u64,
+        /// What the peers replied to the heartbeats of the pass.
+        answers: HeartbeatAnswers,
+        /// The shard tick by which every peer had the time to answer a
+        /// heartbeat of each partition.
+        answers_due_at: u64,
     },
     /// The pass of a node that leaves visited every partition, and its view
     /// changes ended.
@@ -459,7 +461,7 @@ impl TargetBackoff {
     }
 
     /// A node that lost a primary that no move planned sits out the whole
-    /// watch, then gets one move at a time, as after a failed move.
+    /// watch, then gets one move first, as after a failed move.
     fn record_loss(&mut self, now: Instant) {
         self.setback_at = Some(now);
         let until = now + MOVE_WATCH_INTERVAL;
@@ -467,10 +469,10 @@ impl TargetBackoff {
         self.wait = self.wait.max(MOVE_HOLD_INTERVAL);
     }
 
-    /// Whether a move granted at `granted_at` that its target held for the
-    /// whole watch clears the backoff. One granted before the latest setback
-    /// says nothing about the target since.
-    fn cleared_by(self, granted_at: Instant) -> bool {
+    /// Whether a move granted at `granted_at` that its target held counts for
+    /// the target. One granted before the latest setback says nothing about the
+    /// target since.
+    fn granted_after_setback(self, granted_at: Instant) -> bool {
         self.setback_at.is_none_or(|setback| granted_at > setback)
     }
 }
@@ -674,8 +676,13 @@ impl PrimaryRebalance {
     /// A probe the bus refused never left this node, so nothing can answer it.
     /// The peer is probed again at the regular cadence, not after the timeout,
     /// and gets the reports that probe carried in the next one.
-    fn forget_unsent(&mut self, member: u8, nonce: u128, unsent: StatusCursors) {
+    fn forget_unsent(&mut self, member: u8, node: u8, nonce: u128, unsent: StatusCursors) {
         if let Some(peer) = self.peers.get_mut(usize::from(member)) {
+            if peer.nonce == Some(nonce) {
+                for lost in &mut self.lost_primaries {
+                    lost.forget_unsent_probe(node, peer.sent_at);
+                }
+            }
             peer.forget_unsent(nonce);
             peer.status_cursor = unsent.status_cursor;
             peer.changes_sent = unsent.changes_sent;
@@ -687,6 +694,45 @@ impl PrimaryRebalance {
     fn keep_granted_moves(&mut self) {
         self.pending
             .retain(|_, pending| pending.phase == MovePhase::Transfer);
+    }
+
+    /// How many more moves each node may get now, by node id.
+    ///
+    /// A node without a backoff has no limit. A backed-off node waits first. It
+    /// then gets one move per hold interval, plus one for each move since its
+    /// last setback that it held that long, so the moves double while it holds
+    /// them all.
+    fn move_allowances(&self, now: Instant) -> Vec<usize> {
+        (0..=u8::MAX)
+            .zip(&self.backoffs)
+            .map(|(node, backoff)| {
+                if backoff.wait.is_zero() {
+                    return usize::MAX;
+                }
+                if backoff.blocks(now) {
+                    return 0;
+                }
+                let pending = self
+                    .pending
+                    .values()
+                    .filter(|pending| pending.plan.target == node)
+                    .count();
+                let (held, unproven) = self
+                    .moves
+                    .values()
+                    .filter(|moved| moved.plan.target == node)
+                    .fold((0_usize, pending), |(held, unproven), moved| {
+                        if now.duration_since(moved.since) < MOVE_HOLD_INTERVAL {
+                            (held, unproven + 1)
+                        } else if backoff.granted_after_setback(moved.granted_at) {
+                            (held + 1, unproven)
+                        } else {
+                            (held, unproven)
+                        }
+                    });
+                (1 + held).saturating_sub(unproven)
+            })
+            .collect()
     }
 
     /// Drop the planned moves to `nodes` that are not granted yet, once these
@@ -893,16 +939,29 @@ where
             } => mem::take(handed_off),
             PrimaryHandoff::Off | PrimaryHandoff::Shed { .. } => Vec::new(),
         };
-        let partitions = self.plane.partitions();
+        let remaining: Vec<_> = self.plane.partitions().namespaces().copied().collect();
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
-            remaining: partitions.namespaces().copied().collect(),
+            answers_due_at: self.heartbeat_answers_due_at(&remaining),
+            remaining,
             handed_off,
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
-            answered: BTreeMap::new(),
-            began_at: partitions.tick_clock().now(),
+            answers: HeartbeatAnswers::default(),
         };
+    }
+
+    /// The tick by which every peer had the time to answer a heartbeat that
+    /// each of `namespaces` sends from now on.
+    fn heartbeat_answers_due_at(&self, namespaces: &[IggyNamespace]) -> u64 {
+        let partitions = self.plane.partitions();
+        let wait = namespaces
+            .iter()
+            .filter_map(|namespace| partitions.peek_by_ns(namespace))
+            .map(|partition| heartbeat_answer_ticks(partition.consensus().heartbeat_schedule()))
+            .max()
+            .unwrap_or(0);
+        partitions.tick_clock().now().saturating_add(wait)
     }
 
     /// Whether the handoff still has a partition to visit or a view change of
@@ -914,22 +973,40 @@ where
         )
     }
 
-    /// Note that `node` answered a heartbeat that the partition `namespace`
-    /// sent as primary of its current view, for the pass that walks.
-    pub(crate) fn note_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answered, .. } = &mut *self.primary_handoff.borrow_mut() {
-            *answered.entry(namespace).or_default() |=
-                1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+    /// Note the heartbeats of `queue` that leave now, for the pass that walks.
+    pub(crate) fn note_heartbeats_sent(&self, queue: &[commit_batch::QueuedCommit]) {
+        let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut()
+        else {
+            return;
+        };
+        // The `Commit` of a learner is no heartbeat of the group.
+        for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
+            let entry = &queued.entry;
+            answers.note_sent(
+                IggyNamespace::from_raw(entry.group),
+                entry.view,
+                entry.timestamp_monotonic,
+            );
         }
     }
 
-    /// Forget an answer of `node`: it since answered in storage recovery, or
-    /// the partition registered another life of it.
+    /// Note the reply `entry` of `node`, for the pass that walks.
+    pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
+        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
+            answers.note_answer(
+                IggyNamespace::from_raw(entry.group),
+                node,
+                entry.view,
+                entry.timestamp_monotonic,
+                !entry.storage_recovering() && !entry.leaving(),
+            );
+        }
+    }
+
+    /// The partition `namespace` registered another life of `node`.
     pub(crate) fn forget_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answered, .. } = &mut *self.primary_handoff.borrow_mut()
-            && let Some(nodes) = answered.get_mut(&namespace)
-        {
-            *nodes &= !1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
+            answers.forget(namespace, node);
         }
     }
 
@@ -1099,13 +1176,14 @@ where
         }
         for (replica, probe) in outgoing {
             let (statuses, unsent) = self.next_status_batch(replica);
-            if !self
-                .send_rebalance(consensus.member_node(replica), probe, &statuses)
-                .await
-            {
-                self.primary_rebalance
-                    .borrow_mut()
-                    .forget_unsent(replica, probe.nonce, unsent);
+            let node = consensus.member_node(replica);
+            if !self.send_rebalance(node, probe, &statuses).await {
+                self.primary_rebalance.borrow_mut().forget_unsent(
+                    replica,
+                    node,
+                    probe.nonce,
+                    unsent,
+                );
             }
         }
         for (node, probe) in learner_probes {
@@ -1510,7 +1588,7 @@ where
                     return false;
                 }
                 if now.duration_since(moved.since) >= MOVE_WATCH_INTERVAL {
-                    if backoff.cleared_by(moved.granted_at) {
+                    if backoff.granted_after_setback(moved.granted_at) {
                         *backoff = TargetBackoff::default();
                     }
                     return false;
@@ -1536,23 +1614,13 @@ where
             && now.duration_since(state.stable_since) >= STABLE_INTERVAL
         {
             state.next_move = now + PROBE_INTERVAL;
-            // After its wait, a backed-off target gets one move per hold
-            // interval until one holds for the whole watch. It also sits out
-            // as a source: it lost the primaries moved to it, so it rarely
-            // has any to give.
+            // A backed-off target that may get no move now also sits out as a
+            // source: it lost the primaries moved to it, so it rarely has any
+            // to give.
+            let mut allowances = state.move_allowances(now);
             let mut candidates = state.eligible.clone();
-            for ((replica, eligible), backoff) in
-                candidates.iter_mut().enumerate().zip(&state.backoffs)
-            {
-                let probing = backoff.wait > Duration::ZERO
-                    && state
-                        .moves
-                        .values()
-                        .filter(|moved| now.duration_since(moved.since) < MOVE_HOLD_INTERVAL)
-                        .map(|moved| moved.plan)
-                        .chain(state.pending.values().map(|pending| pending.plan))
-                        .any(|plan| usize::from(plan.target) == replica);
-                *eligible &= !backoff.blocks(now) && !probing;
+            for (eligible, allowance) in candidates.iter_mut().zip(&allowances) {
+                *eligible &= *allowance > 0;
             }
             // Each planned move joins the moves in flight, so the next
             // pick counts it as done and the round ends in balance.
@@ -1565,13 +1633,12 @@ where
                 && let Some(plan) =
                     metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
             {
-                if state
-                    .backoffs
-                    .get(usize::from(plan.target))
-                    .is_some_and(|backoff| backoff.wait > Duration::ZERO)
-                    && let Some(eligible) = candidates.get_mut(usize::from(plan.target))
+                let target = usize::from(plan.target);
+                if let Some(allowance) = allowances.get_mut(target)
+                    && let Some(eligible) = candidates.get_mut(target)
                 {
-                    *eligible = false;
+                    *allowance = allowance.saturating_sub(1);
+                    *eligible &= *allowance > 0;
                 }
                 let mut probe =
                     probe_header(consensus, self.next_forward_nonce(consensus.replica()));
@@ -2205,9 +2272,9 @@ where
 
     /// One step of the pass that gives up the partitions this shard leads.
     ///
-    /// Each partition goes to the in-sync member that answered a heartbeat of
-    /// the partition since the pass began and took the fewest so far. A tie
-    /// goes to the member that an election would pick. The pass visits a
+    /// Each partition goes to the in-sync member that takes it, see
+    /// [`HeartbeatAnswers`], and took the fewest so far. A tie goes to the
+    /// member that an election would pick. The pass visits a
     /// partition once: peers that leave at the same time hand partitions to
     /// this node, and a second pass would send them around.
     ///
@@ -2221,15 +2288,14 @@ where
             handed_off,
             given,
             leaving,
-            answered,
-            began_at,
+            answers,
+            answers_due_at,
         } = &mut *handoff
         else {
             return;
         };
         let partitions = self.plane.partitions();
         let now = self.bus.monotonic_now();
-        let ticks = partitions.tick_clock().now();
         // The node waits for its own handoffs only. A view change that a peer
         // started ends without it, and one that lost its quorum never ends.
         // A target that cannot lead after all holds its view change until the
@@ -2247,38 +2313,22 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        // Only a member that answered since the pass began, out of storage recovery, takes a handoff.
-        let heard = |namespace: &IggyNamespace| answered.get(namespace).copied().unwrap_or(0);
-        let waiting = remaining.iter().any(|namespace| {
-            partitions.peek_by_ns(namespace).is_some_and(|partition| {
-                let consensus = partition.consensus();
-                ticks
-                    < began_at
-                        .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
-                    && self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
-            })
-        });
+        let waiting = partitions.tick_clock().now() < *answers_due_at
+            && remaining.iter().any(|namespace| {
+                partitions.peek_by_ns(namespace).is_some_and(|partition| {
+                    self.handoff_candidates(partition.consensus(), *leaving)
+                        & !answers.takers(*namespace)
+                        != 0
+                })
+            });
         if waiting {
             return;
         }
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = if remaining.is_empty() {
-            0
-        } else {
-            partitions
-                .namespaces()
-                .filter_map(|namespace| partitions.peek_by_ns(namespace))
-                .filter(|partition| {
-                    partition.primary_transfer_pending()
-                        || partition.consensus().view_change_in_flight()
-                })
-                .count()
-        };
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || inflight >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
+                || self.partition_view_moves_inflight.get()
+                    >= crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX
             {
                 return;
             }
@@ -2287,7 +2337,8 @@ where
                 continue;
             };
             let consensus = partition.consensus();
-            let candidates = self.handoff_candidates(consensus, *leaving) & heard(&namespace);
+            let candidates =
+                self.handoff_candidates(consensus, *leaving) & answers.takers(namespace);
             let Some(target) = least_given(consensus, candidates, given) else {
                 continue;
             };
@@ -2311,7 +2362,8 @@ where
             {
                 given[usize::from(target)] += 1;
                 started += 1;
-                inflight += 1;
+                self.partition_view_moves_inflight
+                    .set(self.partition_view_moves_inflight.get() + 1);
                 // The transfer starts before it expires, and its view change
                 // gets one more grant to end.
                 handed_off.push((namespace, expires_at + GRANT_TIMEOUT));
@@ -2656,10 +2708,11 @@ fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probation: bool,
 ) -> bool {
+    // `holds_known_commits` can walk the journal, so it runs last.
     partition_log_ready(partition)
         && partition.repair().is_none()
-        && partition.holds_known_commits()
         && partition_kept_up(partition, probation)
+        && partition.holds_known_commits()
 }
 
 /// Whether this replica of `partition` kept up with its commit point for

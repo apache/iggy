@@ -467,7 +467,7 @@ async fn given_a_join_that_waits_for_the_only_copy_slot_when_its_pass_halts_shou
             }
         })
     };
-    let mut join = own.compose(&[], "joined", 0, 0, &admits, &token);
+    let mut join = own.compose(Vec::new(), "joined", 0, 0, &admits, &token);
     assert!(join.as_mut().now_or_never().is_none(), "no slot is free");
 
     let version = copy_root().manifest_version_key(&PREFIX, 1);
@@ -630,6 +630,169 @@ fn three_merges() -> (Rc<MemoryStore>, Bucket, CopyPassOutcome, PartitionManifes
     let own = joining_bucket();
     let first = copied(&own, &peer, &segments);
     (peer, own, first, listing(merged))
+}
+
+/// The `.log` of the second merged segment still waits for its slot as the
+/// pass ends.
+#[test]
+fn given_a_join_that_queues_when_its_pass_is_cancelled_should_count_the_others() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 20, 39, SegmentObject::Log));
+        let others = wanted.segments[0].size + wanted.segments[2].size;
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        let expected = if joins {
+            (2, others, vec![])
+        } else {
+            (0, 0, vec![ComposeFallback::Unsupported; 2])
+        };
+        assert_eq!(
+            (
+                outcome.composed_segments,
+                outcome.composed_bytes,
+                outcome.compose_fallbacks
+            ),
+            expected
+        );
+    }
+}
+
+/// The joins end while the version that lists the first one is still stored,
+/// and the pass ends before it.
+#[test]
+fn given_a_version_that_waits_when_its_pass_is_cancelled_should_count_every_join() {
+    for joins in [true, false] {
+        let (peer, own, first, wanted) = three_merges();
+        own.joins.set(joins);
+        let (version, _) = own.current().unwrap();
+        *own.queued.borrow_mut() = Some(copy_root().manifest_version_key(&PREFIX, version + 1));
+        let pass = Pass::after(&first, wanted, 10 * HOUR + 1).copy_pass();
+        let scopes = PassScopes::default();
+        let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+        assert!(run.as_mut().now_or_never().is_none());
+
+        scopes.cancel();
+        let outcome = run.now_or_never().expect("the pass ends");
+
+        assert_eq!(own.current().map(|(stored, _)| stored), Some(version));
+        let (composed, fallbacks) = if joins {
+            (3, vec![])
+        } else {
+            (0, vec![ComposeFallback::Unsupported; 3])
+        };
+        assert_eq!(outcome.composed_segments, composed);
+        assert_eq!(outcome.compose_fallbacks, fallbacks);
+    }
+}
+
+/// The copy lacks (20, 29), so every segment that the proposed merge takes
+/// the place of is retired before that merge commits.
+#[test]
+fn given_a_larger_merge_that_is_not_committed_when_passing_should_keep_the_sources_until_it_is() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let held = &segments[..2];
+    let (peer, larger) = peer_with_merge(&segments, &segments);
+    let (_, smaller) = peer_with_merge(&[], held);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, held);
+    let wanted = listing(vec![larger]);
+    let committed = listing(vec![smaller, segment(20, 29)]);
+
+    let mut last = first;
+    for now in 1..=2 {
+        last = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&last, wanted.clone(), 10 * HOUR + now)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(last.error, None);
+        assert_eq!(last.copied_segments, 0);
+        assert_eq!(queued(&last), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, held)));
+    }
+
+    let after = Pass::after(&last, wanted.clone(), 10 * HOUR + 3).run(&own, Some(&peer));
+
+    assert_eq!(after.error, None);
+    assert_eq!(after.copied_segments, 1);
+    assert_eq!(queued(&after), keys_of(held));
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
+/// The shadow committed the merge, and read a manifest that trims the merged
+/// segment before the copy held it.
+#[test]
+fn given_a_trim_of_a_merged_segment_that_is_not_committed_when_passing_should_keep_its_sources() {
+    let segments = [(0, 9), (10, 19), (20, 29)];
+    let sources = &segments[..2];
+    for trim_commits in [true, false] {
+        let (peer, merged) = peer_with_merge(&segments, sources);
+        let own = joining_bucket();
+        let first = copied(&own, &peer, &segments);
+        let committed = listing(vec![merged, segment(20, 29)]);
+        let trimmed = manifest(Some(19), &[(20, 29)]);
+
+        let waits = Pass {
+            committed: Some(committed.clone()),
+            ..Pass::after(&first, trimmed.clone(), 10 * HOUR + 1)
+        }
+        .run(&own, Some(&peer));
+
+        assert_eq!(waits.error, None);
+        assert_eq!(queued(&waits), Vec::<&str>::new());
+        assert_eq!(own.manifest(), Some(manifest(None, &segments)));
+
+        let next = if trim_commits { trimmed } else { committed };
+        let after = Pass::after(&waits, next.clone(), 10 * HOUR + 2).run(&own, Some(&peer));
+
+        assert_eq!(after.error, None);
+        assert_eq!(after.composed_segments, usize::from(!trim_commits));
+        assert_eq!(queued(&after), keys_of(sources));
+        assert_eq!(
+            own.manifest().map(|manifest| manifest.segments),
+            Some(next.segments)
+        );
+    }
+}
+
+/// The node stops serving the peer once the `.index` is copied.
+#[test]
+fn given_a_peer_the_node_stops_serving_when_a_merged_segment_joins_should_join_and_list_it() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    *own.copies_from.borrow_mut() = Some(Rc::clone(&peer));
+    let served = Cell::new(true);
+    let serves_once: PeerAdmits = Rc::new(move || {
+        if served.replace(false) {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("retired".to_owned()))
+        }
+    });
+    let wanted = listing(vec![merged]);
+
+    let outcome = Pass {
+        server_side: server_side_with(&Rc::default(), serves_once),
+        ..Pass::after(&first, wanted.clone(), 10 * HOUR + 1)
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        (outcome.composed_segments, outcome.server_side_objects),
+        (1, 1)
+    );
+    assert_eq!(own.manifest(), Some(wanted));
 }
 
 /// A restarted node knows nothing of the store, and no `.log` is copied to

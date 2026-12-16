@@ -155,17 +155,20 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 }
 
 /// This cluster's store, which records its puts, copies and deletes and
-/// refuses the puts of keys that end with `refuse`. It copies inside itself
+/// refuses the puts and deletes of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy or join to `slow_copy` lets them run several
-/// times. The copy, join and put to `queued` wait for their slot for good,
-/// and the copy to `endless` starts and never ends. Each read fails while
-/// `unreadable` is set, and gets no answer while `hung` is. It joins objects
-/// inside itself only with `joins` set, and fails each join with `join_error`
-/// when that is set.
+/// times, and with `copies_queue` set each copy waits a while before it
+/// starts. The copy, join and put to `queued` wait for their slot for good,
+/// and the copy to `endless` starts and never ends. With `refused_midway` set,
+/// another copy is refused between two requests of the first one. Each read
+/// fails while `unreadable` is set, and gets no answer while `hung` is. A
+/// listing of the segments of the copy reads them and answers only once
+/// `slow_listing` is sent. It joins objects inside itself only with `joins`
+/// set, and fails each join with `join_error` when that is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -179,6 +182,8 @@ struct Bucket {
     miscopied: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
+    copies_queue: Cell<bool>,
+    refused_midway: RefCell<Option<Rc<CopyProbe>>>,
     slow_copy: RefCell<Option<String>>,
     endless: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
@@ -187,8 +192,14 @@ struct Bucket {
     queued_bodies: RefCell<Vec<PutBody>>,
     /// The scopes of the jobs that wait for their slot.
     queued_scopes: RefCell<Vec<TierScopeToken>>,
+    /// The store takes the request of the key that ends with this, and its
+    /// answer never comes.
+    unanswered: Option<&'static str>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
+    slow_listing: RefCell<Option<oneshot::Receiver<()>>>,
+    /// The next put waits for this before it stores.
+    slow_put: RefCell<Option<oneshot::Receiver<()>>>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -275,6 +286,7 @@ impl PeerCopyStore for Bucket {
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
@@ -283,6 +295,10 @@ impl PeerCopyStore for Bucket {
                 return future::pending().await;
             }
             admits()?;
+            let slow_put = self.slow_put.take();
+            if let Some(answer) = slow_put {
+                answer.await.unwrap();
+            }
             if self
                 .refuse
                 .borrow()
@@ -296,15 +312,18 @@ impl PeerCopyStore for Bucket {
             };
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
+            on_stored();
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
     }
 
-    fn create<'a>(
+    fn create_then<'a>(
         &'a self,
         key: &'a str,
         body: PutBody,
+        on_stored: Box<dyn FnOnce()>,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
@@ -324,6 +343,8 @@ impl PeerCopyStore for Bucket {
             };
             ObjectStore::put(&*self.store, key, body, &options).await?;
             self.puts.borrow_mut().push(key.to_owned());
+            on_stored();
+            self.answered(key).await;
             Ok(())
         }
         .boxed_local()
@@ -335,12 +356,19 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Vec<String>, ObjectStoreError>> {
         async move {
-            Ok(self
+            let listed = self
                 .store
                 .keys()
                 .into_iter()
                 .filter(|key| key.starts_with(prefix))
-                .collect())
+                .collect();
+            if prefix == copy_root().incarnation_prefix(&PREFIX) {
+                let slow_listing = self.slow_listing.take();
+                if let Some(answer) = slow_listing {
+                    answer.await.unwrap();
+                }
+            }
+            Ok(listed)
         }
         .boxed_local()
     }
@@ -348,9 +376,16 @@ impl PeerCopyStore for Bucket {
     fn delete<'a>(
         &'a self,
         keys: &'a [String],
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            if keys.iter().any(|key| self.queues(key, token)) {
+                return future::pending().await;
+            }
+            let refuse = *self.refuse.borrow();
+            if refuse.is_some_and(|refused| keys.iter().any(|key| key.ends_with(refused))) {
+                return Err(ObjectStoreError::Unavailable("refused".to_owned()));
+            }
             let outcome = ObjectStore::delete(&*self.store, keys).await?;
             assert!(outcome.is_complete());
             self.deletes.borrow_mut().extend_from_slice(keys);
@@ -375,6 +410,7 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         _size: u64,
         admits: &'a PeerAdmits,
+        on_answer: OnCopyAnswer,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
@@ -384,6 +420,8 @@ impl PeerCopyStore for Bucket {
                 .set(self.most_copies_in_flight.get().max(in_flight));
             let copied = self.copy_inside(source, from, to, admits, token).await;
             self.copies_in_flight.set(self.copies_in_flight.get() - 1);
+            on_answer(copied.as_ref());
+            self.answered(to).await;
             copied
         }
         .boxed_local()
@@ -391,7 +429,7 @@ impl PeerCopyStore for Bucket {
 
     fn compose<'a>(
         &'a self,
-        sources: &'a [ComposeSource],
+        sources: Vec<ComposeSource>,
         to: &'a str,
         len: u64,
         crc32c: u32,
@@ -439,6 +477,16 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
+    /// The answer to the request of `key`.
+    async fn answered(&self, key: &str) {
+        if self
+            .unanswered
+            .is_some_and(|unanswered| key.ends_with(unanswered))
+        {
+            future::pending::<()>().await;
+        }
+    }
+
     /// Whether the job of `token` that writes `key` waits for its slot for
     /// good.
     fn queues(&self, key: &str, token: &TierScopeToken) -> bool {
@@ -466,9 +514,16 @@ impl Bucket {
             usize::from(self.copy_yields.get())
         };
         assert_eq!(*source, peer_source());
+        if self.copies_queue.get() {
+            yield_once().await;
+        }
         admits()?;
         if self.endless.borrow().as_deref() == Some(to) {
             return future::pending().await;
+        }
+        if let Some(probe) = self.refused_midway.take() {
+            assert!(probe.refuse(CopyFallback::Denied, 10 * HOUR, SERVER_SIDE_COPY_RETRY));
+            admits()?;
         }
         for _ in 0..yields {
             yield_once().await;
@@ -698,16 +753,17 @@ impl Pass {
         }
     }
 
-    /// The next pass of the same primary after `outcome`, at `now`,
-    /// towards `wanted`.
+    /// A later pass of the same primary after `outcome`, at `now`, towards
+    /// `wanted`. The passes between them found no removal marker.
     fn after(outcome: &CopyPassOutcome, wanted: PartitionManifest, now: u64) -> Self {
+        let last_pass = now - u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
         Self {
             committed: Some(wanted.clone()),
             wanted,
             held: outcome.held.clone(),
             pending: outcome.pending.clone(),
             failing: outcome.failed.iter().map(|segment| (*segment, 0)).collect(),
-            removal_checked_at: outcome.removal_checked_at,
+            removal_checked_at: outcome.removal_checked_at.map(|at| at.max(last_pass)),
             now,
             grace: Duration::from_hours(1),
             server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),
@@ -1298,7 +1354,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
     assert_eq!(outcome.copied_segments, 1, "one segment a pass");
     assert_eq!(
         outcome.refused,
-        Some(CopyFallback::Unsupported),
+        BTreeMap::from([(CopyFallback::Unsupported, 1)]),
         "a memory store copies nothing inside itself"
     );
     assert_eq!(
@@ -1445,7 +1501,7 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_p
 }
 
 #[compio::test]
-async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
+async fn given_small_requests_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
 {
     let service = TierService::new(
         MemoryStore::new(),
@@ -1453,19 +1509,31 @@ async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_mark
         &TierServiceConfig::default(),
     );
     let others = TierScope::new();
-    for _ in 0..PEER_COPY_CONTROLS.jobs {
-        service
-            .submit(
-                TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
-                |_store| future::pending::<()>(),
-            )
-            .detach();
+    for class in [
+        TierJobClass::PeerCopyVersion,
+        TierJobClass::PeerCopyListing,
+        TierJobClass::PeerCopyControl,
+    ] {
+        for _ in 0..PEER_COPY_CONTROLS.jobs {
+            service
+                .submit(TierJobRequest::new(class, others.token()), |_store| {
+                    future::pending::<()>()
+                })
+                .detach();
+        }
     }
-    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
     let scope = TierScope::new();
     let token = scope.token();
+    let mut listing = own.list("copy/", &token);
+    let mut manifest = own.get("manifest", &token);
+    assert!(listing.as_mut().now_or_never().is_none());
+    assert!(manifest.as_mut().now_or_never().is_none());
+    assert_eq!(service.load(TierJobClass::PeerCopyListing).queued, 1);
+    assert_eq!(service.load(TierJobClass::PeerCopyControl).queued, 1);
 
-    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+    let marker = own.get_marker("marker", &token);
+    let read = compio::time::timeout(Duration::from_secs(10), marker).await;
 
     assert!(matches!(read, Ok(Ok(None))), "{read:?}");
 }
@@ -1954,7 +2022,7 @@ fn given_a_store_that_copies_inside_itself_when_copying_should_stream_nothing_th
     assert_eq!(outcome.copied_segments, 2);
     assert_eq!(outcome.server_side_objects, 4);
     assert_eq!(outcome.streamed, BTreeMap::new());
-    assert_eq!(outcome.refused, None);
+    assert_eq!(outcome.refused, BTreeMap::new());
     assert!(
         objects(own.puts.borrow().iter()).is_empty(),
         "only the manifests pass through the node: {:?}",
@@ -2202,7 +2270,7 @@ fn given_a_store_that_refuses_a_copy_inside_it_when_copying_should_stream_every_
         let outcome = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
 
         assert_eq!(outcome.error, None);
-        assert_eq!(outcome.refused, Some(fallback));
+        assert_eq!(outcome.refused, BTreeMap::from([(fallback, 1)]));
         assert_eq!(own.copies.borrow().len(), 1, "asked once");
         assert_eq!(outcome.streamed, BTreeMap::from([(fallback, 4)]));
         assert_eq!(outcome.server_side_objects, 0);
@@ -2222,7 +2290,7 @@ fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the
     let failed = Pass::server_side(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
 
     assert!(failed.error.is_some());
-    assert_eq!(failed.refused, None, "a retry may succeed");
+    assert_eq!(failed.refused, BTreeMap::new(), "a retry may succeed");
     assert_eq!(failed.streamed, BTreeMap::new());
     assert_eq!(failed.failed, [(0, 9)]);
     let pending: Vec<&str> = failed
@@ -2255,7 +2323,7 @@ fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_queue_it_
         failed.error.as_deref().unwrap().contains("CRC32C"),
         "{failed:?}"
     );
-    assert_eq!(failed.refused, None, "a retry may copy it right");
+    assert_eq!(failed.refused, BTreeMap::new(), "a retry may copy it right");
     assert_eq!(*own.deletes.borrow(), Vec::<String>::new());
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
     assert!(failed.pending.iter().any(|pending| pending.key == log));
@@ -2288,7 +2356,10 @@ fn given_a_copy_inside_the_store_without_a_crc32c_when_copying_should_stream_the
     let outcome = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
 
     assert_eq!(outcome.error, None);
-    assert_eq!(outcome.refused, Some(CopyFallback::NoChecksum));
+    assert_eq!(
+        outcome.refused,
+        BTreeMap::from([(CopyFallback::NoChecksum, 1)])
+    );
     assert_eq!(
         (outcome.server_side_objects, outcome.streamed),
         (1, BTreeMap::from([(CopyFallback::NoChecksum, 1)])),
@@ -2310,7 +2381,7 @@ fn given_a_store_that_copies_nothing_inside_itself_when_copying_should_stream_wi
 
     assert_eq!(outcome.error, None);
     assert!(own.copies.borrow().is_empty());
-    assert_eq!(outcome.refused, None);
+    assert_eq!(outcome.refused, BTreeMap::new());
     assert_eq!(
         outcome.streamed,
         BTreeMap::from([(CopyFallback::Unsupported, 2)])
@@ -2383,9 +2454,9 @@ fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the
     let first = first.run(&first_own, Some(&peer));
     let second = second.run(&second_own, Some(&peer));
 
-    assert_eq!(first.refused, Some(CopyFallback::Denied));
+    assert_eq!(first.refused, BTreeMap::from([(CopyFallback::Denied, 1)]));
     assert_eq!(first_own.copies.borrow().len(), 1);
-    assert_eq!(second.refused, None, "the refusal is not new");
+    assert_eq!(second.refused, BTreeMap::new(), "the refusal is not new");
     assert!(
         second_own.copies.borrow().is_empty(),
         "one request for both passes"
@@ -2519,7 +2590,10 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         pass().run(&second_own, peer_objects(), &second_scopes),
     ));
 
-    assert_eq!(first.refused, Some(CopyFallback::NoChecksum));
+    assert_eq!(
+        first.refused,
+        BTreeMap::from([(CopyFallback::NoChecksum, 1)])
+    );
     assert_eq!(first_own.copies.borrow().len(), 2, "the index and the log");
     assert!(
         second_own.copies.borrow().is_empty(),
@@ -2566,7 +2640,11 @@ fn given_a_peer_the_node_stops_serving_during_a_pass_when_copying_inside_the_sto
         [key(&copy_root(), 0, 9, SegmentObject::Index)],
         "the log of the first segment and the second segment send nothing"
     );
-    assert_eq!(outcome.refused, None, "not a refusal of the store");
+    assert_eq!(
+        outcome.refused,
+        BTreeMap::new(),
+        "not a refusal of the store"
+    );
     assert_eq!(outcome.streamed, BTreeMap::new());
     assert_eq!(outcome.failed, [(0, 9), (10, 19)]);
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
@@ -2610,7 +2688,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
             .is_some_and(|error| error.contains("peer retired")),
         "{outcome:?}"
     );
-    assert_eq!(outcome.refused, None);
+    assert_eq!(outcome.refused, BTreeMap::new());
     assert_eq!(outcome.streamed, BTreeMap::new());
     assert_eq!(outcome.failed, [(0, 9)]);
 }

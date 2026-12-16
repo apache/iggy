@@ -55,6 +55,9 @@ pub struct PrimaryFlows {
 struct ProbeAnswer {
     view: u32,
     answered_at: u64,
+    /// The primary got a held prefix with that answer, so it replays.
+    ready: bool,
+    /// The held prefix of the last ready answer, and when it last grew.
     held_op: u64,
     held_grew_at: u64,
 }
@@ -62,6 +65,7 @@ struct ProbeAnswer {
 impl ProbeAnswer {
     const fn replays_missing_ops(&self, view: u32, now: u64) -> bool {
         self.view == view
+            && self.ready
             && now.saturating_sub(self.answered_at) < PRIMARY_FLOW_ANSWER_TICKS
             && now.saturating_sub(self.held_grew_at) < PRIMARY_FLOW_STALL_TICKS
     }
@@ -70,11 +74,15 @@ impl ProbeAnswer {
 impl PrimaryFlows {
     /// Record the answer of the backup of `namespace` to a probe of the
     /// primary of `view` at tick `now`: the held prefix, or `None` when it
-    /// answered that it cannot take prepares.
+    /// answered that it cannot take prepares or the answer did not leave. Such
+    /// an answer ends the flow but not its stall limit.
     pub fn note_answer(&self, namespace: IggyNamespace, view: u32, held_op: Option<u64>, now: u64) {
         let mut answers = self.answers.borrow_mut();
         let Some(held_op) = held_op else {
-            let _: Option<ProbeAnswer> = answers.remove(&namespace);
+            if let Some(last) = answers.get_mut(&namespace) {
+                last.ready = false;
+                last.answered_at = now;
+            }
             return;
         };
         // Probes that stopped for the whole stall limit start a new flow.
@@ -93,6 +101,7 @@ impl PrimaryFlows {
             ProbeAnswer {
                 view,
                 answered_at: now,
+                ready: true,
                 held_op,
                 held_grew_at,
             },
@@ -220,6 +229,27 @@ mod tests {
             flows.replays_missing_ops(namespace(), VIEW, now),
             "a grown held prefix restarts the stall limit"
         );
+    }
+
+    #[test]
+    fn given_failed_answers_between_ready_ones_when_the_held_prefix_stands_still_should_keep_the_stall_limit()
+     {
+        let flows = PrimaryFlows::default();
+        let mut now = 0;
+        while now < PRIMARY_FLOW_STALL_TICKS {
+            flows.note_answer(namespace(), VIEW, Some(7), now);
+            assert!(flows.replays_missing_ops(namespace(), VIEW, now));
+            now += PRIMARY_FLOW_ANSWER_TICKS / 2;
+            flows.note_answer(namespace(), VIEW, None, now);
+            assert!(!flows.replays_missing_ops(namespace(), VIEW, now));
+            now += PRIMARY_FLOW_ANSWER_TICKS / 2;
+        }
+
+        flows.note_answer(namespace(), VIEW, Some(7), now);
+        assert!(!flows.replays_missing_ops(namespace(), VIEW, now));
+
+        flows.note_answer(namespace(), VIEW, Some(8), now);
+        assert!(flows.replays_missing_ops(namespace(), VIEW, now));
     }
 
     #[test]

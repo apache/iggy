@@ -131,8 +131,9 @@ impl S3Store {
         format!("{}://{authority}", url.scheme()) == self.endpoint
     }
 
-    /// The error of a refused copy. A store that does not implement it is
-    /// `Unsupported`, and a missing object or bucket names the source.
+    /// The error of a refused copy, also in the body of a 200. A store that
+    /// does not implement it is `Unsupported`, and a missing or archived
+    /// object names the source, as a missing bucket does.
     pub(super) fn copy_failure(
         &self,
         status: StatusCode,
@@ -153,6 +154,9 @@ impl S3Store {
                 ObjectStoreError::BucketNotFound(format!("{source_bucket} or {}", self.bucket))
             }
             (404, _) => ObjectStoreError::NotFound {
+                key: from.to_owned(),
+            },
+            (_, "InvalidObjectState") => ObjectStoreError::Archived {
                 key: from.to_owned(),
             },
             _ => self.failure(status, date, error, &Subject::Object(to)),

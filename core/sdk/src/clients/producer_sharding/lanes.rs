@@ -28,10 +28,10 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use iggy_common::{IggyError, with_binary_lineage};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use topic::{Numbered, Start, TopicLanes};
+use topic::{Numbered, Refusals, Start, TopicLanes};
 use tracing::error;
 
 /// How often a batch takes another partition after its partition went away. Each time means that
@@ -49,6 +49,9 @@ pub(super) struct PartitionLanes<C> {
     err_sender: flume::Sender<ErrorCtx>,
     merge_bytes_max: u64,
     topics: HashMap<Arc<Destination>, TopicLanes>,
+    /// The refusals of the topics without batches whose order a sender still holds, such as one
+    /// that waits for buffer room.
+    idle_refusals: HashMap<Destination, (Weak<Destination>, Refusals)>,
     /// The writes that can start, in the order they became ready.
     ready: VecDeque<(Arc<Destination>, Start)>,
     /// The wait for a slot while `ready` has a write and no slot is free. The batches stay in
@@ -79,6 +82,7 @@ enum Lookup {
 pub(super) struct Targeted {
     topic: Arc<Destination>,
     numbered: Numbered,
+    /// An error holds the messages of the batch.
     target: Result<SendTarget, IggyError>,
 }
 
@@ -118,6 +122,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             err_sender,
             merge_bytes_max,
             topics: HashMap::new(),
+            idle_refusals: HashMap::new(),
             ready: VecDeque::new(),
             slot: None,
             lookups: FuturesUnordered::new(),
@@ -146,9 +151,17 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             self.routed += 1;
             self.queued += 1;
             let topic = Arc::clone(&batch.topic_order);
+            let idle_refusals = &mut self.idle_refusals;
             self.topics
                 .entry(Arc::clone(&topic))
-                .or_default()
+                .or_insert_with(|| {
+                    idle_refusals
+                        .remove(&*topic)
+                        .filter(|(order, _)| order.ptr_eq(&Arc::downgrade(&topic)))
+                        .map_or_else(TopicLanes::default, |(_, refusals)| {
+                            TopicLanes::with_refusals(refusals)
+                        })
+                })
                 .arrive(seq);
             self.look_up(topic, Numbered { seq, batch }, Lookup::First);
         }
@@ -207,7 +220,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     async fn targeted(&mut self, targeted: Targeted) {
         let Targeted {
             topic,
-            numbered,
+            mut numbered,
             target,
         } = targeted;
         let Some(lanes) = self.topics.get_mut(&topic) else {
@@ -221,7 +234,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                     || self.core.write_retries_ended()
                     || target == SendTarget::Unknown =>
             {
-                Err(error.clone())
+                let error = error.clone();
+                let messages = std::mem::take(&mut numbered.batch.inner.messages);
+                Err(error_with_messages(error, messages))
             }
             (target, _) => target,
         };
@@ -230,7 +245,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             Err(error) => {
                 lanes.discard(numbered.seq);
                 self.queued -= 1;
-                report_unsent(error, numbered.batch, &self.err_sender).await;
+                report_failure(error, &numbered.batch.inner, &self.err_sender).await;
             }
         }
         self.collect_ready(&topic);
@@ -269,16 +284,18 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             }
             (_, WriteEnd::Missing { batches, error }) => {
                 lanes.finish(start);
-                for numbered in batches {
-                    report_unsent(error.clone(), numbered.batch, &self.err_sender).await;
+                for Numbered { mut batch, .. } in batches {
+                    let messages = std::mem::take(&mut batch.inner.messages);
+                    let error = error_with_messages(error.clone(), messages);
+                    report_failure(error, &batch.inner, &self.err_sender).await;
                 }
             }
         }
         self.collect_ready(&topic);
     }
 
-    /// Moves the writes of `topic` that became ready to the end of the line, and forgets a topic
-    /// without batches.
+    /// Moves the writes of `topic` that became ready to the end of the line, and keeps only the
+    /// refusals of a topic without batches.
     fn collect_ready(&mut self, topic: &Arc<Destination>) {
         let Some(lanes) = self.topics.get_mut(topic) else {
             return;
@@ -286,8 +303,15 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         for start in lanes.take_ready() {
             self.ready.push_back((Arc::clone(topic), start));
         }
-        if lanes.is_empty() {
-            let _: Option<TopicLanes> = self.topics.remove(topic);
+        if lanes.is_empty()
+            && let Some(refusals) = self.topics.remove(topic).map(TopicLanes::into_refusals)
+            && !refusals.is_empty()
+        {
+            self.idle_refusals
+                .retain(|_, (order, _)| order.strong_count() > 0);
+            let _: Option<(Weak<Destination>, Refusals)> = self
+                .idle_refusals
+                .insert(Destination::clone(topic), (Arc::downgrade(topic), refusals));
         }
     }
 
@@ -324,8 +348,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             self.writes.push(Box::pin(async move {
                 let _permit = permit;
                 let end = if let Some(error) = refusal {
-                    for numbered in batches {
-                        report_unsent(error.clone(), numbered.batch, &err_sender).await;
+                    for Numbered { mut batch, .. } in batches {
+                        let error = fail_unsent(&*core, &mut batch, error.clone()).await;
+                        report_failure(error, &batch.inner, &err_sender).await;
                     }
                     WriteEnd::Done
                 } else {
@@ -337,10 +362,13 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         }
     }
 
-    fn look_up(&self, topic: Arc<Destination>, numbered: Numbered, lookup: Lookup) {
+    fn look_up(&self, topic: Arc<Destination>, mut numbered: Numbered, lookup: Lookup) {
         let core = Arc::clone(&self.core);
         self.lookups.push(Box::pin(async move {
-            let target = target_of(&*core, &numbered.batch, lookup).await;
+            let target = match target_of(&*core, &numbered.batch, lookup).await {
+                Ok(target) => Ok(target),
+                Err(error) => Err(fail_unsent(&*core, &mut numbered.batch, error).await),
+            };
             Targeted {
                 topic,
                 numbered,
@@ -385,8 +413,9 @@ async fn write<C: ProducerCoreBackend>(
     start: Start,
     err_sender: &flume::Sender<ErrorCtx>,
 ) -> WriteEnd {
-    let lengths: Vec<usize> = batches
+    let lengths_behind: Vec<usize> = batches
         .iter()
+        .skip(1)
         .map(|numbered| numbered.batch.inner.messages.len())
         .collect();
     let mut messages = Vec::new();
@@ -429,9 +458,15 @@ async fn write<C: ProducerCoreBackend>(
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
-            for (numbered, length) in batches.iter_mut().zip(lengths).rev() {
+            let mut behind = batches.iter_mut();
+            let oldest = behind.next();
+            for (numbered, length) in behind.zip(lengths_behind).rev() {
                 let kept = unwritten.len().saturating_sub(length);
                 numbered.batch.inner.messages = unwritten.split_off(kept);
+                numbered.batch.transforms = transforms;
+            }
+            if let Some(numbered) = oldest {
+                numbered.batch.inner.messages = unwritten;
                 numbered.batch.transforms = transforms;
             }
             WriteEnd::Missing { batches, error }
@@ -451,7 +486,11 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     else {
         return None;
     };
-    let cause = if **cause == IggyError::TransientNotAccepted {
+    let cause = if matches!(
+        **cause,
+        IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
+    ) {
+        // The next write was never sent, so its own outcome is known.
         IggyError::TransientNotAccepted
     } else if let IggyError::OperationUncertain(op) | IggyError::LaneBlocked(op) = **cause {
         IggyError::LaneBlocked(op)
@@ -468,20 +507,16 @@ fn next_failure(error: &IggyError) -> Option<IggyError> {
     })
 }
 
-/// Reports a batch that no request carried. The backend never saw its messages fail, so `error`
-/// does not hold them.
-async fn report_unsent(
+/// Moves the messages of a batch that is never written into `error`, as a send that fails with it
+/// would.
+async fn fail_unsent<C: ProducerCoreBackend>(
+    core: &C,
+    batch: &mut ShardMessageWithPermit,
     error: IggyError,
-    mut batch: ShardMessageWithPermit,
-    err_sender: &flume::Sender<ErrorCtx>,
-) {
+) -> IggyError {
     let messages = std::mem::take(&mut batch.inner.messages);
-    report_failure(
-        error_with_messages(error, messages),
-        &batch.inner,
-        err_sender,
-    )
-    .await;
+    core.fail_unsent(PartitionBatch::resumed(messages, batch.transforms), error)
+        .await
 }
 
 async fn report_failure(

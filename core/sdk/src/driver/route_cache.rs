@@ -28,7 +28,7 @@ use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
 use iggy_common::partition_route::{CachedRoute, RefusalKey, RouteKey, RouteRefusal};
 use iggy_common::wire_conversions::identifier_to_wire;
-use iggy_common::{IdKind, Identifier, IggyError};
+use iggy_common::{IdKind, Identifier, IdleRoute, IggyError, RoutedCount};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -133,6 +133,10 @@ pub struct RouteCache {
 }
 
 impl RouteCache {
+    /// The partition count that the newest usable route of a topic names, unless all usable
+    /// routes of the topic are idle for longer than [`ROUTE_IDLE_MAX`]. The topic can grow
+    /// meanwhile, and the write that looks its idle route up would learn it only after its key
+    /// was mapped with the old count.
     pub(crate) fn partition_count(
         &self,
         stream_id: &Identifier,
@@ -140,11 +144,47 @@ impl RouteCache {
         fence: u64,
         watermark: u64,
     ) -> Option<u32> {
-        self.topic(stream_id, topic_id)?
+        let usable = self
+            .topic(stream_id, topic_id)?
             .values()
-            .filter(|entry| entry.is_usable(fence, watermark))
+            .filter(|entry| entry.is_usable(fence, watermark));
+        if !usable.clone().any(|entry| self.confirmed(entry)) {
+            return None;
+        }
+        usable
             .max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))
             .map(|entry| entry.cached.route.partitions_count)
+    }
+
+    /// [`Self::partition_count`] for one send, with the hash of its key if it has one.
+    pub(crate) fn routed_count(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        key_hash: Option<u32>,
+        fence: u64,
+        watermark: u64,
+    ) -> RoutedCount {
+        let Some(partitions_count) = self.partition_count(stream_id, topic_id, fence, watermark)
+        else {
+            return RoutedCount::Unknown;
+        };
+        let Some(partition_id) = key_hash.and_then(|hash| hash.checked_rem(partitions_count))
+        else {
+            return RoutedCount::Known(partitions_count);
+        };
+        let route = self
+            .topic(stream_id, topic_id)
+            .and_then(|routes| routes.get(&partition_id));
+        match route {
+            Some(entry) if entry.is_usable(fence, watermark) && self.confirmed(entry) => {
+                RoutedCount::Known(partitions_count)
+            }
+            // The partition can be without a primary for long, and the other sends to the topic
+            // must not wait for its route.
+            Some(entry) if entry.stale => RoutedCount::Unknown,
+            _ => RoutedCount::Idle(IdleRoute { partition_id }),
+        }
     }
 
     /// The route of `key`, unless it is stale, idle for longer than
@@ -966,6 +1006,35 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn given_idle_routes_when_counting_partitions_should_need_a_lookup_unless_a_primary_answered()
+     {
+        let (mut cache, old) = cached(1, 0);
+        let newest = PartitionEpochRouteResponse {
+            partitions_count: PARTITIONS_COUNT + 2,
+            metadata_op: METADATA_OP + 1,
+            primary_replica: old.primary_replica + 1,
+            ..old
+        };
+        cache.merge(&key(PARTITION_ID + 1), newest, FENCE).unwrap();
+        let topic = key(PARTITION_ID);
+        let count = |routes: &RouteCache| {
+            routes.partition_count(&topic.stream_id, &topic.topic_id, FENCE, METADATA_OP)
+        };
+        tokio::time::advance(ROUTE_IDLE_MAX).await;
+        assert_eq!(count(&cache), Some(newest.partitions_count));
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(count(&cache), None);
+
+        cache.confirm(old.primary_replica);
+        assert_eq!(
+            count(&cache),
+            Some(newest.partitions_count),
+            "a topic in use keeps the newest count that it saw"
+        );
+    }
+
     #[test]
     fn given_newer_routes_of_other_topics_when_selecting_should_count_only_the_asked_topic() {
         let (mut cache, route) = cached(1, 0);
@@ -1004,6 +1073,47 @@ mod tests {
                 METADATA_OP
             ),
             Some(newer.partitions_count)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_key_when_its_partition_has_no_confirmed_route_should_ask_for_its_lookup() {
+        let (mut cache, idle) = cached(1, 0);
+        let busy = PartitionEpochRouteResponse {
+            primary_replica: idle.primary_replica + 1,
+            ..idle
+        };
+        cache.merge(&key(PARTITION_ID - 1), busy, FENCE).unwrap();
+        let topic = key(PARTITION_ID);
+        let count = |routes: &RouteCache, hash| {
+            routes.routed_count(&topic.stream_id, &topic.topic_id, hash, FENCE, METADATA_OP)
+        };
+        let hash_of = |partition_id| Some(PARTITIONS_COUNT + partition_id);
+        let known = RoutedCount::Known(PARTITIONS_COUNT);
+        let idle_at = |partition_id| RoutedCount::Idle(IdleRoute { partition_id });
+        assert_eq!(count(&cache, hash_of(PARTITION_ID)), known);
+
+        tokio::time::advance(ROUTE_IDLE_MAX + Duration::from_millis(1)).await;
+        assert_eq!(count(&cache, hash_of(PARTITION_ID)), RoutedCount::Unknown);
+        cache.confirm(busy.primary_replica);
+
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID)),
+            idle_at(PARTITION_ID),
+            "only the other primary answered"
+        );
+        assert_eq!(count(&cache, hash_of(PARTITION_ID - 1)), known);
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID - 2)),
+            idle_at(PARTITION_ID - 2),
+            "the partition has no route"
+        );
+        assert_eq!(count(&cache, None), known);
+        cache.failed(&idle, PARTITION_ID);
+        assert_eq!(
+            count(&cache, hash_of(PARTITION_ID)),
+            RoutedCount::Unknown,
+            "the partition can have no primary"
         );
     }
 

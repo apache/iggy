@@ -587,12 +587,12 @@ where
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
     ) -> bool {
-        partition.may_leave_repair_to_primary()
-            && self.primary_flows.replays_missing_ops(
-                namespace,
-                partition.consensus().view(),
-                self.tick_clock.now(),
-            )
+        // `may_leave_repair_to_primary` can walk the journal, so it runs last.
+        self.primary_flows.replays_missing_ops(
+            namespace,
+            partition.consensus().view(),
+            self.tick_clock.now(),
+        ) && partition.may_leave_repair_to_primary()
     }
 
     /// Puts a partition that came due at the back of the checkpoint queue.

@@ -57,7 +57,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStore,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
     ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
@@ -337,10 +337,8 @@ where
         let (origin, status) = (self.origin.clone(), self.status.clone());
         let key = key.to_owned();
         let job = self.service.submit(request, move |store| async move {
-            if let Some(unread) = unread(&origin, &status, false) {
-                return Err(unread);
-            }
-            Ok(ObjectStore::head(&*store, &key).await?.size)
+            let admits = || unread(&origin, &status, false).map_or(Ok(()), Err);
+            Ok(store.head_admitted(&key, &admits).await?.size)
         });
         async move {
             job.await
@@ -360,10 +358,14 @@ where
         }
         let (requests, mut asked) = mpsc::unbounded::<HeldRead>();
         let (started, on_start) = oneshot::channel::<()>();
+        let (origin, status) = (self.origin.clone(), self.status.clone());
         let job = self.service.submit(
             TierJobRequest::new(TierJobClass::PeerCopy, token.clone()),
             move |store| async move {
                 let _: Option<()> = started.send(()).ok();
+                // The peer may retire while a range queues or waits for its
+                // next attempt.
+                let admits = || unread(&origin, &status, false).map_or(Ok(()), Err);
                 while let Some(read) = asked.next().await {
                     let HeldRead {
                         key,
@@ -371,7 +373,7 @@ where
                         mut answer,
                     } = read;
                     let range = {
-                        let range = pin!(ObjectStore::get_range(&*store, &key, range));
+                        let range = pin!(store.get_range_admitted(&key, range, &admits));
                         // A stream that stopped dropped its receiver, and
                         // the read and its retries would hold the slot.
                         match future::select(range, answer.cancellation()).await {
@@ -1616,6 +1618,84 @@ mod tests {
                 "{:?}",
                 calls.all()
             );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_range_queued_on_a_held_slot_when_the_peer_retires_should_send_no_request() {
+        let provider = RecordingStore::new(claimed(PEER));
+        let calls = provider.calls();
+        let peer = peer("dc-b", provider);
+        let verified = PeerStatus::default().after(PeerRead::Found(PEER));
+        peer.status.set(verified);
+        let scope = TierScope::new();
+        let held = peer.copy_objects().hold(&scope.token()).await.unwrap();
+        let key = peer.layout().identity_key();
+
+        let range = held.get_range(&key, 0..5);
+        peer.status.set(PeerStatus {
+            retired: true,
+            ..verified
+        });
+        let range = compio::time::timeout(Duration::from_secs(10), range).await;
+
+        assert!(
+            matches!(&range, Ok(Err(ObjectStoreError::Unavailable(reason))) if reason.contains("retired")),
+            "{range:?}"
+        );
+        assert_eq!(calls.all(), Vec::new());
+    }
+
+    /// The first attempt fails for a moment, and the peer retires before the
+    /// next one.
+    #[compio::test]
+    async fn given_a_read_that_waits_to_be_sent_again_when_the_peer_retires_should_send_it_once() {
+        for reads_size in [true, false] {
+            let store = TestStore::default();
+            *store.failures.borrow_mut() = [ObjectStoreError::Unavailable("503".to_owned())].into();
+            let provider = RecordingStore::new(store);
+            let calls = provider.calls();
+            let peer = PeerStore::new(
+                "dc-b".to_owned(),
+                KeyLayout::new("iggy").unwrap(),
+                ReadOnlyStore::new(provider),
+                Rc::new(IggyMessageBus::new(0)),
+                &TierServiceConfig::default(),
+                SharedPeerStatus::default(),
+            );
+            let verified = PeerStatus::default().after(PeerRead::Found(PEER));
+            peer.status.set(verified);
+            let scope = TierScope::new();
+            let token = scope.token();
+            let reads = peer.copy_objects();
+            let held = reads.hold(&token).await.unwrap();
+            let read = async {
+                if reads_size {
+                    reads.size("key", &token).await.map(drop)
+                } else {
+                    held.get_range("key", 0..5).await.map(drop)
+                }
+            };
+            let retires = async {
+                while calls.all().is_empty() {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+                peer.status.set(PeerStatus {
+                    retired: true,
+                    ..verified
+                });
+            };
+
+            let both = futures::future::join(read, retires);
+            let (answer, ()) = compio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("the read ends");
+
+            assert!(
+                matches!(&answer, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("retired")),
+                "{answer:?}"
+            );
+            assert_eq!(calls.all().len(), 1, "size: {reads_size}");
         }
     }
 

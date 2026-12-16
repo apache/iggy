@@ -260,6 +260,29 @@ fn given_a_source_that_is_gone_when_composing_should_name_it() {
     );
 }
 
+/// A lifecycle rule of the bucket can archive a source.
+#[test]
+fn given_a_source_that_is_archived_when_composing_should_name_it() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |request| match request.method.as_str() {
+            "PUT" => error_answer(403, "InvalidObjectState"),
+            _ => composes(request),
+        },
+        |request| match request.method.as_str() {
+            "PUT" => error_answer(200, "InvalidObjectState"),
+            _ => composes(request),
+        },
+    ];
+    for answer in answers {
+        let (error, source) = refused_copy(answer);
+
+        assert!(
+            matches!(error, ObjectStoreError::Archived { ref key } if *key == source.key),
+            "{error:?}"
+        );
+    }
+}
+
 /// The sweep of abandoned uploads, or an operator, can end an upload whose
 /// sources are all there.
 #[test]
