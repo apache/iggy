@@ -988,9 +988,9 @@ where
         PassProgress::new(move || {
             let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyStored(stored));
             // The next frame of the partition's copy reads the progress too.
-            let _: Option<()> = sender
+            sender
                 .as_ref()
-                .and_then(|sender| sender.try_send(frame).ok());
+                .is_some_and(|sender| sender.try_send(frame).is_ok())
         })
     }
 
@@ -1058,6 +1058,9 @@ where
         }) else {
             return;
         };
+        if let Some(running) = &copy.running {
+            running.progress.take_notice();
+        }
         let _: Option<StartedCopy> = self.next_peer_copy(stored.namespace, copy, now, false);
     }
 
@@ -1067,34 +1070,22 @@ where
     pub(crate) fn on_peer_copy_finished(&self, finished: FinishedPeerCopy) {
         let started = {
             let mut copies = self.peer_copies.partitions.borrow_mut();
-            let Some(copy) = copies.get_mut(&finished.namespace).filter(|copy| {
-                copy.created_revision == finished.created_revision
-                    && copy
-                        .running
-                        .as_ref()
-                        .is_some_and(|pass| pass.id == finished.pass)
-            }) else {
+            let Some(copy) = copies
+                .get_mut(&finished.namespace)
+                .filter(|copy| copy.created_revision == finished.created_revision)
+            else {
                 return;
             };
-            copy.end_pass();
-            let outcome = finished.outcome;
-            self.metrics.record_peer_copy(
-                &copy.origin,
-                outcome.copied_segments,
-                outcome.copied_bytes,
-                outcome.deleted,
-            );
-            self.record_server_side_copies(&copy.origin, &outcome);
-            if let Some(error) = &outcome.error {
-                self.metrics.record_peer_copy_failure(&copy.origin);
-                tracing::debug!(
-                    shard = self.id,
-                    namespace_raw = finished.namespace.inner(),
-                    origin = copy.origin,
-                    error,
-                    "a pass of the copy of a shadow partition stopped; the next pass goes on"
-                );
+            let in_flight = copy
+                .running
+                .as_ref()
+                .is_some_and(|pass| pass.id == finished.pass);
+            if in_flight {
+                copy.end_pass();
             }
+            let outcome = finished.outcome;
+            // Also from a pass that the shard ended before this frame came:
+            // the removal goes on without it.
             if outcome.removing && copy.removal_checked_at.is_some() {
                 tracing::info!(
                     shard = self.id,
@@ -1106,11 +1097,32 @@ where
             }
             if outcome.removing {
                 copy.installed = None;
+                copy.removal_checked_at = None;
                 let _: bool = self.plane.partitions().set_peer_copy(
                     &finished.namespace,
                     copy.created_revision,
                     None,
                     &[],
+                );
+            }
+            self.metrics.record_peer_copy(
+                &copy.origin,
+                outcome.copied_segments,
+                outcome.copied_bytes,
+                outcome.deleted,
+            );
+            self.record_server_side_copies(&copy.origin, &outcome);
+            if !in_flight {
+                return;
+            }
+            if let Some(error) = &outcome.error {
+                self.metrics.record_peer_copy_failure(&copy.origin);
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = finished.namespace.inner(),
+                    origin = copy.origin,
+                    error,
+                    "a pass of the copy of a shadow partition stopped; the next pass goes on"
                 );
             }
             copy.pending = outcome.pending;

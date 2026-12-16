@@ -21,7 +21,9 @@
 use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
-use crate::peer_copies::{ExecutorPeerCopyStore, PeerCopyTarget};
+use crate::peer_copies::{
+    ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget, REMOVAL_MARKER_BODY,
+};
 use crate::peers::{PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use crate::tier_service::test_store::TestStore;
 use crate::tier_service::{TierService, TierServiceConfig};
@@ -29,7 +31,7 @@ use bytes::Bytes;
 use iggy_object_store::{
     KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectStore,
     PartitionManifest, PutBody, PutOptions, ReadOnlyStore, RecordingStore, SEGMENT_HASH_LEN,
-    SegmentKey, SegmentObject, StoreIdentity, TierJobClass,
+    SegmentKey, SegmentObject, StoreIdentity, TierJobClass, TierScope,
 };
 
 const ORIGIN: &str = "dc-a";
@@ -308,4 +310,91 @@ async fn given_a_node_that_stops_when_a_copy_is_due_should_start_no_pass() {
 
         assert_eq!(calls.all().is_empty(), stops);
     }
+}
+
+/// The end of the next pass, taken from the inbox of a shard whose pump
+/// does not run.
+async fn next_end(owner: &IoTestShard) -> FinishedPeerCopy {
+    let end = async {
+        loop {
+            match owner.inbox.try_recv() {
+                Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(end))) => return *end,
+                Ok(_) => {}
+                Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .expect("the pass ends")
+}
+
+#[compio::test]
+async fn given_a_pass_that_found_the_removal_marker_when_the_node_loses_its_writes_before_its_end_comes_should_stop_reading_the_copy()
+ {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+    let reads_copy = || {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition.peer_copy().is_some()
+    };
+    let target = PeerCopyTarget {
+        namespace: namespace(),
+        created_revision: owner
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .unwrap()
+            .created_revision(),
+        origin: ORIGIN.to_owned(),
+    };
+    let marker = copy_root().removal_marker_key(&PEER_PREFIX);
+    owner
+        .peer_copy_store()
+        .unwrap()
+        .create(
+            &marker,
+            PutBody::from_bytes(REMOVAL_MARKER_BODY),
+            &TierScope::new().token(),
+        )
+        .await
+        .unwrap();
+    owner.set_peer_copy_writes(false);
+    assert!(!next_end(&owner).await.outcome.removing);
+    owner.set_peer_copy_writes(true);
+    assert!(owner.shutting_down.replace(false), "the pump ended");
+    owner.on_peer_copy_pass(IggyTimestamp::now(), vec![target.clone()]);
+    let end = next_end(&owner).await;
+    assert!(end.outcome.removing);
+    assert!(reads_copy(), "the shard did not take the end yet");
+
+    owner.set_peer_copy_writes(false);
+    owner.on_peer_copy_finished(end);
+
+    assert!(!reads_copy());
+    owner.on_peer_copy_pass(IggyTimestamp::now(), vec![target]);
+    assert!(!reads_copy(), "the next hand-out brought the copy back");
+}
+
+#[compio::test]
+async fn given_a_pass_that_copied_a_segment_when_the_node_loses_its_writes_should_count_the_segment()
+ {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+
+    owner.set_peer_copy_writes(false);
+    owner.on_peer_copy_finished(next_end(&owner).await);
+
+    let mut registry = Registry::default();
+    owner.metrics.register(&mut registry);
+    let mut scrape = String::new();
+    prometheus_client::encoding::text::encode(&mut scrape, &registry).unwrap();
+    assert!(
+        scrape.contains("geo_peer_copied_segments_total{origin=\"dc-a\"} 1\n"),
+        "{scrape}"
+    );
+    assert!(
+        !scrape.contains("geo_peer_copy_failures_total{"),
+        "{scrape}"
+    );
 }

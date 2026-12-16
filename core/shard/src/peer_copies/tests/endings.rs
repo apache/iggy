@@ -200,3 +200,34 @@ async fn given_a_delete_that_queues_when_the_node_loses_its_writes_should_never_
     assert_eq!(outcome.deleted, 0);
     assert_eq!(outcome.held, None);
 }
+
+#[test]
+fn given_versions_stored_before_the_shard_reads_one_when_telling_it_should_queue_one_frame() {
+    let told = Rc::new(Cell::new(0));
+    let takes = Rc::new(Cell::new(false));
+    let progress = PassProgress::new({
+        let (told, takes) = (Rc::clone(&told), Rc::clone(&takes));
+        move || {
+            told.set(told.get() + 1);
+            takes.get()
+        }
+    });
+    let store = |segments: &[(u64, u64)]| progress.note_stored(&manifest(None, segments));
+
+    store(&[]);
+    takes.set(true);
+    store(&[(0, 9)]);
+    assert_eq!(told.get(), 2, "the inbox refused the first frame");
+
+    store(&[(0, 9), (10, 19)]);
+    assert_eq!(told.get(), 2, "a frame waits");
+
+    progress.take_notice();
+    assert_eq!(
+        *progress.stored(),
+        Some(manifest(None, &[(0, 9), (10, 19)])),
+        "the one frame reads the newest version"
+    );
+    store(&[(0, 9), (10, 19), (20, 29)]);
+    assert_eq!(told.get(), 3, "the shard read before this version");
+}
