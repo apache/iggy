@@ -488,8 +488,9 @@ pub struct TierJobsConfig {
     #[serde(default = "default_second_attempts")]
     pub second_attempts: u32,
     /// Parts of uploads in parts in flight at once, over all the uploads in
-    /// parts of the shard. An upload with no part in flight sends one even
-    /// when they are all taken.
+    /// parts of the shard, and the part copies of the merged segments that
+    /// the node builds from its copy of a geo peer. An upload or a build with
+    /// no part in flight sends one even when they are all taken.
     #[serde(default = "default_parts_in_flight")]
     pub parts_in_flight: u32,
     /// Jobs of the copies of the segments of the geo peers that keep a copy,

@@ -641,20 +641,24 @@ builds the merged `.log` inside this cluster's store from the copies of the sour
 only the merged `.index` from the peer's bucket, so the merged bytes do not cross between the
 regions again:
 
-- `gcs`: one `objects.compose` request, for a merge of at most 32 sources.
+- `gcs`: `objects.compose` joins at most 32 sources into a temporary object under
+  `<prefix>/meta/uploads/`. The node checks the size and the CRC32C that the store reports for
+  it, and a second compose creates the merged `.log` from it. The node then lists and deletes
+  the temporary object.
 - `s3`: a multipart upload whose parts are copies of the sources (`UploadPartCopy`), completed
-  with the CRC32C of the whole object. S3 takes a part below 5 MiB only as the last one, so a
-  merge of sources below 5 MiB is copied from the peer's bucket instead.
+  with the CRC32C of the whole object, which S3 checks. S3 takes a part below 5 MiB only as the
+  last one, so a merge of sources below 5 MiB is copied from the peer's bucket instead. So is
+  every merge on an S3-compatible store that reports no CRC32C for a copied part.
 - `fs`: always copied from the peer's bucket.
 
 The node finds the sources by their offsets: two or more segments of the copy that follow each
 other from the first offset of the merged segment to its last. Their sizes and CRC32Cs must add up
-to the size and the CRC32C that the peer's manifest lists for the merged segment, and the store
-checks the built object again: one whose size or CRC32C differs is deleted and the merged
-segment is copied from the peer's bucket. The sources stay in the copy until the shadow partition
-committed the manifest that replaces them and the merged segment is stored, built or copied. One
-copy manifest version then lists it in their place. Their objects are deleted an hour later, as
-any trimmed segment's.
+to the size and the CRC32C that the peer's manifest lists for the merged segment, and the built
+bytes are checked again before the key of the merged `.log` gets them. When they differ, the key
+keeps what it held, and the node copies the merged segment from the peer's bucket. The sources
+stay in the copy until the shadow partition committed the manifest that replaces them and the
+merged segment is stored, built or copied. One copy manifest version then lists it in their
+place. Their objects are deleted an hour later, as any trimmed segment's.
 
 A build that the store refuses, a source the copy lacks, or sources that do not add up make the
 node copy the merged segment from the peer's bucket, as any new segment, and count it in
@@ -672,7 +676,9 @@ is how many jobs of that class run at once in each of these services, not in the
 whole:
 
 - In the service of this cluster's store, a job is one copy inside the store, or the build of one
-  merged segment.
+  merged segment. The part copies of a build also take slots of `jobs.parts_in_flight`, which it
+  shares with the node's own uploads in parts. A build or an upload with no part in flight sends
+  one even when they are all taken.
 - In the service of a peer's store, a job is one object that streams through the node, with all
   the reads of it.
 
@@ -684,8 +690,8 @@ copies of other partitions take. A slow write of a copy manifest can send a seco
 its first, which counts in the separate `jobs.second_attempts`.
 
 A copy inside the store holds no byte of the node and keeps its slot until the store answers, so
-these jobs never wait behind the node's own segment uploads, and the node's own uploads, merges
-and sweeps never wait behind them. A copy that streams through the node also takes a slot of
+these jobs never wait for a slot of the node's own segment uploads, nor the node's own uploads,
+merges and sweeps for one of theirs. A copy that streams through the node also takes a slot of
 `jobs.uploads` for its put, as an upload does.
 
 A copy inside the store between two regions takes as long as the provider takes to move the
@@ -713,6 +719,10 @@ What it costs:
   manifest version, and later the deletes of the older version and, once trimmed, of its two
   objects. Each new primary lists the copy of its partition and the versions of its manifest
   once.
+- For each merged `.log` built inside the store, in the place of its copy: on `gcs` two composes,
+  a list and a delete, and on `s3` one part copy for each source and the two requests that begin
+  and complete the upload. A `gcs` bucket with soft delete on also bills the temporary object for
+  its retention, 7 days by default, whatever `part_size` is.
 - The copy writes to this cluster's bucket only while the node passes its store identity check,
   as every other write of the cluster does. A node that stops passing it cancels its copy passes
   and its sweep of removed copies at once, and the next pass reads the copy manifest again.
@@ -2349,7 +2359,7 @@ These cover the shadow partitions whose primary is on the shard, of the peers wi
 | `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects that came from the peer's bucket. A `.log` built inside this cluster's bucket does not count, see [Merged segments](#merged-segments).                                                                                                                                                                            |
 | `geo_peer_composed_segments_total`         | counter | Per `origin`: merged segments whose `.log` the store built from the copies of their sources, see [Merged segments](#merged-segments).                                                                                                                                                                                                                                      |
 | `geo_peer_composed_bytes_total`            | counter | Per `origin`: bytes of those `.log` objects.                                                                                                                                                                                                                                                                                                                               |
-| `geo_peer_compose_fallbacks_total`         | counter | Per `origin` and `reason`: merged segments whose `.log` came from the peer's bucket although the copy held sources of it. `reason` is `sources` (the copy lacks a source), `check` (the sources do not add up to the size and CRC32C of the merged segment) or `unsupported` (the store cannot build it, `fs` included, or refused to).                                    |
+| `geo_peer_compose_fallbacks_total`         | counter | Per `origin` and `reason`: merged segments whose `.log` came from the peer's bucket although the copy held sources of it. `reason` is `sources` (the copy lacks a source), `check` (the sources or the built object differ in size or CRC32C) or `unsupported` (the store cannot build it, `fs` included, or refused to).                                                  |
 | `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
 | `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
 | `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |

@@ -923,6 +923,9 @@ logs that once. Each shard exports `object_store_parts_uploads_total`,
 `object_store_parts_uploads_aborted_total`, `object_store_parts_fallbacks_total`
 and `object_store_parts_sent_total`.
 
+The merged segments that the node builds from its copy of a geo peer share the
+slots of `jobs.parts_in_flight` for their part copies.
+
 A crash or a cancelled put can leave an upload in parts behind: the parts of an
 S3 multipart upload, which S3 keeps and charges for until it is aborted, or the
 temporary objects of a GCS upload. Shard 0 of the caught-up metadata primary
