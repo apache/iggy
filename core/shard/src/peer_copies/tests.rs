@@ -1583,7 +1583,10 @@ fn given_a_copy_that_waits_when_its_siblings_end_should_tell_the_shard_each_vers
     let told = Rc::new(Cell::new(0));
     let progress = Rc::new(PassProgress::new({
         let told = Rc::clone(&told);
-        move || told.set(told.get() + 1)
+        move || {
+            told.set(told.get() + 1);
+            true
+        }
     }));
     let mut pass = Pass {
         held: Some(HeldCopy {
@@ -1602,6 +1605,7 @@ fn given_a_copy_that_waits_when_its_siblings_end_should_tell_the_shard_each_vers
     assert!(run.as_mut().now_or_never().is_none());
     assert_eq!(*progress.stored(), Some(manifest(None, &[(0, 9)])));
     assert_eq!(told.get(), 1);
+    progress.take_notice();
     for _ in 0..8 {
         assert!(run.as_mut().now_or_never().is_none());
     }

@@ -965,9 +965,9 @@ where
         PassProgress::new(move || {
             let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyStored(stored));
             // The next frame of the partition's copy reads the progress too.
-            let _: Option<()> = sender
+            sender
                 .as_ref()
-                .and_then(|sender| sender.try_send(frame).ok());
+                .is_some_and(|sender| sender.try_send(frame).is_ok())
         })
     }
 
@@ -1035,6 +1035,9 @@ where
         }) else {
             return;
         };
+        if let Some(running) = &copy.running {
+            running.progress.take_notice();
+        }
         let _: Option<StartedCopy> = self.next_peer_copy(stored.namespace, copy, now, false);
     }
 

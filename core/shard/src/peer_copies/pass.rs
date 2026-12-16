@@ -489,14 +489,19 @@ pub struct CopyPass {
 pub struct PassProgress {
     checked: Cell<Option<u64>>,
     stored: RefCell<Option<PartitionManifest>>,
-    on_stored: Option<Box<dyn Fn()>>,
+    /// Queue a frame that has the shard read [`Self::stored`], and return
+    /// whether the inbox took it.
+    on_stored: Option<Box<dyn Fn() -> bool>>,
+    /// Such a frame waits in the inbox.
+    told: Cell<bool>,
 }
 
 impl PassProgress {
-    /// A progress that calls `on_stored` after each change of
-    /// [`Self::stored`].
+    /// A progress that calls `on_stored` after a change of [`Self::stored`],
+    /// unless an earlier call returned `true` and [`Self::take_notice`] did
+    /// not follow it yet.
     #[must_use]
-    pub fn new(on_stored: impl Fn() + 'static) -> Self {
+    pub fn new(on_stored: impl Fn() -> bool + 'static) -> Self {
         Self {
             on_stored: Some(Box::new(on_stored)),
             ..Self::default()
@@ -516,10 +521,18 @@ impl PassProgress {
         self.stored.borrow()
     }
 
-    fn note_stored(&self, manifest: &PartitionManifest) {
+    /// The shard took the frame and reads [`Self::stored`] next, so a change
+    /// after that needs another frame.
+    pub fn take_notice(&self) {
+        self.told.set(false);
+    }
+
+    pub(super) fn note_stored(&self, manifest: &PartitionManifest) {
         *self.stored.borrow_mut() = Some(manifest.clone());
-        if let Some(on_stored) = &self.on_stored {
-            on_stored();
+        if let Some(on_stored) = &self.on_stored
+            && !self.told.get()
+        {
+            self.told.set(on_stored());
         }
     }
 }
