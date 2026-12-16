@@ -1,0 +1,255 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The copy that a shard keeps of its peer's segments, read by the primary
+//! of the shadow partition while a copy pass runs.
+
+use super::segment_uploads::{namespace, pumped, until};
+use super::*;
+use crate::ListedPeerManifest;
+use crate::peer_copies::{ExecutorPeerCopyStore, PeerCopyTarget};
+use crate::peers::{PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
+use crate::tier_service::test_store::TestStore;
+use crate::tier_service::{TierService, TierServiceConfig};
+use bytes::Bytes;
+use iggy_object_store::{
+    KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectStore,
+    PartitionManifest, PutBody, PutOptions, ReadOnlyStore, SEGMENT_HASH_LEN, SegmentKey,
+    SegmentObject, StoreIdentity,
+};
+
+const ORIGIN: &str = "dc-a";
+const PEER_CLUSTER: u128 = 0x0a0a;
+
+/// The peer's partition incarnation that the shadow partition follows.
+const PEER_PREFIX: ObjectPrefix = ObjectPrefix {
+    stream_id: 7,
+    topic_id: 3,
+    partition_id: 0,
+    created_revision: 41,
+};
+
+fn peer_root() -> KeyLayout {
+    KeyLayout::new(ORIGIN).unwrap()
+}
+
+fn own_root() -> KeyLayout {
+    KeyLayout::new("dc-b").unwrap()
+}
+
+fn copy_root() -> KeyLayout {
+    own_root().peer_copy_root(ORIGIN).unwrap()
+}
+
+fn object_key(layout: &KeyLayout, start_offset: u64, object: SegmentObject) -> String {
+    layout.segment_key(&SegmentKey {
+        prefix: PEER_PREFIX,
+        start_offset,
+        object,
+    })
+}
+
+fn log_bytes(start_offset: u64) -> Bytes {
+    Bytes::from(format!("log {start_offset} ").repeat(64))
+}
+
+/// The manifest of segments of ten offsets each.
+fn manifest(segments: u64) -> PartitionManifest {
+    let segments: Vec<ManifestSegment> = (0..segments)
+        .map(|index| {
+            let log = log_bytes(index * 10);
+            ManifestSegment {
+                start_offset: index * 10,
+                end_offset: index * 10 + 9,
+                start_timestamp: 1,
+                end_timestamp: 2,
+                max_timestamp: 2,
+                size: log.len() as u64,
+                crc32c: crc32c::crc32c(&log),
+                hash: [0; SEGMENT_HASH_LEN],
+            }
+        })
+        .collect();
+    PartitionManifest {
+        prefix: PEER_PREFIX,
+        published_at: 1,
+        writer: ManifestWriter::default(),
+        floor: segments.last().map(|segment| segment.end_offset),
+        trim_point: None,
+        segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
+        segments,
+    }
+}
+
+async fn put(store: &MemoryStore, key: &str, bytes: impl Into<Bytes>) {
+    store
+        .put(
+            key,
+            PutBody::from_bytes(bytes.into()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn put_segments(store: &MemoryStore, layout: &KeyLayout, listed: &PartitionManifest) {
+    for segment in &listed.segments {
+        let start = segment.start_offset;
+        let index = vec![7_u8; 32];
+        put(
+            store,
+            &object_key(layout, start, SegmentObject::Index),
+            index,
+        )
+        .await;
+        put(
+            store,
+            &object_key(layout, start, SegmentObject::Log),
+            log_bytes(start),
+        )
+        .await;
+    }
+}
+
+/// A shard whose partition [`namespace`] follows the peer and keeps a copy
+/// in `own`. The peer lists two segments, and the read of the `.log` of the
+/// second never answers.
+async fn copier(own: MemoryStore) -> IoTestShard {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    {
+        let partition = owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap();
+        partition.register_builtin_state_machines().unwrap();
+        partition.follow_peer_log(ORIGIN, PEER_PREFIX).unwrap();
+    }
+    let store = TestStore::default();
+    StoreIdentity {
+        cluster_uid: PEER_CLUSTER,
+    }
+    .claim(&store.inner, &peer_root())
+    .await
+    .unwrap();
+    let published = manifest(2);
+    put_segments(&store.inner, &peer_root(), &published).await;
+    put(
+        &store.inner,
+        &peer_root().manifest_key(&PEER_PREFIX),
+        published.encode(),
+    )
+    .await;
+    *store.hung_key.borrow_mut() = Some(object_key(&peer_root(), 10, SegmentObject::Log));
+    let status = SharedPeerStatus::default();
+    status.set(PeerStatus {
+        identity: PeerIdentity::Verified {
+            cluster_uid: PEER_CLUSTER,
+        },
+        ..PeerStatus::default()
+    });
+    let config = TierServiceConfig::default();
+    owner.set_peer_stores(PeerStores::new(vec![
+        PeerStore::new(
+            ORIGIN.to_owned(),
+            peer_root(),
+            ReadOnlyStore::new(store),
+            Rc::clone(&bus),
+            &config,
+            status,
+        )
+        .with_keep_copy(true),
+    ]));
+    owner.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(
+        TierService::new(own, bus, &config),
+        own_root(),
+    )));
+    owner.set_peer_copy_writes(true);
+    owner
+}
+
+/// Whether polls read the first segment and not the second from the copy,
+/// while the copy of the second waits for the peer.
+async fn serves_the_first_segment_while_the_second_copies(owner: &IoTestShard) {
+    let created_revision = owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .unwrap()
+        .created_revision();
+    pumped(owner, async {
+        owner.send_peer_manifests_listed(
+            0,
+            ORIGIN.to_owned(),
+            IggyTimestamp::now(),
+            vec![ListedPeerManifest {
+                namespace: namespace(),
+                created_revision,
+                key: peer_root().manifest_key(&PEER_PREFIX),
+                etag: "e1".to_owned(),
+            }],
+        );
+        until(owner, |owner| {
+            let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+            partition.committed_peer_manifest().is_some()
+        })
+        .await;
+        owner.send_peer_copy_pass(
+            0,
+            IggyTimestamp::now(),
+            vec![PeerCopyTarget {
+                namespace: namespace(),
+                created_revision,
+                origin: ORIGIN.to_owned(),
+            }],
+        );
+        until(owner, |owner| {
+            let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+            partition.peer_copy().is_some_and(|copy| copy.holds(0, 9))
+        })
+        .await;
+    })
+    .await;
+    let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+    assert!(!partition.peer_copy().unwrap().holds(10, 19));
+}
+
+#[compio::test]
+async fn given_two_segments_when_the_copy_of_one_hangs_should_serve_the_other_from_the_copy() {
+    let owner = copier(MemoryStore::new()).await;
+
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+}
+
+#[compio::test]
+async fn given_a_copy_that_an_earlier_primary_stored_when_a_new_segment_hangs_should_serve_the_copy()
+ {
+    let own = MemoryStore::new();
+    let held = manifest(1);
+    put_segments(&own, &copy_root(), &held).await;
+    put(
+        &own,
+        &copy_root().manifest_version_key(&PEER_PREFIX, 4),
+        held.encode(),
+    )
+    .await;
+    let owner = copier(own).await;
+
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+}

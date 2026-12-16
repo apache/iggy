@@ -63,7 +63,7 @@
 //! the peer's own tier service, so it asks before each request whether the
 //! node still serves the peer, see [`PeerAdmits`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -461,10 +461,8 @@ pub struct CopyPass {
     /// When a pass last found no removal marker of the copy that `held`
     /// describes, in microseconds since the Unix epoch.
     pub removal_checked_at: Option<u64>,
-    /// When this pass last found no removal marker. Set while it runs, so
-    /// copies that outlast [`super::REMOVAL_CHECK_BOUND`] do not stop the
-    /// partition from reading its copy.
-    pub checked: Rc<Cell<Option<u64>>>,
+    /// What the shard follows of the pass while it runs.
+    pub progress: Rc<PassProgress>,
     /// When the pass starts, in microseconds since the Unix epoch.
     pub now: u64,
     /// The clock and the timer of the pass.
@@ -474,6 +472,47 @@ pub struct CopyPass {
     pub grace: Duration,
     pub segments_per_pass: usize,
     pub server_side: ServerSideCopy,
+}
+
+/// What a pass tells its shard before it ends, so what the partition serves
+/// never waits for the slowest copy of the pass.
+#[derive(Default)]
+pub struct PassProgress {
+    checked: Cell<Option<u64>>,
+    stored: RefCell<Option<PartitionManifest>>,
+    on_stored: Option<Box<dyn Fn()>>,
+}
+
+impl PassProgress {
+    /// A progress that calls `on_stored` after each change of
+    /// [`Self::stored`].
+    #[must_use]
+    pub fn new(on_stored: impl Fn() + 'static) -> Self {
+        Self {
+            on_stored: Some(Box::new(on_stored)),
+            ..Self::default()
+        }
+    }
+
+    /// When the pass last found no removal marker, in microseconds since the
+    /// Unix epoch.
+    #[must_use]
+    pub const fn checked(&self) -> Option<u64> {
+        self.checked.get()
+    }
+
+    /// The newest version of the copy manifest that the pass read or stored.
+    #[must_use]
+    pub fn stored(&self) -> Ref<'_, Option<PartitionManifest>> {
+        self.stored.borrow()
+    }
+
+    fn note_stored(&self, manifest: &PartitionManifest) {
+        *self.stored.borrow_mut() = Some(manifest.clone());
+        if let Some(on_stored) = &self.on_stored {
+            on_stored();
+        }
+    }
 }
 
 /// What a pass did.
@@ -647,6 +686,10 @@ impl CopyPass {
         {
             return outcome;
         }
+        // The copy as loaded, unless `unlist` stores the version to serve.
+        if self.held.is_none() && vanished.is_empty() {
+            self.progress.note_stored(&held.manifest);
+        }
         outcome.held = Some(held);
         let stopped = {
             let watch = pin!(self.watch_removal(own, &clock, token));
@@ -656,7 +699,7 @@ impl CopyPass {
                 Either::Right(((), _)) => None,
             }
         };
-        outcome.removal_checked_at = self.checked.get().or(self.removal_checked_at);
+        outcome.removal_checked_at = self.progress.checked().or(self.removal_checked_at);
         match stopped {
             Some(Stopped::Removal) => outcome.note_removal(),
             Some(Stopped::Unchecked) => {
@@ -760,7 +803,7 @@ impl CopyPass {
         match self.holds_marker(own, token).await {
             Ok(false) => {
                 outcome.removal_checked_at = Some(asked_at);
-                self.checked.set(Some(asked_at));
+                self.progress.checked.set(Some(asked_at));
                 true
             }
             Ok(true) => {
@@ -794,8 +837,8 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> Stopped {
         let mut checked_at = self
-            .checked
-            .get()
+            .progress
+            .checked()
             .or(self.removal_checked_at)
             .unwrap_or(self.now);
         let mut asked_at = checked_at;
@@ -810,7 +853,7 @@ impl CopyPass {
                 _ if unchecked >= micros(super::REMOVAL_CHECK_BOUND) => return Stopped::Unchecked,
                 Ok(false) => {
                     checked_at = asked_at;
-                    self.checked.set(Some(asked_at));
+                    self.progress.checked.set(Some(asked_at));
                 }
                 Err(error) => {
                     tracing::debug!(%error, "reading the removal marker of a copy failed");
@@ -1307,6 +1350,7 @@ impl CopyPass {
                         .manifest_version_key(&self.wanted.prefix, previous);
                     outcome.queue(older, self.now);
                 }
+                self.progress.note_stored(&next);
                 outcome.held = Some(HeldCopy {
                     version,
                     manifest: next,

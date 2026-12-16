@@ -82,8 +82,8 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits, PeerCopyStore,
-    PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
+    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PassProgress, PeerAdmits,
+    PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -143,6 +143,15 @@ pub struct FinishedPeerCopy {
     /// Which pass of the partition this was.
     pub pass: u64,
     pub(crate) outcome: CopyPassOutcome,
+}
+
+/// Names the pass in flight that read or stored a version of the copy
+/// manifest of its shadow partition.
+#[derive(Debug, Clone, Copy)]
+pub struct StoredPeerCopy {
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) created_revision: u64,
+    pub(crate) pass: u64,
 }
 
 /// What this shard knows of the copies of the shadow partitions whose
@@ -249,9 +258,9 @@ struct RunningPass {
     id: u64,
     /// Dropping it cancels the pass.
     _scope: TierScope,
-    /// When the pass found no removal marker, as soon as it did, see
-    /// [`CopyPass::checked`].
-    checked: Rc<Cell<Option<u64>>>,
+    progress: Rc<PassProgress>,
+    /// The partition read nothing from the copy when the pass started.
+    first: bool,
 }
 
 impl PeerCopies {
@@ -305,19 +314,36 @@ impl CopiedPartition {
     /// too, is too old at `now` for the partition to read the copy.
     fn removal_lapsed(&self, now: u64) -> bool {
         let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap_or(u64::MAX);
-        let running = self.running.as_ref().and_then(|pass| pass.checked.get());
+        let running = self
+            .running
+            .as_ref()
+            .and_then(|pass| pass.progress.checked());
         self.removal_checked_at
             .max(running)
             .is_none_or(|checked_at| now.saturating_sub(checked_at) >= bound)
     }
 
-    /// Read what the copy manifest held by the last pass lists.
-    fn install_held(&mut self) {
-        if let Some(held) = self.held.as_ref()
-            && self.installed.as_ref() != Some(&held.manifest)
-        {
-            self.installed = Some(held.manifest.clone());
+    /// Read what the newest copy manifest lists: the one that the pass in
+    /// flight read or stored, or else the one held by the last pass.
+    fn install_newest(&mut self) {
+        let stored = self.running.as_ref().map(|pass| pass.progress.stored());
+        let newest = stored
+            .as_ref()
+            .and_then(|stored| stored.as_ref())
+            .or_else(|| self.held.as_ref().map(|held| &held.manifest));
+        if newest.is_some() && self.installed.as_ref() != newest {
+            self.installed = newest.cloned();
         }
+    }
+
+    /// The segments the copy lacks that polls read from the peer's store:
+    /// the ones that waited too long, and all of them while the first pass
+    /// runs, as before it started.
+    fn read_from_peer(&self) -> Vec<(u64, u64)> {
+        if self.running.as_ref().is_some_and(|pass| pass.first) {
+            return self.waiting.keys().copied().collect();
+        }
+        self.exposed.iter().copied().collect()
     }
 
     /// Stop reading the copy when the last read of its removal marker is
@@ -779,7 +805,7 @@ where
                 committed.cloned(),
             )
         };
-        copy.install_held();
+        copy.install_newest();
         // Without writes no pass copies what the copy lacks, so polls read
         // it from the peer's store at once.
         let bound = if self.peer_copy_store().is_some() {
@@ -813,12 +839,11 @@ where
             let _: bool = partitions.set_peer_copy(&namespace, copy.created_revision, None, &[]);
         }
         if let Some(installed) = copy.installed.as_ref() {
-            let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
             let _: bool = partitions.set_peer_copy(
                 &namespace,
                 copy.created_revision,
                 Some(installed),
-                &exposed,
+                &copy.read_from_peer(),
             );
         }
         if !start {
@@ -855,7 +880,7 @@ where
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
         let scope = TierScope::new();
-        let checked = Rc::new(Cell::new(None));
+        let progress = Rc::new(self.pass_progress(namespace, copy.created_revision, pass_id));
         let started = StartedCopy {
             namespace,
             created_revision: copy.created_revision,
@@ -869,7 +894,7 @@ where
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),
                 removal_checked_at: copy.removal_checked_at,
-                checked: Rc::clone(&checked),
+                progress: Rc::clone(&progress),
                 now: now.as_micros(),
                 runtime: Rc::new(self.bus.clone()),
                 grace: LONG_TERM_DELETE_DELAY,
@@ -887,9 +912,33 @@ where
         copy.running = Some(RunningPass {
             id: pass_id,
             _scope: scope,
-            checked,
+            progress,
+            first: copy.installed.is_none(),
         });
         Some(started)
+    }
+
+    /// The progress of the pass `pass`, whose stored versions a frame hands
+    /// to [`Self::on_peer_copy_stored`].
+    fn pass_progress(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        pass: u64,
+    ) -> PassProgress {
+        let sender = self.senders.get(usize::from(self.id)).cloned();
+        let stored = StoredPeerCopy {
+            namespace,
+            created_revision,
+            pass,
+        };
+        PassProgress::new(move || {
+            let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyStored(stored));
+            // The next frame of the partition's copy reads the progress too.
+            let _: Option<()> = sender
+                .as_ref()
+                .and_then(|sender| sender.try_send(frame).ok());
+        })
     }
 
     /// Where the copy passes read the objects of the peer `origin`.
@@ -939,6 +988,24 @@ where
                 undelivered.borrow_mut().push(*finished);
             }
         });
+    }
+
+    /// Hand the partition the reads of the version of its copy manifest that
+    /// the pass of `stored` read or stored, unless that pass is not the one
+    /// in flight any more.
+    pub(crate) fn on_peer_copy_stored(&self, stored: &StoredPeerCopy) {
+        let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let mut copies = self.peer_copies.partitions.borrow_mut();
+        let Some(copy) = copies.get_mut(&stored.namespace).filter(|copy| {
+            copy.created_revision == stored.created_revision
+                && copy
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.id == stored.pass)
+        }) else {
+            return;
+        };
+        let _: Option<StartedCopy> = self.next_peer_copy(stored.namespace, copy, now, false);
     }
 
     /// Take what a pass stored, hand the partition the reads of what its
