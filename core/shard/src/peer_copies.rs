@@ -297,17 +297,16 @@ impl CopiedPartition {
         }
     }
 
-    /// The manifest the copy follows: the newest one read, unless the
-    /// committed one went past it.
-    fn source<'a>(
-        &'a self,
-        committed: Option<&'a PartitionManifest>,
-    ) -> Option<&'a PartitionManifest> {
-        let newer = |manifest: &PartitionManifest| (manifest.trim_point, manifest.floor);
-        match (self.read.as_ref(), committed) {
-            (Some(read), Some(committed)) if newer(committed) > newer(read) => Some(committed),
-            (Some(read), _) => Some(read),
-            (None, committed) => committed,
+    /// Follow the committed manifest once it went past the newest one read.
+    fn forget_passed_read(&mut self, committed: Option<&PartitionManifest>) {
+        let reach = |manifest: &PartitionManifest| (manifest.trim_point, manifest.floor);
+        let passed = self
+            .read
+            .as_ref()
+            .zip(committed)
+            .is_some_and(|(read, committed)| reach(committed) > reach(read));
+        if passed {
+            self.read = None;
         }
     }
 
@@ -815,21 +814,6 @@ where
         start: bool,
     ) -> Option<StartedCopy> {
         let partitions = self.plane.partitions();
-        let (wanted, committed) = {
-            let partition = partitions
-                .get_by_ns(&namespace)
-                .filter(|partition| partition.created_revision() == copy.created_revision)?;
-            let committed = partition.committed_peer_manifest();
-            let source = copy.source(committed).cloned();
-            if source.as_ref() != copy.read.as_ref() {
-                copy.read = None;
-            }
-            (
-                partition.peer_copy_wanted(source.as_ref())?,
-                committed.cloned(),
-            )
-        };
-        copy.install_newest();
         // Without writes no pass copies what the copy lacks, so polls read
         // it from the peer's store at once.
         let bound = if self.peer_copy_store().is_some() {
@@ -838,8 +822,17 @@ where
             Duration::ZERO
         };
         let behind_before = copy.waiting.len();
-        let lacking = copy.lacking(&wanted, committed.as_ref());
-        let newly_exposed = copy.observe(lacking, now.as_micros(), bound);
+        let newly_exposed = {
+            let partition = partitions
+                .get_by_ns(&namespace)
+                .filter(|partition| partition.created_revision() == copy.created_revision)?;
+            let committed = partition.committed_peer_manifest();
+            copy.forget_passed_read(committed);
+            copy.install_newest();
+            let wanted = partition.peer_copy_wanted(copy.read.as_ref())?;
+            let lacking = copy.lacking(wanted, committed);
+            copy.observe(lacking, now.as_micros(), bound)
+        };
         self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
         for (start_offset, end_offset) in newly_exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);
@@ -874,18 +867,16 @@ where
         if !start {
             return None;
         }
-        self.start_peer_copy(namespace, copy, wanted, committed, now)
+        self.start_peer_copy(namespace, copy, now)
     }
 
-    /// The pass to start on `copy` at `now`, toward `wanted` from
-    /// `committed`, if one may start: none runs, and the node may write to
-    /// its store. With a pass running, the next one starts once it ends.
+    /// The pass to start on `copy` at `now`, if one may start: none runs,
+    /// and the node may write to its store. With a pass running, the next
+    /// one starts once it ends.
     fn start_peer_copy(
         &self,
         namespace: IggyNamespace,
         copy: &mut CopiedPartition,
-        wanted: PartitionManifest,
-        committed: Option<PartitionManifest>,
         now: IggyTimestamp,
     ) -> Option<StartedCopy> {
         if copy.running.is_some() {
@@ -893,6 +884,9 @@ where
             return None;
         }
         let store = self.peer_copy_store()?;
+        let partition = self.plane.partitions().get_by_ns(&namespace)?;
+        let wanted = partition.peer_copy_wanted(copy.read.as_ref())?.clone();
+        let committed = partition.committed_peer_manifest().cloned();
         let copy_root = store.layout().peer_copy_root(&copy.origin).ok()?;
         let peer = self.peer_stores();
         let peer = peer.get(&copy.origin)?;

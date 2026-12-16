@@ -1814,15 +1814,13 @@ fn given_a_manifest_read_and_a_newer_one_committed_when_choosing_the_source_shou
     let newer = manifest(None, &[(0, 9), (10, 19)]);
 
     copy.read = Some(newer.clone());
-    assert_eq!(
-        copy.source(Some(&older)),
-        Some(&newer),
-        "read, not committed yet"
-    );
+    copy.forget_passed_read(Some(&older));
+    assert_eq!(copy.read, Some(newer.clone()), "read, not committed yet");
+    copy.forget_passed_read(None);
+    assert_eq!(copy.read, Some(newer.clone()));
     copy.read = Some(older);
-    assert_eq!(copy.source(Some(&newer)), Some(&newer));
-    copy.read = None;
-    assert_eq!(copy.source(None), None);
+    copy.forget_passed_read(Some(&newer));
+    assert_eq!(copy.read, None);
 }
 
 fn server_side_bucket(peer: &Rc<MemoryStore>) -> Bucket {
