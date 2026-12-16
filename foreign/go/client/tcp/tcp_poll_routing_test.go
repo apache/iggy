@@ -1181,6 +1181,35 @@ func TestSendBinaryRequest_EndsWithFreeSpaceReserveReachedAtItsDeadline(t *testi
 	}
 }
 
+// A send that loses its connection after that refusal waits for a link, so its
+// deadline reports TransientNotAccepted, as in the Rust SDK.
+func TestSendBinaryRequest_EndsWithTransientNotAcceptedWhenTheLinkDropsAfterARefusal(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	link := client.links.bootstrap
+	client.testHookPause = func(drawn time.Duration) time.Duration {
+		<-link.closed
+		return drawn
+	}
+	server := servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		refusal := statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+		echoReplyRequest(refusal, read)
+		_, _ = serverConn.Write(refusal)
+		_ = serverConn.Close()
+		return nil
+	})
+	stream, topic, _ := groupConsumer(t)
+	payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	_, err := client.SendBinaryRequest(ctx, uint32(command.SendMessagesCode), payload)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+
+	recorded := server.recorded()
+	require.Len(t, recorded, 2)
+	assert.Equal(t, vsr.OperationSendMessages, recorded[1].operation())
+}
+
 // A raw send cannot pick a partition the way the typed send does, and a zero
 // context is always refused, so nothing may reach the wire.
 func TestSendBinaryRequest_RefusesASendWithoutAnExplicitPartition(t *testing.T) {

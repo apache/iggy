@@ -341,7 +341,6 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			}
 			return nil, refusal
 		}
-		refusal = ierror.ErrTransientNotAccepted
 		var link *tcpLink
 		var route pollRoute
 		readyLink := c.links.nextReadyLink()
@@ -390,6 +389,8 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				}
 				return nil, err
 			}
+			// Nothing to send to, so the deadline does not report an older refusal.
+			refusal = ierror.ErrTransientNotAccepted
 			if waitErr := c.pauseUntil(ctx, nextLookupBackoff(&lookupDelay), readyLink); waitErr != nil {
 				if uncertain && mutation {
 					return nil, finishUncertain()
@@ -423,6 +424,7 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 					}
 					return nil, err
 				}
+				refusal = ierror.ErrTransientNotAccepted
 				if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
 					if uncertain && mutation {
 						return nil, finishUncertain()
@@ -441,13 +443,14 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if uncertain {
 					return nil, ierror.ErrTransientNotCommitted
 				}
-				return nil, err
+				return nil, refusal
 			}
 		}
 		var protocol uint32
 		if operation.replyProtocol != nil {
 			protocol = link.protocolAt(operation.fence)
 		}
+		refusal = ierror.ErrTransientNotAccepted
 		reply, sent := link.exchange(ctx, attempt)
 		possiblySent = possiblySent || sent
 		if attempt != operation.frame {
