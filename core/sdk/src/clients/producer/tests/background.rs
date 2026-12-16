@@ -597,7 +597,7 @@ async fn given_an_http_client_when_a_server_picks_the_partition_should_not_look_
             .client
             .read()
             .await
-            .routed_partition_count(stream, topic)
+            .routed_partition_count(stream, topic, &partitioning)
             .await;
         let target = producer
             .core
@@ -779,6 +779,92 @@ async fn given_a_topic_that_grew_while_idle_when_writing_one_key_should_pick_the
     assert_eq!(
         sent,
         [OLD_COUNT, NEW_COUNT, NEW_COUNT].map(|count| WirePartitioning::PartitionId(hash % count))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_grew_when_the_primary_of_another_partition_is_busy_should_count_again_for_an_idle_key()
+ {
+    const BUSY: u32 = 0;
+    const NEW_PARTITION: u32 = 2;
+    let key = (0..100)
+        .map(|id| format!("key-{id}"))
+        .find(|key| {
+            let hash = calculate_32(key.as_bytes());
+            hash % 2 == 1 && hash % 3 == NEW_PARTITION
+        })
+        .unwrap();
+    let keyed = || Arc::new(Partitioning::messages_key_str(&key).unwrap());
+    let cluster = FakeCluster::new(3);
+    let client = TcpClient::from_links(connected(&cluster, 3).await);
+    let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+    let topic_is = |primary_replica, partitions_count| {
+        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            incarnation: 7,
+            configuration_epoch: 0,
+            metadata_op: 9 + u64::from(partitions_count),
+            view: 0,
+            partitions_count,
+            primary_replica,
+        });
+        for replica in 0..3 {
+            cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
+            cluster.script(
+                &endpoint(replica),
+                GET_TOPIC_CODE,
+                (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+            );
+        }
+    };
+    for replica in [0, 1] {
+        cluster.script(
+            &endpoint(replica),
+            SEND_MESSAGES_CODE,
+            (0..4).map(confirmation),
+        );
+    }
+    let write =
+        |partitioning| producer.send_with_partitioning(vec![message(b"new")], Some(partitioning));
+    let busy = || Arc::new(Partitioning::partition_id(BUSY));
+    topic_is(1, 2);
+    write(keyed()).await.unwrap();
+    topic_is(0, 2);
+    write(busy()).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        write(busy()).await.unwrap();
+    }
+    topic_is(1, 3);
+    let count_lookups = cluster.count(GET_TOPIC_CODE);
+
+    let target = producer
+        .core
+        .target_partition(producer.stream(), producer.topic(), &[], Some(keyed()))
+        .await;
+    write(keyed()).await.unwrap();
+    write(keyed()).await.unwrap();
+
+    assert_eq!(
+        target.unwrap(),
+        SendTarget::Keyed {
+            partition_id: NEW_PARTITION,
+            partitions_count: 3
+        }
+    );
+    assert_eq!(
+        cluster.count(GET_TOPIC_CODE),
+        count_lookups,
+        "the route lookup tells the count"
+    );
+    let sent: Vec<_> = cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent_partition(&sent.body))
+        .collect();
+    assert_eq!(
+        sent,
+        [1, BUSY, BUSY, BUSY, BUSY, NEW_PARTITION, NEW_PARTITION]
+            .map(WirePartitioning::PartitionId)
     );
 }
 
