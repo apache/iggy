@@ -675,8 +675,13 @@ impl PrimaryRebalance {
     /// A probe the bus refused never left this node, so nothing can answer it.
     /// The peer is probed again at the regular cadence, not after the timeout,
     /// and gets the reports that probe carried in the next one.
-    fn forget_unsent(&mut self, member: u8, nonce: u128, unsent: StatusCursors) {
+    fn forget_unsent(&mut self, member: u8, node: u8, nonce: u128, unsent: StatusCursors) {
         if let Some(peer) = self.peers.get_mut(usize::from(member)) {
+            if peer.nonce == Some(nonce) {
+                for lost in &mut self.lost_primaries {
+                    lost.forget_unsent_probe(node, peer.sent_at);
+                }
+            }
             peer.forget_unsent(nonce);
             peer.status_cursor = unsent.status_cursor;
             peer.changes_sent = unsent.changes_sent;
@@ -1157,13 +1162,14 @@ where
         }
         for (replica, probe) in outgoing {
             let (statuses, unsent) = self.next_status_batch(replica);
-            if !self
-                .send_rebalance(consensus.member_node(replica), probe, &statuses)
-                .await
-            {
-                self.primary_rebalance
-                    .borrow_mut()
-                    .forget_unsent(replica, probe.nonce, unsent);
+            let node = consensus.member_node(replica);
+            if !self.send_rebalance(node, probe, &statuses).await {
+                self.primary_rebalance.borrow_mut().forget_unsent(
+                    replica,
+                    node,
+                    probe.nonce,
+                    unsent,
+                );
             }
         }
         for (node, probe) in learner_probes {
