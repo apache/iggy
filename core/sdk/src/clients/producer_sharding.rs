@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use iggy_common::{BinaryOperationLineage, binary_operation_lineage};
+use iggy_common::{BinaryOperationLineage, SendTransforms, binary_operation_lineage};
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinHandle;
@@ -33,7 +33,8 @@ use lanes::PartitionLanes;
 
 mod lanes;
 
-/// How many sends a worker queues, and how many routed batches it holds before it takes more.
+/// How many sends a worker queues, and how many routed batches wait for their write before it
+/// takes more.
 const QUEUE_CAPACITY: usize = 256;
 
 /// A strategy for distributing messages across shards.
@@ -138,6 +139,13 @@ impl Sizeable for ShardMessage {
     }
 }
 
+/// A stream and a topic, as a caller names them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Destination {
+    pub(crate) stream: Arc<Identifier>,
+    pub(crate) topic: Arc<Identifier>,
+}
+
 /// A [`ShardMessage`] together with its charge against the dispatcher's byte budget.
 ///
 /// The optional permit is acquired before the message enters a shard queue and remains owned by
@@ -146,6 +154,14 @@ impl Sizeable for ShardMessage {
 pub struct ShardMessageWithPermit {
     /// Routed send and destination metadata.
     pub inner: ShardMessage,
+    /// The topic whose batches this one keeps its order with.
+    topic_order: Arc<Destination>,
+    /// What an earlier write did to the messages, `None` before the first.
+    transforms: Option<SendTransforms>,
+    /// How many writes of the batch found their partition gone.
+    reroutes: usize,
+    /// The error of the last such write.
+    missing: Option<IggyError>,
     size_bytes: u64,
     lineage: Option<BinaryOperationLineage>,
     bytes_permit: Option<OwnedSemaphorePermit>,
@@ -158,9 +174,17 @@ impl ShardMessageWithPermit {
     /// `bytes_permit` is `None` when the dispatcher's byte budget is unbounded.
     #[must_use]
     pub fn new(msg: ShardMessage, bytes_permit: Option<OwnedSemaphorePermit>) -> Self {
+        let topic_order = Arc::new(Destination {
+            stream: Arc::clone(&msg.stream),
+            topic: Arc::clone(&msg.topic),
+        });
         let size_bytes = msg.get_size_bytes().as_bytes_u64();
         Self {
             inner: msg,
+            topic_order,
+            transforms: None,
+            reroutes: 0,
+            missing: None,
             size_bytes,
             lineage: binary_operation_lineage(),
             bytes_permit,
@@ -168,14 +192,20 @@ impl ShardMessageWithPermit {
         }
     }
 
-    /// Whether `next` can join this batch in one write of at most `bytes_max` bytes.
-    fn merges_with(&self, next: &Self, bytes_max: u64) -> bool {
+    /// Whether one request can carry both batches, whatever their size.
+    fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
+            && self.transforms == next.transforms
             && Shard::same_destination(&self.inner, &next.inner)
+    }
+
+    /// Whether `next` can join this batch, which one permit count has to cover.
+    fn merges_with(&self, next: &Self) -> bool {
+        self.shares_request_with(next)
             && self
                 .size_bytes
                 .checked_add(next.size_bytes)
-                .is_some_and(|size_bytes| size_bytes <= bytes_max.min(u64::from(u32::MAX)))
+                .is_some_and(|size_bytes| u32::try_from(size_bytes).is_ok())
     }
 
     fn merge(&mut self, other: Self) {
@@ -196,12 +226,18 @@ impl ShardMessageWithPermit {
 /// destination, and writes them through [`ProducerCoreBackend::send_internal`].
 ///
 /// The task asks [`ProducerCoreBackend::target_partition`] for the partition of each merged
-/// batch, and goes on with its other sources while the backend looks it up. It writes one batch
-/// at a time per partition of a topic and different partitions concurrently, so a partition that
-/// answers late holds up only its own batches. The batches that wait for a partition are merged
-/// into one write of up to [`batch_size`](BackgroundConfig::batch_size) bytes when they share a
-/// destination. A batch without a known partition is written alone, and a batch whose lookup
-/// fails is reported to the error callback without a write.
+/// batch, and goes on with its other sources while the backend looks it up. The batches of a
+/// topic keep their order meanwhile, and the other topics do not wait for them. The task writes
+/// one batch at a time per partition of a topic and different partitions concurrently, so a
+/// partition that answers late holds up only its own batches. The batches that wait for a
+/// partition are merged into one write of up to [`batch_size`](BackgroundConfig::batch_size)
+/// bytes when they share a destination. A batch without a known partition is written alone in its
+/// topic, and a batch whose lookup fails is reported to the error callback without a write.
+///
+/// When the partition of a write is gone, the task asks
+/// [`ProducerCoreBackend::retarget_partition`] for another one. The batches of the topic that did
+/// not start yet wait for the answer, so a later batch for the new partition does not pass the
+/// batch that moves there. A write that is already in flight goes on.
 ///
 /// The dispatcher enqueues a batch by sending it on that channel, which returns once the batch is
 /// queued. Shards are created and owned by the dispatcher, so they are rarely handled directly.
@@ -210,8 +246,8 @@ impl ShardMessageWithPermit {
 ///
 /// The task selects over four sources:
 ///
-/// - **An enqueued send.** [`ShardMessageWithPermit`]s are appended to the buffer, which is flushed
-///   once it reaches [`batch_length`](BackgroundConfig::batch_length) queued sends or
+/// - **An enqueued send**, while fewer than 256 batches wait for their write.
+///   [`ShardMessageWithPermit`]s are appended to the buffer, which is flushed once it reaches [`batch_length`](BackgroundConfig::batch_length) queued sends or
 ///   [`batch_size`](BackgroundConfig::batch_size) reported bytes. Either threshold is disabled when
 ///   configured as `0`.
 /// - **The linger deadline.** Armed when a send enters an empty buffer and due
@@ -332,7 +368,7 @@ impl Shard {
         let mut merged_batches: Vec<ShardMessageWithPermit> = Vec::with_capacity(buffer.len());
         for message in buffer.drain(..) {
             if let Some(last) = merged_batches.last_mut()
-                && last.merges_with(&message, u64::from(u32::MAX))
+                && last.merges_with(&message)
             {
                 last.merge(message);
                 continue;

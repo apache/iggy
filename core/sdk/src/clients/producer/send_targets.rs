@@ -16,7 +16,7 @@
 // under the License.
 
 //! The partition that a background worker writes a batch to, as the producer tells it before
-//! the write.
+//! the write, and the batch that comes back when that partition is gone.
 
 use super::{ProducerCore, SendTarget};
 use crate::client_wrappers::client_wrapper::ClientWrapper;
@@ -24,19 +24,130 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind, binary_operation_deadline,
-    with_binary_deadline,
+    Identifier, IggyError, IggyMessage, Partitioning, PartitioningKind, SendTransforms,
+    binary_operation_deadline, with_binary_deadline,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::time::timeout_at;
+
+/// The messages of one write to a partition, which can come back unwritten in a
+/// [`PartitionSendError::Missing`].
+#[derive(Debug)]
+pub struct PartitionBatch {
+    messages: Vec<IggyMessage>,
+    transforms: Option<SendTransforms>,
+}
+
+/// Why [`ProducerCoreBackend::send_to_partition`] did not write a batch.
+///
+/// [`ProducerCoreBackend::send_to_partition`]: super::ProducerCoreBackend::send_to_partition
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PartitionSendError {
+    /// The batch failed for good. An [`IggyError::ProducerSendFailed`] holds its messages.
+    Failed(IggyError),
+    /// The partition does not exist, so nothing of the batch was written, and another partition
+    /// of the topic can take it. The worker asks
+    /// [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition)
+    /// for that one and keeps the order of the batches that wait for it.
+    Missing {
+        /// The batch that the send took.
+        batch: PartitionBatch,
+        /// What the batch fails with when no other partition takes it. The worker puts the
+        /// messages of the batch in place of the `failed` ones of an
+        /// [`IggyError::ProducerSendFailed`].
+        error: IggyError,
+    },
+}
 
 type CountLookup = Shared<BoxFuture<'static, Result<u32, IggyError>>>;
 
 /// The partition count lookups in flight, one per topic. The batches that a worker targets
 /// together share them, so a cold cache costs one lookup per topic.
 #[derive(Default)]
-pub(super) struct CountLookups(Mutex<HashMap<(Identifier, Identifier), CountLookup>>);
+pub(super) struct CountLookups(Mutex<HashMap<CountKey, CountLookup>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CountKey {
+    stream: Identifier,
+    topic: Identifier,
+    /// Whether the lookup passes over the counts of cached routes.
+    fresh: bool,
+}
+
+impl PartitionBatch {
+    pub(crate) const fn new(messages: Vec<IggyMessage>) -> Self {
+        Self::resumed(messages, None)
+    }
+
+    /// Messages that an earlier write left with `transforms`, `None` when there was none.
+    pub(crate) const fn resumed(
+        messages: Vec<IggyMessage>,
+        transforms: Option<SendTransforms>,
+    ) -> Self {
+        Self {
+            messages,
+            transforms,
+        }
+    }
+
+    /// The messages of the batch.
+    #[must_use]
+    pub fn messages(&self) -> &[IggyMessage] {
+        &self.messages
+    }
+
+    /// Takes the messages out. A batch that is taken apart cannot come back in
+    /// [`PartitionSendError::Missing`].
+    #[must_use]
+    pub fn into_messages(self) -> Vec<IggyMessage> {
+        self.messages
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<IggyMessage>, Option<SendTransforms>) {
+        (self.messages, self.transforms)
+    }
+}
+
+impl PartitionSendError {
+    pub(super) fn into_error(self) -> IggyError {
+        match self {
+            Self::Failed(error) => error,
+            Self::Missing { batch, error } => error_with_messages(error, batch.messages),
+        }
+    }
+}
+
+impl From<IggyError> for PartitionSendError {
+    fn from(error: IggyError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// `error` with `messages` as the failed ones, when it is one that names them.
+pub fn error_with_messages(error: IggyError, messages: Vec<IggyMessage>) -> IggyError {
+    if let IggyError::ProducerSendFailed {
+        cause,
+        uncertain,
+        committed,
+        stream_name,
+        topic_name,
+        ..
+    } = error
+    {
+        IggyError::ProducerSendFailed {
+            cause,
+            failed: Arc::new(messages),
+            uncertain,
+            committed,
+            stream_name,
+            topic_name,
+        }
+    } else {
+        error
+    }
+}
 
 impl ProducerCore {
     /// See [`ProducerCoreBackend::target_partition`](super::ProducerCoreBackend::target_partition).
@@ -63,26 +174,66 @@ impl ProducerCore {
             return Ok(explicit_partition(&partitioning)
                 .map_or(SendTarget::Unknown, SendTarget::Partition));
         }
-        let Ok(partitions_count) = self.partitions_count(stream, topic).await else {
-            return Ok(SendTarget::Unknown);
-        };
-        let selected = crate::clients::with_client!(self, client => {
-            client
-                .select_counted_partition(stream, topic, &partitioning, partitions_count)
-                .await
-        });
-        Ok(match selected {
-            Ok(partition_id) if partitioning.kind == PartitioningKind::Balanced => {
-                SendTarget::Picked {
-                    partition_id,
-                    partitions_count,
+        Ok(self
+            .counted_target(stream, topic, &partitioning, false)
+            .await
+            .unwrap_or(SendTarget::Unknown))
+    }
+
+    /// See [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition).
+    /// Never [`SendTarget::Unknown`] for a balanced or keyed batch: a send that picks the
+    /// partition itself would transform the messages of an earlier write again.
+    pub(super) async fn retarget(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        msgs: &[IggyMessage],
+        partitioning: Option<Arc<Partitioning>>,
+    ) -> Result<SendTarget, IggyError> {
+        let counted = self.configured_partitioning(partitioning.clone());
+        if self.partitioner.is_some() || counted.kind == PartitioningKind::PartitionId {
+            return self.target(stream, topic, msgs, partitioning).await;
+        }
+        let mut retry = 0_u32;
+        loop {
+            match self.counted_target(stream, topic, &counted, true).await {
+                Err(error)
+                    if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
+                {
+                    retry = retry.saturating_add(1);
+                }
+                result => {
+                    return result
+                        .map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()));
                 }
             }
-            Ok(partition_id) => SendTarget::Keyed {
+        }
+    }
+
+    /// The target of a balanced or keyed `partitioning`.
+    async fn counted_target(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitioning: &Partitioning,
+        fresh: bool,
+    ) -> Result<SendTarget, IggyError> {
+        let partitions_count = self.partitions_count(stream, topic, fresh).await?;
+        let partition_id = crate::clients::with_client!(self, client => {
+            client
+                .select_counted_partition(stream, topic, partitioning, partitions_count)
+                .await
+        })?;
+        Ok(if partitioning.kind == PartitioningKind::Balanced {
+            SendTarget::Picked {
                 partition_id,
                 partitions_count,
-            },
-            Err(_) => SendTarget::Unknown,
+            }
+        } else {
+            SendTarget::Keyed {
+                partition_id,
+                partitions_count,
+            }
         })
     }
 
@@ -91,8 +242,13 @@ impl ProducerCore {
         &self,
         stream: &Identifier,
         topic: &Identifier,
+        fresh: bool,
     ) -> Result<u32, IggyError> {
-        let key = (stream.clone(), topic.clone());
+        let key = CountKey {
+            stream: stream.clone(),
+            topic: topic.clone(),
+            fresh,
+        };
         let lookup = self
             .count_lookups
             .join(&key, || count_lookup(self.client.clone(), key.clone()));
@@ -105,11 +261,7 @@ impl ProducerCore {
 impl CountLookups {
     /// The lookup in flight for `key`, else a new one from `lookup`. A lookup that ended is not
     /// joined, so its count is never reused.
-    fn join(
-        &self,
-        key: &(Identifier, Identifier),
-        lookup: impl FnOnce() -> CountLookup,
-    ) -> CountLookup {
+    fn join(&self, key: &CountKey, lookup: impl FnOnce() -> CountLookup) -> CountLookup {
         let mut lookups = self.lookups();
         match lookups.get(key) {
             Some(running) if running.peek().is_none() => running.clone(),
@@ -121,7 +273,7 @@ impl CountLookups {
         }
     }
 
-    fn forget(&self, key: &(Identifier, Identifier), lookup: &CountLookup) {
+    fn forget(&self, key: &CountKey, lookup: &CountLookup) {
         let mut lookups = self.lookups();
         if lookups
             .get(key)
@@ -131,20 +283,21 @@ impl CountLookups {
         }
     }
 
-    fn lookups(&self) -> MutexGuard<'_, HashMap<(Identifier, Identifier), CountLookup>> {
+    fn lookups(&self) -> MutexGuard<'_, HashMap<CountKey, CountLookup>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-fn count_lookup(client: IggyRwLock<ClientWrapper>, key: (Identifier, Identifier)) -> CountLookup {
+fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup {
     async move {
-        let (stream, topic) = key;
         let deadline = binary_operation_deadline();
         with_binary_deadline(deadline, async {
             let client = timeout_at(deadline, client.read())
                 .await
                 .map_err(|_| IggyError::TransientNotAccepted)?;
-            client.send_partition_count(&stream, &topic).await
+            client
+                .send_partition_count(&key.stream, &key.topic, key.fresh)
+                .await
         })
         .await
     }

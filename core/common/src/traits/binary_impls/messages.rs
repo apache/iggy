@@ -138,17 +138,19 @@ pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
 }
 
 /// The topic's partition count for client-side produce partitioning: the
-/// count of a usable cached route, else a fresh one.
+/// count of a usable cached route, else the one from the topic details. With
+/// `fresh`, always the latter.
 #[doc(hidden)]
 pub async fn send_partition_count<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
+    fresh: bool,
 ) -> Result<u32, IggyError> {
-    match client.routed_partition_count(stream_id, topic_id) {
-        Some(count) => Ok(count),
-        None => fresh_topic_partition_count(client, stream_id, topic_id).await,
+    if !fresh && let Some(count) = client.routed_partition_count(stream_id, topic_id) {
+        return Ok(count);
     }
+    fresh_topic_partition_count(client, stream_id, topic_id).await
 }
 
 /// The partition count from a fresh read of the topic details. A send that
@@ -237,13 +239,14 @@ impl<'a> BinarySendPartitioning<'a> {
         self
     }
 
-    /// Sends to a partition picked by [`select_send_partition`] before the send.
-    /// A missing partition still permits one fresh selection, as for a send
-    /// that picks its partition itself.
+    /// Sends to a partition that the caller picked before the send. A missing
+    /// partition fails the send, because only the caller can order the messages
+    /// in the partition that replaces it.
     #[must_use]
     pub fn with_selected(mut self, partition_id: u32) -> Self {
         if self.original.kind != PartitioningKind::PartitionId {
             self.selected = Some(Cow::Owned(Partitioning::partition_id(partition_id)));
+            self.refreshed = true;
         }
         self
     }
@@ -281,7 +284,8 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     if partitioning.original.kind == PartitioningKind::PartitionId {
                         Cow::Borrowed(partitioning.original)
                     } else {
-                        let count = send_partition_count(client, stream_id, topic_id).await?;
+                        let count =
+                            send_partition_count(client, stream_id, topic_id, false).await?;
                         Cow::Owned(Partitioning::partition_id(select_counted_partition(
                             client,
                             stream_id,
@@ -358,11 +362,7 @@ pub async fn select_send_partition<B: BinaryClient>(
             .map(u32::from_le_bytes)
             .ok_or(IggyError::InvalidCommand);
     }
-    let count = if fresh {
-        fresh_topic_partition_count(client, stream_id, topic_id).await?
-    } else {
-        send_partition_count(client, stream_id, topic_id).await?
-    };
+    let count = send_partition_count(client, stream_id, topic_id, fresh).await?;
     select_counted_partition(client, stream_id, topic_id, partitioning, count)
 }
 

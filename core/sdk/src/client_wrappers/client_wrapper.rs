@@ -209,6 +209,7 @@ impl ClientWrapper {
         &self,
         stream: &Identifier,
         topic: &Identifier,
+        fresh: bool,
     ) -> Result<u32, IggyError> {
         match self {
             Self::Iggy(client) => {
@@ -217,14 +218,14 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .send_partition_count(stream, topic),
+                        .send_partition_count(stream, topic, fresh),
                 )
                 .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Tcp(client) => send_partition_count(client, stream, topic).await,
-            Self::Quic(client) => send_partition_count(client, stream, topic).await,
-            Self::WebSocket(client) => send_partition_count(client, stream, topic).await,
+            Self::Tcp(client) => send_partition_count(client, stream, topic, fresh).await,
+            Self::Quic(client) => send_partition_count(client, stream, topic, fresh).await,
+            Self::WebSocket(client) => send_partition_count(client, stream, topic, fresh).await,
         }
     }
 

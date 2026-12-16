@@ -109,44 +109,131 @@ async fn given_each_partitioning_when_a_worker_asks_for_the_target_should_name_i
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_a_partition_picked_before_the_send_when_it_is_missing_should_reselect_once() {
+async fn given_a_picked_partition_that_is_gone_when_a_worker_writes_to_it_should_return_the_batch_for_another()
+ {
+    const PAYLOAD: &[u8] = b"plaintext of the record";
+    for idempotent in [false, true] {
+        let (cluster, plain) = connected_producer().await;
+        let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+        ));
+        let mut builder = background_builder(plain.core.client.clone()).encryptor(encryptor);
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+        let balanced = Some(Arc::new(Partitioning::balanced()));
+        cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(1))]);
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Refuse(missing_partition(1)), confirmation_on(0, 0)],
+        );
+
+        let gone = producer
+            .core
+            .send_to_partition(
+                producer.stream(),
+                producer.topic(),
+                PartitionBatch::new(vec![message(PAYLOAD)]),
+                balanced.clone(),
+                1,
+            )
+            .await;
+
+        let Err(PartitionSendError::Missing { batch, error }) = gone else {
+            panic!("idempotent={idempotent}: {gone:?}");
+        };
+        assert_eq!(cause_of(Err(error)), missing_partition(1));
+        assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+        assert_eq!(cluster.count(GET_TOPIC_CODE), 0);
+
+        let target = producer
+            .core
+            .retarget_partition(
+                producer.stream(),
+                producer.topic(),
+                batch.messages(),
+                balanced.clone(),
+            )
+            .await;
+        let written = producer
+            .core
+            .send_to_partition(producer.stream(), producer.topic(), batch, balanced, 0)
+            .await;
+
+        assert_eq!(
+            target.unwrap(),
+            SendTarget::Picked {
+                partition_id: 0,
+                partitions_count: 1
+            }
+        );
+        assert!(written.is_ok(), "idempotent={idempotent}: {written:?}");
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(
+            sent_partition(&sends[1].body),
+            WirePartitioning::PartitionId(0)
+        );
+        assert_eq!(
+            sends[0].body.len(),
+            sends[1].body.len(),
+            "idempotent={idempotent}: the messages are encrypted once"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_that_is_gone_when_a_worker_asks_for_another_target_should_fail_the_batch() {
     let (cluster, producer) = connected_producer().await;
-    cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(2))]);
-    let missing = IggyError::PartitionNotFound(
-        1,
-        Identifier::numeric(1).unwrap(),
-        Identifier::numeric(1).unwrap(),
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        [Answer::Refuse(IggyError::Unauthorized)],
     );
+
+    let target = producer
+        .core
+        .retarget_partition(
+            producer.stream(),
+            producer.topic(),
+            &[],
+            Some(Arc::new(Partitioning::balanced())),
+        )
+        .await;
+
+    assert_eq!(
+        cause_of(target.map(|target| panic!("{target:?}"))),
+        IggyError::Unauthorized
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_a_picked_partition_is_gone_should_fail_the_batch() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
     cluster.script(
         &endpoint(0),
         SEND_MESSAGES_CODE,
-        [Answer::Refuse(missing), confirmation_on(0, 0)],
+        [Answer::Refuse(missing_partition(1))],
     );
+    producer.core.end_write_retries();
 
     let result = producer
         .core
         .send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(b"new")],
+            PartitionBatch::new(vec![message(b"new")]),
             Some(Arc::new(Partitioning::balanced())),
             1,
         )
         .await;
 
-    assert!(result.is_ok(), "{result:?}");
-    let partitions: Vec<_> = cluster
-        .received(SEND_MESSAGES_CODE)
-        .iter()
-        .map(|sent| sent_partition(&sent.body))
-        .collect();
-    assert_eq!(
-        partitions,
-        [
-            WirePartitioning::PartitionId(1),
-            WirePartitioning::PartitionId(0)
-        ]
-    );
+    let Err(PartitionSendError::Failed(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(cause_of(Err(error)), missing_partition(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -155,15 +242,15 @@ async fn given_a_partitioner_when_a_worker_writes_to_its_target_should_call_it_o
     let partitioner = Arc::new(CountingPartitioner::default());
     let producer = partitioned_producer(plain.core.client.clone(), partitioner.clone()).build();
     cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation_on(1, 0)]);
-    let messages = vec![message(b"new")];
+    let batch = PartitionBatch::new(vec![message(b"new")]);
 
     let target = producer
         .core
-        .target_partition(producer.stream(), producer.topic(), &messages, None)
+        .target_partition(producer.stream(), producer.topic(), batch.messages(), None)
         .await;
     let result = producer
         .core
-        .send_to_partition(producer.stream(), producer.topic(), messages, None, 1)
+        .send_to_partition(producer.stream(), producer.topic(), batch, None, 1)
         .await;
 
     assert_eq!(target.unwrap(), SendTarget::Partition(1));
@@ -325,11 +412,12 @@ async fn given_a_background_write_refused_past_its_deadline_when_the_partition_a
         .send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(b"new")],
+            PartitionBatch::new(vec![message(b"new")]),
             None,
             0,
         )
-        .await;
+        .await
+        .map_err(PartitionSendError::into_error);
 
     assert!(result.is_ok(), "{result:?}");
     assert!(started.elapsed() > OPERATION_TIMEOUT);
@@ -352,11 +440,12 @@ async fn given_a_background_write_with_an_unknown_outcome_when_a_replay_proves_t
         .send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(b"new")],
+            PartitionBatch::new(vec![message(b"new")]),
             None,
             0,
         )
-        .await;
+        .await
+        .map_err(PartitionSendError::into_error);
 
     assert!(result.is_ok(), "{result:?}");
     let requests: Vec<_> = cluster
@@ -385,11 +474,12 @@ async fn given_ended_write_retries_when_a_background_write_is_refused_should_rep
         .send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(b"new")],
+            PartitionBatch::new(vec![message(b"new")]),
             None,
             0,
         )
-        .await;
+        .await
+        .map_err(PartitionSendError::into_error);
 
     let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
         panic!("expected a failed send, got {result:?}");
@@ -422,17 +512,15 @@ async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_retri
         producer.core.send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(b"new")],
+            PartitionBatch::new(vec![message(b"new")]),
             None,
             0,
         ),
         end_retries
     );
 
-    let Err(IggyError::ProducerSendFailed { cause, .. }) = result else {
-        panic!("expected a failed send, got {result:?}");
-    };
-    let IggyError::OperationUncertain(op) = *cause else {
+    let cause = cause_of(result.map_err(PartitionSendError::into_error));
+    let IggyError::OperationUncertain(op) = cause else {
         panic!("expected an unknown outcome, got {cause:?}");
     };
     assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 1);
@@ -457,11 +545,20 @@ async fn write(
         .send_to_partition(
             producer.stream(),
             producer.topic(),
-            vec![message(payload)],
+            PartitionBatch::new(vec![message(payload)]),
             None,
             0,
         )
         .await
+        .map_err(PartitionSendError::into_error)
+}
+
+fn missing_partition(partition_id: u32) -> IggyError {
+    IggyError::PartitionNotFound(
+        partition_id as usize,
+        Identifier::numeric(1).unwrap(),
+        Identifier::numeric(1).unwrap(),
+    )
 }
 
 fn cause_of(result: Result<SendMessagesResponse, IggyError>) -> IggyError {
