@@ -728,7 +728,6 @@ where
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
         self.tick_primary_shedding();
-        self.tick_primary_handoff();
         for request in self.handover_submissions() {
             let (reply, _unread) = crate::channel(1);
             self.dispatch_partition_submit(request, reply, None, None)

@@ -368,6 +368,49 @@ async fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_t
     assert!(deferred(), "one view change ended");
 }
 
+/// Grants of the coordinator arrive between two ticks, so the pass must count
+/// them before it starts more.
+#[compio::test]
+async fn given_grants_up_to_the_inflight_limit_since_the_last_tick_when_the_shard_ticks_should_start_no_handoff()
+ {
+    const GRANTS: usize = crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let led = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, led);
+    let granted: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    let grant = |namespace: &IggyNamespace| {
+        insert_led_partition(&shard, *namespace);
+        let partition = partitions.get_mut_by_ns(namespace).unwrap();
+        let request = PreparedPrimaryTransfer {
+            created_revision: partition.created_revision(),
+            configuration_epoch: partition.consensus().configuration_epoch(),
+            expected_view: partition.consensus().view(),
+            target: TARGET,
+            expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+        };
+        assert!(partition.defer_primary_transfer(request));
+    };
+    let (before, since) = granted.split_at(granted.len() - GRANTS);
+    before.iter().for_each(grant);
+    sweep_partitions(&shard).await;
+    since.iter().for_each(grant);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    sweep_partitions(&shard).await;
+
+    assert!(shard.primary_handoff_pending());
+    assert!(
+        !partitions
+            .get_by_ns(&led)
+            .unwrap()
+            .primary_transfer_pending()
+    );
+}
+
 /// A view change whose target never answers outlives its status timeout. It
 /// then waits for its peers, not for the I/O lane, so it stops holding the pass.
 #[compio::test]
@@ -407,7 +450,7 @@ async fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_s
     );
 }
 
-/// One sweep of the partitions on this shard, whose frames reach no peer.
+/// One partition tick of this shard, whose frames reach no peer.
 async fn sweep_partitions(shard: &TestShard) {
     shard.bus.disconnected.set(true);
     assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
