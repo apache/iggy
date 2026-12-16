@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::shedding::set_overloaded;
 use super::*;
 
 #[compio::test]
@@ -582,6 +583,103 @@ async fn given_a_target_backed_off_after_its_probe_when_it_answers_ready_should_
     let state = shard.primary_rebalance.borrow();
     assert!(state.pending.is_empty());
     assert!(!state.grants.contains(CededView::from(&reply)));
+}
+
+/// What the coordinator learns about a target between two ticks, before the
+/// tick that drops its moves, must hold back a grant too.
+#[compio::test]
+async fn given_a_target_that_turned_unfit_since_the_last_tick_when_its_probe_answers_ready_should_not_grant()
+ {
+    for case in ["fit", "not ready", "answer too old", "lost a primary"] {
+        let (shard, _inbox) = owner();
+        let reply = arm(&shard, MovePhase::Probe);
+        let now = shard.bus.monotonic_now();
+        {
+            let mut state = shard.primary_rebalance.borrow_mut();
+            match case {
+                "fit" => {}
+                "not ready" => {
+                    let peer = &mut state.peers[usize::from(TARGET)];
+                    peer.nonce = Some(NONCE);
+                    peer.sent_at = Some(now);
+                }
+                "answer too old" => {
+                    state.peers[usize::from(TARGET)].ready_at =
+                        now.checked_sub(PROBE_TIMEOUT + PROBE_INTERVAL);
+                }
+                "lost a primary" => state.lost_primaries.push(LostPrimary {
+                    node: TARGET,
+                    observed_at: now,
+                }),
+                _ => unreachable!(),
+            }
+        }
+        if case == "not ready" {
+            let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+            let mut unready = probe_header(consensus, NONCE);
+            unready.kind = PrimaryRebalanceKind::MetadataReply;
+            unready.replica = TARGET;
+            shard.on_primary_rebalance(unready, Vec::new()).await;
+        }
+
+        shard.on_primary_rebalance(reply, Vec::new()).await;
+
+        let granted = case == "fit";
+        assert_eq!(
+            shard.bus.sent.borrow().len(),
+            usize::from(granted),
+            "{case}"
+        );
+        let state = shard.primary_rebalance.borrow();
+        assert_eq!(state.pending.is_empty(), !granted, "{case}");
+        assert_eq!(
+            state.grants.contains(CededView::from(&reply)),
+            granted,
+            "{case}"
+        );
+    }
+}
+
+/// The coordinator judges its own node by what its shards note, which the
+/// next tick reads.
+#[compio::test]
+async fn given_the_coordinator_as_target_when_it_turned_unfit_since_the_last_tick_should_not_grant()
+{
+    for case in ["fit", "overloaded", "lost a primary"] {
+        let (shard, _inbox) = owner();
+        let mut reply = arm(&shard, MovePhase::Probe);
+        let namespace = IggyNamespace::from_raw(reply.namespace);
+        reply.replica = 0;
+        shard
+            .primary_rebalance
+            .borrow_mut()
+            .pending
+            .values_mut()
+            .next()
+            .unwrap()
+            .plan
+            .target = 0;
+        match case {
+            "fit" => {}
+            "overloaded" => set_overloaded(&shard, true),
+            "lost a primary" => shard.note_primary_lost(namespace, PARTITION_VIEW),
+            _ => unreachable!(),
+        }
+
+        shard.on_primary_rebalance(reply, Vec::new()).await;
+
+        let granted = case == "fit";
+        assert_eq!(
+            shard.bus.sent.borrow().len(),
+            usize::from(granted),
+            "{case}"
+        );
+        assert_eq!(
+            shard.primary_rebalance.borrow().pending.is_empty(),
+            !granted,
+            "{case}"
+        );
+    }
 }
 
 /// A failed move backs off from its target, so the moves to it that wait for

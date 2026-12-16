@@ -1994,13 +1994,7 @@ where
             {
                 return;
             }
-            // The target may have failed a move or lost a primary since the
-            // round planned this move.
-            if header.ready == 0
-                || state
-                    .backoffs
-                    .get(usize::from(header.replica))
-                    .is_some_and(|backoff| backoff.blocks(now))
+            if header.ready == 0 || !self.target_still_ready(&state, consensus, header.replica, now)
             {
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
@@ -2028,6 +2022,36 @@ where
                 .borrow_mut()
                 .forget_unsent_grant(&grant);
         }
+    }
+
+    /// Whether `target` is still fit for a primary after the round planned its
+    /// move. The tick drops the moves to a node that turned unready or lost a
+    /// primary, so what arrived since the last tick counts here too.
+    fn target_still_ready(
+        &self,
+        state: &PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        target: u8,
+        now: Instant,
+    ) -> bool {
+        let held_back = state
+            .backoffs
+            .get(usize::from(target))
+            .is_some_and(|backoff| backoff.blocks(now))
+            || state.lost_primaries.iter().any(|lost| lost.node == target);
+        if held_back {
+            return false;
+        }
+        if target == consensus.node_id() {
+            return self.may_lead_partitions()
+                && self.primary_lost_at_micros() <= state.own_loss_judged;
+        }
+        consensus
+            .members()
+            .member(target)
+            .and_then(|member| state.peers.get(usize::from(member)))
+            .and_then(|peer| peer.ready_at)
+            .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
     }
 
     /// The metadata primary's grant to hand a partition primary to its

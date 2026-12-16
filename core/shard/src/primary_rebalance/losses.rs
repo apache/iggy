@@ -108,7 +108,7 @@ where
 
     /// The latest loss that a shard of this node noted, as
     /// `primary_lost_at_micros` stamps it.
-    fn primary_lost_at_micros(&self) -> u64 {
+    pub(super) fn primary_lost_at_micros(&self) -> u64 {
         self.senders
             .iter()
             .map(|sender| {

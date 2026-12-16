@@ -240,7 +240,13 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
     };
     *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
         view: Some(METADATA_VIEW),
-        peers: vec![Peer::default(); usize::from(REPLICAS)],
+        peers: vec![
+            Peer {
+                ready_at: Some(shard.bus.monotonic_now()),
+                ..Peer::default()
+            };
+            usize::from(REPLICAS)
+        ],
         eligible: vec![true; usize::from(REPLICAS)],
         backoffs: vec![TargetBackoff::default(); usize::from(REPLICAS)],
         pending: BTreeMap::from([(
