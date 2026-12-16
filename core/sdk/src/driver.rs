@@ -580,11 +580,21 @@ impl OperationDriver {
     /// `deadline` passes. A proved outcome frees the lane. An operation that
     /// is no longer retained returns the outcome that a replay proved for it.
     pub(crate) async fn resolve(&self, op: u64, deadline: Instant) -> Result<(), IggyError> {
+        self.replay(op, deadline)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::resolve`], which also tells what ended a replay that proved
+    /// no outcome.
+    pub(crate) async fn replay(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
         let (ticket, retained) = match self.session.resume(op, deadline).await {
-            Err(IggyError::OperationNotRetained(_)) => return self.session.proved_outcome(op),
+            Err(IggyError::OperationNotRetained(_)) => {
+                return self.session.proved_outcome(op).map_err(CallFailure::from);
+            }
             resumed => resumed?,
         };
-        self.drive(Call::resumed(ticket, retained, deadline))
+        self.drive_to_end(Call::resumed(ticket, retained, deadline))
             .await
             .map(|_| ())
     }
@@ -599,7 +609,13 @@ impl OperationDriver {
         self.drive_reply(call).await.map(|reply| reply.body)
     }
 
-    async fn drive_reply(&self, mut call: Call) -> Result<CallReply, IggyError> {
+    async fn drive_reply(&self, call: Call) -> Result<CallReply, IggyError> {
+        self.drive_to_end(call)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn drive_to_end(&self, mut call: Call) -> Result<CallReply, CallFailure> {
         let lineage = self.session.operation_lineage().lineage();
         let started = SessionEpoch {
             lineage,
@@ -610,7 +626,7 @@ impl OperationDriver {
                 Ok(body) => {
                     let uncertain_fetch = match call.accept_fetch_reply(&body) {
                         Ok(uncertain) => uncertain,
-                        Err(error) => return Err(call.end(error)),
+                        Err(error) => return Err(call.end(error).into()),
                     };
                     self.refresh_sign_in(&call);
                     call.complete(Ok(()));
@@ -625,27 +641,32 @@ impl OperationDriver {
             call.settle_sent();
             match next {
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
-                Next::Again => return Err(call.expire()),
+                Next::Again => return Err(call.expire().into()),
                 // The reader of the call cancelled it, so its refusal is the answer.
                 Next::Pause | Next::AwaitLink(_)
                     if call.committing() && committing_cancel_requested() =>
                 {
-                    return Err(call.expire());
+                    return Err(call.expire().into());
                 }
                 Next::Pause => {
                     if !call.pause(pending()).await {
-                        return Err(call.expire());
+                        return Err(call.expire().into());
                     }
                 }
                 Next::AwaitLink(ready_links) => {
                     if !call.pause(link_ready(ready_links)).await {
-                        return Err(call.expire());
+                        return Err(call.expire().into());
                     }
                 }
-                Next::Fail(error) => return Err(call.end(error)),
+                Next::Fail(error) => {
+                    return Err(CallFailure {
+                        cause: Some(Box::new(error.clone())),
+                        error: call.end(error),
+                    });
+                }
                 Next::Committed(error) => {
                     call.complete(Err(error.clone()));
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         }
@@ -1894,6 +1915,37 @@ fn late_uncertain(
 
 const fn fetch_section_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Section.proves_nothing_stored(error)
+}
+
+/// How a call ended without a reply.
+#[derive(Debug)]
+pub struct CallFailure {
+    /// The error of the call, which is its uncertainty once it can have taken effect.
+    pub(crate) error: IggyError,
+    /// What ended the call before its deadline.
+    cause: Option<Box<IggyError>>,
+}
+
+impl CallFailure {
+    /// The refusal that a later replay of the same request meets again.
+    pub(crate) fn refusal(&self) -> Option<&IggyError> {
+        self.cause.as_deref().filter(|cause| {
+            !matches!(
+                cause,
+                IggyError::TransientNotAccepted
+                    | IggyError::TransientNotCommitted
+                    | IggyError::NotPrimary
+                    | IggyError::Unauthenticated
+                    | IggyError::StaleClient
+            ) && !lost_link(cause)
+        })
+    }
+}
+
+impl From<IggyError> for CallFailure {
+    fn from(error: IggyError) -> Self {
+        Self { error, cause: None }
+    }
 }
 
 struct UncertainFetch {

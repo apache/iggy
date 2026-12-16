@@ -18,6 +18,7 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
+use iggy_common::SendMessagesResponse;
 
 fn partitioned_producer(
     client: IggyRwLock<ClientWrapper>,
@@ -444,6 +445,187 @@ async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_retri
             .retains_operation(op)
             .await
     );
+}
+
+/// A background write to partition 0 of the topic of `producer`.
+async fn write(
+    producer: &IggyProducer,
+    payload: &'static [u8],
+) -> Result<SendMessagesResponse, IggyError> {
+    producer
+        .core
+        .send_to_partition(
+            producer.stream(),
+            producer.topic(),
+            vec![message(payload)],
+            None,
+            0,
+        )
+        .await
+}
+
+fn cause_of(result: Result<SendMessagesResponse, IggyError>) -> IggyError {
+    match result {
+        Err(IggyError::ProducerSendFailed { cause, .. }) => *cause,
+        other => panic!("expected a failed send, got {other:?}"),
+    }
+}
+
+fn sent_requests(cluster: &FakeCluster) -> Vec<u64> {
+    cluster
+        .received(SEND_MESSAGES_CODE)
+        .iter()
+        .map(|sent| sent.header.request)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_its_replay_is_refused_should_replay_it_until_it_commits()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    let refusals = std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted));
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::once(Answer::Silence)
+            .chain(refusals.take(REFUSALS))
+            .chain([confirmation(0), confirmation(1)]),
+    );
+
+    write(&producer, b"1").await.unwrap();
+    write(&producer, b"2").await.unwrap();
+
+    let requests = sent_requests(&cluster);
+    let (first, second) = requests.split_at(requests.len() - 1);
+    assert_eq!(first.len(), REFUSALS + 2);
+    assert!(
+        first.iter().all(|request| *request == first[0]),
+        "{first:?}"
+    );
+    assert_ne!(second[0], first[0]);
+    let sections = sent_producers(&cluster);
+    let id = sections[0].producer_id();
+    assert_eq!(sections[0], super::producer(id, 0, 0));
+    assert_eq!(
+        *sections.last().unwrap(),
+        super::producer(id, 0, 1),
+        "the next chunk follows the replayed one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_the_session_is_replaced_should_resend_the_same_section()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .idempotent()
+        .build();
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [
+            Answer::Silence,
+            Answer::Refuse(IggyError::StaleClient),
+            Answer::Refuse(IggyError::TransientNotAccepted),
+            confirmation(0),
+        ],
+    );
+
+    let result = write(&producer, b"1").await;
+
+    assert!(result.is_ok(), "{result:?}");
+    let requests = sent_requests(&cluster);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests[0], requests[1]);
+    assert_ne!(
+        requests[1], requests[2],
+        "the new session has a new request"
+    );
+    let sections = sent_producers(&cluster);
+    assert!(
+        sections.iter().all(|section| *section == sections[0]),
+        "{sections:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_background_write_with_an_unknown_outcome_when_its_replay_is_refused_for_good_should_report_it()
+ {
+    for (idempotent, refusal) in [
+        (false, IggyError::Unauthorized),
+        (true, IggyError::ProducerEpochFenced),
+    ] {
+        let (cluster, plain) = connected_producer().await;
+        let mut builder = background_builder(plain.core.client.clone());
+        if idempotent {
+            builder = builder.idempotent();
+        }
+        let producer = builder.build();
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Silence, Answer::Refuse(refusal.clone())],
+        );
+
+        let failed = cause_of(write(&producer, b"1").await);
+        let next = cause_of(write(&producer, b"2").await);
+
+        let requests = sent_requests(&cluster);
+        assert_eq!(requests.len(), 2, "{refusal}: {requests:?}");
+        assert_eq!(failed, IggyError::OperationUncertain(requests[0]));
+        assert_eq!(
+            next,
+            if idempotent {
+                IggyError::ProducerEpochFenced
+            } else {
+                IggyError::LaneBlocked(requests[0])
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_an_uncertain_write_blocks_the_next_one_should_report_the_blocker_without_a_replay()
+ {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        std::iter::repeat_n(Answer::Silence, 8),
+    );
+    producer.core.end_write_retries();
+    let uncertain = cause_of(write(&producer, b"1").await);
+    let sends = sent_requests(&cluster);
+    assert_eq!(uncertain, IggyError::OperationUncertain(sends[0]));
+    let started = Instant::now();
+
+    let blocked = cause_of(write(&producer, b"2").await);
+
+    assert_eq!(blocked, IggyError::LaneBlocked(sends[0]));
+    assert!(started.elapsed() < OPERATION_TIMEOUT);
+    assert_eq!(sent_requests(&cluster), sends);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_pause_before_a_rewrite_when_the_retries_end_should_stop_waiting_and_not_write() {
+    /// Deep enough into the backoff for a pause of up to its cap.
+    const RETRY: u32 = 16;
+
+    let (_cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let started = Instant::now();
+
+    let (writes_again, ()) = tokio::join!(producer.core.pause_before_rewrite(RETRY), async {
+        producer.core.end_write_retries();
+    });
+
+    assert!(!writes_again);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(!producer.core.pause_before_rewrite(0).await);
 }
 
 #[tokio::test(start_paused = true)]

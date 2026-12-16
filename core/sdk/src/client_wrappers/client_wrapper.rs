@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::clients::client::IggyClient;
+use crate::driver::CallFailure;
 use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::quic::quic_client::QuicClient;
@@ -279,6 +280,24 @@ impl ClientWrapper {
             Self::Tcp(client) => client.retains_operation(op),
             Self::Quic(client) => client.retains_operation(op),
             Self::WebSocket(client) => client.retains_operation(op),
+        }
+    }
+
+    /// [`Client::resolve_operation`], which also tells what ended a replay that proved no
+    /// outcome.
+    pub(crate) async fn replay_operation(
+        &self,
+        op: u64,
+        deadline: Instant,
+    ) -> Result<(), CallFailure> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.replay_operation(op, deadline)).await
+            }
+            Self::Http(client) => Ok(client.resolve_operation(op, deadline).await?),
+            Self::Tcp(client) => client.driver.replay(op, deadline.into()).await,
+            Self::Quic(client) => client.driver.replay(op, deadline.into()).await,
+            Self::WebSocket(client) => client.driver.replay(op, deadline.into()).await,
         }
     }
 

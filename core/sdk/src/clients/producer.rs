@@ -43,7 +43,8 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::time::{sleep, timeout_at};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout, timeout_at};
 use tracing::{error, info, trace};
 
 #[cfg(test)]
@@ -198,7 +199,7 @@ pub struct ProducerCore {
     default_partitioning: Arc<Partitioning>,
     last_sent_at: Arc<AtomicU64>,
     uncertain_operations: Mutex<HashSet<u64>>,
-    write_retries_ended: AtomicBool,
+    write_retries_ended: watch::Sender<bool>,
     count_lookups: CountLookups,
     direct_config: Option<DirectConfig>,
     idempotence: Option<Idempotence>,
@@ -407,9 +408,9 @@ impl ProducerCore {
         let producer = idempotence.next_producer(&topic_producer, &mut sequence)?;
         let mut chunk = PendingChunk::new(&topic_producer, sequence, producer);
         let mut uncertain = None;
-        let mut attempts = 0;
+        let mut resends = 0;
+        let mut retry = 0;
         loop {
-            attempts += 1;
             let mut partitioning = BinarySendPartitioning::new(&explicit)
                 .with_producer(chunk.producer())
                 .with_transforms(*transforms);
@@ -427,20 +428,48 @@ impl ProducerCore {
                 // send: it can have landed before the partition dropped the
                 // producer, and the new epoch would write it twice.
                 Err(IggyError::ProducerUnknown)
-                    if attempts <= RESENDS && uncertain.is_none() && !self.retries_ended() =>
+                    if resends < RESENDS && uncertain.is_none() && !self.retries_ended() =>
                 {
+                    resends += 1;
                     topic_producer.next_epoch(chunk.producer());
                     self.ensure_producer_id(&topic_producer).await?;
+                    if self.retries_ended() {
+                        return Err(IggyError::ProducerUnknown);
+                    }
                     chunk.renumber(idempotence)?;
                 }
                 // The same producer section makes a resend safe, whether or
-                // not the first send landed. Without a resend, the operation
-                // stays retained for its recovery.
+                // not the first send landed.
                 Err(IggyError::OperationUncertain(op))
-                    if attempts <= RESENDS && !self.retries_ended() =>
+                    if resends < RESENDS && self.direct_config.is_some() =>
                 {
+                    resends += 1;
                     self.abandon_operation(op).await;
                     uncertain = Some(op);
+                }
+                // A background chunk keeps its operation and its place in the
+                // sequence until a replay proves the commit. Only a replaced
+                // session drops the operation, and then the chunk goes out
+                // again with the same producer section.
+                Err(IggyError::OperationUncertain(op)) if !self.retries_ended() => {
+                    if self.resolve_uncertain(op).await.is_ok() {
+                        chunk.written(count);
+                        return Ok(no_confirmations());
+                    }
+                    if self.client.read().await.retains_operation(op).await
+                        || !self.pause_before_rewrite(retry).await
+                    {
+                        return Err(IggyError::OperationUncertain(op));
+                    }
+                    uncertain = Some(op);
+                    retry = retry.saturating_add(1);
+                }
+                Err(error)
+                    if self.direct_config.is_none()
+                        && self.wrote_nothing(&error)
+                        && self.pause_before_rewrite(retry).await =>
+                {
+                    retry = retry.saturating_add(1);
                 }
                 Err(error) => {
                     if error == IggyError::ProducerEpochFenced {
@@ -517,10 +546,14 @@ impl ProducerCore {
                 _ => None,
             };
             if let Some(op) = blocker {
-                if matches!(
-                    client.resolve_operation(op, deadline.into_std()).await,
-                    Err(IggyError::OperationUncertain(_))
-                ) {
+                // Once the retries end, every batch queued behind the blocker would wait
+                // out a replay of its own.
+                if self.retries_ended()
+                    || matches!(
+                        client.resolve_operation(op, deadline.into_std()).await,
+                        Err(IggyError::OperationUncertain(_))
+                    )
+                {
                     return Err(IggyError::LaneBlocked(op));
                 }
                 // This call's chunk has not been sent. The earlier chunk is
@@ -679,7 +712,7 @@ impl ProducerCoreBackend for ProducerCore {
     }
 
     fn end_write_retries(&self) {
-        self.write_retries_ended.store(true, Ordering::Release);
+        let _: bool = self.write_retries_ended.send_replace(true);
     }
 }
 
@@ -780,8 +813,9 @@ impl ProducerCore {
 
     /// Sends one chunk of a background write until it commits. Nothing of a refused chunk
     /// reached a partition, so it goes out again after a pause. A chunk with an unknown outcome
-    /// is replayed until its commit is proved, and its messages never go out as a new request.
-    /// Both stop once [`ProducerCoreBackend::end_write_retries`] is called.
+    /// is replayed until its commit is proved. Only an idempotent chunk goes out as a new
+    /// request after that, once its session and the retained request are gone. All of it stops
+    /// once [`ProducerCoreBackend::end_write_retries`] is called.
     async fn send_until_settled(
         &self,
         stream: &Identifier,
@@ -792,63 +826,86 @@ impl ProducerCore {
     ) -> Result<SendMessagesResponse, IggyError> {
         let mut retry = 0_u32;
         loop {
-            let error = match self
+            match self
                 .send_chunk(stream, topic, partitioning, chunk, messages)
                 .await
             {
-                Ok(response) => return Ok(response),
-                Err(error) => error,
-            };
-            if self.retries_ended() {
-                return Err(error);
+                // An idempotent chunk replayed its operation already.
+                Err(IggyError::OperationUncertain(op)) if self.idempotence.is_none() => {
+                    return self
+                        .resolve_uncertain(op)
+                        .await
+                        .map(|()| no_confirmations());
+                }
+                Err(error)
+                    if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
+                {
+                    retry = retry.saturating_add(1);
+                }
+                result => return result,
             }
-            if let IggyError::OperationUncertain(op) = error {
-                return self
-                    .resolve_uncertain(op)
-                    .await
-                    .map(|()| no_confirmations());
-            }
-            let blocked_by_own_write = if let IggyError::LaneBlocked(op) = error {
-                self.uncertain_operations().contains(&op)
-            } else {
-                false
-            };
-            if !matches!(error, IggyError::TransientNotAccepted) && !blocked_by_own_write {
-                return Err(error);
-            }
-            sleep(write_retry_pause(retry)).await;
-            retry = retry.saturating_add(1);
+        }
+    }
+
+    /// Whether `error` proves that a write reached no partition and can go out again: the
+    /// partition refused it, or an earlier write of this producer still blocks it.
+    fn wrote_nothing(&self, error: &IggyError) -> bool {
+        if let IggyError::LaneBlocked(op) = error {
+            self.uncertain_operations().contains(op)
+        } else {
+            *error == IggyError::TransientNotAccepted
         }
     }
 
     /// Whether [`ProducerCoreBackend::end_write_retries`] was called, after which a write sends
     /// nothing again.
     fn retries_ended(&self) -> bool {
-        self.write_retries_ended.load(Ordering::Acquire)
+        *self.write_retries_ended.borrow()
+    }
+
+    /// Waits before retry `retry` of a background write. Returns false as soon as the retries
+    /// end, and then the write must not go out again.
+    async fn pause_before_rewrite(&self, retry: u32) -> bool {
+        let mut ended = self.write_retries_ended.subscribe();
+        timeout(write_retry_pause(retry), ended.wait_for(|ended| *ended))
+            .await
+            .is_err()
+            && !self.retries_ended()
     }
 
     /// Replays the uncertain chunk `op` until a replay proves its commit. A commit is the only
-    /// outcome a replay of a send proves, so any other answer once retries end leaves it unknown.
+    /// outcome a replay of a send proves, so the outcome stays unknown once the retries end, the
+    /// client no longer holds `op`, or the server refuses it for good. A chunk refused for good
+    /// keeps its partition blocked until the application resolves or abandons `op`.
     async fn resolve_uncertain(&self, op: u64) -> Result<(), IggyError> {
         let mut retry = 0_u32;
-        loop {
+        let mut retrying = !self.retries_ended();
+        while retrying {
             let resolved = super::with_client!(self, client => {
-                client
-                    .resolve_operation(op, operation_deadline().into_std())
-                    .await
+                // Boxed, so the replay does not grow the future of every send.
+                Box::pin(client.replay_operation(op, operation_deadline().into_std())).await
             });
             match resolved {
                 Ok(()) => {
                     let _: bool = self.uncertain_operations().remove(&op);
                     return Ok(());
                 }
-                Err(IggyError::OperationUncertain(_) | IggyError::TransientNotAccepted)
-                    if !self.retries_ended() => {}
-                Err(_) => return Err(IggyError::OperationUncertain(op)),
+                Err(ref failure) if let Some(refusal) = failure.refusal() => {
+                    if *refusal == IggyError::ProducerEpochFenced
+                        && let Some(idempotence) = &self.idempotence
+                    {
+                        idempotence.fence();
+                    }
+                    let _: bool = self.uncertain_operations().remove(&op);
+                    break;
+                }
+                Err(ref failure) if failure.error == IggyError::OperationNotRetained(op) => break,
+                Err(_) => {}
             }
-            sleep(write_retry_pause(retry)).await;
+            retrying = self.pause_before_rewrite(retry).await;
             retry = retry.saturating_add(1);
         }
+        Err(IggyError::OperationUncertain(op))
     }
 }
 
@@ -1121,17 +1178,21 @@ fn write_retry_pause(retry: u32) -> Duration {
 ///   automatic retry will be attempted. The default callback logs the failure and drops the context.
 ///   Implement [`ErrorCallback`] when failed sends must be retained. Until
 ///   [`shutdown()`](Self::shutdown) starts, a worker sends a refused write again, which nothing
-///   stored, and replays a write with an unknown outcome until a replay proves its commit. Its
-///   partition stays busy meanwhile, so the later sends of that partition keep their order.
+///   stored, and replays a write with an unknown outcome until a replay proves its commit or the
+///   server refuses the replay for good. Its partition stays busy meanwhile, so the later sends
+///   of that partition keep their order. Once the retries end, each send behind a write that is
+///   still uncertain fails with `LaneBlocked(op)` at once.
 ///
 /// # Idempotent sends
 ///
 /// [`idempotent()`] turns on the idempotent mode. Each chunk then carries this producer's id, an
 /// epoch and the sequence of its first message, and the partition writes a chunk once. After
-/// [`IggyError::OperationUncertain`], the producer sends the chunk again with the same producer
-/// section, up to three times. So a resend after a lost reply or a lost session writes nothing
-/// new, and the confirmation names the offset of the first write. If a resend fails, the cause
-/// stays `OperationUncertain`, because the first send can still land.
+/// [`IggyError::OperationUncertain`], a direct producer sends the chunk again with the same
+/// producer section, up to three times. So a resend after a lost reply or a lost session writes
+/// nothing new, and the confirmation names the offset of the first write. If a resend fails, the
+/// cause stays `OperationUncertain`, because the first send can still land. A background producer
+/// replays the request as [above](#retrying-and-what-a-failure-means), and sends the chunk again
+/// with the same producer section only when a lost session took the request with it.
 ///
 /// The sequence counts per partition, so the producer picks the partition of every chunk itself,
 /// as a plain send picks it: round-robin for [`Partitioning::balanced()`], and by the hash of the
@@ -1288,7 +1349,7 @@ impl IggyProducer {
             default_partitioning: Arc::new(Partitioning::balanced()),
             last_sent_at: Arc::new(AtomicU64::new(0)),
             uncertain_operations: Mutex::default(),
-            write_retries_ended: AtomicBool::new(false),
+            write_retries_ended: watch::Sender::new(false),
             count_lookups: CountLookups::default(),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
