@@ -27,6 +27,7 @@ use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use server_common::disk_io::direct_test_supported;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -42,6 +43,66 @@ fn given_a_cancelled_receive_when_staging_still_owns_its_buffer_should_keep_the_
     assert_eq!(available.load(Ordering::Relaxed), 0);
     drop(staging);
     assert_eq!(available.load(Ordering::Relaxed), 1);
+}
+
+#[compio::test]
+async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_and_keep_the_live_log_uncached()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    let mode = DiskIo::Direct;
+    let live = directory.path().join("source.log");
+    let staged = directory.path().join("source.log.staging");
+    let bytes = vec![0x71; OFFER_HASH_CHUNK_LEN + 17];
+    let entry =
+        consensus::StateArtifact::for_bytes(consensus::artifact_kind::SEGMENT_LOG, 0, &bytes);
+    let mut padded = bytes.clone();
+    padded.resize(padded.len().next_multiple_of(BLOCK_SIZE), 0);
+    write_staging_file(&staged, padded, mode).await.unwrap();
+    compio::fs::hard_link(&staged, &live).await.unwrap();
+    let name = live.to_str().unwrap();
+    let data = DataFile::open(&live, mode).await.unwrap();
+    assert_eq!(data.cached_pages().unwrap(), 0);
+    assert!(read_reusable_segment(&staged, &entry, mode).await.is_none());
+    assert_eq!(
+        load_verified_segment_artifact(name, &entry, mode)
+            .await
+            .unwrap(),
+        bytes
+    );
+    let tail = bytes.len() - BLOCK_SIZE;
+    assert_eq!(
+        load_segment_chunk(name, tail as u64, BLOCK_SIZE, mode)
+            .await
+            .unwrap(),
+        bytes[tail..]
+    );
+    assert_eq!(data.cached_pages().unwrap(), 0);
+
+    write_staging_file(&staged, bytes.clone(), mode)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_reusable_segment(&staged, &entry, mode)
+            .await
+            .unwrap()
+            .as_slice(),
+        bytes
+    );
+    assert_eq!(
+        data.length().await.unwrap(),
+        bytes.len().next_multiple_of(BLOCK_SIZE) as u64
+    );
+    assert_eq!(
+        DataFile::open(&staged, mode)
+            .await
+            .unwrap()
+            .cached_pages()
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

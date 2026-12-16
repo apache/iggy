@@ -169,7 +169,7 @@ async fn a_lowered_capacity_still_reopens_history_through_a_damaged_slot() {
         directory.path(),
         42,
         7,
-        DiskStorage,
+        DiskStorage::default(),
         WalOpenOptions {
             capacity: PARTITION_WAL_CAPACITY_MIN,
             preallocate_segments: false,

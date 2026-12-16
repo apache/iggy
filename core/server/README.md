@@ -1783,6 +1783,18 @@ creates a new partition incarnation and removes the old data. Missing files
 alone are not evidence that discarding that data is safe. Do not create a WAL
 frontier or remove initialization records or recovery fences manually.
 
+## Direct I/O tests
+
+Use an ext4 or XFS directory for temporary files and the integration harness. A tmpfs mount can fail the direct I/O probe. Set `IGGY_REQUIRE_DIRECT_IO=1` to fail a test if the probe fails. `IGGY_PARTITION_DISK_IO=direct` also selects direct mode for the WAL recovery suite and the servers that the harness starts.
+
+```bash
+mkdir -p target/tmp
+export TMPDIR="$PWD/target/tmp" IGGY_REQUIRE_DIRECT_IO=1 IGGY_PARTITION_DISK_IO=direct
+cargo test -p server_common -p journal -p partitions --lib
+cargo build --bin iggy-server --bin iggy-mcp
+cargo test -p integration -- cluster::partition_state_transfer::disk_io
+```
+
 ## Validation limits
 
 Deterministic simulator evidence applies to its recorded head, seed, plane,

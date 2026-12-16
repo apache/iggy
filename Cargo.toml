@@ -228,6 +228,7 @@ keyring-core = "1.0.1"
 # `write.rs`, not a documented contract.
 left-right = "=0.11.8"
 libc = "0.2.191"
+linux-raw-sys = "0.12.1"
 lz4 = "1.28.1"
 lz4_flex = "0.14.0"
 md5 = "0.8.1"

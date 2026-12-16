@@ -104,6 +104,19 @@ where
         }
         let held_through = self.held_through();
         let mut held = self.consensus.commit_min();
+        // Busy also stops retransmits. Only pause a full backup when the
+        // committed prefix it already holds can drain without another ack.
+        let committed = held_through
+            .min(self.consensus.commit_max())
+            .min(self.consensus.sequencer().current_sequence());
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|wal| (held..committed).contains(&wal.head()))
+            && !self.repair_fetch_ready()
+        {
+            return None;
+        }
         let mut received = None;
         while held < held_through {
             let next = held + 1;

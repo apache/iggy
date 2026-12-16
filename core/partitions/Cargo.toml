@@ -75,6 +75,7 @@ tracing = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+server_common = { workspace = true, features = ["direct-io-tests"] }
 tempfile = { workspace = true }
 
 [lints]

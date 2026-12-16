@@ -58,6 +58,7 @@
 
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 /// Of the budget, one part in this many is the small queue's.
 const SMALL_SHARE: usize = 10;
@@ -126,6 +127,10 @@ pub struct ByteCache<K, O = ()> {
     /// Entries whose bytes left because their owner was over its limit,
     /// since the last [`ByteCache::take_limit_evictions`].
     limit_evictions: u64,
+    is_local: fn(&K) -> bool,
+    local_evictions: u64,
+    remote_evictions: u64,
+    unread_evictions: u64,
     /// Keys of held entries that the cache let go of by itself since the
     /// last [`ByteCache::take_let_go`]: released past their share, or
     /// evicted when nothing else was left.
@@ -157,8 +162,29 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             budget,
             entered: 0,
             limit_evictions: 0,
+            is_local: |_| false,
+            local_evictions: 0,
+            remote_evictions: 0,
+            unread_evictions: 0,
             let_go: Vec::new(),
         }
+    }
+
+    /// Separate evictions of local files from evictions of remote objects.
+    #[must_use]
+    pub const fn with_local_keys(mut self, is_local: fn(&K) -> bool) -> Self {
+        self.is_local = is_local;
+        self
+    }
+
+    /// Local and remote evictions and the number evicted from readahead
+    /// unread. An explicit invalidation or a promotion is not an eviction.
+    pub fn take_evictions(&mut self) -> (u64, u64, u64) {
+        (
+            std::mem::take(&mut self.local_evictions),
+            std::mem::take(&mut self.remote_evictions),
+            std::mem::take(&mut self.unread_evictions),
+        )
     }
 
     /// The bytes under `key`, counted as a read of them.
@@ -387,6 +413,18 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         }
     }
 
+    /// Drop adjacent keys, including remembered entries, without scanning
+    /// unrelated segments on the shard.
+    pub fn remove_range(&mut self, keys: RangeInclusive<K>) {
+        let (start, end) = keys.into_inner();
+        if start > end {
+            return;
+        }
+        while let Some((key, _)) = self.entries.range(&start..=&end).next() {
+            self.unlink(&key.clone());
+        }
+    }
+
     /// Change the budget, evicting down to it.
     pub fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
@@ -465,6 +503,16 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             }
             Place::Ahead | Place::Gone => self.unlink(key),
         }
+        if place != Place::Gone && !self.holds(key) {
+            if (self.is_local)(key) {
+                self.local_evictions += 1;
+            } else {
+                self.remote_evictions += 1;
+            }
+            if place == Place::Ahead {
+                self.unread_evictions += 1;
+            }
+        }
     }
 
     /// Make room for `incoming` bytes that readahead fetched: in its share,
@@ -504,9 +552,9 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
             let passed = if limited.held_in(Place::Main) + incoming > limit {
                 return false;
             } else if waiting > 0 && waiting + incoming > limit / AHEAD_SHARE {
-                oldest(Place::Ahead).inspect(|key| self.unlink(key))
+                oldest(Place::Ahead).inspect(|key| self.evict(Place::Ahead, key))
             } else if held + incoming > limit {
-                oldest(Place::Small).inspect(|key| self.pass_small(key))
+                oldest(Place::Small).inspect(|key| self.evict(Place::Small, key))
             } else {
                 return true;
             };
@@ -591,7 +639,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     fn pass_oldest_small(&mut self) -> bool {
         self.lines[Place::Small as usize]
             .oldest()
-            .inspect(|key| self.pass_small(key))
+            .inspect(|key| self.evict(Place::Small, key))
             .is_some()
     }
 
@@ -1114,15 +1162,17 @@ mod tests {
 
     #[test]
     fn given_bytes_fetched_ahead_and_never_read_when_evicted_should_not_be_remembered() {
-        let mut cache = ByteCache::new(30);
+        let mut cache = ByteCache::new(30).with_local_keys(|key| *key == 1);
         cache.insert(1, buffer(10), 10, Admission::Ahead);
         for key in [2, 3, 4] {
             read_into(&mut cache, key, 10);
         }
         assert!(!cache.entries.contains_key(&1));
+        assert_eq!(cache.take_evictions(), (1, 0, 1));
 
         // A reader that arrives late is a first reader.
         read_into(&mut cache, 1, 10);
+        assert_eq!(cache.take_evictions(), (0, 1, 0));
 
         assert_eq!(keys_in(&cache, Place::Main), [0_u32; 0]);
         assert_bounds(&cache);
