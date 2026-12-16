@@ -141,6 +141,8 @@ pub struct PeerCopyTarget {
 pub struct FinishedPeerCopy {
     pub(crate) namespace: IggyNamespace,
     pub(crate) created_revision: u64,
+    /// The peer whose segments the pass copied.
+    pub(crate) origin: String,
     /// Which pass of the partition this was.
     pub pass: u64,
     pub(crate) outcome: CopyPassOutcome,
@@ -423,6 +425,7 @@ impl CopiedPartition {
 struct StartedCopy {
     namespace: IggyNamespace,
     created_revision: u64,
+    origin: String,
     pass_id: u64,
     pass: CopyPass,
     objects: Option<Rc<dyn PeerReads>>,
@@ -914,6 +917,7 @@ where
         let started = StartedCopy {
             namespace,
             created_revision: copy.created_revision,
+            origin: copy.origin.clone(),
             pass_id,
             pass: CopyPass {
                 peer_root: peer.layout().clone(),
@@ -985,6 +989,7 @@ where
         let StartedCopy {
             namespace,
             created_revision,
+            origin,
             pass_id,
             pass,
             objects,
@@ -1004,6 +1009,7 @@ where
             let finished_copy = Box::new(FinishedPeerCopy {
                 namespace,
                 created_revision,
+                origin,
                 pass: pass_id,
                 outcome,
             });
@@ -1045,6 +1051,14 @@ where
     /// copy holds now, and start the next pass when a newer manifest came
     /// while it ran.
     pub(crate) fn on_peer_copy_finished(&self, finished: FinishedPeerCopy) {
+        // Also when the partition is no target here any more.
+        self.metrics.record_peer_copy(
+            &finished.origin,
+            finished.outcome.copied_segments,
+            finished.outcome.copied_bytes,
+            finished.outcome.deleted,
+        );
+        self.record_server_side_copies(&finished.origin, &finished.outcome);
         let started = {
             let mut copies = self.peer_copies.partitions.borrow_mut();
             let Some(copy) = copies
@@ -1082,13 +1096,6 @@ where
                     &[],
                 );
             }
-            self.metrics.record_peer_copy(
-                &copy.origin,
-                outcome.copied_segments,
-                outcome.copied_bytes,
-                outcome.deleted,
-            );
-            self.record_server_side_copies(&copy.origin, &outcome);
             if !in_flight {
                 return;
             }
