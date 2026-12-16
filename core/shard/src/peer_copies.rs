@@ -624,7 +624,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
 
     fn compose<'a>(
         &'a self,
-        sources: &'a [ComposeSource],
+        sources: Vec<ComposeSource>,
         to: &'a str,
         len: u64,
         crc32c: u32,
@@ -632,7 +632,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
-        let (sources, to) = (sources.to_vec(), to.to_owned());
+        let to = to.to_owned();
         let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {
             admits()?;

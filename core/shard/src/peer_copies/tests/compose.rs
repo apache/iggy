@@ -467,7 +467,7 @@ async fn given_a_join_that_waits_for_the_only_copy_slot_when_its_pass_halts_shou
             }
         })
     };
-    let mut join = own.compose(&[], "joined", 0, 0, &admits, &token);
+    let mut join = own.compose(Vec::new(), "joined", 0, 0, &admits, &token);
     assert!(join.as_mut().now_or_never().is_none(), "no slot is free");
 
     let version = copy_root().manifest_version_key(&PREFIX, 1);

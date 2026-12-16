@@ -408,7 +408,7 @@ impl PeerCopyStore for Bucket {
 
     fn compose<'a>(
         &'a self,
-        sources: &'a [ComposeSource],
+        sources: Vec<ComposeSource>,
         to: &'a str,
         len: u64,
         crc32c: u32,

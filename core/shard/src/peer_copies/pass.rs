@@ -192,7 +192,7 @@ pub trait PeerCopyStore {
     /// [`iggy_object_store::ObjectStore::compose`].
     fn compose<'a>(
         &'a self,
-        sources: &'a [ComposeSource],
+        sources: Vec<ComposeSource>,
         to: &'a str,
         len: u64,
         crc32c: u32,
@@ -200,7 +200,7 @@ pub trait PeerCopyStore {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         let _: (
-            &[ComposeSource],
+            Vec<ComposeSource>,
             &str,
             u64,
             u32,
