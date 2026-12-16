@@ -29,8 +29,10 @@ use crate::http::transport;
 use crate::store::{PartsUpload, StoredPart, validate_key};
 
 impl S3Store {
-    /// `UploadPartCopy` of `source` as part `number`. A part whose CRC32C
-    /// the store reports must be the one the source was stored with.
+    /// `UploadPartCopy` of `source` as part `number`, whose CRC32C must be
+    /// the one the source was stored with. The upload asks for a CRC32C of
+    /// each part, so a store that reports none kept none to check the
+    /// completion with either, and is [`ObjectStoreError::Unsupported`].
     pub(super) async fn copy_into_part(
         &self,
         upload: &PartsUpload,
@@ -79,9 +81,13 @@ impl S3Store {
                 )));
             }
         };
-        if let Some(reported) = reported
-            && decode_crc32c(&reported)? != source.crc32c
-        {
+        let Some(reported) = reported else {
+            return Err(ObjectStoreError::Unsupported(format!(
+                "part copies with a CRC32C: that of {:?} reports none",
+                source.key
+            )));
+        };
+        if decode_crc32c(&reported)? != source.crc32c {
             return Err(ObjectStoreError::ChecksumMismatch {
                 key: source.key.clone(),
             });

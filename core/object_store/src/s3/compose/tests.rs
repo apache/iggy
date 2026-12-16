@@ -229,6 +229,24 @@ fn given_a_part_of_another_crc32c_when_composing_should_fail_before_the_completi
     );
 }
 
+/// The copy pass then takes the bytes from the peer, as it does for a copy
+/// of a whole object without a CRC32C.
+#[test]
+fn given_a_part_copy_that_reports_no_crc32c_when_composing_should_be_unsupported() {
+    let (error, _) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => {
+            let body = "<CopyPartResult><ETag>&quot;e1&quot;</ETag></CopyPartResult>";
+            (200, Vec::new(), body.as_bytes().to_vec())
+        }
+        _ => composes(request),
+    });
+
+    assert!(
+        matches!(error, ObjectStoreError::Unsupported(_)),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn given_a_source_that_is_gone_when_composing_should_name_it() {
     let (error, source) = refused_copy(|request| match request.method.as_str() {
