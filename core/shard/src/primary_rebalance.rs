@@ -2657,7 +2657,7 @@ fn partition_takes_handoff<B: MessageBus, SB: SuperblockStore>(
 ) -> bool {
     partition_log_ready(partition)
         && partition.repair().is_none()
-        && partition.held_through() >= partition.consensus().commit_max()
+        && partition.holds_known_commits()
         && partition_kept_up(partition, probation)
 }
 
