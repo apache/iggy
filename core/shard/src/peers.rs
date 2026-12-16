@@ -47,6 +47,7 @@
 //! node reads commits nothing and asks shard 0 to check the peer at once.
 
 use std::ops::Range;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -339,9 +340,21 @@ where
             move |store| async move {
                 let _: Option<()> = started.send(()).ok();
                 while let Some(read) = asked.next().await {
-                    let range = ObjectStore::get_range(&*store, &read.key, read.range).await;
-                    // A stream that stopped dropped its receiver.
-                    let _: Option<()> = read.answer.send(range).ok();
+                    let HeldRead {
+                        key,
+                        range,
+                        mut answer,
+                    } = read;
+                    let range = {
+                        let range = pin!(ObjectStore::get_range(&*store, &key, range));
+                        // A stream that stopped dropped its receiver, and
+                        // the read and its retries would hold the slot.
+                        match future::select(range, answer.cancellation()).await {
+                            Either::Left((range, _)) => range,
+                            Either::Right(((), _)) => continue,
+                        }
+                    };
+                    let _: Option<()> = answer.send(range).ok();
                 }
             },
         );
@@ -923,6 +936,7 @@ mod tests {
     use message_bus::IggyMessageBus;
 
     use super::*;
+    use crate::tier_service::test_store::TestStore;
     use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS};
 
     const PEER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
@@ -1642,6 +1656,53 @@ mod tests {
         assert!(
             matches!(&second_read, Ok(Ok(bytes)) if bytes.as_ref() == b"bytes"),
             "{second_read:?}"
+        );
+    }
+
+    /// The peer never answers the read of a stream that stopped, as when the
+    /// put it feeds timed out.
+    #[compio::test]
+    async fn given_a_read_without_an_answer_when_its_stream_stops_should_free_the_slot_at_once() {
+        let store = TestStore::default();
+        store.hangs.set(true);
+        let config = TierServiceConfig {
+            peer_copy: ClassLimits {
+                jobs: 1,
+                bytes: None,
+            },
+            ..TierServiceConfig::default()
+        };
+        let peer = PeerStore::new(
+            "dc-b".to_owned(),
+            KeyLayout::new("iggy").unwrap(),
+            ReadOnlyStore::new(store),
+            Rc::new(IggyMessageBus::new(0)),
+            &config,
+            SharedPeerStatus::default(),
+        );
+        peer.status
+            .set(PeerStatus::default().after(PeerRead::Found(PEER)));
+        let reads = peer.copy_objects();
+        let scope = TierScope::new();
+        let token = scope.token();
+        let bound = config.calls.request_timeout / 3;
+        let first = reads.hold(&token).await.unwrap();
+        {
+            let read = first.get_range("object", 0..5);
+            assert!(
+                compio::time::timeout(Duration::from_millis(10), read)
+                    .await
+                    .is_err(),
+                "the peer does not answer"
+            );
+        }
+
+        drop(first);
+
+        let second = compio::time::timeout(bound, reads.hold(&token)).await;
+        assert!(
+            matches!(second, Ok(Ok(_))),
+            "the read held the slot after its stream stopped"
         );
     }
 
