@@ -335,8 +335,8 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
                 shard
                     .primary_rebalance
                     .borrow_mut()
-                    .granted
-                    .push((namespace, PARTITION_VIEW, now));
+                    .grants
+                    .record(CededView::from(&plan), now);
             }
             "watched move" => {
                 shard.primary_rebalance.borrow_mut().moves.insert(
@@ -357,5 +357,104 @@ async fn given_a_view_change_that_is_no_unplanned_loss_should_not_note_a_lost_pr
         report_view(&shard, 0, report.0, report.1);
 
         assert_eq!(lost_primaries(&shard), NONE, "{case}");
+    }
+}
+
+/// The views of a partition start again when it is created again or moves to
+/// other voters, so a grant of an earlier history does not explain a loss.
+#[compio::test]
+async fn given_a_grant_of_another_history_when_a_partition_loses_its_primary_should_note_the_loss()
+{
+    for case in [
+        "earlier incarnation",
+        "another configuration",
+        "earlier view",
+        "other partition",
+    ] {
+        for watched in [false, true] {
+            let (shard, _inbox) = coordinator_with_live_peers();
+            let namespace = IggyNamespace::new(1, 1, 0);
+            let created_revision = shard
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .created_revision_for_namespace(namespace)
+                .unwrap();
+            let mut plan = PartitionPrimaryTransfer {
+                namespace,
+                created_revision,
+                configuration_epoch: 0,
+                view: PARTITION_VIEW,
+                target: 0,
+            };
+            match case {
+                "earlier incarnation" => plan.created_revision -= 1,
+                "another configuration" => plan.configuration_epoch += 1,
+                "earlier view" => plan.view -= 1,
+                "other partition" => plan.namespace = IggyNamespace::new(1, 1, 1),
+                _ => unreachable!(),
+            }
+            let now = shard.bus.monotonic_now();
+            {
+                let mut state = shard.primary_rebalance.borrow_mut();
+                if watched {
+                    state.moves.insert(
+                        plan.namespace,
+                        MovedPrimary {
+                            plan,
+                            granted_at: now,
+                            since: now,
+                        },
+                    );
+                } else {
+                    state.grants.record(CededView::from(&plan), now);
+                }
+            }
+
+            report_view(&shard, 0, 0, VIEW_OF_NODE_0);
+
+            assert_eq!(
+                lost_primaries(&shard),
+                vec![SOURCE],
+                "{case}, watched={watched}"
+            );
+        }
+    }
+}
+
+/// A transfer that timed out can be granted again while its first grant is
+/// still in the log.
+#[test]
+fn given_a_view_granted_twice_when_a_grant_leaves_the_log_should_keep_the_other() {
+    let granted_at = Instant::now();
+    let granted_again_at = granted_at + TRANSFER_TIMEOUT + PROBE_INTERVAL;
+    let plan = PartitionPrimaryTransfer {
+        namespace: IggyNamespace::new(1, 1, 0),
+        created_revision: CREATED_REVISION,
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        target: TARGET,
+    };
+    let ceded = CededView::from(&plan);
+    for forgotten in [false, true] {
+        let mut grants = GrantLog::default();
+        grants.record(ceded, granted_at);
+        grants.record(ceded, granted_again_at);
+
+        if forgotten {
+            grants.forget(ceded);
+        } else {
+            grants.expire(granted_again_at + PROBE_TIMEOUT);
+        }
+        assert!(grants.contains(ceded), "forgotten={forgotten}");
+
+        let last = if forgotten {
+            granted_at
+        } else {
+            granted_again_at
+        };
+        grants.expire(last + TRANSFER_TIMEOUT + PROBE_TIMEOUT + PROBE_INTERVAL);
+        assert!(!grants.contains(ceded), "forgotten={forgotten}");
     }
 }

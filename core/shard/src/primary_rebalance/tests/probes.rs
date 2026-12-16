@@ -540,7 +540,7 @@ async fn given_a_target_backed_off_after_its_probe_when_it_answers_ready_should_
     assert!(shard.bus.sent.borrow().is_empty(), "no grant left");
     let state = shard.primary_rebalance.borrow();
     assert!(state.pending.is_empty());
-    assert_eq!(state.granted.len(), 0);
+    assert!(!state.grants.contains(CededView::from(&reply)));
 }
 
 /// A failed move backs off from its target, so the moves to it that wait for
@@ -765,6 +765,6 @@ async fn given_a_grant_that_cannot_leave_should_forget_it_and_its_move() {
         assert!(shard.bus.sent.borrow().is_empty(), "{case}");
         let state = shard.primary_rebalance.borrow();
         assert!(state.pending.is_empty(), "{case}");
-        assert!(state.granted.is_empty(), "{case}");
+        assert!(!state.grants.contains(CededView::from(&reply)), "{case}");
     }
 }

@@ -248,11 +248,13 @@ impl PartitionStatusOutbox {
     }
 }
 
+mod grants;
 mod losses;
 mod shedding;
 #[cfg(test)]
 mod tests;
 
+use grants::{CededView, GrantLog};
 use losses::LostPrimary;
 #[cfg(test)]
 use losses::on_probation;
@@ -308,10 +310,9 @@ pub struct PrimaryRebalance {
     /// Nodes that lost a partition primary that no move planned, waiting for
     /// their next probe answer.
     lost_primaries: Vec<LostPrimary>,
-    /// The transfers this coordinator granted lately, by partition and the
-    /// view they leave. A round can drop its pending moves while a granted
-    /// transfer still runs, and the view change it causes is no loss.
-    granted: Vec<(IggyNamespace, u32, Instant)>,
+    /// The transfers this coordinator granted lately. Their moves can end
+    /// before a report shows the view change they cause, which is no loss.
+    grants: GrantLog,
     /// The `primary_lost_at_micros` stamp of this node's own latest loss
     /// that the coordinator judged.
     own_loss_judged: u64,
@@ -691,13 +692,13 @@ impl PrimaryRebalance {
     /// A grant the bus refused never reached the source, so no view change can
     /// follow it. The move ends at once instead of holding its place until the
     /// transfer timeout, and a loss of the view it named counts again.
-    fn forget_unsent_grant(&mut self, grant: (IggyNamespace, u32, Instant), nonce: u128) {
-        self.granted.retain(|granted| *granted != grant);
-        let (namespace, ..) = grant;
+    fn forget_unsent_grant(&mut self, grant: &PrimaryRebalanceHeader) {
+        let namespace = IggyNamespace::from_raw(grant.namespace);
         if self.pending.get(&namespace).is_some_and(|pending| {
-            pending.phase == MovePhase::Transfer && pending.probe.nonce == nonce
+            pending.phase == MovePhase::Transfer && pending.probe.nonce == grant.nonce
         }) {
             let _: Option<PendingMove> = self.pending.remove(&namespace);
+            self.grants.forget(CededView::from(grant));
         }
     }
 
@@ -852,7 +853,7 @@ impl Default for PrimaryRebalance {
             next_watch: Instant::now(),
             backoffs: Vec::new(),
             lost_primaries: Vec::new(),
-            granted: Vec::new(),
+            grants: GrantLog::default(),
             own_loss_judged: 0,
         }
     }
@@ -2012,16 +2013,15 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
-            let grant = (namespace, pending.plan.view, now);
-            let probe = pending.probe;
-            state.granted.push(grant);
-            (source, probe, grant)
+            let grant = pending.probe;
+            state.grants.record(CededView::from(&grant), now);
+            (source, grant)
         };
-        let (source, probe, grant) = outgoing;
-        if !self.send_rebalance(source, probe, &[]).await {
+        let (source, grant) = outgoing;
+        if !self.send_rebalance(source, grant, &[]).await {
             self.primary_rebalance
                 .borrow_mut()
-                .forget_unsent_grant(grant, probe.nonce);
+                .forget_unsent_grant(&grant);
         }
     }
 

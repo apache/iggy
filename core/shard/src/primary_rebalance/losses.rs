@@ -36,9 +36,10 @@
 //! The coordinator judges its own node by the losses that the partition shards
 //! of the node note, since a peer can report the view change before they see it.
 
+use super::grants::CededView;
 use super::{
     MOVE_HOLD_INTERVAL, MOVE_WATCH_INTERVAL, PROBE_INTERVAL, PROBE_TIMEOUT, Peer, PrimaryRebalance,
-    TRANSFER_TIMEOUT, TargetBackoff,
+    TargetBackoff,
 };
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, TaggedSender};
 use consensus::{MetadataHandle, ReplicaSet, VsrConsensus};
@@ -168,14 +169,12 @@ where
             let Some(left) = self.partition_primary_node(namespace.inner(), previous.view) else {
                 continue;
             };
-            let planned = state
-                .granted
-                .iter()
-                .any(|&(granted, view, _)| granted == namespace && view == previous.view)
+            let ceded = CededView::from(&previous);
+            let planned = state.grants.contains(ceded)
                 || state
                     .moves
                     .get(&namespace)
-                    .is_some_and(|moved| moved.plan.view == previous.view);
+                    .is_some_and(|moved| CededView::from(&moved.plan) == ceded);
             // A node down or cut off at the loss returns like one that
             // restarted.
             if planned
@@ -215,10 +214,10 @@ where
             lost_primaries,
             peers,
             backoffs,
-            granted,
+            grants,
             ..
         } = &mut *state;
-        granted.retain(|&(_, _, at)| now.duration_since(at) <= TRANSFER_TIMEOUT + PROBE_TIMEOUT);
+        grants.expire(now);
         let mut held_back = Vec::new();
         lost_primaries.retain(|lost| {
             let answer = members
