@@ -275,8 +275,8 @@ public partial class HttpMessageStream : IIggyClient
 
         var key = new TopicKey(streamId, topicId);
         var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(partitioning.Value);
-        // The server refuses a replaced incarnation with status 87 before admission, so the send goes out once more
-        // under a fresh context.
+        // The server refuses a replaced incarnation with a 400 and error 87 before admission, so the send goes out
+        // once more under a fresh context.
         var refreshAvailable = true;
         while (true)
         {
@@ -301,7 +301,8 @@ public partial class HttpMessageStream : IIggyClient
                 {
                     await HandleResponseAsync(response);
                 }
-                catch (IggyInvalidStatusCodeException error) when (error.FromServer
+                catch (IggyInvalidStatusCodeException error) when (
+                    response.StatusCode == HttpStatusCode.BadRequest
                     && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
                 {
                     _groupState.InvalidateTopic(key);

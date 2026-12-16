@@ -70,6 +70,7 @@ public sealed class HttpPartitionContextTests
     [InlineData("<html><body>507 Insufficient Storage</body></html>")]
     [InlineData("")]
     [InlineData("""{"id":58,"code":"transient_not_accepted","reason":"The request was not accepted"}""")]
+    [InlineData("""{"id":87,"code":"history_unavailable","reason":"replaced"}""")]
     public async Task given_a_507_without_error_4109_when_sending_should_report_an_unknown_outcome(string body)
     {
         var handler = new TopicHandler(Original) { SendRefusal = body };
@@ -77,6 +78,21 @@ public sealed class HttpPartitionContextTests
         var client = Client(handler);
 
         await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
+    /// <summary>The server refuses a replaced incarnation with a 400, so a 5xx with its error proves nothing.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public async Task given_a_server_error_with_error_87_when_sending_should_not_send_again(HttpStatusCode status)
+    {
+        var handler = new TopicHandler(Original);
+        handler.SendStatuses.Enqueue(status);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
         Assert.Single(handler.SendBodies);
     }
 
