@@ -2135,6 +2135,7 @@ enum InstallPhase {
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,
+    RemoveRetiredSegment,
     RemoveSegment,
     Sweep,
     RenameIndex(usize),

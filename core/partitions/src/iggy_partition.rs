@@ -937,6 +937,7 @@ struct PendingPartitionMaintenance {
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
     removing: Option<PendingSegmentRemoval>,
+    install_removals: VecDeque<Arc<[Option<String>; 3]>>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
 }
@@ -960,12 +961,16 @@ impl PendingPartitionMaintenance {
         checkpoint: None,
         retention: None,
         removing: None,
+        install_removals: VecDeque::new(),
         eviction: None,
         tiering: None,
     };
 
-    const fn is_idle(&self) -> bool {
-        self.retention.is_none() && self.removing.is_none() && self.is_idle_except_retention()
+    fn is_idle(&self) -> bool {
+        self.retention.is_none()
+            && self.removing.is_none()
+            && self.install_removals.is_empty()
+            && self.is_idle_except_retention()
     }
 
     /// Destructured, so a new field fails to compile here instead of being
@@ -981,6 +986,7 @@ impl PendingPartitionMaintenance {
             checkpoint,
             retention: _,
             removing: _,
+            install_removals: _,
             eviction,
             tiering,
         } = self;
