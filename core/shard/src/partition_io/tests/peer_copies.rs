@@ -22,7 +22,8 @@ use super::segment_uploads::{namespace, pumped, until};
 use super::*;
 use crate::ListedPeerManifest;
 use crate::peer_copies::{
-    ComposeFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget, REMOVAL_MARKER_BODY,
+    ComposeFallback, CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PeerCopyTarget,
+    REMOVAL_MARKER_BODY,
 };
 use crate::peers::{PeerIdentity, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use crate::tier_service::test_store::TestStore;
@@ -511,5 +512,71 @@ async fn given_a_version_and_the_end_of_its_pass_in_the_inbox_when_taking_them_s
         assert_eq!(holds_both(), !end_is_taken);
         owner.on_peer_copy_finished(end);
         assert!(holds_both());
+    }
+}
+
+/// The shard takes the frame of the version, or only the result because the
+/// inbox refused that frame, after the writes stopped.
+#[compio::test]
+async fn given_a_version_in_the_inbox_when_the_node_loses_its_writes_should_read_the_copy_from_the_next_frame()
+ {
+    for takes_version in [true, false] {
+        let own = MemoryStore::new();
+        let held = manifest(2);
+        put_segments(&own, &copy_root(), &held).await;
+        let version = copy_root().manifest_version_key(&PEER_PREFIX, 4);
+        put(&own, &version, held.encode()).await;
+        let owner = copier(own).await;
+        let targets = pumped(&owner, follow_the_peer(&owner)).await;
+        assert!(owner.shutting_down.replace(false), "the pump ended");
+        owner.on_peer_copy_pass(IggyTimestamp::now(), targets);
+        let mut version = None;
+        let end = loop {
+            match owner.inbox.try_recv() {
+                Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyStored(stored))) => {
+                    version = Some(stored);
+                }
+                Ok(ShardFrame::Lifecycle(LifecycleFrame::PeerCopyFinished(end))) => break *end,
+                Ok(_) => {}
+                Err(_) => compio::time::sleep(Duration::from_millis(1)).await,
+            }
+        };
+
+        owner.set_peer_copy_writes(false);
+        if takes_version {
+            owner.on_peer_copy_stored(&version.expect("the pass told of the version"));
+        } else {
+            owner.on_peer_copy_finished(end);
+        }
+
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        let holds_both = partition
+            .peer_copy()
+            .is_some_and(|copy| copy.holds(0, 9) && copy.holds(10, 19));
+        assert!(holds_both, "takes version: {takes_version}");
+    }
+}
+
+#[compio::test]
+async fn given_a_pass_that_met_refusals_for_two_reasons_when_it_ends_should_count_each() {
+    let owner = copier(MemoryStore::new()).await;
+    serves_the_first_segment_while_the_second_copies(&owner).await;
+    owner.on_peer_copy_pass(IggyTimestamp::now(), Vec::new());
+    let mut end = next_end(&owner).await;
+    let refused = [(CopyFallback::Denied, 2), (CopyFallback::NoChecksum, 1)];
+    end.outcome.refused = refused.into_iter().collect();
+
+    owner.on_peer_copy_finished(end);
+
+    let scrape = scrape(&owner);
+    for (reason, refusals) in refused {
+        let counted = format!("reason=\"{}\"}} {refusals}", reason.label());
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("geo_peer_server_side_copy_refusals_total{")
+                    && line.ends_with(&counted)
+            }),
+            "{scrape}"
+        );
     }
 }

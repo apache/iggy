@@ -144,6 +144,19 @@ pub trait PeerCopyStore {
         key: &'a str,
         body: PutBody,
         token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        self.create_then(key, body, Box::new(|| ()), token)
+    }
+
+    /// [`Self::create`] that calls `on_stored` once the store took the
+    /// object, before it answers: a caller that stops waiting in between
+    /// never sees the answer.
+    fn create_then<'a>(
+        &'a self,
+        key: &'a str,
+        body: PutBody,
+        on_stored: Box<dyn FnOnce()>,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>>;
 
     /// Every key under `prefix`.
@@ -631,13 +644,16 @@ pub struct PassProgress {
 /// What the copies of a pass did so far.
 #[derive(Default)]
 struct CopyCounts {
+    /// The segments they stored that a stored version lists.
+    segments: usize,
     /// The bytes of the objects they stored.
     bytes: u64,
     server_side_objects: usize,
     server_side_bytes: u64,
     /// The objects they streamed, by why they were.
     streamed: BTreeMap<CopyFallback, usize>,
-    refused: Option<CopyFallback>,
+    /// The refusals that were new, by their reason.
+    refused: BTreeMap<CopyFallback, usize>,
     /// The merged segments whose `.log` the store joined, and their bytes.
     composed_segments: usize,
     composed_bytes: u64,
@@ -725,9 +741,9 @@ pub struct CopyPassOutcome {
     pub server_side_bytes: u64,
     /// The objects streamed through this node, by why they were.
     pub streamed: BTreeMap<CopyFallback, usize>,
-    /// A refusal of a copy inside the store that this pass met first, and
-    /// that holds for the passes of the peer from then on.
-    pub refused: Option<CopyFallback>,
+    /// The refusals of a copy inside the store that this pass met first, by
+    /// their reason. Each holds for the passes of the peer for a while.
+    pub refused: BTreeMap<CopyFallback, usize>,
     /// The merged segments whose `.log` the store joined from the copy, and
     /// their bytes, which `copied_bytes` leaves out.
     pub composed_segments: usize,
@@ -735,13 +751,15 @@ pub struct CopyPassOutcome {
     /// One for each merged segment of listed ones that the pass copied from
     /// the peer's store instead.
     pub compose_fallbacks: Vec<ComposeFallback>,
-    /// The keys of `pending`.
+    /// The keys of `pending` without the ones the pass deleted, which leave
+    /// `pending` as it ends.
     queued: HashSet<String>,
 }
 
 impl CopyPassOutcome {
     /// Take what the copies of the pass did.
     fn count(&mut self, counts: CopyCounts) {
+        self.copied_segments = counts.segments;
         self.copied_bytes = counts.bytes;
         self.server_side_objects = counts.server_side_objects;
         self.server_side_bytes = counts.server_side_bytes;
@@ -951,6 +969,11 @@ impl CopyPass {
             }
         };
         outcome.count(self.progress.counts.take());
+        // Once, however many batches of deletes ended.
+        let queued = &outcome.queued;
+        outcome
+            .pending
+            .retain(|pending| queued.contains(&pending.key));
         // The pass may have unlisted them long after it started.
         let queued_here = |pending: &&mut PendingDelete| pending.since >= self.now;
         for pending in outcome.pending.iter_mut().filter(queued_here) {
@@ -1496,8 +1519,8 @@ impl CopyPass {
             kept.into_iter().chain(copied.iter().copied()).collect();
         segments.sort_by_key(|listed| listed.start_offset);
         let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
-        self.store_manifest(own, next, outcome, token).await?;
-        outcome.copied_segments += copied.len();
+        self.store_listing(own, next, copied.len(), outcome, token)
+            .await?;
         for key in replaced_keys {
             outcome.queue(key, self.now);
         }
@@ -1726,7 +1749,8 @@ impl CopyPass {
                                     clock.now(),
                                     super::SERVER_SIDE_COPY_RETRY,
                                 ) {
-                                    self.progress.counts.borrow_mut().refused = Some(fallback);
+                                    let mut counts = self.progress.counts.borrow_mut();
+                                    *counts.refused.entry(fallback).or_default() += 1;
                                 }
                                 *claim = None;
                                 fallback
@@ -1804,12 +1828,25 @@ impl CopyPass {
         }
     }
 
-    /// Store `next` as the version after the held one. A version that is
-    /// taken ends the pass and leaves the outcome without a held manifest.
+    /// [`Self::store_listing`] of a version that lists no new segment.
     async fn store_manifest(
         &self,
         own: &dyn PeerCopyStore,
         next: PartitionManifest,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        self.store_listing(own, next, 0, outcome, token).await
+    }
+
+    /// Store `next`, which lists `copied` new segments, as the version after
+    /// the held one. A version that is taken ends the pass and leaves the
+    /// outcome without a held manifest.
+    async fn store_listing(
+        &self,
+        own: &dyn PeerCopyStore,
+        next: PartitionManifest,
+        copied: usize,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
@@ -1821,8 +1858,10 @@ impl CopyPass {
         let key = self
             .copy_root
             .manifest_version_key(&self.wanted.prefix, version);
+        let progress = Rc::clone(&self.progress);
+        let on_stored = Box::new(move || progress.counts.borrow_mut().segments += copied);
         match own
-            .create(&key, PutBody::from_bytes(next.encode()), token)
+            .create_then(&key, PutBody::from_bytes(next.encode()), on_stored, token)
             .await
         {
             Ok(()) => {
@@ -1898,8 +1937,9 @@ impl CopyPass {
                 .await
                 .map_err(|error| format!("deleting copied objects failed: {error}"))?;
             outcome.deleted += batch.len();
-            let batch: HashSet<&str> = batch.iter().map(String::as_str).collect();
-            outcome.unqueue(|key| batch.contains(key));
+            for key in batch {
+                let _: bool = outcome.queued.remove(key);
+            }
         }
         Ok(())
     }

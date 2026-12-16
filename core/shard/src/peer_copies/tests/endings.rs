@@ -392,9 +392,9 @@ fn given_a_log_that_copies_when_its_pass_is_cancelled_should_count_the_index_and
         assert_eq!(outcome.copied_bytes, index_len);
         let (inside, streamed, refused) = if denied {
             let streamed = BTreeMap::from([(CopyFallback::Denied, 1)]);
-            ((0, 0), streamed, Some(CopyFallback::Denied))
+            ((0, 0), streamed.clone(), streamed)
         } else {
-            ((1, index_len), BTreeMap::new(), None)
+            ((1, index_len), BTreeMap::new(), BTreeMap::new())
         };
         assert_eq!(
             (outcome.server_side_objects, outcome.server_side_bytes),
@@ -430,7 +430,7 @@ fn given_a_copy_refused_long_after_its_pass_started_should_hold_the_refusal_from
     clock.pass(REMOVAL_CHECK_INTERVAL);
     let outcome = run.now_or_never().expect("the pass ends");
 
-    assert_eq!(outcome.refused, Some(CopyFallback::Denied));
+    assert_eq!(outcome.refused, BTreeMap::from([(CopyFallback::Denied, 1)]));
     let retry_at = started_at
         + u64::try_from((REMOVAL_CHECK_INTERVAL + SERVER_SIDE_COPY_RETRY).as_micros()).unwrap();
     assert_eq!(probe.refusal(retry_at - 1), Some(CopyFallback::Denied));
@@ -465,27 +465,169 @@ fn given_a_load_that_lasts_when_it_queues_an_object_should_wait_the_grace_from_t
     }
 }
 
-/// The keys to delete fill two requests, and the store refuses the second.
+/// The keys to delete fill two requests. The store refuses the second, or the
+/// pass is cancelled while it waits.
 #[test]
-fn given_deletes_that_fail_after_the_first_request_when_passing_should_count_the_ones_that_ended() {
+fn given_deletes_that_stop_after_the_first_request_when_passing_should_count_the_ones_that_ended() {
+    for cancelled in [false, true] {
+        let own = Bucket::default();
+        let peer = peer_with(&[(0, 9)]);
+        let first = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+        if cancelled {
+            *own.queued.borrow_mut() = Some("last".to_owned());
+        } else {
+            *own.refuse.borrow_mut() = Some("last");
+        }
+        let mut pass = Pass::after(&first, manifest(None, &[(0, 9)]), 12 * HOUR);
+        pass.pending = (0..MAX_KEYS_PER_REQUEST)
+            .map(|key| key.to_string())
+            .chain(["last".to_owned()])
+            .map(|key| PendingDelete {
+                key,
+                since: 10 * HOUR,
+            })
+            .collect();
+        let scopes = PassScopes::default();
+        let mut run = pass.copy_pass().run(&own, None, &scopes).boxed_local();
+
+        let ended = run.as_mut().now_or_never();
+        assert_eq!(ended.is_none(), cancelled);
+        let outcome = ended.unwrap_or_else(|| {
+            scopes.cancel();
+            run.now_or_never().expect("the pass ends")
+        });
+
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.deleted, MAX_KEYS_PER_REQUEST);
+        let pending: Vec<&str> = outcome.pending.iter().map(|it| it.key.as_str()).collect();
+        assert_eq!(pending, ["last"], "cancelled: {cancelled}");
+    }
+}
+
+/// The first copy of the segment failed here and a retry listed it, before a
+/// conflict had the pass forget what it held.
+#[test]
+fn given_keys_queued_long_ago_that_the_loaded_manifest_lists_when_the_peer_trims_them_should_start_their_grace_again()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
     let own = Bucket::default();
-    let peer = peer_with(&[(0, 9)]);
-    let first = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
-    *own.refuse.borrow_mut() = Some("last");
-    let mut pass = Pass::after(&first, manifest(None, &[(0, 9)]), 12 * HOUR);
-    pass.pending = (0..MAX_KEYS_PER_REQUEST)
-        .map(|key| key.to_string())
-        .chain(["last".to_owned()])
-        .map(|key| PendingDelete {
-            key,
+    Pass::of(manifest(None, &[(0, 9), (10, 19)])).run(&own, Some(&peer));
+    let trimmed = manifest(Some(9), &[(10, 19)]);
+    let pending = SegmentObject::ALL
+        .map(|object| PendingDelete {
+            key: key(&copy_root(), 0, 9, object),
             since: 10 * HOUR,
         })
-        .collect();
+        .to_vec();
 
-    let outcome = pass.run(&own, None);
+    let outcome = Pass {
+        pending,
+        now: 12 * HOUR,
+        ..Pass::of(trimmed.clone())
+    }
+    .run(&own, Some(&peer));
 
-    assert!(outcome.error.is_some());
-    assert_eq!(outcome.deleted, MAX_KEYS_PER_REQUEST);
-    let pending: Vec<&str> = outcome.pending.iter().map(|it| it.key.as_str()).collect();
-    assert_eq!(pending, ["last"]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(own.manifest(), Some(trimmed.clone()));
+    assert_eq!(outcome.deleted, 0, "polls planned before may read them");
+    assert!(own.holds(0, 9, SegmentObject::Log).is_some());
+
+    let later = Pass::after(&outcome, trimmed, 13 * HOUR).run(&own, Some(&peer));
+
+    assert_eq!(later.error, None);
+    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+}
+
+#[test]
+fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_its_segment() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = Bucket {
+        unanswered: Some("manifest-00000000000000000002.bin"),
+        ..Bucket::default()
+    };
+    let pass = Pass::of(manifest(None, &[(0, 9)])).copy_pass();
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none());
+
+    scopes.cancel();
+    let outcome = run.now_or_never().expect("the pass ends");
+
+    assert_eq!(own.manifest(), Some(manifest(None, &[(0, 9)])));
+    assert_eq!(outcome.copied_segments, 1);
+}
+
+/// Nobody polls the create after it was submitted, as when its pass ended.
+#[compio::test]
+async fn given_a_version_that_the_store_took_when_nobody_reads_the_answer_should_still_tell_of_it()
+{
+    let service = TierService::new(
+        MemoryStore::new(),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+    );
+    let own = ExecutorPeerCopyStore::new(service, own_root());
+    let scope = TierScope::new();
+    let token = scope.token();
+    let told = Rc::new(Cell::new(0));
+    let create = || {
+        let told = Rc::clone(&told);
+        let on_stored = Box::new(move || told.set(told.get() + 1));
+        own.create_then("version", PutBody::from_bytes("v"), on_stored, &token)
+    };
+
+    let unread = create();
+    let stored = async {
+        while told.get() == 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), stored)
+        .await
+        .expect("the job tells of the version");
+    drop(unread);
+
+    let taken = create().await;
+    assert!(
+        matches!(taken, Err(ObjectStoreError::PreconditionFailed { .. })),
+        "{taken:?}"
+    );
+    assert_eq!(told.get(), 1, "a version that is taken was not stored");
+}
+
+/// The stream of the `.index` outlasts the refusal of its copy, so the `.log`
+/// asks the store again, which refuses it for another reason.
+#[test]
+fn given_a_second_refusal_after_the_first_lapsed_when_one_pass_meets_both_should_count_each() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    own.copy_error.set(Some(|| {
+        ObjectStoreError::Auth("403 AccessDenied".to_owned())
+    }));
+    let (answer, slow_put) = oneshot::channel();
+    *own.slow_put.borrow_mut() = Some(slow_put);
+    let clock = Rc::new(TestClock::default());
+    let mut pass = Pass {
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .copy_pass();
+    pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none(), "the put waits");
+    for _ in 0..SERVER_SIDE_COPY_RETRY.as_secs() / REMOVAL_CHECK_INTERVAL.as_secs() {
+        clock.pass(REMOVAL_CHECK_INTERVAL);
+        assert!(run.as_mut().now_or_never().is_none());
+    }
+
+    own.copy_error
+        .set(Some(iggy_object_store::copies_unsupported));
+    answer.send(()).unwrap();
+    let outcome = block_on(run);
+
+    assert_eq!(outcome.error, None);
+    let once_each = BTreeMap::from([(CopyFallback::Denied, 1), (CopyFallback::Unsupported, 1)]);
+    assert_eq!(outcome.refused, once_each);
+    assert_eq!(outcome.streamed, once_each);
 }
