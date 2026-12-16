@@ -215,7 +215,7 @@ pub(super) fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) 
 }
 
 /// A group in normal status in `view`, with its metadata and its route.
-fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
+pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
     let streams = shard.plane.metadata().mux_stm.streams();
     streams.seed_namespace(namespace, namespace.inner(), 0);
     let created_revision = streams.created_revision_for_namespace(namespace).unwrap();

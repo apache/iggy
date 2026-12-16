@@ -108,7 +108,7 @@ where
             .namespaces()
             .filter(|namespace| {
                 partitions
-                    .get_by_ns(namespace)
+                    .peek_by_ns(namespace)
                     .is_some_and(|partition| partition.consensus().is_primary())
             })
             .copied()

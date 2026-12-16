@@ -1813,10 +1813,10 @@ where
         })
     }
 
-    /// The partition of `namespace` for a read that changes nothing, such as
-    /// the oracle of a simulation. Unlike [`Self::get_by_ns`] it does NOT
-    /// wake the partition, so an observer cannot hide a missed wake-up.
-    #[cfg(any(test, feature = "simulator"))]
+    /// The partition of `namespace` for a read that changes nothing, such as a
+    /// scan of the whole shard or the oracle of a simulation. Unlike
+    /// [`Self::get_by_ns`] it does NOT wake the partition, so a scan leaves
+    /// quiet partitions asleep and an observer cannot hide a missed wake-up.
     pub fn peek_by_ns(&self, namespace: &IggyNamespace) -> Option<&IggyPartition<B, SB>> {
         self.find(*namespace)
     }

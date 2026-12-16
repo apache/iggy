@@ -2205,7 +2205,7 @@ where
         // status timeout. So the wait for each handoff has its own deadline.
         handed_off.retain(|(namespace, wait_until)| {
             now < *wait_until
-                && partitions.get_by_ns(namespace).is_some_and(|partition| {
+                && partitions.peek_by_ns(namespace).is_some_and(|partition| {
                     let consensus = partition.consensus();
                     // A view change whose next primary went away cannot end
                     // before the status timeout.
@@ -2216,20 +2216,10 @@ where
                                 .replica_is_up(consensus.primary_node(consensus.view())))
                 })
         });
-        // Every view change of the shard that still runs loads the I/O lane,
-        // whoever started it.
-        let mut inflight = partitions
-            .namespaces()
-            .filter_map(|namespace| partitions.get_by_ns(namespace))
-            .filter(|partition| {
-                partition.primary_transfer_pending()
-                    || partition.consensus().view_change_in_flight()
-            })
-            .count();
         // Only a member that answered since the pass began, out of storage recovery, takes a handoff.
         let heard = |namespace: &IggyNamespace| answered.get(namespace).copied().unwrap_or(0);
         let waiting = remaining.iter().any(|namespace| {
-            partitions.get_by_ns(namespace).is_some_and(|partition| {
+            partitions.peek_by_ns(namespace).is_some_and(|partition| {
                 let consensus = partition.consensus();
                 ticks
                     < began_at
@@ -2240,6 +2230,20 @@ where
         if waiting {
             return;
         }
+        // Every view change of the shard that still runs loads the I/O lane,
+        // whoever started it.
+        let mut inflight = if remaining.is_empty() {
+            0
+        } else {
+            partitions
+                .namespaces()
+                .filter_map(|namespace| partitions.peek_by_ns(namespace))
+                .filter(|partition| {
+                    partition.primary_transfer_pending()
+                        || partition.consensus().view_change_in_flight()
+                })
+                .count()
+        };
         let mut started = 0usize;
         while let Some(&namespace) = remaining.last() {
             if started == crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
@@ -2248,7 +2252,7 @@ where
                 return;
             }
             let _: Option<IggyNamespace> = remaining.pop();
-            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+            let Some(partition) = partitions.peek_by_ns(&namespace) else {
                 continue;
             };
             let consensus = partition.consensus();
@@ -2270,7 +2274,9 @@ where
                 expires_at,
             };
             if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && partition.defer_primary_transfer(request)
+                && partitions
+                    .get_mut_by_ns(&namespace)
+                    .is_some_and(|source| source.defer_primary_transfer(request))
             {
                 given[usize::from(target)] += 1;
                 started += 1;
