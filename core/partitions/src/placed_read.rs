@@ -1226,14 +1226,9 @@ async fn joined(mut pieces: Vec<Bytes>, share: &mut RewriteShare) -> Bytes {
     }
     let mut joined = BytesMut::with_capacity(pieces.iter().map(Bytes::len).sum());
     for piece in &pieces {
-        let mut rest = &piece[..];
-        while !rest.is_empty() {
-            let room = share.room().await;
-            let (part, after) = rest.split_at(rest.len().min(room));
-            joined.extend_from_slice(part);
-            share.took(part.len());
-            rest = after;
-        }
+        share
+            .copy_in_strides(piece, |part| joined.extend_from_slice(part))
+            .await;
     }
     joined.freeze()
 }
@@ -1741,7 +1736,17 @@ async fn hand_over_whole(
         .ok()
         .and_then(|len| bytes.get(BATCH_HEADER_SIZE..BATCH_HEADER_SIZE.checked_add(len)?))
         .ok_or(DiskFault::Unreadable)?;
-    let mut verifier = BatchVerifier::new(&header, blob);
+    verify_whole(&header, blob, share).await?;
+    hand_over(&header, blob, take, share).await;
+    Ok(())
+}
+
+pub async fn verify_whole(
+    header: &BatchHeader,
+    blob: &[u8],
+    share: &mut RewriteShare,
+) -> Result<(), DiskFault> {
+    let mut verifier = BatchVerifier::new(header, blob);
     let mut checked = 0;
     while checked < blob.len() {
         let end = checked.saturating_add(share.room().await).min(blob.len());
@@ -1754,7 +1759,6 @@ async fn hand_over_whole(
     if verifier.finish() != Ok(header.batch_checksum) {
         return Err(DiskFault::Unreadable);
     }
-    hand_over(&header, blob, take, share).await;
     Ok(())
 }
 

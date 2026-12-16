@@ -23,6 +23,7 @@
 
 use super::*;
 use crate::RepairMemoryBudget;
+use crate::placed_read::REWRITE_YIELD_BYTES;
 use bytes::Bytes;
 use iggy_binary_protocol::batch::{BatchIntegrity, decode_batch_slice_with};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
@@ -1382,6 +1383,37 @@ fn build_message_prepare(
     );
     prepare.as_mut_slice()[PREPARE_HEADER_SIZE..].copy_from_slice(&record);
     prepare.into_frozen()
+}
+
+#[compio::test]
+async fn given_a_large_direct_repair_when_copying_and_verifying_should_yield_and_reject_corruption()
+{
+    let entry = RingEntry {
+        prepare: build_resident_prepare(1, 2 * REWRITE_YIELD_BYTES),
+        body: Some(BodyPosition {
+            segment_start: 0,
+            position: 0,
+        }),
+    };
+    let evicted = entry.evicted_header().unwrap();
+    let mut share = RewriteShare::unpaced();
+    let bytes = entry.prepare.as_slice();
+    let mut copied = Owned::with_capacity(bytes.len());
+    let mut copy = Box::pin(share.copy_in_strides(bytes, |piece| copied.extend_from_slice(piece)));
+    assert!(futures::poll!(copy.as_mut()).is_pending());
+    copy.await;
+    let mut repair = Box::pin(evicted.verified(copied, Some(&mut share)));
+    assert!(futures::poll!(repair.as_mut()).is_pending());
+    assert_eq!(repair.await.unwrap().as_slice(), entry.prepare.as_slice());
+
+    let mut corrupt = Owned::with_capacity(bytes.len());
+    corrupt.extend_from_slice(bytes);
+    *corrupt.as_mut_slice().last_mut().unwrap() ^= 1;
+    let error = evicted
+        .verified(corrupt, Some(&mut share))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 /// A header-only consumer offset prepare: the shape every auto-commit

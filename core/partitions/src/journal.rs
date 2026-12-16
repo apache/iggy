@@ -44,10 +44,12 @@ use std::{
 use tracing::warn;
 
 use crate::log::SegmentedLog;
+use crate::placed_read::verify_whole;
 use crate::repair_memory::{
     JournalBytes, RepairFloor, RepairMemoryReservation, RepairRingBudget, ReplayFloor, RingCharge,
     RingTicket,
 };
+use crate::rewrite_share::RewriteShare;
 use crate::state_machine::{COMMANDS_RETAINED_BYTES_MAX, COMMANDS_RETAINED_MAX, StateMachineLog};
 use crate::{Fragment, PollFragments, PollQueryResult};
 
@@ -185,8 +187,17 @@ impl EvictedHeader {
     }
 
     /// `prepare`, read back for this entry, if its body is the released one.
-    fn verified(&self, prepare: Owned<4096>) -> io::Result<JournalBuffer> {
-        let batch = decode_prepare_batch(prepare.as_slice()).map_err(|error| {
+    async fn verified(
+        &self,
+        prepare: Owned<4096>,
+        share: Option<&mut RewriteShare>,
+    ) -> io::Result<JournalBuffer> {
+        let batch = if share.is_some() {
+            decode_prepare_batch_trusted(prepare.as_slice())
+        } else {
+            decode_prepare_batch(prepare.as_slice())
+        }
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the body read back fails its checks: {error}"),
@@ -197,6 +208,17 @@ impl EvictedHeader {
                 io::ErrorKind::InvalidData,
                 "another batch sits at the evicted body position",
             ));
+        }
+        // The placed form is checked in full by both decoders.
+        if let Some(share) = share
+            && batch.placement.is_none()
+        {
+            let blob = &prepare.as_slice()[PREPARE_HEADER_SIZE + COMMAND_HEADER_SIZE..];
+            verify_whole(&batch.header, blob, share)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid repair checksum")
+                })?;
         }
         Ok(prepare.into())
     }
@@ -345,7 +367,7 @@ impl ReleasedRead {
                 .read_vectored_exact_at(buffers, first.body.position)
                 .await;
             for (evicted, body) in run.iter().zip(buffers) {
-                match evicted.verified(body.into_inner()) {
+                match evicted.verified(body.into_inner(), None).await {
                     Ok(prepare) => read.push_back((*evicted, prepare)),
                     // Only the released body itself passes the checks, and a
                     // failed read leaves zeros where it stopped, so after a failed
@@ -375,6 +397,7 @@ impl ReleasedRead {
             Err(error) => return Err(error),
         };
         let mut bytes = extent.as_slice();
+        let mut share = RewriteShare::unpaced();
         DIRECT_REPAIR_BYTES.set(DIRECT_REPAIR_BYTES.get().saturating_add(bytes.len() as u64));
         for evicted in run {
             let (body, rest) = bytes
@@ -382,8 +405,11 @@ impl ReleasedRead {
                 .ok_or(io::ErrorKind::UnexpectedEof)?;
             let mut prepare = Owned::with_capacity(evicted.header.size as usize);
             prepare.extend_from_slice(bytemuck::bytes_of(&evicted.header));
-            prepare.extend_from_slice(body);
-            read.push_back((*evicted, evicted.verified(prepare)?));
+            share.took(PREPARE_HEADER_SIZE);
+            share
+                .copy_in_strides(body, |piece| prepare.extend_from_slice(piece))
+                .await;
+            read.push_back((*evicted, evicted.verified(prepare, Some(&mut share)).await?));
             bytes = rest;
         }
         Ok(())
