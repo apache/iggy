@@ -725,7 +725,7 @@ where
 
     /// Take the shadow partitions whose copy this shard keeps: start a pass
     /// on each whose primary this replica is and that runs none, expose the
-    /// segments whose copy kept failing, and forget the copies of the
+    /// segments that waited too long for theirs, and forget the copies of the
     /// partitions that are not targets any more.
     pub(crate) fn on_peer_copy_pass(&self, now: IggyTimestamp, targets: Vec<PeerCopyTarget>) {
         let undelivered = std::mem::take(&mut *self.peer_copies.undelivered.borrow_mut());

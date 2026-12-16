@@ -518,12 +518,12 @@ The list is read at boot. After a change and a restart:
   left, and a copy manifest that lists a segment whose objects are gone has that segment copied
   again before it is served.
 - A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
-  turned on: the first pass copies every segment that the peer's newest manifest lists and the
-  topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
-  bucket. From then on it serves each segment once it is copied, and a segment still waiting
-  after 30 seconds is served from the peer's bucket and counted in
-  `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves part of it
-  from the peer's bucket while the copy catches up.
+  turned on: the passes copy every segment that the peer's newest manifest lists and the
+  topic's retention keeps, oldest first and up to 8 in each pass. The shadow serves a segment from
+  the copy once it is copied. Until the first pass ends it reads the others from the peer's
+  bucket. From then on it does so only for a segment that waited 30 seconds for its copy, and
+  counts it in `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves
+  part of it from the peer's bucket while the copy catches up.
 
 How the copy works:
 
@@ -558,8 +558,9 @@ How the copy works:
   write arrives late finds its version taken and changes nothing, so it cannot hide a segment
   that a later primary copied. Older versions are deleted an hour later. A copy stores its first
   version before its first object, so the sweep of removed copies finds every copy.
-- The peer's bucket serves a poll in three cases only. A segment whose copy kept failing for 30
-  seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
+- The peer's bucket serves a poll in three cases only. A segment that the copy still lacks after
+  30 seconds, because its copy keeps failing or waits for others, is served from the peer's bucket
+  anyway, so a broken copy never stops the shadow, and
   `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. A new primary
   reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
   takes the partition, and reads there what the copy lacks until that pass ends. And while the
@@ -2315,7 +2316,7 @@ These cover the shadow partitions whose primary is on the shard, of the peers wi
 | `geo_peer_copied_segments_total`           | counter | Per `origin`: segments copied into this cluster's bucket.                                                                                                                                                                                                                                                                                                                  |
 | `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects.                                                                                                                                                                                                                                                                                                                  |
 | `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
-| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
+| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments not copied within 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                              |
 | `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |
 | `geo_peer_server_side_copies_total`        | counter | Per `origin`: objects that the store copied inside itself, see [Copies inside the store](#copies-inside-the-store).                                                                                                                                                                                                                                                        |
 | `geo_peer_server_side_copied_bytes_total`  | counter | Per `origin`: bytes of those objects.                                                                                                                                                                                                                                                                                                                                      |
