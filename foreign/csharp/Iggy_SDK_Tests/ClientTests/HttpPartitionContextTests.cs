@@ -63,6 +63,8 @@ public sealed class HttpPartitionContextTests
         Assert.Equal(2, handler.TopicReads);
         Assert.Equal(2, handler.SendBodies.Count);
         Assert.Contains(ContextJson(Recreated), handler.SendBodies[1]);
+        Assert.NotNull(handler.SendDeadlines[0]);
+        Assert.Equal(handler.SendDeadlines[0], handler.SendDeadlines[1]);
     }
 
     /// <summary>A proxy can answer 507 after the server stored the send, so only error 4109 proves it stored nothing.</summary>
@@ -264,6 +266,9 @@ public sealed class HttpPartitionContextTests
 
         internal List<string> SendBodies { get; } = [];
 
+        /// <summary>The retry deadline that each send carries for <see cref="TransientHttpRetryHandler" />.</summary>
+        internal List<long?> SendDeadlines { get; } = [];
+
         internal int TopicReads { get; private set; }
 
         internal string PollQuery { get; private set; } = string.Empty;
@@ -274,7 +279,12 @@ public sealed class HttpPartitionContextTests
             var path = request.RequestUri!.AbsolutePath;
             if (request.Method == HttpMethod.Get && path == "/streams/1/topics/2")
             {
-                TopicReads++;
+                if (++TopicReads > 1)
+                {
+                    // Keeps the deadlines of two sends apart, unless they share one.
+                    await Task.Delay(50, ct);
+                }
+
                 var context = _contexts.Count > 1 ? _contexts.Dequeue() : _contexts.Peek();
                 return Json(request, HttpStatusCode.OK, TopicJson(context));
             }
@@ -282,6 +292,9 @@ public sealed class HttpPartitionContextTests
             if (request.Method == HttpMethod.Post && path == "/streams/1/topics/2/messages")
             {
                 SendBodies.Add(await request.Content!.ReadAsStringAsync(ct));
+                SendDeadlines.Add(request.Options.TryGetValue(TransientHttpRetryHandler.Deadline, out var deadline)
+                    ? deadline
+                    : null);
                 return SendStatuses.TryDequeue(out var status)
                     ? Json(request, status, SendRefusal)
                     : Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");

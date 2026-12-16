@@ -41,6 +41,12 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
     /// </summary>
     internal static readonly HttpRequestOptionsKey<bool> SingleAttempt = new(nameof(SingleAttempt));
 
+    /// <summary>
+    ///     The <see cref="Environment.TickCount64" /> past which no retry of a request starts, so the requests of one
+    ///     call can share a budget. A request without it gets a budget of its own.
+    /// </summary>
+    internal static readonly HttpRequestOptionsKey<long> Deadline = new(nameof(Deadline));
+
     private const string AutoCommitQueryKey = "auto_commit";
 
     private static readonly TimeSpan RetryDeadline = TimeSpan.FromSeconds(30);
@@ -58,7 +64,7 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
             return await base.SendAsync(request, cancellationToken);
         }
 
-        var deadline = Environment.TickCount64 + (long)RetryDeadline.TotalMilliseconds;
+        var deadline = request.Options.TryGetValue(Deadline, out var shared) ? shared : NewDeadline();
         byte[]? bufferedContent = null;
         if (request.Content is not null)
         {
@@ -92,6 +98,12 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
 
             response.Dispose();
         }
+    }
+
+    /// <summary>The <see cref="Deadline" /> of a call whose first request starts now.</summary>
+    internal static long NewDeadline()
+    {
+        return Environment.TickCount64 + (long)RetryDeadline.TotalMilliseconds;
     }
 
     private static async Task<bool> IsRetryableAsync(HttpRequestMessage request, HttpResponseMessage response,
