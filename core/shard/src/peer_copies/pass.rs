@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -1269,7 +1269,8 @@ impl CopyPass {
         // Inside the wait, so a halted pass asks for no slot.
         let held = async { peer.hold(token).await };
         let reads = halt.or_wait(held).await.map_err(failed)?;
-        let body = streamed(reads, object.from.to_owned(), object.size);
+        // Weak, so a put that never starts does not keep the read slot.
+        let body = streamed(Rc::downgrade(&reads), object.from.to_owned(), object.size);
         let gate = halt.gate(None);
         let put = own.put(object.to, body, object.crc32c, &gate.admits, token);
         halt.or_start(&gate, put).await.map_err(failed)?;
@@ -1313,9 +1314,14 @@ impl CopyPass {
             None => Ok(Some(CopyFallback::NoChecksum)),
             Some(stored) => {
                 // Not listed, so no poll reads it, but nothing may keep it.
-                let discarded = own
-                    .delete(std::slice::from_ref(&object.to.to_owned()), token)
-                    .await;
+                // Once the pass halted, another primary may have stored and
+                // listed the key since.
+                let discarded = if halt.is_set() {
+                    Err(halted())
+                } else {
+                    own.delete(std::slice::from_ref(&object.to.to_owned()), token)
+                        .await
+                };
                 Err(format!(
                     "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not \
                      {expected:#010x}{}",
@@ -1718,15 +1724,19 @@ fn object_key(
 /// The body of a put of the `size` bytes of the peer's object `key`, read
 /// [`COPY_CHUNK_BYTES`] at a time as the put takes them. A read that fails,
 /// comes back short, or comes from another object than the reads before it
-/// fails the body, so the put stores nothing.
-fn streamed(peer: Rc<dyn RemoteObjects>, key: String, size: u64) -> PutBody {
+/// fails the body, so the put stores nothing, and so does a body whose
+/// `peer` dropped.
+fn streamed(peer: Weak<dyn RemoteObjects>, key: String, size: u64) -> PutBody {
     let chunks = stream::unfold((0_u64, None::<String>), move |(position, etag)| {
-        let peer = Rc::clone(&peer);
+        let peer = peer.upgrade();
         let key = key.clone();
         async move {
             if position >= size {
                 return None;
             }
+            let Some(peer) = peer else {
+                return Some((Err(io::Error::other(halted().to_string())), (size, etag)));
+            };
             let end = size.min(position.saturating_add(COPY_CHUNK_BYTES));
             let read = match peer.get_range(&key, position..end).await {
                 Ok(range)

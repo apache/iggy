@@ -40,9 +40,9 @@ use futures::future::{self, LocalBoxFuture};
 use futures::task::{self, ArcWake};
 use iggy_object_store::{
     CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
-    MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
-    PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
-    TierScope, TierScopeToken,
+    MemoryStore, ObjectPrefix, ObjectRange, ObjectStore, ObjectStoreError, PartitionManifest,
+    PutBody, PutMode, PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
@@ -167,10 +167,15 @@ struct Bucket {
     copies_from: RefCell<Option<Rc<MemoryStore>>>,
     copy_error: Cell<Option<fn() -> ObjectStoreError>>,
     denied_copy: RefCell<Option<String>>,
+    /// The copy to this key reports the CRC32C of other bytes.
+    miscopied: RefCell<Option<String>>,
     copy_crc32c: Cell<Reported>,
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
+    /// The bodies of the puts that wait for their slot, which a queue keeps
+    /// when nobody waits for the put any more.
+    queued_bodies: RefCell<Vec<PutBody>>,
     unreadable: Cell<bool>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
@@ -254,7 +259,10 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            self.slot(key).await;
+            if self.queues(key) {
+                self.queued_bodies.borrow_mut().push(body);
+                return future::pending().await;
+            }
             admits()?;
             if self
                 .refuse
@@ -361,11 +369,9 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
-    /// The slot of the job that writes `key`.
-    async fn slot(&self, key: &str) {
-        if self.queued.borrow().as_deref() == Some(key) {
-            future::pending::<()>().await;
-        }
+    /// Whether the job that writes `key` waits for its slot for good.
+    fn queues(&self, key: &str) -> bool {
+        self.queued.borrow().as_deref() == Some(key)
     }
 
     async fn copy_inside(
@@ -375,7 +381,9 @@ impl Bucket {
         to: &str,
         admits: &PeerAdmits,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        self.slot(to).await;
+        if self.queues(to) {
+            return future::pending().await;
+        }
         let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
             4
         } else {
@@ -407,6 +415,11 @@ impl Bucket {
             &PutOptions::default(),
         )
         .await?;
+        if self.miscopied.borrow().as_deref() == Some(to) {
+            return Ok(CopiedObject {
+                crc32c: Some(!crc32c),
+            });
+        }
         Ok(CopiedObject {
             crc32c: match self.copy_crc32c.get() {
                 Reported::Actual => Some(crc32c),

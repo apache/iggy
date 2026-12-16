@@ -149,6 +149,100 @@ fn given_jobs_that_queue_when_a_version_fails_should_end_the_pass_without_them()
     }
 }
 
+/// Read slots of the peer, one per object that streams, counted while held.
+struct CountedSlots {
+    peer: Rc<MemoryStore>,
+    held: Rc<Cell<usize>>,
+}
+
+struct CountedReads {
+    peer: Rc<MemoryStore>,
+    held: Rc<Cell<usize>>,
+}
+
+impl Drop for CountedReads {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - 1);
+    }
+}
+
+impl RemoteObjects for CountedReads {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: std::ops::Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        RemoteObjects::get_range(&*self.peer, key, range)
+    }
+}
+
+impl PeerReads for CountedSlots {
+    fn size<'a>(
+        &'a self,
+        key: &'a str,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>> {
+        size_of(&*self.peer, key)
+    }
+
+    fn hold<'a>(
+        &'a self,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Rc<dyn RemoteObjects>, ObjectStoreError>> {
+        self.held.set(self.held.get() + 1);
+        let reads = CountedReads {
+            peer: Rc::clone(&self.peer),
+            held: Rc::clone(&self.held),
+        };
+        future::ready(Ok(Rc::new(reads) as Rc<dyn RemoteObjects>)).boxed_local()
+    }
+}
+
+#[test]
+fn given_a_put_that_queues_when_its_pass_halts_should_give_back_the_read_slot_of_the_peer() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    *own.queued.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+    let held = Rc::new(Cell::new(0));
+    let slots = Rc::new(CountedSlots {
+        peer,
+        held: Rc::clone(&held),
+    });
+    let pass = Pass::of(manifest(None, &[(0, 9), (10, 19)])).copy_pass();
+    let scope = TierScope::new();
+    let token = scope.token();
+
+    let outcome = poll_to_end(pass.run(&own, Some(slots), &token).boxed_local())
+        .expect("the pass waited for a put that still queues");
+
+    assert!(outcome.error.is_some());
+    assert_eq!(own.queued_bodies.borrow().len(), 1);
+    assert_eq!(held.get(), 0, "the queued put keeps no read slot");
+}
+
+/// Another primary may have stored and listed the key since the version of
+/// this one was refused.
+#[test]
+fn given_a_copy_of_another_crc32c_that_ends_after_a_version_failed_should_delete_nothing() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let late = key(&copy_root(), 10, 19, SegmentObject::Log);
+    *own.slow_copy.borrow_mut() = Some(late.clone());
+    *own.miscopied.borrow_mut() = Some(late.clone());
+    *own.refuse.borrow_mut() = Some("manifest-00000000000000000002.bin");
+
+    let outcome = Pass {
+        server_side: server_side_with(&answered_probe(&peer), admitted()),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert!(own.copies.borrow().contains(&late), "the copy ended");
+    assert_eq!(*own.deletes.borrow(), Vec::<String>::new());
+    assert!(outcome.pending.iter().any(|pending| pending.key == late));
+}
+
 /// The only upload slot frees after the pass halted.
 #[compio::test]
 async fn given_a_put_that_queued_when_its_gate_closes_before_it_starts_should_store_nothing() {
