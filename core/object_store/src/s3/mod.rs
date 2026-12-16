@@ -767,12 +767,14 @@ impl ObjectStore for S3Store {
         let answer = response.bytes().await.map_err(transport)?;
         match xml::parse_complete(&answer) {
             Ok(xml::Completion::Created) => Ok(()),
-            Ok(xml::Completion::Failed(error)) => Err(refused_completion(
-                StatusCode::OK,
-                &error,
-                key,
-            )
-            .unwrap_or_else(|| embedded_failure(&error, &Subject::Object(key), &self.bucket))),
+            Ok(xml::Completion::Failed(error)) => {
+                Err(
+                    refused_completion(StatusCode::OK, &error, key).unwrap_or_else(|| {
+                        let status = embedded_status(&error.code);
+                        classify(status, &error, &Subject::Object(key), &self.bucket)
+                    }),
+                )
+            }
             Err(unread) => Err(ObjectStoreError::Unavailable(format!(
                 "a 200 answer to the completion of {key:?} holds neither its result nor an \
                  error: {unread}"
@@ -1010,24 +1012,27 @@ fn refused_completion(
     })
 }
 
-/// The error that the body of a 200 answer to `CompleteMultipartUpload`
-/// holds. The status was sent before the failure, so the code alone decides,
-/// as a server-side failure where it names nothing else.
-fn embedded_failure(
-    error: &xml::ErrorBody,
-    subject: &Subject<'_>,
-    bucket: &str,
-) -> ObjectStoreError {
-    let status = match error.code.as_str() {
+/// The status that the code of an error in the body of a 200 answer stands
+/// for. The store sent its own status before the failure, so the code alone
+/// decides, as a server-side failure where it names nothing else.
+fn embedded_status(code: &str) -> StatusCode {
+    match code {
+        "AccessDenied" => StatusCode::FORBIDDEN,
+        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
         "PreconditionFailed" => StatusCode::PRECONDITION_FAILED,
         "NoSuchUpload" | "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
         "ConditionalRequestConflict" | "OperationAborted" => StatusCode::CONFLICT,
-        "BadDigest" | "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall" | "InvalidRequest" => {
-            StatusCode::BAD_REQUEST
-        }
+        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
+        "BadDigest"
+        | "XAmzContentChecksumMismatch"
+        | "InvalidPart"
+        | "InvalidPartOrder"
+        | "EntityTooSmall"
+        | "EntityTooLarge"
+        | "InvalidArgument"
+        | "InvalidRequest" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    classify(status, error, subject, bucket)
+    }
 }
 
 /// The CRC32C of the S3 headers and bodies: the big-endian value in base64.
@@ -1768,7 +1773,19 @@ mod tests {
 
     #[test]
     fn given_answers_to_a_completion_when_classifying_should_map_each_and_read_errors_in_a_200() {
-        let cases: [(Answers, Expected); 10] = [
+        let cases: [(Answers, Expected); 13] = [
+            (
+                |_| error_answer(200, "AccessDenied"),
+                |error| matches!(error, ObjectStoreError::Auth(_)),
+            ),
+            (
+                |_| error_answer(200, "InvalidArgument"),
+                |error| matches!(error, ObjectStoreError::InvalidRequest(_)),
+            ),
+            (
+                |_| error_answer(200, "XAmzContentChecksumMismatch"),
+                |error| matches!(error, ObjectStoreError::ChecksumMismatch { .. }),
+            ),
             (
                 |_| error_answer(501, ""),
                 |error| matches!(error, ObjectStoreError::Unsupported(_)),

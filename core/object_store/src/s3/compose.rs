@@ -20,9 +20,9 @@
 
 use http::Method;
 
-use super::copy::{COPY_SOURCE_HEADER, MAX_COPY_LEN, decode_crc32c, embedded_status};
+use super::copy::{COPY_SOURCE_HEADER, MAX_COPY_LEN, decode_crc32c};
 use super::sigv4::{self, EMPTY_PAYLOAD_SHA256};
-use super::{MAX_PARTS, MIN_PART_LEN, S3Request, S3Store, read_failure, xml};
+use super::{MAX_PARTS, MIN_PART_LEN, S3Request, S3Store, embedded_status, read_failure, xml};
 use crate::copy::ComposeSource;
 use crate::error::ObjectStoreError;
 use crate::http::transport;

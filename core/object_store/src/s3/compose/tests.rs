@@ -316,10 +316,21 @@ fn given_a_completion_that_the_store_does_not_implement_when_composing_should_be
 
 #[test]
 fn given_a_part_copy_that_fails_inside_a_200_when_composing_should_take_the_embedded_error() {
-    let (error, _) = refused_copy(|request| match request.method.as_str() {
+    let (throttled, _) = refused_copy(|request| match request.method.as_str() {
         "PUT" => error_answer(200, "SlowDown"),
         _ => composes(request),
     });
+    let (refused, _) = refused_copy(|request| match request.method.as_str() {
+        "PUT" => error_answer(200, "EntityTooLarge"),
+        _ => composes(request),
+    });
 
-    assert!(matches!(error, ObjectStoreError::Throttled(_)), "{error:?}");
+    assert!(
+        matches!(throttled, ObjectStoreError::Throttled(_)),
+        "{throttled:?}"
+    );
+    assert!(
+        matches!(refused, ObjectStoreError::InvalidRequest(_)),
+        "{refused:?}"
+    );
 }
