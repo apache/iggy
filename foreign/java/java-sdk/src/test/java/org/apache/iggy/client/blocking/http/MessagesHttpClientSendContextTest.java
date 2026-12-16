@@ -40,6 +40,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetAddress;
@@ -230,6 +231,59 @@ class MessagesHttpClientSendContextTest {
                     .hasMessageContaining("HTTP " + status + " with error " + code.toUpperCase(Locale.ROOT))
                     .hasMessageContaining(id.startsWith("\"") ? "no numeric id" : "id " + id);
             assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** A request timeout of zero disables the timeout, so it leaves the default budget for the resend. */
+    @Test
+    void shouldResendUnderTheContextReadAgainWhenTheRequestTimeoutIsZero() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ZERO, null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.recreatePartitions();
+
+            send(client, Partitioning.partitionId(3L));
+
+            assertThat(server.requests)
+                    .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, GET_TOPIC, POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldKeepOneDeadlineWhenAHistoryRefusalIsFollowedByRefusalsBelowTheFreeSpaceReserve() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(4), null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.answerNextRequestAfter(3000, 400, FakeServer.error(HISTORY_UNAVAILABLE, "history_unavailable"));
+            server.answerNextRequestAfter(0, 200, server.topicDetails());
+            for (int refusal = 0; refusal < 10; refusal++) {
+                server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            }
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(FREE_SPACE_RESERVE_REACHED));
+            // 1 s of the 4 s remains, which fits the pauses of 50 + 100 + 200 + 400 ms. A fresh budget fits eight
+            // POSTs.
+            List<String> resends = server.requests.subList(4, server.requests.size());
+            assertThat(resends).hasSizeBetween(1, 5).containsOnly(POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldNotResendWhenTheContextReadAgainOutlivesTheDeadline() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(3), null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.answerNextRequestAfter(1600, 400, FakeServer.error(HISTORY_UNAVAILABLE, "history_unavailable"));
+            server.answerNextRequestAfter(1600, 200, server.topicDetails());
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(HISTORY_UNAVAILABLE));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, GET_TOPIC);
         }
     }
 
@@ -645,6 +699,18 @@ class MessagesHttpClientSendContextTest {
         /** Answers the next request with {@code status} and the error {@code id} in place of the server. */
         void refuseNextRequest(int status, int id, String code) {
             scriptedAnswers.add(exchange -> reply(exchange, status, error(id, code)));
+        }
+
+        /** Answers the next request in place of the server, after {@code delayMillis}. */
+        void answerNextRequestAfter(long delayMillis, int status, String body) {
+            scriptedAnswers.add(exchange -> {
+                try {
+                    Thread.sleep(delayMillis);
+                } catch (InterruptedException interrupted) {
+                    throw new InterruptedIOException();
+                }
+                reply(exchange, status, body);
+            });
         }
 
         private void receive(HttpExchange exchange) throws IOException {
