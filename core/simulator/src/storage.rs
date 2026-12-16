@@ -252,7 +252,7 @@ impl SimStorage {
 
     /// Fail every pending writeback the way ext4 and XFS report a failing
     /// device: a dirty page keeps its new content in the cache and is marked
-    /// clean. Reads still return it, so a restarted process finds bytes that
+    /// clean. Buffered reads still return it, so a restarted process finds bytes that
     /// are not on stable storage, and a sync writes it only after a new write
     /// to the page. The handles that were open see the error once, as with
     /// [`Self::fail_writeback`].
@@ -612,10 +612,27 @@ impl DurableFile for SimFile {
             } else {
                 offset..end
             };
-            buffered
+            let mut bytes = buffered
                 .get(range)
                 .map(Owned::copy_from_slice)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            if self.direct
+                && let Some(pages) = state.unwritten.get(&self.inode)
+                && let Inode::File { stable, .. } = &state.inodes[self.inode]
+            {
+                for page in pages.range(offset / CACHE_PAGE_SIZE..end.div_ceil(CACHE_PAGE_SIZE)) {
+                    let start = (page * CACHE_PAGE_SIZE).max(offset);
+                    let stop = ((page + 1) * CACHE_PAGE_SIZE).min(end).min(buffered.len());
+                    if start < stop {
+                        let target = &mut bytes.as_mut_slice()[start - offset..stop - offset];
+                        target.fill(0);
+                        if let Some(source) = stable.get(start..stop.min(stable.len())) {
+                            target[..source.len()].copy_from_slice(source);
+                        }
+                    }
+                }
+            }
+            Ok(bytes)
         })
     }
 

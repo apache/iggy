@@ -276,6 +276,7 @@ async fn given_a_padded_tail_when_reanchoring_should_seal_the_previous_segment()
 #[compio::test]
 async fn given_an_unaligned_direct_tail_when_reopening_should_rebuild_the_prefix_after_a_cut() {
     const BODY: usize = PARTITION_WAL_BLOCK_SIZE - 33;
+    const SEGMENT_BYTES: u64 = (4 * BODY) as u64;
     let partition = tempdir().unwrap();
     if !direct_test_supported(partition.path()).await {
         return;
@@ -286,19 +287,33 @@ async fn given_an_unaligned_direct_tail_when_reopening_should_rebuild_the_prefix
         .await
         .unwrap();
     journal
-        .enable_segment_storage(SegmentPosition::default(), (4 * BODY) as u64, None)
+        .enable_segment_storage(SegmentPosition::default(), SEGMENT_BYTES, None)
         .await
         .unwrap();
     let first = segment_prepare(1, 0, 0, BODY);
     let second = segment_prepare(2, first.header().checksum, 1, BODY);
     journal.append_buffered(first.into_frozen()).await.unwrap();
     drop(journal);
-    let mut reopened = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
-        .await
-        .unwrap();
+    let mut reopened = PartitionPrepareJournal::open_with_options(
+        &directory,
+        42,
+        7,
+        storage,
+        WalOpenOptions {
+            preallocate_segments: true,
+            ..WalOpenOptions::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.head(), 1);
     let segment = partition.path().join("00000000000000000000.log");
-    assert_eq!(std::fs::metadata(&segment).unwrap().len(), BODY as u64);
+    let metadata = std::fs::metadata(&segment).unwrap();
+    assert_eq!(metadata.len(), BODY as u64);
+    #[cfg(target_os = "linux")]
+    if supports_preallocation(partition.path(), SEGMENT_BYTES).unwrap() {
+        assert!(metadata.blocks() * segment_durability::FILE_BLOCK_BYTES >= SEGMENT_BYTES);
+    }
     reopened.append(second.into_frozen()).await.unwrap();
     drop(reopened);
     let recovered = PartitionPrepareJournal::open(&directory, 42, 7)

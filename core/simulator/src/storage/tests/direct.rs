@@ -122,6 +122,72 @@ fn given_mixed_append_sizes_and_faults_when_reopening_should_match_the_acknowled
 }
 
 #[test]
+fn given_contiguous_small_bodies_when_recovering_should_read_and_rewrite_each_block_once() {
+    const SIZE: usize = 512;
+    const COUNT: usize = PARTITION_WAL_BLOCK_SIZE / SIZE;
+    block_on(async {
+        let (storage, mut journal) = direct_journal().await;
+        journal
+            .enable_segment_storage(
+                SegmentPosition::default(),
+                2 * PARTITION_WAL_BLOCK_SIZE as u64,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut parent = 0;
+        for op in 1..=COUNT as u64 {
+            let prepare = sized_owned_prepare(op, parent, op - 1, 0, SIZE);
+            parent = prepare.header().checksum;
+            journal
+                .append_buffered(prepare.into_frozen())
+                .await
+                .unwrap();
+        }
+        drop(journal);
+        storage.crash(Crash::Process);
+        let written = || {
+            let state = storage.state.borrow();
+            state.written_bytes[&state.lookup(Path::new(SEGMENT)).unwrap()]
+        };
+        let before = written();
+        let journal = reopen(&storage).await.unwrap();
+        assert_eq!(written() - before, PARTITION_WAL_BLOCK_SIZE);
+        storage.clear_trace();
+        let prepares = journal.prepares().await.unwrap();
+        assert_eq!(prepares.len(), COUNT);
+        assert_eq!(prepares.last().unwrap().header().checksum, parent);
+        let operations = |kind| storage.trace().into_iter().filter(|op| *op == kind).count();
+        assert_eq!(operations(StorageOperation::Open), 1);
+        assert_eq!(operations(StorageOperation::Read), COUNT + 1);
+    });
+}
+
+#[test]
+fn given_a_cached_checkpoint_when_restarting_before_power_loss_should_retain_the_verified_wal() {
+    block_on(async {
+        let (storage, mut journal) = baseline().await;
+        storage.clear_trace();
+        journal.checkpoint(2).await.unwrap();
+        let barrier = storage
+            .trace()
+            .iter()
+            .rposition(|op| *op == StorageOperation::FileSync)
+            .unwrap();
+        let (storage, mut journal) = baseline().await;
+        storage.clear_trace();
+        storage.fail_at(barrier, FaultMode::Before);
+        assert!(journal.checkpoint(2).await.is_err());
+        drop(journal);
+        storage.fail_writeback_keeping_cache();
+        storage.crash(Crash::Process);
+        drop(reopen(&storage).await.unwrap());
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(reopen(&storage).await.unwrap().head(), 3);
+    });
+}
+
+#[test]
 fn given_failed_cached_writeback_when_switching_to_direct_should_durably_rewrite_the_kept_tail() {
     block_on(async {
         let mut storage = storage_for_partition().await;
@@ -139,6 +205,12 @@ fn given_failed_cached_writeback_when_switching_to_direct_should_durably_rewrite
         storage.fail_writeback_keeping_cache();
         storage.crash(Crash::Process);
         storage.disk_io = DiskIo::Direct;
+        let body = &first.as_slice()[size_of::<PrepareHeader>()..];
+        let device = storage
+            .open_data(Path::new(SEGMENT), OpenMode::Read)
+            .await
+            .unwrap();
+        assert_ne!(device.read(0, body.len()).await.unwrap(), body);
         let injected = WalStorage::Injected(Rc::new(storage.clone()));
         let (writer, recovered) =
             PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, injected)
@@ -146,6 +218,7 @@ fn given_failed_cached_writeback_when_switching_to_direct_should_durably_rewrite
                 .unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].as_slice(), first.as_slice());
+        assert_eq!(device.read(0, body.len()).await.unwrap(), body);
         assert!(
             storage
                 .state

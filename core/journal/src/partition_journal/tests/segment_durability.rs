@@ -18,7 +18,7 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
-const FILE_BLOCK_BYTES: u64 = 512;
+pub(super) const FILE_BLOCK_BYTES: u64 = 512;
 
 /// Read as missing, a frontier that fails to open would make the open
 /// treat the WAL as new.
