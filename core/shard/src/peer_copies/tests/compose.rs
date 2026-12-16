@@ -297,8 +297,9 @@ fn given_a_join_that_fails_for_now_when_passing_should_fail_the_segment_keep_its
     assert_eq!(failed.failed, [(0, 19)]);
     assert_eq!(failed.compose_fallbacks, []);
     assert_eq!(
-        failed.copied_bytes, 0,
-        "nothing crossed between the regions"
+        failed.copied_bytes,
+        MERGED_INDEX.len() as u64,
+        "the .log does not cross between the regions"
     );
     assert_eq!(
         own.manifest(),
@@ -356,12 +357,19 @@ impl PeerReads for AskedSizes {
 }
 
 /// The merged segment is still joining when the version of another copy
-/// fails, and no request for its `.index` may follow.
+/// fails, and a join that the store then refuses may send nothing more.
 #[test]
 fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_start_no_other_object()
 {
+    for joins in [true, false] {
+        halt_while_joining(joins);
+    }
+}
+
+fn halt_while_joining(joins: bool) {
     let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19), (30, 39)], &[(0, 9), (10, 19)]);
-    let own = joining_bucket();
+    let own = Bucket::default();
+    own.joins.set(joins);
     let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
     let (version, _) = own.current().unwrap();
     *own.slow_copy.borrow_mut() = Some(key(&copy_root(), 0, 19, SegmentObject::Log));
@@ -386,10 +394,12 @@ fn given_a_version_that_fails_while_a_join_is_in_flight_when_passing_should_star
     assert_eq!(own.composes.borrow().len(), 1, "the join was in flight");
     assert_eq!(
         *sizes.asked.borrow(),
-        [key(&peer_root(), 30, 39, SegmentObject::Index)],
-        "nothing is asked of the merged segment after the failure"
+        [(0, 19), (30, 39)].map(|(start, end)| key(&peer_root(), start, end, SegmentObject::Index)),
+        "each is asked once, before the failure"
     );
-    assert_eq!(own.holds(0, 19, SegmentObject::Index), None);
+    let log = key(&copy_root(), 0, 19, SegmentObject::Log);
+    assert!(!own.puts.borrow().contains(&log));
+    assert_eq!(outcome.compose_fallbacks, []);
     assert_eq!(outcome.failed, [], "the stop cut the copy short");
     let pending = queued(&outcome);
     for object in SegmentObject::ALL {
@@ -558,4 +568,35 @@ fn given_a_merged_segment_that_the_peer_cannot_give_when_the_store_does_not_join
             );
         }
     }
+}
+
+#[test]
+fn given_an_index_that_the_peer_cannot_give_when_passing_again_should_join_no_log() {
+    let (peer, merged) = peer_with_merge(&[(0, 9), (10, 19)], &[(0, 9), (10, 19)]);
+    let own = joining_bucket();
+    let first = copied(&own, &peer, &[(0, 9), (10, 19)]);
+    let wanted = listing(vec![merged]);
+    let index = key(&peer_root(), 0, 19, SegmentObject::Index);
+    let deleted = block_on(ObjectStore::delete(&*peer, std::slice::from_ref(&index))).unwrap();
+    assert!(deleted.is_complete());
+
+    let failed = Pass::after(&first, wanted.clone(), 10 * HOUR + 1).run(&own, Some(&peer));
+    let again = Pass::after(&failed, wanted.clone(), 10 * HOUR + 2).run(&own, Some(&peer));
+
+    for outcome in [&failed, &again] {
+        assert_eq!(outcome.failed, [(0, 19)]);
+        assert_eq!(outcome.composed_segments, 0);
+    }
+    assert!(own.composes.borrow().is_empty());
+
+    block_on(peer.put(
+        &index,
+        PutBody::from_bytes(MERGED_INDEX),
+        &PutOptions::default(),
+    ))
+    .unwrap();
+    let copied = Pass::after(&again, wanted.clone(), 10 * HOUR + 3).run(&own, Some(&peer));
+
+    assert_eq!(copied.composed_segments, 1);
+    assert_eq!(own.manifest(), Some(wanted));
 }

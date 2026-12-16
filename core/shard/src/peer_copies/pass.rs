@@ -67,8 +67,8 @@
 //!
 //! A merge of the peer writes the `.log` files of its sources back to back,
 //! so the `.log` of a merged segment whose sources the copy lists is joined
-//! from their copies inside this cluster's store, and only its `.index`
-//! crosses between the regions. The sources are found by their offsets, and
+//! from their copies inside this cluster's store, after its `.index`, which
+//! alone crosses between the regions. The sources are found by their offsets, and
 //! their sizes and CRC32Cs must add up to the merged segment's, which the
 //! store checks again. Where the store cannot join them, the merged segment
 //! is copied from the peer, see [`ComposeFallback`].
@@ -1343,22 +1343,26 @@ impl CopyPass {
         let mut copied = CopiedSegment::default();
         let segment = &attempt.segment;
         let result = match &attempt.merged_from {
-            MergedFrom::Nothing => self.copy_segment(reach, segment, true, &mut copied).await,
+            MergedFrom::Nothing => {
+                self.copy_segment(reach, segment, FromPeer::Both, &mut copied)
+                    .await
+            }
             MergedFrom::Sources(sources) => {
                 self.copy_merged(reach, segment, sources, &mut copied).await
             }
             MergedFrom::Not(fallback) => {
-                self.copy_unjoined(reach, segment, *fallback, &mut copied)
+                self.copy_unjoined(reach, segment, FromPeer::Both, *fallback, &mut copied)
                     .await
             }
         };
         (copied, result)
     }
 
-    /// Join the `.log` of `segment`, a merged one, from the copies of
-    /// `sources` inside this cluster's store, and copy its `.index` from the
-    /// peer. A join that fails for a reason that no retry changes copies the
-    /// `.log` from the peer too. Nothing starts once the pass halts.
+    /// Copy the `.index` of `segment`, a merged one, from the peer, and join
+    /// its `.log` from the copies of `sources` inside this cluster's store.
+    /// A join that fails for a reason that no retry changes copies the
+    /// `.log` from the peer too. The `.index` comes first, so while the peer
+    /// cannot give it, no pass joins the same `.log` again.
     async fn copy_merged(
         &self,
         reach: Reach<'_>,
@@ -1369,6 +1373,8 @@ impl CopyPass {
         let Reach {
             own, halt, token, ..
         } = reach;
+        self.copy_segment(reach, segment, FromPeer::Index, copied)
+            .await?;
         if halt.is_set() {
             return Err(halted().to_string());
         }
@@ -1381,8 +1387,6 @@ impl CopyPass {
             })
             .collect();
         let to = self.copy_key(&self.wanted, segment, SegmentObject::Log);
-        // A compose that fails may have stored its object.
-        copied.sent = true;
         let gate = halt.gate(None);
         let compose = own.compose(
             &joined,
@@ -1395,22 +1399,26 @@ impl CopyPass {
         if let Err(error) = halt.or_start(&gate, compose).await {
             let fallback = ComposeFallback::of(&error)
                 .ok_or_else(|| format!("joining {to} from the copy failed: {error}"))?;
-            return self.copy_unjoined(reach, segment, fallback, copied).await;
+            return self
+                .copy_unjoined(reach, segment, FromPeer::Log, fallback, copied)
+                .await;
         }
         copied.composed = Some(segment.size);
-        self.copy_segment(reach, segment, false, copied).await
+        Ok(())
     }
 
-    /// Copy `segment`, a merged one that the store did not join because of
-    /// `fallback`, from the peer, and count that once its `.log` is stored.
+    /// Copy `objects`, the `.log` among them, of `segment`, a merged one
+    /// that the store did not join because of `fallback`, from the peer, and
+    /// count that once the `.log` is stored.
     async fn copy_unjoined(
         &self,
         reach: Reach<'_>,
         segment: &ManifestSegment,
+        objects: FromPeer,
         fallback: ComposeFallback,
         copied: &mut CopiedSegment,
     ) -> Result<(), String> {
-        self.copy_segment(reach, segment, true, copied).await?;
+        self.copy_segment(reach, segment, objects, copied).await?;
         copied.compose_fallback = Some(fallback);
         Ok(())
     }
@@ -1422,34 +1430,39 @@ impl CopyPass {
         }
     }
 
-    /// Copy the `.index` and then, with `with_log`, the `.log` of
-    /// `segment`, counting what it did in `copied`, until the pass halts.
+    /// Copy `objects` of `segment` from the peer, counting what it did in
+    /// `copied`, until the pass halts.
     async fn copy_segment(
         &self,
         reach: Reach<'_>,
         segment: &ManifestSegment,
-        with_log: bool,
+        objects: FromPeer,
         copied: &mut CopiedSegment,
     ) -> Result<(), String> {
         let Reach {
             peer, halt, token, ..
         } = reach;
-        let index_key = self.peer_key(segment, SegmentObject::Index);
-        // Inside the wait, so a halted pass sends no request.
-        let asked = async { peer.size(&index_key, token).await };
-        let index_size = halt
-            .or_wait(asked)
-            .await
-            .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
-        let log = (SegmentObject::Log, segment.size, Some(segment.crc32c));
-        let objects = [
-            Some((SegmentObject::Index, index_size, None)),
-            with_log.then_some(log),
-        ];
+        let index = if objects == FromPeer::Log {
+            None
+        } else {
+            let index_key = self.peer_key(segment, SegmentObject::Index);
+            // Inside the wait, so a halted pass sends no request.
+            let asked = async { peer.size(&index_key, token).await };
+            let index_size = halt
+                .or_wait(asked)
+                .await
+                .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?;
+            Some((SegmentObject::Index, index_size, None))
+        };
+        let log = (objects != FromPeer::Index).then_some((
+            SegmentObject::Log,
+            segment.size,
+            Some(segment.crc32c),
+        ));
         // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
         // shows that the store copies as a pass needs it to.
         let mut claim = None;
-        for (segment_object, size, crc32c) in objects.into_iter().flatten() {
+        for (segment_object, size, crc32c) in index.into_iter().chain(log) {
             if halt.is_set() {
                 return Err(halted().to_string());
             }
@@ -1917,6 +1930,15 @@ struct CopiedSegment {
     /// The bytes of its `.log`, which the store joined from the copy.
     composed: Option<u64>,
     compose_fallback: Option<ComposeFallback>,
+}
+
+/// The objects of one segment that a pass copies from the peer, the
+/// `.index` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FromPeer {
+    Both,
+    Index,
+    Log,
 }
 
 /// The stores that the copies of one pass write and read, and what stops
