@@ -29,7 +29,7 @@ use crate::session_owner::{
 };
 use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
     DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
@@ -838,8 +838,7 @@ impl OperationDriver {
     /// Returns once a replica other than the primary of `route` answers a
     /// newer position of the history of `key`, which the route cache then
     /// holds. Asks every [`ROUTE_PROGRESS_INTERVAL`] and never returns while
-    /// the route holds. A round that no replica answers starts the next round
-    /// one replica later, so a silent replica cannot use up every round.
+    /// the route holds.
     async fn watch_route(
         &self,
         key: &PartitionKey,
@@ -847,80 +846,71 @@ impl OperationDriver {
         lineage: u64,
         deadline: Instant,
     ) {
-        let mut unanswered = 0;
         loop {
             sleep(ROUTE_PROGRESS_INTERVAL).await;
             // Boxed, so the future of every write does not carry a lookup
             // that only a late reply starts.
-            match Box::pin(self.probe_route(key, route, lineage, deadline, unanswered)).await {
-                RouteProbe::Moved => return,
-                RouteProbe::Held => {}
-                RouteProbe::Unanswered => unanswered += 1,
+            if Box::pin(self.route_moved(key, route, lineage, deadline)).await {
+                return;
             }
         }
     }
 
-    /// Asks the replicas other than the primary of `route` for the route of
-    /// `key`, the metadata primary first and then in id order, with the first
-    /// `skipped` of them moved to the end, until one answers. All of them
-    /// share one [`ROUTE_PROGRESS_INTERVAL`].
-    async fn probe_route(
+    /// Asks every replica other than the primary of `route` at once for the
+    /// route of `key`, for at most [`ROUTE_PROGRESS_INTERVAL`], until one names
+    /// a newer position that the route cache takes. A silent replica, and one
+    /// that did not learn of the move yet, hides the answer of no other one.
+    async fn route_moved(
         &self,
         key: &PartitionKey,
         route: PartitionEpochRouteResponse,
         lineage: u64,
         deadline: Instant,
-        skipped: usize,
-    ) -> RouteProbe {
+    ) -> bool {
         let Ok(body) = GetPartitionRouteRequest::try_from(key).map(|request| request.to_bytes())
         else {
-            return RouteProbe::Held;
+            return false;
         };
         let fence = self.session.fence();
-        let mut replicas = self.links.ready_replicas();
-        replicas.retain(|replica| *replica != route.primary_replica);
-        if let Some(first) = self.links.metadata_primary() {
-            let start = replicas.partition_point(|id| *id < first);
-            replicas.rotate_left(start);
-        }
-        if !replicas.is_empty() {
-            let skipped = skipped % replicas.len();
-            replicas.rotate_left(skipped);
-        }
         let answer_by = deadline.min(Instant::now() + ROUTE_PROGRESS_INTERVAL);
-        for replica in replicas {
-            let Ok(link) = self.links.link(Target::Replica(replica)) else {
-                continue;
-            };
-            let answer = self
-                .read(
-                    &link,
-                    GET_PARTITION_EPOCH_ROUTE_CODE,
-                    body.clone(),
-                    lineage,
-                    answer_by,
-                )
-                .await
-                .and_then(|answer| {
-                    PartitionEpochRouteResponse::decode_from(&answer)
-                        .map_err(|_| IggyError::InvalidFormat)
-                });
-            let Ok(answer) = answer else {
+        let mut answers: FuturesUnordered<_> = self
+            .links
+            .ready_replicas()
+            .into_iter()
+            .filter(|replica| *replica != route.primary_replica)
+            .filter_map(|replica| self.links.link(Target::Replica(replica)).ok())
+            .map(|link| {
+                let body = body.clone();
+                async move {
+                    self.read(
+                        &link,
+                        GET_PARTITION_EPOCH_ROUTE_CODE,
+                        body,
+                        lineage,
+                        answer_by,
+                    )
+                    .await
+                }
+            })
+            .collect();
+        while let Some(answer) = answers.next().await {
+            let Some(answer) = answer
+                .ok()
+                .and_then(|reply| PartitionEpochRouteResponse::decode_from(&reply).ok())
+            else {
                 continue;
             };
             if answer.incarnation != route.incarnation || position(&answer) <= position(&route) {
-                return RouteProbe::Held;
+                continue;
             }
             let mut routes = self.routes();
-            let taken = self.session.fence() == fence
-                && routes.merge_lookup(key, answer, fence, None).is_some();
-            return if taken {
-                RouteProbe::Moved
-            } else {
-                RouteProbe::Held
-            };
+            if self.session.fence() == fence
+                && routes.merge_lookup(key, answer, fence, None).is_some()
+            {
+                return true;
+            }
         }
-        RouteProbe::Unanswered
+        false
     }
 
     /// The result of the reply to an attempt that started in `lineage`. `Break` ends the
@@ -1959,17 +1949,6 @@ enum Next {
     AwaitLink(watch::Receiver<()>),
     Fail(IggyError),
     Committed(IggyError),
-}
-
-/// What one round of route lookups of [`OperationDriver::watch_route`] found.
-enum RouteProbe {
-    /// A replica named a newer position of the history, which the route
-    /// cache took.
-    Moved,
-    /// A replica answered, and the route holds.
-    Held,
-    /// No replica answered.
-    Unanswered,
 }
 
 /// How an attempt failed before a definitive outcome.
