@@ -870,10 +870,10 @@ fn lengthen(upload: &mut SegmentUpload) {
     let log = batches.repeat((3 << 20) / batches.len() + 1);
     let mut hasher = crate::segment_chain::SegmentHasher::default();
     hasher.update(&log);
-    let hashes = hasher.finalize();
+    let sums = hasher.finalize();
     upload.record.size = log.len() as u64;
-    upload.record.hash = hashes.blake3;
-    upload.record.crc32c = hashes.crc32c;
+    upload.record.hash = sums.blake3;
+    upload.record.crc32c = sums.crc32c;
     std::fs::write(&upload.log_path, log).unwrap();
 }
 
