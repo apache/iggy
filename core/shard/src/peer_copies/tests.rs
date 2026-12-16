@@ -50,7 +50,9 @@ use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlo
 
 use super::pass::ProbeAnswer;
 use super::*;
-use crate::tier_service::{ClassLimits, PEER_COPY_CONTROLS, TierService, TierServiceConfig};
+use crate::tier_service::{
+    ClassLimits, ClassLoad, PEER_COPY_CONTROLS, TierService, TierServiceConfig,
+};
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 7,
@@ -465,6 +467,22 @@ async fn yield_once() {
     .await;
 }
 
+/// Poll `run`, which must not end meanwhile, until `reached` holds.
+async fn poll_until(
+    run: &mut LocalBoxFuture<'_, CopyPassOutcome>,
+    mut reached: impl FnMut() -> bool,
+) {
+    let polls = async {
+        while !reached() {
+            assert!(run.as_mut().now_or_never().is_none(), "the pass ended");
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    compio::time::timeout(Duration::from_secs(10), polls)
+        .await
+        .expect("the pass got stuck");
+}
+
 /// A clock that only a test moves, whose timers end at the first poll after
 /// it passed them.
 struct TestClock {
@@ -643,7 +661,7 @@ impl Pass {
 
     fn run(self, own: &Bucket, peer: Option<&Rc<MemoryStore>>) -> CopyPassOutcome {
         let peer = peer.map(|peer| unheld(Rc::clone(peer)));
-        block_on(self.copy_pass().run(own, peer, &TierScope::new().token()))
+        block_on(self.copy_pass().run(own, peer, &PassScopes::default()))
     }
 
     fn copy_pass(self) -> CopyPass {
@@ -1182,7 +1200,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
     let scope = TierScope::new();
     let token = scope.token();
 
-    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &token));
+    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &PassScopes::default()));
 
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.copied_segments, 1, "one segment a pass");
@@ -1281,10 +1299,9 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_removal_check
         ..Pass::of(wanted)
     }
     .copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &token))
+    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &scopes))
         .await
         .expect("the removal check waited for the copy of another partition");
 
@@ -1318,10 +1335,9 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_p
     let slot = HeldCopySlot::over(store);
     let own = ExecutorPeerCopyStore::new(slot.service.clone(), own_root());
     let pass = Pass::of(wanted.clone()).copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &token))
+    let outcome = compio::time::timeout(Duration::from_secs(10), pass.run(&own, None, &scopes))
         .await
         .expect("the reads of the copy waited for the copy of another partition");
 
@@ -1391,8 +1407,8 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
  {
     let copies = PeerCopies::default();
     copies.set_writes(true);
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = Rc::<PassScopes>::default();
+    let token = scopes.token();
     let mut copy = CopiedPartition::of(&target());
     copy.held = Some(HeldCopy {
         version: 2,
@@ -1402,7 +1418,7 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
     copy.removal_checked_at = Some(10 * HOUR);
     copy.running = Some(RunningPass {
         id: 1,
-        _scope: scope,
+        scopes,
         progress: Rc::default(),
         first: false,
     });
@@ -1455,7 +1471,7 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
     copy.removal_checked_at = Some(now - interval);
     copy.running = Some(RunningPass {
         id: 1,
-        _scope: TierScope::new(),
+        scopes: Rc::default(),
         progress: Rc::clone(&progress),
         first: false,
     });
@@ -1468,9 +1484,8 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
     }
     .copy_pass();
     pass.progress = Rc::clone(&progress);
-    let scope = TierScope::new();
-    let token = scope.token();
-    let mut run = Box::pin(pass.run(&own, Some(unheld(Rc::clone(&peer))), &token));
+    let scopes = PassScopes::default();
+    let mut run = Box::pin(pass.run(&own, Some(unheld(Rc::clone(&peer))), &scopes));
 
     assert!(
         run.as_mut().now_or_never().is_none(),
@@ -1495,7 +1510,7 @@ struct WaitingPass {
     clock: Rc<TestClock>,
     progress: Rc<PassProgress>,
     run: LocalBoxFuture<'static, CopyPassOutcome>,
-    scope: TierScope,
+    scopes: Rc<PassScopes>,
 }
 
 impl WaitingPass {
@@ -1520,11 +1535,10 @@ impl WaitingPass {
         .copy_pass();
         pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
         pass.progress = Rc::clone(&progress);
-        let scope = TierScope::new();
-        let token = scope.token();
+        let scopes = Rc::<PassScopes>::default();
         let mut run = {
-            let own = Rc::clone(&own);
-            async move { pass.run(&*own, Some(unheld(peer)), &token).await }.boxed_local()
+            let (own, scopes) = (Rc::clone(&own), Rc::clone(&scopes));
+            async move { pass.run(&*own, Some(unheld(peer)), &scopes).await }.boxed_local()
         };
         assert!(
             run.as_mut().now_or_never().is_none(),
@@ -1535,7 +1549,7 @@ impl WaitingPass {
             clock,
             progress,
             run,
-            scope,
+            scopes,
         }
     }
 
@@ -1582,9 +1596,8 @@ fn given_a_copy_that_waits_when_its_siblings_end_should_tell_the_shard_each_vers
     }
     .copy_pass();
     pass.progress = Rc::clone(&progress);
-    let scope = TierScope::new();
-    let token = scope.token();
-    let mut run = pass.run(&own, Some(unheld(peer)), &token).boxed_local();
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
 
     assert!(run.as_mut().now_or_never().is_none());
     assert_eq!(*progress.stored(), Some(manifest(None, &[(0, 9)])));
@@ -1610,10 +1623,9 @@ fn given_a_copy_manifest_that_a_new_primary_reads_when_its_copies_wait_should_te
     let mut pass = Pass::of(manifest(None, &[(0, 9), (10, 19)])).copy_pass();
     let progress = Rc::clone(&pass.progress);
     pass.server_side = server_side_with(&answered_probe(&peer), admitted());
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let run = pass.run(&own, Some(unheld(peer)), &token);
+    let run = pass.run(&own, Some(unheld(peer)), &scopes);
 
     assert!(run.now_or_never().is_none(), "the copy waits");
     assert_eq!(*progress.stored(), Some(manifest(None, &[(0, 9)])));
@@ -1640,7 +1652,7 @@ fn given_a_first_pass_in_flight_when_its_copy_lacks_segments_should_leave_them_t
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
     copy.running = Some(RunningPass {
         id: 1,
-        _scope: TierScope::new(),
+        scopes: Rc::default(),
         progress: Rc::default(),
         first: true,
     });
@@ -1673,7 +1685,7 @@ fn given_a_merge_read_but_not_committed_when_the_copy_lacks_its_sources_should_l
         copy.installed = Some(manifest(None, &[]));
         copy.running = Some(RunningPass {
             id: 1,
-            _scope: TierScope::new(),
+            scopes: Rc::default(),
             progress: Rc::default(),
             first,
         });
@@ -2050,12 +2062,11 @@ fn given_objects_that_stream_through_the_node_when_copying_should_read_each_on_a
     });
     let own = Bucket::default();
     let wanted = manifest(None, &[(0, 9), (10, 19)]);
-    let scope = TierScope::new();
 
     let outcome = block_on(Pass::of(wanted.clone()).copy_pass().run(
         &own,
         Some(Rc::clone(&reads) as Rc<dyn PeerReads>),
-        &scope.token(),
+        &PassScopes::default(),
     ));
 
     assert_eq!(outcome.error, None);
@@ -2402,12 +2413,11 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         .copy_pass()
     };
     let peer_objects = || Some(unheld(Rc::clone(&peer)));
-    let scope = TierScope::new();
-    let token = scope.token();
+    let (first_scopes, second_scopes) = (PassScopes::default(), PassScopes::default());
 
     let (first, second) = block_on(future::join(
-        pass().run(&first_own, peer_objects(), &token),
-        pass().run(&second_own, peer_objects(), &token),
+        pass().run(&first_own, peer_objects(), &first_scopes),
+        pass().run(&second_own, peer_objects(), &second_scopes),
     ));
 
     assert_eq!(first.refused, Some(CopyFallback::NoChecksum));
@@ -2492,7 +2502,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         server_side: server_side_with(&Rc::default(), closed),
     };
 
-    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &TierScope::new().token()));
+    let outcome = block_on(pass.run(&own, Some(unheld(peer)), &PassScopes::default()));
 
     assert!(
         outcome

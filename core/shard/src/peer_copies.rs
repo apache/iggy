@@ -70,7 +70,7 @@ use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore,
     ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobClass,
-    TierJobRequest, TierScope, TierScopeToken,
+    TierJobRequest, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -82,8 +82,9 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PassProgress, PeerAdmits,
-    PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
+    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PassProgress, PassScopes,
+    PeerAdmits, PeerCopyStore, PeerReads, PendingDelete, SEGMENTS_PER_PASS, ServerSide,
+    ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -257,11 +258,17 @@ struct CopiedPartition {
 /// The pass in flight on a partition.
 struct RunningPass {
     id: u64,
-    /// Dropping it cancels the pass.
-    _scope: TierScope,
+    /// Cancelled as this drops.
+    scopes: Rc<PassScopes>,
     progress: Rc<PassProgress>,
     /// The partition read nothing from the copy when the pass started.
     first: bool,
+}
+
+impl Drop for RunningPass {
+    fn drop(&mut self) {
+        self.scopes.cancel();
+    }
 }
 
 impl PeerCopies {
@@ -419,7 +426,7 @@ struct StartedCopy {
     pass_id: u64,
     pass: CopyPass,
     objects: Option<Rc<dyn PeerReads>>,
-    token: TierScopeToken,
+    scopes: Rc<PassScopes>,
 }
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
@@ -902,7 +909,7 @@ where
         );
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
-        let scope = TierScope::new();
+        let scopes = Rc::<PassScopes>::default();
         let progress = Rc::new(self.pass_progress(namespace, copy.created_revision, pass_id));
         let started = StartedCopy {
             namespace,
@@ -929,12 +936,12 @@ where
                 .serves_jobs()
                 .then(|| self.peer_copy_objects(&copy.origin))
                 .flatten(),
-            token: scope.token(),
+            scopes: Rc::clone(&scopes),
         };
         copy.again = false;
         copy.running = Some(RunningPass {
             id: pass_id,
-            _scope: scope,
+            scopes,
             progress,
             first: copy.installed.is_none(),
         });
@@ -981,7 +988,7 @@ where
             pass_id,
             pass,
             objects,
-            token,
+            scopes,
         } = started;
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
             return;
@@ -993,7 +1000,7 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let outcome = pass.run(&*store, objects, &token).await;
+            let outcome = pass.run(&*store, objects, &scopes).await;
             let finished_copy = Box::new(FinishedPeerCopy {
                 namespace,
                 created_revision,

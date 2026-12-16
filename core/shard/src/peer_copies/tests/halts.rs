@@ -98,11 +98,10 @@ fn given_a_read_slot_granted_after_a_version_failed_when_copying_should_put_noth
         ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
     }
     .copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
     let outcome = poll_to_end(
-        pass.run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &token)
+        pass.run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &scopes)
             .boxed_local(),
     )
     .expect("the pass ends");
@@ -131,11 +130,10 @@ fn given_jobs_that_queue_when_a_version_fails_should_end_the_pass_without_them()
                 ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
             }
             .copy_pass();
-            let scope = TierScope::new();
-            let token = scope.token();
+            let scopes = PassScopes::default();
 
             let outcome = poll_to_end(
-                pass.run(&own, Some(unheld(Rc::clone(&peer))), &token)
+                pass.run(&own, Some(unheld(Rc::clone(&peer))), &scopes)
                     .boxed_local(),
             )
             .expect("the pass waited for a job that still queues");
@@ -210,10 +208,9 @@ fn given_a_put_that_queues_when_its_pass_halts_should_give_back_the_read_slot_of
         held: Rc::clone(&held),
     });
     let pass = Pass::of(manifest(None, &[(0, 9), (10, 19)])).copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = poll_to_end(pass.run(&own, Some(slots), &token).boxed_local())
+    let outcome = poll_to_end(pass.run(&own, Some(slots), &scopes).boxed_local())
         .expect("the pass waited for a put that still queues");
 
     assert!(outcome.error.is_some());
@@ -258,10 +255,9 @@ fn given_a_version_that_waits_when_a_copy_ends_its_index_should_copy_its_log_mea
         ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
     }
     .copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
 
-    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &token).boxed_local());
+    let outcome = poll_to_end(pass.run(&own, Some(unheld(peer)), &scopes).boxed_local());
 
     assert!(outcome.is_none(), "the version waits");
     assert_eq!(own.current().map(|(version, _)| version), Some(1));
@@ -364,15 +360,44 @@ fn given_a_size_that_queues_when_its_pass_halts_should_cancel_it_while_a_copy_ru
         ..Pass::of(manifest(None, &listed))
     }
     .copy_pass();
-    let scope = TierScope::new();
-    let token = scope.token();
+    let scopes = PassScopes::default();
     let mut run = pass
-        .run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &token)
+        .run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &scopes)
         .boxed_local();
 
     let ended = (0..64).any(|_| run.as_mut().now_or_never().is_some());
 
     assert!(!ended, "the pass waits for the copy that runs");
     let queued = reads.scope.take().expect("the size queued");
+    assert!(queued.is_cancelled(), "the queued read would still be sent");
+}
+
+/// The shard ends the pass, which is not polled again before the slot frees.
+#[test]
+fn given_a_size_that_queues_when_the_shard_ends_its_pass_should_cancel_it_at_once() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    let reads = Rc::new(QueuedSize {
+        peer: Rc::clone(&peer),
+        queued: key(&peer_root(), 0, 9, SegmentObject::Index),
+        scope: RefCell::default(),
+    });
+    let pass = Pass::server_side(manifest(None, &[(0, 9)])).copy_pass();
+    let scopes = Rc::<PassScopes>::default();
+    let running = RunningPass {
+        id: 1,
+        scopes: Rc::clone(&scopes),
+        progress: Rc::clone(&pass.progress),
+        first: true,
+    };
+    let mut run = pass
+        .run(&own, Some(Rc::clone(&reads) as Rc<dyn PeerReads>), &scopes)
+        .boxed_local();
+    assert!(run.as_mut().now_or_never().is_none());
+    let queued = reads.scope.take().expect("the size queued");
+    assert!(!queued.is_cancelled());
+
+    drop(running);
+
     assert!(queued.is_cancelled(), "the queued read would still be sent");
 }
