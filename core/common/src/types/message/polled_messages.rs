@@ -65,6 +65,23 @@ pub struct PolledMessages {
     records: Option<Bytes>,
 }
 
+const JSON_CHUNK_TARGET: usize = 64 * 1024;
+
+fn write_base64(chunk: &mut Vec<u8>, bytes: &[u8], offset: &mut usize) -> io::Result<bool> {
+    // A non-final cut must end on a Base64 triple to avoid interior padding.
+    let room = (JSON_CHUNK_TARGET.saturating_sub(chunk.len()) / 4).max(1) * 3;
+    let end = (*offset + room).min(bytes.len());
+    let input = &bytes[*offset..end];
+    let start = chunk.len();
+    chunk.resize(start + input.len().div_ceil(3) * 4, 0);
+    let written = STANDARD
+        .encode_slice(input, &mut chunk[start..])
+        .map_err(io::Error::other)?;
+    debug_assert_eq!(written, chunk.len() - start);
+    *offset = if end == bytes.len() { 0 } else { end };
+    Ok(end == bytes.len())
+}
+
 impl PolledMessages {
     /// Validate the complete reply before HTTP sends its status. Retain only
     /// the binary records and the message being encoded during a slow download.
@@ -72,15 +89,13 @@ impl PolledMessages {
     pub fn json_chunks_from_bytes(
         bytes: Bytes,
     ) -> Result<impl Iterator<Item = io::Result<Vec<u8>>>, IggyError> {
-        // A non-final cut must end on a Base64 triple to avoid interior padding.
-        const PAYLOAD_CHUNK: usize = 48 * 1024;
-        const TARGET: usize = PAYLOAD_CHUNK / 3 * 4;
         let (header, bytes) = split_reply(bytes)?;
         decode_records(&bytes, header.messages_count, None).map_err(|error| error.error)?;
         let mut records = Records::new(bytes);
         let mut current = records.next_message()?;
         let mut first = true;
         let mut offset = 0;
+        let mut pending_headers = None;
         let mut done = false;
         Ok(std::iter::from_fn(move || {
             if done {
@@ -88,7 +103,7 @@ impl PolledMessages {
             }
             let mut encode = || -> io::Result<Vec<u8>> {
                 let mut chunk = Vec::new();
-                if first && offset == 0 {
+                if first {
                     chunk.extend_from_slice(br#"{"context":"#);
                     serde_json::to_writer(&mut chunk, &header.context)?;
                     write!(
@@ -98,33 +113,58 @@ impl PolledMessages {
                     )?;
                 }
                 while let Some(message) = &current {
-                    if offset == 0 {
-                        if !first {
-                            chunk.push(b',');
+                    let headers = if let Some(headers) = pending_headers.take() {
+                        headers
+                    } else {
+                        if offset == 0 {
+                            if !first {
+                                chunk.push(b',');
+                            }
+                            first = false;
+                            chunk.extend_from_slice(br#"{"header":"#);
+                            serde_json::to_writer(&mut chunk, &message.header)?;
+                            chunk.extend_from_slice(br#","payload":""#);
                         }
-                        chunk.extend_from_slice(br#"{"header":"#);
-                        serde_json::to_writer(&mut chunk, &message.header)?;
-                        chunk.extend_from_slice(br#","payload":""#);
+                        if !write_base64(&mut chunk, &message.payload, &mut offset)? {
+                            return Ok(chunk);
+                        }
+                        chunk.extend_from_slice(br#"","user_headers":"#);
+                        match message.json_headers() {
+                            Ok(entries) => {
+                                chunk.push(b'[');
+                                Ok(entries.enumerate())
+                            }
+                            Err(raw) => {
+                                chunk.push(b'"');
+                                Err(raw.clone())
+                            }
+                        }
+                    };
+                    match headers {
+                        Ok(mut entries) => {
+                            for (index, entry) in entries.by_ref() {
+                                if index != 0 {
+                                    chunk.push(b',');
+                                }
+                                serde_json::to_writer(&mut chunk, &entry)?;
+                                if chunk.len() >= JSON_CHUNK_TARGET {
+                                    pending_headers = Some(Ok(entries));
+                                    return Ok(chunk);
+                                }
+                            }
+                            chunk.push(b']');
+                        }
+                        Err(raw) => {
+                            if !write_base64(&mut chunk, &raw, &mut offset)? {
+                                pending_headers = Some(Err(raw));
+                                return Ok(chunk);
+                            }
+                            chunk.push(b'"');
+                        }
                     }
-                    let end = (offset + PAYLOAD_CHUNK).min(message.payload.len());
-                    let input = &message.payload[offset..end];
-                    let start = chunk.len();
-                    chunk.resize(start + input.len().div_ceil(3) * 4, 0);
-                    let written = STANDARD
-                        .encode_slice(input, &mut chunk[start..])
-                        .map_err(io::Error::other)?;
-                    debug_assert_eq!(written, chunk.len() - start);
-                    if end < message.payload.len() {
-                        offset = end;
-                        return Ok(chunk);
-                    }
-                    chunk.extend_from_slice(br#"","user_headers":"#);
-                    serde_json::to_writer(&mut chunk, &message.json_headers())?;
                     chunk.push(b'}');
-                    offset = 0;
-                    first = false;
                     current = records.next_message().map_err(io::Error::other)?;
-                    if chunk.len() >= TARGET && current.is_some() {
+                    if chunk.len() >= JSON_CHUNK_TARGET && current.is_some() {
                         return Ok(chunk);
                     }
                 }

@@ -597,24 +597,15 @@ impl TryFrom<Bytes> for IggyMessage {
 }
 
 impl IggyMessage {
-    pub(super) fn json_headers(&self) -> impl Serialize {
-        #[derive(Serialize)]
-        #[serde(untagged)]
-        enum Headers {
-            Entries(Vec<HeaderEntry>),
-            Raw(String),
-        }
-        self.user_headers.as_ref().map_or_else(
-            || Headers::Entries(Vec::new()),
-            |raw| match self.user_headers_map() {
-                Ok(Some(map)) => Headers::Entries(
-                    map.into_iter()
-                        .map(|(key, value)| HeaderEntry { key, value })
-                        .collect(),
-                ),
-                _ => Headers::Raw(STANDARD.encode(raw)),
-            },
-        )
+    /// Keep the raw bytes for the Base64 fallback when typed decoding fails.
+    pub(super) fn json_headers(&self) -> Result<impl Iterator<Item = HeaderEntry> + use<>, &Bytes> {
+        let entries = match &self.user_headers {
+            Some(raw) => self.user_headers_map().ok().flatten().ok_or(raw)?,
+            None => BTreeMap::new(),
+        };
+        Ok(entries
+            .into_iter()
+            .map(|(key, value)| HeaderEntry { key, value }))
     }
 }
 
@@ -626,7 +617,10 @@ impl Serialize for IggyMessage {
         let mut state = serializer.serialize_struct("IggyMessage", 3)?;
         state.serialize_field("header", &self.header)?;
         state.serialize_field("payload", &STANDARD.encode(&self.payload))?;
-        state.serialize_field("user_headers", &self.json_headers())?;
+        match self.json_headers() {
+            Ok(entries) => state.serialize_field("user_headers", &entries.collect::<Vec<_>>())?,
+            Err(raw) => state.serialize_field("user_headers", &STANDARD.encode(raw))?,
+        }
         state.end()
     }
 }
