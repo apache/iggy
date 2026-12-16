@@ -430,9 +430,8 @@ where
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
     pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
-    /// The hole of the proof walk and the highest op held below it when the
-    /// last repair request went out. See [`Self::next_proof_walk_pull`].
-    proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::note_requested_ops`].
+    requested_ops: Cell<repair::RequestedOps>,
     /// See [`Self::take_storage_recovery_exit`].
     storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.

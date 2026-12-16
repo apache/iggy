@@ -1094,7 +1094,7 @@ where
                     to_op,
                     namespace: namespace.inner(),
                     partition_incarnation: partition.created_revision(),
-                    held_below_hole: partition.note_proof_walk_request(),
+                    held_below_hole: partition.note_requested_ops(from_op, to_op),
                 },
             )
             .await;

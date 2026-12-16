@@ -1307,16 +1307,17 @@ where
             });
             if let Some((peer, nonce, from_op, to_op)) = next {
                 partition.note_repair_request();
+                let to_op = partition.repair_request_to_op(from_op, to_op);
                 self.send_request_prepares(
                     partition.consensus(),
                     PreparesRequest {
                         target: peer,
                         nonce,
                         from_op,
-                        to_op: partition.repair_request_to_op(from_op, to_op),
+                        to_op,
                         namespace: header.group,
                         partition_incarnation: partition.created_revision(),
-                        held_below_hole: partition.note_proof_walk_request(),
+                        held_below_hole: partition.note_requested_ops(from_op, to_op),
                     },
                 )
                 .await;
