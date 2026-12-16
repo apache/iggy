@@ -607,11 +607,12 @@ impl ReadCache {
 
     /// Keep what a GET of `kind` for `reading` fetched of `object`, unless
     /// its partition left the shard since. The blocks of readahead that
-    /// reads `joined` are kept as read.
+    /// reads `joined` are kept as read, and so is all of a demand GET, which
+    /// has no `joined`.
     fn keep(
         &self,
         kind: FetchKind,
-        joined: &BTreeSet<CacheKey>,
+        joined: Option<&BTreeSet<CacheKey>>,
         reading: &Reading,
         (object, fetched): (ObjectId, &Fetched),
         blocks: &[Bytes],
@@ -625,7 +626,8 @@ impl ReadCache {
                 // that this GET was for is its first.
                 if kind == FetchKind::Ahead || matches!(cache.read(&key), Lookup::Miss) {
                     let _: bool = carried.remove(&key);
-                    let admission = if kind == FetchKind::Ahead && !joined.contains(&key) {
+                    let unread = joined.is_some_and(|joined| !joined.contains(&key));
+                    let admission = if unread {
                         Admission::Ahead
                     } else {
                         Admission::Read
@@ -1678,8 +1680,8 @@ struct Flight {
     reading: Reading,
     object: ObjectId,
     fetched: Fetched,
-    /// See [`AheadState`], unused for a demand GET.
-    ahead: Rc<AheadState>,
+    /// `None` for a demand GET.
+    ahead: Option<Rc<AheadState>>,
     /// See [`RemoteBlocks::ahead_service`].
     ahead_service: StoreSlot,
     runtime: Rc<dyn ReadRuntime>,
@@ -1696,16 +1698,16 @@ impl Flight {
     ) -> Self {
         let cache = Rc::clone(&blocks.cache);
         let keys = fetched.keys(object);
-        let state = Rc::new(AheadState::default());
-        let objects = match kind {
+        let (objects, ahead) = match kind {
             FetchKind::Demand => {
                 cache
                     .fetching
                     .borrow_mut()
                     .extend(keys.map(|key| (key, fetch.clone())));
-                &blocks.demand
+                (&blocks.demand, None)
             }
             FetchKind::Ahead => {
+                let state = Rc::new(AheadState::default());
                 let ahead = AheadFetch {
                     fetch: fetch.clone(),
                     state: Rc::clone(&state),
@@ -1719,7 +1721,7 @@ impl Flight {
                     .borrow_mut()
                     .entry(blocks.ahead_service)
                     .or_default() += 1;
-                &blocks.ahead
+                (&blocks.ahead, Some(state))
             }
         };
         Self {
@@ -1729,7 +1731,7 @@ impl Flight {
             reading,
             object,
             fetched,
-            ahead: state,
+            ahead,
             ahead_service: blocks.ahead_service,
             runtime: Rc::clone(&blocks.runtime),
         }
@@ -1744,15 +1746,15 @@ impl Flight {
             Fetched::Blocks(run) => self.object.bytes_of(run, block_bytes),
             Fetched::Whole { cap } => 0..*cap,
         };
-        let fetched = match self.kind {
-            FetchKind::Demand => match self.objects.get_range(key, range.clone()).await {
+        let fetched = match &self.ahead {
+            None => match self.objects.get_range(key, range.clone()).await {
                 Ok(fetched) => fetched,
                 Err(error) => return Err(fault(key, &error)),
             },
-            FetchKind::Ahead => {
+            Some(state) => {
                 let cache = Rc::clone(&self.cache);
                 let keys = self.fetched.keys(self.object);
-                let state = Rc::clone(&self.ahead);
+                let state = Rc::clone(state);
                 let runtime = Rc::clone(&self.runtime);
                 let wanted = Box::new(move || {
                     let wanted = cache.wants_ahead(keys);
@@ -1775,9 +1777,10 @@ impl Flight {
                 .collect(),
             Fetched::Whole { .. } => Rc::from([Bytes::copy_from_slice(&bytes)]),
         };
+        let joined = self.ahead.as_ref().map(|ahead| ahead.joined.borrow());
         self.cache.keep(
             self.kind,
-            &self.ahead.joined.borrow(),
+            joined.as_deref(),
             &self.reading,
             (self.object, &self.fetched),
             &blocks,
