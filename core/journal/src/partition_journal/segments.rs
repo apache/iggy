@@ -617,7 +617,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// at the end of the installed segment, in the reference the WAL already
     /// holds for it, or in a new retained segment file this writes and syncs.
     async fn installed_checkpoint_reference(
-        &self,
+        &mut self,
         segments: &mut SegmentState,
         prepare: &Frozen<4096>,
         header: &PrepareHeader,
@@ -677,10 +677,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 position: 0,
                 length: body_length,
             };
-            let mut file = self
-                .storage
-                .open_data(&reference.path(&self.directory), OpenMode::Create)
-                .await?;
+            let path = reference.path(&self.directory);
+            self.unlink_obsolete_segment(&path).await?;
+            let mut file = self.storage.open_data(&path, OpenMode::Create).await?;
             let charge = DISK_USAGE.charge((prepare.len() - size_of::<PrepareHeader>()) as u64);
             file.write_frozen(0, prepare.slice(size_of::<PrepareHeader>()..))
                 .await?;
@@ -1382,12 +1381,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Ok(());
         }
         let retained = segment_path(&self.directory, generation, start_offset);
-        // A failed migration can leave an orphan under the generation we
-        // are about to reuse. Its public link may already have been removed.
-        if self.obsolete.contains(&retained) {
-            self.remove_segment_name(&retained).await?;
-            self.obsolete.retain(|queued| queued != &retained);
-        }
+        self.unlink_obsolete_segment(&retained).await?;
         if self.storage.exists(&retained).await? {
             let file = self
                 .storage
@@ -1501,6 +1495,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.directory
             .parent()
             .ok_or_else(|| invalid("WAL has no segment directory"))
+    }
+
+    // A failed install or migration can leave an orphan in a generation
+    // we reuse. A later cleanup must never unlink the replacement.
+    async fn unlink_obsolete_segment(&mut self, path: &Path) -> io::Result<()> {
+        if self.obsolete.iter().any(|queued| queued == path) {
+            self.remove_segment_name(path).await?;
+            self.obsolete.retain(|queued| queued != path);
+        }
+        Ok(())
     }
 
     async fn remove_segment_name(&self, path: &Path) -> io::Result<()> {

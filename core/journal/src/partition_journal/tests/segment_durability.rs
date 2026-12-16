@@ -607,6 +607,10 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
                 first_timestamp: 0,
             }
         } else {
+            let generation = journal.state.segment_storage.unwrap().next_generation + 1;
+            let orphan = segment_path(&directory, generation, 5);
+            std::fs::write(&orphan, b"interrupted checkpoint").unwrap();
+            journal.obsolete.push_back(orphan);
             SegmentPosition {
                 start_offset: 6,
                 length: 0,
@@ -644,6 +648,8 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
         let checkpoint_reference = journal.segment_reference(checkpoint.header()).unwrap();
         if !materialized {
             assert!(!partition.path().join("00000000000000000005.log").exists());
+            journal.cleanup_obsolete().await;
+            assert!(checkpoint_reference.path(&directory).exists());
         }
         drop(journal);
         let mut journal = open_test_wal(&directory).await.unwrap();
