@@ -17,16 +17,21 @@
 
 //! The client of the upgrade schedules pings every voter and joins its
 //! group again after it binds a new session, as an SDK does. A group member
-//! that stays silent loses its session and its partitions.
+//! that stays silent loses its session and its partitions. A new client
+//! pings before login, as the SDK does, and every voter answers it.
+
+use std::collections::BTreeSet;
 
 use iggy_binary_protocol::KIND_CONSUMER_GROUP;
 use server_common::sharding::IggyNamespace;
 
 use super::{
-    CLIENT, Cluster, GROUP, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation,
-    live_partition_primary, step_until,
+    CLIENT, Cluster, GROUP, NODES, Patience, SETTLE_STEPS, SHELL_SHARDS, STREAM, TOPIC, Topology,
+    Violation, live_partition_primary, step_until,
 };
 use crate::Simulator;
+use crate::client::SimClient;
+use crate::packet::PacketSimulatorOptions;
 
 const PINGING_SEED: u64 = 0x5EED_097B;
 const SILENT_SEED: u64 = 0x5EED_097C;
@@ -34,6 +39,55 @@ const REJOIN_SEED: u64 = 0x5EED_097D;
 /// Steps of silence past the 36 s session timeout, the 30 s period of the
 /// heartbeat verifier and the deadlines of the group liveness reports.
 const IDLE_STEPS: usize = 12_000;
+const NEW_CLIENT_SEED: u64 = 0x5EED_097E;
+
+#[test]
+fn given_a_new_client_when_it_pings_every_voter_before_login_should_get_an_answer_from_each() {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let network = PacketSimulatorOptions {
+        node_count: NODES,
+        client_count: 1,
+        seed: NEW_CLIENT_SEED,
+        ..PacketSimulatorOptions::default()
+    };
+    let mut sim = Simulator::with_shards_shell(
+        usize::from(NODES),
+        SHELL_SHARDS,
+        std::iter::once(CLIENT),
+        network,
+    );
+    let ping = SimClient::new(CLIENT).ping();
+    for node in 0..NODES {
+        sim.submit_request(CLIENT, node, ping.deep_copy().into_generic());
+    }
+
+    let mut answered = BTreeSet::new();
+    for _ in 0..SETTLE_STEPS {
+        for (node, reply) in sim.step_with_senders() {
+            // A direct reply carries the session in `op`, and a ping before
+            // login has none.
+            let header = reply.header();
+            assert_eq!(
+                (header.status, header.op, header.request),
+                (0, 0, 0),
+                "node {node} refused a ping before login"
+            );
+            answered.insert(node);
+        }
+        if answered.len() == usize::from(NODES) {
+            break;
+        }
+    }
+    assert_eq!(
+        answered.len(),
+        usize::from(NODES),
+        "only {answered:?} answered"
+    );
+}
 
 #[test]
 fn given_a_pinging_group_member_when_it_idles_past_the_session_timeout_should_keep_its_partitions()

@@ -80,8 +80,11 @@ use server_common::{Message, iobuf::Owned};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-/// The request id of every `PING`, outside the range a client counts through.
+/// The request id of every `PING` with a session, outside the range a client
+/// counts through.
 const PING_REQUEST: u64 = u64::MAX;
+/// The request id of a `PING` before login, as the SDK sends it.
+const UNBOUND_PING_REQUEST: u64 = 0;
 
 /// Key-encryption key [`SIM_STREAM_WRAP_SET`] is sealed under.
 pub const SIM_STREAM_KEK: &str = "c2ltdWxhdG9yLXN0cmVhbS1rZXktZW5jcnlwdGlvbi0=";
@@ -949,16 +952,32 @@ impl SimClient {
     /// the request ids their hand-written scenarios pin stay put.
     ///
     /// # Panics
-    /// Panics if the request buffer is invalid.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a sim request carries one request body, far below the 4 GiB of a `u32` size"
-    )]
+    /// Panics if no session is bound or the request buffer is invalid.
     fn non_replicated_request(
         &self,
         code: u32,
         group: u64,
         body: &[u8],
+        request: u64,
+    ) -> Message<RoutedRequestHeader> {
+        self.non_replicated_frame(code, group, body, self.session_id(), request)
+    }
+
+    /// [`Self::non_replicated_request`] under an explicit `session`, which is
+    /// 0 for a frame sent before login.
+    ///
+    /// # Panics
+    /// Panics if the request buffer is invalid.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a sim request carries one request body, far below the 4 GiB of a `u32` size"
+    )]
+    fn non_replicated_frame(
+        &self,
+        code: u32,
+        group: u64,
+        body: &[u8],
+        session: u64,
         request: u64,
     ) -> Message<RoutedRequestHeader> {
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
@@ -969,7 +988,7 @@ impl SimClient {
             operation: Operation::NonReplicated,
             size: total_size as u32,
             client: self.client_id,
-            session: self.session_id(),
+            session,
             request,
             reserved,
             group,
@@ -1194,13 +1213,19 @@ impl SimClient {
     /// Build a `PING`, the heartbeat an SDK sends on each of its connections.
     ///
     /// The server answers it without consensus and counts it as liveness of
-    /// the connection. Its request id is one no request uses, so its reply
-    /// never matches a request that waits for an answer.
+    /// the connection. Before login it carries session 0 and request 0, as the
+    /// SDK sends it, and the server answers it without auth. With a session,
+    /// its request id is one no request uses, so its reply never matches a
+    /// request that waits for an answer.
     ///
     /// # Panics
     /// Panics if the request buffer is invalid.
     pub fn ping(&self) -> Message<RoutedRequestHeader> {
-        self.non_replicated_request(PING_CODE, METADATA_GROUP, &[], PING_REQUEST)
+        let (session, request) = match self.session.get() {
+            0 => (0, UNBOUND_PING_REQUEST),
+            session => (session, PING_REQUEST),
+        };
+        self.non_replicated_frame(PING_CODE, METADATA_GROUP, &[], session, request)
     }
 
     /// Build a `GET_STREAM` read for `name`.
@@ -1423,5 +1448,22 @@ mod tests {
             .collect();
 
         assert_eq!(ids, vec![1, 2, 3, 4, 5], "plane must not fork the sequence");
+    }
+
+    #[test]
+    fn given_a_new_client_when_pinging_should_send_session_0_and_request_0() {
+        let client = SimClient::new(7);
+
+        let unbound = client.ping();
+        client.bind_session(1);
+        let bound = client.ping();
+
+        assert_eq!(unbound.header().operation, Operation::NonReplicated);
+        assert_eq!(u32::from_le_bytes(unbound.header().reserved), PING_CODE);
+        assert_eq!((unbound.header().session, unbound.header().request), (0, 0));
+        assert_eq!(
+            (bound.header().session, bound.header().request),
+            (1, PING_REQUEST)
+        );
     }
 }

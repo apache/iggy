@@ -1425,8 +1425,12 @@ impl Simulator {
     /// a new session, so that the ping carries it.
     ///
     /// # Panics
-    /// If `period` is zero.
+    /// If the simulator runs without the dispatch shell, or `period` is zero.
     pub fn start_client_heartbeats(&mut self, client: &SimClient, period: u64) {
+        assert!(
+            self.shell,
+            "client heartbeats need the dispatch shell, because a raw replica answers PING with InvalidCommand"
+        );
         assert!(period > 0, "a heartbeat needs a period");
         let client_id = client.client_id();
         self.client_heartbeats
