@@ -1228,6 +1228,109 @@ async fn given_a_client_that_encrypts_when_a_worker_picks_the_partition_and_rese
     }
 }
 
+/// Shuts a producer down whose batches the cluster refuses, and returns what each failed with.
+async fn shut_down_refused(
+    cluster: &FakeCluster,
+    refused: u32,
+    producer: IggyProducerBuilder,
+) -> Vec<ErrorCtx> {
+    const BATCHES: usize = 3;
+    cluster.script(
+        &endpoint(0),
+        refused,
+        std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+            .take(REFUSALS * 100),
+    );
+    let (failures, failed) = flume::unbounded();
+    let producer = producer
+        .background(
+            BackgroundConfig::builder()
+                .batch_size(1)
+                .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                .build(),
+        )
+        .build();
+    for _ in 0..BATCHES {
+        producer.send(vec![message(b"new")]).await.unwrap();
+    }
+    // The worker takes the sends one by one, since the stop would merge them.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    producer.shutdown().await;
+    let failed: Vec<_> = failed.drain().collect();
+    assert_eq!(failed.len(), BATCHES);
+    failed
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_encryptor_when_a_shutdown_ends_unsent_batches_should_hand_all_of_them_back_encrypted_once()
+ {
+    let key = EncryptorKind::Aes256Gcm(Aes256GcmEncryptor::new(&[1; 32]).unwrap());
+    let encryptor = Arc::new(key);
+    for in_the_client in [false, true] {
+        for (refused, partitioning) in [
+            (SEND_MESSAGES_CODE, Partitioning::partition_id(0)),
+            (GET_TOPIC_CODE, Partitioning::balanced()),
+        ] {
+            let (cluster, plain) = connected_producer().await;
+            let builder = if in_the_client {
+                let encrypting = IggyClient::create(
+                    ClientWrapper::Tcp(TcpClient::from_links(connected(&cluster, 1).await)),
+                    None,
+                    Some(encryptor.clone()),
+                );
+                background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+            } else {
+                background_builder(plain.core.client.clone()).encryptor(encryptor.clone())
+            };
+
+            let failed =
+                shut_down_refused(&cluster, refused, builder.partitioning(partitioning)).await;
+
+            for failure in failed {
+                assert_eq!(*failure.cause, IggyError::TransientNotAccepted);
+                let payload = encryptor.decrypt(&failure.messages[0].payload);
+                assert_eq!(
+                    payload,
+                    Ok(b"new".to_vec()),
+                    "in_the_client={in_the_client}, refused={refused}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_client_that_encrypts_when_a_batch_fails_behind_a_refusal_should_hand_it_back_encrypted_once()
+ {
+    let encryptor = Arc::new(EncryptorKind::Aes256Gcm(
+        Aes256GcmEncryptor::new(&[1; 32]).unwrap(),
+    ));
+    let refused = IggyError::TransientNotAccepted;
+    let replies = (0..1000).map(|_| Reply::error(503, &refused)).collect();
+    let server = ScriptedServer::start(replies).await;
+    let client = IggyClient::create(
+        ClientWrapper::Http(server.client()),
+        None,
+        Some(encryptor.clone()),
+    );
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Iggy(client)));
+    producer.core.end_write_retries();
+    let sent = write_unrouted(&producer).await;
+    tokio::time::sleep(OPERATION_TIMEOUT).await;
+    assert!(!server.requests().is_empty());
+
+    let behind = write_unrouted(&producer).await;
+
+    assert!(server.requests().is_empty());
+    for failure in [sent, behind] {
+        let Err(IggyError::ProducerSendFailed { failed, .. }) = failure else {
+            panic!("{failure:?}");
+        };
+        let payload = encryptor.decrypt(&failed[0].payload);
+        assert_eq!(payload, Ok(b"payload".to_vec()));
+    }
+}
+
 fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
 }

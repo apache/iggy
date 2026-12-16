@@ -200,6 +200,18 @@ impl ClientWrapper {
         }
     }
 
+    /// Does to the messages what the client layers of a send do to them, without the send.
+    pub(crate) async fn transform_messages(
+        &self,
+        partitioning: &mut BinarySendPartitioning<'_>,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        match self {
+            Self::Iggy(client) => Box::pin(client.transform_messages(partitioning, messages)).await,
+            Self::Http(_) | Self::Tcp(_) | Self::Quic(_) | Self::WebSocket(_) => Ok(()),
+        }
+    }
+
     /// The partition that a send with `partitioning` goes to. See
     /// [`select_send_partition`].
     pub(crate) async fn select_send_partition(

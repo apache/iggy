@@ -85,9 +85,8 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// An error fails the batch without a send. The worker reports an
-    /// [`IggyError::ProducerSendFailed`] to the error callback with the messages of the batch in
-    /// place of its `failed` ones.
+    /// An error fails the batch without a send. The worker reports what
+    /// [`fail_unsent`](Self::fail_unsent) makes of it to the error callback.
     #[expect(
         unused_variables,
         reason = "the default names no partition, whatever the send"
@@ -147,6 +146,18 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
             Some(Arc::new(Partitioning::partition_id(partition_id))),
         );
         async { sent.await.map_err(PartitionSendError::Failed) }
+    }
+
+    /// The error of a `batch` that a worker never writes, with its messages as a failed send hands
+    /// them back. The default puts them in place of the `failed` ones of an
+    /// [`IggyError::ProducerSendFailed`]. A backend that transforms the messages of a send does the
+    /// same to these.
+    fn fail_unsent(
+        &self,
+        batch: PartitionBatch,
+        error: IggyError,
+    ) -> impl Future<Output = IggyError> + Send {
+        async { error_with_messages(error, batch.into_messages()) }
     }
 
     /// Ends the retries of background writes: a write that fails from now on reports its error
@@ -681,6 +692,19 @@ impl ProducerCore {
         Ok(())
     }
 
+    /// Does to the messages what the client layers after `transforms` would do in a send.
+    async fn transform_unsent(
+        &self,
+        transforms: SendTransforms,
+        messages: &mut [IggyMessage],
+    ) -> Result<(), IggyError> {
+        super::with_client!(self, client => {
+            let mut partitioning =
+                BinarySendPartitioning::new(&self.default_partitioning).with_transforms(transforms);
+            client.transform_messages(&mut partitioning, messages).await
+        })
+    }
+
     fn get_partitioning(
         &self,
         stream: &Identifier,
@@ -737,14 +761,7 @@ impl ProducerCore {
         sent: usize,
         committed: Vec<SendMessagesConfirmationResponse>,
     ) -> IggyError {
-        let uncertain = if matches!(
-            cause,
-            IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
-        ) {
-            sent
-        } else {
-            0
-        };
+        let uncertain = if leaves_unknown(&cause) { sent } else { 0 };
         IggyError::ProducerSendFailed {
             cause: Box::new(cause),
             failed: Arc::new(failed),
@@ -799,6 +816,20 @@ impl ProducerCoreBackend for ProducerCore {
     ) -> Result<SendMessagesResponse, PartitionSendError> {
         self.send_selected(stream, topic, batch, partitioning, Some(partition_id))
             .await
+    }
+
+    async fn fail_unsent(&self, batch: PartitionBatch, error: IggyError) -> IggyError {
+        let (mut messages, transforms) = batch.into_parts();
+        if transforms.is_none()
+            && let Err(failure) = self.encrypt_messages(&mut messages)
+        {
+            return self.make_failed_error(failure, messages, 0, Vec::new());
+        }
+        let transforms = transforms.unwrap_or_default();
+        match self.transform_unsent(transforms, &mut messages).await {
+            Ok(()) => error_with_messages(error, messages),
+            Err(failure) => self.make_failed_error(failure, messages, 0, Vec::new()),
+        }
     }
 
     fn end_write_retries(&self) {
@@ -914,7 +945,12 @@ impl ProducerCore {
                             error: self.make_failed_error(error, Vec::new(), 0, Vec::new()),
                         })
                     }
-                    Err(error) => {
+                    Err(mut error) => {
+                        // A batch that failed before the client took it still owes the transforms.
+                        if !leaves_unknown(&error) {
+                            let owed = self.transform_unsent(attempts.transforms, &mut msgs);
+                            error = owed.await.err().unwrap_or(error);
+                        }
                         let sent = msgs.len();
                         Err(self.make_failed_error(error, msgs, sent, Vec::new()).into())
                     }
@@ -1038,6 +1074,14 @@ struct ChunkAttempts {
     selected: Option<u32>,
     /// What the client layers did to the messages in an earlier attempt.
     transforms: SendTransforms,
+}
+
+/// Whether a request that failed with `cause` may have been written.
+const fn leaves_unknown(cause: &IggyError) -> bool {
+    matches!(
+        cause,
+        IggyError::OperationUncertain(_) | IggyError::TransientNotCommitted
+    )
 }
 
 /// The pause before retry `retry` of a background write, as a request pauses between its
