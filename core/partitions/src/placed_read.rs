@@ -172,6 +172,8 @@ pub struct PlacedReadPlan {
     pub(crate) resident: Vec<Frozen<4096>>,
     pub(crate) remote: Option<Rc<RemoteSegments>>,
     pub(crate) deadline: Option<Instant>,
+    /// See [`crate::PollPlan::with_first_batch_limit`].
+    pub(crate) first_batch_limit: Option<usize>,
     /// The partition's prefix in the object store, where its long-term
     /// segments are.
     pub(crate) prefix: ObjectPrefix,
@@ -205,18 +207,24 @@ impl PlacedReadPlan {
     /// the query counts. It also stops ahead of a batch that would take the
     /// batches it holds past `max_bytes`, or that follows a selection of
     /// `max_selected_bytes`, and is then [`PlacedRead::truncated`]. Until a
-    /// batch holds a message of the query, no limit applies: that batch is
-    /// read whatever its size, so a poll always makes progress.
+    /// batch holds a message of the query, neither applies: that batch is
+    /// read whatever its size, so a poll always makes progress, unless it is
+    /// over [`Self::first_batch_limit`].
     pub(crate) async fn read(
         &self,
         query: MessageLookup,
         max_bytes: usize,
         max_selected_bytes: usize,
     ) -> Result<PlacedRead, DiskFault> {
-        let mut wanted = Wanted::new(query, max_bytes, max_selected_bytes);
+        let mut wanted = Wanted {
+            first_batch_limit: self.first_batch_limit,
+            ..Wanted::new(query, max_bytes, max_selected_bytes)
+        };
         let mut batches = Vec::new();
         self.collect_from_long_term(&mut wanted, &mut batches)
             .await?;
+        wanted.check_first_batch()?;
+        self.read_settings.note_batch(wanted.widest as u64);
         if let Some(floor) = self.long_term_floor {
             // The plan carries only so many long-term segments. A read that
             // ran out of them below the floor ends there: going on above the
@@ -230,6 +238,8 @@ impl PlacedReadPlan {
             wanted.skip_through(floor);
         }
         let collected = self.collect_log(&mut wanted, true).await?;
+        wanted.check_first_batch()?;
+        self.read_settings.note_batch(wanted.widest as u64);
         batches.reserve(collected.len());
         let mut run: Vec<PlacedBatch> = Vec::new();
         for batch in collected {
@@ -592,7 +602,9 @@ impl PlacedReadPlan {
                     }
                     // The batch at `position` is larger than the chunk.
                     Ok(Read::Needs(bytes)) if bytes > len && position + bytes <= segment.size => {
-                        len = bytes;
+                        if !wanted.turns_away(bytes) {
+                            len = bytes;
+                        }
                         continue;
                     }
                     Ok(Read::Needs(_)) => DiskFault::Tiered,
@@ -645,7 +657,7 @@ impl PlacedReadPlan {
             if !segment.holds_placed {
                 let start = local_index_entry(directory, segment, wanted).await;
                 if with_messages {
-                    walk_whole_segment(directory, segment, start, |bytes| {
+                    walk_whole_segment(directory, segment, start, wanted, |wanted, bytes| {
                         if wanted.is_full() {
                             return Ok(false);
                         }
@@ -1217,6 +1229,13 @@ struct Wanted {
     /// A byte limit turned away a batch the poll would have taken. Nothing
     /// is taken after it, or the poll would skip its messages.
     limited: bool,
+    /// See [`PlacedReadPlan::first_batch_limit`].
+    first_batch_limit: Option<usize>,
+    /// [`Self::first_batch_limit`] turned away the batch that `limited` is
+    /// about.
+    refused_first_batch: bool,
+    /// Bytes of the widest batch taken, as the read holds it.
+    widest: usize,
 }
 
 impl Wanted {
@@ -1230,6 +1249,9 @@ impl Wanted {
             held_bytes: 0,
             max_bytes,
             limited: false,
+            first_batch_limit: None,
+            refused_first_batch: false,
+            widest: 0,
         }
     }
 
@@ -1269,6 +1291,26 @@ impl Wanted {
         self.messages > 0
             && (self.selected_bytes >= self.max_selected_bytes
                 || self.held_bytes.saturating_add(held) > self.max_bytes)
+    }
+
+    /// Whether a limit turns away a batch that the read holds as `held`
+    /// bytes, which then ends the read. Asked of a batch wider than a chunk
+    /// before the read fetches the rest of it.
+    fn turns_away(&mut self, held: u64) -> bool {
+        self.refused_first_batch = self.messages == 0
+            && self
+                .first_batch_limit
+                .is_some_and(|limit| held > limit as u64);
+        self.limited |= self.refused_first_batch
+            || self.over_limit(usize::try_from(held).unwrap_or(usize::MAX));
+        self.limited
+    }
+
+    const fn check_first_batch(&self) -> Result<(), DiskFault> {
+        if self.refused_first_batch {
+            return Err(DiskFault::FirstBatchOverLimit);
+        }
+        Ok(())
     }
 
     /// Whether the batches taken so far reach past `offset`.
@@ -1332,10 +1374,10 @@ impl Wanted {
         {
             return false;
         }
-        if self.over_limit(held) {
-            self.limited = true;
+        if self.turns_away(held as u64) {
             return false;
         }
+        self.widest = self.widest.max(held);
         self.next_offset = header.base_offset + u64::from(header.message_count);
         self.messages += self.counted_messages(header);
         self.selected_bytes = self
@@ -1646,14 +1688,15 @@ async fn local_index_entry(
 /// Hand `visit` each whole batch of the local `segment` in `directory` from
 /// the position of the index entry `start` on, or from its first batch,
 /// until it returns false. A batch larger than [`LONG_TERM_READ_BYTES`] is
-/// read in one piece.
+/// read in one piece, unless a limit of `wanted` turns it away.
 ///
 /// The batch at the entry's position has to be the one the entry names.
 async fn walk_whole_segment(
     directory: &str,
     segment: &PlacedSegment,
     start: Option<IggyIndex>,
-    mut visit: impl FnMut(&[u8]) -> Result<bool, DiskFault>,
+    wanted: &mut Wanted,
+    mut visit: impl FnMut(&mut Wanted, &[u8]) -> Result<bool, DiskFault>,
 ) -> Result<(), DiskFault> {
     let mut position = start.map_or(0, |entry| entry.position);
     let mut unproven = start;
@@ -1679,7 +1722,7 @@ async fn walk_whole_segment(
                 needs = Some(total as u64);
                 break;
             }
-            if !visit(&rest[..total])? {
+            if !visit(wanted, &rest[..total])? {
                 return Ok(());
             }
             at += total;
@@ -1687,6 +1730,9 @@ async fn walk_whole_segment(
         if at == 0 {
             match needs {
                 Some(needs) if needs > len && position.saturating_add(needs) <= segment.size => {
+                    if wanted.turns_away(needs) {
+                        return Ok(());
+                    }
                     len = needs;
                     continue;
                 }
@@ -1920,6 +1966,7 @@ mod tests {
                     ),
             )),
             deadline: None,
+            first_batch_limit: None,
             prefix: ObjectPrefix {
                 stream_id: 1,
                 topic_id: 1,
@@ -2600,6 +2647,100 @@ mod tests {
             .sum();
 
         assert_eq!(plan.batch_bytes(1, 4).await, Ok(lengths));
+    }
+
+    /// The header of a batch tells the read that a limit turns it away, so
+    /// the read does not fetch the rest of it on a budget that has no room.
+    #[compio::test]
+    async fn given_a_batch_wider_than_the_limits_when_reading_should_stop_before_fetching_it() {
+        let (small, wide) = (1 << 10, 3 << 20);
+        let mut log = Vec::new();
+        for (offset, payload_len) in [(0, small), (1, wide)] {
+            let (blob, placed) = object_of_messages(1, 1, payload_len);
+            let mut header = placed.header;
+            header.base_offset = offset;
+            header.batch_length = (BATCH_HEADER_SIZE + blob.len()) as u64;
+            header.batch_checksum = header.checksum_for_blob(&blob);
+            let mut bytes = [0; BATCH_HEADER_SIZE];
+            header.encode_into(&mut bytes);
+            log.extend_from_slice(&bytes);
+            log.extend_from_slice(&blob);
+        }
+        let size = log.len() as u64;
+        // Past every chunk that a read takes to find the width of a batch.
+        let chunks_end = 2 * LONG_TERM_READ_BYTES;
+
+        let directory = tempfile::tempdir().unwrap();
+        // The rest of the wide batch is missing, so a read of it fails.
+        std::fs::write(
+            directory.path().join(format!("{:020}.log", 0)),
+            &log[..usize::try_from(chunks_end).unwrap()],
+        )
+        .unwrap();
+        let mut local = plan(&Rc::new(Objects::default()));
+        local.partition_dir =
+            PartitionDirResolution::Resolved(directory.path().to_string_lossy().into_owned());
+        local.segments = vec![PlacedSegment {
+            start_offset: 0,
+            end_offset: 1,
+            max_timestamp: 0,
+            size,
+            holds_placed: false,
+        }];
+
+        let objects = Rc::new(Objects::default());
+        let mut long_term = plan(&objects);
+        long_term.long_term = vec![ManifestSegment {
+            start_offset: 0,
+            end_offset: 1,
+            start_timestamp: 0,
+            end_timestamp: 0,
+            max_timestamp: 0,
+            size,
+            crc32c: 0,
+            hash: [0; iggy_object_store::SEGMENT_HASH_LEN],
+        }];
+        long_term.long_term_floor = Some(1);
+        let source = long_term.long_term_log(&long_term.long_term[0]);
+        let key_of = |object| {
+            layout().long_term_key(&iggy_object_store::LongTermKey {
+                prefix: source.key.prefix,
+                start_offset: 0,
+                end_offset: 1,
+                object,
+            })
+        };
+        objects.held.borrow_mut().extend([
+            (key_of(SegmentObject::Log), Bytes::from(log)),
+            (
+                key_of(SegmentObject::Index),
+                Bytes::from(vec![0; IGGY_INDEX_SIZE]),
+            ),
+        ]);
+
+        let limit = usize::try_from(LONG_TERM_READ_BYTES).unwrap();
+        for (name, mut plan) in [("local", local), ("long-term", long_term)] {
+            plan.first_batch_limit = Some(limit);
+            let from = |offset| MessageLookup::Offset {
+                offset,
+                count: 2,
+                ceiling: 1,
+            };
+            let wide = plan.read(from(1), limit, usize::MAX).await;
+            assert_eq!(wide.err(), Some(DiskFault::FirstBatchOverLimit), "{name}");
+            let both = plan.read(from(0), limit, usize::MAX).await.unwrap();
+            assert_eq!(both.batches.len(), 1, "{name}");
+            assert!(both.truncated, "{name}");
+        }
+        let log_key = key_of(SegmentObject::Log);
+        let asked = objects.asked.borrow();
+        assert!(
+            asked
+                .iter()
+                .filter(|(key, _)| *key == log_key)
+                .all(|(_, range)| range.end < chunks_end),
+            "{asked:?}"
+        );
     }
 
     /// A whole segment from offset 0 of `size` bytes, with four index

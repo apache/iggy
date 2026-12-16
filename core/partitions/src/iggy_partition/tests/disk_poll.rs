@@ -69,7 +69,7 @@ async fn read_disk_faults_closed_when_earlier_segment_unreadable() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![
@@ -154,7 +154,7 @@ async fn read_disk_serves_a_batch_wider_than_the_sized_chunk() {
         cut: false,
         deadline: None,
         bytes_per_message: Some(1),
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -250,7 +250,7 @@ async fn read_disk_faults_closed_when_earlier_segment_corrupt() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![
@@ -337,7 +337,7 @@ async fn read_disk_faults_closed_on_batch_checksum_mismatch() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum,
         segments: vec![DiskSegment {
@@ -385,7 +385,7 @@ fn file_less_plan(persisted: u64) -> DiskReadPlan {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         segments: vec![DiskSegment {
             start_offset: 0,
@@ -454,7 +454,7 @@ async fn read_disk_faults_closed_when_partition_dir_unresolvable() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         segments: vec![DiskSegment {
             start_offset: 0,
@@ -532,7 +532,7 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -575,7 +575,7 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -647,7 +647,7 @@ async fn read_disk_does_not_retain_fd_for_untracked_handle() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -743,7 +743,7 @@ async fn read_disk_reloads_sealed_index_to_skip_scan() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -856,7 +856,7 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -947,7 +947,7 @@ async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
         cut: false,
         deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {

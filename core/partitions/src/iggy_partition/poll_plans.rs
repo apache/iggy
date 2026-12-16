@@ -382,7 +382,7 @@ where
             namespace_raw: self.namespace().inner(),
             validate_checksum,
             bytes_per_message: self.mean_encoded_message_size(),
-            widest_batch_bytes: self.widest_committed_batch(),
+            first_batch_limit: None,
             read_settings,
         };
         // Snapshot the resident journal tail now (on the pump, under the
@@ -538,6 +538,7 @@ where
             resident: self.log.journal().inner.resident_message_entries(),
             remote: self.remote_segments.clone(),
             deadline: None,
+            first_batch_limit: None,
             prefix: crate::object_prefix(self.namespace(), self.created_revision()),
             long_term,
             long_term_floor: self.long_term_floor(),

@@ -256,3 +256,29 @@ async fn given_a_released_committed_placed_batch_when_retransmitted_should_ack_o
         "a placed batch that fails its checksum must not be acknowledged"
     );
 }
+
+#[compio::test]
+async fn given_a_limit_on_the_first_batch_when_polling_placed_batches_should_refuse_a_wider_one_and_learn_its_width()
+ {
+    let (_directory, mut partition, held, _) = Box::pin(placing_partition_to_poll()).await;
+    // A restart forgets what the partition committed before it.
+    partition.read_policy = crate::remote_segments::ReadPolicy::default();
+    for (limit, last, over_limit, widest) in [
+        (held - 1, None, true, 0),
+        (held, Some(RECEIVER_OPS - 1), false, held as u64),
+    ] {
+        let args = PollingArgs::new(iggy_common::PollingStrategy::offset(0), 10, false);
+        let result = partition
+            .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false)
+            .with_first_batch_limit(Some(limit))
+            .execute()
+            .await;
+        assert_eq!(result.first_batch_over_limit(), over_limit, "limit {limit}");
+        assert_eq!(result.last_matching_offset, last, "limit {limit}");
+        assert_eq!(
+            partition.read_policy.widest_batch(),
+            widest,
+            "limit {limit}"
+        );
+    }
+}

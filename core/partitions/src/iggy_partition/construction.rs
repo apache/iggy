@@ -122,7 +122,6 @@ where
             segment_verify_jobs: 0,
             index_fetches: Rc::new(IndexFetches::new(Rc::clone(&io_active), poll_history)),
             stats,
-            widest_batch_bytes: Cell::new(0),
             committed_bytes: 0,
             created_at: IggyTimestamp::now(),
             offset_space: OffsetSpace::default(),

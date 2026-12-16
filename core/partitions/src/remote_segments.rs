@@ -341,7 +341,8 @@ impl FreshReads {
 }
 
 /// The read settings of one incarnation of a partition, which every poll
-/// plan of it shares and reads at each read of the store.
+/// plan of it shares and reads at each read of the store, and what its reads
+/// learned of its batches.
 ///
 /// A plan runs off the pump, after plans built later may have run. Reading
 /// the shared value keeps an older plan from putting back a limit that the
@@ -350,15 +351,23 @@ impl FreshReads {
 /// that is gone.
 #[derive(Debug, Clone, Default)]
 pub struct ReadPolicy {
-    topic: Rc<Cell<(Option<usize>, Option<u64>)>>,
+    shared: Rc<SharedPolicy>,
     left: PartitionLeft,
+}
+
+#[derive(Debug, Default)]
+struct SharedPolicy {
+    /// The limit and readahead of the partition's topic.
+    topic: Cell<(Option<usize>, Option<u64>)>,
+    /// See [`ReadPolicy::widest_batch`].
+    widest_batch: Cell<u64>,
 }
 
 impl ReadPolicy {
     /// The incarnation reads with the limit and readahead of `settings`
     /// from now on.
     pub(crate) fn set(&self, settings: &PartitionReadSettings) {
-        self.topic.set((settings.limit, settings.read_ahead));
+        self.shared.topic.set((settings.limit, settings.read_ahead));
     }
 
     /// The incarnation left the shard, so its reads start no GET and keep
@@ -369,12 +378,25 @@ impl ReadPolicy {
 
     /// What a read reads with now.
     pub(crate) fn current(&self) -> PartitionReadSettings {
-        let (limit, read_ahead) = self.topic.get();
+        let (limit, read_ahead) = self.shared.topic.get();
         PartitionReadSettings {
             limit,
             read_ahead,
             left: Some(self.left.clone()),
         }
+    }
+
+    /// The bytes of the widest batch that the partition committed or that a
+    /// read of it met, so a read tells the next ones what it found.
+    ///
+    /// A high-water, never lowered, and 0 after a restart until a commit or a
+    /// read raises it, so a batch can still be wider.
+    pub(crate) fn widest_batch(&self) -> u64 {
+        self.shared.widest_batch.get()
+    }
+
+    pub(crate) fn note_batch(&self, bytes: u64) {
+        self.shared.widest_batch.set(self.widest_batch().max(bytes));
     }
 }
 

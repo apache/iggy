@@ -1615,25 +1615,16 @@ where
     }
 
     /// The bytes that a poll for `count` messages is expected to read, at
-    /// least the widest batch observed, as a read takes whole batches. `None`
-    /// while the partition has committed nothing.
+    /// least the widest batch the partition knows of, as a read takes whole
+    /// batches. `None` while the partition has committed nothing.
+    ///
+    /// An expectation, not a bound: a batch can be wider. A read that budgets
+    /// for it needs [`crate::PollPlan::with_first_batch_limit`].
     #[must_use]
     pub fn expected_poll_bytes(&self, count: u32) -> Option<u32> {
         let bytes = u64::from(self.mean_encoded_message_size()?)
             .saturating_mul(u64::from(count))
-            .max(self.widest_committed_batch());
+            .max(self.read_policy.widest_batch());
         Some(u32::try_from(bytes).unwrap_or(u32::MAX))
-    }
-
-    /// Widest observed committed batch, for the disk walk's chunk floor.
-    /// Recovered history starts unknown; each walk learns its own batch floor
-    /// when an incomplete batch requires an exact reread.
-    ///
-    /// A high-water, never lowered: retention cannot make an older batch
-    /// narrower, and the read path clamps it to the chunk ceiling anyway, so
-    /// the worst a stale value costs is the fixed-size read polls did before
-    /// they were sized at all.
-    pub(super) const fn widest_committed_batch(&self) -> u64 {
-        self.widest_batch_bytes.get()
     }
 }

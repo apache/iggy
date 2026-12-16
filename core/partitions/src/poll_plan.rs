@@ -203,11 +203,8 @@ pub struct DiskReadPlan {
     /// bound on what a read may return, since messages vary in size within a
     /// partition.
     pub(crate) bytes_per_message: Option<u32>,
-    /// Widest batch this partition has committed, which is the smallest read
-    /// that is guaranteed to contain a whole one. The walk cannot advance on a
-    /// chunk holding no complete batch, so a count-derived estimate below this
-    /// buys nothing and costs the re-read it triggers.
-    pub(crate) widest_batch_bytes: u64,
+    /// See [`PollPlan::with_first_batch_limit`].
+    pub(crate) first_batch_limit: Option<usize>,
     /// How the partition's reads of remote segments use the shard's cache.
     pub(crate) read_settings: ReadPolicy,
 }
@@ -363,6 +360,8 @@ pub struct PollReadResult {
     /// so later offsets may exist past this prefix.
     pub(crate) truncated: bool,
     pub(crate) read_error: Option<IggyError>,
+    /// See [`Self::first_batch_over_limit`].
+    pub(crate) first_batch_over_limit: bool,
 }
 
 impl PollReadResult {
@@ -528,6 +527,13 @@ impl PollReadResult {
         self.truncated
     }
 
+    /// Whether the read stopped, with nothing matched, at a batch wider than
+    /// the limit of [`PollPlan::with_first_batch_limit`].
+    #[must_use]
+    pub const fn first_batch_over_limit(&self) -> bool {
+        self.first_batch_over_limit
+    }
+
     /// Reject a read that failed before it matched anything. A valid prefix
     /// before a fault is served, and the next poll, which starts at the
     /// fault, reports it.
@@ -654,6 +660,22 @@ impl PollPlan {
         self
     }
 
+    /// Read no batch wider than `limit` ahead of the first match. The read
+    /// then ends without messages, as
+    /// [`PollReadResult::first_batch_over_limit`], so a caller that budgeted
+    /// less than the batch can budget for it and read again. `None` reads
+    /// that batch whatever its width.
+    #[must_use]
+    pub const fn with_first_batch_limit(mut self, limit: Option<usize>) -> Self {
+        if let PollTier::Disk { disk, .. } = &mut self.tier {
+            disk.first_batch_limit = limit;
+        }
+        if let PollTier::Placed { placed, .. } = &mut self.tier {
+            placed.first_batch_limit = limit;
+        }
+        self
+    }
+
     /// Read the captured snapshot without changing consumer progress.
     /// The owner decides whether legacy prefix results or strict errors apply.
     /// Deferred polls report every failure through [`PollReadResult::checked`].
@@ -668,7 +690,8 @@ impl PollPlan {
     /// sized to what a selection of `max_selected_bytes`, counted as
     /// [`PollReadResult::limit_bytes`] counts them, can still keep, and stop
     /// once it is full. The batch that holds the first match is read whatever
-    /// its width, so a poll always makes progress. A walk that a limit or a
+    /// its width, unless [`Self::with_first_batch_limit`] set a limit, so a
+    /// poll always makes progress. A walk that a limit or a
     /// fault stops early returns its contiguous prefix, marked
     /// [`PollReadResult::truncated`].
     pub async fn execute_with_limit(
@@ -678,6 +701,7 @@ impl PollPlan {
     ) -> PollReadResult {
         let mut read_error = None;
         let mut truncated = false;
+        let mut first_batch_over_limit = false;
         let (fragments, last_matching_offset, message_count) = match self.tier {
             PollTier::Empty => (PollFragments::new(), None, 0),
             PollTier::Resident {
@@ -695,6 +719,7 @@ impl PollPlan {
                     // Fail closed, as a disk read does: an answer without
                     // the batch that failed would skip its messages.
                     Err(fault) => {
+                        first_batch_over_limit = fault == DiskFault::FirstBatchOverLimit;
                         read_error = Some(fault.error());
                         (PollFragments::new(), None, 0)
                     }
@@ -721,6 +746,7 @@ impl PollPlan {
                 // falling forward to the journal here would splice the next
                 // resident op over the unreadable run and silently skip live data.
                 DiskReadOutcome::Faulted(fault) => {
+                    first_batch_over_limit = fault == DiskFault::FirstBatchOverLimit;
                     read_error = Some(fault.error());
                     (PollFragments::new(), None, 0)
                 }
@@ -774,6 +800,7 @@ impl PollPlan {
             message_count,
             truncated,
             read_error,
+            first_batch_over_limit,
         }
     }
 
@@ -803,6 +830,7 @@ impl PollPlan {
             message_count,
             truncated: false,
             read_error: None,
+            first_batch_over_limit: false,
         }
     }
 }
@@ -871,6 +899,8 @@ pub enum DiskFault {
     /// The object store refused a read for a reason no retry changes, or
     /// answered with bytes that are not the segment's.
     Tiered,
+    /// See [`PollPlan::with_first_batch_limit`].
+    FirstBatchOverLimit,
 }
 
 impl DiskFault {
@@ -878,7 +908,7 @@ impl DiskFault {
     /// no replica accepted, and clients retry it without an error.
     const fn error(self) -> IggyError {
         match self {
-            Self::Retryable => IggyError::TransientNotAccepted,
+            Self::Retryable | Self::FirstBatchOverLimit => IggyError::TransientNotAccepted,
             Self::Unreadable => IggyError::CannotReadMessage,
             Self::Tiered => IggyError::TieredReadFailed,
         }
@@ -1026,8 +1056,8 @@ impl DiskReadPlan {
     /// in one batch estimates below that batch, decodes nothing, and pays the
     /// quadrupling re-read below: at one message short of a full batch that is
     /// five times the bytes a flat megabyte read would have taken. So the
-    /// estimate is floored at the widest batch this partition has committed,
-    /// which is the smallest read guaranteed to hold a whole one.
+    /// estimate is floored at the widest batch this partition knows of, which is
+    /// the smallest read expected to hold a whole one.
     ///
     /// The result is still not a bound. Messages vary in size, the starting
     /// offset can sit inside a batch the index resolved before it, and a batch
@@ -1045,7 +1075,7 @@ impl DiskReadPlan {
                     .saturating_add(COMMAND_HEADER_SIZE as u64)
             })
             .min(usable)
-            .max(self.widest_batch_bytes)
+            .max(self.read_settings.widest_batch())
             .clamp(DISK_POLL_CHUNK_MIN, DISK_POLL_CHUNK_MAX)
     }
 
@@ -1291,6 +1321,7 @@ impl DiskReadPlan {
             let ChunkWalk {
                 consumed,
                 needed,
+                widest,
                 corrupt,
             } = walk_disk_chunk(
                 &chunk,
@@ -1306,6 +1337,7 @@ impl DiskReadPlan {
                 },
                 self.namespace_raw,
             );
+            self.read_settings.note_batch(widest as u64);
             walk.charge_chunk_fragments(fragments_before_chunk, &chunk);
             if walk.matched > 0 && walk.retained_bytes > walk.max_bytes {
                 walk.limited = true;
@@ -1333,6 +1365,9 @@ impl DiskReadPlan {
                 if needed as u64 > persisted - walk.position {
                     bytes.forget(walk.position, len);
                     return SegmentWalk::Faulted(bytes.unreadable());
+                }
+                if walk.matched == 0 && self.first_batch_limit.is_some_and(|limit| needed > limit) {
+                    return SegmentWalk::Faulted(DiskFault::FirstBatchOverLimit);
                 }
                 chunk_len = if needed > len {
                     walk.batch_read_floor = walk
@@ -1952,6 +1987,7 @@ fn walk_disk_chunk(
     let bytes: &[u8] = chunk;
     let mut cursor = 0usize;
     let mut needed = 0usize;
+    let mut widest = 0usize;
 
     while walk.matched < count && cursor + COMMAND_HEADER_SIZE <= bytes.len() {
         let batch = match batch::decode_batch_slice_with(&bytes[cursor..], integrity) {
@@ -1976,6 +2012,7 @@ fn walk_disk_chunk(
                 return ChunkWalk {
                     consumed: cursor.min(bytes.len()),
                     needed: 0,
+                    widest,
                     corrupt: true,
                 };
             }
@@ -1990,11 +2027,13 @@ fn walk_disk_chunk(
                 return ChunkWalk {
                     consumed: cursor,
                     needed: 0,
+                    widest,
                     corrupt: true,
                 };
             }
         };
         let total_size = batch.header.total_size();
+        widest = widest.max(total_size);
 
         if let Some(selection) = select_batch_slice(&batch, query, walk.matched) {
             // On disk a batch is the bare `[256B header][blob]`, so the batch
@@ -2016,6 +2055,7 @@ fn walk_disk_chunk(
     ChunkWalk {
         consumed: cursor.min(bytes.len()),
         needed,
+        widest,
         corrupt: false,
     }
 }
@@ -2028,6 +2068,8 @@ struct ChunkWalk {
     /// zero when that header could not be read. Lets the caller re-read
     /// exactly the batch instead of doubling its way up to it.
     needed: usize,
+    /// Bytes of the widest batch that decoded.
+    widest: usize,
     corrupt: bool,
 }
 
@@ -2162,6 +2204,8 @@ mod tests {
     }
 
     fn sizing_plan(bytes_per_message: Option<u32>, widest_batch_bytes: u64) -> DiskReadPlan {
+        let read_settings = ReadPolicy::default();
+        read_settings.note_batch(widest_batch_bytes);
         DiskReadPlan {
             partition_dir: PartitionDirResolution::NoFiles,
             remote: None,
@@ -2171,8 +2215,8 @@ mod tests {
             cut: false,
             deadline: None,
             bytes_per_message,
-            widest_batch_bytes,
-            read_settings: ReadPolicy::default(),
+            first_batch_limit: None,
+            read_settings,
             segments: Vec::new(),
             start_position: 0,
             start_index_offset: None,
@@ -2268,7 +2312,7 @@ mod tests {
             cut: false,
             deadline: None,
             bytes_per_message: None,
-            widest_batch_bytes: 0,
+            first_batch_limit: None,
             read_settings: ReadPolicy::default(),
             segments: Vec::new(),
             start_position: 0,
@@ -2447,7 +2491,7 @@ mod tests {
             cut: false,
             deadline: None,
             bytes_per_message: None,
-            widest_batch_bytes: 0,
+            first_batch_limit: None,
             read_settings: ReadPolicy::default(),
             segments: Vec::new(),
             start_position: 0,
@@ -2600,7 +2644,7 @@ mod tests {
                         cut: false,
                         deadline: None,
                         bytes_per_message: None,
-                        widest_batch_bytes: 0,
+                        first_batch_limit: None,
                         read_settings: ReadPolicy::default(),
                         segments: vec![DiskSegment {
                             start_offset: 0,
@@ -2738,7 +2782,7 @@ mod tests {
                     cut: false,
                     deadline: None,
                     bytes_per_message: None,
-                    widest_batch_bytes: 0,
+                    first_batch_limit: None,
                     read_settings: ReadPolicy::default(),
                     segments: vec![DiskSegment {
                         start_offset: 0,
@@ -2932,6 +2976,48 @@ mod tests {
     const DEFAULT_MAX_READ_BYTES: usize = 16 << 20;
     const DEFAULT_WALK_BUDGET: usize = DEFAULT_MAX_READ_BYTES / 3;
 
+    #[compio::test]
+    async fn given_a_limit_on_the_first_batch_when_it_is_wider_should_read_nothing_of_the_poll() {
+        const SMALL: u32 = 1 << 10;
+        const WIDE: u32 = 3 << 20;
+        let wide_bytes = disk_batch(WIDE, 0).len();
+        // (payloads, limit, messages read, whether the limit stopped the read)
+        let cases = [
+            (vec![WIDE, SMALL], None, 2, false),
+            (vec![WIDE, SMALL], Some(wide_bytes), 2, false),
+            (vec![WIDE, SMALL], Some(wide_bytes - 1), 0, true),
+            // Only the batch of the first match is under the limit.
+            (vec![SMALL, WIDE], Some(wide_bytes - 1), 2, false),
+        ];
+        for (payloads, limit, messages, over_limit) in cases {
+            let case = format!("payloads {payloads:?}, limit {limit:?}");
+            let directory = tempfile::tempdir().unwrap();
+            let bytes: Vec<u8> = (0..)
+                .zip(&payloads)
+                .flat_map(|(offset, payload)| disk_batch(*payload, offset))
+                .collect();
+            std::fs::write(directory.path().join("00000000000000000000.log"), &bytes).unwrap();
+            let plan = deferred_disk_poll(directory.path(), bytes.len(), 2);
+            let PollTier::Disk { disk, .. } = &plan.tier else {
+                panic!("a disk poll");
+            };
+            let policy = disk.read_settings.clone();
+
+            let result = plan
+                .with_first_batch_limit(limit)
+                .execute_with_limit(8 << 20, usize::MAX)
+                .await;
+
+            assert_eq!(result.first_batch_over_limit(), over_limit, "{case}");
+            assert_eq!(result.message_count(), messages, "{case}");
+            // Whoever does not read again with more must not take it for the
+            // end of the log.
+            assert_eq!(result.checked().is_err(), over_limit, "{case}");
+            let read = if over_limit { 0 } else { wide_bytes };
+            assert_eq!(policy.widest_batch(), read as u64, "{case}");
+        }
+    }
+
     /// A poll from offset 0 over the one segment in `directory`, for a
     /// partition without stats.
     fn deferred_disk_poll(directory: &std::path::Path, persisted: usize, count: u32) -> PollPlan {
@@ -2967,7 +3053,7 @@ mod tests {
                     cut: false,
                     deadline: None,
                     bytes_per_message: None,
-                    widest_batch_bytes: 0,
+                    first_batch_limit: None,
                     read_settings: ReadPolicy::default(),
                     segments: vec![DiskSegment {
                         start_offset: 0,

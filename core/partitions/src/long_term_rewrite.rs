@@ -1189,6 +1189,7 @@ mod tests {
                 resident: Vec::new(),
                 remote: Some(remote),
                 deadline: None,
+                first_batch_limit: None,
                 prefix: prefix(),
                 long_term: Vec::new(),
                 long_term_floor: None,
