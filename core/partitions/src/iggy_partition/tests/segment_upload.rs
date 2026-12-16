@@ -24,8 +24,8 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
-    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError,
-    UploadPace, upload_segment,
+    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadDemand,
+    UploadError, UploadPace, upload_segment,
 };
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -1006,6 +1006,46 @@ async fn given_a_backup_when_a_segment_becomes_uploadable_should_want_no_upload(
     partition.want_upload();
 
     assert!(!partition.take_upload_wanted());
+}
+
+#[compio::test]
+async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_the_newest_fill() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    for (segment, filled_in_secs) in partition.log.segments_mut().iter_mut().zip([100, 10]) {
+        segment.size = IggyByteSize::from(1_000);
+        segment.start_timestamp = 1_000_000;
+        segment.end_timestamp = 1_000_000 + filled_in_secs * 1_000_000;
+    }
+
+    let demand = |bytes_per_sec| UploadDemand {
+        bytes_per_sec,
+        segment_bytes: 1_000,
+    };
+    let twice = "two wait, so twice the rate";
+    assert_eq!(partition.upload_demand(), demand(200), "{twice}");
+
+    let oldest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&oldest).unwrap();
+    assert_eq!(partition.upload_demand(), demand(100));
+
+    let newest = partition.next_segment_upload().unwrap().record;
+    partition.note_segment_uploaded(&newest).unwrap();
+    let same = "the next segment fills as this one did";
+    assert_eq!(partition.upload_demand(), demand(100), "{same}");
+
+    partition.log.segments_mut()[1].end_timestamp = 1_000_000;
+    let at_once = "filled at once, which counts as one second";
+    assert_eq!(partition.upload_demand(), demand(1_000), "{at_once}");
+
+    let view = partition.consensus.view() + 1;
+    partition.consensus.set_view(view);
+    let backup = "a backup uploads nothing";
+    assert_eq!(
+        partition.upload_demand(),
+        UploadDemand::default(),
+        "{backup}"
+    );
 }
 
 #[compio::test]

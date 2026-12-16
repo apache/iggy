@@ -1958,6 +1958,7 @@ pub mod tests;
 
 pub use catch_up::{CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp};
 pub use primary_tenure::{PrimaryTenure, TenureReading};
+pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};

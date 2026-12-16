@@ -455,7 +455,8 @@ pub struct TierJobsConfig {
     #[serde(default = "default_demand_fetch_bytes")]
     #[config_env(leaf)]
     pub demand_fetch_bytes: IggyByteSize,
-    /// Segment uploads.
+    /// Uploads of sealed segments and the other puts of their job class, such
+    /// as manifests. Sealed segments leave one slot to the others.
     #[serde(default = "default_uploads")]
     pub uploads: u32,
     /// The bytes of the segments that uploads send. A segment larger than
