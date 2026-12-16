@@ -403,6 +403,11 @@ pub mod test_support {
 
     /// A QUIC server on a free local port, and the certificate it presents.
     pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
+        quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] on `address`.
+    pub fn quic_server_on(address: SocketAddr) -> (quinn::Endpoint, CertificateDer<'static>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
@@ -410,7 +415,7 @@ pub mod test_support {
         let config =
             quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
         (
-            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            quinn::Endpoint::server(config, address).unwrap(),
             certificate,
         )
     }

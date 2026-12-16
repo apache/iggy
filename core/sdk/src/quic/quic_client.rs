@@ -31,7 +31,6 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
 use tracing::error;
 
 /// QUIC client whose replica links share one session and operation driver.
@@ -114,7 +113,7 @@ impl QuicClient {
         let links = ReplicaLinks::new(
             Dialer::Quic {
                 config: Arc::clone(&config),
-                endpoint: OnceCell::new(),
+                endpoints: Box::default(),
                 client_config,
             },
             config.server_address.clone(),
