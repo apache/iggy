@@ -382,21 +382,26 @@ jobs:
 
       - name: Publish iggy_ipc
         if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
-        uses: ./.github/actions/rust/post-merge
+        uses: ./.github/actions/rust/post-merge # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
         with:
           package: iggy_ipc
           version: ${{ steps.versions.outputs.ipc }}
 
       - name: Wait for iggy_ipc to be available
         if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
-        uses: ./.github/actions/utils/wait-for-crate
+        uses: ./.github/actions/utils/wait-for-crate # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
         with:
           package: iggy_ipc
           version: ${{ steps.versions.outputs.ipc }}
 
       - name: Tag iggy_ipc
         if: inputs.dry_run == false && inputs.skip_tag_creation == false && contains(inputs.crates, 'rust-ipc')
-        uses: ./.github/actions/utils/create-git-tag
+        uses: ./.github/actions/utils/create-git-tag # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: "!gh auth git-credential"
         with:
           tag: ${{ steps.versions.outputs.ipc_tag }}
           commit: ${{ steps.resolve.outputs.commit }}
