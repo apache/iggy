@@ -34,13 +34,13 @@ runs:
   using: composite
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false
 
     - name: Setup Rust
-      uses: ./.github/actions/utils/setup-rust
+      uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
       with:
         read-cache: "false"
         # cargo-about reads `cargo metadata` and compiles nothing, so the job

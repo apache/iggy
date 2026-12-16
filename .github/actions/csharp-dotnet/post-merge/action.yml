@@ -31,7 +31,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup .NET
-      uses: actions/setup-dotnet@v6
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
       with:
         dotnet-version: "10.0.x"
 
@@ -42,6 +42,8 @@ runs:
       shell: bash
 
     - name: Validate package metadata
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
         cd foreign/csharp
         PACKAGE=$(dotnet msbuild ./Iggy_SDK -nologo -getProperty:PackageId)
@@ -51,8 +53,8 @@ runs:
           echo "❌ Iggy_SDK.csproj PackageId must be Apache.Iggy, got: $PACKAGE"
           exit 1
         fi
-        if [ "$VERSION" != "${{ inputs.version }}" ]; then
-          echo "❌ Iggy_SDK.csproj version ($VERSION) does not match ${{ inputs.version }}"
+        if [ "$VERSION" != "${INPUTS_VERSION}" ]; then
+          echo "❌ Iggy_SDK.csproj version ($VERSION) does not match ${INPUTS_VERSION}"
           exit 1
         fi
       shell: bash
@@ -70,13 +72,15 @@ runs:
       shell: bash
 
     - name: Pack NuGet packages
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
         cd foreign/csharp
 
         # Set version if provided
-        if [ -n "${{ inputs.version }}" ]; then
+        if [ -n "${INPUTS_VERSION}" ]; then
           dotnet pack ./Iggy_SDK -c Release \
-            -p:PackageVersion=${{ inputs.version }} \
+            "-p:PackageVersion=${INPUTS_VERSION}" \
             -o ./nupkgs \
             --no-build
         else
@@ -99,10 +103,11 @@ runs:
     - name: Publish to NuGet
       env:
         NUGET_API_KEY: ${{ steps.nuget-auth.outputs.NUGET_API_KEY }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
       run: |
         cd foreign/csharp
 
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
+        if [ "${INPUTS_DRY_RUN}" = "true" ]; then
           echo "🔍 Dry run - would publish these packages:"
           ls -la ./nupkgs/*.nupkg
 

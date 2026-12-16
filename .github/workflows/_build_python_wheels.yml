@@ -72,9 +72,10 @@ jobs:
             -o /tmp/copy-latest-from-master.sh
           chmod +x /tmp/copy-latest-from-master.sh
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
@@ -83,7 +84,7 @@ jobs:
           /tmp/copy-latest-from-master.sh apply
 
       - name: Setup Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -92,7 +93,7 @@ jobs:
         run: ./scripts/ci/wheel-interpreters.sh >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
       - name: Generate third-party license manifest
         run: |
@@ -106,7 +107,7 @@ jobs:
           ./scripts/ci/third-party-licenses.sh --generate --manifest foreign/python/Cargo.toml --output foreign/python/LICENSE-binary
 
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           working-directory: foreign/python
@@ -123,7 +124,7 @@ jobs:
 
       - name: Upload wheels
         if: inputs.upload_artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-linux-${{ matrix.target }}-${{ matrix.manylinux }}
           path: foreign/python/dist
@@ -142,9 +143,10 @@ jobs:
             -o /tmp/copy-latest-from-master.sh
           chmod +x /tmp/copy-latest-from-master.sh
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
@@ -153,7 +155,7 @@ jobs:
           /tmp/copy-latest-from-master.sh apply
 
       - name: Setup Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -162,12 +164,12 @@ jobs:
         run: ./scripts/ci/wheel-interpreters.sh >> "$GITHUB_OUTPUT"
 
       - name: Setup wheel Python versions
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ steps.interpreters.outputs.python_versions }}
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
 
       - name: Generate third-party license manifest
         run: |
@@ -188,7 +190,7 @@ jobs:
           ./scripts/ci/third-party-licenses.sh --generate --manifest foreign/python/Cargo.toml --output foreign/python/LICENSE-binary
 
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           working-directory: foreign/python
@@ -197,7 +199,7 @@ jobs:
 
       - name: Upload wheels
         if: inputs.upload_artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-macos-${{ matrix.target }}
           path: foreign/python/dist
@@ -223,9 +225,10 @@ jobs:
             -o /tmp/copy-latest-from-master.sh
           chmod +x /tmp/copy-latest-from-master.sh
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
@@ -235,13 +238,13 @@ jobs:
           /tmp/copy-latest-from-master.sh apply
 
       - name: Setup Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           architecture: x64
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: ./.github/actions/utils/setup-rust # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
         with:
           shared-key: python-wheels-windows
 
@@ -273,7 +276,7 @@ jobs:
           ./scripts/ci/third-party-licenses.sh --generate --manifest foreign/python/Cargo.toml --output foreign/python/LICENSE-binary
 
       - name: Build wheels
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: x86_64
           working-directory: foreign/python
@@ -282,7 +285,7 @@ jobs:
 
       - name: Upload wheels
         if: inputs.upload_artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-windows-x64-py${{ matrix.python-version }}
           path: foreign/python/dist
@@ -298,9 +301,10 @@ jobs:
             -o /tmp/copy-latest-from-master.sh
           chmod +x /tmp/copy-latest-from-master.sh
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
@@ -309,7 +313,7 @@ jobs:
           /tmp/copy-latest-from-master.sh apply
 
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           working-directory: foreign/python
@@ -317,7 +321,7 @@ jobs:
 
       - name: Upload sdist
         if: inputs.upload_artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-sdist
           path: foreign/python/dist
@@ -331,12 +335,13 @@ jobs:
     outputs:
       artifact_name: ${{ steps.output.outputs.artifact_name }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -345,7 +350,7 @@ jobs:
         run: ./scripts/ci/wheel-interpreters.sh >> "$GITHUB_OUTPUT"
 
       - name: Download all wheels
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
           merge-multiple: true
@@ -377,7 +382,7 @@ jobs:
           echo "**Total wheels built:** $(ls -1 dist/*.whl | wc -l)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload combined artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-wheels-all
           path: dist
@@ -391,10 +396,12 @@ jobs:
       # short count means one did not contribute. The counts use the
       # release commit's classifiers.
       - name: Verify wheel coverage
+        env:
+          STEPS_SUPPORT_OUTPUTS_COUNT: ${{ steps.support.outputs.count }}
         run: |
-          EXPECTED_LINUX=$((4 * ${{ steps.support.outputs.count }}))
-          EXPECTED_MACOS=$((2 * ${{ steps.support.outputs.count }}))
-          EXPECTED_WINDOWS=${{ steps.support.outputs.count }}
+          EXPECTED_LINUX=$((4 * STEPS_SUPPORT_OUTPUTS_COUNT))
+          EXPECTED_MACOS=$((2 * STEPS_SUPPORT_OUTPUTS_COUNT))
+          EXPECTED_WINDOWS=${STEPS_SUPPORT_OUTPUTS_COUNT}
           EXPECTED_SDIST=1
 
           missing=0

@@ -40,16 +40,18 @@ jobs:
         id: attempt
         shell: bash
         run: echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: $/.github/actions/utils/setup-rust
         with:
           install-system-dependencies: false
           free-disk-space: false
           read-cache: false
           save-cache: false
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.22.0
       - name: Check advisories
@@ -77,7 +79,7 @@ jobs:
       issues: write
     steps:
       - name: Open or update the issue
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           ADVISORY_IDS: ${{ needs.advisories.outputs.advisory_ids }}
           ADVISORY_RUN_ATTEMPT: ${{ needs.advisories.outputs.run_attempt }}

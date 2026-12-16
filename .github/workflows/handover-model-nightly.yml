@@ -57,8 +57,10 @@ jobs:
             args: "--ignored --nocapture --test-threads=1"
             filter: "given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe|given_overlapping_move_with_user_append|given_replicated_ordinary_writes|given_spontaneous_suspicion|given_groups_of_four_and_five|given_stale_write_completion"
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/utils/setup-rust
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/utils/setup-rust
         with:
           read-cache: "false"
           free-disk-space: "false"

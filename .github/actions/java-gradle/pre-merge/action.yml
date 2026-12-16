@@ -27,7 +27,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Java
-      uses: ./.github/actions/utils/setup-java
+      uses: $/.github/actions/utils/setup-java
       with:
         gradle-cache-disabled: "true"
 
@@ -64,12 +64,12 @@ runs:
 
     - name: Download runtime binaries
       if: inputs.task == 'test'
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
 
     - name: Start Iggy server
       if: inputs.task == 'test'
       id: iggy
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -81,7 +81,7 @@ runs:
     - name: Start Iggy server (no quorum)
       if: inputs.task == 'test'
       id: iggy-no-quorum
-      uses: ./.github/actions/utils/server-start-no-quorum
+      uses: $/.github/actions/utils/server-start-no-quorum
       with:
         name: java
 
@@ -101,7 +101,7 @@ runs:
     # Cluster node 1 below listens on 8093, the TCP port of this node, for WebSocket.
     - name: Stop Iggy server (no quorum)
       if: always() && inputs.task == 'test'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-no-quorum.outputs.pid_file }}
         log-file: ${{ steps.iggy-no-quorum.outputs.log_file }}
@@ -161,7 +161,7 @@ runs:
 
     - name: Stop Iggy server
       if: always() && inputs.task == 'test'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
@@ -172,7 +172,7 @@ runs:
     - name: Start Iggy VSR cluster node 0
       id: iggy-cluster-0
       if: inputs.task == 'test'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -188,7 +188,7 @@ runs:
     - name: Start Iggy VSR cluster node 1
       id: iggy-cluster-1
       if: inputs.task == 'test'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -229,14 +229,14 @@ runs:
 
     - name: Stop Iggy VSR cluster node 1
       if: always() && inputs.task == 'test'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-1.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-1.outputs.log_file }}
 
     - name: Stop Iggy VSR cluster node 0
       if: always() && inputs.task == 'test'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-0.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-0.outputs.log_file }}
@@ -246,7 +246,7 @@ runs:
     - name: Start Iggy server (TLS)
       id: iggy-tls
       if: inputs.task == 'test'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         wait-timeout-seconds: "90"
@@ -299,7 +299,7 @@ runs:
 
     - name: Stop Iggy server (TLS)
       if: always() && inputs.task == 'test'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-tls.outputs.pid_file }}
         log-file: ${{ steps.iggy-tls.outputs.log_file }}
@@ -322,7 +322,7 @@ runs:
         ls -l reports/java-server-logs
 
     - name: Test Summary
-      uses: test-summary/action@v2
+      uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2.6
       with:
         paths: |
           foreign/java/java-sdk/build/test-results/**/TEST-*.xml

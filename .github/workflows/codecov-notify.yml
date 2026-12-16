@@ -28,7 +28,7 @@ name: Codecov notify
 # names its own workflow "Pre-merge" can only notify for its own commit.
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- Notifies for the event SHA only; no checkout or artifact execution.
     workflows: ["Pre-merge", "Coverage baseline"]
     types: [completed]
 
@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Send Codecov notifications
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           run_command: send-notifications
           token: ${{ secrets.CODECOV_TOKEN }}
