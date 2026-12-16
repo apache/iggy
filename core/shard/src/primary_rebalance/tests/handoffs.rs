@@ -639,6 +639,41 @@ fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never
     }
 }
 
+/// The pass waits for the partition whose peers may answer last.
+#[test]
+fn given_partitions_with_different_heartbeat_intervals_when_a_member_does_not_answer_should_wait_for_the_longest()
+ {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let [short, long] = [0, 1].map(|partition_id| IggyNamespace::new(1, 1, partition_id));
+    for namespace in [short, long] {
+        insert_led_partition(&shard, namespace);
+    }
+    let consensus = partitions.get_by_ns(&long).unwrap().consensus();
+    let schedule = consensus.heartbeat_schedule();
+    consensus.set_heartbeat_schedule(HeartbeatSchedule {
+        idle_interval_ticks: 2 * schedule.idle_interval_ticks,
+        ..schedule
+    });
+    let wait = heartbeat_answer_wait(&shard, long);
+    assert!(wait > heartbeat_answer_wait(&shard, short));
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE], 0);
+    for tick in 0..wait {
+        shard.tick_primary_handoff();
+        assert_eq!(
+            handoffs_given(&shard),
+            [0; HANDOFF_NODES],
+            "a handoff on tick {tick}"
+        );
+        partitions.tick_clock().advance();
+    }
+    shard.tick_primary_handoff();
+
+    assert_eq!(handoffs_given(&shard)[usize::from(SOURCE)], 2);
+}
+
 /// A handoff to the only member left would hold its view change until the
 /// status timeout while that member probes for its view. The pass hands off
 /// nothing and ends once the member had the time to answer.
@@ -950,7 +985,7 @@ fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass(
         given: Box::new([0; HANDOFF_NODES]),
         leaving: 0,
         answers: HeartbeatAnswers::default(),
-        began_at: 0,
+        answers_due_at: 0,
     };
 
     shard.tick_primary_handoff();
