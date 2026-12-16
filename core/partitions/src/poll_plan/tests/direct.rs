@@ -264,6 +264,12 @@ async fn immediate_disk_read_charges_the_snapshot_and_keeps_a_paid_prefix() {
     let records = [first.as_slice(), &disk_batch(PAYLOAD, 1)].concat();
     std::fs::write(directory.path().join("00000000000000000000.log"), &records).unwrap();
     let mut plan = deferred_disk_poll(directory.path(), records.len(), 2);
+    let head = reply::header_charge().unwrap();
+    let tight = ByteBudget::new(head as u64);
+    let permit = plan.reserve_snapshot(&tight).unwrap();
+    assert_eq!(tight.used(), head as u64);
+    assert!(plan.reserve_snapshot(&tight).is_none());
+    drop(permit);
     let PollTier::Disk { resident_tail, .. } = &mut plan.tier else {
         unreachable!();
     };

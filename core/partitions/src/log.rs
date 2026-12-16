@@ -352,7 +352,8 @@ where
             handle.tracked.set(false);
             *handle.fd.borrow_mut() = None;
             *handle.index.borrow_mut() = None;
-            handle.offset_cursor.set(None);
+            handle.index_interval.set(None);
+            handle.continuation.set(None);
             // A read already waiting on I/O can populate only the old identity.
             handle
                 .identity

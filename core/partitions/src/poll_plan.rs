@@ -126,8 +126,8 @@ pub struct SealedSegmentReadState {
     /// `SEALED_READ_STATE_CAP` budget never counts. Set on touch, cleared on
     /// evict; plain `Cell`, all access is same-thread (`Rc` handle).
     pub(crate) tracked: Cell<bool>,
-    /// One hint per segment. Install and converge clear it with the descriptor.
-    pub(crate) offset_cursor: Cell<Option<OffsetCursor>>,
+    pub(crate) index_interval: Cell<Option<IndexInterval>>,
+    pub(crate) continuation: Cell<Option<Continuation>>,
     /// The last failed read of the segment's objects, kept until its backoff
     /// runs out. A client that retries meanwhile gets the same answer at once,
     /// and the store gets no request.
@@ -141,7 +141,8 @@ impl Default for SealedSegmentReadState {
             identity: Cell::new(LocalSegmentId::next()),
             index: RefCell::new(None),
             tracked: Cell::new(false),
-            offset_cursor: Cell::new(None),
+            index_interval: Cell::new(None),
+            continuation: Cell::new(None),
             remote_failure: Cell::new(None),
         }
     }
@@ -164,14 +165,17 @@ pub const REMOTE_FAILURE_BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// it.
 pub const REMOTE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// See [`SealedSegmentReadState::offset_cursor`].
+/// A count-limited poll must not displace another reader's sparse interval.
 #[derive(Debug, Clone, Copy)]
-pub enum OffsetCursor {
-    /// A sparse entry and its successor's offset, for file-backed lookups.
-    Indexed { entry: IggyIndex, valid_until: u64 },
-    /// Resume at this batch for exactly the next offset. A different reader
-    /// can replace the hint without changing what either poll returns.
-    Next { offset: u64, position: u64 },
+pub struct IndexInterval {
+    entry: IggyIndex,
+    valid_until: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Continuation {
+    offset: u64,
+    position: u64,
 }
 
 pub type SealedSegmentHandle = Rc<SealedSegmentReadState>;
@@ -626,7 +630,8 @@ impl PollPlan {
         let bytes = entries
             .iter()
             .map(Frozen::allocation_bytes)
-            .fold(slots, usize::saturating_add);
+            .fold(slots, usize::saturating_add)
+            .max(reply::header_charge()?);
         if bytes <= IMMEDIATE_REPLY_BYTES {
             return budget.try_acquire(bytes);
         }
@@ -993,7 +998,7 @@ struct DiskWalk {
     /// The index entry the walk starts from, until the batch at its position
     /// proves to be the one it names.
     unproven_entry: Option<IggyIndex>,
-    resume: Option<OffsetCursor>,
+    resume: Option<Continuation>,
     #[cfg(feature = "poll-diagnostics")]
     requested_bytes: u64,
     #[cfg(feature = "poll-diagnostics")]
@@ -1250,7 +1255,7 @@ impl DiskReadPlan {
                         && matches!(bytes, SegmentBytes::File(..))
                         && identity == segment.read_state.identity.get()
                     {
-                        segment.read_state.offset_cursor.set(Some(resume));
+                        segment.read_state.continuation.set(Some(resume));
                     }
                     walk.position = 0;
                 }
@@ -1273,10 +1278,10 @@ impl DiskReadPlan {
         max_bytes: usize,
     ) -> Result<DiskWalk, DiskFault> {
         if let MessageLookup::Offset { offset, .. } = query
-            && let Some(OffsetCursor::Next {
+            && let Some(Continuation {
                 offset: next,
                 position,
-            }) = first.read_state.offset_cursor.get()
+            }) = first.read_state.continuation.get()
             && next == offset
             && position < first.persisted
         {
@@ -1787,10 +1792,8 @@ impl DiskReadPlan {
         // No resident index, so this is the file-backed path a sequential
         // consumer would otherwise binary-search on disk every poll: answer
         // from the memoized interval when the query lands inside it.
-        if let (
-            MessageLookup::Offset { offset, .. },
-            Some(OffsetCursor::Indexed { entry, valid_until }),
-        ) = (query, handle.offset_cursor.get())
+        if let (MessageLookup::Offset { offset, .. }, Some(IndexInterval { entry, valid_until })) =
+            (query, handle.index_interval.get())
             && offset >= entry.offset
             && offset < valid_until
         {
@@ -1834,7 +1837,7 @@ impl DiskReadPlan {
                             return None;
                         }
                         if segment.sealed && identity == handle.identity.get() {
-                            handle.offset_cursor.set(Some(OffsetCursor::Indexed {
+                            handle.index_interval.set(Some(IndexInterval {
                                 entry,
                                 valid_until: successor_offset.unwrap_or(u64::MAX),
                             }));
@@ -2138,7 +2141,7 @@ fn walk_disk_chunk(
                 } else {
                     cursor
                 };
-                walk.resume = Some(OffsetCursor::Next {
+                walk.resume = Some(Continuation {
                     offset,
                     position: walk.position + resume as u64,
                 });
@@ -2602,11 +2605,15 @@ mod tests {
         // to cover the run between that entry and the requested offset.
         assert_eq!(first, Ok(Some(IggyIndex::new(20, 3, 200))));
         assert!(matches!(
-            handle.offset_cursor.get(),
-            Some(OffsetCursor::Indexed { entry, valid_until: 30 })
+            handle.index_interval.get(),
+            Some(IndexInterval { entry, valid_until: 30 })
                 if entry == IggyIndex::new(20, 3, 200)
         ));
 
+        handle.continuation.set(Some(Continuation {
+            offset: 26,
+            position: 250,
+        }));
         // Delete the index file: an in-interval re-poll must still resolve
         // (proof the cursor answered with zero index-file reads)...
         std::fs::remove_dir_all(&dir).expect("remove dir");

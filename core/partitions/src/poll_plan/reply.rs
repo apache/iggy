@@ -83,6 +83,10 @@ pub async fn extend_reply(records: &mut Owned<MESSAGE_ALIGN>, mut source: &[u8],
     }
 }
 
+pub(super) fn header_charge() -> Option<usize> {
+    Frozen::<MESSAGE_ALIGN>::allocation_size(HEADER_SIZE + POLL_RESPONSE_HEADER_SIZE)
+}
+
 impl PollReadResult {
     /// Memory this result keeps alive, counting every backing allocation once
     /// however many fragments slice it.
@@ -129,9 +133,7 @@ impl PollReadResult {
         const RECORD_BYTES: usize = IMMEDIATE_REPLY_BYTES - 2 * MESSAGE_ALIGN;
         const TARGET_BYTES: usize = REPLY_TARGET - 2 * MESSAGE_ALIGN;
         const _: () = assert!(RECORD_BYTES >= MAX_RECORD_SIZE);
-        let head =
-            Frozen::<MESSAGE_ALIGN>::allocation_size(HEADER_SIZE + POLL_RESPONSE_HEADER_SIZE)
-                .ok_or(IggyError::InvalidSizeBytes)?;
+        let head = header_charge().ok_or(IggyError::InvalidSizeBytes)?;
         if self.fragments.is_empty() {
             if self.truncated && self.read_error.is_none() {
                 return Err(IggyError::TransientNotAccepted);
