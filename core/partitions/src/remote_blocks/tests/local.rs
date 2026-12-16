@@ -162,6 +162,55 @@ async fn given_a_cached_prefix_when_crossing_the_active_tail_should_read_only_th
 }
 
 #[compio::test]
+async fn given_a_cached_prefix_when_copying_the_tail_should_keep_its_charge_until_assembled() {
+    let dir = tempfile::tempdir().unwrap();
+    if !direct_test_supported(dir.path()).await {
+        return;
+    }
+    let path = dir.path().join("segment.log");
+    let tail = 3 * BLOCK / 4;
+    let committed = BLOCK + tail;
+    let bytes = object(committed);
+    fs::write(&path, &bytes).unwrap();
+    let cache = ReadCache::new(settings(CACHE_BYTES, 0));
+    let segment = LocalSegment::new(LocalSegmentId::next(), committed, false);
+    let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
+    file.read_range(0, 1).await.unwrap();
+    let mut read = Box::pin(file.read_range(0, bytes.len()));
+    loop {
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        let metrics = cache.take_metrics();
+        if metrics.local_bypass_bytes != 0 {
+            assert_eq!(metrics.local_demand_bytes_in_flight, tail);
+            break;
+        }
+        settle().await;
+    }
+    assert_eq!(read.await.unwrap().as_slice(), &bytes[..]);
+    assert_eq!(cache.take_metrics().local_demand_bytes_in_flight, 0);
+}
+
+#[compio::test]
+async fn given_a_short_final_read_when_joining_the_first_block_should_return_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    if !direct_test_supported(dir.path()).await {
+        return;
+    }
+    let path = dir.path().join("segment.log");
+    let bytes = object(DISK_POLL_CHUNK_MAX);
+    fs::write(&path, &bytes).unwrap();
+    let cache = ReadCache::new(settings(CACHE_BYTES, 0));
+    let committed = DISK_POLL_CHUNK_MAX + BLOCK;
+    let segment = LocalSegment::new(LocalSegmentId::next(), committed, true);
+    let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
+    let mut wide = Box::pin(file.read_range(0, bytes.len() + BLOCK_LEN));
+    assert!(futures::poll!(wide.as_mut()).is_pending());
+    assert_eq!(file.read_range(0, 1).await.unwrap().as_slice(), &bytes[..1]);
+    assert!(matches!(wide.await, Err(DiskFault::Retryable)));
+    assert!(cache.fetching.borrow().is_empty());
+}
+
+#[compio::test]
 async fn zero_cache_still_bounds_device_reads_and_keeps_no_blocks() {
     let dir = tempfile::tempdir().unwrap();
     if !direct_test_supported(dir.path()).await {
@@ -703,7 +752,8 @@ async fn polls_share_a_submitted_direct_read_but_do_not_queue_behind_speculation
         fetched,
     };
     let disk = DataFile::open(&path, DiskIo::Direct).await.unwrap();
-    let mut ahead = Box::pin(flight.fetch_local(LocalSource::Open(disk)));
+    let mut senders = std::iter::empty();
+    let mut ahead = Box::pin(flight.fetch_local(LocalSource::Open(disk), &mut senders));
     let permit = cache.speculative.acquire(2 * BLOCK_SIZE).await;
     assert!(futures::poll!(ahead.as_mut()).is_pending());
     assert_eq!(

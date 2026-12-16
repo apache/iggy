@@ -1577,41 +1577,39 @@ impl ReadCache {
             object,
             fetched,
         };
-        let (runtime, task): (&dyn ReadRuntime, _) = match source {
+        let (runtime, source): (&dyn ReadRuntime, _) = match source {
             BlockSource::Remote(blocks, key_of) => {
                 let objects = match kind {
                     FetchKind::Demand => Rc::clone(&blocks.demand),
                     FetchKind::Ahead => Rc::clone(&blocks.ahead),
                 };
-                (
-                    &*blocks.runtime,
-                    Either::Left(flight.fetch(objects, key_of())),
-                )
+                (&*blocks.runtime, Either::Left((objects, key_of())))
             }
             BlockSource::Local(file) => (
                 &CompioRuntime,
-                Either::Right(flight.fetch_local(local::LocalSource::Open(file.clone()))),
+                Either::Right(local::LocalSource::Open(file.clone())),
             ),
             BlockSource::NextLocal(directory, offset) => {
                 let path = format!("{directory}/{offset:0>20}.log");
                 (
                     &CompioRuntime,
-                    Either::Right(flight.fetch_local(local::LocalSource::Next(path))),
+                    Either::Right(local::LocalSource::Next(path)),
                 )
             }
         };
         runtime.spawn(
             async move {
-                match task.await {
-                    Ok(blocks) => {
-                        for (done, block) in senders.into_iter().zip(blocks) {
-                            let _: Option<()> = done.send(Ok(block)).ok();
-                        }
-                    }
-                    Err(fault) => {
-                        for done in senders {
-                            let _: Option<()> = done.send(Err(fault)).ok();
-                        }
+                let mut senders = senders.into_iter();
+                let result = match source {
+                    Either::Left((objects, key)) => flight
+                        .fetch(objects, key)
+                        .await
+                        .map(|blocks| deliver(&mut senders, blocks)),
+                    Either::Right(source) => flight.fetch_local(source, &mut senders).await,
+                };
+                if let Err(fault) = result {
+                    for done in senders {
+                        let _: Option<()> = done.send(Err(fault)).ok();
                     }
                 }
             }
@@ -1895,11 +1893,18 @@ impl Fetched {
 
 type RunOutcome = Result<Vec<Bytes>, DiskFault>;
 type BlockFetch = Shared<oneshot::Receiver<Result<Bytes, DiskFault>>>;
+type BlockSender = oneshot::Sender<Result<Bytes, DiskFault>>;
+
+fn deliver(senders: &mut impl Iterator<Item = BlockSender>, blocks: Vec<Bytes>) {
+    for (block, done) in blocks.into_iter().zip(senders) {
+        let _: Option<()> = done.send(Ok(block)).ok();
+    }
+}
 
 enum AheadFetch {
     Queued,
     Submitted,
-    Joined(oneshot::Sender<Result<Bytes, DiskFault>>, BlockFetch),
+    Joined(BlockSender, BlockFetch),
 }
 
 impl AheadFetch {

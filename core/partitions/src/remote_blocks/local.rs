@@ -25,13 +25,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use iggy_object_store::ObjectPrefix;
-use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, covering_extent};
+use server_common::disk_io::{BLOCK_SIZE, BytePermit, DataFile, DiskIo, covering_extent};
 use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use tracing::warn;
 
 use super::{
-    AheadFetch, BlockSource, FetchKind, Flight, NextSegment, OWN_STORE, ObjectId, ObjectName,
-    ReadCache, ReadOwner, RunOutcome, assemble,
+    AheadFetch, BlockSender, BlockSource, FetchKind, Flight, NextSegment, OWN_STORE, ObjectId,
+    ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
 };
 use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, REPLY_COPY_STRIDE};
 use crate::remote_segments::ReadPolicy;
@@ -187,12 +187,15 @@ impl LocalFile {
                 .blocks(reading, object, source, &range, next, poll_offset)
                 .await?
             {
-                if cached_end < end {
+                let _tail_permit = if cached_end < end {
                     let tail =
                         usize::try_from(end - cached_end).map_err(|_| DiskFault::Unreadable)?;
-                    let bytes = self.bypass(cache, cached_end, tail).await?;
+                    let (bytes, permit) = self.bypass(cache, cached_end, tail).await?;
                     held.blocks.push(Bytes::from_owner(bytes));
-                }
+                    Some(permit)
+                } else {
+                    None
+                };
                 return assemble(
                     &held.blocks,
                     held.first,
@@ -204,7 +207,9 @@ impl LocalFile {
                 .map_err(|_| DiskFault::Unreadable);
             }
         }
-        self.bypass(cache, offset, length).await
+        self.bypass(cache, offset, length)
+            .await
+            .map(|(bytes, _)| bytes)
     }
 
     async fn bypass(
@@ -212,14 +217,14 @@ impl LocalFile {
         cache: &ReadCache,
         offset: u64,
         length: usize,
-    ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
+    ) -> Result<(Frozen<BLOCK_SIZE>, BytePermit), DiskFault> {
         let (_, _, extent) = covering_extent(offset, length).map_err(|_| DiskFault::Unreadable)?;
-        let _permit = cache.demand.acquire(extent).await;
+        let permit = cache.demand.acquire(extent).await;
         let bytes = read_file(&self.file, offset, length).await?;
         let mut counted = cache.counted.get();
         counted.local_bypass_bytes += length as u64;
         cache.counted.set(counted);
-        Ok(bytes)
+        Ok((bytes, permit))
     }
 
     pub(crate) fn forget(&self, offset: u64, length: usize) {
@@ -239,7 +244,11 @@ impl LocalFile {
 }
 
 impl Flight {
-    pub(super) async fn fetch_local(self, source: LocalSource) -> RunOutcome {
+    pub(super) async fn fetch_local(
+        self,
+        source: LocalSource,
+        senders: &mut impl Iterator<Item = BlockSender>,
+    ) -> Result<(), DiskFault> {
         let super::Fetched::Blocks(run) = &self.fetched else {
             return Err(DiskFault::Unreadable);
         };
@@ -263,32 +272,38 @@ impl Flight {
                 .await
                 .map_err(|_| DiskFault::Retryable)?,
         };
-        if self.kind == FetchKind::Ahead {
-            let mut remaining = run.clone();
-            while !self.reading.left_shard()
-                && let Some(missing) = self.submit_ahead(&mut remaining)
-            {
-                let missing_range = self.object.bytes_of(&missing, block_bytes);
-                let blocks = read_blocks(&file, missing_range, block_bytes).await?;
-                self.cache.keep(
-                    self.kind,
-                    &self.reading,
-                    self.object,
-                    &super::Fetched::Blocks(missing),
-                    &blocks,
-                );
-            }
-            return Ok(Vec::new());
+        let mut remaining = run.clone();
+        while !remaining.is_empty() {
+            let missing = match self.kind {
+                FetchKind::Ahead => {
+                    if self.reading.left_shard() {
+                        break;
+                    }
+                    let Some(missing) = self.submit_ahead(&mut remaining) else {
+                        break;
+                    };
+                    missing
+                }
+                FetchKind::Demand => {
+                    let start = remaining.start;
+                    remaining.start = remaining
+                        .end
+                        .min(start.saturating_add(read_width(block_bytes)));
+                    start..remaining.start
+                }
+            };
+            let missing_range = self.object.bytes_of(&missing, block_bytes);
+            let blocks = read_blocks(&file, missing_range, block_bytes).await?;
+            self.cache.keep(
+                self.kind,
+                &self.reading,
+                self.object,
+                &super::Fetched::Blocks(missing),
+                &blocks,
+            );
+            deliver(senders, blocks);
         }
-        let blocks = read_blocks(&file, range, block_bytes).await?;
-        self.cache.keep(
-            self.kind,
-            &self.reading,
-            self.object,
-            &self.fetched,
-            &blocks,
-        );
-        Ok(blocks)
+        Ok(())
     }
 
     // Demand can fill any part of a queued run while the file or byte
@@ -350,40 +365,35 @@ async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> Ru
         let block = read_file(file, range.start, length).await?;
         return Ok(vec![Bytes::from_owner(block)]);
     }
-    let mut blocks = Vec::with_capacity(usize::try_from(count).map_err(|_| DiskFault::Unreadable)?);
-    let mut offset = range.start;
-    while offset < range.end {
-        let remaining = (range.end - offset).div_ceil(block_bytes);
-        let width = remaining.min(read_width(block_bytes));
-        let mut buffers =
-            Vec::with_capacity(usize::try_from(width).map_err(|_| DiskFault::Unreadable)?);
-        let start = offset;
-        for _ in 0..width {
-            let logical = block_bytes.min(range.end - offset);
-            let capacity = usize::try_from(logical)
-                .map_err(|_| DiskFault::Unreadable)?
-                .next_multiple_of(BLOCK_SIZE);
-            // compio builds readv's iovecs from initialized slices.
-            buffers.push(Owned::zeroed(capacity));
-            offset += logical;
-        }
-        let (read, buffers) = file.read_vectored_at(start, buffers).await.map_err(|error| {
+    debug_assert!(count <= read_width(block_bytes));
+    let count = usize::try_from(count).map_err(|_| DiskFault::Unreadable)?;
+    let start = range.start;
+    let mut buffers = Vec::with_capacity(count);
+    for index in 0..count {
+        let logical = block_bytes.min(range.end - start - index as u64 * block_bytes);
+        let capacity = usize::try_from(logical)
+            .map_err(|_| DiskFault::Unreadable)?
+            .next_multiple_of(BLOCK_SIZE);
+        // compio builds readv's iovecs from initialized slices.
+        buffers.push(Owned::zeroed(capacity));
+    }
+    let (read, buffers) = file.read_vectored_at(start, buffers).await.map_err(|error| {
             warn!(target: "iggy.partitions.diag", plane = "partitions", start, %error, "direct segment read failed");
             DiskFault::Retryable
         })?;
-        if (read as u64) < offset - start {
-            warn!(target: "iggy.partitions.diag", plane = "partitions", start, read, required = offset - start, "short direct segment read");
+    if (read as u64) < range.end - start {
+        warn!(target: "iggy.partitions.diag", plane = "partitions", start, read, required = range.end - start, "short direct segment read");
+        return Err(DiskFault::Retryable);
+    }
+    let mut blocks = Vec::with_capacity(count);
+    for (index, buffer) in (0..).zip(buffers) {
+        let at = start + index * block_bytes;
+        let logical =
+            usize::try_from(block_bytes.min(range.end - at)).map_err(|_| DiskFault::Unreadable)?;
+        if buffer.as_slice().len() < logical {
             return Err(DiskFault::Retryable);
         }
-        for (index, buffer) in (0..).zip(buffers) {
-            let at = start + index * block_bytes;
-            let logical = usize::try_from(block_bytes.min(range.end - at))
-                .map_err(|_| DiskFault::Unreadable)?;
-            if buffer.as_slice().len() < logical {
-                return Err(DiskFault::Retryable);
-            }
-            blocks.push(Bytes::from_owner(buffer).slice(..logical));
-        }
+        blocks.push(Bytes::from_owner(buffer).slice(..logical));
     }
     Ok(blocks)
 }
