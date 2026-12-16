@@ -1224,6 +1224,81 @@ async fn given_ended_write_retries_when_a_topic_does_not_tell_its_partitions_sho
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_no_cached_route_when_the_count_lookup_is_refused_at_a_shutdown_should_take_one_deadline()
+ {
+    const BATCHES: usize = 3;
+    for partitioning in [
+        Partitioning::balanced(),
+        Partitioning::messages_key_str("key").unwrap(),
+    ] {
+        let (cluster, plain) = connected_producer().await;
+        cluster.script(
+            &endpoint(0),
+            GET_TOPIC_CODE,
+            std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+                .take(REFUSALS * 100),
+        );
+        let (failures, failed) = flume::unbounded();
+        let producer = background_builder(plain.core.client.clone())
+            .partitioning(partitioning)
+            .background(
+                BackgroundConfig::builder()
+                    .batch_size(1)
+                    .error_callback(Arc::new(Box::new(FailedBatches(failures))))
+                    .build(),
+            )
+            .build();
+        for _ in 0..BATCHES {
+            producer.send(vec![message(b"new")]).await.unwrap();
+        }
+        // The worker takes the sends one by one, since the stop would merge them.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stopped = Instant::now();
+
+        producer.shutdown().await;
+
+        assert!(
+            stopped.elapsed() <= OPERATION_TIMEOUT + Duration::from_secs(1),
+            "{:?}",
+            stopped.elapsed()
+        );
+        assert_eq!(cluster.count(SEND_MESSAGES_CODE), 0);
+        let failed: Vec<_> = failed.drain().collect();
+        assert_eq!(failed.len(), BATCHES);
+        for failure in failed {
+            assert_eq!(*failure.cause, IggyError::TransientNotAccepted);
+            assert_eq!(failure.messages[0].payload, Bytes::from_static(b"new"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_count_lookup_refused_past_its_deadline_when_the_topic_answers_should_write_the_batch()
+ {
+    let (cluster, plain) = connected_producer().await;
+    cluster.script(
+        &endpoint(0),
+        GET_TOPIC_CODE,
+        std::iter::repeat_with(|| Answer::Refuse(IggyError::TransientNotAccepted))
+            .take(REFUSALS * 100),
+    );
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
+    let producer = background_builder(plain.core.client.clone())
+        .partitioning(Partitioning::balanced())
+        .build();
+    producer.send(vec![message(b"new")]).await.unwrap();
+    tokio::time::sleep(2 * OPERATION_TIMEOUT).await;
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 0);
+
+    cluster.unscript(&endpoint(0), GET_TOPIC_CODE);
+    cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(1))]);
+    tokio::time::sleep(OPERATION_TIMEOUT).await;
+
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+    producer.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_ended_write_retries_when_no_batch_waits_behind_a_refusal_should_ask_its_partition_again()
  {
     let (cluster, plain) = connected_producer().await;
