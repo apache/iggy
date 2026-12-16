@@ -475,8 +475,8 @@ fn add_infrastructure_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
         | BenchmarkKind::BalancedConsumerGroup
         | BenchmarkKind::BalancedProducer
         | BenchmarkKind::EndToEndProducingConsumerGroup => DEFAULT_BALANCED_NUMBER_OF_STREAMS.get(),
+        BenchmarkKind::PinnedConsumer => args.consumers(),
         BenchmarkKind::PinnedProducer
-        | BenchmarkKind::PinnedConsumer
         | BenchmarkKind::PinnedProducerAndConsumer
         | BenchmarkKind::EndToEndProducingConsumer => DEFAULT_PINNED_NUMBER_OF_STREAMS.get(),
     };
@@ -625,6 +625,15 @@ mod tests {
     fn reproduced_commands_preserve_consumer_only_and_end_to_end_topologies() {
         for arguments in [
             vec!["iggy-bench", "pinned-consumer", "tcp"],
+            vec![
+                "iggy-bench",
+                "pinned-consumer",
+                "-c",
+                "12",
+                "-s",
+                "6",
+                "tcp",
+            ],
             vec!["iggy-bench", "balanced-consumer-group", "tcp"],
             vec!["iggy-bench", "end-to-end-producing-consumer-group", "tcp"],
             vec![
@@ -648,6 +657,7 @@ mod tests {
             let mut reproduced = IggyBenchArgs::try_parse_from(arguments).unwrap();
             reproduced.validate();
             assert_eq!(reproduced.streams(), original.streams(), "{command}");
+            assert_eq!(reproduced.consumers(), original.consumers(), "{command}");
             assert_eq!(
                 reproduced.number_of_partitions(),
                 original.number_of_partitions(),
