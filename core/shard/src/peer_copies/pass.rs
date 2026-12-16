@@ -218,7 +218,8 @@ pub trait PeerReads {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<u64, ObjectStoreError>>;
 
-    /// Reads that hold one read slot of the peer until they drop, for the
+    /// Reads that hold one read slot of the peer until they drop or the
+    /// scope of `token` is cancelled, which fails the reads left, for the
     /// object that one put streams through this node. That put fails when
     /// its body stops coming, so these reads never queue behind another
     /// read, and no more objects stream at once than the peer has slots.
@@ -709,6 +710,41 @@ impl CopyPassOutcome {
     }
 }
 
+/// The scopes of the jobs of one pass, which the pass shares with the shard.
+/// A job that waits for a slot starts without the pass being polled, so
+/// whoever ends the pass cancels its jobs here.
+#[derive(Default)]
+pub struct PassScopes {
+    /// The jobs on this cluster's store.
+    jobs: TierScope,
+    /// The copies and the reads of the peer's store, which a pass that goes
+    /// on can stop.
+    halt: Halt,
+}
+
+impl PassScopes {
+    /// End the pass: none of its jobs starts or goes on.
+    pub fn cancel(&self) {
+        self.jobs.cancel();
+        self.halt.set();
+    }
+
+    /// The scope of the jobs on this cluster's store, cancelled only once
+    /// the pass ends.
+    pub(super) fn token(&self) -> TierScopeToken {
+        self.jobs.token()
+    }
+}
+
+/// Cancels the jobs of a pass that ended, or whose future dropped.
+struct CancelOnDrop<'a>(&'a PassScopes);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Why a pass stopped before it did all it could.
 enum Stopped {
     /// The removal marker of the copy is stored.
@@ -790,8 +826,10 @@ impl CopyPass {
         self,
         own: &dyn PeerCopyStore,
         peer: Option<Rc<dyn PeerReads>>,
-        token: &TierScopeToken,
+        scopes: &PassScopes,
     ) -> CopyPassOutcome {
+        let _cancels_at_end = CancelOnDrop(scopes);
+        let token = &scopes.token();
         let mut outcome = CopyPassOutcome {
             queued: self
                 .pending
@@ -836,12 +874,9 @@ impl CopyPass {
         }
         outcome.held = Some(held);
         let stopped = {
-            // Dropped with the pass, so no job of a pass that stopped early
-            // starts or goes on after it.
-            let scope = TierScope::new();
-            let jobs = scope.token();
-            let watch = pin!(self.watch_removal(own, &clock, &jobs));
-            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, &jobs));
+            let watch = pin!(self.watch_removal(own, &clock, token));
+            let changes =
+                pin!(self.change_copy(own, &vanished, peer, &mut outcome, &clock, scopes));
             match token
                 .run_until_cancelled(future::select(watch, changes))
                 .await
@@ -880,8 +915,9 @@ impl CopyPass {
         peer: Option<Rc<dyn PeerReads>>,
         outcome: &mut CopyPassOutcome,
         clock: &PassClock<'_>,
-        token: &TierScopeToken,
+        scopes: &PassScopes,
     ) {
+        let token = &scopes.token();
         if let Err(error) = self.unlist(own, vanished, outcome, token).await {
             // The held manifest may still list the vanished segments, so the
             // next pass reads the copy again rather than serve them.
@@ -894,7 +930,7 @@ impl CopyPass {
             return;
         }
         if let Some(peer) = peer
-            && let Err(error) = self.copy_missing(own, &*peer, outcome, clock, token).await
+            && let Err(error) = self.copy_missing(own, &*peer, outcome, clock, scopes).await
         {
             outcome.error = Some(error);
         }
@@ -1215,16 +1251,19 @@ impl CopyPass {
     /// objects are stored, in one version with the copies that ended while
     /// the version before was stored. A segment whose copy fails leaves the
     /// others to go on. Once a version cannot be stored, no copy sends
-    /// another request, and the pass waits for the requests in flight, which
-    /// count as store writes of the node until they end.
+    /// another request or reads more of the peer, and the pass waits for the
+    /// writes in flight, which count as store writes of the node until they
+    /// end.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
         peer: &dyn PeerReads,
         outcome: &mut CopyPassOutcome,
         clock: &PassClock<'_>,
-        token: &TierScopeToken,
+        scopes: &PassScopes,
     ) -> Result<(), String> {
+        let token = &scopes.token();
+        let halt = &scopes.halt;
         let Some(held) = outcome.held.as_ref() else {
             return Ok(());
         };
@@ -1237,11 +1276,10 @@ impl CopyPass {
             let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
             self.store_manifest(own, empty, outcome, token).await?;
         }
-        let halt = Halt::default();
         let reach = Reach {
             own,
             peer,
-            halt: &halt,
+            halt,
             token,
         };
         let mut copies: FuturesUnordered<_> = attempts
@@ -1610,8 +1648,9 @@ impl CopyPass {
                 }
             }
         };
-        // Inside the wait, so a halted pass asks for no slot.
-        let held = async { peer.hold(token).await };
+        // Inside the wait, so a halted pass asks for no slot. Under the halt,
+        // so the put of a halted pass ends at its next read.
+        let held = async { peer.hold(&halt.token()).await };
         let reads = halt.or_wait(held).await.map_err(failed)?;
         // Weak, so a put that never starts does not keep the read slot.
         let body = streamed(Rc::downgrade(&reads), object.from.to_owned(), object.size);
@@ -1900,8 +1939,9 @@ impl CopyPass {
     }
 }
 
-/// Stops the copies of a pass once it is set or dropped: none of them sends
-/// another request, and the ones that wait for a slot give up.
+/// Stops the copies of a pass once it is set: none of them sends another
+/// request, the ones that wait for a slot give up, and the reads of the peer
+/// end, also those of a put that runs.
 #[derive(Default)]
 struct Halt(TierScope);
 
