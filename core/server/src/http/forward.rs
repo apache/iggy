@@ -209,9 +209,10 @@ const MAX_IN_FLIGHT_FORWARDS: u32 = 128;
 
 /// Bound on a relayed response body, enforced twice: against a declared
 /// `content-length` before the read, and as a running cap on the streamed
-/// bytes so a length-less reply is bounded too. Successful poll responses
-/// stream separately because their automatic commit may already have advanced
-/// progress, so rejecting their total size would discard acknowledged data.
+/// bytes so a length-less reply is bounded too. Successful partition replies
+/// stream separately: the primary already acknowledged them, and a committing
+/// poll's automatic commit may already have advanced progress, so rejecting
+/// their total size would discard acknowledged data.
 const RESPONSE_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Pre-allocation hint cap for a relayed body: honest control-plane replies
@@ -797,7 +798,7 @@ async fn relay_to_primary(
     };
     match outcome {
         AttemptOutcome::Relay(response) => AttemptOutcome::Relay(match guard.take() {
-            Some(guard) if request.method == Method::GET && response.status().is_success() => {
+            Some(guard) if response.status().is_success() => {
                 retain_forward_guard(response, guard, FORWARD_ATTEMPT_TIMEOUT)
             }
             _ => response,
@@ -1266,7 +1267,7 @@ async fn attempt(
     let request = builder.headers(headers).body(body.clone()).build();
     let attempt = async {
         let response = client.execute(request).await?;
-        Ok(classify_forwarded_reply(response, method, kind).await)
+        Ok(classify_forwarded_reply(response, kind).await)
     };
     match compio::time::timeout(timeout, attempt).await {
         Err(_elapsed) => Ok(AttemptOutcome::Relay(forward_timeout(kind))),
@@ -1288,11 +1289,7 @@ fn forward_timeout(kind: RelayKind) -> Response {
     )
 }
 
-async fn classify_forwarded_reply(
-    response: cyper::Response,
-    method: &Method,
-    kind: RelayKind,
-) -> AttemptOutcome {
+async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) -> AttemptOutcome {
     if proof_refused(
         response.status(),
         response.headers(),
@@ -1314,8 +1311,8 @@ async fn classify_forwarded_reply(
         .headers()
         .get(PARTITION_PRIMARY_HEADER)
         .and_then(|value| value.to_str().ok()?.parse().ok());
-    if method == Method::GET && matches!(kind, RelayKind::Partition(_)) && status.is_success() {
-        let mut response = Response::new(stream_poll_body(response.bytes_stream()));
+    if matches!(kind, RelayKind::Partition(_)) && status.is_success() {
+        let mut response = Response::new(stream_partition_body(response.bytes_stream()));
         *response.status_mut() = status;
         for (name, value) in relayed_headers {
             let _: Option<HeaderValue> = response.headers_mut().insert(name, value);
@@ -1356,7 +1353,9 @@ async fn classify_forwarded_reply(
     classify_reply(status, relayed_headers, Bytes::from(body), kind, hint)
 }
 
-fn stream_poll_body(stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 'static) -> Body {
+fn stream_partition_body(
+    stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 'static,
+) -> Body {
     let stream = futures::stream::try_unfold(Box::pin(stream), |mut stream| async move {
         match compio::time::timeout(FORWARD_ATTEMPT_TIMEOUT, stream.next()).await {
             Ok(Some(Ok(bytes))) => Ok(Some((bytes, stream))),
@@ -1364,7 +1363,7 @@ fn stream_poll_body(stream: impl Stream<Item = Result<Bytes, cyper::Error>> + 's
             Ok(Some(Err(error))) => Err(std::io::Error::other(error.to_string())),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "forwarded poll response stalled",
+                "relayed partition response stalled",
             )),
         }
     });
@@ -1405,7 +1404,7 @@ fn retain_forward_guard(
                     let _: Option<Option<Result<Bytes, std::io::Error>>> = sender
                         .force_send(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "forwarded poll response stalled",
+                            "relayed partition response stalled",
                         )))
                         .ok();
                     break;
