@@ -29,7 +29,7 @@ use bytes::Bytes;
 use iggy_object_store::{
     KeyLayout, ManifestSegment, ManifestWriter, MemoryStore, ObjectPrefix, ObjectStore,
     PartitionManifest, PutBody, PutOptions, ReadOnlyStore, RecordingStore, SEGMENT_HASH_LEN,
-    SegmentKey, SegmentObject, StoreIdentity,
+    SegmentKey, SegmentObject, StoreIdentity, TierJobClass,
 };
 
 const ORIGIN: &str = "dc-a";
@@ -255,6 +255,38 @@ async fn given_a_copy_that_an_earlier_primary_stored_when_a_new_segment_hangs_sh
     let owner = copier(own).await;
 
     serves_the_first_segment_while_the_second_copies(&owner).await;
+}
+
+/// The copy of the second segment holds a read slot of the peer, whose read
+/// never answers.
+#[compio::test]
+async fn given_a_pass_in_flight_when_its_partition_leads_no_more_or_is_no_target_should_cancel_it()
+{
+    for leads in [false, true] {
+        let owner = copier(MemoryStore::new()).await;
+        serves_the_first_segment_while_the_second_copies(&owner).await;
+        let peers = owner.peer_stores();
+        let reads = peers.get(ORIGIN).unwrap().service().unwrap();
+        assert_eq!(reads.load(TierJobClass::PeerCopy).running, 1);
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        let targets = if leads {
+            Vec::new()
+        } else {
+            partition.consensus().begin_state_transfer_await();
+            assert!(!partition.state_machines_current());
+            vec![PeerCopyTarget {
+                namespace: namespace(),
+                created_revision: partition.created_revision(),
+                origin: ORIGIN.to_owned(),
+            }]
+        };
+
+        owner.on_peer_copy_pass(IggyTimestamp::now(), targets);
+
+        until(&owner, |_| reads.load(TierJobClass::PeerCopy).running == 0).await;
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        assert!(partition.peer_copy().is_none(), "leads: {leads}");
+    }
 }
 
 #[compio::test]
