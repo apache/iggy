@@ -1400,6 +1400,38 @@ async fn given_readahead_of_one_store_at_its_cap_when_another_store_reads_in_ord
     assert_eq!(cache.ahead_fetches(StoreSlot(1)), 1);
 }
 
+/// The copies of peers are in the node's own store, and one tier service
+/// reads them all. Readahead queued past its slots would hold back its
+/// housekeeping.
+#[compio::test]
+async fn given_readahead_of_one_peer_copy_at_the_cap_when_other_reads_of_the_own_store_run_should_fetch_nothing_more_ahead()
+ {
+    let executor = Recording::holding(true).await;
+    let cache = ReadCache::new(ReadCacheSettings {
+        read_ahead_fetches: 1,
+        ..settings(CACHE_BYTES, READ_AHEAD)
+    });
+    let copy =
+        |slot| RemoteSegments::peer_copy(executor.clone(), layout(), Some(&cache), StoreSlot(slot));
+    let own = RemoteSegments::cached(executor.clone(), layout(), &cache);
+
+    for remote in [&copy(0x81), &copy(0x82), &own] {
+        for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+            assert_eq!(read(remote, range.clone()).await, Ok(expected(range)));
+        }
+    }
+    settle().await;
+
+    assert_eq!(cache.ahead_fetches(OWN_STORE), 1);
+    let count = |class| {
+        let requests = executor.requests();
+        requests.iter().filter(|(of, _)| *of == class).count()
+    };
+    assert_eq!(count(TierJobClass::SpeculativeFetch), 1);
+    // Each reads its own bytes, though all of them name one key here.
+    assert_eq!(count(TierJobClass::DemandFetch), 3 * 2);
+}
+
 #[compio::test]
 async fn given_two_stores_that_name_one_key_when_both_read_through_one_cache_should_each_get_their_own_bytes()
  {

@@ -501,9 +501,10 @@ impl RemoteSegments {
 
     /// Reads of the copy that the node keeps of a geo peer's segments in its
     /// own store, under `layout`, the root of the copy, through the tier
-    /// service `executor`. They go through `cache` as the store in `slot`
-    /// when the cache keeps what reads fetch. The node's own store is always
-    /// open, whatever the peer's state.
+    /// service `executor` of that store. They go through `cache` as the store
+    /// in `slot` when the cache keeps what reads fetch, and share the bound on
+    /// readahead with the reads of the own store. The node's own store is
+    /// always open, whatever the peer's state.
     #[must_use]
     pub fn peer_copy<E>(
         executor: E,
@@ -515,20 +516,17 @@ impl RemoteSegments {
         E: TierExecutor + Clone + 'static,
     {
         let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
-        match cache.filter(|cache| cache.keeps_fetched()) {
-            Some(cache) => Self::through_cache(
-                demand,
-                Rc::new(ExecutorObjects::with_class(
-                    executor,
-                    TierJobClass::SpeculativeFetch,
-                )),
-                layout,
-                cache,
-                slot,
-                Rc::new(OwnStoreGate),
-            ),
-            None => Self::new(demand, layout),
-        }
+        let Some(cache) = cache.filter(|cache| cache.keeps_fetched()) else {
+            return Self::new(demand, layout);
+        };
+        let ahead = Rc::new(ExecutorObjects::with_class(
+            executor,
+            TierJobClass::SpeculativeFetch,
+        ));
+        let gate = Rc::new(OwnStoreGate);
+        let mut remote = Self::through_cache(demand, ahead, layout, cache, slot, gate);
+        remote.blocks = remote.blocks.map(RemoteBlocks::on_own_service);
+        remote
     }
 
     /// Read the node's own store through `cache`, and fetch ahead through

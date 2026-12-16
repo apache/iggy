@@ -103,11 +103,11 @@ pub struct ReadCacheSettings {
     /// Bytes that readahead fetches in front of a sequential reader at most,
     /// in whole blocks. 0 turns readahead off.
     pub read_ahead: u64,
-    /// Readahead fetches that the shard has in flight at most from each
-    /// store, the slots of the speculative fetches of the store's tier
-    /// service. The tier service starts the fetches of a class in the order
-    /// they came, and one queued behind many others can start after its
-    /// reader went past its blocks.
+    /// Readahead fetches that the shard has in flight at most on each tier
+    /// service, the slots of its speculative fetches. The node's own store
+    /// and the copies of peers in it share one service. A service starts the
+    /// fetches of a class in the order they came, and one queued behind many
+    /// others can start after its reader went past its blocks.
     pub read_ahead_fetches: usize,
     /// Bytes of one readahead fetch at most, the byte cap of its speculative
     /// fetches, past which the tier service would start a fetch alone.
@@ -246,7 +246,8 @@ pub struct ReadCache {
     /// when reads fetched its blocks meanwhile, and no longer than
     /// [`READ_AHEAD_WAIT_MAX`].
     fetching_ahead: RefCell<BTreeMap<CacheKey, AheadFetch>>,
-    /// Readahead fetches in flight, for each store.
+    /// Readahead fetches in flight on each tier service, under
+    /// [`RemoteBlocks::ahead_service`].
     ahead_fetches: RefCell<BTreeMap<StoreSlot, usize>>,
     /// See [`ReadCacheSettings::read_ahead_fetches`].
     ahead_fetches_max: usize,
@@ -301,11 +302,12 @@ impl ReadCache {
         self.keeps_fetched
     }
 
-    /// Readahead fetches in flight from the store in `store`.
-    fn ahead_fetches(&self, store: StoreSlot) -> usize {
+    /// Readahead fetches in flight on the tier service of the store in
+    /// `service`.
+    fn ahead_fetches(&self, service: StoreSlot) -> usize {
         self.ahead_fetches
             .borrow()
-            .get(&store)
+            .get(&service)
             .copied()
             .unwrap_or(0)
     }
@@ -654,6 +656,10 @@ pub struct RemoteBlocks {
     /// Reads for readahead. Their class starts only while no demand fetch
     /// waits, so a read waits for one only once it started.
     ahead: Rc<dyn RemoteObjects>,
+    /// The store whose tier service runs the GETs, which bounds how many of
+    /// readahead are in flight. [`Self::store`], unless several stores are
+    /// read through one service.
+    ahead_service: StoreSlot,
     /// The identity that the gate admitted last, `None` before it admitted
     /// one or once it refused.
     admitted: Cell<Option<u128>>,
@@ -679,6 +685,7 @@ impl RemoteBlocks {
             gate,
             demand,
             ahead,
+            ahead_service: store,
             admitted: Cell::new(None),
             runtime,
         }
@@ -705,6 +712,14 @@ impl RemoteBlocks {
     #[must_use]
     pub(crate) fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    /// Count readahead with that of the node's own store, whose tier service
+    /// runs the GETs.
+    #[must_use]
+    pub(crate) const fn on_own_service(mut self) -> Self {
+        self.ahead_service = OWN_STORE;
         self
     }
 
@@ -1264,8 +1279,8 @@ impl RemoteBlocks {
     }
 
     /// Fetch the ones of `blocks` of `object` that no cache or GET holds,
-    /// unless too many readahead fetches of its store are in flight. No GET
-    /// of readahead is longer than its byte cap allows.
+    /// unless too many readahead fetches of its tier service are in flight.
+    /// No GET of readahead is longer than its byte cap allows.
     fn fetch_ahead(
         &self,
         reading: &Reading,
@@ -1274,7 +1289,7 @@ impl RemoteBlocks {
         blocks: RangeInclusive<u64>,
     ) {
         let read_cache = &self.cache;
-        if read_cache.ahead_fetches(object.store) >= read_cache.ahead_fetches_max
+        if read_cache.ahead_fetches(self.ahead_service) >= read_cache.ahead_fetches_max
             || read_cache.ahead_run_blocks_max == 0
         {
             return;
@@ -1302,7 +1317,7 @@ impl RemoteBlocks {
             let (Some(start), Some(end)) = (run.first(), run.last()) else {
                 continue;
             };
-            if read_cache.ahead_fetches(object.store) >= read_cache.ahead_fetches_max {
+            if read_cache.ahead_fetches(self.ahead_service) >= read_cache.ahead_fetches_max {
                 return;
             }
             let _: RunFetch = self.start_fetch(
@@ -1665,6 +1680,8 @@ struct Flight {
     fetched: Fetched,
     /// See [`AheadState`], unused for a demand GET.
     ahead: Rc<AheadState>,
+    /// See [`RemoteBlocks::ahead_service`].
+    ahead_service: StoreSlot,
     runtime: Rc<dyn ReadRuntime>,
 }
 
@@ -1700,7 +1717,7 @@ impl Flight {
                 *cache
                     .ahead_fetches
                     .borrow_mut()
-                    .entry(object.store)
+                    .entry(blocks.ahead_service)
                     .or_default() += 1;
                 &blocks.ahead
             }
@@ -1713,6 +1730,7 @@ impl Flight {
             object,
             fetched,
             ahead: state,
+            ahead_service: blocks.ahead_service,
             runtime: Rc::clone(&blocks.runtime),
         }
     }
@@ -1822,10 +1840,10 @@ impl Drop for Flight {
                     let _: Option<AheadFetch> = fetching_ahead.remove(&key);
                 }
                 let mut ahead_fetches = self.cache.ahead_fetches.borrow_mut();
-                if let Some(in_flight) = ahead_fetches.get_mut(&self.object.store) {
+                if let Some(in_flight) = ahead_fetches.get_mut(&self.ahead_service) {
                     *in_flight = in_flight.saturating_sub(1);
                     if *in_flight == 0 {
-                        let _: Option<usize> = ahead_fetches.remove(&self.object.store);
+                        let _: Option<usize> = ahead_fetches.remove(&self.ahead_service);
                     }
                 }
             }
