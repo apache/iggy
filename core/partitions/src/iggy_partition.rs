@@ -333,8 +333,9 @@ where
     /// it can tell in-order delivery from a stopped one.
     pub gap_journal_head: Cell<Option<u64>>,
     /// Whether this replica kept up with its commit point lately, which a
-    /// primary move reads before it picks this replica.
-    pub catch_up: CatchUp,
+    /// primary move reads before it picks this replica. Boxed, so that a
+    /// partition stays within one size class of the allocator.
+    pub catch_up: Box<CatchUp>,
     /// The views this replica led, so that the shard can tell a primary it
     /// handed off from one it lost.
     pub primary_tenure: PrimaryTenure,
