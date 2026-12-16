@@ -68,6 +68,10 @@ use crate::rewrite_share::RewriteShare;
 
 const PREPARE_HEADER_SIZE: usize = size_of::<PrepareHeader>();
 
+/// The alignment of the buffer of a [`PreparePack`], which its size is a
+/// multiple of.
+const PACK_ALIGN: usize = 4096;
+
 /// Placed batches one read of a segment asks the disk for.
 const PLACED_PER_READ: u64 = 256;
 
@@ -254,7 +258,12 @@ impl PlacedReadPlan {
         let collected = self.collect_log(&mut wanted, true).await?;
         wanted.check_first_batch()?;
         self.read_settings.note_batch(wanted.widest as u64);
-        batches.reserve(collected.len());
+        let room = collected.iter().map(|batch| match batch {
+            LogBatch::Placed(_) => prepare_stride(batch.encoded_len()),
+            LogBatch::Whole { .. } | LogBatch::Stored { .. } => 0,
+        });
+        let mut pack = PreparePack::with_room(room.sum());
+        let mut whole = Vec::with_capacity(collected.len());
         let mut run: Vec<PlacedBatch> = Vec::new();
         for batch in collected {
             match batch {
@@ -263,20 +272,23 @@ impl PlacedReadPlan {
                         .last()
                         .is_some_and(|last| last.placement.object_id != placed.placement.object_id)
                     {
-                        self.assemble_run(&run, &mut batches).await?;
+                        self.assemble_run(&run, &mut pack).await?;
                         run.clear();
                     }
                     run.push(placed);
+                    whole.push(None);
                 }
-                LogBatch::Whole { prepare, .. } => {
-                    self.assemble_run(&run, &mut batches).await?;
-                    run.clear();
-                    batches.push(prepare);
-                }
+                LogBatch::Whole { prepare, .. } => whole.push(Some(prepare)),
                 LogBatch::Stored { .. } => return Err(DiskFault::Unreadable),
             }
         }
-        self.assemble_run(&run, &mut batches).await?;
+        self.assemble_run(&run, &mut pack).await?;
+        let mut packed = pack.into_prepares();
+        batches.extend(
+            whole
+                .into_iter()
+                .filter_map(|whole| whole.or_else(|| packed.next())),
+        );
         Ok(PlacedRead {
             batches,
             truncated: wanted.limited,
@@ -298,18 +310,18 @@ impl PlacedReadPlan {
     }
 
     /// Put each batch of `run`, placed batches of one fresh object, back
-    /// together into `batches`.
+    /// together into `pack`.
     async fn assemble_run(
         &self,
         run: &[PlacedBatch],
-        batches: &mut Vec<Frozen<4096>>,
+        pack: &mut PreparePack,
     ) -> Result<(), DiskFault> {
         if run.is_empty() {
             return Ok(());
         }
         let fetched = self.fetch_blobs(run).await?;
         for placed in run {
-            batches.push(self.assemble(placed, &fetched).await?);
+            self.assemble(placed, &fetched, pack).await?;
         }
         Ok(())
     }
@@ -605,7 +617,9 @@ impl PlacedReadPlan {
                     .take()
                     .is_none_or(|entry| entry_names_batch(&entry, chunk.as_slice()));
                 let taken = if named {
-                    take_whole_batches(chunk.as_slice(), wanted, batches)
+                    take_whole_batches(chunk.as_slice(), wanted, |_, prepare| {
+                        batches.push(prepare);
+                    })
                 } else {
                     Err(DiskFault::Tiered)
                 };
@@ -672,18 +686,8 @@ impl PlacedReadPlan {
             if !segment.holds_placed {
                 let start = local_index_entry(directory, segment, wanted).await;
                 if with_messages {
-                    walk_whole_segment(directory, segment, start, wanted, |wanted, bytes| {
-                        if wanted.is_full() {
-                            return Ok(false);
-                        }
-                        let batch = decode_batch_slice(bytes).map_err(|_| DiskFault::Unreadable)?;
-                        if wanted.admit(&batch.header, bytes.len()) {
-                            taken.push(LogBatch::Whole {
-                                header: batch.header,
-                                prepare: whole_prepare(&batch.header, batch.blob())?,
-                            });
-                        }
-                        Ok(!wanted.is_full())
+                    walk_whole_segment(directory, segment, start, wanted, |header, prepare| {
+                        taken.push(LogBatch::Whole { header, prepare });
                     })
                     .await?;
                 } else {
@@ -935,14 +939,15 @@ impl PlacedReadPlan {
         .await
     }
 
-    /// The whole batch of `placed`: its header with the batch checksum it
-    /// has over its messages, and the messages its placement names, out of
-    /// `fetched` when they are there.
+    /// Put the whole batch of `placed` into `pack`: its header with the batch
+    /// checksum it has over its messages, and the messages its placement
+    /// names, out of `fetched` when they are there.
     async fn assemble(
         &self,
         placed: &PlacedBatch,
         fetched: &FreshReads,
-    ) -> Result<Frozen<4096>, DiskFault> {
+        pack: &mut PreparePack,
+    ) -> Result<(), DiskFault> {
         // A shard that has not connected its store yet cannot read the
         // messages now, and can once it has.
         let remote = self.remote.as_deref().ok_or(DiskFault::Retryable)?;
@@ -966,7 +971,7 @@ impl PlacedReadPlan {
             )
             .await?
         };
-        whole_prepare(&whole_header(placed, &blob)?, &blob)
+        pack.push(&whole_header(placed, &blob)?, &blob)
     }
 
     /// One wait on the object store `remote`, which ends at the poll's
@@ -1166,24 +1171,84 @@ async fn joined(mut pieces: Vec<Bytes>, share: &mut RewriteShare) -> Bytes {
     joined.freeze()
 }
 
-/// The prepare a partition of whole batches would hold for the batch of
-/// `header` and `blob`, which is what the selection of messages reads.
-fn whole_prepare(header: &BatchHeader, blob: &[u8]) -> Result<Frozen<4096>, DiskFault> {
-    let total = PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE + blob.len();
-    let mut prepare = Owned::<4096>::zeroed(total);
-    let bytes = prepare.as_mut_slice();
-    header.encode_into(&mut bytes[PREPARE_HEADER_SIZE..PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE]);
-    bytes[PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE..].copy_from_slice(blob);
-    let prepare_header =
-        bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut bytes[..PREPARE_HEADER_SIZE]);
-    prepare_header.command = Command::Prepare;
-    prepare_header.operation = Operation::SendMessages;
-    prepare_header.size = u32::try_from(total).map_err(|_| DiskFault::Unreadable)?;
-    Ok(prepare.into())
+/// The prepares of the batches that a read puts back together, in one
+/// allocation.
+///
+/// An allocation has the alignment of a disk page. With one for each batch, a
+/// read of small batches would spend most of its bytes on that.
+struct PreparePack {
+    bytes: Owned<PACK_ALIGN>,
+    /// Where each prepare is in `bytes`.
+    prepares: Vec<Range<usize>>,
+    used: usize,
 }
 
-/// Bytes of the allocation that [`whole_prepare`] makes for a batch of
-/// `encoded` bytes, its header and its messages.
+impl PreparePack {
+    /// A pack for batches whose [`prepare_stride`]s add up to `bytes`.
+    fn with_room(bytes: usize) -> Self {
+        Self {
+            bytes: Owned::zeroed(bytes),
+            prepares: Vec::new(),
+            used: 0,
+        }
+    }
+
+    /// Add the prepare a partition of whole batches would hold for the batch
+    /// of `header` and `blob`, which is what the selection of messages reads.
+    fn push(&mut self, header: &BatchHeader, blob: &[u8]) -> Result<(), DiskFault> {
+        let total = PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE + blob.len();
+        let at = self.used..self.used + total;
+        let bytes = self
+            .bytes
+            .as_mut_slice()
+            .get_mut(at.clone())
+            .ok_or(DiskFault::Unreadable)?;
+        header
+            .encode_into(&mut bytes[PREPARE_HEADER_SIZE..PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE]);
+        bytes[PREPARE_HEADER_SIZE + BATCH_HEADER_SIZE..].copy_from_slice(blob);
+        let prepare_header =
+            bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut bytes[..PREPARE_HEADER_SIZE]);
+        prepare_header.command = Command::Prepare;
+        prepare_header.operation = Operation::SendMessages;
+        prepare_header.size = u32::try_from(total).map_err(|_| DiskFault::Unreadable)?;
+        self.used += prepare_stride(BATCH_HEADER_SIZE + blob.len());
+        self.prepares.push(at);
+        Ok(())
+    }
+
+    fn into_prepares(self) -> impl Iterator<Item = Frozen<4096>> {
+        let bytes = Frozen::from(self.bytes);
+        self.prepares.into_iter().map(move |at| bytes.slice(at))
+    }
+}
+
+/// Bytes that the prepare of a batch of `encoded` bytes, its header and its
+/// messages, takes in a [`PreparePack`]: its own, up to where the header of
+/// the next prepare can start.
+fn prepare_stride(encoded: usize) -> usize {
+    PREPARE_HEADER_SIZE
+        .saturating_add(encoded)
+        .checked_next_multiple_of(align_of::<PrepareHeader>())
+        .unwrap_or(usize::MAX)
+}
+
+/// Bytes of the buffer of a [`PreparePack`] of `packed` bytes, without the
+/// small control block that counts its views.
+fn pack_bytes(packed: usize) -> usize {
+    packed
+        .checked_next_multiple_of(PACK_ALIGN)
+        .unwrap_or(usize::MAX)
+}
+
+/// Bytes of the buffer of a [`PreparePack`] of `batches` batches of `encoded`
+/// bytes each.
+#[cfg(test)]
+pub fn pack_of(batches: usize, encoded: usize) -> usize {
+    pack_bytes(batches * prepare_stride(encoded))
+}
+
+/// Bytes of the allocation that holds a batch of `encoded` bytes, its header
+/// and its messages, alone.
 pub fn prepare_allocation(encoded: usize) -> usize {
     Frozen::<4096>::allocation_size(PREPARE_HEADER_SIZE.saturating_add(encoded))
         .unwrap_or(usize::MAX)
@@ -1198,13 +1263,16 @@ enum Read {
 }
 
 /// Walk the whole batches at the start of `chunk`, which starts at a batch,
-/// and take the ones the poll wants. Each one passes its checksums.
+/// and hand `take` the prepares of the ones the poll wants. Each one passes
+/// its checksums.
 fn take_whole_batches(
     chunk: &[u8],
     wanted: &mut Wanted,
-    batches: &mut Vec<Frozen<4096>>,
+    mut take: impl FnMut(BatchHeader, Frozen<4096>),
 ) -> Result<Read, DiskFault> {
+    let mut admitted = Vec::new();
     let mut at = 0;
+    wanted.close_pack();
     while !wanted.is_full() {
         let rest = &chunk[at..];
         if rest.len() < BATCH_HEADER_SIZE {
@@ -1220,13 +1288,21 @@ fn take_whole_batches(
         }
         let batch = decode_batch_slice(&rest[..total]).map_err(|_| DiskFault::Tiered)?;
         if wanted.admit(&batch.header, total) {
-            batches.push(whole_prepare(&batch.header, batch.blob())?);
+            admitted.push((batch.header, &rest[BATCH_HEADER_SIZE..total]));
         }
         at += total;
     }
     if at == 0 && !wanted.is_full() {
         // A tail shorter than a batch header is no batch.
         return Err(DiskFault::Tiered);
+    }
+    let mut pack = PreparePack::with_room(wanted.packed_bytes);
+    wanted.close_pack();
+    for (header, blob) in &admitted {
+        pack.push(header, blob)?;
+    }
+    for ((header, _), prepare) in admitted.into_iter().zip(pack.into_prepares()) {
+        take(header, prepare);
     }
     Ok(Read::Batches(at as u64))
 }
@@ -1242,9 +1318,11 @@ struct Wanted {
     /// Bytes of the batches taken, as a reply counts them.
     selected_bytes: usize,
     max_selected_bytes: usize,
-    /// Bytes of the allocations of the batches taken, once they are put back
-    /// together.
+    /// Bytes of the [`PreparePack`]s that hold the batches taken, without the
+    /// open one.
     held_bytes: usize,
+    /// Bytes that the batches taken last fill of the pack they share.
+    packed_bytes: usize,
     max_bytes: usize,
     /// A byte limit turned away a batch the poll would have taken. Nothing
     /// is taken after it, or the poll would skip its messages.
@@ -1267,6 +1345,7 @@ impl Wanted {
             selected_bytes: 0,
             max_selected_bytes,
             held_bytes: 0,
+            packed_bytes: 0,
             max_bytes,
             limited: false,
             first_batch_limit: None,
@@ -1305,23 +1384,29 @@ impl Wanted {
         }
     }
 
-    /// Whether taking a batch whose prepare allocates `held` bytes would pass
-    /// a byte limit. Never before a batch counted a message of the poll.
+    /// Whether taking a batch, after which the read holds `held` bytes, would
+    /// pass a byte limit. Never before a batch counted a message of the poll.
     const fn over_limit(&self, held: usize) -> bool {
         self.messages > 0
-            && (self.selected_bytes >= self.max_selected_bytes
-                || self.held_bytes.saturating_add(held) > self.max_bytes)
+            && (self.selected_bytes >= self.max_selected_bytes || held > self.max_bytes)
+    }
+
+    /// The batches taken next go into a pack of their own.
+    fn close_pack(&mut self) {
+        self.held_bytes = self
+            .held_bytes
+            .saturating_add(pack_bytes(self.packed_bytes));
+        self.packed_bytes = 0;
     }
 
     /// Whether a limit turns away a batch of `encoded` bytes, which then ends
     /// the read. The limit of the first batch covers the batches held ahead
     /// of it too, which counted no message yet.
     fn turns_away(&mut self, encoded: usize) -> bool {
-        let held = prepare_allocation(encoded);
-        self.refused_first_batch = self.messages == 0
-            && self
-                .first_batch_limit
-                .is_some_and(|limit| self.held_bytes.saturating_add(held) > limit);
+        let packed = self.packed_bytes.saturating_add(prepare_stride(encoded));
+        let held = self.held_bytes.saturating_add(pack_bytes(packed));
+        self.refused_first_batch =
+            self.messages == 0 && self.first_batch_limit.is_some_and(|limit| held > limit);
         self.limited |= self.refused_first_batch || self.over_limit(held);
         self.limited
     }
@@ -1409,7 +1494,7 @@ impl Wanted {
         self.selected_bytes = self
             .selected_bytes
             .saturating_add(usize::try_from(header.batch_length).unwrap_or(usize::MAX));
-        self.held_bytes = self.held_bytes.saturating_add(prepare_allocation(encoded));
+        self.packed_bytes = self.packed_bytes.saturating_add(prepare_stride(encoded));
         true
     }
 
@@ -1711,9 +1796,9 @@ async fn local_index_entry(
     entry.filter(|entry| entry.position < segment.size)
 }
 
-/// Hand `visit` each whole batch of the local `segment` in `directory` from
-/// the position of the index entry `start` on, or from its first batch,
-/// until it returns false. A batch larger than [`LONG_TERM_READ_BYTES`] is
+/// Hand `take` the prepare of each batch that `wanted` takes from the local
+/// `segment` in `directory`, from the position of the index entry `start` on,
+/// or from its first batch. A batch larger than [`LONG_TERM_READ_BYTES`] is
 /// read in one piece, unless a limit of `wanted` turns it away.
 ///
 /// The batch at the entry's position has to be the one the entry names.
@@ -1722,51 +1807,31 @@ async fn walk_whole_segment(
     segment: &PlacedSegment,
     start: Option<IggyIndex>,
     wanted: &mut Wanted,
-    mut visit: impl FnMut(&mut Wanted, &[u8]) -> Result<bool, DiskFault>,
+    mut take: impl FnMut(BatchHeader, Frozen<4096>),
 ) -> Result<(), DiskFault> {
     let mut position = start.map_or(0, |entry| entry.position);
     let mut unproven = start;
     let path = format!("{directory}/{:0>20}.log", segment.start_offset);
     let file = File::open(&path).await.map_err(|_| DiskFault::Retryable)?;
     let mut len = LONG_TERM_READ_BYTES;
-    while position < segment.size {
+    while position < segment.size && !wanted.is_full() {
         let end = segment.size.min(position.saturating_add(len));
         let read = usize::try_from(end - position).map_err(|_| DiskFault::Unreadable)?;
         let compio::BufResult(result, chunk) = file.read_exact_at(vec![0; read], position).await;
         result.map_err(|_| DiskFault::Retryable)?;
         prove_entry(segment, unproven.take(), &chunk)?;
-        let mut at = 0;
-        let mut needs = None;
-        while chunk.len() - at >= BATCH_HEADER_SIZE {
-            let rest = &chunk[at..];
-            let header = BatchHeader::decode(rest).map_err(|_| DiskFault::Unreadable)?;
-            let total = usize::try_from(header.batch_length).map_err(|_| DiskFault::Unreadable)?;
-            if total < BATCH_HEADER_SIZE {
-                return Err(DiskFault::Unreadable);
+        match take_whole_batches(&chunk, wanted, &mut take).map_err(|_| DiskFault::Unreadable)? {
+            Read::Batches(bytes) => {
+                position += bytes;
+                len = LONG_TERM_READ_BYTES;
             }
-            if total > rest.len() {
-                needs = Some(total as u64);
-                break;
-            }
-            if !visit(wanted, &rest[..total])? {
-                return Ok(());
-            }
-            at += total;
-        }
-        if at == 0 {
-            match needs {
-                Some(needs) if needs > len && position.saturating_add(needs) <= segment.size => {
-                    if wanted.turns_away_stored(needs) {
-                        return Ok(());
-                    }
-                    len = needs;
-                    continue;
+            Read::Needs(bytes) if bytes > len && position.saturating_add(bytes) <= segment.size => {
+                if !wanted.turns_away_stored(bytes) {
+                    len = bytes;
                 }
-                _ => return Err(DiskFault::Unreadable),
             }
+            Read::Needs(_) => return Err(DiskFault::Unreadable),
         }
-        position += at as u64;
-        len = LONG_TERM_READ_BYTES;
     }
     Ok(())
 }
@@ -2781,31 +2846,73 @@ mod tests {
         );
     }
 
-    /// The allocation of a small batch is far larger than the batch, and the
-    /// limits bound what the read allocates.
+    /// The three places a poll reads batches from: 1 KiB messages, one in a
+    /// batch and, for the placed ones, one batch in a fresh object.
+    fn plans_of_small_batches(
+        count: usize,
+        directory: &Path,
+        objects: &Rc<Objects>,
+    ) -> (usize, Vec<(&'static str, PlacedReadPlan)>) {
+        const PAYLOAD: usize = 1 << 10;
+        let log = log_of_whole_batches(&vec![(0, PAYLOAD); count]);
+        let encoded = log.len() / count;
+        let on_disk = log.len();
+        let mut plans = Vec::from(plans_of_segment(log, on_disk, directory, objects));
+        let mut placed = plan(objects);
+        placed.resident = (0..count)
+            .map(|offset| {
+                let object_id = offset as u128 + 1;
+                let (blob, mut batch) = object_of_messages(object_id, 1, PAYLOAD);
+                batch.header.base_offset = offset as u64;
+                objects
+                    .held
+                    .borrow_mut()
+                    .insert(layout().fresh_key(object_id), blob);
+                journal_entry(&batch)
+            })
+            .collect();
+        plans.push(("placed", placed));
+        (encoded, plans)
+    }
+
+    /// With an allocation of its own for each batch, a poll of 1 MiB ended
+    /// after 252 of these batches. Its buffers have to fit the limit too.
     #[compio::test]
-    async fn given_small_batches_when_reading_should_count_the_allocations_that_hold_them() {
-        let log = log_of_whole_batches(&[(0, 100), (0, 100)]);
-        let encoded = log.len() / 2;
+    async fn given_small_batches_when_a_read_fills_its_limit_should_spend_the_limit_on_the_batches()
+    {
+        const COUNT: usize = 800;
+        const LIMIT: usize = 1 << 20;
         let directory = tempfile::tempdir().unwrap();
         let objects = Rc::new(Objects::default());
         let query = MessageLookup::Offset {
             offset: 0,
-            count: 2,
-            ceiling: 1,
+            count: u32::try_from(COUNT).unwrap(),
+            ceiling: COUNT as u64 - 1,
         };
 
-        let on_disk = log.len();
-        for (name, plan) in plans_of_segment(log, on_disk, directory.path(), &objects) {
-            let both = 2 * prepare_allocation(encoded);
-            for (max_bytes, batches) in [(both - 1, 1), (both, 2)] {
-                let read = plan.read(query, max_bytes, usize::MAX).await.unwrap();
-                assert_eq!(read.batches.len(), batches, "{name}");
-                assert_eq!(read.truncated, batches == 1, "{name}");
-                let held: usize = read.batches.iter().map(Frozen::allocation_bytes).sum();
-                assert!(held <= max_bytes, "{name}: {held}");
+        let (encoded, plans) = plans_of_small_batches(COUNT, directory.path(), &objects);
+        for (name, plan) in plans {
+            let read = plan.read(query, LIMIT, usize::MAX).await.unwrap();
+
+            assert!(read.truncated, "{name}");
+            assert_eq!(
+                read.batches.len(),
+                LIMIT / (PREPARE_HEADER_SIZE + encoded),
+                "{name}"
+            );
+            let buffers: std::collections::BTreeMap<_, _> = read
+                .batches
+                .iter()
+                .map(|batch| (batch.allocation_id(), batch.backing_capacity()))
+                .collect();
+            assert!(
+                buffers.values().sum::<usize>() <= LIMIT,
+                "{name}: {buffers:?}"
+            );
+            for (offset, batch) in (0..).zip(&read.batches) {
+                let batch = decode_prepare_slice_trusted(batch.as_slice()).unwrap();
+                assert_eq!(batch.header.base_offset, offset, "{name}");
             }
-            assert_eq!(plan.read_settings.widest_batch(), encoded as u64, "{name}");
         }
     }
 
@@ -2816,7 +2923,8 @@ mod tests {
      {
         const LEN: usize = 768 << 10;
         let log = log_of_whole_batches(&[(10, LEN), (20, LEN)]);
-        let both = 2 * prepare_allocation(log.len() / 2);
+        // Each comes with a chunk of its own, and so in a buffer of its own.
+        let both = 2 * pack_of(1, log.len() / 2);
         let directory = tempfile::tempdir().unwrap();
         let objects = Rc::new(Objects::default());
         let on_disk = log.len();
