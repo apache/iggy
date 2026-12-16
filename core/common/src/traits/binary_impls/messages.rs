@@ -162,17 +162,13 @@ pub async fn look_up_partition_count<B: BinaryClient>(
     topic_id: &Identifier,
     idle: Option<IdleRoute>,
 ) -> Result<u32, IggyError> {
-    if let Some(idle) = idle {
-        let looked_up = client
+    // The partition can have no primary or be gone, and the topic details do not depend on it.
+    if let Some(idle) = idle
+        && let Ok(count) = client
             .partition_count_by_route(stream_id, topic_id, idle.partition_id)
-            .await;
-        match looked_up {
-            Ok(count) => return Ok(count),
-            // The write asks for the route again and has its own retries.
-            Err(IggyError::TransientNotAccepted) => return Ok(idle.partitions_count),
-            // The partition can be gone, which only the topic details tell.
-            Err(_) => {}
-        }
+            .await
+    {
+        return Ok(count);
     }
     fresh_topic_partition_count(client, stream_id, topic_id).await
 }

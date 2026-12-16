@@ -800,90 +800,149 @@ async fn given_a_topic_that_grew_while_idle_when_writing_one_key_should_pick_the
     );
 }
 
+/// What the route cache knows about the partition of a key when the topic grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRoute {
+    Idle,
+    Stale,
+    Missing,
+    /// Idle, and every replica refuses its lookup.
+    Refused,
+}
+
+const REPLICAS: u8 = 3;
+const BUSY: u32 = 0;
+/// The partition of the key while the topic has 2 partitions.
+const OLD_PARTITION: u32 = 1;
+/// The partition of the key once the topic has 3 partitions.
+const NEW_PARTITION: u32 = 2;
+
+fn topic_is(cluster: &FakeCluster, primary_replica: u8, partitions_count: u32) {
+    *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        incarnation: 7,
+        configuration_epoch: 0,
+        metadata_op: 9 + u64::from(partitions_count),
+        view: 0,
+        partitions_count,
+        primary_replica,
+    });
+    for replica in 0..REPLICAS {
+        cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
+        cluster.script(
+            &endpoint(replica),
+            GET_TOPIC_CODE,
+            (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+        );
+    }
+}
+
+fn refuse_route_lookups(cluster: &FakeCluster, times: usize) {
+    for replica in 0..REPLICAS {
+        cluster.script(
+            &endpoint(replica),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            (0..times).map(|_| Answer::Refuse(IggyError::TransientNotAccepted)),
+        );
+    }
+}
+
+async fn write_to(producer: &IggyProducer, partition_id: u32) -> Result<(), IggyError> {
+    let partitioning = Arc::new(Partitioning::partition_id(partition_id));
+    producer
+        .send_with_partitioning(vec![message(b"new")], Some(partitioning))
+        .await
+        .map(drop)
+}
+
+/// Leaves the old partition with `route` and the busy one with a primary that answered lately.
+async fn prepare_routes(cluster: &FakeCluster, producer: &IggyProducer, route: KeyRoute) {
+    topic_is(cluster, 1, 2);
+    if route != KeyRoute::Missing {
+        cluster.script(&endpoint(1), SEND_MESSAGES_CODE, [confirmation(0)]);
+        write_to(producer, OLD_PARTITION).await.unwrap();
+    }
+    if route == KeyRoute::Stale {
+        cluster.script(
+            &endpoint(1),
+            SEND_MESSAGES_CODE,
+            [Answer::RefuseInView(IggyError::TransientNotAccepted, 1)],
+        );
+        refuse_route_lookups(cluster, REFUSALS * 100);
+        write_to(producer, OLD_PARTITION).await.unwrap_err();
+        for replica in 0..REPLICAS {
+            cluster.unscript(&endpoint(replica), GET_PARTITION_EPOCH_ROUTE_CODE);
+        }
+    }
+    topic_is(cluster, 0, 2);
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, (0..4).map(confirmation));
+    write_to(producer, BUSY).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        write_to(producer, BUSY).await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn given_a_topic_that_grew_when_the_primary_of_another_partition_is_busy_should_count_again_for_an_idle_key()
+async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_count_again_before_the_pick()
  {
-    const BUSY: u32 = 0;
-    const NEW_PARTITION: u32 = 2;
     let key = (0..100)
         .map(|id| format!("key-{id}"))
         .find(|key| {
             let hash = calculate_32(key.as_bytes());
-            hash % 2 == 1 && hash % 3 == NEW_PARTITION
+            hash % 2 == OLD_PARTITION && hash % 3 == NEW_PARTITION
         })
         .unwrap();
-    let keyed = || Arc::new(Partitioning::messages_key_str(&key).unwrap());
-    let cluster = FakeCluster::new(3);
-    let client = TcpClient::from_links(connected(&cluster, 3).await);
-    let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
-    let topic_is = |primary_replica, partitions_count| {
-        *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
-            incarnation: 7,
-            configuration_epoch: 0,
-            metadata_op: 9 + u64::from(partitions_count),
-            view: 0,
-            partitions_count,
-            primary_replica,
-        });
-        for replica in 0..3 {
-            cluster.unscript(&endpoint(replica), GET_TOPIC_CODE);
-            cluster.script(
-                &endpoint(replica),
-                GET_TOPIC_CODE,
-                (0..4).map(|_| Answer::Body(topic_body(partitions_count))),
+    let keyed = || Some(Arc::new(Partitioning::messages_key_str(&key).unwrap()));
+    for (route, topic_reads) in [
+        (KeyRoute::Idle, 0),
+        (KeyRoute::Stale, 2),
+        (KeyRoute::Missing, 0),
+        (KeyRoute::Refused, 2),
+    ] {
+        let cluster = FakeCluster::new(REPLICAS);
+        let client = TcpClient::from_links(connected(&cluster, REPLICAS.into()).await);
+        let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+        prepare_routes(&cluster, &producer, route).await;
+        topic_is(&cluster, 1, 3);
+        cluster.script(&endpoint(1), SEND_MESSAGES_CODE, (0..2).map(confirmation));
+        if route == KeyRoute::Refused {
+            refuse_route_lookups(&cluster, 2);
+        }
+        let reads = cluster.count(GET_TOPIC_CODE);
+
+        let target = producer
+            .core
+            .target_partition(producer.stream(), producer.topic(), &[], keyed())
+            .await;
+        for _ in 0..2 {
+            producer
+                .send_with_partitioning(vec![message(b"new")], keyed())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            target.unwrap(),
+            SendTarget::Keyed {
+                partition_id: NEW_PARTITION,
+                partitions_count: 3
+            },
+            "{route:?}"
+        );
+        assert_eq!(
+            cluster.count(GET_TOPIC_CODE) - reads,
+            topic_reads,
+            "{route:?}"
+        );
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        for sent in &sends[sends.len() - 2..] {
+            assert_eq!(
+                sent_partition(&sent.body),
+                WirePartitioning::PartitionId(NEW_PARTITION),
+                "{route:?}"
             );
         }
-    };
-    for replica in [0, 1] {
-        cluster.script(
-            &endpoint(replica),
-            SEND_MESSAGES_CODE,
-            (0..4).map(confirmation),
-        );
     }
-    let write =
-        |partitioning| producer.send_with_partitioning(vec![message(b"new")], Some(partitioning));
-    let busy = || Arc::new(Partitioning::partition_id(BUSY));
-    topic_is(1, 2);
-    write(keyed()).await.unwrap();
-    topic_is(0, 2);
-    write(busy()).await.unwrap();
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        write(busy()).await.unwrap();
-    }
-    topic_is(1, 3);
-    let count_lookups = cluster.count(GET_TOPIC_CODE);
-
-    let target = producer
-        .core
-        .target_partition(producer.stream(), producer.topic(), &[], Some(keyed()))
-        .await;
-    write(keyed()).await.unwrap();
-    write(keyed()).await.unwrap();
-
-    assert_eq!(
-        target.unwrap(),
-        SendTarget::Keyed {
-            partition_id: NEW_PARTITION,
-            partitions_count: 3
-        }
-    );
-    assert_eq!(
-        cluster.count(GET_TOPIC_CODE),
-        count_lookups,
-        "the route lookup tells the count"
-    );
-    let sent: Vec<_> = cluster
-        .received(SEND_MESSAGES_CODE)
-        .iter()
-        .map(|sent| sent_partition(&sent.body))
-        .collect();
-    assert_eq!(
-        sent,
-        [1, BUSY, BUSY, BUSY, BUSY, NEW_PARTITION, NEW_PARTITION]
-            .map(WirePartitioning::PartitionId)
-    );
 }
 
 /// More refusals than one operation deadline retries.
