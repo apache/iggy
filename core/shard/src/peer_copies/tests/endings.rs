@@ -524,13 +524,16 @@ fn given_keys_queued_long_ago_that_the_loaded_manifest_lists_when_the_peer_trims
 }
 
 #[test]
-fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_its_segment() {
+fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_count_and_serve_its_segment()
+ {
     let peer = peer_with(&[(0, 9)]);
     let own = Bucket {
         unanswered: Some("manifest-00000000000000000002.bin"),
         ..Bucket::default()
     };
-    let pass = Pass::of(manifest(None, &[(0, 9)])).copy_pass();
+    let listed = manifest(None, &[(0, 9)]);
+    let pass = Pass::of(listed.clone()).copy_pass();
+    let progress = Rc::clone(&pass.progress);
     let scopes = PassScopes::default();
     let mut run = pass.run(&own, Some(unheld(peer)), &scopes).boxed_local();
     assert!(run.as_mut().now_or_never().is_none());
@@ -538,8 +541,9 @@ fn given_a_version_stored_without_an_answer_when_its_pass_is_cancelled_should_co
     scopes.cancel();
     let outcome = run.now_or_never().expect("the pass ends");
 
-    assert_eq!(own.manifest(), Some(manifest(None, &[(0, 9)])));
+    assert_eq!(own.manifest(), Some(listed.clone()));
     assert_eq!(outcome.copied_segments, 1);
+    assert_eq!(*progress.stored(), Some(listed));
 }
 
 /// Nobody polls the create after it was submitted, as when its pass ended.

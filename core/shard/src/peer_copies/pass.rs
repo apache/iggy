@@ -1583,8 +1583,13 @@ impl CopyPass {
         let key = self
             .copy_root
             .manifest_version_key(&self.wanted.prefix, version);
-        let progress = Rc::clone(&self.progress);
-        let on_stored = Box::new(move || progress.counts.borrow_mut().segments += copied);
+        let on_stored = {
+            let (progress, listed) = (Rc::clone(&self.progress), next.clone());
+            Box::new(move || {
+                progress.counts.borrow_mut().segments += copied;
+                progress.note_stored(&listed);
+            })
+        };
         match own
             .create_then(&key, PutBody::from_bytes(next.encode()), on_stored, token)
             .await
@@ -1596,7 +1601,6 @@ impl CopyPass {
                         .manifest_version_key(&self.wanted.prefix, previous);
                     outcome.queue(older, self.now);
                 }
-                self.progress.note_stored(&next);
                 outcome.held = Some(HeldCopy {
                     version,
                     manifest: next,
