@@ -1286,6 +1286,13 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     );
     let writer = hold_wal_writer(&persistence);
     assert!(!persistence.is_quiescent());
+    #[cfg(unix)]
+    let index = {
+        let index = directory.join("00000000000000000000.index");
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        index
+    };
     partition
         .remove_sealed_segments_up_to(RECORDS_PER_SEGMENT - 1)
         .await;
@@ -1295,6 +1302,25 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(plan.continuation, crate::PartitionIoContinuation::Retention);
     execute_partition_io_plan(&mut partition, &config, plan).await;
     assert_eq!(layout(&partition), vec![(2, 2, false)]);
+    #[cfg(unix)]
+    {
+        assert!(index.is_dir());
+        std::fs::remove_dir(&index).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus().tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+            panic!("a busy writer must not block cleanup of an already retired segment");
+        };
+        assert_eq!(
+            plan.continuation,
+            crate::PartitionIoContinuation::RetentionCleanup
+        );
+        execute_partition_io_plan(&mut partition, &config, plan).await;
+        assert!(partition.retention_retry_deadline().is_none());
+    }
     writer.await;
 }
 

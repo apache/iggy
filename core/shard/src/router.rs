@@ -1894,15 +1894,10 @@ where
             let removal = partition
                 .clean_expired_segments(now, message_expiry, max_bytes)
                 .await;
-            if removal.segments > 0 {
-                // Any unlink invalidates what this shard is SERVING:
-                // the offer names files that are gone and the payload
-                // cache can answer from RAM without touching disk, so a
-                // puller would install deleted messages. Neither cache
-                // can notice on its own -- one is keyed on the
-                // partition's commit_op, which retention does not move,
-                // the other on a checksum over the deleted bytes.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
@@ -1968,12 +1963,10 @@ where
         // deletion converges; idempotent if already trimmed past it.
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
             let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
-            if removal.segments > 0 {
-                // See `on_clean_partition`: a truncate commits on the
-                // METADATA plane, so this partition's commit_op never
-                // moves and the cached offer stays a hit over unlinked
-                // files.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),

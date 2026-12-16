@@ -1750,6 +1750,8 @@ pub struct SegmentRemoval {
     pub segments: u64,
     /// Messages in the removed segments.
     pub messages: u64,
+    /// The pass retired a segment or retried a trim not yet accepted by the owner.
+    pub invalidates_transfer: bool,
     /// The pass stopped on its budget with segments left to remove.
     pub budget_spent: bool,
 }

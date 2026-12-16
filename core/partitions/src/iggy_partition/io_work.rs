@@ -798,7 +798,7 @@ where
             }
         }
         if self.retention_lane_ready() {
-            return self.io_plan(crate::PartitionIoContinuation::Retention);
+            return self.io_plan(self.retention_io_continuation());
         }
         if let Some(through) = self.maintenance.eviction
             && self.eviction_is_ready(through)
@@ -951,7 +951,13 @@ where
                     replicated: self.consensus.replica_count() > 1,
                 })
             }
-            crate::PartitionIoContinuation::Retention => self.capture_segment_removal(),
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup => {
+                if plan.continuation != self.retention_io_continuation() {
+                    return Ok(None);
+                }
+                self.capture_segment_removal()
+            }
             crate::PartitionIoContinuation::Eviction => self.capture_segment_eviction(),
             crate::PartitionIoContinuation::Tiering => self
                 .next_tiering_job()
@@ -1055,7 +1061,8 @@ where
                 *phase = QuarantinePhase::Done(outcome.map(Some));
                 Ok(())
             }
-            crate::PartitionIoContinuation::Retention => {
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup => {
                 self.accept_segment_removal(result).map(|_| ())
             }
             crate::PartitionIoContinuation::Eviction => {
@@ -1117,7 +1124,8 @@ where
                     *phase = QuarantinePhase::Done(Err(std::io::Error::other(error)));
                 }
             }
-            crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup => self.maintenance.retention = None,
             crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit

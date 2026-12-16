@@ -654,6 +654,7 @@ where
             }
             self.stage_wanted_upload(token.identity.namespace, partition);
             self.stage_long_term_change(token.identity.namespace, partition);
+            // Cleanup retries touch only files that no current offer names.
             if matches!(
                 token.identity.continuation,
                 partitions::PartitionIoContinuation::Retention
