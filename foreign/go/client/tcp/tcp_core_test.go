@@ -24,12 +24,14 @@ import (
 	"net"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
+	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
 	"github.com/stretchr/testify/assert"
@@ -1043,4 +1045,54 @@ func TestSendMessages_WithAnEndedContextIsNotAccepted(t *testing.T) {
 		iggcon.PartitionId(1), []iggcon.IggyMessage{message})
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
 	assert.Empty(t, server.recorded())
+}
+
+// A wrapper that works on polled messages sees the end of the sign-in that the
+// poll started in, and a later call does not.
+func TestSessionErr_FollowsTheSignInOfTheCall(t *testing.T) {
+	client, _ := newPipeClient(t)
+	ctx, cancel := client.DeferredContext(context.Background(), time.Minute)
+	defer cancel()
+	require.NoError(t, client.SessionErr(ctx))
+
+	client.mtx.Lock()
+	client.endSignInEpochLocked(nil)
+	client.mtx.Unlock()
+
+	require.ErrorIs(t, client.SessionErr(ctx), ierror.ErrUnauthenticated)
+	require.NoError(t, ctx.Err())
+	later, cancelLater := client.DeferredContext(context.Background(), time.Minute)
+	defer cancelLater()
+	require.NoError(t, client.SessionErr(later))
+}
+
+// CheckSendSize refuses a batch with the error that sending it returns.
+func TestCheckSendSize_FailsAsTheSendDoes(t *testing.T) {
+	const prologue = vsr.HeaderSize + batch.HeaderSize
+	messages := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 1<<20)}}, 64)
+	size := uint64(len(messages) * (batch.MessageHeaderSize + 1<<20))
+	for _, test := range []struct {
+		maxPendingBytes int
+		want            error
+	}{
+		{DefaultMaxPendingOperationBytes, ierror.ErrInvalidSizeBytes},
+		{2 * vsr.MaxFrameSize, ierror.ErrInvalidConfiguration},
+	} {
+		client, serverConn := newPipeClient(t)
+		servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+			return replyFrame(vsr.OperationSendMessages, zeroConfirmations())
+		})
+		client.config.maxPendingBytes = test.maxPendingBytes
+		client.operations = newOperationRegistry(DefaultMaxPendingOperations, test.maxPendingBytes)
+
+		_, err := client.SendMessages(context.Background(), numericIdentifier(t, 3), numericIdentifier(t, 2),
+			iggcon.PartitionId(1), messages)
+		require.ErrorIs(t, err, test.want)
+		require.ErrorIs(t, client.CheckSendSize(size), test.want)
+		require.ErrorIs(t, client.CheckSendSize(vsr.MaxFrameSize-prologue+1), test.want)
+		require.NoError(t, client.CheckSendSize(vsr.MaxFrameSize-prologue))
+
+		client.MessageCompression = iggcon.MESSAGE_COMPRESSION_S2
+		require.NoError(t, client.CheckSendSize(size))
+	}
 }

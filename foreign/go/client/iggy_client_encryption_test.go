@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -243,10 +244,11 @@ func TestWithEncryptorSetsTheClientEncryptor(t *testing.T) {
 	}
 }
 
-func TestWithEncryptorRefusesANilAesEncryptor(t *testing.T) {
-	var encryptor *iggcon.Aes256GcmEncryptor
-	if _, err := NewIggyClient(WithEncryptor(encryptor)); !errors.Is(err, ierror.ErrInvalidConfiguration) {
-		t.Fatalf("NewIggyClient: %v, want ErrInvalidConfiguration", err)
+func TestWithEncryptorRefusesAnAesEncryptorWithoutAKey(t *testing.T) {
+	for _, encryptor := range []*iggcon.Aes256GcmEncryptor{nil, {}} {
+		if _, err := NewIggyClient(WithEncryptor(encryptor)); !errors.Is(err, ierror.ErrInvalidConfiguration) {
+			t.Fatalf("NewIggyClient: %v, want ErrInvalidConfiguration", err)
+		}
 	}
 }
 
@@ -279,6 +281,19 @@ type sessionTransport struct {
 	epoch int
 	sends int
 }
+
+func (s *sessionTransport) DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithValue(ctx, epochKey{}, s.epoch), timeout)
+}
+
+func (s *sessionTransport) SessionErr(ctx context.Context) error {
+	if ctx.Value(epochKey{}) != s.epoch {
+		return ierror.ErrUnauthenticated
+	}
+	return nil
+}
+
+func (s *sessionTransport) CheckSendSize(uint64) error { return nil }
 
 func (s *sessionTransport) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithValue(ctx, epochKey{}, s.epoch), func() {}
@@ -581,5 +596,114 @@ func TestEncryptorThatAppendsToItsInputKeepsTheNextField(t *testing.T) {
 	}
 	if got := string(polled.Messages[1].Payload); got != "next" {
 		t.Fatalf("second payload = %q, want %q", got, "next")
+	}
+}
+
+// A poll whose sign-in ends during decryption returns no messages of it.
+func TestEncryptorPollEndsWithItsSignIn(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		headers bool
+		endAt   int
+	}{
+		{"before the user headers", true, 1},
+		{"in the last user headers", true, 2},
+		{"in the last payload", false, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &sessionTransport{}
+			send(t, &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)},
+				[]iggcon.IggyMessage{testMessage(t, "payload", test.headers)})
+			transport.polled = transport.sent
+			encryptor := &hookEncryptor{Encryptor: testEncryptor(t, 1)}
+			encryptor.before = func() {
+				if encryptor.calls == test.endAt {
+					transport.epoch++
+				}
+			}
+
+			polled, err := poll(&IggyClient{Client: transport, encryptor: encryptor}, iggcon.DefaultPollOptions())
+			if polled != nil || !errors.Is(err, ierror.ErrUnauthenticated) {
+				t.Fatalf("PollMessages: %v, %v, want ErrUnauthenticated", polled, err)
+			}
+			if encryptor.calls != test.endAt {
+				t.Fatalf("Decrypt ran %d times, want %d", encryptor.calls, test.endAt)
+			}
+		})
+	}
+}
+
+// reusingEncryptor returns its input in a buffer that its next call overwrites.
+type reusingEncryptor struct{ buffer []byte }
+
+func (r *reusingEncryptor) Encrypt(data []byte) ([]byte, error) {
+	r.buffer = append(r.buffer[:0], data...)
+	return r.buffer, nil
+}
+
+func (r *reusingEncryptor) Decrypt(data []byte) ([]byte, error) { return r.Encrypt(data) }
+
+func TestEncryptorThatReusesItsOutputKeepsEachMessage(t *testing.T) {
+	transport := &messageTransport{}
+	client := &IggyClient{Client: transport, encryptor: &reusingEncryptor{buffer: make([]byte, 0, 1024)}}
+	messages := []iggcon.IggyMessage{testMessage(t, "first", true), testMessage(t, "other", true)}
+	check := func(step string, got []iggcon.IggyMessage) {
+		t.Helper()
+		for i := range messages {
+			if !bytes.Equal(got[i].Payload, messages[i].Payload) || !bytes.Equal(got[i].UserHeaders, messages[i].UserHeaders) {
+				t.Fatalf("%s message %d is %q with headers %x, want %q with headers %x", step, i,
+					got[i].Payload, got[i].UserHeaders, messages[i].Payload, messages[i].UserHeaders)
+			}
+		}
+	}
+
+	send(t, client, messages)
+	check("sent", transport.sent)
+
+	transport.polled = slices.Clone(messages)
+	polled, err := poll(client, iggcon.DefaultPollOptions())
+	if err != nil {
+		t.Fatalf("PollMessages: %v", err)
+	}
+	check("polled", polled.Messages)
+}
+
+func TestEncryptorKeepsTheMessageIdsOfABatchSentTwice(t *testing.T) {
+	transport := &messageTransport{}
+	client := &IggyClient{Client: transport, encryptor: testEncryptor(t, 1)}
+	messages := []iggcon.IggyMessage{testMessage(t, "first", false), testMessage(t, "second", false)}
+	chosen := iggcon.MessageID{7}
+	messages[1].Header.Id = chosen
+
+	send(t, client, messages)
+	first := transport.sent
+	send(t, client, messages)
+
+	for i, sent := range transport.sent {
+		if sent.Header.Id == (iggcon.MessageID{}) || sent.Header.Id != first[i].Header.Id {
+			t.Fatalf("message %d was sent with the ids %x and %x", i, first[i].Header.Id, sent.Header.Id)
+		}
+	}
+	if first[1].Header.Id != chosen {
+		t.Fatalf("the id of the caller became %x, want %x", first[1].Header.Id, chosen)
+	}
+}
+
+// The messages share one payload, so only their ciphertext would take 2 GiB.
+func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryption(t *testing.T) {
+	client, err := NewIggyClient(WithEncryptor(testEncryptor(t, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 1<<20)}}, 2048)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = client.SendMessages(t.Context(), iggcon.Identifier{}, iggcon.Identifier{}, iggcon.PartitionId(0), messages)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ierror.ErrInvalidSizeBytes) {
+		t.Fatalf("SendMessages: %v, want ErrInvalidSizeBytes", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Fatalf("the refused send allocated %d bytes", allocated)
 	}
 }

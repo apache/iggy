@@ -21,12 +21,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/s2"
@@ -686,6 +689,31 @@ func TestSerialize_SendMessagesCompressesACopyOfTheBatch(t *testing.T) {
 		}
 		if ids[0] != ids[1] || ids[0] == (iggcon.MessageID{}) {
 			t.Fatalf("the two sends carry the ids %x and %x", ids[0], ids[1])
+		}
+	}
+}
+
+// S2 makes a payload of random bytes longer, so one at the limit ends up above it.
+func TestSerialize_SendMessagesRefusesAPayloadThatCompressionMakesTooBig(t *testing.T) {
+	payload := make([]byte, iggcon.MaxPayloadSize)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(payload)
+	for _, test := range []struct {
+		name        string
+		compression iggcon.IggyMessageCompression
+		want        error
+	}{
+		{"without compression", iggcon.MESSAGE_COMPRESSION_NONE, nil},
+		{"with compression", iggcon.MESSAGE_COMPRESSION_S2, ierror.ErrTooBigMessagePayload},
+	} {
+		request := SendMessages{
+			Partitioning: iggcon.PartitionId(0),
+			Messages:     []iggcon.IggyMessage{{Payload: payload}},
+			Compression:  test.compression,
+		}
+		request.StreamId, _ = iggcon.NewIdentifier(uint32(1))
+		request.TopicId, _ = iggcon.NewIdentifier(uint32(1))
+		if _, err := request.MarshalBinary(); !errors.Is(err, test.want) {
+			t.Fatalf("%s: %v, want %v", test.name, err, test.want)
 		}
 	}
 }

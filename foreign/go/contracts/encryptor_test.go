@@ -52,7 +52,7 @@ func TestAes256GcmEncryptor_RoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Encrypt(%d bytes): %v", len(plaintext), err)
 		}
-		if len(encrypted) != aesGcmMinPayload+len(plaintext) {
+		if len(encrypted) != Aes256GcmOverhead+len(plaintext) {
 			t.Fatalf("Encrypt(%d bytes) wrote %d bytes, want the nonce, the ciphertext and the tag",
 				len(plaintext), len(encrypted))
 		}
@@ -102,7 +102,7 @@ func TestAes256GcmEncryptor_RejectsAnotherKeyAndChangedData(t *testing.T) {
 
 func TestAes256GcmEncryptor_RejectsDataShorterThanNonceAndTag(t *testing.T) {
 	encryptor := newTestEncryptor(t, sequentialKey())
-	for length := range aesGcmMinPayload {
+	for length := range Aes256GcmOverhead {
 		if _, err := encryptor.Decrypt(bytes.Repeat([]byte{0xa5}, length)); !errors.Is(err, ierror.ErrCannotDecryptData) {
 			t.Fatalf("Decrypt(%d bytes): %v, want ErrCannotDecryptData", length, err)
 		}
@@ -165,6 +165,17 @@ func TestAes256GcmEncryptor_DecryptsWhatTheRustSdkEncrypts(t *testing.T) {
 		}
 		if string(decrypted) != test.plaintext {
 			t.Fatalf("Decrypt = %q, want %q", decrypted, test.plaintext)
+		}
+	}
+}
+
+func TestAes256GcmEncryptorWithoutAKeyFailsEachCall(t *testing.T) {
+	for _, encryptor := range []*Aes256GcmEncryptor{nil, {}} {
+		if _, err := encryptor.Encrypt([]byte("payload")); !errors.Is(err, ierror.ErrCannotEncryptData) {
+			t.Fatalf("Encrypt: %v, want ErrCannotEncryptData", err)
+		}
+		if _, err := encryptor.Decrypt(make([]byte, 64)); !errors.Is(err, ierror.ErrCannotDecryptData) {
+			t.Fatalf("Decrypt: %v, want ErrCannotDecryptData", err)
 		}
 	}
 }

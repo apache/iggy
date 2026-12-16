@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/klauspost/compress/s2"
 	"github.com/zeebo/xxh3"
@@ -56,6 +57,14 @@ const (
 	checksumBlockSize = 1024
 )
 
+// AssignMessageID sets a random id in place of a zero one.
+func AssignMessageID(id *iggcon.MessageID) {
+	if *id == (iggcon.MessageID{}) {
+		binary.LittleEndian.PutUint64(id[0:8], rand.Uint64())
+		binary.LittleEndian.PutUint64(id[8:16], rand.Uint64())
+	}
+}
+
 func (s *SendMessages) MarshalBinary() ([]byte, error) {
 	return s.AppendBinary(nil)
 }
@@ -77,18 +86,11 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 		return b, errors.New("cannot encode an empty message batch")
 	}
 
-	// The id sits under the frame checksum, so it must exist before the frame
-	// is hashed; the server never mints ids. It is set before compression
-	// copies the batch, so a caller that sends the batch again keeps the ids.
-	for i := range s.Messages {
-		id := &s.Messages[i].Header.Id
-		if *id == (iggcon.MessageID{}) {
-			binary.LittleEndian.PutUint64(id[0:8], rand.Uint64())
-			binary.LittleEndian.PutUint64(id[8:16], rand.Uint64())
-		}
+	// Compression replaces s.Messages with a copy.
+	callerMessages := s.Messages
+	if err := s.compressPayloads(); err != nil {
+		return b, err
 	}
-
-	s.compressPayloads()
 
 	size, originTimestamp, err := s.measure(len(b))
 	if err != nil {
@@ -118,6 +120,13 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 	blobStart := len(b)
 	for i := range s.Messages {
 		message := &s.Messages[i]
+		// The id sits under the frame checksum, so it must exist before the
+		// frame is hashed; the server never mints ids. The caller's message
+		// gets it too, so a second send of the batch keeps the id.
+		if message.Header.Id == (iggcon.MessageID{}) {
+			AssignMessageID(&message.Header.Id)
+			callerMessages[i].Header.Id = message.Header.Id
+		}
 		// The header lengths and the appended slices must agree, or every
 		// message boundary after a mismatch mis-frames; deriving both from
 		// the same slice makes the disagreement impossible.
@@ -240,13 +249,17 @@ func reserve(b []byte, size, ceiling int) []byte {
 // length is updated through the slice index: writing it to a range copy would
 // leave the wire header claiming the uncompressed length, and the encoder
 // would then mis-frame every message that follows.
-func (s *SendMessages) compressPayloads() {
+//
+// Compression makes a payload that does not compress longer. One that ends up
+// above iggcon.MaxPayloadSize fails with ierror.ErrTooBigMessagePayload, since
+// its record can be longer than a consumer accepts.
+func (s *SendMessages) compressPayloads() error {
 	switch s.Compression {
 	case iggcon.MESSAGE_COMPRESSION_S2,
 		iggcon.MESSAGE_COMPRESSION_S2_BETTER,
 		iggcon.MESSAGE_COMPRESSION_S2_BEST:
 	default:
-		return
+		return nil
 	}
 
 	s.Messages = slices.Clone(s.Messages)
@@ -263,8 +276,12 @@ func (s *SendMessages) compressPayloads() {
 		case iggcon.MESSAGE_COMPRESSION_S2_BEST:
 			s.Messages[i].Payload = s2.EncodeBest(nil, payload)
 		}
+		if len(s.Messages[i].Payload) > iggcon.MaxPayloadSize {
+			return ierror.ErrTooBigMessagePayload
+		}
 		s.Messages[i].Header.PayloadLength = uint32(len(s.Messages[i].Payload))
 	}
+	return nil
 }
 
 type PollMessages struct {

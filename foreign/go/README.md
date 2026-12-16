@@ -529,7 +529,7 @@ if err != nil {
 }
 ```
 
-Encryption adds 28 bytes to the payload and 28 to the user headers. A message that ends up above `iggcon.MaxPayloadSize` or `iggcon.MaxUserHeadersSize` fails the send with `errors.ErrTooBigMessagePayload` or `errors.ErrTooBigUserHeaders`.
+Encryption adds 28 bytes to the payload and 28 to the user headers. A message that ends up above `iggcon.MaxPayloadSize` or `iggcon.MaxUserHeadersSize` fails the send with `errors.ErrTooBigMessagePayload` or `errors.ErrTooBigUserHeaders`. `SendMessages` sets the missing message ids in the batch it gets, so a second send of the batch keeps them.
 
 A message that does not decrypt fails the poll with `errors.ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `errors.ErrInvalidConfiguration`, because the server would store the offset of a batch before the client decrypts it. A `reader.PartitionReader` and a `reader.IggyConsumer` cannot read through a client with an encryptor and fail with `errors.ErrFeatureUnavailable`.
 

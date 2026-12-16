@@ -34,6 +34,7 @@ import (
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
+	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
 )
@@ -308,6 +309,37 @@ func (c *IggyTcpClient) operationContext(ctx context.Context) (context.Context, 
 // timeout that starts here. Call cancel once the call returns.
 func (c *IggyTcpClient) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return c.operationContext(ctx)
+}
+
+// DeferredContext is OperationContext for a poll, which has a request timeout
+// of its own.
+func (c *IggyTcpClient) DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return c.deferredContext(ctx, timeout)
+}
+
+// SessionErr is ierror.ErrUnauthenticated once the sign-in that the call of ctx
+// started in has ended, and nil before.
+func (c *IggyTcpClient) SessionErr(ctx context.Context) error {
+	return c.callEpoch(ctx).err()
+}
+
+// CheckSendSize fails as SendMessages does for a batch whose message frames
+// take size bytes and are too long for one request, so a wrapper can refuse
+// the batch before it builds the messages. Compression changes the size, so
+// with it every size passes.
+func (c *IggyTcpClient) CheckSendSize(size uint64) error {
+	switch c.MessageCompression {
+	case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
+		return nil
+	}
+	size += vsr.HeaderSize + batch.HeaderSize
+	if size > uint64(c.config.maxPendingBytes) {
+		return ierror.ErrInvalidSizeBytes
+	}
+	if size > vsr.MaxFrameSize {
+		return ierror.ErrInvalidConfiguration
+	}
+	return nil
 }
 
 // deferredContext bounds a deferred poll or a fetch by its

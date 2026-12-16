@@ -27,13 +27,18 @@ import (
 )
 
 const (
-	aes256KeySize    = 32
-	aesGcmNonceSize  = 12
-	aesGcmTagSize    = 16
-	aesGcmMinPayload = aesGcmNonceSize + aesGcmTagSize
+	aes256KeySize   = 32
+	aesGcmNonceSize = 12
+	aesGcmTagSize   = 16
+
+	// Aes256GcmOverhead is how many bytes longer than its input the output of
+	// Aes256GcmEncryptor.Encrypt is.
+	Aes256GcmOverhead = aesGcmNonceSize + aesGcmTagSize
 )
 
-// Encryptor is a symmetric cipher for message payloads and user headers.
+// Encryptor is a symmetric cipher for message payloads and user headers. The
+// client copies each result of a custom one, so it can reuse its output buffer
+// in the next call.
 type Encryptor interface {
 	// Encrypt encrypts data under a new random nonce. The output starts with
 	// the nonce and holds the authentication tag. It fails with
@@ -48,7 +53,8 @@ type Encryptor interface {
 
 // Aes256GcmEncryptor is AES-256-GCM. The output is the 12-byte nonce, then
 // the ciphertext with its 16-byte tag, as the Rust SDK writes it, so each
-// SDK reads what the other one encrypts with the same key.
+// SDK reads what the other one encrypts with the same key. Create it with
+// NewAes256GcmEncryptor: the zero value has no key, so it fails each call.
 type Aes256GcmEncryptor struct {
 	aead cipher.AEAD
 }
@@ -82,6 +88,9 @@ func NewAes256GcmEncryptorFromBase64(key string) (*Aes256GcmEncryptor, error) {
 }
 
 func (e *Aes256GcmEncryptor) Encrypt(data []byte) ([]byte, error) {
+	if e == nil || e.aead == nil {
+		return nil, ierror.ErrCannotEncryptData
+	}
 	nonce := make([]byte, aesGcmNonceSize, aesGcmNonceSize+len(data)+aesGcmTagSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, ierror.ErrCannotEncryptData
@@ -90,7 +99,7 @@ func (e *Aes256GcmEncryptor) Encrypt(data []byte) ([]byte, error) {
 }
 
 func (e *Aes256GcmEncryptor) Decrypt(data []byte) ([]byte, error) {
-	if len(data) < aesGcmMinPayload {
+	if e == nil || e.aead == nil || len(data) < Aes256GcmOverhead {
 		return nil, ierror.ErrCannotDecryptData
 	}
 	nonce, ciphertext := data[:aesGcmNonceSize], data[aesGcmNonceSize:]
