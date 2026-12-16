@@ -67,6 +67,7 @@ use crate::rewrite_share::RewriteShare;
 pub const READ_AHEAD_START_BLOCKS: u64 = 2;
 
 /// How long after a GET of readahead started a read may still wait for it.
+///
 /// Past it, the read fetches the blocks itself. A read with a deadline stops
 /// at half the time left to it, if that is sooner, so that it has the time
 /// for that GET.

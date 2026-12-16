@@ -52,8 +52,8 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::PollMetadata;
 use partitions::{
-    DISK_POLL_CHUNK_MAX, IggyPartition, Partition, PollReadResult, PollVisibility, PollingArgs,
-    PollingConsumer,
+    DISK_POLL_CHUNK_MAX, IggyPartition, Partition, PollPlan, PollReadResult, PollVisibility,
+    PollingArgs, PollingConsumer,
 };
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -1687,15 +1687,7 @@ where
             return;
         };
         let read_bytes = refused_bytes.unwrap_or_else(|| self.read_reservation(&waiter));
-        let now = self.bus.monotonic_now();
-        let request_left = waiter
-            .request
-            .request_deadline
-            .saturating_sub(self.bus.monotonic_micros());
-        let plan = plan
-            .with_deadline(now + crate::COLD_POLL_BUDGET)
-            .with_request_deadline(now + Duration::from_micros(request_left))
-            .with_first_batch_limit(self.deferred_polls.first_batch_limit(&waiter, read_bytes));
+        let plan = self.bound_read(plan, &waiter, read_bytes);
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
             if refused_at.is_none() {
                 let _: u64 = self.metrics.deferred_polls.read_waits.inc();
@@ -1724,6 +1716,19 @@ where
             drop(cold);
             completion.complete(result);
         });
+    }
+
+    /// `plan` with the deadlines of `waiter`, and the limit that a read on
+    /// `read_bytes` has for its first batch.
+    fn bound_read(&self, plan: PollPlan, waiter: &Waiter, read_bytes: usize) -> PollPlan {
+        let now = self.bus.monotonic_now();
+        let request_left = waiter
+            .request
+            .request_deadline
+            .saturating_sub(self.bus.monotonic_micros());
+        plan.with_deadline(now + crate::COLD_POLL_BUDGET)
+            .with_request_deadline(now + Duration::from_micros(request_left))
+            .with_first_batch_limit(self.deferred_polls.first_batch_limit(waiter, read_bytes))
     }
 
     /// The budget that a disk read of `waiter` reserves. A poll that any
