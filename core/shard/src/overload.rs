@@ -125,13 +125,13 @@ impl OverloadDetector {
             self.overloaded = false;
             return None;
         }
-        let password_checks = mem::take(&mut self.password_checks_since_tick);
+        let checks_since_tick = mem::take(&mut self.password_checks_since_tick);
         let Some(start) = self.window_start else {
             self.window_start = Some(now_micros);
             return None;
         };
-        self.password_checks += password_checks;
-        let lateness = lateness.saturating_sub(password_checks);
+        self.password_checks += checks_since_tick;
+        let lateness = lateness.saturating_sub(checks_since_tick);
         self.lateness_micros
             .push(u32::try_from(lateness.as_micros()).unwrap_or(u32::MAX));
         let elapsed = Duration::from_micros(now_micros.saturating_sub(start));

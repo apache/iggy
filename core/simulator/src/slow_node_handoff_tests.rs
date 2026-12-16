@@ -309,7 +309,7 @@ fn given_every_replica_throttled_for_less_than_the_entry_interval_should_move_no
         run.sim
             .throttle_replica(replica, THROTTLE_RUN, THROTTLE_EVERY);
     }
-    run.ticks(ticks(thresholds.entry_interval - thresholds.window));
+    run.ticks(ticks(thresholds.entry_interval) - ticks(thresholds.window));
     for replica in 0..REPLICAS {
         run.sim.unthrottle_replica(replica);
     }

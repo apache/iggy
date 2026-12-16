@@ -1567,15 +1567,16 @@ mod tests {
     #[test]
     fn given_a_thread_that_waits_and_works_when_reading_its_cpu_time_should_count_only_the_work() {
         const WAIT: Duration = Duration::from_millis(50);
-        let start = thread_cpu_time();
+        let before_the_wait = thread_cpu_time();
         std::thread::sleep(WAIT);
-        let waited = thread_cpu_time();
+        let after_the_wait = thread_cpu_time();
         let hash = crypto::hash_password("password");
-        let worked = thread_cpu_time();
+        let after_the_work = thread_cpu_time();
 
         assert!(crypto::verify_password("password", &hash));
-        assert!(waited - start < WAIT / 2, "{:?}", waited - start);
-        assert!(worked > waited);
+        let waiting = after_the_wait.saturating_sub(before_the_wait);
+        assert!(waiting < WAIT / 2, "{waiting:?}");
+        assert!(after_the_work > after_the_wait);
     }
 
     #[test]
