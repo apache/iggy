@@ -1407,6 +1407,11 @@ impl CopyPass {
                 self.copy_merged(reach, segment, sources, &mut copied).await
             }
             MergedFrom::Not(fallback) => {
+                tracing::debug!(
+                    to = self.copy_key(&self.wanted, segment, SegmentObject::Log),
+                    reason = fallback.label(),
+                    "a merged segment cannot be joined from the copy; copying it from the peer"
+                );
                 self.copy_unjoined(reach, segment, FromPeer::Both, *fallback, &mut copied)
                     .await
             }
@@ -1455,6 +1460,12 @@ impl CopyPass {
         if let Err(error) = halt.or_start(&gate, compose).await {
             let fallback = ComposeFallback::of(&error)
                 .ok_or_else(|| format!("joining {to} from the copy failed: {error}"))?;
+            tracing::debug!(
+                %error,
+                to,
+                reason = fallback.label(),
+                "joining a merged segment from the copy failed; copying it from the peer"
+            );
             return self
                 .copy_unjoined(reach, segment, FromPeer::Log, fallback, copied)
                 .await;
