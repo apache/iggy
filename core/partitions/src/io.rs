@@ -255,8 +255,10 @@ pub enum PartitionIoContinuation {
     /// A receipt checkpoint: its write, the index sync and the removal of
     /// older checkpoints.
     Checkpoint,
-    /// The removal of a segment that retention dropped.
+    /// Retire a segment, or finish accepting its trim before other history writes.
     Retention,
+    /// Unlink and sync files of an already retired segment with no trim left to accept.
+    RetentionCleanup,
     /// The eviction of a sealed segment.
     Eviction,
     /// A step of turning tiering on, or of keeping the chain complete.

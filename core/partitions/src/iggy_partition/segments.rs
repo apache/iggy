@@ -25,7 +25,9 @@ use super::{
     settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
-use crate::io::{PartitionIoJob, PartitionIoResult, RetentionIoJob, RetentionIoResult};
+use crate::io::{
+    PartitionIoContinuation, PartitionIoJob, PartitionIoResult, RetentionIoJob, RetentionIoResult,
+};
 use crate::segment::{Segment, SegmentLocation};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
@@ -786,9 +788,11 @@ where
             {
                 break;
             }
+            let continuation = self.retention_io_continuation();
             let Some(job) = self.capture_segment_removal() else {
                 break;
             };
+            removal.invalidates_transfer |= continuation == PartitionIoContinuation::Retention;
             let Ok(Some(messages)) = self.accept_segment_removal(job.execute().await) else {
                 break;
             };
@@ -863,6 +867,13 @@ where
             return false;
         }
         true
+    }
+
+    pub(super) fn retention_io_continuation(&self) -> PartitionIoContinuation {
+        match &self.maintenance.removing {
+            Some(removal) if removal.trim.is_none() => PartitionIoContinuation::RetentionCleanup,
+            _ => PartitionIoContinuation::Retention,
+        }
     }
 
     pub(super) fn capture_segment_removal(&mut self) -> Option<PartitionIoJob<SB>> {

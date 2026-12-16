@@ -151,11 +151,8 @@ async fn given_a_blocked_unlink_when_retention_retries_should_account_only_after
     );
     assert!(!log_path.exists());
     assert!(index_path.is_dir());
-    assert_eq!(
-        blocked,
-        SegmentRemoval::default(),
-        "partial unlink is not a removal"
-    );
+    assert_eq!((blocked.segments, blocked.messages), (0, 0));
+    assert!(blocked.invalidates_transfer, "retirement precedes cleanup");
     assert_eq!(
         partition.stats.segments_count_inconsistent(),
         initial_segments
@@ -203,10 +200,9 @@ async fn given_missing_segment_files_when_the_directory_sync_fails_should_retry_
     std::fs::rename(&directory, &moved).unwrap();
 
     let through = MESSAGES_PER_SEGMENT - 1;
-    assert_eq!(
-        partition.remove_sealed_segments_up_to(through).await,
-        SegmentRemoval::default()
-    );
+    let blocked = partition.remove_sealed_segments_up_to(through).await;
+    assert_eq!((blocked.segments, blocked.messages), (0, 0));
+    assert!(blocked.invalidates_transfer);
     assert_eq!(partition.stats.size_bytes_inconsistent(), BYTES_PER_SEGMENT);
 
     std::fs::rename(&moved, &directory).unwrap();
@@ -214,6 +210,10 @@ async fn given_missing_segment_files_when_the_directory_sync_fails_should_retry_
     assert_eq!(
         (retried.segments, retried.messages),
         (1, MESSAGES_PER_SEGMENT)
+    );
+    assert!(
+        !retried.invalidates_transfer,
+        "cleanup leaves the live log unchanged"
     );
     assert_eq!(partition.stats.size_bytes_inconsistent(), 0);
 }
@@ -286,9 +286,15 @@ async fn given_durable_trim_without_acceptance_when_retention_retries_should_ove
     let before = chain_records(&directory).await;
     assert_eq!(before.last(), Some(&ChainRecord::TrimPoint(first_end)));
     assert_eq!(partition.chain_trim_point(), None);
+    assert_eq!(
+        partition.retention_io_continuation(),
+        crate::PartitionIoContinuation::Retention,
+        "a durable but unaccepted trim still needs the retirement continuation"
+    );
 
     let removed = Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
     assert_eq!(removed.segments, 1);
+    assert!(removed.invalidates_transfer);
     assert_eq!(chain_records(&directory).await, before);
     assert_eq!(partition.chain_trim_point(), Some(first_end));
     drop(partition);
@@ -406,10 +412,9 @@ async fn given_the_only_message_retired_when_index_cleanup_retries_should_refuse
         None
     );
 
-    assert_eq!(
-        partition.remove_sealed_segments_up_to(0).await,
-        SegmentRemoval::default()
-    );
+    let blocked = partition.remove_sealed_segments_up_to(0).await;
+    assert_eq!((blocked.segments, blocked.messages), (0, 0));
+    assert!(blocked.invalidates_transfer);
     assert_eq!(partition.stats.messages_count_inconsistent(), 1);
     for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
         assert_eq!(
