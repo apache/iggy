@@ -772,7 +772,8 @@ entry_interval = "30s"
 
 # An overloaded shard recovers once every window of this span ran enough ticks
 # and the 99th percentile of their lateness stayed at most
-# recovery_tick_lateness_p99_max (duration, at least window).
+# recovery_tick_lateness_p99_max (duration, at least window, rounded up to whole
+# windows).
 recovery_interval = "60s"
 
 # The lateness bound of a recovering shard (duration, at most
