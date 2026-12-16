@@ -128,6 +128,9 @@ pub enum PollTarget {
         request_id: u64,
         _reservation: deferred::ReadReservation,
     },
+    DeferredReply {
+        request_id: u64,
+    },
 }
 
 /// A read that waits on the owner shard until its partition can serve it.
@@ -1302,6 +1305,10 @@ where
                 _reservation,
             } => {
                 self.on_deferred_poll_completed(request_id, result).await;
+                return;
+            }
+            PollTarget::DeferredReply { request_id } => {
+                self.on_deferred_reply_packed(request_id, result).await;
                 return;
             }
         };

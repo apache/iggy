@@ -17,6 +17,90 @@
 
 use super::*;
 use server_common::disk_io::DiskIo;
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
+
+#[compio::test]
+async fn given_two_resident_batches_when_both_fit_the_wire_limit_should_return_both_in_either_mode()
+{
+    for mode in [DiskIo::Buffered, DiskIo::Direct] {
+        let owner = owner(&["first"]).await;
+        commit(&owner, &["second"], 2).await;
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .set_disk_io(mode);
+        let mut poll = request(&owner, 2, false, false);
+        poll.options.max_bytes = 1024;
+        let replies = submit(&owner, poll).await;
+        assert_eq!(offsets(&replies), [0, 1], "{mode:?}");
+    }
+}
+
+#[compio::test]
+async fn given_a_deferred_http_poll_when_reply_memory_is_full_should_refuse_before_auto_commit() {
+    let mut owner = owner(&["first"]).await;
+    owner.poll_completions = PollCompletionLane::new(1, &owner.metrics, DiskIo::Direct);
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let occupied = budget.try_acquire(IMMEDIATE_REPLY_BYTES).unwrap();
+    let poll = || {
+        let mut poll = request(&owner, 1, false, true);
+        poll.context.quota = PollQuotaIdentity::User(0);
+        poll.deadline = 0;
+        poll
+    };
+    let rejected = submit(&owner, poll()).await;
+    assert!(matches!(
+        rejected.try_recv(),
+        Ok(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted
+        ))
+    ));
+    assert_eq!(stored_offset(&owner, poll().consumer), None);
+    drop(occupied);
+    let replies = submit(&owner, poll()).await;
+    let PartitionReadReply::Poll { fragments, .. } = replies.try_recv().unwrap() else {
+        panic!("expected an admitted poll");
+    };
+    let permit = fragments[0].permit().unwrap().clone();
+    drop(fragments);
+    assert!(budget.used() > 0);
+    drop(permit);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
+async fn given_a_large_http_selection_when_packing_should_recheck_cancellation_before_auto_commit()
+{
+    let payload = "a".repeat(IMMEDIATE_REPLY_BYTES / 4);
+    let mut owner = owner(&[&payload, &payload]).await;
+    owner.set_deferred_poll_config(DeferredPollConfig {
+        max_read_bytes: IMMEDIATE_REPLY_BYTES,
+        ..Default::default()
+    });
+    owner.poll_completions = PollCompletionLane::new(1, &owner.metrics, DiskIo::Direct);
+    let mut poll = request(&owner, 1, false, true);
+    poll.context.quota = PollQuotaIdentity::User(0);
+    poll.deadline = 0;
+    let consumer = poll.consumer;
+    let replies = submit(&owner, poll).await;
+    pending(&replies);
+    assert_eq!(stored_offset(&owner, consumer), None);
+    let pack = owner
+        .bus
+        .spawned_tasks
+        .borrow_mut()
+        .pop()
+        .expect("off-pump reply copy");
+    drop(replies);
+    pack.await;
+    let completion = owner.poll_completions.try_recv().unwrap();
+    owner.on_poll_completed(*completion).await;
+    assert_eq!(stored_offset(&owner, consumer), None);
+    assert_eq!(owner.poll_completions.reply_budget().unwrap().used(), 0);
+    assert_released(&owner);
+}
 
 /// Fills the read budget with reservations the size of a fixture read, so
 /// that dropping one makes room for exactly one such read.

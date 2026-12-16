@@ -141,7 +141,7 @@ impl PollCompletionLane {
         &self,
         namespace: IggyNamespace,
         request_id: u64,
-        reservation: super::deferred::ReadReservation,
+        reservation: Option<super::deferred::ReadReservation>,
     ) -> Result<PollCompletionSender, IggyError> {
         let slot = self.reserve_slot().map_err(|reason| {
             self.state
@@ -158,10 +158,12 @@ impl PollCompletionLane {
             slot,
             permit: None,
             namespace,
-            target: PollTarget::Deferred {
-                request_id,
-                _reservation: reservation,
-            },
+            target: reservation.map_or(PollTarget::DeferredReply { request_id }, |reservation| {
+                PollTarget::Deferred {
+                    request_id,
+                    _reservation: reservation,
+                }
+            }),
         })
     }
 
@@ -290,7 +292,9 @@ impl PollCompletionSender {
                 };
                 reserved
             }
-            PollTarget::Deferred { .. } => ReservedPollReply::Ready(result),
+            PollTarget::Deferred { .. } | PollTarget::DeferredReply { .. } => {
+                ReservedPollReply::Ready(result)
+            }
         };
         self.complete_reserved(reserved).await;
     }
@@ -375,7 +379,7 @@ pub(super) fn reject(
 fn reject_target(target: &PollTarget, metrics: &FrameDropMetrics, reason: &'static str) {
     match target {
         PollTarget::Immediate { reply, .. } => reject(reply, metrics, reason),
-        PollTarget::Deferred { .. } => {
+        PollTarget::Deferred { .. } | PollTarget::DeferredReply { .. } => {
             metrics.record(frame_drop_variant::PARTITION_POLL_COMPLETION, reason);
         }
     }

@@ -281,7 +281,7 @@ async fn read_crossing_readiness_deadline_finishes_within_request_budget() {
             .unwrap();
         let completion = owner
             .poll_completions
-            .try_reserve_deferred(namespace(), id, reservation)
+            .try_reserve_deferred(namespace(), id, Some(reservation))
             .unwrap();
         owner.bus.now.set(DEADLINE);
         owner.service_deferred_polls().await;

@@ -481,7 +481,7 @@ async fn expired_or_cancelled_waiter_discards_queued_read_without_progress() {
             .unwrap();
         owner
             .poll_completions
-            .try_reserve_deferred(namespace(), id, reservation)
+            .try_reserve_deferred(namespace(), id, Some(reservation))
             .unwrap()
             .complete(result)
             .await;
