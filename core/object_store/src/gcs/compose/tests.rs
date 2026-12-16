@@ -205,3 +205,25 @@ fn given_a_source_that_is_gone_when_composing_should_find_nothing() {
         "{refused:?}"
     );
 }
+
+/// The copy pass then takes the bytes from the peer, where a transient error
+/// would have it compose again and again.
+#[test]
+fn given_a_store_that_does_not_implement_the_compose_when_composing_should_be_unsupported() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |_| error_answer(501, ""),
+        |_| error_answer(400, "notImplemented"),
+    ];
+    for answer in answers {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let refused = run(join(&store, &sources(2)));
+
+        assert!(
+            matches!(refused, Err(ObjectStoreError::Unsupported(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
+}

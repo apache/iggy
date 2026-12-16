@@ -567,7 +567,11 @@ impl GcsStore {
             .await?;
         if !response.status().is_success() {
             let (status, error) = read_failure(response).await;
-            return Err(self.failure(status, &error, &Subject::Object(subject)));
+            return Err(if not_implemented(status, &error) {
+                ObjectStoreError::Unsupported(format!("composes: {}", detail(status, &error)))
+            } else {
+                self.failure(status, &error, &Subject::Object(subject))
+            });
         }
         json::parse_object(&response.bytes().await.map_err(transport)?)
     }
@@ -1319,6 +1323,11 @@ fn names_a_digest_mismatch(message: &str) -> bool {
         .iter()
         .any(|word| message.contains(word));
     digest && differs
+}
+
+/// Whether the store refused a call that it does not implement.
+fn not_implemented(status: StatusCode, error: &ErrorBody) -> bool {
+    status == StatusCode::NOT_IMPLEMENTED || error.reason.eq_ignore_ascii_case("notImplemented")
 }
 
 fn detail(status: StatusCode, error: &ErrorBody) -> String {
