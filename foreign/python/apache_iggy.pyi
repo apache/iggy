@@ -3299,6 +3299,9 @@ class IggyClient:
                 unknown outcome. A token may remain. On TCP, QUIC, and WebSocket, code
                 51 from a plain create means the name already exists, not a blocked
                 lane. HTTP never raises this error.
+                A `lane_blocked` error on create means this create was never sent, so
+                retry it once the earlier operation settles. An uncertain outcome is
+                different, because the create may have run, so check the token list before retrying.
             `RuntimeError`: If the client rejects the name, or the server refuses the request.
                 On TCP, QUIC, and WebSocket, an empty name or a name over 255 bytes
                 raises code 4 before anything is sent. On TCP, QUIC, and WebSocket,
