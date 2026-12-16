@@ -769,11 +769,20 @@ impl PlacedReadPlan {
                 continue;
             }
             let count = segment.size / PLACED_BATCH_SIZE as u64;
-            let mut index = wanted
+            let (mut index, probes) = wanted
                 .first_index(&file, segment.start_offset, count)
                 .await?;
             while index < count && !wanted.is_full() {
-                let batches = PLACED_PER_READ.min(count - index);
+                let mut batches = PLACED_PER_READ.min(count - index);
+                if let Some(probes) = &probes {
+                    if index < probes.start {
+                        batches = batches.min(probes.start - index);
+                    } else if let Some(batch) = probes.get(index) {
+                        wanted.take(LogBatch::Placed(batch?), taken, false);
+                        index += 1;
+                        continue;
+                    }
+                }
                 for (batch, _) in
                     read_placed_records(&file, index, batches, next, wanted.poll_offset()).await?
                 {
@@ -970,7 +979,7 @@ impl PlacedReadPlan {
                 continue;
             }
             let count = segment.size / PLACED_BATCH_SIZE as u64;
-            let mut index = start
+            let (mut index, _) = start
                 .first_index(&file, segment.start_offset, count)
                 .await?;
             while index < count {
@@ -1499,15 +1508,15 @@ impl Wanted<'_> {
     }
 
     /// The index of the first of `count` placed batches in `file` that the
-    /// walk reads: the last one that starts at or before the poll's start.
+    /// walk reads and any uncached tail records read to find it.
     async fn first_index(
         &self,
         file: &LocalFile,
         start_offset: u64,
         count: u64,
-    ) -> Result<u64, DiskFault> {
+    ) -> Result<(u64, Option<PlacedProbes>), DiskFault> {
         if matches!(self.query, MessageLookup::Offset { offset, .. } if offset <= start_offset) {
-            return Ok(0);
+            return Ok((0, None));
         }
         let (mut low, mut high) = (0, count);
         let tail = file
@@ -1526,15 +1535,14 @@ impl Wanted<'_> {
                 let position = start * PLACED_BATCH_SIZE as u64;
                 let len = usize::try_from(high - start).map_err(|_| DiskFault::Unreadable)?
                     * PLACED_BATCH_SIZE;
-                probes = Some((start, file.read_range(position, len).await?));
+                probes = Some(PlacedProbes {
+                    start,
+                    bytes: file.read_range(position, len).await?,
+                });
             }
-            let batch = match &probes {
-                Some((start, bytes)) if middle >= *start => {
-                    let at = usize::try_from(middle - start).map_err(|_| DiskFault::Unreadable)?
-                        * PLACED_BATCH_SIZE;
-                    PlacedBatch::decode(&bytes[at..]).map_err(|_| DiskFault::Unreadable)?
-                }
-                _ => read_placed(file, middle, 1)
+            let batch = match probes.as_ref().and_then(|held| held.get(middle)) {
+                Some(batch) => batch?,
+                None => read_placed(file, middle, 1)
                     .await?
                     .pop()
                     .ok_or(DiskFault::Unreadable)?,
@@ -1551,7 +1559,7 @@ impl Wanted<'_> {
                 high = middle;
             }
         }
-        Ok(low.saturating_sub(1))
+        Ok((low.saturating_sub(1), probes))
     }
 
     /// The entry of the index of a segment of `size` bytes that the walk
@@ -1581,6 +1589,19 @@ impl Wanted<'_> {
             field(last, 2),
         ))
         .filter(|entry| entry.position < size)
+    }
+}
+
+struct PlacedProbes {
+    start: u64,
+    bytes: Frozen<MESSAGE_ALIGN>,
+}
+
+impl PlacedProbes {
+    fn get(&self, index: u64) -> Option<Result<PlacedBatch, DiskFault>> {
+        let at = usize::try_from(index.checked_sub(self.start)?).ok()?;
+        let (records, _) = self.bytes.as_chunks::<PLACED_BATCH_SIZE>();
+        Some(PlacedBatch::decode(records.get(at)?).map_err(|_| DiskFault::Unreadable))
     }
 }
 
@@ -2829,12 +2850,8 @@ mod tests {
         }
         let (_, batches) = object_of(1, 0, 4, 32, 0);
         let mut bytes = vec![0; PLACED_BATCH_SIZE * batches.len()];
-        for (record, batch) in bytes
-            .as_chunks_mut::<PLACED_BATCH_SIZE>()
-            .0
-            .iter_mut()
-            .zip(&batches)
-        {
+        let (records, _) = bytes.as_chunks_mut::<PLACED_BATCH_SIZE>();
+        for (record, batch) in records.iter_mut().zip(&batches) {
             batch.encode_into(record);
         }
         let size = bytes.len() as u64;
@@ -2851,7 +2868,7 @@ mod tests {
             read_ahead_fetches: 1,
             read_ahead_fetch_bytes: BLOCK_SIZE as u64,
         });
-        let plan = PlacedReadPlan {
+        let mut plan = PlacedReadPlan {
             disk_io: DiskIo::Direct,
             cache: Some(Rc::clone(&cache)),
             partition_dir: PartitionDirResolution::Resolved(
@@ -2876,23 +2893,13 @@ mod tests {
             assert_eq!(offsets, [1, 2, 3]);
         }
         assert!(cache.take_metrics().local_block_hits > 0);
-        let active = LocalFile::new(
-            DataFile::open(&path, DiskIo::Direct).await.unwrap(),
-            Some(Rc::clone(&cache)),
-            plan.prefix,
-            LocalSegment::new(LocalSegmentId::next(), size, false),
-            plan.read_settings.clone(),
-        );
+        plan.segments[0].local = LocalSegment::new(LocalSegmentId::next(), size, false);
         for offset in 0..batches.len() as u64 {
-            let wanted = Wanted::reading_from(offset, batches.len() as u64 - 1);
-            assert_eq!(
-                wanted.first_index(&active, 0, batches.len() as u64).await,
-                Ok(offset)
-            );
-            assert_eq!(
-                cache.take_metrics().local_bypass_bytes,
-                if offset == 0 { 0 } else { size }
-            );
+            let mut wanted = Wanted::reading_from(offset, batches.len() as u64 - 1);
+            let got = plan.collect_log(&mut wanted, true).await.unwrap();
+            let offsets = got.iter().map(|batch| batch.header().base_offset);
+            assert!(offsets.eq(offset..batches.len() as u64));
+            assert_eq!(cache.take_metrics().local_bypass_bytes, size);
         }
         assert_eq!(
             DataFile::open(path, DiskIo::Direct)
