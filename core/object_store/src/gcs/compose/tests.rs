@@ -227,3 +227,31 @@ fn given_a_store_that_does_not_implement_the_compose_when_composing_should_be_un
         assert_eq!(fake.requests().len(), 1);
     }
 }
+
+/// The generation in such an answer is one of the other object, so neither a
+/// publish nor a delete may name it.
+#[test]
+fn given_an_answer_about_another_object_when_composing_should_be_malformed_and_send_no_more() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |_| object("dc-b/other", 7, 12, 99),
+        |request| {
+            if composes_into(request) == TO {
+                object("dc-b/other", 8, 12, 99)
+            } else {
+                composed(request)
+            }
+        },
+    ];
+    for (answer, sent) in answers.into_iter().zip([1, 2]) {
+        let fake = Recorder::start(answer);
+        let store = store(&fake.endpoint);
+
+        let refused = run(join(&store, &sources(2)));
+
+        assert!(
+            matches!(refused, Err(ObjectStoreError::Malformed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(fake.requests().len(), sent);
+    }
+}

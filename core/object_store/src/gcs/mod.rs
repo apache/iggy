@@ -546,7 +546,8 @@ impl GcsStore {
 
     /// Composes `sources`, each pinned to its generation when it names one,
     /// into the object under `destination`, with `mode` as its condition. An
-    /// error names `subject`.
+    /// answer about another object says nothing about this one. An error
+    /// names `subject`.
     async fn compose_into(
         &self,
         destination: &str,
@@ -573,7 +574,14 @@ impl GcsStore {
                 self.failure(status, &error, &Subject::Object(subject))
             });
         }
-        json::parse_object(&response.bytes().await.map_err(transport)?)
+        let composed = json::parse_object(&response.bytes().await.map_err(transport)?)?;
+        if composed.name != destination {
+            return Err(ObjectStoreError::Malformed(format!(
+                "a compose into {destination:?} reports {:?}",
+                composed.name
+            )));
+        }
+        Ok(composed)
     }
 
     /// Deletes the object under `key`. A missing object counts as deleted.
@@ -2260,14 +2268,15 @@ mod tests {
     /// Answers each compose with an object of `crc32c` and generation 99,
     /// for the composite, then 100, for the object.
     fn composed(request: &Captured, crc32c: u32) -> Answer {
-        let generation = if request.target.contains("%2F00000/compose") {
-            99
+        let (name, generation) = if request.target.contains("%2F00000/compose") {
+            let prefix = parts_layout().upload_prefix(0x2a);
+            (format!("{prefix}00000"), 99)
         } else {
-            100
+            ("a/b".to_owned(), 100)
         };
         (
             200,
-            object_json("a/b", generation, crc32c, "2026-01-01T00:00:00Z"),
+            object_json(&name, generation, crc32c, "2026-01-01T00:00:00Z"),
         )
     }
 
