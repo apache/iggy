@@ -24,7 +24,7 @@
 use super::*;
 use crate::gcs::json::encode_crc32c;
 use crate::gcs::{GcsAuth, GcsConfig};
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::layout::KeyLayout;
 use crate::store::{ObjectStore, PutOptions};
 
@@ -40,10 +40,6 @@ fn store(endpoint: &str) -> GcsStore {
         auth: GcsAuth::Anonymous,
     })
     .unwrap()
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 fn sources(count: usize) -> Vec<ComposeSource> {

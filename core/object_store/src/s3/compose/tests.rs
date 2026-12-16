@@ -22,7 +22,7 @@
 )]
 
 use super::*;
-use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
 use crate::layout::KeyLayout;
 use crate::s3::sigv4::Credentials;
 use crate::s3::{S3Config, UrlStyle, encode_crc32c};
@@ -48,10 +48,6 @@ fn store(endpoint: &str) -> S3Store {
         .into(),
     })
     .unwrap()
-}
-
-fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-    crate::contract::shard_runtime().block_on(call)
 }
 
 /// Sources of `sizes`, whose CRC32C is their number from 1.

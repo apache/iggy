@@ -1142,7 +1142,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorClass;
-    use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+    use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
     use crate::store::PUT_ID_METADATA;
 
     /// Whether an error is the one that a case expects.
@@ -1324,7 +1324,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = crate::contract::shard_runtime().block_on(store.head("a/b"));
+        let result = run(store.head("a/b"));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("no credentials")),
@@ -1410,11 +1410,7 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     #[test]
@@ -1426,9 +1422,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
-            .unwrap();
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "PUT");
@@ -1529,7 +1523,7 @@ mod tests {
     fn closes_when_dropped(silent: &crate::http::test_endpoints::Silent, body: PutBody) -> bool {
         let store = static_store(&silent.endpoint);
         let options = PutOptions::default();
-        crate::contract::shard_runtime().block_on(async {
+        run(async {
             let put = Box::pin(store.put("a/b", body, &options));
             let wait = std::pin::pin!(compio::time::sleep(Duration::from_millis(200)));
             let raced = futures::future::select(put, wait).await;
@@ -1537,8 +1531,8 @@ mod tests {
                 panic!("the store answered a put it never answers");
             };
             drop(put);
-            // The connection task runs on this runtime, so it must close the
-            // connection before the runtime goes.
+            // The connection task runs only while this block does, so it must
+            // close the connection here.
             compio::time::sleep(Duration::from_millis(200)).await;
             silent.client_closed(Duration::from_secs(2)).await
         })
@@ -1574,10 +1568,6 @@ mod tests {
             key: key.to_owned(),
             id: UPLOAD.to_owned(),
         }
-    }
-
-    fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-        crate::contract::shard_runtime().block_on(call)
     }
 
     fn error_answer(status: u16, code: &str) -> Answer {

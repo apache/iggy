@@ -1390,6 +1390,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::http::test_endpoints::run;
 
     /// Whether an error is the one that a case expects.
     type Expected = fn(&ObjectStoreError) -> bool;
@@ -1612,11 +1613,7 @@ mod tests {
         ] {
             let store = GcsStore::new(config(endpoint)).unwrap();
 
-            let begun = crate::contract::shard_runtime().block_on(store.begin_parts(
-                "a/b",
-                &options,
-                &parts_layout(),
-            ));
+            let begun = run(store.begin_parts("a/b", &options, &parts_layout()));
 
             assert_eq!(store.parts_limits(), None, "{endpoint}");
             assert!(
@@ -1892,7 +1889,7 @@ mod tests {
         let fake = FakeGcs::start(|_| (200, Vec::new()));
         let store = fake.store(GcsAuth::Token(SharedToken::new()));
 
-        let (head, delete) = crate::contract::shard_runtime().block_on(async {
+        let (head, delete) = run(async {
             (
                 store.head("a/b").await,
                 store.delete(&["a/b".to_owned()]).await,
@@ -1996,16 +1993,15 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put(
-                "iggy/a",
-                PutBody::from_stream(
-                    body.len() as u64,
-                    stream::iter([Ok(body.slice(..7)), Ok(body.slice(7..))]),
-                ),
-                &options,
-            ))
-            .unwrap();
+        run(store.put(
+            "iggy/a",
+            PutBody::from_stream(
+                body.len() as u64,
+                stream::iter([Ok(body.slice(..7)), Ok(body.slice(7..))]),
+            ),
+            &options,
+        ))
+        .unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "POST");
@@ -2047,11 +2043,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        let result = crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes(body),
-            &options,
-        ));
+        let result = run(store.put("a/b", PutBody::from_bytes(body), &options));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::ChecksumMismatch { key }) if key == "a/b"),
@@ -2074,11 +2066,7 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     /// A refused connection proves that the store never saw the put, so a
@@ -2138,9 +2126,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        let begun = crate::contract::shard_runtime()
-            .block_on(store.begin_parts("a/b", &options, &parts_layout()))
-            .unwrap();
+        let begun = run(store.begin_parts("a/b", &options, &parts_layout())).unwrap();
 
         assert_eq!(begun, temporaries());
     }
@@ -2162,9 +2148,8 @@ mod tests {
         let bytes = Bytes::from_static(PART_BYTES);
         let crc32c = crc32c::crc32c(&bytes);
 
-        let stored = crate::contract::shard_runtime()
-            .block_on(store.put_part(&temporaries(), 2, PutBody::from_bytes(bytes), crc32c))
-            .unwrap();
+        let stored =
+            run(store.put_part(&temporaries(), 2, PutBody::from_bytes(bytes), crc32c)).unwrap();
 
         assert_eq!(
             stored,
@@ -2208,7 +2193,7 @@ mod tests {
      {
         let crc32c = crc32c::crc32c(PART_BYTES);
         let put_again = |fake: &FakeGcs| {
-            crate::contract::shard_runtime().block_on(fake.store(GcsAuth::Anonymous).put_part(
+            run(fake.store(GcsAuth::Anonymous).put_part(
                 &temporaries(),
                 2,
                 PutBody::from_bytes(Bytes::from_static(PART_BYTES)),
@@ -2286,9 +2271,7 @@ mod tests {
         let fake = FakeGcs::start(|request| composed(request, crc32c::crc32c(PART_BYTES)));
         let store = fake.store(GcsAuth::Anonymous);
 
-        crate::contract::shard_runtime()
-            .block_on(store.complete_parts(&temporaries(), &stored_parts(), &create_options(), 18))
-            .unwrap();
+        run(store.complete_parts(&temporaries(), &stored_parts(), &create_options(), 18)).unwrap();
 
         let prefix = parts_layout().upload_prefix(0x2a);
         let composite = format!("{prefix}00000");
@@ -2332,9 +2315,7 @@ mod tests {
             ..create_options()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.complete_parts(&temporaries(), &stored_parts(), &options, 18))
-            .unwrap();
+        run(store.complete_parts(&temporaries(), &stored_parts(), &options, 18)).unwrap();
 
         assert_eq!(
             fake.requests()[1].target,
@@ -2350,12 +2331,8 @@ mod tests {
         let fake = FakeGcs::start(|request| composed(request, crc32c::crc32c(PART_BYTES) ^ 1));
         let store = fake.store(GcsAuth::Anonymous);
 
-        let completed = crate::contract::shard_runtime().block_on(store.complete_parts(
-            &temporaries(),
-            &stored_parts(),
-            &create_options(),
-            18,
-        ));
+        let completed =
+            run(store.complete_parts(&temporaries(), &stored_parts(), &create_options(), 18));
 
         assert!(
             matches!(&completed, Err(ObjectStoreError::ChecksumMismatch { key }) if key == "a/b"),
@@ -2381,12 +2358,7 @@ mod tests {
             })
             .collect();
 
-        let completed = crate::contract::shard_runtime().block_on(store.complete_parts(
-            &temporaries(),
-            &parts,
-            &create_options(),
-            18,
-        ));
+        let completed = run(store.complete_parts(&temporaries(), &parts, &create_options(), 18));
 
         assert!(
             matches!(completed, Err(ObjectStoreError::InvalidRequest(_))),
@@ -2412,12 +2384,8 @@ mod tests {
             let fake = FakeGcs::start(answer);
             let store = fake.store(GcsAuth::Anonymous);
 
-            let completed = crate::contract::shard_runtime().block_on(store.complete_parts(
-                &temporaries(),
-                &stored_parts(),
-                &create_options(),
-                18,
-            ));
+            let completed =
+                run(store.complete_parts(&temporaries(), &stored_parts(), &create_options(), 18));
 
             let error = completed.unwrap_err();
             assert!(expected(&error), "{error:?}");
@@ -2459,14 +2427,13 @@ mod tests {
         let store = fake.store(GcsAuth::Anonymous);
         let layout = parts_layout();
 
-        let swept = crate::contract::shard_runtime()
-            .block_on(store.sweep_uploads(
-                &layout,
-                Duration::from_secs(3600),
-                None,
-                Duration::from_secs(30),
-            ))
-            .unwrap();
+        let swept = run(store.sweep_uploads(
+            &layout,
+            Duration::from_secs(3600),
+            None,
+            Duration::from_secs(30),
+        ))
+        .unwrap();
 
         assert_eq!((swept.removed, swept.kept, swept.failed), (2, 1, 0));
         let requests = fake.requests();
@@ -2515,14 +2482,13 @@ mod tests {
         fake.store_clock_offset.store(-90 * 60, Ordering::SeqCst);
         let store = fake.store(GcsAuth::Anonymous);
 
-        let swept = crate::contract::shard_runtime()
-            .block_on(store.sweep_uploads(
-                &parts_layout(),
-                Duration::from_hours(1),
-                None,
-                Duration::from_secs(30),
-            ))
-            .unwrap();
+        let swept = run(store.sweep_uploads(
+            &parts_layout(),
+            Duration::from_hours(1),
+            None,
+            Duration::from_secs(30),
+        ))
+        .unwrap();
 
         assert_eq!((swept.removed, swept.kept), (0, 1));
         assert!(
@@ -2554,9 +2520,7 @@ mod tests {
         });
         let store = fake.store(GcsAuth::Anonymous);
 
-        crate::contract::shard_runtime()
-            .block_on(store.abort_parts(&temporaries(), 2))
-            .unwrap();
+        run(store.abort_parts(&temporaries(), 2)).unwrap();
 
         let requests = fake.requests();
         assert!(
@@ -2601,9 +2565,7 @@ mod tests {
         let mut keys: Vec<String> = (0..40).map(|index| format!("a/{index}")).collect();
         keys.extend(["a/missing", "a/failing", "a/denied", "../invalid"].map(str::to_owned));
 
-        let outcome = crate::contract::shard_runtime()
-            .block_on(store.delete(&keys))
-            .unwrap();
+        let outcome = run(store.delete(&keys)).unwrap();
 
         let mut failed: Vec<(String, ErrorClassName)> = outcome
             .failed
@@ -2687,15 +2649,9 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        let runtime = crate::contract::shard_runtime();
 
-        let stored = runtime.block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("bytes"),
-            &PutOptions::default(),
-        ));
-        let without_generation =
-            runtime.block_on(store.put("a/b", PutBody::from_bytes("bytes"), &if_absent));
+        let stored = run(store.put("a/b", PutBody::from_bytes("bytes"), &PutOptions::default()));
+        let without_generation = run(store.put("a/b", PutBody::from_bytes("bytes"), &if_absent));
 
         assert_eq!(stored.unwrap(), PutOutcome::with_etag("1700000000000042"));
         assert_eq!(without_generation.unwrap(), PutOutcome { etag: None });
@@ -2709,7 +2665,7 @@ mod tests {
         });
         let store = fake.store(GcsAuth::Anonymous);
 
-        let result = crate::contract::shard_runtime().block_on(store.get_range("a/b", 2..5));
+        let result = run(store.get_range("a/b", 2..5));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Malformed(reason)) if reason.contains(GENERATION_HEADER)),
