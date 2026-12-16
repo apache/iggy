@@ -1109,8 +1109,7 @@ impl RemoteBlocks {
             .zip(&found)
             .enumerate()
             .filter(|(_, (_, bytes))| bytes.is_none())
-            .map(|(slot, (index, _))| (slot, index))
-            .collect();
+            .map(|(slot, (index, _))| (slot, index));
         let mut waits = self.fetch_missing(&reading, object, key_of, missing, true);
         self.read_ahead(&reading, (object, key_of), last, window, next, poll_offset);
         // Every GET runs in a task of its own, so the order of the waits
@@ -1201,7 +1200,7 @@ impl RemoteBlocks {
         reading: &Reading,
         object: ObjectId,
         key_of: &dyn Fn() -> String,
-        missing: Vec<(usize, u64)>,
+        missing: impl IntoIterator<Item = (usize, u64)>,
         join_ahead: bool,
     ) -> Waits {
         let mut waits = Waits::default();
@@ -1306,8 +1305,9 @@ impl RemoteBlocks {
         blocks: RangeInclusive<u64>,
     ) {
         let read_cache = &self.cache;
-        if read_cache.ahead_fetches(self.ahead_service) >= read_cache.ahead_fetches_max
+        if blocks.is_empty()
             || read_cache.ahead_run_blocks_max == 0
+            || read_cache.ahead_fetches(self.ahead_service) >= read_cache.ahead_fetches_max
         {
             return;
         }
