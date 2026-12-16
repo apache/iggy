@@ -46,9 +46,10 @@
 //!    only a retired key is deleted, whatever version is current.
 //! 6. A pass that read the copy manifest, or whose last read of the removal
 //!    marker is [`super::REMOVAL_CHECK_INTERVAL`] old, reads it before any
-//!    write. The sweep of removed copies stores that marker before it
-//!    deletes anything, so a pass that finds it writes nothing, holds no
-//!    copy manifest, and the partition stops reading the copy.
+//!    write, and again at that interval for as long as it runs, whatever its
+//!    copies wait for. The sweep of removed copies stores that marker before
+//!    it deletes anything, so a pass that finds it stops, holds no copy
+//!    manifest, and the partition stops reading the copy.
 //!
 //! An object is copied inside the store first (S3 `CopyObject`, GCS
 //! `objects.rewrite`), so its bytes never pass through this node. That
@@ -66,8 +67,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
+use std::pin::pin;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::channel::oneshot;
@@ -78,7 +80,7 @@ use iggy_object_store::{
     ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
     TierScope, TierScopeToken, copies_unsupported,
 };
-use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
 /// The most segments one pass tries to copy, all at once, so a long backlog
 /// does not hold a pass, and the trims it misses meanwhile, for long.
@@ -341,9 +343,8 @@ impl CopyProbe {
     /// Returns whether the refusal is new, not one in force already.
     pub fn refuse(&self, fallback: CopyFallback, now: u64, retry: Duration) -> bool {
         let new = self.refusal(now).is_none();
-        let retry = u64::try_from(retry.as_micros()).unwrap_or(u64::MAX);
         self.state.set(ProbeState::Refused {
-            until: now.saturating_add(retry),
+            until: now.saturating_add(micros(retry)),
             fallback,
         });
         self.wake_all();
@@ -460,12 +461,14 @@ pub struct CopyPass {
     /// When a pass last found no removal marker of the copy that `held`
     /// describes, in microseconds since the Unix epoch.
     pub removal_checked_at: Option<u64>,
-    /// Set to `now` once this pass finds no removal marker, before it ends,
-    /// so copies that outlast [`super::REMOVAL_CHECK_BOUND`] do not stop the
+    /// When this pass last found no removal marker. Set while it runs, so
+    /// copies that outlast [`super::REMOVAL_CHECK_BOUND`] do not stop the
     /// partition from reading its copy.
     pub checked: Rc<Cell<Option<u64>>>,
-    /// In microseconds since the Unix epoch.
+    /// When the pass starts, in microseconds since the Unix epoch.
     pub now: u64,
+    /// The clock and the timer of the pass.
+    pub runtime: Rc<dyn ReadRuntime>,
     /// How long an object no listed segment names waits before it is
     /// deleted: polls planned before it left the copy may still read it.
     pub grace: Duration,
@@ -487,7 +490,7 @@ pub struct CopyPassOutcome {
     /// The segments, by first and last offset, whose copy failed.
     pub failed: Vec<(u64, u64)>,
     pub deleted: usize,
-    /// The pass found the removal marker of the copy and wrote nothing.
+    /// The pass found the removal marker of the copy and stopped.
     pub removing: bool,
     /// When a pass last found no removal marker of the copy that `held`
     /// describes.
@@ -526,6 +529,14 @@ impl CopyPassOutcome {
         }
     }
 
+    /// The removal of the copy started: hold nothing of it.
+    fn note_removal(&mut self) {
+        self.removing = true;
+        self.held = None;
+        self.removal_checked_at = None;
+        self.unqueue(|_| true);
+    }
+
     /// Stop waiting to delete the keys that `drop` picks.
     fn unqueue(&mut self, drop: impl Fn(&str) -> bool) {
         let queued = &mut self.queued;
@@ -537,6 +548,39 @@ impl CopyPassOutcome {
             !dropped
         });
     }
+}
+
+/// Why a pass stopped before it did all it could.
+enum Stopped {
+    /// The removal marker of the copy is stored.
+    Removal,
+    /// No read of the marker succeeded for [`super::REMOVAL_CHECK_BOUND`], so
+    /// a removal may have started and ended since.
+    Unchecked,
+}
+
+/// The time of a pass, in microseconds since the Unix epoch: the one it
+/// started with, plus what the monotonic clock counted since.
+struct PassClock<'a> {
+    runtime: &'a dyn ReadRuntime,
+    started: Instant,
+    started_at: u64,
+}
+
+impl PassClock<'_> {
+    fn now(&self) -> u64 {
+        let passed = self.runtime.now().saturating_duration_since(self.started);
+        self.started_at.saturating_add(micros(passed))
+    }
+
+    async fn sleep_until(&self, at: u64) {
+        let left = Duration::from_micros(at.saturating_sub(self.now()));
+        self.runtime.sleep(left).await;
+    }
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The segments of `wanted` that `held` does not list, both in offset order,
@@ -576,9 +620,14 @@ impl CopyPass {
             removal_checked_at: self.removal_checked_at,
             ..CopyPassOutcome::default()
         };
+        let clock = PassClock {
+            runtime: &*self.runtime,
+            started: self.runtime.now(),
+            started_at: self.now,
+        };
         // Before the load too, so a copy that is being removed costs one
         // read a pass rather than a listing of all its objects.
-        if self.held.is_none() && !self.check_removal(own, &mut outcome, token).await {
+        if self.held.is_none() && !self.check_removal(own, &clock, &mut outcome, token).await {
             return outcome;
         }
         let (held, vanished) = match self.held.clone() {
@@ -594,31 +643,64 @@ impl CopyPass {
         // After the load: a pass that read the version the sweep stored
         // before its deletes finds the marker that the sweep stored first.
         if (self.held.is_none() || self.removal_check_due())
-            && !self.check_removal(own, &mut outcome, token).await
+            && !self.check_removal(own, &clock, &mut outcome, token).await
         {
             return outcome;
         }
         outcome.held = Some(held);
-        if let Err(error) = self.unlist(own, &vanished, &mut outcome, token).await {
+        let stopped = {
+            let watch = pin!(self.watch_removal(own, &clock, token));
+            let changes = pin!(self.change_copy(own, &vanished, peer, &mut outcome, token));
+            match future::select(watch, changes).await {
+                Either::Left((stopped, _)) => Some(stopped),
+                Either::Right(((), _)) => None,
+            }
+        };
+        outcome.removal_checked_at = self.checked.get().or(self.removal_checked_at);
+        match stopped {
+            Some(Stopped::Removal) => outcome.note_removal(),
+            Some(Stopped::Unchecked) => {
+                outcome.held = None;
+                outcome.error = Some(
+                    "no read of the removal marker of the copy succeeded in time; the next pass \
+                     reads the copy again"
+                        .to_owned(),
+                );
+            }
+            None => {}
+        }
+        outcome
+    }
+
+    /// Bring the copy that `outcome` holds toward what is wanted, without
+    /// `vanished`, segments that it lists and whose objects are gone.
+    async fn change_copy(
+        &self,
+        own: &dyn PeerCopyStore,
+        vanished: &[ManifestSegment],
+        peer: Option<Rc<dyn PeerReads>>,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) {
+        if let Err(error) = self.unlist(own, vanished, outcome, token).await {
             // The held manifest may still list the vanished segments, so the
             // next pass reads the copy again rather than serve them.
             outcome.held = None;
             outcome.error = Some(error);
-            return outcome;
+            return;
         }
-        if let Err(error) = self.drop_unwanted(own, &mut outcome, token).await {
+        if let Err(error) = self.drop_unwanted(own, outcome, token).await {
             outcome.error = Some(error);
-            return outcome;
+            return;
         }
         if let Some(peer) = peer
-            && let Err(error) = self.copy_missing(own, &*peer, &mut outcome, token).await
+            && let Err(error) = self.copy_missing(own, &*peer, outcome, token).await
         {
             outcome.error = Some(error);
         }
-        if let Err(error) = self.delete_due(own, &mut outcome, token).await {
+        if let Err(error) = self.delete_due(own, outcome, token).await {
             let _: &mut String = outcome.error.get_or_insert(error);
         }
-        outcome
     }
 
     /// Read the current version of the copy manifest, and queue the older
@@ -670,21 +752,19 @@ impl CopyPass {
     async fn check_removal(
         &self,
         own: &dyn PeerCopyStore,
+        clock: &PassClock<'_>,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> bool {
-        let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        match own.get(&marker, token).await {
-            Ok(None) => {
-                outcome.removal_checked_at = Some(self.now);
-                self.checked.set(Some(self.now));
+        let asked_at = clock.now();
+        match self.holds_marker(own, token).await {
+            Ok(false) => {
+                outcome.removal_checked_at = Some(asked_at);
+                self.checked.set(Some(asked_at));
                 true
             }
-            Ok(Some(_)) => {
-                outcome.removing = true;
-                outcome.held = None;
-                outcome.removal_checked_at = None;
-                outcome.unqueue(|_| true);
+            Ok(true) => {
+                outcome.note_removal();
                 false
             }
             Err(error) => {
@@ -696,10 +776,53 @@ impl CopyPass {
         }
     }
 
+    async fn holds_marker(
+        &self,
+        own: &dyn PeerCopyStore,
+        token: &TierScopeToken,
+    ) -> Result<bool, ObjectStoreError> {
+        let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
+        own.get(&marker, token).await.map(|object| object.is_some())
+    }
+
+    /// Read the removal marker every [`super::REMOVAL_CHECK_INTERVAL`],
+    /// until the pass must stop.
+    async fn watch_removal(
+        &self,
+        own: &dyn PeerCopyStore,
+        clock: &PassClock<'_>,
+        token: &TierScopeToken,
+    ) -> Stopped {
+        let mut checked_at = self
+            .checked
+            .get()
+            .or(self.removal_checked_at)
+            .unwrap_or(self.now);
+        let mut asked_at = checked_at;
+        loop {
+            let due = asked_at.saturating_add(micros(super::REMOVAL_CHECK_INTERVAL));
+            clock.sleep_until(due).await;
+            asked_at = clock.now();
+            let read = self.holds_marker(own, token).await;
+            let unchecked = clock.now().saturating_sub(checked_at);
+            match read {
+                Ok(true) => return Stopped::Removal,
+                _ if unchecked >= micros(super::REMOVAL_CHECK_BOUND) => return Stopped::Unchecked,
+                Ok(false) => {
+                    checked_at = asked_at;
+                    self.checked.set(Some(asked_at));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "reading the removal marker of a copy failed");
+                }
+            }
+        }
+    }
+
     fn removal_check_due(&self) -> bool {
-        let interval = u64::try_from(super::REMOVAL_CHECK_INTERVAL.as_micros()).unwrap_or(u64::MAX);
-        self.removal_checked_at
-            .is_none_or(|checked_at| self.now.saturating_sub(checked_at) >= interval)
+        self.removal_checked_at.is_none_or(|checked_at| {
+            self.now.saturating_sub(checked_at) >= micros(super::REMOVAL_CHECK_INTERVAL)
+        })
     }
 
     /// The stored versions of the copy manifest and their keys, lowest
@@ -1233,7 +1356,7 @@ impl CopyPass {
             }
             !named
         });
-        let grace = u64::try_from(self.grace.as_micros()).unwrap_or(u64::MAX);
+        let grace = micros(self.grace);
         let due: Vec<String> = pending
             .iter()
             .filter(|pending| self.now.saturating_sub(pending.since) >= grace)

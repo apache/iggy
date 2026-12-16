@@ -570,7 +570,7 @@ fn cancelled_error(cancelled: &impl std::fmt::Display) -> ObjectStoreError {
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
-    B: MessageBus + 'static,
+    B: MessageBus + Clone + 'static,
     T: ShardsTable,
     SB: SuperblockStore,
 {
@@ -578,7 +578,7 @@ where
     /// segments, and the reads of each copy to the partitions here.
     pub fn set_peer_copy_store(&self, store: Rc<dyn PeerCopyStore>)
     where
-        B: Clone + Unpin,
+        B: Unpin,
     {
         *self.peer_copies.store.borrow_mut() = Some(store);
         self.refresh_peer_copy_reads();
@@ -607,7 +607,7 @@ where
     /// keeps one, through the shard's cache.
     pub(crate) fn refresh_peer_copy_reads(&self)
     where
-        B: Clone + Unpin,
+        B: Unpin,
     {
         let partitions = self.plane.partitions();
         *self.peer_copies.sources.borrow_mut() = self
@@ -871,6 +871,7 @@ where
                 removal_checked_at: copy.removal_checked_at,
                 checked: Rc::clone(&checked),
                 now: now.as_micros(),
+                runtime: Rc::new(self.bus.clone()),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
                 server_side,
@@ -955,6 +956,7 @@ where
             }) else {
                 return;
             };
+            // Cancels the jobs of a pass that stopped early.
             copy.running = None;
             let outcome = finished.outcome;
             self.metrics.record_peer_copy(

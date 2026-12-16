@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -45,7 +45,7 @@ use iggy_object_store::{
     TierJobHandle, TierJobRequest, TierScope, TierScopeToken,
 };
 use message_bus::IggyMessageBus;
-use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
 use super::pass::ProbeAnswer;
 use super::*;
@@ -156,7 +156,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy to `slow_copy` lets them run several times. The
-/// copy and the put to `queued` wait for their slot for good.
+/// copy and the put to `queued` wait for their slot for good. No read gets
+/// an answer while `unreadable` is set.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -170,6 +171,7 @@ struct Bucket {
     copy_yields: Cell<bool>,
     slow_copy: RefCell<Option<String>>,
     queued: RefCell<Option<String>>,
+    unreadable: Cell<bool>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -231,6 +233,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
         async move {
+            if self.unreadable.get() {
+                return Err(ObjectStoreError::Transport("no answer".to_owned()));
+            }
             match ObjectStore::get_range(&*self.store, key, 0..u64::MAX).await {
                 Ok(range) => Ok(Some(range.bytes)),
                 Err(ObjectStoreError::NotFound { .. }) => Ok(None),
@@ -426,6 +431,50 @@ async fn yield_once() {
     .await;
 }
 
+/// A clock that only a test moves, whose timers end at the first poll after
+/// it passed them.
+struct TestClock {
+    start: Instant,
+    passed: Cell<Duration>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            passed: Cell::default(),
+        }
+    }
+}
+
+impl TestClock {
+    fn pass(&self, time: Duration) {
+        self.passed.set(self.passed.get() + time);
+    }
+}
+
+impl ReadRuntime for TestClock {
+    fn now(&self) -> Instant {
+        self.start + self.passed.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        let until = self.passed.get() + duration;
+        future::poll_fn(move |_| {
+            if self.passed.get() >= until {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .boxed_local()
+    }
+
+    fn spawn(&self, _future: LocalBoxFuture<'static, ()>) {
+        unreachable!("a pass spawns nothing")
+    }
+}
+
 /// A waker that records whether it was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
@@ -564,6 +613,7 @@ impl Pass {
             removal_checked_at: self.removal_checked_at,
             checked: Rc::default(),
             now: self.now,
+            runtime: Rc::new(TestClock::default()),
             grace: self.grace,
             segments_per_pass: self.budget,
             server_side: self.server_side,
@@ -1079,6 +1129,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         removal_checked_at: None,
         checked: Rc::default(),
         now: 10 * HOUR,
+        runtime: Rc::new(TestClock::default()),
         grace: Duration::ZERO,
         segments_per_pass: 1,
         server_side: try_server_side(),
@@ -1346,6 +1397,128 @@ fn given_a_removal_check_that_passed_when_the_partitions_own_copies_wait_past_th
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.removal_checked_at, Some(now));
     assert_eq!(outcome.copied_segments, 1);
+}
+
+/// A pass over a copy that holds the first segment, whose copy of the second
+/// one waits for a slot for good.
+struct WaitingPass {
+    own: Rc<Bucket>,
+    clock: Rc<TestClock>,
+    checked: Rc<Cell<Option<u64>>>,
+    run: LocalBoxFuture<'static, CopyPassOutcome>,
+    _scope: TierScope,
+}
+
+impl WaitingPass {
+    const STARTS_AT: u64 = 10 * HOUR;
+
+    fn start() -> Self {
+        let peer = peer_with(&[(0, 9), (10, 19)]);
+        let own = Rc::new(server_side_bucket(&peer));
+        *own.queued.borrow_mut() = Some(key(&copy_root(), 10, 19, SegmentObject::Index));
+        let clock = Rc::new(TestClock::default());
+        let checked = Rc::new(Cell::new(None));
+        let mut pass = Pass {
+            held: Some(HeldCopy {
+                version: 2,
+                manifest: manifest(None, &[(0, 9)]),
+            }),
+            removal_checked_at: Some(Self::STARTS_AT),
+            now: Self::STARTS_AT,
+            server_side: server_side_with(&answered_probe(&peer), admitted()),
+            ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+        }
+        .copy_pass();
+        pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+        pass.checked = Rc::clone(&checked);
+        let scope = TierScope::new();
+        let token = scope.token();
+        let mut run = {
+            let own = Rc::clone(&own);
+            async move { pass.run(&*own, Some(unheld(peer)), &token).await }.boxed_local()
+        };
+        assert!(
+            run.as_mut().now_or_never().is_none(),
+            "the copy waits for its slot"
+        );
+        Self {
+            own,
+            clock,
+            checked,
+            run,
+            _scope: scope,
+        }
+    }
+
+    /// The outcome of the pass, once `time` passed, if that ends it.
+    fn after(&mut self, time: Duration) -> Option<CopyPassOutcome> {
+        self.clock.pass(time);
+        self.run.as_mut().now_or_never()
+    }
+}
+
+#[test]
+fn given_copies_that_wait_past_the_check_interval_when_no_marker_is_stored_should_keep_checking() {
+    let mut pass = WaitingPass::start();
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+
+    for check in 1..=10 {
+        assert!(pass.after(REMOVAL_CHECK_INTERVAL).is_none());
+        assert_eq!(
+            pass.checked.get(),
+            Some(WaitingPass::STARTS_AT + check * interval)
+        );
+    }
+}
+
+#[test]
+fn given_a_removal_marker_stored_while_copies_wait_when_the_check_is_due_should_stop_the_pass() {
+    let mut pass = WaitingPass::start();
+    block_on(pass.own.store.put(
+        &copy_root().removal_marker_key(&PREFIX),
+        PutBody::from_bytes(REMOVAL_MARKER_BODY),
+        &PutOptions::default(),
+    ))
+    .unwrap();
+
+    let outcome = pass
+        .after(REMOVAL_CHECK_INTERVAL)
+        .expect("the marker stops the pass");
+
+    assert!(outcome.removing);
+    assert_eq!(outcome.held, None);
+    assert_eq!(outcome.removal_checked_at, None);
+    assert_eq!(outcome.pending, []);
+}
+
+/// A removal may start and end while no check gets an answer, so the pass
+/// must not go on from the copy it read before, even if a later one does.
+#[test]
+fn given_checks_without_an_answer_for_the_bound_when_the_next_one_ends_should_read_the_copy_again()
+{
+    for answers_at_last in [true, false] {
+        let mut pass = WaitingPass::start();
+        pass.own.unreadable.set(true);
+        let mut passed = REMOVAL_CHECK_INTERVAL;
+        while passed < REMOVAL_CHECK_BOUND {
+            assert!(pass.after(REMOVAL_CHECK_INTERVAL).is_none());
+            passed += REMOVAL_CHECK_INTERVAL;
+        }
+        pass.own.unreadable.set(!answers_at_last);
+
+        let outcome = pass
+            .after(REMOVAL_CHECK_INTERVAL)
+            .expect("the pass stops at the bound");
+
+        assert!(!outcome.removing);
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.held, None, "the next pass reads the copy manifest");
+        assert_eq!(
+            outcome.removal_checked_at,
+            Some(WaitingPass::STARTS_AT),
+            "the partition stops reading the copy"
+        );
+    }
 }
 
 #[test]
@@ -2101,6 +2274,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         removal_checked_at: None,
         checked: Rc::default(),
         now: 10 * HOUR,
+        runtime: Rc::new(TestClock::default()),
         grace: Duration::ZERO,
         segments_per_pass: 1,
         server_side: server_side_with(&Rc::default(), closed),
