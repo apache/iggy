@@ -716,9 +716,11 @@ async fn retire_with_blocked_anchor(
     Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
     Box::pin(settle_partition_io(receiver, config)).await;
     assert_eq!(receiver.log.segments()[0].start_offset, 40);
+    assert!(Path::new(&anchor).is_dir());
+    assert!(receiver.retention_retry_deadline().is_some());
     assert_eq!(
         receiver.stats.segments_count_inconsistent(),
-        initial_segments
+        initial_segments - 1
     );
     anchor
 }
@@ -845,6 +847,518 @@ async fn blocked_retired_log(
 
 #[cfg(unix)]
 #[compio::test]
+async fn given_blocked_sidecars_when_retention_runs_should_remove_later_expired_logs() {
+    for dispatched in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+        Box::pin(partition.open_segment_chain(super::segment_chain::PREFIX))
+            .await
+            .unwrap();
+        let batches = [
+            origin_batch(0, 3),
+            origin_batch(40, 2),
+            origin_batch(80, 2),
+            origin_batch(120, 2),
+        ];
+        Box::pin(commit_linked(&mut partition, &config, &batches)).await;
+        let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+        let index = config.get_index_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2, 0);
+        let anchor = crate::segment_anchor::anchor_path(&directory, 40);
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::create_dir(&anchor).unwrap();
+        if !dispatched {
+            partition.io_notifier.borrow_mut().take();
+        }
+
+        let live_bytes = partition.log.active_segment().size.as_bytes_u64();
+        let stats = |partition: &IggyPartition<IggyMessageBus>| {
+            (
+                partition.stats.segments_count_inconsistent(),
+                partition.stats.messages_count_inconsistent(),
+                partition.stats.size_bytes_inconsistent(),
+            )
+        };
+        let retired = |partition: &IggyPartition<IggyMessageBus>| {
+            partition
+                .object_deletes
+                .retired
+                .due(IggyTimestamp::from(u64::MAX), u64::MAX, |_| false)
+        };
+        Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+        if dispatched {
+            Box::pin(settle_partition_io(&mut partition, &config)).await;
+        }
+
+        assert!(Path::new(&index).is_dir());
+        assert!(Path::new(&anchor).is_dir());
+        assert_eq!(
+            named_offsets(&config, "log"),
+            [120],
+            "dispatched={dispatched}"
+        );
+        let chain = crate::segment_chain::read_chain(&directory)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partition.chain_trim_point(), Some(119));
+        assert_eq!(chain.trim_point(), Some(119));
+        assert_eq!(Box::pin(recovered_bounds(&config)).await, [(120, 121)]);
+        assert_eq!(
+            stats(&partition),
+            (1, 2, live_bytes),
+            "all durably removed logs are accounted before sidecar cleanup"
+        );
+        let retired_before_retry = retired(&partition);
+        assert_eq!(
+            retired_before_retry
+                .iter()
+                .map(|(start, segment)| (*start, segment.end_offset))
+                .collect::<Vec<_>>(),
+            [(0, 2), (40, 41), (80, 81)]
+        );
+
+        for path in [index, anchor] {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, b"obsolete sidecar").unwrap();
+            let deadline = partition.retention_retry_deadline().unwrap();
+            let clock = partition.consensus.tick_clock();
+            while clock.now() < deadline {
+                clock.advance();
+            }
+            if dispatched {
+                Box::pin(settle_partition_io(&mut partition, &config)).await;
+            } else {
+                Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+            }
+            assert!(!Path::new(&path).exists());
+            assert_eq!(stats(&partition), (1, 2, live_bytes));
+            assert_eq!(retired(&partition), retired_before_retry);
+        }
+        assert!(partition.retention_retry_deadline().is_none());
+        assert_eq!(
+            crate::segment_chain::read_chain(&directory).await.unwrap(),
+            Some(chain),
+            "sidecar retries must not append another trim"
+        );
+    }
+}
+
+#[cfg(unix)]
+const BLOCKED_SIDECAR_SEGMENTS: usize = 19;
+
+#[cfg(unix)]
+fn sidecar_overflow_batches() -> Vec<Vec<u8>> {
+    // One healthy sealed segment and an active tail follow the failed ones.
+    (0..=BLOCKED_SIDECAR_SEGMENTS as u64 + 1)
+        .map(|index| origin_batch(index * 40, 2))
+        .collect()
+}
+
+#[cfg(unix)]
+async fn retire_with_sidecar_overflow(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) -> Vec<String> {
+    let dir = config.get_partition_path(1, 1, 0);
+    let blocked: Vec<_> = (0..BLOCKED_SIDECAR_SEGMENTS as u64)
+        .flat_map(|index| {
+            let start = index * 40;
+            [
+                config.get_index_path(1, 1, 0, start),
+                crate::segment_anchor::anchor_path(&dir, start),
+            ]
+        })
+        .collect();
+    for path in &blocked {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("preparing blocked sidecar {path}: {error}"),
+        }
+        std::fs::create_dir(path).unwrap();
+    }
+    let through = BLOCKED_SIDECAR_SEGMENTS as u64 * 40 + 1;
+    for _ in 0..2 {
+        Box::pin(receiver.remove_sealed_segments_up_to(through)).await;
+        if receiver.has_io_dispatcher() {
+            Box::pin(settle_partition_io(receiver, config)).await;
+        }
+    }
+    assert_eq!(named_offsets(config, "log"), [through + 39]);
+    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
+    assert_eq!(receiver.stats.messages_count_inconsistent(), 2);
+    assert!(receiver.pending_retention_start().is_none());
+    assert_eq!(
+        receiver.maintenance.removing_sidecars.len(),
+        RETENTION_SIDECAR_RETRIES_MAX
+    );
+    for path in &blocked {
+        std::fs::remove_dir(path).unwrap();
+        std::fs::write(path, b"obsolete sidecar").unwrap();
+    }
+    blocked
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_sidecars_above_the_retry_cap_when_restarting_should_sweep_the_overflow() {
+    for tiered in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+        if tiered {
+            Box::pin(receiver.open_segment_chain(super::segment_chain::PREFIX))
+                .await
+                .unwrap();
+        }
+        Box::pin(commit_linked(
+            &mut receiver,
+            &config,
+            &sidecar_overflow_batches(),
+        ))
+        .await;
+        if !tiered {
+            receiver.io_notifier.borrow_mut().take();
+        }
+        let blocked = Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+        drop(receiver);
+
+        let tail = (BLOCKED_SIDECAR_SEGMENTS as u64 + 1) * 40;
+        if tiered {
+            // Without the chain, the same names could belong to remote
+            // segments. Do not delete that evidence from an incomplete view.
+            let dir = config.get_partition_path(1, 1, 0);
+            let chain = crate::segment_chain::chain_path(&dir);
+            let saved = root.path().join("saved-chain");
+            std::fs::rename(&chain, &saved).unwrap();
+            let recovered = crate::segment_recovery::load_tiered_segments(
+                &config,
+                IggyNamespace::new(1, 1, 0),
+                IggyByteSize::from(16 * 1024 * 1024_u64),
+                false,
+                &PartitionStats::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(recovered.stems_without_log.len(), BLOCKED_SIDECAR_SEGMENTS);
+            assert!(blocked.iter().all(|path| Path::new(path).exists()));
+            drop(recovered);
+            std::fs::rename(saved, chain).unwrap();
+        }
+        assert_eq!(
+            Box::pin(recovered_bounds(&config)).await,
+            [(tail, tail + 1)]
+        );
+        assert!(blocked.iter().all(|path| !Path::new(path).exists()));
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_untracked_retired_anchor_when_an_isolated_install_reuses_its_name_should_remove_it()
+ {
+    let batches = sidecar_overflow_batches();
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    receiver.io_notifier.borrow_mut().take();
+    let blocked = Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+    let dir = config.get_partition_path(1, 1, 0);
+    let overflowed_start = (BLOCKED_SIDECAR_SEGMENTS as u64 - 1) * 40;
+    let anchor = crate::segment_anchor::anchor_path(&dir, overflowed_start);
+    let index = config.get_index_path(1, 1, 0, overflowed_start);
+    assert!(Path::new(&anchor).exists());
+    let deadline = receiver.retention_retry_deadline().unwrap();
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert!(!Path::new(&anchor).exists());
+    assert!(
+        blocked
+            .iter()
+            .filter(|path| path.ends_with(crate::segment_anchor::ANCHOR_SUFFIX))
+            .all(|path| !Path::new(path).exists())
+    );
+    let clock = receiver.consensus.tick_clock();
+    while clock.now() <= deadline {
+        clock.advance();
+    }
+    assert_eq!(
+        receiver.remove_sealed_segments_up_to(0).await,
+        crate::SegmentRemoval::default()
+    );
+    assert!(receiver.retention_retry_deadline().is_none());
+    assert_ne!(std::fs::read(index).unwrap(), b"obsolete sidecar");
+    assert_eq!(
+        segment_file_bytes(Path::new(&dir)),
+        offered_segment_bytes(&offer)
+    );
+    drop(receiver);
+    assert_eq!(
+        Box::pin(recovered_bounds(&config)).await,
+        (0..batches.len() as u64)
+            .map(|index| (index * 40, index * 40 + 1))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_undeletable_overflow_sidecar_when_an_isolated_install_is_disjoint_should_succeed()
+{
+    Box::pin(install_with_blocked_overflow(false, false)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_undeletable_matching_overflow_anchor_should_refuse_swap_but_converge() {
+    Box::pin(install_with_blocked_overflow(true, false)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_undeletable_convergence_anchor_should_not_plant_at_its_name() {
+    Box::pin(install_with_blocked_overflow(true, true)).await;
+}
+
+#[cfg(unix)]
+async fn install_with_blocked_overflow(matching: bool, block_fallback: bool) {
+    let batches = sidecar_overflow_batches();
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    receiver.io_notifier.borrow_mut().take();
+    Box::pin(retire_with_sidecar_overflow(&mut receiver, &config)).await;
+
+    // Offset 720 overflowed the 16-entry cap. A directory is not unlinkable
+    // as a file even on a test runner with elevated privileges.
+    let dir = config.get_partition_path(1, 1, 0);
+    let start = (BLOCKED_SIDECAR_SEGMENTS as u64 - 1) * 40;
+    let anchor = crate::segment_anchor::anchor_path(&dir, start);
+    std::fs::remove_file(&anchor).unwrap();
+    std::fs::create_dir(&anchor).unwrap();
+    let unrelated_index = config.get_index_path(1, 1, 0, 0);
+    std::fs::remove_file(&unrelated_index).unwrap();
+    std::fs::create_dir(&unrelated_index).unwrap();
+    let frontier = (batches.len() as u64 - 1) * 40 + 2;
+    if block_fallback {
+        std::fs::create_dir(crate::segment_anchor::anchor_path(&dir, frontier)).unwrap();
+    }
+
+    let first = if matching {
+        BLOCKED_SIDECAR_SEGMENTS - 1
+    } else {
+        batches.len() - 1
+    };
+    let expected = offered_segment_bytes(&offer);
+    let mut staged = Vec::new();
+    for (source, bytes) in offer.segments.iter().zip(&expected).skip(first) {
+        staged.push(
+            receiver
+                .spill_transfer_segment(&source.entry, bytes.clone(), None)
+                .await
+                .unwrap(),
+        );
+    }
+    let result = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+    ))
+    .await;
+    assert!(Path::new(&anchor).is_dir());
+    if block_fallback {
+        assert!(matches!(
+            result,
+            Err(
+                crate::state_transfer::PartitionInstallError::ConvergeFailed {
+                    source: IggyError::CannotDeleteFile,
+                    ..
+                }
+            )
+        ));
+        assert_eq!(named_offsets(&config, "log"), [] as [u64; 0]);
+        assert!(receiver.requires_state_transfer());
+    } else if matching {
+        assert!(
+            matches!(
+                result,
+                Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+            ),
+            "the matching anchor must stop the swap, but not the disjoint fallback: {result:?}"
+        );
+        assert_eq!(receiver.log.active_segment().start_offset, frontier);
+        assert_eq!(named_offsets(&config, "log"), [frontier]);
+    } else {
+        result.unwrap();
+        let tail = (batches.len() as u64 - 1) * 40;
+        assert_eq!(segment_file_bytes(Path::new(&dir)), expected[first..]);
+        drop(receiver);
+        assert_eq!(
+            Box::pin(recovered_bounds(&config)).await,
+            [(tail, tail + 1)]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_disjoint_blocked_live_index_when_installing_should_remove_the_old_log() {
+    Box::pin(install_with_blocked_old_index(false)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_disjoint_blocked_pending_index_when_installing_should_remove_the_pending_log() {
+    Box::pin(install_with_blocked_old_index(true)).await;
+}
+
+#[cfg(unix)]
+async fn install_with_blocked_old_index(pending: bool) {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = if pending {
+        let (config, receiver, log, saved) =
+            Box::pin(blocked_retired_log(root.path(), &batches)).await;
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(saved, log).unwrap();
+        (config, receiver)
+    } else {
+        let (config, receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+        let mut receiver = Box::new(receiver);
+        Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+        (config, receiver)
+    };
+    receiver.io_notifier.borrow_mut().take();
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let index = config.get_index_path(1, 1, 0, 0);
+    assert!(Path::new(&log).is_file());
+    assert_eq!(receiver.pending_retention_start(), pending.then_some(0));
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let source = &offer.segments[1];
+    let bytes = offered_segment_bytes(&offer).remove(1);
+    let staged = receiver
+        .spill_transfer_segment(&source.entry, bytes.clone(), None)
+        .await
+        .unwrap();
+
+    Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        vec![staged],
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert!(!Path::new(&log).exists());
+    assert!(
+        Path::new(&index).is_dir(),
+        "disjoint sidecar stays for boot"
+    );
+    assert_eq!(receiver.pending_retention_start(), None);
+    assert!(!receiver.has_install_removals());
+    assert_eq!(
+        std::fs::read(config.get_messages_path(1, 1, 0, 40)).unwrap(),
+        bytes
+    );
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_older_sidecar_due_during_log_backoff_when_retried_should_preserve_log_order() {
+    for (dispatched, log_also_due) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+        Box::pin(commit_linked(
+            &mut partition,
+            &config,
+            &[
+                origin_batch(0, 3),
+                origin_batch(40, 2),
+                origin_batch(80, 2),
+                origin_batch(120, 2),
+            ],
+        ))
+        .await;
+        let index = config.get_index_path(1, 1, 0, 0);
+        let failed_log = config.get_messages_path(1, 1, 0, 40);
+        let saved = root.path().join("failed-log");
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::rename(&failed_log, &saved).unwrap();
+        std::fs::create_dir(&failed_log).unwrap();
+        if !dispatched {
+            partition.io_notifier.borrow_mut().take();
+        }
+
+        Box::pin(partition.remove_sealed_segments_up_to(2)).await;
+        if dispatched {
+            Box::pin(settle_partition_io(&mut partition, &config)).await;
+        }
+        let sidecar_deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        clock.advance();
+        Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+        if dispatched {
+            Box::pin(settle_partition_io(&mut partition, &config)).await;
+        }
+        let counts = |partition: &IggyPartition<IggyMessageBus>| {
+            (
+                partition.stats.segments_count_inconsistent(),
+                partition.stats.messages_count_inconsistent(),
+            )
+        };
+        assert_eq!(counts(&partition), (3, 6));
+        assert_eq!(named_offsets(&config, "log"), [40, 80, 120]);
+        assert_eq!(partition.pending_retention_start(), Some(40));
+        assert_eq!(partition.retention_retry_deadline(), Some(sidecar_deadline));
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        while clock.now() < sidecar_deadline + u64::from(log_also_due) {
+            clock.advance();
+        }
+        if dispatched {
+            let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+                panic!("the older sidecar should have a turn");
+            };
+            assert_eq!(
+                plan.continuation,
+                crate::PartitionIoContinuation::RetentionSidecars
+            );
+            execute_partition_io_plan(&mut partition, &config, plan).await;
+            Box::pin(settle_partition_io(&mut partition, &config)).await;
+        } else {
+            Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+        }
+        assert!(!Path::new(&index).exists(), "dispatched={dispatched}");
+        assert!(Path::new(&failed_log).is_dir());
+        assert_eq!(partition.pending_retention_start(), Some(40));
+        assert_eq!(counts(&partition), (3, 6));
+        assert_eq!(named_offsets(&config, "log"), [40, 80, 120]);
+
+        std::fs::remove_dir(&failed_log).unwrap();
+        std::fs::rename(saved, &failed_log).unwrap();
+        while clock.now() < partition.retention_retry_deadline().unwrap() {
+            clock.advance();
+        }
+        Box::pin(partition.remove_sealed_segments_up_to(81)).await;
+        if dispatched {
+            Box::pin(settle_partition_io(&mut partition, &config)).await;
+        }
+        assert_eq!(counts(&partition), (1, 2));
+        assert_eq!(named_offsets(&config, "log"), [120]);
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn given_a_failed_retired_log_unlink_when_an_isolated_install_is_cancelled_should_retry_before_restart()
  {
     let batches = [origin_batch(0, 3), origin_batch(40, 2)];
@@ -920,6 +1434,460 @@ async fn given_a_failed_retired_log_unlink_when_an_isolated_install_is_cancelled
 
 #[cfg(unix)]
 #[compio::test]
+async fn given_a_cancelled_destructive_install_when_retry_staging_fails_should_converge() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut receiver, &config, &[origin_batch(0, 3)])).await;
+    receiver.io_notifier.borrow_mut().take();
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        next_offset: 3,
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        ..Default::default()
+    };
+    let commit_op = receiver.consensus.commit_min();
+    let dir = config.get_partition_path(1, 1, 0);
+    let (started, release, finished) =
+        crate::io::test_file_op::hold(crate::segment_chain::chain_path(&dir), 0);
+    let wire = offsets.encode();
+    let mut first =
+        Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &wire));
+    assert!(matches!(
+        futures::future::select(started, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    assert!(
+        receiver.log.segments().is_empty(),
+        "the first install retired the live log"
+    );
+
+    // The retry validates, then its consumer-offset write fails before
+    // it can reach the swap. Make the offset directory path a file.
+    let offset_dir = receiver
+        .consumer_offsets_dir(ConsumerKind::Consumer)
+        .unwrap()
+        .to_owned();
+    std::fs::remove_dir(&offset_dir).unwrap();
+    std::fs::write(&offset_dir, []).unwrap();
+    let retry_wire = crate::state_transfer::ConsumerOffsetsWire {
+        consumers: vec![(7, 1)],
+        ..offsets
+    }
+    .encode();
+    let error =
+        Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &retry_wire))
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::state_transfer::PartitionInstallError::ConvergeFailed { .. }
+    ));
+    assert!(receiver.log.segments().is_empty());
+    assert!(receiver.requires_state_transfer());
+    assert!(receiver.consensus.is_storage_recovering());
+
+    std::fs::remove_file(&offset_dir).unwrap();
+    std::fs::create_dir(&offset_dir).unwrap();
+    Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &wire))
+        .await
+        .unwrap();
+    assert!(!receiver.requires_state_transfer());
+    assert_eq!(receiver.log.active_segment().start_offset, 3);
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum HeldUnlinkPhase {
+    LiveInstall,
+    InstallConvergence,
+    RetentionLog,
+    RetentionSidecarRetry,
+    RetentionTrim,
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_in_flight_live_unlink_when_install_is_cancelled_should_wait_before_reusing_its_name()
+ {
+    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::LiveInstall)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_in_flight_convergence_unlink_when_install_is_cancelled_should_wait_before_restaging()
+ {
+    Box::pin(reinstall_after_held_unlink(
+        HeldUnlinkPhase::InstallConvergence,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_inline_retention_log_unlink_when_install_reuses_its_name_should_wait() {
+    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::RetentionLog)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_inline_sidecar_unlink_when_install_reuses_its_name_should_wait() {
+    Box::pin(reinstall_after_held_unlink(
+        HeldUnlinkPhase::RetentionSidecarRetry,
+    ))
+    .await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_inline_trim_settlement_when_install_reuses_its_name_should_wait() {
+    Box::pin(reinstall_after_held_unlink(HeldUnlinkPhase::RetentionTrim)).await;
+}
+
+#[cfg(unix)]
+async fn stage_held_unlink_offer(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    offer: &crate::state_transfer::PartitionStateTransferOffer,
+    expected: &[Vec<u8>],
+) -> Vec<crate::state_transfer::StagedSegmentMeta> {
+    let mut staged = Vec::new();
+    for (source, bytes) in offer.segments.iter().zip(expected.iter()) {
+        staged.push(
+            receiver
+                .spill_transfer_segment(&source.entry, bytes.clone(), None)
+                .await
+                .unwrap(),
+        );
+    }
+    staged
+}
+
+#[cfg(unix)]
+async fn prepare_held_sidecar_retry(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    through: u64,
+    log: &str,
+    index: &str,
+    saved: &Path,
+) {
+    std::fs::rename(index, saved).unwrap();
+    std::fs::create_dir(index).unwrap();
+    assert_eq!(
+        receiver
+            .remove_sealed_segments_up_to(through)
+            .await
+            .segments,
+        1
+    );
+    assert!(!Path::new(log).exists());
+    let deadline = receiver.retention_retry_deadline().unwrap();
+    let clock = receiver.consensus.tick_clock();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    std::fs::remove_dir(index).unwrap();
+    std::fs::rename(saved, index).unwrap();
+}
+
+#[cfg(unix)]
+async fn reach_held_unlink(
+    phase: HeldUnlinkPhase,
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    offer: &crate::state_transfer::PartitionStateTransferOffer,
+    staged: Vec<crate::state_transfer::StagedSegmentMeta>,
+    through: u64,
+) {
+    match phase {
+        HeldUnlinkPhase::LiveInstall | HeldUnlinkPhase::InstallConvergence => {
+            receiver
+                .install_state_transfer(config, offer.commit_op, staged, &offer.offsets.1)
+                .await
+                .unwrap();
+        }
+        HeldUnlinkPhase::RetentionLog | HeldUnlinkPhase::RetentionSidecarRetry => {
+            receiver.remove_sealed_segments_up_to(through).await;
+        }
+        HeldUnlinkPhase::RetentionTrim => {
+            receiver.settle_retention_trim().await.unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn reinstall_after_held_unlink(phase: HeldUnlinkPhase) {
+    let converging = matches!(phase, HeldUnlinkPhase::InstallConvergence);
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    if matches!(phase, HeldUnlinkPhase::RetentionTrim) {
+        Box::pin(receiver.open_segment_chain(super::segment_chain::PREFIX))
+            .await
+            .unwrap();
+    }
+    Box::pin(commit_linked(
+        &mut receiver,
+        &config,
+        &[origin_batch(0, 2), origin_batch(40, 2)],
+    ))
+    .await;
+    receiver.io_notifier.borrow_mut().take();
+    let expected = offered_segment_bytes(&offer);
+    let staged = stage_held_unlink_offer(&mut receiver, &offer, &expected).await;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let index = config.get_index_path(1, 1, 0, 0);
+    assert_ne!(std::fs::read(&log).unwrap(), expected[0]);
+    let saved = root.path().join("original-log");
+    if converging {
+        // The first unlink fails on a real directory. Convergence reaches
+        // the same name and waits immediately before its syscall.
+        std::fs::rename(&log, &saved).unwrap();
+        std::fs::create_dir(&log).unwrap();
+    }
+    let through = receiver.log.segments()[0].end_offset;
+    let held_path = if matches!(phase, HeldUnlinkPhase::RetentionSidecarRetry) {
+        prepare_held_sidecar_retry(&mut receiver, through, &log, &index, &saved).await;
+        index.clone()
+    } else {
+        log.clone()
+    };
+    if matches!(phase, HeldUnlinkPhase::RetentionTrim) {
+        drop(receiver.capture_segment_removal().unwrap());
+        assert!(receiver.retention_trim_pending());
+    }
+    let (started, release, finished) =
+        crate::io::test_file_op::hold(held_path.clone(), usize::from(converging));
+
+    let mut first = Box::pin(reach_held_unlink(
+        phase,
+        &mut receiver,
+        &config,
+        &offer,
+        staged.clone(),
+        through,
+    ));
+    assert!(matches!(
+        futures::future::select(started, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+
+    let rejected =
+        receiver.queue_state_transfer_install(offer.commit_op, staged.clone(), &offer.offsets.1, 0);
+    assert!(matches!(
+        rejected,
+        Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+    ));
+
+    if converging {
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(saved, &log).unwrap();
+    }
+    let mut retry = Box::pin(async {
+        let staged = if converging {
+            stage_held_unlink_offer(&mut receiver, &offer, &expected).await
+        } else {
+            staged
+        };
+        receiver
+            .install_state_transfer(&config, offer.commit_op, staged, &offer.offsets.1)
+            .await
+    });
+    // Before release, install must not be able to publish the replacement.
+    let early = compio::time::timeout(Duration::from_millis(250), retry.as_mut()).await;
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    assert!(
+        early.is_err(),
+        "retry published before the old unlink completed; replacement {held_path} still exists: {}",
+        Path::new(&held_path).exists()
+    );
+    retry.await.unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), expected[0]);
+    assert!(Path::new(&index).exists());
+    drop(receiver);
+    assert_eq!(
+        Box::pin(recovered_bounds(&config)).await,
+        [(0, 2), (40, 41)]
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_cancelled_rename_when_retry_excludes_its_segment_should_not_recover_it() {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (_origin, offer) = Box::pin(offer_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    receiver.io_notifier.borrow_mut().take();
+    let mut staged = Vec::new();
+    let bytes = offered_segment_bytes(&offer);
+    for (source, body) in offer.segments.iter().zip(bytes.iter()) {
+        staged.push(
+            receiver
+                .spill_transfer_segment(&source.entry, body.clone(), None)
+                .await
+                .unwrap(),
+        );
+    }
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let (started, release, finished) = crate::io::test_file_op::hold(log.clone(), 1);
+    let mut first = Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+    ));
+    assert!(matches!(
+        futures::future::select(started, first.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(first);
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    assert!(Path::new(&log).exists(), "the old rename landed");
+    assert!(receiver.log.segments().is_empty(), "it has not been opened");
+
+    let tail = receiver
+        .spill_transfer_segment(&offer.segments[1].entry, bytes[1].clone(), None)
+        .await
+        .unwrap();
+    Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        vec![tail],
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+    assert_eq!(named_offsets(&config, "index"), [40]);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_blocked_live_log_when_an_isolated_install_is_cancelled_should_retry_before_restart()
+ {
+    Box::pin(reinstall_after_a_blocked_live_log(true)).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_blocked_live_log_when_an_isolated_install_fails_should_retry_before_restart() {
+    Box::pin(reinstall_after_a_blocked_live_log(false)).await;
+}
+
+#[cfg(unix)]
+async fn reinstall_after_a_blocked_live_log(cancel: bool) {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2), origin_batch(80, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(41)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 80);
+    let bytes = offered_segment_bytes(&offer).remove(0);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let mut receiver = Box::new(receiver);
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    // Neither old log can be unlinked by convergence, regardless of the
+    // directory iteration order. The second is still live when 0.log fails.
+    let blocked = [0, 40].map(|start| {
+        let log = config.get_messages_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2, start);
+        let saved = root.path().join(format!("blocked-live-log-{start}"));
+        std::fs::rename(&log, &saved).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        (log, saved)
+    });
+    assert!(receiver.pending_retention_start().is_none());
+    assert!(receiver.persistence.is_none());
+    assert!(receiver.superblock.is_none());
+    receiver.io_notifier.borrow_mut().take();
+    let staged = receiver
+        .spill_transfer_segment(&offer.segments[0].entry, bytes.clone(), None)
+        .await
+        .unwrap();
+
+    if cancel {
+        let first_config = config.clone();
+        let first_offer = Rc::clone(&offer);
+        receiver = compio::runtime::spawn(Box::pin(async move {
+            let mut install = Box::pin(receiver.install_state_transfer(
+                &first_config,
+                first_offer.commit_op,
+                vec![staged],
+                &first_offer.offsets.1,
+            ));
+            // The first await is unlinking the blocked log. Drop after that I/O
+            // wakes this task, without letting the install accept its result.
+            let mut first_poll = true;
+            std::future::poll_fn(|cx| {
+                if std::mem::take(&mut first_poll) {
+                    assert!(install.as_mut().poll(cx).is_pending());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            drop(install);
+            assert_eq!(segment_bounds(&receiver), [(40, 41, true), (80, 81, false)]);
+            receiver
+        }))
+        .await
+        .unwrap();
+    } else {
+        assert!(matches!(
+            Box::pin(receiver.install_state_transfer(
+                &config,
+                offer.commit_op,
+                vec![staged],
+                &offer.offsets.1,
+            ))
+            .await,
+            Err(
+                crate::state_transfer::PartitionInstallError::ConvergeFailed {
+                    source: IggyError::CannotDeleteFile,
+                    ..
+                }
+            )
+        ));
+    }
+
+    for (log, saved) in blocked {
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&saved, &log).unwrap();
+    }
+    let staged = receiver
+        .spill_transfer_segment(&offer.segments[0].entry, bytes, None)
+        .await
+        .unwrap();
+    Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        vec![staged],
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(segment_bounds(&receiver), [(80, 81, false)]);
+    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
+    assert_eq!(receiver.stats.messages_count_inconsistent(), 2);
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(80, 81)]);
+    assert_eq!(named_offsets(&config, "log"), [80]);
+    assert_eq!(named_offsets(&config, "index"), [80]);
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retry_without_old_accounting()
  {
     let root = tempfile::tempdir().unwrap();
@@ -933,7 +1901,7 @@ async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retr
     }
     .encode();
     let commit_op = receiver.consensus.commit_min();
-    let capture_unlink = async |receiver: &mut IggyPartition<IggyMessageBus>| {
+    let capture_unlink = async |receiver: &mut IggyPartition<IggyMessageBus>, target: &Path| {
         receiver
             .queue_state_transfer_install(commit_op, Vec::new(), &offsets, 0)
             .unwrap();
@@ -948,13 +1916,13 @@ async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retr
             let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
             assert!(matches!(
                 &captured.job,
-                crate::PartitionIoJob::RemoveSegment { paths, .. }
-                    if paths[0].as_deref() == log.to_str()
+                crate::PartitionIoJob::RemoveSegment { log, .. }
+                    if log.as_deref() == target.to_str()
             ));
             break captured;
         }
     };
-    let captured = Box::pin(capture_unlink(&mut receiver)).await;
+    let captured = Box::pin(capture_unlink(&mut receiver, &log)).await;
     let result = Box::pin(captured.job.execute()).await;
     assert!(matches!(
         result,
@@ -968,13 +1936,15 @@ async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retr
         Err(crate::state_transfer::PartitionInstallError::SegmentOpen { .. })
     ));
     assert!(!log.exists(), "convergence unlinked the retired log");
+    assert!(!receiver.has_install_removals());
     assert!(receiver.retention_retry_deadline().is_none());
     Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
     Box::pin(settle_partition_io(&mut receiver, &config)).await;
     assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
     assert_eq!(receiver.stats.messages_count_inconsistent(), 0);
 
-    let retry = Box::pin(capture_unlink(&mut receiver)).await;
+    let fallback_log = config.get_messages_path(1, 1, 0, 42);
+    let retry = Box::pin(capture_unlink(&mut receiver, Path::new(&fallback_log))).await;
     let result = Box::pin(retry.job.execute()).await;
     assert!(matches!(
         result,
@@ -984,10 +1954,10 @@ async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retr
     assert!(receiver.accept_io(captured.identity, result).is_err());
     retry.quiescence.settle(retry.identity);
 
-    let retry = Box::pin(capture_unlink(&mut receiver)).await;
+    let retry = Box::pin(capture_unlink(&mut receiver, Path::new(&fallback_log))).await;
     let result = Box::pin(retry.job.execute()).await;
     receiver.accept_io(retry.identity, result).unwrap();
-    assert!(receiver.install_retention_paths().is_none());
+    assert!(!receiver.has_install_removals());
     Box::pin(finish_install_io(&mut receiver)).await.unwrap();
     assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
     assert_eq!(receiver.stats.messages_count_inconsistent(), 0);
@@ -1023,10 +1993,7 @@ async fn given_an_unaccepted_trim_on_a_readonly_chain_when_install_replaces_hist
     }
     let job = receiver.capture_segment_removal().unwrap();
     let result = job.execute().await;
-    assert!(matches!(
-        result,
-        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::TrimFailed)
-    ));
+    assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
     assert!(receiver.accept_segment_removal(result).is_err());
     assert!(receiver.retention_trim_pending());
     assert!(receiver.fatal().is_some());

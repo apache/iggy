@@ -1774,37 +1774,75 @@ pub(crate) async fn segment_dir_entries(partition_dir: &str) -> std::io::Result<
     .await
 }
 
-/// Remove physical tails outside the logical segment list after draining the WAL.
-/// The owner has settled its writers and published an install backup.
-pub(crate) async fn remove_public_segment_files(partition_dir: &str) -> std::io::Result<()> {
+/// Best-effort cleanup of retired sidecars, except at the exact names the
+/// install will reuse. A stale anchor at one of those names can vouch for
+/// the wrong history at boot.
+pub(crate) async fn remove_public_segment_files(
+    partition_dir: &str,
+    untracked_logs: bool,
+    sidecar_targets: Vec<u64>,
+) -> std::io::Result<()> {
     let directory = PathBuf::from(partition_dir);
     run_blocking("iggy-segment-sweep", move || {
-        remove_public_segment_files_blocking(&directory)
+        remove_public_segment_files_blocking(&directory, untracked_logs, &sidecar_targets)
     })
     .await
 }
 
-fn remove_public_segment_files_blocking(directory: &Path) -> std::io::Result<()> {
+fn remove_public_segment_files_blocking(
+    directory: &Path,
+    untracked_logs: bool,
+    sidecar_targets: &[u64],
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.path();
-        if !entry.file_type()?.is_dir()
-            && name
-                .extension()
-                .is_some_and(|extension| extension == "log" || extension == "index")
-            && name
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.parse::<u64>().is_ok())
+        let sidecar = is_segment_sidecar(&name);
+        if !(sidecar
+            || (untracked_logs
+                && name.extension().is_some_and(|extension| extension == "log")
+                && !entry.file_type()?.is_dir()))
         {
-            match std::fs::remove_file(&name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            continue;
+        }
+        if name
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_none_or(|stem| stem.parse::<u64>().is_err())
+        {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&name)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            if !sidecar
+                || canonical_segment_stem(&name)
+                    .is_some_and(|start| sidecar_targets.binary_search(&start).is_ok())
+            {
+                return Err(error);
             }
+            tracing::warn!(path = %name.display(), %error, "cannot sweep an orphan segment sidecar");
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_segment_sidecar(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        // Mixed-case spellings can name the same file on a case-insensitive disk.
+        extension.eq_ignore_ascii_case("index")
+            || extension.eq_ignore_ascii_case(crate::segment_anchor::ANCHOR_EXTENSION)
+    })
+}
+
+/// An install publishes only zero-padded segment filenames.
+pub(crate) fn canonical_segment_stem(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() == 20 && !stem.starts_with('+') {
+        stem.parse().ok()
+    } else {
+        None
+    }
 }
 
 const MATERIALIZATION_MISSING: &str = "materialization.missing";
@@ -2068,6 +2106,10 @@ pub(crate) struct PendingInstall {
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
     phase: InstallPhase,
+    /// An isolated install keeps each submitted job until it accepts the result.
+    inline_job: Option<futures::future::LocalBoxFuture<'static, crate::PartitionIoResult>>,
+    /// The previous history may have log files outside the live segment list.
+    sweep_untracked_logs: bool,
     drain: Option<crate::PersistenceDrain>,
     synced_files: BTreeSet<PathBuf>,
     directory_handle: Option<compio::fs::File>,
@@ -2080,6 +2122,7 @@ pub(crate) struct PendingInstall {
     disposition: InstallDisposition,
 }
 
+#[derive(Clone, Copy)]
 enum InstallDisposition {
     Prepared,
     Backup,
@@ -2135,7 +2178,6 @@ enum InstallPhase {
 enum InstallFilePhase {
     StageOffsets(usize),
     Backup,
-    RemoveRetiredSegment,
     RemoveSegment,
     Sweep,
     RenameIndex(usize),

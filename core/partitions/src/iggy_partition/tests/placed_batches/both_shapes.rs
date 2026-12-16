@@ -770,6 +770,14 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
     let (messages, bytes, segments) = counts(&partition);
     let first_bytes = partition.log.segments()[0].size.as_bytes_u64();
 
+    #[cfg(unix)]
+    let (log, index) = {
+        let (log, index) = partition.log.storages()[0].segment_and_index_paths();
+        let (log, index) = (PathBuf::from(log.unwrap()), PathBuf::from(index.unwrap()));
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        (log, index)
+    };
     Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
 
@@ -778,6 +786,11 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
         [MIXED_SEGMENTS[2]]
     );
     assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    #[cfg(unix)]
+    {
+        assert!(!log.exists());
+        assert!(index.is_dir());
+    }
     assert_eq!(
         Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
         expected
@@ -791,6 +804,23 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
         counts(&partition),
         (messages - 2, bytes - first_bytes, segments - 2)
     );
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        assert!(!index.exists());
+        assert!(partition.retention_retry_deadline().is_none());
+        assert_eq!(
+            counts(&partition),
+            (messages - 2, bytes - first_bytes, segments - 2)
+        );
+    }
 }
 
 /// After a boot or an install the counts start from the segments on disk,

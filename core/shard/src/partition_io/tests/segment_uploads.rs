@@ -230,6 +230,10 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         let stats = partitions.get_by_ns(&namespace()).unwrap().stats.clone();
         let initial_segments = stats.segments_count_inconsistent();
         let initial_messages = stats.messages_count_inconsistent();
+        let bytes_after_removal = stats.size_bytes_inconsistent()
+            - partitions.get_by_ns(&namespace()).unwrap().log.segments()[0]
+                .size
+                .as_bytes_u64();
         std::fs::remove_file(&index).unwrap();
         std::fs::create_dir(&index).unwrap();
 
@@ -253,16 +257,19 @@ async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_with
         );
         assert!(!log.exists());
         assert!(index.is_dir());
-        assert_eq!(stats.segments_count_inconsistent(), initial_segments);
-        assert_eq!(stats.messages_count_inconsistent(), initial_messages);
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments - 1);
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
+        assert_eq!(stats.size_bytes_inconsistent(), bytes_after_removal);
 
         std::fs::remove_dir(&index).unwrap();
         std::fs::write(&index, []).unwrap();
-        until(&owner, |_| {
-            !index.exists() && stats.segments_count_inconsistent() == initial_segments - 1
+        until(&owner, |owner| {
+            !index.exists() && owner.partition_io.outstanding() == 0
         })
         .await;
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments - 1);
         assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
+        assert_eq!(stats.size_bytes_inconsistent(), bytes_after_removal);
         let chain_after_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
             .await
             .unwrap()
