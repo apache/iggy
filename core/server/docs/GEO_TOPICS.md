@@ -665,9 +665,10 @@ A build that the store refuses, a source the copy lacks, or sources that do not 
 node copy the merged segment from the peer's bucket, as any new segment, and count it in
 `geo_peer_compose_fallbacks_total` by reason: `unsupported`, `sources` or `check`. A build that
 fails for a moment, such as a throttled request, fails its segment for the pass, which tries it
-again later. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_total` count the
-merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only the bytes
-read from the peer's bucket.
+again later. A build reads only this cluster's bucket, so one that has the merged `.index` goes on
+when the peer retires. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_total`
+count the merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only
+the bytes read from the peer's bucket.
 
 A build that a crash, or a copy pass that stops early, cuts short can leave its multipart upload
 on `s3`, or its temporary object on `gcs`. The sweep of `[tiered_storage] abandoned_upload_grace`
