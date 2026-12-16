@@ -42,6 +42,10 @@
 //!
 //! Any other way of adding routes, such as `.nest(...)` or a `.merge(...)` of a
 //! router built elsewhere, fails the test, so it cannot bypass the comparison.
+//! Every `.merge(...)` must call a function in the same file, and that
+//! function's body must be one router expression built from `Router::new()`
+//! with the methods in `ROUTER_CHAIN_METHODS`, with no `let` and no `return`. A merged router can therefore only hold
+//! routes that this test reads.
 
 #![expect(
     clippy::panic,
@@ -54,7 +58,7 @@
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Handler of the metrics route, excluded from the comparison (see above).
@@ -151,7 +155,9 @@ fn registered_routes(file: &Path) -> BTreeMap<Operation, String> {
     }
 
     let mut routes = BTreeMap::new();
-    collect_routes(tokens, &consts, &mut routes);
+    let mut merges = Vec::new();
+    collect_routes(tokens, &consts, &mut routes, &mut merges);
+    check_merges(&merges, &ast.items);
     assert!(
         !routes.is_empty(),
         "found no `.route(...)` calls in {}; has the route table moved?",
@@ -169,9 +175,168 @@ fn is_cfg_test(item: &syn::Item) -> bool {
         syn::Item::Use(item) => &item.attrs,
         _ => return false,
     };
+    is_cfg_test_attrs(attrs)
+}
+
+fn is_cfg_test_attrs(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg") && attr.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")
     })
+}
+
+/// Check that every `.merge(...)` argument is the web UI router or a call of a
+/// function in `items` whose router passes [`check_router_function`].
+fn check_merges(merges: &[TokenStream], items: &[syn::Item]) {
+    let mut functions = BTreeMap::new();
+    collect_functions(items, &mut functions);
+    for argument in merges {
+        let text = argument.to_string();
+        if text == "web :: router ()" {
+            continue;
+        }
+        let source = syn::parse2::<syn::Expr>(argument.clone())
+            .ok()
+            .and_then(|expr| match expr {
+                syn::Expr::Call(call) => Some(call),
+                _ => None,
+            })
+            .and_then(|call| match *call.func {
+                syn::Expr::Path(function) => function.path.get_ident().map(ToString::to_string),
+                _ => None,
+            })
+            .ok_or_else(|| "it does not call a function of this file".to_owned())
+            .and_then(|name| check_router_function(&name, &functions, &mut BTreeSet::new()));
+        if let Err(reason) = source {
+            panic!(
+                "`.merge({text})` in src/http.rs can add routes this test does not read: {reason}"
+            );
+        }
+    }
+}
+
+/// The free functions of `items` and their inline modules, by name, leaving
+/// out `#[cfg(test)]`. A merge names its function by its bare name, so two
+/// functions with one name fail the test.
+fn collect_functions<'a>(items: &'a [syn::Item], functions: &mut BTreeMap<String, &'a syn::Block>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(item) if !is_cfg_test_attrs(&item.attrs) => {
+                let name = item.sig.ident.to_string();
+                assert!(
+                    functions.insert(name.clone(), &item.block).is_none(),
+                    "two functions in src/http.rs are named `{name}`, and this test finds \
+                     merged routers by function name; rename one"
+                );
+            }
+            syn::Item::Mod(item) if !is_cfg_test_attrs(&item.attrs) => {
+                if let Some((_, nested)) = &item.content {
+                    collect_functions(nested, functions);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The body of `name` must be one router expression, with no `let`, no other
+/// statement and no `return`, so the router it returns is the one
+/// [`check_router_expr`] reads.
+fn check_router_function(
+    name: &str,
+    functions: &BTreeMap<String, &syn::Block>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let block = functions
+        .get(name)
+        .ok_or_else(|| format!("`{name}` is not a function of this file"))?;
+    if !visiting.insert(name.to_owned()) {
+        return Err(format!("`{name}` calls itself"));
+    }
+    let result = single_tail(block)
+        .ok_or_else(|| format!("the body of `{name}` is not one router expression"))
+        .and_then(|tail| check_router_expr(tail, functions, visiting));
+    visiting.remove(name);
+    result
+}
+
+/// The tail expression of a block that holds nothing else.
+const fn single_tail(block: &syn::Block) -> Option<&syn::Expr> {
+    match block.stmts.as_slice() {
+        [syn::Stmt::Expr(expr, None)] => Some(expr),
+        _ => None,
+    }
+}
+
+/// Router methods a merged router's chain may call. Any other method, such as
+/// one from an extension trait in another file, could add routes this test
+/// does not read. `merge` is allowed because every `.merge(...)` argument is
+/// checked on its own.
+const ROUTER_CHAIN_METHODS: [&str; 5] = ["route", "route_layer", "layer", "with_state", "merge"];
+
+/// A router expression is a chain of [`ROUTER_CHAIN_METHODS`] on
+/// `Router::new()` or on a call of a function that passes
+/// [`check_router_function`], or a `match` or `if` whose every branch is one.
+/// Names are never resolved, so a binding, a parameter or any other expression
+/// fails.
+fn check_router_expr(
+    expr: &syn::Expr,
+    functions: &BTreeMap<String, &syn::Block>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    match expr {
+        syn::Expr::MethodCall(call) => {
+            let method = call.method.to_string();
+            if !ROUTER_CHAIN_METHODS.contains(&method.as_str()) {
+                return Err(format!(
+                    "`.{method}(...)` is not a router method this test reads"
+                ));
+            }
+            check_router_expr(&call.receiver, functions, visiting)
+        }
+        syn::Expr::Paren(inner) => check_router_expr(&inner.expr, functions, visiting),
+        syn::Expr::Call(call) => {
+            let syn::Expr::Path(function) = call.func.as_ref() else {
+                return Err(format!(
+                    "`{}` is not a router this test reads",
+                    call.func.to_token_stream()
+                ));
+            };
+            let segments: Vec<String> = function
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            match segments.as_slice() {
+                [router, new] if router == "Router" && new == "new" => Ok(()),
+                [name] => check_router_function(name, functions, visiting),
+                _ => Err(format!(
+                    "`{}` is not a router this test reads",
+                    call.func.to_token_stream()
+                )),
+            }
+        }
+        syn::Expr::Match(choice) => choice
+            .arms
+            .iter()
+            .try_for_each(|arm| check_router_expr(&arm.body, functions, visiting)),
+        syn::Expr::If(branch) => {
+            let Some((_, otherwise)) = &branch.else_branch else {
+                return Err("an `if` with no `else`".to_owned());
+            };
+            let then = single_tail(&branch.then_branch)
+                .ok_or_else(|| "an `if` branch that is not one router expression".to_owned())?;
+            check_router_expr(then, functions, visiting)?;
+            check_router_expr(otherwise, functions, visiting)
+        }
+        syn::Expr::Block(inner) if inner.label.is_none() => single_tail(&inner.block)
+            .ok_or_else(|| "a block that is not one router expression".to_owned())
+            .and_then(|tail| check_router_expr(tail, functions, visiting)),
+        _ => Err(format!(
+            "`{}` is not a router this test reads",
+            expr.to_token_stream()
+        )),
+    }
 }
 
 /// Router calls that add routes this test cannot read. Each one fails the test,
@@ -184,11 +349,13 @@ const UNREAD_ROUTER_CALLS: [&str; 5] = [
     "fallback_service",
 ];
 
-/// Scan `tokens` for `. route ( ... )` and record each registration.
+/// Scan `tokens` for `. route ( ... )` and record each registration, and
+/// collect the argument of every `.merge(...)` for [`check_merges`].
 fn collect_routes(
     tokens: TokenStream,
     consts: &BTreeMap<String, String>,
     routes: &mut BTreeMap<Operation, String>,
+    merges: &mut Vec<TokenStream>,
 ) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (index, tree) in trees.iter().enumerate() {
@@ -203,29 +370,16 @@ fn collect_routes(
             .flatten();
             match method.as_deref() {
                 Some("route") => record_route(group.stream(), consts, routes),
-                Some("merge") => check_merge(group.stream()),
+                Some("merge") => merges.push(group.stream()),
                 Some(call) if UNREAD_ROUTER_CALLS.contains(&call) => panic!(
                     "`.{call}(...)` in src/http.rs adds routes this test does not read; register them with `.route(...)` or teach the test the new form"
                 ),
                 _ => {}
             }
             // Route calls nest inside function bodies and argument lists.
-            collect_routes(group.stream(), consts, routes);
+            collect_routes(group.stream(), consts, routes, merges);
         }
     }
-}
-
-/// A `.merge(...)` may take a router built in src/http.rs, named by a local
-/// binding, or the web UI router, which the document leaves out. Any other
-/// argument can carry routes from a file this test does not parse.
-fn check_merge(args: TokenStream) {
-    let trees: Vec<TokenTree> = args.into_iter().collect();
-    let merged = tokens_to_string(&trees);
-    let local_binding = matches!(trees.as_slice(), [TokenTree::Ident(_)]);
-    assert!(
-        local_binding || merged == "web :: router ()",
-        "`.merge({merged})` in src/http.rs can add routes this test does not read"
-    );
 }
 
 /// Record one `.route(path, method_router)` argument list.
@@ -464,12 +618,87 @@ fn router_calls_that_hide_routes_fail_the_scan() {
             source.parse().expect("valid tokens"),
             &BTreeMap::new(),
             &mut BTreeMap::new(),
+            &mut Vec::new(),
         );
     };
     let fails = |source: &str| std::panic::catch_unwind(|| scan(source)).is_err();
-    assert!(!fails("Router::new().merge(local).merge(web::router())"));
+    assert!(!fails("Router::new().route(\"/a\", get(a))"));
     assert!(fails("Router::new().nest(\"/v2\", other)"));
     assert!(fails("Router::new().route_service(\"/x\", service)"));
     assert!(fails("Router::new().fallback(handler)"));
-    assert!(fails("Router::new().merge(other::router())"));
+}
+
+#[test]
+fn merged_routers_must_come_from_router_functions_of_the_file() {
+    let fails = |source: &str| {
+        let file = syn::parse_file(source).expect("valid source");
+        std::panic::catch_unwind(|| {
+            let mut merges = Vec::new();
+            collect_routes(
+                file.to_token_stream(),
+                &BTreeMap::new(),
+                &mut BTreeMap::new(),
+                &mut merges,
+            );
+            check_merges(&merges, &file.items);
+        })
+        .is_err()
+    };
+    assert!(!fails(
+        "fn local() -> Router { Router::new().route(\"/a\", get(a)) }
+         fn metrics(endpoint: Option<&str>) -> Router {
+             match endpoint {
+                 Some(endpoint) => Router::new().route(endpoint, get(get_metrics)),
+                 None => Router::new(),
+             }
+         }
+         fn both(flag: bool) -> Router { if flag { local() } else { Router::new() } }
+         fn build(endpoint: Option<&str>) -> Router {
+             let router = Router::new().merge(local()).merge(metrics(endpoint)).merge(both(true));
+             router.merge(web::router())
+         }"
+    ));
+    for source in [
+        // A binding, whatever it was bound to.
+        "fn build() -> Router { let local = Router::new(); Router::new().merge(local) }",
+        "fn build(local: Router) -> Router { Router::new().merge(local) }",
+        // A router built in another file.
+        "fn build() -> Router { Router::new().merge(other::router()) }",
+        "fn routes() -> Router { other::router() }
+         fn build() -> Router { Router::new().merge(routes()) }",
+        // A function body with a `let`, a statement or a `return`.
+        "fn routes() -> Router { let local = Router::new(); local }
+         fn build() -> Router { Router::new().merge(routes()) }",
+        "fn routes(flag: bool) -> Router {
+             if flag { return other::router(); }
+             Router::new()
+         }
+         fn build() -> Router { Router::new().merge(routes(true)) }",
+        "fn routes(flag: bool) -> Router {
+             match flag { true => return other::router(), false => Router::new() }
+         }
+         fn build() -> Router { Router::new().merge(routes(true)) }",
+        // A branch that names a binding.
+        "fn routes(extra: Option<Router>) -> Router {
+             match extra { Some(local) => local, None => Router::new() }
+         }
+         fn build() -> Router { Router::new().merge(routes(None)) }",
+        "fn routes(flag: bool) -> Router { if flag { Router::new() } }
+         fn build() -> Router { Router::new().merge(routes(true)) }",
+        // A merge outside a free function is still checked.
+        "trait Api { fn api(self) -> Router { let r = other::router(); Router::new().merge(r) } }",
+        "macro_rules! api { () => { Router::new().merge(r) } }",
+        // A chain method this test does not know, such as one from an extension trait.
+        "fn routes() -> Router { Router::new().route(\"/a\", get(a)).with_extra() }
+         fn build() -> Router { Router::new().merge(routes()) }",
+        // Two functions with one name.
+        "fn routes() -> Router { Router::new() }
+         mod inner { fn routes() -> Router { other::router() } }
+         fn build() -> Router { Router::new().merge(routes()) }",
+        // A function that calls itself.
+        "fn routes() -> Router { routes().route(\"/a\", get(a)) }
+         fn build() -> Router { Router::new().merge(routes()) }",
+    ] {
+        assert!(fails(source), "accepted: {source}");
+    }
 }

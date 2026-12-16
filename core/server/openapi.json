@@ -679,7 +679,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, or closes a maintenance window. Moves already started run on. Any other operation is refused. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). Any other operation is refused. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OperationId"
@@ -1148,7 +1148,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. Reuse the same request on uncertain retries. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving the cluster from its current release level to the next. It can be cancelled with `POST /cluster/operations/{operation_id}/cancel` until the metadata primary authorises the dispatch of its group barriers. Reuse the same request on uncertain retries. A retry with the same `request_id` and fields returns the operation the first attempt started. The same `request_id` with other fields, or a stale `expected_revision`, answers 409.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1364,7 +1364,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. Wrong credentials and an inactive user are answered with 400. With external authentication enabled, an unknown username is checked with the external service: a refusal is 400, and a failed check is 503. Also answers 503 if the node has not finished replaying its log after a restart.",
+        "description": "Unauthenticated. Wrong credentials and an inactive user are answered with 400. With external authentication enabled, an unknown username is checked with the external service: a refusal is 400, and a failed check is 503. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1732,7 +1732,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Changes the username, the status, or both. Requires the `manage_users` permission.",
+        "description": "Changes the username, the status, or both. Requires the `manage_users` permission. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413.",
         "parameters": [
           {
             "$ref": "#/components/parameters/UserId"
@@ -2346,7 +2346,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Without `limit` or `cursor`, the answer is every one of the streams as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
+        "description": "Lists only the streams that the caller can read: `read_streams` or `manage_streams`, or `read_stream` or `manage_stream` on the stream. Without `limit` or `cursor`, the answer is every one of the streams as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
       },
       "post": {
         "operationId": "create_stream",
@@ -2416,7 +2416,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires the global `manage_streams` permission."
       }
     },
     "/streams/{stream_id}": {
@@ -2487,7 +2488,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires `read_streams` or `manage_streams`, or `read_stream` or `manage_stream` on the stream."
       },
       "put": {
         "operationId": "update_stream",
@@ -2549,7 +2551,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413."
       },
       "delete": {
         "operationId": "delete_stream",
@@ -2598,7 +2601,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires `manage_streams`, or `manage_stream` on the stream."
       }
     },
     "/streams/{stream_id}/topics": {
@@ -2685,7 +2689,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Without `limit` or `cursor`, the answer is every one of the topics as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
+        "description": "Lists only the topics that the caller can read, with the permissions of `GET /streams/{stream_id}/topics/{topic_id}`. A caller with no grant that reads a topic of the stream gets an empty list. Without `limit` or `cursor`, the answer is every one of the topics as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
       },
       "post": {
         "operationId": "create_topic",
@@ -2760,7 +2764,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, or `manage_stream` or `manage_topics` on the stream."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}": {
@@ -2834,7 +2839,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires a permission that reads the topic: the global `read_streams`, `manage_streams`, `read_topics` or `manage_topics` permission, `read_stream`, `manage_stream`, `read_topics` or `manage_topics` on the stream, or `read_topic` or `manage_topic` on the topic."
       },
       "put": {
         "operationId": "update_topic",
@@ -2899,7 +2905,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. A body larger than `http.max_request_size` answers 400 `invalid_command`, not 413. Only a node that forwards the request to the primary answers 413."
       },
       "delete": {
         "operationId": "delete_topic",
@@ -2951,7 +2958,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions": {
@@ -3100,7 +3108,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Adds partitions after the highest-numbered one. Refused with 400 when the topic's `partition_resize_policy` is `fixed`."
       },
       "delete": {
         "operationId": "delete_partitions",
@@ -3165,7 +3173,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count."
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic. Removes the topic's highest-numbered partitions and their data. Refused with 400 when the topic's `partition_resize_policy` is `fixed` or `grow_only`, or when `partitions_count` is above the topic's partition count."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}": {
@@ -3223,7 +3231,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The session ID minted for this credential is owned by another user, or the partition was deleted and re-created between resolving the trim and committing it (`PartitionHistoryChanged`, code 3014). For 3014, check which partition now exists before sending another delete.",
+            "description": "The session ID minted for this credential is owned by another user, or the partition was deleted and re-created between resolving the trim and committing it (`partition_history_changed`, id 3014). For that error, check which partition now exists before sending another delete.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3241,7 +3249,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires the global `manage_streams` or `manage_topics` permission, `manage_stream` or `manage_topics` on the stream, or `manage_topic` on the topic."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-groups": {
@@ -3331,7 +3340,7 @@
             "$ref": "#/components/responses/GatewayTimeout"
           }
         },
-        "description": "Without `limit` or `cursor`, the answer is every one of the consumer groups as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. Without `limit` or `cursor`, the answer is every one of the consumer groups as a bare array, in the order of `order` and `descending` and filtered by `name`. With either, it is one page with the `next` cursor. An unknown, repeated or malformed query key answers 400."
       },
       "post": {
         "operationId": "create_cg",
@@ -3409,7 +3418,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-groups/{group_id}": {
@@ -3476,7 +3486,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`."
       },
       "delete": {
         "operationId": "delete_cg",
@@ -3531,7 +3542,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Requires a permission that reads the topic, as for `GET /streams/{stream_id}/topics/{topic_id}`. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`."
       }
     },
     "/streams/{stream_id}/topics/{topic_id}/consumer-offsets": {
@@ -3541,7 +3553,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Answers 404 when no offset has been stored for the consumer, or when the group does not exist.",
+        "description": "Requires the `poll_messages` permission for the topic. Answers 404 when no offset has been stored for the consumer, or when the group does not exist.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3640,7 +3652,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Waits for the partition's quorum commit before answering. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
+        "description": "Requires the `poll_messages` permission for the topic. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Waits for the partition's quorum commit before answering. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header. Offset stores queue behind other sends and offset stores of the same credential to the same partition.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3717,7 +3729,7 @@
         "tags": [
           "Consumer offsets"
         ],
-        "description": "Answers 404 when no offset has been stored for the consumer. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
+        "description": "Requires the `poll_messages` permission for the topic. The link group of a `geo_link` topic also needs a permission that manages the topic, as for `PUT /streams/{stream_id}/topics/{topic_id}`. Answers 404 when no offset has been stored for the consumer. The 204 has the guarantee of the topic's `consumer_offset_durability` option: `replicated`, the default, does not wait for stable storage, and `persisted` does. The reply carries no `Iggy-Durability` header.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3740,8 +3752,8 @@
           {
             "name": "partition_id",
             "in": "query",
-            "required": false,
-            "description": "Partition ID. Send it: a delete without one is refused with 400.",
+            "required": true,
+            "description": "Partition ID. A delete without one is refused with 400.",
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -3832,7 +3844,7 @@
             "name": "count",
             "in": "query",
             "required": false,
-            "description": "Maximum number of messages to return. Defaults to 10.",
+            "description": "Maximum number of messages to return. Defaults to 10. This poll has no byte limit: the reply holds up to `count` messages whatever their size. For large reads, use `GET .../messages/deferred` with `max_bytes`.",
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -3916,7 +3928,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice.",
+        "description": "Requires the `send_messages` permission for the topic. Sends are not deduplicated: each request is a new write, so a resend after a 502 or 504 can append the batch twice. Sends and offset stores of one credential to one partition run one at a time, and a write still queued after 10 seconds answers 503. An `ack=none` send keeps its place until its commit reply arrives, so it adds no throughput on one partition. Spread writes over partitions to send faster.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -3928,7 +3940,7 @@
             "name": "ack",
             "in": "query",
             "required": false,
-            "description": "`replicated` waits for the quorum commit and answers 201. `none` answers 202 as soon as the batch is dispatched.",
+            "description": "`replicated` waits for the quorum commit and answers 201. `none` answers 202 once the partition takes the batch, without waiting for the commit. The partition can still refuse the batch after the 202, and the client is not told, so a 202 batch may never be appended.",
             "schema": {
               "type": "string",
               "enum": [
@@ -3972,7 +3984,7 @@
             }
           },
           "202": {
-            "description": "The batch was accepted for dispatch. Commit was not awaited. The response has no body.",
+            "description": "The partition took the batch, but its commit was not awaited. The partition can still refuse the batch, so it may never be appended. The response has no body.",
             "headers": {
               "Iggy-View": {
                 "$ref": "#/components/headers/IggyView"
@@ -4147,7 +4159,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. The wait limits are checked before authentication. Answers 503 with Retry-After when too many deferred polls are waiting: `sharding.deferred_poll_max_pending` per shard, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll to the partition primary refuses a JSON reply above 64 MiB with 502. The primary may already have stored the offset by then, so the next poll can skip messages this caller never received. Keep `max_bytes` and message sizes well below that limit when the poll may be forwarded.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4602,11 +4614,12 @@
         "name": "origin",
         "in": "path",
         "required": true,
-        "description": "The `geo.origin` name of the peer cluster, 1 to 255 bytes.",
+        "description": "The `geo.origin` name of the peer cluster: 1 to 32 bytes of lowercase letters, digits and `-`, starting with a letter and not ending with `-`. Any other name is refused with 400.",
         "schema": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 255
+          "maxLength": 32,
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?$"
         }
       },
       "PollConsumerId": {
@@ -4775,7 +4788,7 @@
         }
       },
       "IggyDurabilityNone": {
-        "description": "Always `none`: the batch was dispatched but its commit was not awaited.",
+        "description": "Always `none`: the partition took the batch, but its commit was not awaited and the batch can still be refused.",
         "schema": {
           "type": "string",
           "const": "none"
@@ -4908,7 +4921,7 @@
         }
       },
       "TooManyRequests": {
-        "description": "Too many requests in flight: this session's writes, or the relayed requests the target node accepts for this credential. Wait for them to finish, then retry.",
+        "description": "Too many requests in flight. A credential can have 32 sends and offset stores awaiting their reply, and 32 requests relayed to a partition primary. Wait for them to finish, then retry. An `ack=none` send keeps its slot after the 202 until its commit reply arrives or 10 seconds pass.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -4933,7 +4946,7 @@
         }
       },
       "ServiceUnavailable": {
-        "description": "A temporary condition, such as no caught-up primary, a node still recovering, a busy node, or a serializable read whose wait for the caller's own writes timed out. Retry after `Retry-After`. In a cluster without `http.jwt` secrets or `cluster.auth`, a node that is not the primary answers 503 to every retry, so send the request to another node.",
+        "description": "A temporary condition, such as no caught-up primary, a node still recovering, a busy node, or a serializable read whose wait for the caller's own writes timed out. A node with 128 writes awaiting replies answers `server_busy`, and a partition primary at its relay budget answers `relay_target_busy`, or `deferred_poll_capacity_exceeded` for a deferred poll. Retry after `Retry-After`. In a cluster without `http.jwt` secrets or `cluster.auth`, a node that is not the primary answers 503 to every retry, so send the request to another node.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -4948,7 +4961,7 @@
         }
       },
       "GatewayTimeout": {
-        "description": "No reply arrived in time. For writes the outcome is unknown and the write may still commit.",
+        "description": "No reply arrived in time. Message and offset requests other than deferred polls have 10 seconds, so set client timeouts above that. For writes the outcome is unknown and the write may still commit.",
         "content": {
           "application/json": {
             "schema": {
@@ -5067,7 +5080,7 @@
       },
       "Expiry": {
         "type": "integer",
-        "format": "int64",
+        "format": "uint64",
         "minimum": 0,
         "description": "Token lifetime in microseconds. 0 and 18446744073709551615 (the largest unsigned 64-bit value) both make a token that never expires. Clients without unsigned 64-bit integers, such as JavaScript or `int64` clients, can send 0 instead."
       },
@@ -6121,7 +6134,7 @@
                 "type": "null"
               }
             ],
-            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing."
+            "description": "Memory each node keeps for what reads of the topic fetch from the object store, in bytes or a byte-size string such as `16 MiB`. `0` keeps nothing. Any other value is at least 512 KiB, or the request is refused with 400."
           },
           "read_ahead": {
             "oneOf": [
@@ -6132,7 +6145,7 @@
                 "type": "null"
               }
             ],
-            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off."
+            "description": "Most bytes readahead fetches from the object store ahead of a sequential reader, in bytes or a byte-size string such as `1 MiB`. `0` turns readahead off. Any other value is at least 128 KiB. When the topic sets both options and `read_cache_size` is not 0, `read_ahead` is at most one eighth of it. Either breach is refused with 400."
           },
           "reset": {
             "type": "array",
@@ -6314,7 +6327,7 @@
           },
           "stored_offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Offset stored for the consumer."
           }
@@ -6335,20 +6348,17 @@
             "$ref": "#/components/schemas/ConsumerId"
           },
           "partition_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "Partition ID. Send it: a store without one is refused with 400.",
+            "description": "Partition ID. A store without one, or with null, is refused with 400.",
             "maximum": 4294967295
           },
           "offset": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
-            "description": "Offset to store. For a `consumer`, an offset above the partition's current offset, or any offset on an empty partition, is refused with 400 `InvalidOffset`. An `external_group` may store any value. A new consumer is refused with 400 `TooManyConsumerOffsets` once the partition holds `[partition] consumer_offsets_max` offsets, 4096 by default."
+            "description": "Offset to store. For a `consumer`, an offset above the partition's current offset, or any offset on an empty partition, is refused with 400 `invalid_offset`. An `external_group` may store any value. A new consumer is refused with 400 `too_many_consumer_offsets` once the partition holds `[partition] consumer_offsets_max` offsets, 4096 by default."
           },
           "context": {
             "oneOf": [
@@ -6363,6 +6373,7 @@
           }
         },
         "required": [
+          "partition_id",
           "offset"
         ]
       },
@@ -6908,7 +6919,7 @@
             "oneOf": [
               {
                 "type": "integer",
-                "format": "int64",
+                "format": "uint64",
                 "minimum": 0,
                 "description": "Numeric ID."
               },
@@ -6917,12 +6928,12 @@
                 "description": "Decimal 128-bit ID, or 32 hex digits with optional dashes (UUID form)."
               }
             ],
-            "description": "Message ID. Defaults to 0."
+            "description": "Message ID. When `id` is absent or 0, the server assigns a random UUID, so consumers read that ID rather than 0. A nonzero ID is kept as sent."
           },
           "payload": {
             "type": "string",
             "contentEncoding": "base64",
-            "description": "Base64 message payload, at most 64000000 bytes once decoded. A larger payload is refused with 422 and a plain-text body."
+            "description": "Base64 message payload, at most 64000000 bytes once decoded. A larger payload is refused with 422 and a plain-text body. The request body limit, `http.max_request_size` (2 MB by default), applies first and answers 413, so a large payload also needs a higher body limit."
           },
           "user_headers": {
             "oneOf": [
@@ -6941,7 +6952,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional user headers. Each key and value is 1 to 255 bytes, or the request is refused with 400. The encoded headers of one message are at most 100000 bytes, or the request is refused with 422 and a plain-text body."
+            "description": "Optional user headers. In the array form, each key and value is 1 to 255 bytes, or the request is refused with 400, and the encoded headers of one message are at most 100000 bytes, or the request is refused with 422 and a plain-text body. A base64 string is stored as raw bytes without either check. Only the request body limit, `http.max_request_size` (2 MB by default), bounds it."
           }
         },
         "required": [
@@ -7098,7 +7109,7 @@
         "properties": {
           "checksum": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0
           },
           "id": {
@@ -7900,7 +7911,7 @@
         "properties": {
           "namespace": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Packed stream, topic and partition key of the group."
           },
@@ -7924,8 +7935,10 @@
             "description": "Commit op of the partition group on the primary."
           },
           "age": {
-            "$ref": "#/components/schemas/Microseconds",
-            "description": "How long ago the observer received the report."
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How long ago the observer received the report, in microseconds. 18446744073709551615 means no report was received."
           },
           "stale": {
             "type": "boolean",
@@ -8281,7 +8294,7 @@
           },
           "namespace": {
             "type": "integer",
-            "format": "int64",
+            "format": "uint64",
             "minimum": 0,
             "description": "Namespace of the group awaiting evidence."
           },
