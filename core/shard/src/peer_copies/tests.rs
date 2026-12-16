@@ -161,7 +161,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// it answers, and the copy to `slow_copy` lets them run several times. The
 /// copy and the put to `queued` wait for their slot for good, and the copy
 /// to `endless` starts and never ends. Each read fails while `unreadable` is
-/// set, and gets no answer while `hung` is.
+/// set, and gets no answer while `hung` is. A listing of the segments of the
+/// copy reads them and answers only once `slow_listing` is sent.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -185,6 +186,7 @@ struct Bucket {
     queued_scopes: RefCell<Vec<TierScopeToken>>,
     unreadable: Cell<bool>,
     hung: Cell<bool>,
+    slow_listing: RefCell<Option<oneshot::Receiver<()>>>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -327,12 +329,19 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Vec<String>, ObjectStoreError>> {
         async move {
-            Ok(self
+            let listed = self
                 .store
                 .keys()
                 .into_iter()
                 .filter(|key| key.starts_with(prefix))
-                .collect())
+                .collect();
+            if prefix == copy_root().incarnation_prefix(&PREFIX) {
+                let slow_listing = self.slow_listing.take();
+                if let Some(answer) = slow_listing {
+                    answer.await.unwrap();
+                }
+            }
+            Ok(listed)
         }
         .boxed_local()
     }
@@ -642,16 +651,17 @@ impl Pass {
         }
     }
 
-    /// The next pass of the same primary after `outcome`, at `now`,
-    /// towards `wanted`.
+    /// A later pass of the same primary after `outcome`, at `now`, towards
+    /// `wanted`. The passes between them found no removal marker.
     fn after(outcome: &CopyPassOutcome, wanted: PartitionManifest, now: u64) -> Self {
+        let last_pass = now - u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
         Self {
             committed: Some(wanted.clone()),
             wanted,
             held: outcome.held.clone(),
             pending: outcome.pending.clone(),
             failing: outcome.failed.iter().map(|segment| (*segment, 0)).collect(),
-            removal_checked_at: outcome.removal_checked_at,
+            removal_checked_at: outcome.removal_checked_at.map(|at| at.max(last_pass)),
             now,
             grace: Duration::from_hours(1),
             server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),

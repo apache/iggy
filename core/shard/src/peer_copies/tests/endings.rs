@@ -231,3 +231,122 @@ fn given_versions_stored_before_the_shard_reads_one_when_telling_it_should_queue
     store(&[(0, 9), (10, 19), (20, 29)]);
     assert_eq!(told.get(), 3, "the shard read before this version");
 }
+
+/// A first pass over a copy of two segments, whose listing of their objects
+/// answers once `answer` is sent.
+struct LoadingPass {
+    own: Rc<Bucket>,
+    clock: Rc<TestClock>,
+    progress: Rc<PassProgress>,
+    answer: oneshot::Sender<()>,
+    run: LocalBoxFuture<'static, CopyPassOutcome>,
+}
+
+impl LoadingPass {
+    fn start() -> Self {
+        let listed = manifest(None, &[(0, 9), (10, 19)]);
+        let peer = peer_with(&[(0, 9), (10, 19)]);
+        let own = Rc::new(Bucket::default());
+        let seeded = Pass::of(listed.clone()).run(&own, Some(&peer));
+        assert_eq!(seeded.copied_segments, 2);
+        let (answer, slow_listing) = oneshot::channel();
+        *own.slow_listing.borrow_mut() = Some(slow_listing);
+        let clock = Rc::new(TestClock::default());
+        let mut pass = Pass::of(listed).copy_pass();
+        pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+        let progress = Rc::clone(&pass.progress);
+        let mut run = {
+            let own = Rc::clone(&own);
+            async move { pass.run(&*own, None, &PassScopes::default()).await }.boxed_local()
+        };
+        assert!(run.as_mut().now_or_never().is_none(), "the listing waits");
+        Self {
+            own,
+            clock,
+            progress,
+            answer,
+            run,
+        }
+    }
+
+    /// Delete the copy and its removal marker, as a sweep does at its end.
+    fn sweep(&self) {
+        block_on(
+            self.own
+                .delete(&self.own.store.keys(), &TierScope::new().token()),
+        )
+        .unwrap();
+    }
+}
+
+/// The sweep stores its marker after the first check of the pass, and
+/// deletes the copy and the marker after the listing read its page.
+#[test]
+fn given_a_sweep_that_starts_and_ends_during_the_load_when_the_load_ends_should_serve_nothing() {
+    for pass_is_polled in [true, false] {
+        let mut pass = LoadingPass::start();
+        mark_removal(&pass.own);
+        if pass_is_polled {
+            pass.clock.pass(REMOVAL_CHECK_INTERVAL);
+            let outcome = pass.run.as_mut().now_or_never();
+            assert!(outcome.is_some_and(|outcome| outcome.removing));
+        } else {
+            pass.sweep();
+            pass.clock.pass(removal_fence(Duration::ZERO));
+            pass.answer.send(()).unwrap();
+            let outcome = block_on(pass.run);
+            assert_eq!(outcome.held, None);
+            assert!(outcome.error.is_some());
+        }
+        assert_eq!(*pass.progress.stored(), None, "polled: {pass_is_polled}");
+    }
+}
+
+#[test]
+fn given_a_load_past_the_bound_when_its_marker_checks_pass_should_serve_the_copy() {
+    let mut pass = LoadingPass::start();
+    for _ in 0..5 {
+        pass.clock.pass(REMOVAL_CHECK_INTERVAL);
+        assert!(pass.run.as_mut().now_or_never().is_none());
+    }
+    pass.answer.send(()).unwrap();
+
+    let outcome = block_on(pass.run);
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        *pass.progress.stored(),
+        Some(manifest(None, &[(0, 9), (10, 19)]))
+    );
+}
+
+/// The check that a pass over a held copy starts with gets no answer while a
+/// removal could start and end.
+#[test]
+fn given_a_held_copy_when_its_first_check_answers_past_the_bound_should_hold_it_no_more() {
+    let own = Bucket::default();
+    own.hung.set(true);
+    let checked_at = 10 * HOUR;
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+    let clock = Rc::new(TestClock::default());
+    let mut pass = Pass {
+        held: Some(HeldCopy {
+            version: 2,
+            manifest: manifest(None, &[(0, 9)]),
+        }),
+        removal_checked_at: Some(checked_at),
+        now: checked_at + interval,
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    }
+    .copy_pass();
+    pass.runtime = Rc::clone(&clock) as Rc<dyn ReadRuntime>;
+    let scopes = PassScopes::default();
+    let mut run = pass.run(&own, None, &scopes).boxed_local();
+    assert!(run.as_mut().now_or_never().is_none());
+
+    clock.pass(REMOVAL_CHECK_BOUND.saturating_sub(REMOVAL_CHECK_INTERVAL));
+    let outcome = run.now_or_never().expect("the pass waited for the read");
+
+    assert_eq!(outcome.held, None);
+    assert_eq!(outcome.removal_checked_at, Some(checked_at));
+}
