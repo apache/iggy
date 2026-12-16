@@ -509,6 +509,80 @@ async fn given_queued_job_when_its_scope_is_cancelled_should_answer_cancelled_an
     assert_eq!(service.load(TierJobClass::Upload), ClassLoad::default());
 }
 
+/// A cancelled job waits behind a live one, so neither the slots of its
+/// class nor the housekeeping that yields to waiting uploads may count it.
+#[compio::test]
+async fn given_a_cancelled_job_behind_a_live_one_when_it_comes_to_the_front_should_hold_nothing_back()
+ {
+    let service = service(&single_slots());
+    let (live, cancelled) = (TierScope::new(), TierScope::new());
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let submit = |class: TierJobClass, scope: &TierScope, name: &'static str| {
+        gated(&service, request(class, scope), name, &started)
+    };
+    let (open_first, first) = submit(TierJobClass::Upload, &live, "first");
+    let (open_second, second) = submit(TierJobClass::Upload, &live, "second");
+    let _dead: Vec<_> = (0..3)
+        .map(|_| submit(TierJobClass::Upload, &cancelled, "cancelled"))
+        .collect();
+    let (open_sweep, sweep) = submit(TierJobClass::Housekeeping, &live, "sweep");
+    cancelled.cancel();
+
+    open_first.send(()).unwrap();
+
+    assert_eq!(first.await, Ok("first"));
+    until(|| started.borrow().len() == 3).await;
+    assert_eq!(*started.borrow(), ["first", "second", "sweep"]);
+    assert_eq!(service.load(TierJobClass::Upload).queued, 0);
+    open_second.send(()).unwrap();
+    open_sweep.send(()).unwrap();
+    assert_eq!(second.await, Ok("second"));
+    assert_eq!(sweep.await, Ok("sweep"));
+}
+
+/// Admission looks at the jobs it starts or drops, not at the ones that
+/// wait, so a queue of live jobs costs a submission nothing.
+#[compio::test]
+async fn given_a_queue_of_live_jobs_when_submitting_one_more_should_look_at_none_of_them() {
+    let service = service(&single_slots());
+    let live = TierScope::new();
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (open, running) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "running",
+        &started,
+    );
+    until(|| !started.borrow().is_empty()).await;
+    let (_open_front, front) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "front",
+        &started,
+    );
+    let ended = TierScope::new();
+    let dropped = Rc::new(Cell::new(false));
+    let flag = DropFlag(Rc::clone(&dropped));
+    let waiting = service.submit(request(TierJobClass::PeerCopy, &ended), move |_| async {
+        drop(flag);
+    });
+    ended.cancel();
+
+    let (_open_last, last) = gated(
+        &service,
+        request(TierJobClass::PeerCopy, &live),
+        "last",
+        &started,
+    );
+
+    assert_eq!(waiting.await, Err(TierJobCancelled));
+    assert!(!dropped.get(), "the submission walked the queue");
+    assert_eq!(service.load(TierJobClass::PeerCopy).queued, 3);
+    open.send(()).unwrap();
+    assert_eq!(running.await, Ok("running"));
+    drop((front, last));
+}
+
 #[compio::test]
 async fn given_running_job_when_its_scope_is_cancelled_should_drop_it_and_free_its_slot() {
     let service = service(&single_slots());
