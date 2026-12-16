@@ -902,7 +902,7 @@ where
     ) -> Result<(), ObjectStoreError> {
         // The compose writes `to`, as a put does.
         let _mutation = self.admit_mutation()?;
-        let compose = self.plan_compose(sources, to, len, crc32c)?;
+        let compose = self.plan_compose(sources, to, len, crc32c).await?;
         let stopped = Cell::new(false);
         let admitted = || admits().inspect_err(|_| stopped.set(true));
         self.retried_unbounded_while("COMPOSE", to, &stopped, Some(admits), || async {

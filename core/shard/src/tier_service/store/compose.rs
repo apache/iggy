@@ -23,11 +23,16 @@ use std::time::Duration;
 
 use iggy_object_store::{
     ComposeSource, ErrorClass, KeyLayout, ObjectStore, ObjectStoreError, PartsUpload, PutOptions,
-    StoredPart, compose_unsupported,
+    StoredPart, compose_unsupported, validate_key,
 };
 use message_bus::MessageBus;
+use server_common::yield_to_reactor;
 
 use super::TierStore;
+
+/// The CRC32Cs of sources combined between two yields to the shard's other
+/// tasks.
+const CRC32CS_PER_STRIDE: usize = 64;
 
 /// A compose, as each of its attempts sends it.
 pub(super) struct Compose<'a> {
@@ -46,8 +51,8 @@ where
     B: MessageBus + Clone + Unpin + 'static,
 {
     /// The compose of `sources` into `to`, checked as far as it can be
-    /// without a request.
-    pub(super) fn plan_compose<'a>(
+    /// without a request. The CRC32Cs come last, as they take the longest.
+    pub(super) async fn plan_compose<'a>(
         &'a self,
         sources: &'a [ComposeSource],
         to: &'a str,
@@ -55,8 +60,15 @@ where
         crc32c: u32,
     ) -> Result<Compose<'a>, ObjectStoreError> {
         let layout = self.layout.as_ref().ok_or_else(compose_unsupported)?;
+        validate_key(to)?;
+        for source in sources {
+            validate_key(&source.key)?;
+        }
         let parts = self.provider.compose_parts(sources)?;
-        if sources.iter().map(|source| source.size).sum::<u64>() != len {
+        let size = sources
+            .iter()
+            .try_fold(0_u64, |size, source| size.checked_add(source.size));
+        if size != Some(len) || combined_crc32c(sources).await != crc32c {
             return Err(ObjectStoreError::ChecksumMismatch { key: to.to_owned() });
         }
         Ok(Compose {
@@ -189,9 +201,57 @@ where
     }
 }
 
+/// The CRC32C of the bytes of `sources` back to back.
+async fn combined_crc32c(sources: &[ComposeSource]) -> u32 {
+    let mut combined = 0;
+    for (at, stride) in sources.chunks(CRC32CS_PER_STRIDE).enumerate() {
+        if at > 0 {
+            yield_to_reactor().await;
+        }
+        for source in stride {
+            let len = usize::try_from(source.size).unwrap_or(usize::MAX);
+            combined = crc32c::crc32c_combine(combined, source.crc32c, len);
+        }
+    }
+    combined
+}
+
 /// Whether another attempt at a compose can end `error`. A mismatch comes
 /// from the sources, so none can.
 fn is_transient(error: &ObjectStoreError) -> bool {
     error.class() == ErrorClass::Transient
         && !matches!(error, ObjectStoreError::ChecksumMismatch { .. })
+}
+
+/// On the compio runtime, whose timer [`yield_to_reactor`] needs.
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use super::*;
+
+    #[compio::test]
+    async fn given_many_sources_when_combining_their_crc32cs_should_yield_between_strides() {
+        let count = CRC32CS_PER_STRIDE * 3;
+        let sources = vec![
+            ComposeSource {
+                key: "a/b".to_owned(),
+                size: 2,
+                crc32c: crc32c::crc32c(b"ab"),
+            };
+            count
+        ];
+        let mut combined = std::pin::pin!(combined_crc32c(&sources));
+        let mut waits = 0;
+
+        let crc32c = std::future::poll_fn(|context| {
+            let polled = combined.as_mut().poll(context);
+            waits += usize::from(polled.is_pending());
+            polled
+        })
+        .await;
+
+        assert_eq!(crc32c, crc32c::crc32c(&b"ab".repeat(count)));
+        assert!(waits >= 2, "{waits}");
+    }
 }

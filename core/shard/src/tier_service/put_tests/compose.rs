@@ -115,13 +115,26 @@ fn given_sources_that_cannot_be_joined_when_composing_should_send_nothing() {
     let (bus, store) = parts_store();
     let (two, joined) = sources(store.provider(), 2);
 
-    let short = bus.run(store.compose(&two, TO, 1, crc32c::crc32c(&joined), &|| Ok(())));
+    let (len, crc32c) = (joined.len() as u64, crc32c::crc32c(&joined));
+    let mut wrapping = two.clone();
+    (wrapping[0].size, wrapping[1].size) = (u64::MAX, 1);
+    let mut invalid = two.clone();
+    invalid[1].key = "../other".to_owned();
+
+    for (sources, len, crc32c) in [(&two, 1, crc32c), (&two, len, 7), (&wrapping, 0, crc32c)] {
+        let mismatch = bus.run(store.compose(sources, TO, len, crc32c, &|| Ok(())));
+        assert!(
+            matches!(mismatch, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
+            "{mismatch:?}"
+        );
+    }
+    let refused = bus.run(store.compose(&invalid, TO, len, crc32c, &|| Ok(())));
     store.provider().limits.set(None);
-    let unsupported = bus.run(compose(&store, &two, &joined));
+    let unsupported = bus.run(store.compose(&two, TO, len, 7, &|| Ok(())));
 
     assert!(
-        matches!(short, Err(ObjectStoreError::ChecksumMismatch { ref key }) if key == TO),
-        "{short:?}"
+        matches!(refused, Err(ObjectStoreError::InvalidKey { .. })),
+        "{refused:?}"
     );
     assert!(
         matches!(unsupported, Err(ObjectStoreError::Unsupported(_))),

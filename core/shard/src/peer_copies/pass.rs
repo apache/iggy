@@ -2233,8 +2233,9 @@ enum MergedFrom {
 impl MergedFrom {
     /// What `held`, in offset order, lists of `merged`: its sources are two or
     /// more segments that follow each other offset by offset from its first
-    /// offset to its last, whose sizes and CRC32Cs add up to its own, since a
-    /// merge writes the `.log` of its sources back to back.
+    /// offset to its last, whose sizes add up to its own, since a merge writes
+    /// the `.log` of its sources back to back. The store that joins them
+    /// checks their CRC32Cs.
     fn of(held: &[ManifestSegment], merged: &ManifestSegment) -> Self {
         let from = held.partition_point(|listed| listed.start_offset < merged.start_offset);
         let within = held[from..]
@@ -2257,14 +2258,8 @@ impl MergedFrom {
         }
         let joined = inside
             .iter()
-            .try_fold((0_u64, None::<u32>), |(size, crc32c), source| {
-                let length = usize::try_from(source.size).ok()?;
-                let crc32c = crc32c.map_or(source.crc32c, |crc32c| {
-                    crc32c::crc32c_combine(crc32c, source.crc32c, length)
-                });
-                Some((size.checked_add(source.size)?, Some(crc32c)))
-            });
-        if joined != Some((merged.size, Some(merged.crc32c))) {
+            .try_fold(0_u64, |size, source| size.checked_add(source.size));
+        if joined != Some(merged.size) {
             return Self::Not(ComposeFallback::Check);
         }
         Self::Sources(inside.to_vec())

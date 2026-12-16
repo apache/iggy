@@ -248,6 +248,22 @@ fn given_a_publish_that_reports_no_crc32c_when_composing_should_delete_only_what
 }
 
 #[test]
+fn given_sources_whose_sizes_overflow_when_composing_should_send_nothing() {
+    let fake = Recorder::start(composed);
+    let store = store(&fake.endpoint);
+    let mut wrapping = sources(2);
+    (wrapping[0].size, wrapping[1].size) = (u64::MAX, 1);
+
+    let refused = run(join(&store, &wrapping));
+
+    assert!(
+        matches!(refused, Err(ObjectStoreError::InvalidRequest(_))),
+        "{refused:?}"
+    );
+    assert_eq!(fake.requests().len(), 0);
+}
+
+#[test]
 fn given_more_sources_than_one_compose_takes_when_composing_should_refuse() {
     let store = store("http://localhost:4443");
     let most = sources(MAX_COMPOSE_SOURCES as usize);
