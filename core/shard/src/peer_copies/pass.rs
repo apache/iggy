@@ -80,9 +80,9 @@ use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use iggy_object_store::{
-    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ManifestWriter,
-    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject,
-    TierScope, TierScopeToken, copies_unsupported,
+    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, MAX_KEYS_PER_REQUEST,
+    ManifestSegment, ManifestWriter, ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody,
+    SegmentKey, SegmentObject, TierScope, TierScopeToken, copies_unsupported,
 };
 use partitions::{ReadCache, ReadRuntime, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -1618,12 +1618,16 @@ impl CopyPass {
                 "another writer stored the copy manifest; the next pass reads it".to_owned(),
             );
         }
-        own.delete(&due, token)
-            .await
-            .map_err(|error| format!("deleting copied objects failed: {error}"))?;
-        outcome.deleted += due.len();
-        let due: HashSet<String> = due.into_iter().collect();
-        outcome.unqueue(|key| due.contains(key));
+        // A request at a time, so a pass that stops between two of them
+        // counts the deletes of the ones that ended.
+        for batch in due.chunks(MAX_KEYS_PER_REQUEST) {
+            own.delete(batch, token)
+                .await
+                .map_err(|error| format!("deleting copied objects failed: {error}"))?;
+            outcome.deleted += batch.len();
+            let batch: HashSet<&str> = batch.iter().map(String::as_str).collect();
+            outcome.unqueue(|key| batch.contains(key));
+        }
         Ok(())
     }
 

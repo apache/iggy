@@ -153,7 +153,7 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 }
 
 /// This cluster's store, which records its puts, copies and deletes and
-/// refuses the puts of keys that end with `refuse`. It copies inside itself
+/// refuses the puts and deletes of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
 /// when that is set, and the copy to `denied_copy` as a store that refuses
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
@@ -356,6 +356,10 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
+            let refuse = *self.refuse.borrow();
+            if refuse.is_some_and(|refused| keys.iter().any(|key| key.ends_with(refused))) {
+                return Err(ObjectStoreError::Unavailable("refused".to_owned()));
+            }
             let outcome = ObjectStore::delete(&*self.store, keys).await?;
             assert!(outcome.is_complete());
             self.deletes.borrow_mut().extend_from_slice(keys);
