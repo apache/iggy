@@ -241,6 +241,7 @@ async fn given_unassigned_captured_owner_when_group_read_completes_should_refuse
         Some(unassigned.owner)
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let read = poll_read_result(
         &partition,
         PollingConsumer::ConsumerGroup(usize::try_from(GROUP_ID).unwrap(), 0),
@@ -305,6 +306,7 @@ async fn given_unapplied_installs_for_two_groups_after_view_change_when_first_gr
     let mut partition = test_partition();
     let first = unapplied_installs_after_view_change(&mut partition).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let head = partition.consensus.sequencer().current_sequence();
     let read = poll_read_result(
         &partition,
@@ -336,6 +338,7 @@ async fn given_unapplied_installs_for_two_groups_after_view_change_when_replaced
     let mut partition = test_partition();
     let first = unapplied_installs_after_view_change(&mut partition).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let replaced = partition.consumer_group_owner(first.group_id).unwrap();
     let head = partition.consensus.sequencer().current_sequence();
     let group = u32::try_from(first.group_id).unwrap();
@@ -395,6 +398,7 @@ async fn given_owner_zero_store_when_admitted_should_bind_only_the_installed_own
     let group = u32::try_from(GROUP_ID).unwrap();
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
     let installed = partition.consumer_group_owners[&GROUP_ID].installation;
     let frontier = partition.required_metadata_frontier;
@@ -456,6 +460,7 @@ async fn given_later_install_in_the_log_when_an_earlier_install_publishes_should
     let mut partition = test_partition();
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let earlier = next_test_installation(&partition, GROUP_ID, CLIENT_ID + 1);
     partition
         .on_request(owner_install_request(&partition, &earlier), None)
@@ -536,8 +541,9 @@ async fn given_install_repaired_ahead_of_lower_op_when_view_starts_should_refuse
     install_test_owner(&mut origin, GROUP_ID, CLIENT_ID).await;
     let installed_op = install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
     let replaced = partition.consumer_group_owner(GROUP_ID).unwrap();
-    for replica in [&origin, &partition] {
+    for replica in [&mut origin, &mut partition] {
         replica.stats.increment_messages_count(1);
+        replica.note_committed_seeded();
     }
     let consumer_store = store_offset_request(
         CLIENT_ID + 2,
@@ -791,6 +797,7 @@ async fn given_full_queues_when_an_install_is_refused_should_not_block_its_succe
         recording_partition_with_pipeline(0, 3, LocalPipeline::with_capacities(1, 1));
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (client_id, consumer_id) in (100..).zip(CONSUMER_IDS) {
         let store = store_offset_request(
             client_id,
@@ -1532,6 +1539,7 @@ async fn given_retired_group_without_row_when_other_requests_arrive_should_refus
     let key = u32::try_from(GROUP_ID).unwrap();
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
     install_unassigned_test_owner(&mut partition, GROUP_ID).await;
     let catalog = RetireConsumerGroupOwnersRequest {

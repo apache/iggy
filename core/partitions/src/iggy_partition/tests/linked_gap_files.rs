@@ -754,7 +754,7 @@ async fn given_pending_retention_when_install_reuses_the_start_should_remove_onl
 
 #[cfg(unix)]
 #[compio::test]
-async fn given_pending_retention_when_an_install_does_not_reuse_the_start_should_not_fail_on_the_obsolete_anchor()
+async fn given_pending_retention_when_an_install_does_not_reuse_the_start_should_remove_the_obsolete_anchor()
  {
     let batches = [origin_batch(0, 3), origin_batch(40, 2)];
     let origin_root = tempfile::tempdir().unwrap();
@@ -769,11 +769,100 @@ async fn given_pending_retention_when_an_install_does_not_reuse_the_start_should
     let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
     Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
     let anchor = Box::pin(retire_with_blocked_anchor(&mut receiver, &config)).await;
+    std::fs::remove_dir(&anchor).unwrap();
+    std::fs::write(&anchor, b"old anchor").unwrap();
 
     Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
     assert!(receiver.fatal().is_none());
     assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
-    assert!(Path::new(&anchor).is_dir());
+    assert!(!Path::new(&anchor).exists());
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_retired_log_whose_unlink_failed_when_install_replaces_history_should_remove_it_before_restart()
+ {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 40);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    assert!(receiver.persistence.is_none());
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    let directory = PathBuf::from(config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2));
+    let log = directory.join("00000000000000000000.log");
+    let saved = root.path().join("retired-log");
+    std::fs::rename(&log, &saved).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    assert_eq!(receiver.pending_retention_start(), Some(0));
+    assert!(log.is_dir());
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&saved, &log).unwrap();
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert!(
+        !log.exists(),
+        "retired bytes must leave before the new history publishes"
+    );
+    assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
+    assert_eq!(receiver.pending_retention_start(), None);
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_unaccepted_trim_on_a_readonly_chain_when_install_replaces_history_should_take_over_cleanup()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 40);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(receiver.open_segment_chain(super::segment_chain::PREFIX))
+        .await
+        .unwrap();
+    Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    let chain = crate::segment_chain::chain_path(&directory);
+    std::fs::set_permissions(&chain, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Privileged users can bypass the mode, so this fault cannot be injected.
+    if std::fs::OpenOptions::new().write(true).open(&chain).is_ok() {
+        return;
+    }
+    let job = receiver.capture_segment_removal().unwrap();
+    let result = job.execute().await;
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::TrimFailed)
+    ));
+    assert!(receiver.accept_segment_removal(result).is_err());
+    assert!(receiver.retention_trim_pending());
+    assert!(receiver.fatal().is_some());
+    assert!(Path::new(&config.get_messages_path(1, 1, 0, 0)).exists());
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
+    assert_eq!(receiver.pending_retention_start(), None);
+    assert!(!Path::new(&config.get_messages_path(1, 1, 0, 0)).exists());
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
 }
 
 /// What a linked log on disk whose batches are `batches` offers, with the

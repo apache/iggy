@@ -42,24 +42,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-impl PendingInstall {
-    fn reuses_segment_start(&self, start_offset: u64) -> bool {
-        // An empty offer plants at next_offset. A remote segment can reuse
-        // the sidecar names even though the install does not stage its log.
-        (self.staged.is_empty() && self.offsets_wire.next_offset == start_offset)
-            || self
-                .staged
-                .binary_search_by_key(&start_offset, |meta| meta.start_offset)
-                .is_ok()
-            || self.chain.as_ref().is_some_and(|chain| {
-                chain
-                    .remote
-                    .binary_search_by_key(&start_offset, |record| record.start_offset)
-                    .is_ok()
-            })
-    }
-}
-
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -385,16 +367,6 @@ where
             crate::PartitionIoVerdict::Ready => {
                 install.disposition = InstallDisposition::Mutating;
                 self.cancel_history_maintenance();
-                if self
-                    .pending_retention_start()
-                    .is_some_and(|start| !install.reuses_segment_start(start))
-                {
-                    // No retention job is in flight here: the install owns the
-                    // lane. Drop the obsolete retry before publishing the new
-                    // history, which replaces the old stats and chain. The
-                    // install's existing WAL sweep still handles public files.
-                    let _: Option<_> = self.take_retention_paths();
-                }
                 self.invalidate_poll_history();
                 self.invalidate_segment_reads();
                 self.segment_checksum_cache.borrow_mut().clear();

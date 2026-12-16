@@ -113,6 +113,7 @@ async fn completed_commit_publishes_while_one_slot_is_held_and_another_job_waits
         ConsumerGroupOffsets::new(),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_runtime_options(TopicRuntimeOptions {
         consumer_offset_durability: Durability::Persisted,
         ..Default::default()
@@ -414,6 +415,7 @@ fn held_job_request(
             ConsumerGroupOffsets::new(),
         );
         partition.stats.increment_messages_count(1);
+        partition.note_committed_seeded();
         store_request(namespace, AckLevel::NoAck)
     } else {
         send_request(namespace, 1)

@@ -290,6 +290,7 @@ where
         config: &PartitionsConfig,
         start_offset: u64,
     ) -> Result<(), IggyError> {
+        self.settle_retention_trim().await?;
         let sealed_end = self.log.active_segment().end_offset;
         debug_assert!(
             start_offset > sealed_end,
@@ -883,14 +884,15 @@ where
 
     pub(super) fn capture_segment_removal(&mut self) -> Option<PartitionIoJob<SB>> {
         if let Some(removal) = &self.maintenance.removing {
-            debug_assert!(
-                removal.trim.is_none(),
-                "a cleanup retry never appends a trim"
-            );
+            // Cancellation may leave the trim unaccepted. Rewriting its
+            // record at the same chain position is safe even if it reached disk.
+            let trim = removal
+                .trim
+                .and_then(|trim_point| self.segment_chain.as_ref()?.trim(trim_point));
             return Some(PartitionIoJob::Retention(Box::new(RetentionIoJob {
                 namespace: self.namespace(),
                 paths: Arc::clone(&removal.paths),
-                trim: None,
+                trim,
             })));
         }
         if self.migration_seal().is_some() {
@@ -947,6 +949,25 @@ where
         })))
     }
 
+    pub(super) fn retention_trim_pending(&self) -> bool {
+        self.maintenance
+            .removing
+            .as_ref()
+            .is_some_and(|removal| removal.trim.is_some())
+    }
+
+    /// Cancellation can leave a durable trim at the chain's next write
+    /// position. Accept it before another inline writer can overwrite it.
+    pub(super) async fn settle_retention_trim(&mut self) -> Result<(), IggyError> {
+        if !self.retention_trim_pending() {
+            return Ok(());
+        }
+        let job = self
+            .capture_segment_removal()
+            .ok_or(IggyError::CannotDeleteFile)?;
+        self.accept_segment_removal(job.execute().await).map(|_| ())
+    }
+
     pub(super) fn accept_segment_removal(
         &mut self,
         result: PartitionIoResult,
@@ -960,12 +981,14 @@ where
             self.fence_flush_failure();
             return Err(IggyError::CannotWriteToFile);
         }
+        let recorded_trim = self.chain_trim_point();
         let removal = self
             .maintenance
             .removing
             .as_mut()
             .ok_or(IggyError::CannotDeleteFile)?;
         if let (Some(trim_point), Some(chain)) = (removal.trim.take(), self.segment_chain.as_mut())
+            && recorded_trim.is_none_or(|recorded| recorded < trim_point)
         {
             let _: Vec<u64> =
                 chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
@@ -1132,6 +1155,9 @@ where
         );
         if self.has_io_dispatcher() || self.history_is_busy() {
             self.notify_io();
+            return SegmentEviction::default();
+        }
+        if self.settle_retention_trim().await.is_err() {
             return SegmentEviction::default();
         }
         let mut eviction = SegmentEviction::default();
