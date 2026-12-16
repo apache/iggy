@@ -694,6 +694,41 @@ mod tests {
         fragments
     }
 
+    #[test]
+    fn streamed_poll_json_matches_serde_and_rejects_a_truncated_batch_before_streaming() {
+        let mut messages = IggyMessages::with_capacity(3);
+        for payload in [
+            Bytes::from_static(b"first"),
+            Bytes::from(vec![0xff; 1_000_001]),
+            Bytes::from_static(b"last"),
+        ] {
+            messages.push(IggyMessage {
+                header: IggyMessageHeader::default(),
+                payload,
+                user_headers: Some(Bytes::from_static(b"raw-header-bytes")),
+            });
+        }
+        let namespace = server_common::sharding::IggyNamespace::new(0, 0, 3);
+        let stored = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
+        let body = build_polled_messages_body(
+            3,
+            2,
+            iggy_common::PartitionContext::default(),
+            fragment_from_stored_batch(&stored.header, &stored.blob),
+            None,
+        )
+        .unwrap();
+        assert!(PolledMessages::json_chunks_from_bytes(body.slice(..body.len() - 1)).is_err());
+        let reply = PolledMessages::from_bytes(body.clone(), &PollingStrategy::first()).unwrap();
+        let mut actual = Vec::new();
+        for chunk in PolledMessages::json_chunks_from_bytes(body).unwrap() {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() < 128 * 1024);
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, serde_json::to_vec(&reply).unwrap());
+    }
+
     /// Round-trip the poll route's encode/decode seam: the store's own batch
     /// writer (`SendMessagesOwned::from_messages`) is the encoder oracle,
     /// `build_polled_messages_body` re-encodes to the legacy wire body, and

@@ -1653,19 +1653,21 @@ fn polled_messages_reply(
                 encryptor.as_deref(),
             )
             .map_err(ReadError::Rejected)?;
-            let messages =
-                PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?;
             let Some(permit) = permit else {
+                let messages =
+                    PolledMessages::from_bytes(body, strategy).map_err(ReadError::Rejected)?;
                 return Ok(Json(messages).into_response());
             };
-            let chunks = messages.into_json_chunks().map(move |chunk| {
-                chunk.map(|json| {
-                    Bytes::from_owner(PollBody {
-                        body: json,
-                        _permit: Arc::clone(&permit),
+            let chunks = PolledMessages::json_chunks_from_bytes(body)
+                .map_err(ReadError::Rejected)?
+                .map(move |chunk| {
+                    chunk.map(|json| {
+                        Bytes::from_owner(PollBody {
+                            body: json,
+                            _permit: Arc::clone(&permit),
+                        })
                     })
-                })
-            });
+                });
             Ok((
                 [(header::CONTENT_TYPE, "application/json")],
                 Body::from_stream(futures::stream::iter(chunks)),
