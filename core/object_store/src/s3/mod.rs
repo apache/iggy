@@ -340,50 +340,6 @@ impl S3Store {
         }
     }
 
-    /// `CreateMultipartUpload` of `key` with `metadata` and a full object
-    /// CRC32C. A store that refuses either, or multipart uploads, as not
-    /// implemented or as an invalid argument is
-    /// [`ObjectStoreError::Unsupported`].
-    async fn create_upload(
-        &self,
-        key: &str,
-        metadata: &UserMetadata,
-    ) -> Result<PartsUpload, ObjectStoreError> {
-        validate_key(key)?;
-        validate_metadata(metadata)?;
-        let mut headers: Vec<(String, String)> = metadata
-            .iter()
-            .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
-            .collect();
-        headers.extend([
-            ("x-amz-checksum-algorithm".to_owned(), "CRC32C".to_owned()),
-            (CHECKSUM_TYPE_HEADER.to_owned(), FULL_OBJECT.to_owned()),
-        ]);
-        let request = S3Request {
-            method: Method::POST,
-            path: self.object_path(key),
-            query: vec![("uploads", "")],
-            headers,
-            payload_sha256: EMPTY_PAYLOAD_SHA256,
-        };
-        let response = self.send(request, &[], cyper::Body::empty()).await?;
-        if !response.status().is_success() {
-            let (status, date, error) = read_failure(response).await;
-            if refuses_multipart(status, &error) {
-                return Err(ObjectStoreError::Unsupported(format!(
-                    "multipart uploads with a full object CRC32C: {}",
-                    detail(status, &error)
-                )));
-            }
-            return Err(self.failure(status, date, &error, &Subject::Object(key)));
-        }
-        let upload_id = xml::parse_initiate(&response.bytes().await.map_err(transport)?)?;
-        Ok(PartsUpload {
-            key: key.to_owned(),
-            id: upload_id,
-        })
-    }
-
     /// `AbortMultipartUpload` of `upload_id` under `key`.
     async fn abort_upload(&self, key: &str, upload_id: &str) -> Result<(), ObjectStoreError> {
         let request = S3Request {
@@ -688,14 +644,49 @@ impl ObjectStore for S3Store {
     }
 
     /// `CreateMultipartUpload` with the user metadata and a full object
-    /// CRC32C.
+    /// CRC32C. A store that refuses either, or multipart uploads, as not
+    /// implemented or as an invalid argument is
+    /// [`ObjectStoreError::Unsupported`].
     async fn begin_parts(
         &self,
         key: &str,
         options: &PutOptions,
         _layout: &KeyLayout,
     ) -> Result<PartsUpload, ObjectStoreError> {
-        self.create_upload(key, &options.metadata).await
+        validate_key(key)?;
+        validate_metadata(&options.metadata)?;
+        let mut headers: Vec<(String, String)> = options
+            .metadata
+            .iter()
+            .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
+            .collect();
+        headers.extend([
+            ("x-amz-checksum-algorithm".to_owned(), "CRC32C".to_owned()),
+            (CHECKSUM_TYPE_HEADER.to_owned(), FULL_OBJECT.to_owned()),
+        ]);
+        let request = S3Request {
+            method: Method::POST,
+            path: self.object_path(key),
+            query: vec![("uploads", "")],
+            headers,
+            payload_sha256: EMPTY_PAYLOAD_SHA256,
+        };
+        let response = self.send(request, &[], cyper::Body::empty()).await?;
+        if !response.status().is_success() {
+            let (status, date, error) = read_failure(response).await;
+            if refuses_multipart(status, &error) {
+                return Err(ObjectStoreError::Unsupported(format!(
+                    "multipart uploads with a full object CRC32C: {}",
+                    detail(status, &error)
+                )));
+            }
+            return Err(self.failure(status, date, &error, &Subject::Object(key)));
+        }
+        let upload_id = xml::parse_initiate(&response.bytes().await.map_err(transport)?)?;
+        Ok(PartsUpload {
+            key: key.to_owned(),
+            id: upload_id,
+        })
     }
 
     /// `UploadPart` with the part's CRC32C. The answer's etag goes into the
