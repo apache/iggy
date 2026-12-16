@@ -203,7 +203,7 @@ where
             InstallPhase::Drain => step = self.drive_install_drain(&mut install),
             InstallPhase::Frontier => step = self.drive_install_frontier(&mut install).await,
             InstallPhase::RemoveSegments
-                if self.log.segments().is_empty() && self.pending_retention_start().is_none() =>
+                if self.log.segments().is_empty() && self.install_retention_paths().is_none() =>
             {
                 install.phase = InstallPhase::Sweep;
             }
@@ -339,6 +339,7 @@ where
             crate::PartitionIoVerdict::Ready => {
                 install.disposition = InstallDisposition::Mutating;
                 self.cancel_history_maintenance();
+                self.take_over_retention_cleanup();
                 self.invalidate_poll_history();
                 self.log.invalidate_sealed_read_state();
                 self.segment_checksum_cache.borrow_mut().clear();
@@ -649,26 +650,29 @@ where
     fn remove_segment_job(
         &mut self,
     ) -> Result<(crate::PartitionIoJob<SB>, InstallFilePhase), iggy_common::IggyError> {
-        let paths = if let Some(paths) = self.take_retention_paths() {
-            paths
+        let (paths, phase) = if let Some(paths) = self.install_retention_paths() {
+            (paths.clone(), InstallFilePhase::RemoveRetiredSegment)
         } else {
             let (segment, storage) = self
                 .log
                 .retire_front()
                 .ok_or(iggy_common::IggyError::CannotDeleteFile)?;
             let (messages, index) = storage.segment_and_index_paths();
-            [
-                messages,
-                index,
-                self.anchor_cleanup_path(segment.start_offset),
-            ]
+            (
+                [
+                    messages,
+                    index,
+                    self.anchor_cleanup_path(segment.start_offset),
+                ],
+                InstallFilePhase::RemoveSegment,
+            )
         };
         Ok((
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
                 paths,
             },
-            InstallFilePhase::RemoveSegment,
+            phase,
         ))
     }
 
@@ -892,14 +896,12 @@ where
                 )),
             ) => outcome.map(|()| self.finished_install_phase(&mut install, &phase)),
             (
-                InstallPhase::Submitted(InstallFilePhase::RemoveSegment),
+                InstallPhase::Submitted(
+                    phase @ (InstallFilePhase::RemoveRetiredSegment
+                    | InstallFilePhase::RemoveSegment),
+                ),
                 crate::PartitionIoResult::SegmentRemoved(outcome),
-            ) => outcome
-                .map(|()| InstallPhase::RemoveSegments)
-                .map_err(|source| PartitionInstallError::SegmentOpen {
-                    path: install.partition_dir.clone(),
-                    source,
-                }),
+            ) => self.accept_install_unlink(&install, &phase, outcome),
             (
                 InstallPhase::Submitted(InstallFilePhase::IndexDirectory),
                 crate::PartitionIoResult::Transfer(crate::io::TransferFileResult::Directory(
@@ -966,6 +968,22 @@ where
         ));
     }
 
+    fn accept_install_unlink(
+        &mut self,
+        install: &PendingInstall,
+        phase: &InstallFilePhase,
+        outcome: Result<(), iggy_common::IggyError>,
+    ) -> Result<InstallPhase, PartitionInstallError> {
+        outcome.map_err(|source| PartitionInstallError::SegmentOpen {
+            path: install.partition_dir.clone(),
+            source,
+        })?;
+        if matches!(phase, InstallFilePhase::RemoveRetiredSegment) {
+            self.accept_install_retention_unlink();
+        }
+        Ok(InstallPhase::RemoveSegments)
+    }
+
     /// The phase that follows a transfer file job that finished without error.
     fn finished_install_phase(
         &mut self,
@@ -1001,7 +1019,8 @@ where
                 self.refresh_recovered_log_complete();
                 InstallPhase::Done
             }
-            InstallFilePhase::RemoveSegment
+            InstallFilePhase::RemoveRetiredSegment
+            | InstallFilePhase::RemoveSegment
             | InstallFilePhase::IndexDirectory
             | InstallFilePhase::OpenSegment(_)
             | InstallFilePhase::EmptyDirectory

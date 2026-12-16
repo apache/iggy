@@ -821,6 +821,7 @@ where
             .map(|removal| removal.retry_at)
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) fn pending_retention_start(&self) -> Option<u64> {
         self.maintenance
             .removing
@@ -1014,13 +1015,22 @@ where
         Ok(Some(messages))
     }
 
-    /// A destructive install must unlink these before any of its files can
-    /// reuse the names. Its own publication replaces the old stats and chain.
-    pub(crate) fn take_retention_paths(&mut self) -> Option<[Option<String>; 3]> {
-        self.maintenance
-            .removing
-            .take()
-            .map(|removal| Arc::unwrap_or_clone(removal.paths))
+    /// The destructive install owns the cleanup from here on. Neither a
+    /// cancelled install nor convergence may hand it back to retention,
+    /// which would settle the old segment against the replacement history.
+    pub(crate) fn take_over_retention_cleanup(&mut self) {
+        if let Some(removal) = self.maintenance.removing.take() {
+            self.maintenance.install_removals.push_back(removal.paths);
+        }
+    }
+
+    pub(crate) fn install_retention_paths(&self) -> Option<&[Option<String>; 3]> {
+        self.maintenance.install_removals.front().map(Arc::as_ref)
+    }
+
+    pub(crate) fn accept_install_retention_unlink(&mut self) {
+        let _: Option<_> = self.maintenance.install_removals.pop_front();
+        self.maintenance.release_if_idle();
     }
 
     /// Whether `segment` is only a local copy of messages the long-term log

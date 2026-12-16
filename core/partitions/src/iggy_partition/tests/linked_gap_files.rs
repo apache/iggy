@@ -24,6 +24,8 @@ use super::peer_log::polled;
 use super::*;
 use crate::LinkedGap;
 use iggy_common::PollingStrategy;
+#[cfg(unix)]
+use std::task::Poll;
 use std::time::Duration;
 
 const NAMESPACE: (usize, usize, usize) = (1, 1, 0);
@@ -816,6 +818,179 @@ async fn given_a_retired_log_whose_unlink_failed_when_install_replaces_history_s
     assert_eq!(receiver.pending_retention_start(), None);
     drop(receiver);
     assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+}
+
+#[cfg(unix)]
+async fn blocked_retired_log(
+    root: &Path,
+    batches: &[Vec<u8>],
+) -> (
+    PartitionsConfig,
+    Box<IggyPartition<IggyMessageBus>>,
+    PathBuf,
+    PathBuf,
+) {
+    let (config, receiver) = Box::pin(linked_primary_on_disk(root)).await;
+    let mut receiver = Box::new(receiver);
+    Box::pin(commit_linked(&mut receiver, &config, batches)).await;
+    let log = PathBuf::from(config.get_messages_path(1, 1, 0, 0));
+    let saved = root.join("retired-log");
+    std::fs::rename(&log, &saved).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    assert_eq!(receiver.pending_retention_start(), Some(0));
+    (config, receiver, log, saved)
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_failed_retired_log_unlink_when_an_isolated_install_is_cancelled_should_retry_before_restart()
+ {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    Box::pin(origin.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut origin, &origin_config)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offer.segments[0].entry.frontier, 40);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver, log, saved) =
+        Box::pin(blocked_retired_log(root.path(), &batches)).await;
+    assert!(receiver.persistence.is_none());
+    assert!(receiver.superblock.is_none());
+
+    let staged = receiver
+        .spill_transfer_segment(
+            &offer.segments[0].entry,
+            offered_segment_bytes(&offer).remove(0),
+            None,
+        )
+        .await
+        .unwrap();
+    receiver.io_notifier.borrow_mut().take();
+    let first_staged = staged.clone();
+    let first_offer = Rc::clone(&offer);
+    let (config, mut receiver) = compio::runtime::spawn(Box::pin(async move {
+        let mut install = Box::pin(receiver.install_state_transfer(
+            &config,
+            first_offer.commit_op,
+            vec![first_staged],
+            &first_offer.offsets.1,
+        ));
+        // With no offsets to stage, WAL or superblock, the first await is the
+        // unlink of the blocked log. Wait for that I/O to wake this task,
+        // then drop the install without polling it again.
+        let mut first_poll = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut first_poll) {
+                assert!(install.as_mut().poll(cx).is_pending());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        drop(install);
+        (config, receiver)
+    }))
+    .await
+    .unwrap();
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&saved, &log).unwrap();
+
+    Box::pin(receiver.install_state_transfer(
+        &config,
+        offer.commit_op,
+        vec![staged],
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
+    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
+    assert_eq!(receiver.stats.messages_count_inconsistent(), 2);
+    assert_eq!(named_offsets(&config, "log"), [40]);
+    assert_eq!(named_offsets(&config, "index"), [40]);
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_install_convergence_when_a_cleanup_completion_is_lost_should_retry_without_old_accounting()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    let (config, mut receiver, log, saved) =
+        Box::pin(blocked_retired_log(root.path(), &batches)).await;
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        next_offset: 42,
+        ..Default::default()
+    }
+    .encode();
+    let commit_op = receiver.consensus.commit_min();
+    let capture_unlink = async |receiver: &mut IggyPartition<IggyMessageBus>| {
+        receiver
+            .queue_state_transfer_install(commit_op, Vec::new(), &offsets, 0)
+            .unwrap();
+        loop {
+            let step = receiver.resume_io(&config).await;
+            if matches!(step, crate::PartitionIoStep::Progress) {
+                continue;
+            }
+            let crate::PartitionIoStep::Ready(plan) = step else {
+                panic!("expected an install unlink plan");
+            };
+            let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+            assert!(matches!(
+                &captured.job,
+                crate::PartitionIoJob::RemoveSegment { paths, .. }
+                    if paths[0].as_deref() == log.to_str()
+            ));
+            break captured;
+        }
+    };
+    let captured = Box::pin(capture_unlink(&mut receiver)).await;
+    let result = Box::pin(captured.job.execute()).await;
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::SegmentRemoved(Err(IggyError::CannotDeleteFile))
+    ));
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&saved, &log).unwrap();
+    receiver.accept_io(captured.identity, result).unwrap();
+    assert!(matches!(
+        Box::pin(finish_install_io(&mut receiver)).await,
+        Err(crate::state_transfer::PartitionInstallError::SegmentOpen { .. })
+    ));
+    assert!(!log.exists(), "convergence unlinked the retired log");
+    assert!(receiver.retention_retry_deadline().is_none());
+    Box::pin(receiver.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut receiver, &config)).await;
+    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
+    assert_eq!(receiver.stats.messages_count_inconsistent(), 0);
+
+    let retry = Box::pin(capture_unlink(&mut receiver)).await;
+    let result = Box::pin(retry.job.execute()).await;
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::SegmentRemoved(Ok(()))
+    ));
+    // An obsolete identity cannot acknowledge this successful unlink.
+    assert!(receiver.accept_io(captured.identity, result).is_err());
+    retry.quiescence.settle(retry.identity);
+
+    let retry = Box::pin(capture_unlink(&mut receiver)).await;
+    let result = Box::pin(retry.job.execute()).await;
+    receiver.accept_io(retry.identity, result).unwrap();
+    assert!(receiver.install_retention_paths().is_none());
+    Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert_eq!(receiver.stats.segments_count_inconsistent(), 1);
+    assert_eq!(receiver.stats.messages_count_inconsistent(), 0);
 }
 
 #[cfg(unix)]
