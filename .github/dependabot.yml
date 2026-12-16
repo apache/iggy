@@ -52,7 +52,11 @@ updates:
           - "*"
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # "/" covers only .github/workflows and a root action.yml, so the
+    # composite actions need their own directory.
+    directories:
+      - "/"
+      - "/.github/actions/*/*"
     schedule:
       interval: "weekly"
       day: "tuesday"

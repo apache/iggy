@@ -293,6 +293,10 @@ pub(in crate::http) enum WriteError {
     /// next request re-register cleanly instead of 401-looping on it.
     Evicted(IggyError),
     Unavailable,
+    /// The body exceeds `http.max_request_size`. Answered with the same 413
+    /// as a forwarding node, so one oversized body gets one status wherever it
+    /// lands.
+    PayloadTooLarge,
 }
 
 impl IntoResponse for WriteError {
@@ -310,6 +314,11 @@ impl IntoResponse for WriteError {
             )
                 .into_response(),
             Self::Unavailable => service_unavailable(),
+            Self::PayloadTooLarge => error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds http.max_request_size",
+            ),
         }
     }
 }
