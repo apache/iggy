@@ -565,6 +565,10 @@ impl ProducerCore {
         super::with_client!(self, client => client.select_send_partition(stream, topic, partitioning, fresh).await)
     }
 
+    async fn over_http(&self) -> Result<bool, IggyError> {
+        super::with_client!(self, client => Ok(client.is_http().await))
+    }
+
     /// Frees the lane of an uncertain chunk that this producer sends again.
     async fn abandon_operation(&self, op: u64) {
         let _: bool = self.uncertain_operations().remove(&op);

@@ -18,6 +18,7 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
+use crate::clients::producer_sharding::Destination;
 use crate::http::scripted_server::{Reply, ScriptedServer};
 use iggy_common::SendMessagesResponse;
 
@@ -401,6 +402,66 @@ async fn given_many_waiting_topics_of_one_stream_when_a_name_comes_over_http_sho
         requests[0].line.starts_with("GET /streams/1 "),
         "{requests:?}"
     );
+}
+
+#[tokio::test]
+async fn given_a_number_as_a_name_when_its_topic_has_waiting_batches_should_share_their_order_only_over_http()
+ {
+    let server = ScriptedServer::start(Vec::new()).await;
+    let (cluster, plain) = connected_producer().await;
+    let one = Arc::new(Identifier::numeric(1).unwrap());
+    let spellings =
+        [("1", "1"), ("01", "1"), ("1", "01"), ("+1", "001")].map(|names: (&str, &str)| {
+            [names.0, names.1].map(|name| Arc::new(Identifier::named(name).unwrap()))
+        });
+    let http = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let waiting = http.core.topic_order(&one, &one).await.unwrap();
+
+    for [stream, topic] in &spellings {
+        let shared = http.core.topic_order(stream, topic).await.unwrap();
+
+        assert!(Arc::ptr_eq(&shared, &waiting), "{stream}/{topic}");
+    }
+    assert!(server.requests().is_empty());
+
+    let binary = background_producer(plain.core.client.clone());
+    let mut orders = Vec::new();
+    for [stream, topic] in &spellings {
+        orders.push(binary.core.topic_order(stream, topic).await.unwrap());
+    }
+    for (index, order) in orders.iter().enumerate() {
+        assert_eq!(
+            **order,
+            Destination {
+                stream: spellings[index][0].clone(),
+                topic: spellings[index][1].clone()
+            }
+        );
+    }
+    assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_ended_write_retries_when_a_server_refused_a_topic_should_not_ask_again_under_another_name()
+ {
+    let refused = IggyError::TransientNotAccepted;
+    let replies = (0..1000).map(|_| Reply::error(503, &refused)).collect();
+    let server = ScriptedServer::start(replies).await;
+    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let [first, second] = ["1", "01"].map(|name| Arc::new(Identifier::named(name).unwrap()));
+    let _waiting = producer.core.topic_order(&first, &first).await.unwrap();
+    producer.core.end_write_retries();
+    assert_eq!(
+        cause_of(write_unrouted_to(&producer, &first, &first).await),
+        refused
+    );
+    assert!(!server.requests().is_empty());
+    tokio::time::sleep(OPERATION_TIMEOUT).await;
+
+    let behind = write_unrouted_to(&producer, &second, &second).await;
+
+    assert_eq!(cause_of(behind), refused);
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1235,11 +1296,19 @@ async fn given_ended_write_retries_when_a_server_refuses_the_batches_it_places_s
 
 /// Writes a balanced batch that the worker found no partition for.
 async fn write_unrouted(producer: &IggyProducer) -> Result<SendMessagesResponse, IggyError> {
+    write_unrouted_to(producer, producer.stream(), producer.topic()).await
+}
+
+async fn write_unrouted_to(
+    producer: &IggyProducer,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> Result<SendMessagesResponse, IggyError> {
     producer
         .core
         .send_internal(
-            producer.stream(),
-            producer.topic(),
+            stream,
+            topic,
             vec![message(b"payload")],
             Some(Arc::new(Partitioning::balanced())),
         )

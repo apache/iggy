@@ -64,10 +64,7 @@ impl ProducerCore {
         stream: &Arc<Identifier>,
         topic: &Arc<Identifier>,
     ) -> Result<Arc<Destination>, IggyError> {
-        let name = Destination {
-            stream: Arc::clone(stream),
-            topic: Arc::clone(topic),
-        };
+        let name = self.requested_topic(stream, topic).await?;
         let mut ask = match self.topic_orders.claim(&name, &Identities::new()) {
             Claim::Order(order) => return Ok(order),
             Claim::Ask(names) => names,
@@ -104,6 +101,26 @@ impl ProducerCore {
         .await
     }
 
+    /// `stream` and `topic` as the server reads them from a request. It takes a number in an HTTP
+    /// path for an id, also when the caller gave it as a name.
+    pub(super) async fn requested_topic(
+        &self,
+        stream: &Arc<Identifier>,
+        topic: &Arc<Identifier>,
+    ) -> Result<Destination, IggyError> {
+        let numbers = [number_in_name(stream), number_in_name(topic)];
+        let [stream_number, topic_number] =
+            if numbers.iter().any(Option::is_some) && self.over_http().await? {
+                numbers
+            } else {
+                [None, None]
+            };
+        Ok(Destination {
+            stream: stream_number.map_or_else(|| Arc::clone(stream), Arc::new),
+            topic: topic_number.map_or_else(|| Arc::clone(topic), Arc::new),
+        })
+    }
+
     /// Adds the topics of `names` to `identities`. After a failed lookup, the others still count.
     async fn identify(
         &self,
@@ -127,16 +144,9 @@ impl ProducerCore {
 }
 
 impl TopicOrders {
-    /// The order of the batches that wait under this name, `None` when none does.
-    pub(super) fn live_order(
-        &self,
-        stream: &Identifier,
-        topic: &Identifier,
-    ) -> Option<Arc<Destination>> {
-        self.live().order(&Destination {
-            stream: Arc::new(stream.clone()),
-            topic: Arc::new(topic.clone()),
-        })
+    /// The order of the batches that wait under `name`, `None` when none does.
+    pub(super) fn live_order(&self, name: &Destination) -> Option<Arc<Destination>> {
+        self.live().order(name)
     }
 
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
@@ -220,6 +230,15 @@ impl LiveTopics {
             self.len += 1;
         }
     }
+}
+
+/// The numeric identifier that the server makes of a name in an HTTP path, `None` when the name
+/// stays a name there.
+fn number_in_name(identifier: &Identifier) -> Option<Identifier> {
+    let name = identifier.get_cow_str_value().ok()?;
+    Identifier::from_str_value(&name)
+        .ok()
+        .filter(|read| read.kind == IdKind::Numeric)
 }
 
 fn kinds(name: &Destination) -> (IdKind, IdKind) {
