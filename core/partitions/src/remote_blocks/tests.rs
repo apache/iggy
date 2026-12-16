@@ -34,7 +34,6 @@ use iggy_object_store::{
 
 use crate::placed_read::REWRITE_YIELD_BYTES;
 use crate::read_runtime::CompioRuntime;
-use crate::remote_segments::ReadPolicy;
 use crate::{ExecutorObjects, RemoteSegments};
 
 const BLOCK_LEN: usize = 256 * 1024;
@@ -1313,13 +1312,12 @@ async fn given_stalled_readahead_when_a_read_has_a_short_deadline_should_keep_ha
     settle().await;
     assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
 
-    let mut policy = ReadPolicy::default();
-    // A later deadline of the same poll changes nothing.
-    for left in [LEFT, 10 * LEFT] {
-        policy.end_by(Instant::now() + left);
-    }
+    let settings = PartitionReadSettings {
+        deadline: Some(Instant::now() + LEFT),
+        ..PartitionReadSettings::SHARD
+    };
     let read = remote
-        .read(&source, 2 * BLOCK, BLOCK_LEN, None, None, &policy.current())
+        .read(&source, 2 * BLOCK, BLOCK_LEN, None, None, &settings)
         .await
         .unwrap();
 

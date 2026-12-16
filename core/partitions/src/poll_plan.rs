@@ -192,6 +192,8 @@ pub struct DiskReadPlan {
     /// When the walk stops waiting for the store. A local read is not bound
     /// by it: the disk answers or fails by itself.
     pub(crate) deadline: Option<Instant>,
+    /// See [`PollPlan::with_request_deadline`].
+    pub(crate) request_deadline: Option<Instant>,
     pub(crate) start_position: u64,
     pub(crate) start_index_offset: Option<u64>,
     pub(crate) namespace_raw: u64,
@@ -650,25 +652,26 @@ impl PollPlan {
     /// Stop waiting for the object store at `deadline`. The read then returns
     /// the messages it has, or asks for a retry when it has none.
     #[must_use]
-    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
         if let PollTier::Disk { disk, .. } = &mut self.tier {
             disk.deadline = Some(deadline);
         }
         if let PollTier::Placed { placed, .. } = &mut self.tier {
             placed.deadline = Some(deadline);
         }
-        self.with_request_deadline(deadline)
+        self
     }
 
     /// Nobody waits for the read past `deadline`. The read keeps the time for
     /// a GET of its own before it, and does not end there as it does at
     /// [`Self::with_deadline`]: a short request is no failure of the store.
     #[must_use]
-    pub fn with_request_deadline(mut self, deadline: Instant) -> Self {
-        match &mut self.tier {
-            PollTier::Disk { disk, .. } => disk.read_settings.end_by(deadline),
-            PollTier::Placed { placed, .. } => placed.read_settings.end_by(deadline),
-            PollTier::Empty | PollTier::Resident { .. } => {}
+    pub const fn with_request_deadline(mut self, deadline: Instant) -> Self {
+        if let PollTier::Disk { disk, .. } = &mut self.tier {
+            disk.request_deadline = Some(deadline);
+        }
+        if let PollTier::Placed { placed, .. } = &mut self.tier {
+            placed.request_deadline = Some(deadline);
         }
         self
     }
@@ -1043,6 +1046,11 @@ impl DiskWalk {
             chunk_reads: 0,
         }
     }
+}
+
+/// When the poll of a plan stops waiting for the store.
+pub fn sooner(deadline: Option<Instant>, request_deadline: Option<Instant>) -> Option<Instant> {
+    deadline.into_iter().chain(request_deadline).min()
 }
 
 impl DiskReadPlan {
@@ -1507,7 +1515,9 @@ impl DiskReadPlan {
                     (None, MessageLookup::Offset { offset, .. }) => Some(offset),
                     (None, MessageLookup::Timestamp { .. }) => None,
                 };
-                let settings = self.read_settings.current();
+                let settings = self
+                    .read_settings
+                    .current(sooner(self.deadline, self.request_deadline));
                 let cached = remote.holds(range, walk.position, len, &settings);
                 let read = async {
                     remote
@@ -2236,6 +2246,7 @@ mod tests {
             next_remote: None,
             cut: false,
             deadline: None,
+            request_deadline: None,
             bytes_per_message,
             first_batch_limit: None,
             read_settings,
@@ -2333,6 +2344,7 @@ mod tests {
             next_remote: None,
             cut: false,
             deadline: None,
+            request_deadline: None,
             bytes_per_message: None,
             first_batch_limit: None,
             read_settings: ReadPolicy::default(),
@@ -2512,6 +2524,7 @@ mod tests {
             next_remote: None,
             cut: false,
             deadline: None,
+            request_deadline: None,
             bytes_per_message: None,
             first_batch_limit: None,
             read_settings: ReadPolicy::default(),
@@ -2665,6 +2678,7 @@ mod tests {
                         next_remote: None,
                         cut: false,
                         deadline: None,
+                        request_deadline: None,
                         bytes_per_message: None,
                         first_batch_limit: None,
                         read_settings: ReadPolicy::default(),
@@ -2803,6 +2817,7 @@ mod tests {
                     next_remote: None,
                     cut: false,
                     deadline: None,
+                    request_deadline: None,
                     bytes_per_message: None,
                     first_batch_limit: None,
                     read_settings: ReadPolicy::default(),
@@ -3079,6 +3094,7 @@ mod tests {
                     next_remote: None,
                     cut: false,
                     deadline: None,
+                    request_deadline: None,
                     bytes_per_message: None,
                     first_batch_limit: None,
                     read_settings: ReadPolicy::default(),

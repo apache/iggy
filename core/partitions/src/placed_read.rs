@@ -59,7 +59,8 @@ use crate::RemoteSegments;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
 use crate::iggy_index_reader::IggyIndexReader;
 use crate::journal::MessageLookup;
-use crate::poll_plan::{DiskFault, PartitionDirResolution, entry_names_batch};
+use crate::poll_plan::{DiskFault, PartitionDirResolution, entry_names_batch, sooner};
+use crate::remote_blocks::PartitionReadSettings;
 use crate::remote_segments::{
     FRESH_READ_BYTES_MAX, FRESH_READ_GAP_BYTES, FreshReads, ReadPolicy, RemoteRange,
 };
@@ -177,6 +178,8 @@ pub struct PlacedReadPlan {
     pub(crate) resident: Vec<Frozen<4096>>,
     pub(crate) remote: Option<Rc<RemoteSegments>>,
     pub(crate) deadline: Option<Instant>,
+    /// See [`crate::PollPlan::with_request_deadline`].
+    pub(crate) request_deadline: Option<Instant>,
     /// See [`crate::PollPlan::with_first_batch_limit`].
     pub(crate) first_batch_limit: Option<usize>,
     /// The partition's prefix in the object store, where its long-term
@@ -206,6 +209,12 @@ pub struct PlacedRead {
 }
 
 impl PlacedReadPlan {
+    /// What a read of the store reads with now.
+    fn store_settings(&self) -> PartitionReadSettings {
+        self.read_settings
+            .current(sooner(self.deadline, self.request_deadline))
+    }
+
     /// The batches that answer `query`.
     ///
     /// The read takes whole batches, and stops once they hold the messages
@@ -568,7 +577,7 @@ impl PlacedReadPlan {
                     remote.read_long_term_index(
                         &log,
                         LONG_TERM_INDEX_BYTES,
-                        &self.read_settings.current(),
+                        &self.store_settings(),
                     ),
                 )
                 .await?;
@@ -588,7 +597,7 @@ impl PlacedReadPlan {
                             read,
                             next.as_ref(),
                             wanted.poll_offset(),
-                            &self.read_settings.current(),
+                            &self.store_settings(),
                         ),
                     )
                     .await?;
@@ -920,7 +929,7 @@ impl PlacedReadPlan {
                 first.placement.object_id,
                 blobs,
                 self.prefix,
-                &self.read_settings.current(),
+                &self.store_settings(),
             ),
         )
         .await
@@ -952,7 +961,7 @@ impl PlacedReadPlan {
                     placement.object_id,
                     range,
                     self.prefix,
-                    &self.read_settings.current(),
+                    &self.store_settings(),
                 ),
             )
             .await?
@@ -1975,6 +1984,7 @@ mod tests {
                     ),
             )),
             deadline: None,
+            request_deadline: None,
             first_batch_limit: None,
             prefix: ObjectPrefix {
                 stream_id: 1,
@@ -2228,7 +2238,7 @@ mod tests {
         let remote = plan.remote.clone().unwrap();
         let whole = 0..object.len() as u64;
         remote
-            .read_fresh(1, whole.clone(), plan.prefix, &plan.read_settings.current())
+            .read_fresh(1, whole.clone(), plan.prefix, &plan.store_settings())
             .await
             .unwrap();
         let asked = store.asked.borrow().len();
@@ -2257,7 +2267,7 @@ mod tests {
                 1,
                 0..object.len() as u64,
                 in_blocks.prefix,
-                &in_blocks.read_settings.current(),
+                &in_blocks.store_settings(),
             )
             .await
             .unwrap();

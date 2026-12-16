@@ -566,6 +566,7 @@ async fn given_in_flight_sealed_poll_when_state_is_installed_should_wipe_its_rea
         next_remote: None,
         cut: false,
         deadline: None,
+        request_deadline: None,
         bytes_per_message: None,
         first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),

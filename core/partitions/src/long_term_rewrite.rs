@@ -205,7 +205,7 @@ impl CacheCarry {
                 &self.segment,
                 &self.log,
                 &self.index,
-                &self.policy.current(),
+                &self.policy.current(None),
                 &mut share,
             )
             .await;
@@ -1189,6 +1189,7 @@ mod tests {
                 resident: Vec::new(),
                 remote: Some(remote),
                 deadline: None,
+                request_deadline: None,
                 first_batch_limit: None,
                 prefix: prefix(),
                 long_term: Vec::new(),

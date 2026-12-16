@@ -334,7 +334,7 @@ async fn given_a_get_in_flight_when_its_partition_leaves_the_shard_should_keep_n
             .unwrap()
             .placed_read_plan(None)
             .read_settings
-            .current();
+            .current(None);
         let segment = crate::remote_segments::RemoteRange {
             key: iggy_object_store::SegmentKey {
                 prefix: crate::object_prefix(namespace, created_revision),

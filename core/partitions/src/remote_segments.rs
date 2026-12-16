@@ -353,8 +353,6 @@ impl FreshReads {
 pub struct ReadPolicy {
     shared: Rc<SharedPolicy>,
     left: PartitionLeft,
-    /// When the reads of the plan that holds this clone stop waiting.
-    deadline: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -378,24 +376,15 @@ impl ReadPolicy {
         self.left.set();
     }
 
-    /// What a read reads with now.
-    pub(crate) fn current(&self) -> PartitionReadSettings {
+    /// What a read reads with now, for a reader that waits until `deadline`.
+    pub(crate) fn current(&self, deadline: Option<Instant>) -> PartitionReadSettings {
         let (limit, read_ahead) = self.shared.topic.get();
         PartitionReadSettings {
             limit,
             read_ahead,
             left: Some(self.left.clone()),
-            deadline: self.deadline,
+            deadline,
         }
-    }
-
-    /// The reads with this clone stop waiting at `deadline`, unless they
-    /// stop sooner already.
-    pub(crate) fn end_by(&mut self, deadline: Instant) {
-        self.deadline = Some(
-            self.deadline
-                .map_or(deadline, |sooner| sooner.min(deadline)),
-        );
     }
 
     /// The bytes of the widest batch that the partition committed or that a
