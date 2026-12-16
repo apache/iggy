@@ -376,9 +376,10 @@ struct StartedCopy {
 
 /// [`PeerCopyStore`] over the tier service of this node's own store.
 ///
-/// Its requests run in [`TierJobClass::PeerCopy`], except the reads of removal
-/// markers, in [`TierJobClass::PeerCopyCheck`], and the streamed puts, whose
-/// bytes pass through the node as an upload's do.
+/// Copies and manifest writes run in [`TierJobClass::PeerCopy`], the reads
+/// that a pass needs before a partition serves the copy in
+/// [`TierJobClass::PeerCopyControl`], and the streamed puts, whose bytes pass
+/// through the node, in [`TierJobClass::Upload`].
 pub struct ExecutorPeerCopyStore<E> {
     executor: E,
     layout: KeyLayout,
@@ -393,15 +394,17 @@ impl<E> ExecutorPeerCopyStore<E> {
     }
 }
 
-impl<E: TierExecutor + Clone + 'static> ExecutorPeerCopyStore<E> {
-    /// The whole object under `key`, read in `class`.
-    fn get_in<'a>(
+impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<E> {
+    fn layout(&self) -> &KeyLayout {
+        &self.layout
+    }
+
+    fn get<'a>(
         &'a self,
-        class: TierJobClass,
         key: &'a str,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
-        let request = TierJobRequest::new(class, token.clone());
+        let request = TierJobRequest::new(TierJobClass::PeerCopyControl, token.clone());
         let key = key.to_owned();
         let job = self.executor.submit(request, move |store| async move {
             match ObjectStore::get_range(&*store, &key, 0..u64::MAX).await {
@@ -415,29 +418,6 @@ impl<E: TierExecutor + Clone + 'static> ExecutorPeerCopyStore<E> {
                 .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
         }
         .boxed_local()
-    }
-}
-
-impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<E> {
-    fn layout(&self) -> &KeyLayout {
-        &self.layout
-    }
-
-    fn get<'a>(
-        &'a self,
-        key: &'a str,
-        token: &'a TierScopeToken,
-    ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
-        self.get_in(TierJobClass::PeerCopy, key, token)
-    }
-
-    fn holds_marker<'a>(
-        &'a self,
-        key: &'a str,
-        token: &'a TierScopeToken,
-    ) -> LocalBoxFuture<'a, Result<bool, ObjectStoreError>> {
-        let read = self.get_in(TierJobClass::PeerCopyCheck, key, token);
-        async move { read.await.map(|object| object.is_some()) }.boxed_local()
     }
 
     fn create<'a>(
@@ -500,7 +480,7 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             let mut keys = Vec::new();
             let mut next: Option<String> = None;
             loop {
-                let job_request = TierJobRequest::new(TierJobClass::PeerCopy, token.clone());
+                let job_request = TierJobRequest::new(TierJobClass::PeerCopyControl, token.clone());
                 let page_prefix = prefix.to_owned();
                 let continuation = next.clone();
                 let page = self

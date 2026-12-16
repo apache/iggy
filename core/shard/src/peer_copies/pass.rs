@@ -90,6 +90,9 @@ pub const COPY_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What this node writes to its own store for the copies of its peers'
 /// segments, and how it reads them back.
+///
+/// [`Self::get`] and [`Self::list`] decide whether a partition may serve its
+/// copy, so they never wait for a [`Self::copy`] or a [`Self::put`].
 pub trait PeerCopyStore {
     /// The layout of this cluster's root.
     fn layout(&self) -> &KeyLayout;
@@ -100,17 +103,6 @@ pub trait PeerCopyStore {
         key: &'a str,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
-
-    /// Whether the removal marker `key` is stored. No copy holds this read
-    /// back: a partition stops reading its copy when its last read is
-    /// [`super::REMOVAL_CHECK_BOUND`] old.
-    fn holds_marker<'a>(
-        &'a self,
-        key: &'a str,
-        token: &'a TierScopeToken,
-    ) -> LocalBoxFuture<'a, Result<bool, ObjectStoreError>> {
-        async move { self.get(key, token).await.map(|object| object.is_some()) }.boxed_local()
-    }
 
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
     /// when that is given.
@@ -679,13 +671,13 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> bool {
         let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        match own.holds_marker(&marker, token).await {
-            Ok(false) => {
+        match own.get(&marker, token).await {
+            Ok(None) => {
                 outcome.removal_checked_at = Some(self.now);
                 self.checked.set(Some(self.now));
                 true
             }
-            Ok(true) => {
+            Ok(Some(_)) => {
                 outcome.removing = true;
                 outcome.held = None;
                 outcome.removal_checked_at = None;
