@@ -38,7 +38,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use consensus::client_table::SessionAttachment;
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
@@ -535,6 +535,9 @@ struct Waiter {
     /// The budget that its last refused read asked for.
     refused_bytes: usize,
     read_size: ReadSize,
+    /// When its reads stop waiting for the store, from the start of a read
+    /// until one ends that does not start again with [`ReadSize::MaxBytes`].
+    store_deadline: Option<Instant>,
     /// At most what a read from the start through `last_visibility` selects.
     selected: Selection,
 }
@@ -1463,6 +1466,7 @@ where
                     refused_at: None,
                     refused_bytes: 0,
                     read_size: ReadSize::Count,
+                    store_deadline: None,
                     selected: Selection::default(),
                 },
             );
@@ -1706,7 +1710,7 @@ where
                 .queue_read(id, waiter, place, read_bytes);
             return;
         };
-        let (plan, max_bytes) = self.bound_read(plan, &waiter, reservation.bytes);
+        let (plan, max_bytes) = self.bound_read(plan, &mut waiter, reservation.bytes);
         let completion =
             match self
                 .poll_completions
@@ -1731,15 +1735,23 @@ where
     /// `plan`, whose read starts now on `reserved` bytes, with the deadlines
     /// and the limit for the first batch that `waiter` gives it, and the bytes
     /// of batches that it may hold.
-    fn bound_read(&self, plan: PollPlan, waiter: &Waiter, reserved: usize) -> (PollPlan, usize) {
+    fn bound_read(
+        &self,
+        plan: PollPlan,
+        waiter: &mut Waiter,
+        reserved: usize,
+    ) -> (PollPlan, usize) {
         let now = self.bus.monotonic_now();
+        let store_deadline = *waiter
+            .store_deadline
+            .get_or_insert(now + crate::COLD_POLL_BUDGET);
         let request_left = waiter
             .request
             .request_deadline
             .saturating_sub(self.bus.monotonic_micros());
         let (max_bytes, first_batch_limit) = self.deferred_polls.batch_limits(waiter, reserved);
         let plan = plan
-            .with_deadline(now + crate::COLD_POLL_BUDGET)
+            .with_deadline(store_deadline)
             .with_request_deadline(now + Duration::from_micros(request_left))
             .with_first_batch_limit(first_batch_limit);
         (plan, max_bytes)
@@ -1809,6 +1821,7 @@ where
             self.deferred_polls.state.borrow_mut().enqueue(id);
             return;
         }
+        waiter.store_deadline = None;
         let result = match result.checked() {
             Ok(result) => result,
             Err(error) => {
