@@ -1176,10 +1176,13 @@ mod tests {
             budget: None,
             later_carry: None,
             read: PlacedReadPlan {
+                disk_io: server_common::disk_io::DiskIo::Buffered,
+                cache: None,
                 partition_dir: PartitionDirResolution::Resolved(
                     directory.to_string_lossy().into_owned(),
                 ),
                 segments: vec![PlacedSegment {
+                    local: crate::remote_blocks::LocalSegment::default(),
                     start_offset: 0,
                     end_offset: last.base_offset,
                     max_timestamp: last.base_timestamp,
@@ -1187,6 +1190,7 @@ mod tests {
                     holds_placed: true,
                 }],
                 resident: Vec::new(),
+                resident_limited: false,
                 remote: Some(remote),
                 deadline: None,
                 prefix: prefix(),

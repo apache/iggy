@@ -27,7 +27,6 @@
 use std::io;
 
 use bytes::Bytes;
-use compio::io::AsyncReadAtExt;
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt, Stream};
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
@@ -36,6 +35,7 @@ use iggy_object_store::{
     PutMode, PutOptions, PutParts, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
     TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken, UserMetadata,
 };
+use server_common::disk_io::{DataFile, DiskIo};
 use server_common::send_messages::decode_batch_slice;
 
 use crate::iggy_index::IGGY_INDEX_SIZE;
@@ -59,6 +59,8 @@ pub const MEMORY_PIECE_LEN: usize = 64 << 10;
 /// A sealed segment to upload, as the partition's owner captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentUpload {
+    /// Data I/O mode for the log. The index always uses buffered reads.
+    pub disk_io: DiskIo,
     /// The partition incarnation that the object keys name.
     pub prefix: ObjectPrefix,
     /// The segment's chain record: its bounds, its size and the hashes its
@@ -223,7 +225,15 @@ pub async fn upload_segment_under<S: ObjectStore>(
         reason,
     };
     let mut check = LogCheck::new(record.size);
-    hash_segment_range(&upload.log_path, 0, record.size, &mut check, None).await?;
+    hash_segment_range(
+        &upload.log_path,
+        0,
+        record.size,
+        &mut check,
+        None,
+        upload.disk_io,
+    )
+    .await?;
     check.finish().map_err(fault)?;
     let hashes = check.hasher.finalize();
     if (hashes.blake3, hashes.crc32c) != (record.hash, record.crc32c) {
@@ -231,7 +241,15 @@ pub async fn upload_segment_under<S: ObjectStore>(
     }
     let index_len = compio::fs::metadata(&upload.index_path).await?.len();
     let mut index = IndexFileCheck::new(record);
-    hash_segment_range(&upload.index_path, 0, index_len, &mut index, None).await?;
+    hash_segment_range(
+        &upload.index_path,
+        0,
+        index_len,
+        &mut index,
+        None,
+        DiskIo::Buffered,
+    )
+    .await?;
     if index_len == 0 || !index.is_whole() {
         return Err(fault("its index does not describe it"));
     }
@@ -240,13 +258,13 @@ pub async fn upload_segment_under<S: ObjectStore>(
         record,
         LogPut {
             key: log_key,
-            body: file_body(&upload.log_path, record.size),
+            body: file_body(&upload.log_path, record.size, upload.disk_io),
             // A body streamed from a file cannot be sent again, so it never
             // goes up in parts.
             parts: PutParts::Whole,
         },
         index_key,
-        file_body(&upload.index_path, index_len),
+        file_body(&upload.index_path, index_len, DiskIo::Buffered),
         index.crc32c,
     )
     .await
@@ -371,8 +389,8 @@ async fn put_if_absent<S: ObjectStore>(
 }
 
 /// The first `len` bytes of the file at `path` as a put body.
-async fn file_body(path: &str, len: u64) -> Result<PutBody, ObjectStoreError> {
-    let file = compio::fs::File::open(path)
+async fn file_body(path: &str, len: u64, disk_io: DiskIo) -> Result<PutBody, ObjectStoreError> {
+    let file = DataFile::open(path, disk_io)
         .await
         .map_err(ObjectStoreError::Body)?;
     Ok(PutBody::from_stream(len, pieces(file, len)))
@@ -386,7 +404,7 @@ pub fn memory_body(bytes: &Bytes) -> PutBody {
 }
 
 /// The first `len` bytes of `file`, a piece at a time.
-fn pieces(file: compio::fs::File, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
+fn pieces(file: DataFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
     futures::stream::try_unfold((file, 0_u64), move |(file, position)| async move {
         if position >= len {
             return Ok(None);
@@ -397,10 +415,11 @@ fn pieces(file: compio::fs::File, len: u64) -> impl Stream<Item = io::Result<Byt
                       the `min`; the server builds for 64-bit targets only"
         )]
         let want = UPLOAD_PIECE_LEN.min((len - position) as usize);
-        let compio::BufResult(read, piece) =
-            file.read_exact_at(Vec::with_capacity(want), position).await;
-        read?;
-        Ok(Some((Bytes::from(piece), (file, position + want as u64))))
+        let piece = file.read_range(position, want).await?;
+        Ok(Some((
+            Bytes::from_owner(piece),
+            (file, position + want as u64),
+        )))
     })
 }
 

@@ -68,6 +68,7 @@ fn partitions() -> IggyPartitions<IggyMessageBus> {
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: false,
             segment_size: IggyByteSize::from(1024 * 1024),
             preallocate_segments: false,
@@ -386,6 +387,7 @@ async fn loopback_readiness_tracks_mount_tombstone_and_replacement() {
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024_u64),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024_u64),
         preallocate_segments: false,
@@ -727,6 +729,7 @@ async fn given_accepted_poll_when_namespace_is_tombstoned_should_trip_invariant(
     let config = PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: false,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -786,6 +789,7 @@ fn given_commits_waiting_for_the_writer_when_resolving_segment_delete_should_set
     let config = PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: false,
         segment_size,
         preallocate_segments: false,
@@ -1112,6 +1116,7 @@ fn shard_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024_u64),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024_u64),
         preallocate_segments: false,
