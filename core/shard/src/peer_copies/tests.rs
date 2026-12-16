@@ -1434,7 +1434,7 @@ async fn given_the_only_copy_slot_held_by_another_partition_when_a_new_primary_p
 }
 
 #[compio::test]
-async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
+async fn given_small_requests_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait()
 {
     let service = TierService::new(
         MemoryStore::new(),
@@ -1442,47 +1442,31 @@ async fn given_manifest_writes_of_other_partitions_that_hang_when_reading_a_mark
         &TierServiceConfig::default(),
     );
     let others = TierScope::new();
-    for _ in 0..PEER_COPY_CONTROLS.jobs {
-        service
-            .submit(
-                TierJobRequest::new(TierJobClass::PeerCopyVersion, others.token()),
-                |_store| future::pending::<()>(),
-            )
-            .detach();
-    }
-    let own = ExecutorPeerCopyStore::new(service, own_root());
-    let scope = TierScope::new();
-    let token = scope.token();
-
-    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
-
-    assert!(matches!(read, Ok(Ok(None))), "{read:?}");
-}
-
-#[compio::test]
-async fn given_listings_of_other_partitions_that_hang_when_reading_a_marker_should_not_wait() {
-    let service = TierService::new(
-        MemoryStore::new(),
-        Rc::new(IggyMessageBus::new(0)),
-        &TierServiceConfig::default(),
-    );
-    let others = TierScope::new();
-    for _ in 0..PEER_COPY_CONTROLS.jobs {
-        service
-            .submit(
-                TierJobRequest::new(TierJobClass::PeerCopyListing, others.token()),
-                |_store| future::pending::<()>(),
-            )
-            .detach();
+    for class in [
+        TierJobClass::PeerCopyVersion,
+        TierJobClass::PeerCopyListing,
+        TierJobClass::PeerCopyControl,
+    ] {
+        for _ in 0..PEER_COPY_CONTROLS.jobs {
+            service
+                .submit(TierJobRequest::new(class, others.token()), |_store| {
+                    future::pending::<()>()
+                })
+                .detach();
+        }
     }
     let own = ExecutorPeerCopyStore::new(service.clone(), own_root());
     let scope = TierScope::new();
     let token = scope.token();
     let mut listing = own.list("copy/", &token);
+    let mut manifest = own.get("manifest", &token);
     assert!(listing.as_mut().now_or_never().is_none());
+    assert!(manifest.as_mut().now_or_never().is_none());
     assert_eq!(service.load(TierJobClass::PeerCopyListing).queued, 1);
+    assert_eq!(service.load(TierJobClass::PeerCopyControl).queued, 1);
 
-    let read = compio::time::timeout(Duration::from_secs(10), own.get("marker", &token)).await;
+    let marker = own.get_marker("marker", &token);
+    let read = compio::time::timeout(Duration::from_secs(10), marker).await;
 
     assert!(matches!(read, Ok(Ok(None))), "{read:?}");
 }

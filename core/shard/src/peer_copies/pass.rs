@@ -113,6 +113,16 @@ pub trait PeerCopyStore {
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>>;
 
+    /// [`Self::get`] of the removal marker under `key`, which waits for no
+    /// other request of a copy.
+    fn get_marker<'a>(
+        &'a self,
+        key: &'a str,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
+        self.get(key, token)
+    }
+
     /// Store `body` under `key`, refused unless its bytes hash to `crc32c`
     /// when that is given, if `admits` still says so when the put starts,
     /// which can be long after it queued.
@@ -1030,7 +1040,9 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> Result<bool, ObjectStoreError> {
         let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
-        own.get(&marker, token).await.map(|object| object.is_some())
+        own.get_marker(&marker, token)
+            .await
+            .map(|object| object.is_some())
     }
 
     /// Read the removal marker every [`super::REMOVAL_CHECK_INTERVAL`],
