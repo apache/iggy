@@ -55,6 +55,10 @@ impl S3Store {
         let unsigned = [("content-length", "0".to_owned())];
         let response = self.send(request, &unsigned, cyper::Body::empty()).await?;
         let refused = |status, date, error: &xml::ErrorBody| {
+            // The upload is gone, not the source, so another one can do.
+            if error.code == "NoSuchUpload" {
+                return ObjectStoreError::Unavailable(super::detail(status, error));
+            }
             self.copy_failure(status, date, error, &self.bucket, &source.key, &upload.key)
         };
         if !response.status().is_success() {

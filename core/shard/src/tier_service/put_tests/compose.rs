@@ -323,6 +323,39 @@ fn given_a_deadline_below_the_request_timeout_when_composing_should_abort_each_u
 }
 
 #[test]
+fn given_an_upload_that_the_store_lost_when_completing_should_begin_another() {
+    let (bus, store) = parts_store();
+    let (sources, joined) = sources(store.provider(), 2);
+    store
+        .provider()
+        .complete_scripts
+        .borrow_mut()
+        .push_back(Script::of(Outcome::Refuse(|| ObjectStoreError::NotFound {
+            key: TO.to_owned(),
+        })));
+
+    bus.run(compose(&store, &sources, &joined)).unwrap();
+
+    assert_eq!(stored(&store, TO), joined);
+    assert_eq!(requests(store.provider()), [2, 4, 2, 1, 1]);
+}
+
+#[test]
+fn given_a_source_that_is_gone_when_composing_should_name_it_and_not_retry() {
+    let (bus, store) = parts_store();
+    let (mut sources, joined) = sources(store.provider(), 1);
+    "peers/dc-a/gone.log".clone_into(&mut sources[0].key);
+
+    let refused = bus.run(compose(&store, &sources, &joined));
+
+    assert!(
+        matches!(refused, Err(ObjectStoreError::NotFound { ref key }) if *key == sources[0].key),
+        "{refused:?}"
+    );
+    assert_eq!(requests(store.provider()), [1, 1, 0, 1, 0]);
+}
+
+#[test]
 fn given_one_copy_job_and_one_part_slot_when_composing_should_send_one_part_copy_at_a_time() {
     let bus = VirtualBus::default();
     let provider = parts_provider(&bus);

@@ -242,6 +242,30 @@ fn given_a_source_that_is_gone_when_composing_should_name_it() {
     );
 }
 
+/// The sweep of abandoned uploads, or an operator, can end an upload whose
+/// sources are all there.
+#[test]
+fn given_an_upload_that_is_gone_when_copying_a_part_should_be_transient() {
+    let answers: [fn(&Recorded) -> Answer; 2] = [
+        |request| match request.method.as_str() {
+            "PUT" => error_answer(404, "NoSuchUpload"),
+            _ => composes(request),
+        },
+        |request| match request.method.as_str() {
+            "PUT" => error_answer(200, "NoSuchUpload"),
+            _ => composes(request),
+        },
+    ];
+    for answer in answers {
+        let (error, _) = refused_copy(answer);
+
+        assert!(
+            matches!(error, ObjectStoreError::Unavailable(_)),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 fn given_a_part_copy_that_fails_inside_a_200_when_composing_should_take_the_embedded_error() {
     let (error, _) = refused_copy(|request| match request.method.as_str() {

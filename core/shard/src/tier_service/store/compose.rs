@@ -149,5 +149,17 @@ where
         self.provider
             .complete_parts(upload, &parts, &compose.options, compose.len)
             .await
+            .map_err(|error| {
+                // The completion reads no source, so it misses the upload or
+                // a part of it, and another upload can do.
+                if matches!(error, ObjectStoreError::NotFound { .. }) {
+                    ObjectStoreError::Unavailable(format!(
+                        "the store lost the upload of {:?}",
+                        compose.to
+                    ))
+                } else {
+                    error
+                }
+            })
     }
 }
