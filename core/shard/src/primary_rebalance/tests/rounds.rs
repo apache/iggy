@@ -281,6 +281,61 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     );
 }
 
+/// A grant cannot be called back, so the readiness of another node does not
+/// end the move it belongs to.
+#[compio::test]
+async fn given_a_granted_move_to_a_backed_off_target_when_another_node_turns_unready_should_plan_no_second_one()
+ {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    tick_with_ready_peers(&shard, planned_at).await;
+    let granted = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let (namespace, pending) = state
+            .pending
+            .iter_mut()
+            .find(|(_, pending)| pending.plan.target == TARGET)
+            .unwrap();
+        pending.phase = MovePhase::Transfer;
+        *namespace
+    };
+
+    let unready_at = planned_at + PROBE_INTERVAL;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        state.peers[usize::from(SOURCE)].ready_at = None;
+        state.peers[usize::from(TARGET)].ready_at = Some(unready_at);
+    }
+    shard.bus.now.set(Some(unready_at));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        shard
+            .primary_rebalance
+            .borrow()
+            .pending
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [granted],
+        "only the granted move stays"
+    );
+
+    let ready_at = unready_at + PROBE_INTERVAL;
+    tick_with_ready_peers(&shard, ready_at).await;
+    let replanned_at = ready_at + STABLE_INTERVAL * 2;
+    assert!(replanned_at < planned_at + TRANSFER_TIMEOUT);
+    tick_with_ready_peers(&shard, replanned_at).await;
+
+    assert!(planned_to(&shard, 0) > 0, "the coordinator plans again");
+    assert_eq!(planned_to(&shard, TARGET), 1);
+}
+
 #[compio::test]
 async fn given_pending_target_probe_when_metadata_authority_changes_should_not_grant_while_handler_suspends()
  {

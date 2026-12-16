@@ -681,6 +681,13 @@ impl PrimaryRebalance {
         }
     }
 
+    /// Drop the planned moves that are not granted yet. A granted move keeps
+    /// its place, so its target gets no second one meanwhile.
+    fn keep_granted_moves(&mut self) {
+        self.pending
+            .retain(|_, pending| pending.phase == MovePhase::Transfer);
+    }
+
     /// Drop the planned moves to `node` that are not granted yet, once it
     /// failed a move or lost a primary. A granted move cannot be called back.
     fn cancel_moves_to(&mut self, node: u8) {
@@ -1161,7 +1168,7 @@ where
         };
         if changed {
             state.stable_since = now;
-            state.pending.clear();
+            state.keep_granted_moves();
         }
         if changed || readiness_known != state.readiness_known {
             state.readiness_known = readiness_known;
