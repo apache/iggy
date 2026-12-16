@@ -21,6 +21,7 @@
     reason = "test code discards the results that it does not assert on and reuses names for each step"
 )]
 
+mod endings;
 mod halts;
 
 use std::cell::{Cell, RefCell};
@@ -156,8 +157,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// the read of the peer's bucket, and reports the CRC32C that `copy_crc32c`
 /// says. With `copy_yields` set, each such copy lets other tasks run before
 /// it answers, and the copy to `slow_copy` lets them run several times. The
-/// copy and the put to `queued` wait for their slot for good. No read gets
-/// an answer while `unreadable` is set.
+/// copy and the put to `queued` wait for their slot for good. Each read
+/// fails while `unreadable` is set, and gets no answer while `hung` is.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -176,7 +177,10 @@ struct Bucket {
     /// The bodies of the puts that wait for their slot, which a queue keeps
     /// when nobody waits for the put any more.
     queued_bodies: RefCell<Vec<PutBody>>,
+    /// The scopes of the jobs that wait for their slot.
+    queued_scopes: RefCell<Vec<TierScopeToken>>,
     unreadable: Cell<bool>,
+    hung: Cell<bool>,
     copies: RefCell<Vec<String>>,
     copies_in_flight: Cell<usize>,
     most_copies_in_flight: Cell<usize>,
@@ -238,6 +242,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<Option<Bytes>, ObjectStoreError>> {
         async move {
+            if self.hung.get() {
+                return future::pending().await;
+            }
             if self.unreadable.get() {
                 return Err(ObjectStoreError::Transport("no answer".to_owned()));
             }
@@ -256,10 +263,10 @@ impl PeerCopyStore for Bucket {
         body: PutBody,
         crc32c: Option<u32>,
         admits: &'a PeerAdmits,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            if self.queues(key) {
+            if self.queues(key, token) {
                 self.queued_bodies.borrow_mut().push(body);
                 return future::pending().await;
             }
@@ -286,10 +293,10 @@ impl PeerCopyStore for Bucket {
         &'a self,
         key: &'a str,
         body: PutBody,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
         async move {
-            if self.queues(key) {
+            if self.queues(key, token) {
                 return future::pending().await;
             }
             if self
@@ -356,14 +363,14 @@ impl PeerCopyStore for Bucket {
         to: &'a str,
         _size: u64,
         admits: &'a PeerAdmits,
-        _token: &'a TierScopeToken,
+        token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
             let in_flight = self.copies_in_flight.get() + 1;
             self.copies_in_flight.set(in_flight);
             self.most_copies_in_flight
                 .set(self.most_copies_in_flight.get().max(in_flight));
-            let copied = self.copy_inside(source, from, to, admits).await;
+            let copied = self.copy_inside(source, from, to, admits, token).await;
             self.copies_in_flight.set(self.copies_in_flight.get() - 1);
             copied
         }
@@ -372,9 +379,14 @@ impl PeerCopyStore for Bucket {
 }
 
 impl Bucket {
-    /// Whether the job that writes `key` waits for its slot for good.
-    fn queues(&self, key: &str) -> bool {
-        self.queued.borrow().as_deref() == Some(key)
+    /// Whether the job of `token` that writes `key` waits for its slot for
+    /// good.
+    fn queues(&self, key: &str, token: &TierScopeToken) -> bool {
+        let queues = self.queued.borrow().as_deref() == Some(key);
+        if queues {
+            self.queued_scopes.borrow_mut().push(token.clone());
+        }
+        queues
     }
 
     async fn copy_inside(
@@ -383,8 +395,9 @@ impl Bucket {
         from: &str,
         to: &str,
         admits: &PeerAdmits,
+        token: &TierScopeToken,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        if self.queues(to) {
+        if self.queues(to, token) {
             return future::pending().await;
         }
         let yields = if self.slow_copy.borrow().as_deref() == Some(to) {
@@ -1477,7 +1490,7 @@ struct WaitingPass {
     clock: Rc<TestClock>,
     progress: Rc<PassProgress>,
     run: LocalBoxFuture<'static, CopyPassOutcome>,
-    _scope: TierScope,
+    scope: TierScope,
 }
 
 impl WaitingPass {
@@ -1517,7 +1530,7 @@ impl WaitingPass {
             clock,
             progress,
             run,
-            _scope: scope,
+            scope,
         }
     }
 
@@ -2327,7 +2340,8 @@ fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_
         .copy_pass()
     };
     let peer_objects = || Some(unheld(Rc::clone(&peer)));
-    let token = TierScope::new().token();
+    let scope = TierScope::new();
+    let token = scope.token();
 
     let (first, second) = block_on(future::join(
         pass().run(&first_own, peer_objects(), &token),
