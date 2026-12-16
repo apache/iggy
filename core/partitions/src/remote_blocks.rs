@@ -1110,10 +1110,17 @@ impl RemoteBlocks {
         // holds none back, and what readahead fails to bring is asked for
         // before the waits without a bound.
         let mut unanswered = Vec::new();
-        for (slot, index, ahead) in waits.ahead {
-            match self.wait_for_ahead(ahead, index).await {
-                Some(bytes) => found[slot] = Some(bytes),
-                None => unanswered.push((slot, index)),
+        for joined in waits.ahead {
+            let first_fetched = joined.fetch.first;
+            let left = joined.until.saturating_duration_since(self.runtime.now());
+            let fetched = self.runtime.timeout(left, joined.fetch.blocks()).await;
+            // Readahead fails no read, which then fetches the blocks itself.
+            let fetched = fetched.and_then(Result::ok).unwrap_or_default();
+            for (slot, index) in joined.blocks {
+                match block_of(&fetched, first_fetched, index) {
+                    Some(bytes) => found[slot] = Some(bytes),
+                    None => unanswered.push((slot, index)),
+                }
             }
         }
         if !unanswered.is_empty() {
@@ -1178,16 +1185,6 @@ impl RemoteBlocks {
         fetch.block(0).await
     }
 
-    /// The block `index` of the GET of readahead that `ahead` joined, `None`
-    /// when it fails or does not end in time: readahead fails no read.
-    async fn wait_for_ahead(&self, ahead: JoinedAhead, index: u64) -> Option<Bytes> {
-        let left = ahead.until.saturating_duration_since(self.runtime.now());
-        self.runtime
-            .timeout(left, ahead.fetch.block(index))
-            .await?
-            .ok()
-    }
-
     /// Start the GETs of the `missing` blocks of `object`, each with its
     /// place in the read, or join the ones that fetch them already. With
     /// `join_ahead` that includes readahead's, from when they start until
@@ -1210,12 +1207,21 @@ impl RemoteBlocks {
                 let key = CacheKey::Block { object, index };
                 if let Some(fetch) = fetching.get(&key) {
                     waits.demand.push((slot, index, fetch.clone()));
-                } else if let Some(joined) = fetching_ahead
+                } else if let Some((ahead, until)) = fetching_ahead
                     .get(&key)
                     .filter(|_| join_ahead)
-                    .and_then(|ahead| ahead.join(key, now))
+                    .and_then(|ahead| Some((ahead, ahead.join(key, now)?)))
                 {
-                    waits.ahead.push((slot, index, joined));
+                    match waits.ahead.last_mut() {
+                        Some(joined) if joined.fetch.first == ahead.fetch.first => {
+                            joined.blocks.push((slot, index));
+                        }
+                        _ => waits.ahead.push(JoinedAhead {
+                            fetch: ahead.fetch.clone(),
+                            blocks: vec![(slot, index)],
+                            until,
+                        }),
+                    }
                 } else {
                     unfetched.push((slot, index));
                 }
@@ -1602,29 +1608,39 @@ struct RunFetch {
 impl RunFetch {
     /// Block `index` of the run, once the GET ends.
     async fn block(self, index: u64) -> Result<Bytes, DiskFault> {
-        // The sender goes only with a task that its runtime dropped.
-        let blocks = self.fetched.await.map_err(|_| DiskFault::Retryable)??;
+        let first = self.first;
+        let blocks = self.blocks().await?;
         // A run can end early only where its object does, so a block past
         // the run's end is past the object's end.
-        index
-            .checked_sub(self.first)
-            .and_then(|at| usize::try_from(at).ok())
-            .and_then(|at| blocks.get(at).cloned())
-            .ok_or(DiskFault::Tiered)
+        block_of(&blocks, first, index).ok_or(DiskFault::Tiered)
+    }
+
+    /// Every block of the run, once the GET ends.
+    async fn blocks(self) -> RunOutcome {
+        // The sender goes only with a task that its runtime dropped.
+        self.fetched.await.map_err(|_| DiskFault::Retryable)?
     }
 }
 
-/// The GETs that the missing blocks of a read come with, each with the place
-/// of its block in the read and the index of the block.
+/// Block `index` out of `blocks`, whose first one is block `first`.
+fn block_of(blocks: &[Bytes], first: u64, index: u64) -> Option<Bytes> {
+    let at = usize::try_from(index.checked_sub(first)?).ok()?;
+    blocks.get(at).cloned()
+}
+
+/// The GETs that the missing blocks of a read come with.
 #[derive(Default)]
 struct Waits {
+    /// Each block with its place in the read, its index and its GET.
     demand: Vec<(usize, u64, RunFetch)>,
-    ahead: Vec<(usize, u64, JoinedAhead)>,
+    ahead: Vec<JoinedAhead>,
 }
 
 /// A GET of readahead that a read waits for.
 struct JoinedAhead {
     fetch: RunFetch,
+    /// The place in the read and the index of each block that it waits for.
+    blocks: Vec<(usize, u64)>,
     /// When the read stops waiting.
     until: Instant,
 }
@@ -1637,18 +1653,15 @@ struct AheadFetch {
 }
 
 impl AheadFetch {
-    /// Join it for the block `key`, `None` while it is queued and once it
-    /// ran for [`READ_AHEAD_WAIT_MAX`].
-    fn join(&self, key: CacheKey, now: Instant) -> Option<JoinedAhead> {
+    /// Join it for the block `key` and return when to stop waiting for it.
+    /// `None` while it is queued and once it ran for [`READ_AHEAD_WAIT_MAX`].
+    fn join(&self, key: CacheKey, now: Instant) -> Option<Instant> {
         let until = self.state.started.get()? + READ_AHEAD_WAIT_MAX;
         if until <= now {
             return None;
         }
         let _: bool = self.state.joined.borrow_mut().insert(key);
-        Some(JoinedAhead {
-            fetch: self.fetch.clone(),
-            until,
-        })
+        Some(until)
     }
 }
 

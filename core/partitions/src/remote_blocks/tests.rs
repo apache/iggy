@@ -33,6 +33,7 @@ use iggy_object_store::{
 };
 
 use crate::placed_read::REWRITE_YIELD_BYTES;
+use crate::read_runtime::CompioRuntime;
 use crate::{ExecutorObjects, RemoteSegments};
 
 const BLOCK_LEN: usize = 256 * 1024;
@@ -1237,6 +1238,55 @@ async fn given_readahead_that_stalls_when_reads_need_its_blocks_should_fetch_the
         store.asked()[2..],
         [(2 * BLOCK, 3 * BLOCK), (3 * BLOCK, 4 * BLOCK)]
     );
+}
+
+/// The compio runtime, which keeps the length of every timer it starts.
+#[derive(Default)]
+struct KeepsTimers(RefCell<Vec<Duration>>);
+
+impl ReadRuntime for KeepsTimers {
+    fn now(&self) -> Instant {
+        CompioRuntime.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        self.0.borrow_mut().push(duration);
+        CompioRuntime.sleep(duration)
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        CompioRuntime.spawn(future);
+    }
+}
+
+#[compio::test]
+async fn given_one_readahead_fetch_of_several_blocks_when_a_read_needs_them_should_wait_for_it_once()
+ {
+    const LONG: u64 = 16 * BLOCK;
+    let store = Store::holding(LONG);
+    let ahead = Store::holding(LONG);
+    let open = ahead.close();
+    let timers = Rc::new(KeepsTimers::default());
+    let remote = remote(&store, ahead.clone(), CACHE_BYTES, READ_AHEAD)
+        .with_runtime(Rc::clone(&timers) as _);
+    let source = source_of(0, LONG);
+    for range in [0..BLOCK, BLOCK - 1..2 * BLOCK] {
+        assert_eq!(
+            read_of(&remote, &source, range.clone()).await,
+            Ok(expected(range))
+        );
+    }
+    settle().await;
+    assert_eq!(ahead.asked(), [(2 * BLOCK, 4 * BLOCK)]);
+
+    let range = 2 * BLOCK..4 * BLOCK;
+    let mut waiting = Box::pin(read_of(&remote, &source, range.clone()));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    open.send(()).unwrap();
+
+    assert_eq!(waiting.await, Ok(expected(range)));
+    assert_eq!(timers.0.borrow().len(), 1);
+    assert_eq!(store.asked(), [(0, BLOCK), (BLOCK, 2 * BLOCK)]);
 }
 
 /// Readahead whose GET of block 2 fails once `fails` opens, and whose GET of
